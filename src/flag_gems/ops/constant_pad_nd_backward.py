@@ -153,30 +153,17 @@ def _constant_pad_nd_backward_kernel(
     tl.store(out_ptr + idx, val, mask=keep)
 
 
-def constant_pad_nd_backward(grad_output, self, pad, value=0):
-    """Gradient of ``constant_pad_nd`` w.r.t. its input.
-
-    Gathers ``grad_output`` at the shifted source coordinate of every element of
-    ``self``, writing zero where the shifted index falls outside the padded
-    extent. ``pad`` is interpreted from the last dimension backwards and may
-    contain negative entries (crops in the forward pass), which the same
-    bounds-check handles. ``value`` does not affect the input gradient and is
-    accepted only to match the ATen call signature.
-    """
-    logger.debug("GEMS CONSTANT_PAD_ND_BACKWARD")
-    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+def _constant_pad_nd_backward_real(grad_output, oshape, dtype, device, pad):
+    out = torch.empty(oshape, dtype=dtype, device=device)
     numel = out.numel()
     if numel == 0:
         return out
-    if not isinstance(pad, (list, tuple)):
-        pad = pad.tolist()
 
     gstride = grad_output.stride()
     gshape = grad_output.shape
     rank = out.dim()
     lead = grad_output.dim() - rank
     npad = len(pad)
-    oshape = out.shape
 
     # slot i describes dimension (rank - 1 - i): innermost dimension first
     rs = [0] * _MAXDIM
@@ -194,7 +181,7 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
     nrank = min(rank, _MAXDIM)
 
     grid = lambda meta: ((numel + meta["BLOCK"] - 1) // meta["BLOCK"],)
-    with torch_device_fn.device(self.device):
+    with torch_device_fn.device(device):
         _constant_pad_nd_backward_kernel[grid](
             out,
             grad_output,
@@ -234,3 +221,47 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
             RANK=nrank,
         )
     return out
+
+
+def constant_pad_nd_backward(grad_output, self, pad, value=0):
+    """Gradient of ``constant_pad_nd`` w.r.t. its input.
+
+    Gathers ``grad_output`` at the shifted source coordinate of every element of
+    ``self``, writing zero where the shifted index falls outside the padded
+    extent. ``pad`` is interpreted from the last dimension backwards and may
+    contain negative entries (crops in the forward pass), which the same
+    bounds-check handles. ``value`` does not affect the input gradient and is
+    accepted only to match the ATen call signature.
+    """
+    logger.debug("GEMS CONSTANT_PAD_ND_BACKWARD")
+    if not isinstance(pad, (list, tuple)):
+        pad = pad.tolist()
+    if self.is_complex() or grad_output.is_complex():
+        if self.numel() == 0:
+            return torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        from flag_gems.ops.stack import stack
+
+        g_conj = grad_output.is_conj()
+        g_parts = torch.view_as_real(grad_output.conj() if g_conj else grad_output)
+        g_real = g_parts[..., 0]
+        g_imag = g_parts[..., 1]
+        if g_conj:
+            from flag_gems.ops.neg import neg
+
+            g_imag = neg(g_imag)
+        if grad_output.is_neg():
+            from flag_gems.ops.neg import neg
+
+            g_real = neg(g_real)
+            g_imag = neg(g_imag)
+        real_dtype = g_real.dtype
+        out_real = _constant_pad_nd_backward_real(
+            g_real, self.shape, real_dtype, self.device, pad
+        )
+        out_imag = _constant_pad_nd_backward_real(
+            g_imag, self.shape, real_dtype, self.device, pad
+        )
+        return torch.view_as_complex(stack([out_real, out_imag], dim=-1))
+    return _constant_pad_nd_backward_real(
+        grad_output, self.shape, self.dtype, self.device, pad
+    )

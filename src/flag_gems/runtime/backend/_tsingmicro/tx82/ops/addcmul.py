@@ -43,7 +43,7 @@ def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
 
 def addcmul(inp, tensor1, tensor2, *, value=1.0):
     """Functional entry; keep alongside ``addcmul.out`` for dispatch coverage."""
-    logger.debug("GEMS_TSINGMICRO ADDCMUL")
+    logger.debug("GEMS_TSINGMICRO_TX82 ADDCMUL")
     broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
     dtype = torch.promote_types(
         inp.dtype, torch.promote_types(tensor1.dtype, tensor2.dtype)
@@ -53,6 +53,6 @@ def addcmul(inp, tensor1, tensor2, *, value=1.0):
 
 
 def addcmul_(inp, tensor1, tensor2, *, value=1.0):
-    logger.debug("GEMS_TSINGMICRO ADDCMUL_")
+    logger.debug("GEMS_TSINGMICRO_TX82 ADDCMUL_")
     _addcmul_kernel(inp, tensor1, tensor2, value, out0=inp)
     return inp

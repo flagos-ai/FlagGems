@@ -20,7 +20,11 @@ integral in-place call is refused (the result cannot be narrowed back), while
 bool promotes the same way.  complex64 rides the shared ``c_asin`` body.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_ASIN, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_ASIN,
@@ -33,6 +37,7 @@ _SPEC = _Spec(
 
 
 def foreach_asin_(self):
+    logger.debug("GEMS_ASCEND FOREACH_ASIN_")
     return _run(_SPEC, self, inplace=True)
 
 

@@ -108,7 +108,7 @@ def rrelu_with_noise_backward(
 ):
     # Explicit contiguous output: empty_like preserves non-contiguous strides,
     # while the kernel writes by linear offsets, so a non-contiguous out would scramble values.
-    logger.debug("GEMS_ENFLAME RRELU_WITH_NOISE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 RRELU_WITH_NOISE_BACKWARD")
     out = torch.empty(
         grad_output.shape, dtype=grad_output.dtype, device=grad_output.device
     )

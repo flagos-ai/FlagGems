@@ -40,9 +40,13 @@ build instead of the full binder + specialization + grid canonicalization
 sequence.  Unaligned pointers and unknown keys fall back to ``kernel[grid]``.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # pragma: no cover - availability probe
     from triton.runtime import driver as _triton_driver
@@ -501,6 +505,7 @@ def _as_tensor_list(obj):
 
 
 def foreach_sqrt_(*args, **kwargs):
+    logger.debug("GEMS_ASCEND FOREACH_SQRT_")
     if "self" in kwargs:
         seq = kwargs.pop("self")
         tensors = _as_tensor_list(seq) + list(args)

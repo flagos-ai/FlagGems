@@ -12,108 +12,90 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NV baseline for ``nonzero_static``.
+"""NVIDIA baseline for nonzero_static (torch native).
 
-Native: ``torch.nonzero_static``
-
-Grid: 9 collection point(s) over 2 dtype(s), taken from the shapes and inputs
-this operator's benchmark uses (shape, nnz_ratio, size, fill_value).
+Self-contained module; depends only on torch. ``native()`` returns
+``torch.nonzero_static``; when the installed torch lacks it, the module raises
+instead of collecting a baseline from a torch composition. Shapes, dtypes,
+sparsity ratios and ``size``/``fill_value`` are copied from
+``benchmark/test_nonzero_static.py``.
 """
 
-import _common
 import torch
 
 OP_NAME = "nonzero_static"
 DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
-ATEN_NAME = "nonzero_static"
 
-NATIVE_UNAVAILABLE_REASON = None
-
-# One entry per collection point: the arguments of a single benchmark case.
-# "T" is a tensor of the case dtype, "T:<dtype>" one pinned to another dtype,
-# and "T!<kind>" one whose values are constrained (see _common.make_tensor).
-# Taken from this operator's own FlagGems benchmark, so a collected record
-# matches the case `--base-data` compares it against.
-GRID = [
-    {
-        "args": [["T", [1024]]],
-        "kwargs": {"size": 128, "fill_value": -1},
-        "key": [1024],
-    },
-    {
-        "args": [["T", [16384]]],
-        "kwargs": {"size": 128, "fill_value": -1},
-        "key": [16384],
-    },
-    {
-        "args": [["T", [262144]]],
-        "kwargs": {"size": 1024, "fill_value": -1},
-        "key": [262144],
-    },
-    {
-        "args": [["T", [1048576]]],
-        "kwargs": {"size": 1024, "fill_value": -1},
-        "key": [1048576],
-    },
-    {
-        "args": [["T", [32, 1024]]],
-        "kwargs": {"size": 1024, "fill_value": -1},
-        "key": [32, 1024],
-    },
-    {
-        "args": [["T", [128, 4096]]],
-        "kwargs": {"size": 4096, "fill_value": -1},
-        "key": [128, 4096],
-    },
-    {
-        "args": [["T", [1024, 4096]]],
-        "kwargs": {"size": 1024, "fill_value": -1},
-        "key": [1024, 4096],
-    },
-    {
-        "args": [["T", [16, 64, 64]]],
-        "kwargs": {"size": 1024, "fill_value": -1},
-        "key": [16, 64, 64],
-    },
-    {
-        "args": [["T", [32, 128, 128]]],
-        "kwargs": {"size": 4096, "fill_value": -1},
-        "key": [32, 128, 128],
-    },
+# benchmark/test_nonzero_static.py::BENCH_CASES
+_CASES = [
+    ((1024,), 0.0, 128, -1),
+    ((1024,), 0.1, 128, -1),
+    ((16384,), 0.001, 128, -1),
+    ((16384,), 0.1, 1024, -1),
+    ((262144,), 0.001, 1024, -1),
+    ((262144,), 0.1, 4096, -1),
+    ((1048576,), 0.001, 1024, -1),
+    ((1048576,), 0.1, 4096, -1),
+    ((32, 1024), 0.1, 1024, -1),
+    ((128, 4096), 0.01, 4096, -1),
+    ((1024, 4096), 0.001, 1024, -1),
+    ((1024, 4096), 0.1, 4096, -1),
+    ((16, 64, 64), 0.1, 1024, -1),
+    ((32, 128, 128), 0.01, 4096, -1),
 ]
 
 
 def native():
-    """Resolve the NV native callable, or None when this build lacks it.
-
-    The benchmark times ``torch.nonzero_static``, whose signature differs from the raw ATen
-    overload (it wraps extra flags or a packed return). The grid holds that
-    call's arguments, so the baseline has to time the same entry point.
-    """
-    global NATIVE_UNAVAILABLE_REASON
-    op, reason = _common.resolve_path("torch.nonzero_static")
-    NATIVE_UNAVAILABLE_REASON = reason
-    return op
+    # Older torch builds (e.g. CUDA <= 11.4 era) may not ship this ATen op.
+    return getattr(torch, "nonzero_static", None)
 
 
 def grid():
-    return list(GRID)
+    return [
+        {
+            "shape": shape,
+            "nnz_ratio": nnz_ratio,
+            "size": size,
+            "fill_value": fill_value,
+        }
+        for shape, nnz_ratio, size, fill_value in _CASES
+    ]
 
 
 def build_inputs(binding, dtype, device):
-    args = tuple(_common.build_value(v, dtype, device) for v in binding["args"])
-    kwargs = {
-        key: _common.build_value(value, dtype, device)
-        for key, value in binding["kwargs"].items()
+    # Mirrors benchmark/test_nonzero_static.py::_make_input.
+    torch.manual_seed(0)
+    shape = binding["shape"]
+    mask = torch.rand(shape, device=device) < binding["nnz_ratio"]
+    x = torch.zeros(shape, device=device, dtype=dtype)
+    x[mask] = 1.0
+    return (x,), {
+        "size": binding["size"],
+        "fill_value": binding["fill_value"],
     }
-    return args, kwargs
 
 
 def key_shape(binding):
-    return binding["key"]
+    # Cases sharing a shape are told apart by sparsity and `size`; fill_value
+    # is constant (-1) across _CASES and needs no suffix.
+    shape = "x".join(str(dim) for dim in binding["shape"])
+    return f"{shape}_nnz{binding['nnz_ratio']}_size{binding['size']}"
 
 
 def config(binding, dtype):
-    args, kwargs = build_inputs(binding, dtype, "meta")
-    return _common.config_from_call(args, kwargs)
+    shape = list(binding["shape"])
+    return {
+        "inputs": {
+            "input": {"shape": shape, "dtype": str(dtype)},
+            "size": {"scalar": binding["size"]},
+            "fill_value": {"scalar": binding["fill_value"]},
+        },
+        "outputs": {
+            "out": {"shape": [binding["size"], len(shape)], "dtype": "torch.int64"},
+        },
+        "dims": {
+            "nnz_ratio": binding["nnz_ratio"],
+            "size": binding["size"],
+        },
+    }

@@ -277,7 +277,7 @@ def isin(
     assume_unique: bool = False,
     invert: bool = False,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ISIN")
+    logger.debug("GEMS_ENFLAME_GCU300 ISIN")
     if not torch.is_tensor(in0):
         assert torch.is_tensor(in1)
         in0 = torch.tensor(in0, device=in1.device)

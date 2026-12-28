@@ -6,12 +6,23 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import get_device_properties, libentry
 from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
 _ASCEND_MAX_GRID_BLOCKS = 40
+
+
+def _physical_cores():
+    # Grid size for the batched LU launch: one program per physical core,
+    # read from the device instead of assuming one fixed number for every
+    # 910B/910C member. The kernel walks the remaining tiles itself, so a
+    # single launch covers any batch size while the grid stays at the core
+    # count.
+    props = get_device_properties()
+    cores = getattr(props, "multi_processor_count", None) if props is not None else None
+    return cores or _ASCEND_MAX_GRID_BLOCKS
 
 
 @triton.jit
@@ -92,6 +103,86 @@ def _det_blocked_kernel(
     tl.store(out + pid, det)
 
 
+@triton.jit
+def _det_batch_kernel(A, out, n_batch, n_iter, N: tl.constexpr, BM: tl.constexpr):
+    # Persistent grid: the host launches one program per physical core and
+    # each program walks the batch a tile of BM matrices at a time, striding
+    # by grid_size * BM. A single launch therefore covers any batch size and
+    # the grid never grows past the core count. LU with partial pivoting runs
+    # on a (BM, N, N) tile; the batch axis is what fills Ascend's vectors,
+    # since a per-matrix program leaves most lanes idle on small N (a 4x4
+    # tile is 16 lanes). Masks are built from float index tiles on purpose:
+    # a tl.where driven by an *integer* comparison compiles to a path ~10x
+    # slower here (measured 68.9us vs 11.0us per 16 iterations of the same
+    # loop).
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0) * BM
+    r = tl.arange(0, N)
+    c = tl.arange(0, N)
+    rf = r.to(tl.float32)
+    cf = c.to(tl.float32)
+    cidx = cf[None, None, :] + rf[None, :, None] * 0.0
+    ridx = rf[None, :, None] + cf[None, None, :] * 0.0
+
+    for m0 in range(pid * BM, n_batch, stride):
+        mats = m0 + tl.arange(0, BM)
+        bmask = mats < n_batch
+        offs = mats[:, None, None] * (N * N) + r[None, :, None] * N + c[None, None, :]
+        work = tl.load(A + offs, mask=bmask[:, None, None], other=0.0)
+        parity = tl.zeros((BM,), dtype=tl.int32)
+
+        for k in range(n_iter):
+            kf = k.to(tl.float32)
+            cm = cidx == kf
+            col = tl.sum(work * cm.to(tl.float32), axis=2)  # (BM, N)
+            abs_col = tl.abs(col)
+            abs_col = tl.where(rf[None, :] >= kf, abs_col, -1.0)
+            pval = tl.max(abs_col, axis=1)  # (BM,)
+            prow = tl.max(tl.where(abs_col == pval[:, None], rf[None, :], -1.0), axis=1)
+            # The int round-trip is not dead code: without it BiShengHIR picks
+            # a different tiling for the 4x4 shapes (3x slower, and BM=64
+            # fails to lower with a UB overflow).
+            pf = prow.to(tl.int32).to(tl.float32)
+
+            rk = ridx == kf
+            rkf = rk.to(tl.float32)
+            row_k = tl.sum(work * rkf, axis=1)  # (BM, N)
+            pm = ridx == pf[:, None, None]
+            pmf = pm.to(tl.float32)
+            row_p = tl.sum(work * pmf, axis=1)  # (BM, N)
+            work = work + (row_p[:, None, :] - work) * rkf
+            work = work + (row_k[:, None, :] - work) * pmf
+            parity = tl.where(prow != kf, parity + 1, parity)
+
+            # multipliers and the pivot must come from the post-swap column
+            col = tl.sum(work * cm.to(tl.float32), axis=2)
+            pivot = tl.sum(col * (rf[None, :] == kf).to(tl.float32), axis=1)
+            safe = tl.where(pivot == 0.0, 1.0, pivot)
+            mult = (col / safe[:, None]) * (rf[None, :] > kf).to(tl.float32)
+            cmk = cm & (ridx > kf)
+            work = work + (mult[:, :, None] - work) * cmk.to(tl.float32)
+
+            umask = (ridx > kf) & (cidx > kf)
+            work = work - mult[:, :, None] * row_p[:, None, :] * umask.to(tl.float32)
+
+        diag = tl.sum(work * (ridx == cidx).to(tl.float32), axis=2)
+        det = tl.reduce(diag, 1, combine_fn=_reduce_mul)
+        det = tl.where(parity % 2 == 0, det, -det)
+        tl.store(out + mats, det, mask=bmask)
+
+
+def _batch_block(n, batch_count, num_cores):
+    # Measured optima on the benchmark shapes: 1-8K lanes per program is enough
+    # to fill the vector units, and the largest tile that still lowers is 8K
+    # lanes for N <= 32 (N=64 only affords 4K). Matrices per program are also
+    # capped at 32; wider tiles hit BiShengHIR UB overflows on some shapes.
+    # `num_cores` is the wave target: one tile per program per walk step.
+    lanes = 8192 if n <= 32 else 4096
+    by_lanes = max(1, lanes // (n * n))
+    by_batch = triton.next_power_of_2(max(1, batch_count // num_cores))
+    return min(by_lanes, by_batch, 32)
+
+
 def linalg_det(A):
     logger.debug("GEMS_ASCEND LINALG_DET")
     return _linalg_det_impl(A)
@@ -149,9 +240,26 @@ def _linalg_det_impl(A):
     A_work = A.clone(memory_format=torch.contiguous_format).reshape(batch_count, n, n)
     out = torch.empty(batch_count, dtype=A.dtype, device=A.device)
 
+    is_pow2 = n & (n - 1) == 0
     with torch_device_fn.device(A.device):
-        for b_start in range(0, batch_count, _ASCEND_MAX_GRID_BLOCKS):
-            chunk = min(_ASCEND_MAX_GRID_BLOCKS, batch_count - b_start)
-            _det_blocked_kernel[(chunk,)](A_work[b_start:], out[b_start:], n, BLOCK=64)
+        if 1 < n <= 64 and is_pow2:
+            num_cores = _physical_cores()
+            block = _batch_block(n, batch_count, num_cores)
+            _det_batch_kernel[(num_cores,)](
+                A_work,
+                out,
+                batch_count,
+                n,
+                N=n,
+                BM=block,
+                num_warps=8,
+                num_stages=1,
+            )
+        else:
+            for b_start in range(0, batch_count, _ASCEND_MAX_GRID_BLOCKS):
+                chunk = min(_ASCEND_MAX_GRID_BLOCKS, batch_count - b_start)
+                _det_blocked_kernel[(chunk,)](
+                    A_work[b_start:], out[b_start:], n, BLOCK=64
+                )
 
     return out.reshape(batch_shape)

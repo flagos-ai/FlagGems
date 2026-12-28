@@ -18,8 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.dot import dot
-from flag_gems.ops.dot_backward import DotFunction
 
 from . import accuracy_utils as utils
 
@@ -62,7 +60,7 @@ def test_dot_backward(n, dtype):
 
     res_x = x.clone().requires_grad_(True)
     res_y = y.clone().requires_grad_(True)
-    res_out = DotFunction.apply(res_x, res_y)
+    res_out = flag_gems.DotFunction.apply(res_x, res_y)
     assert res_out.grad_fn is not None
     assert "DotFunction" in type(res_out.grad_fn).__name__
     res_grad_x, res_grad_y = torch.autograd.grad(res_out, (res_x, res_y), grad)
@@ -114,6 +112,38 @@ def test_dot_backward_non_contiguous(dtype):
 
 
 @pytest.mark.dot_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin large-vector bf16 scalar-gradient path",
+)
+def test_dot_backward_large_bf16_scalar_in_place_update():
+    """Large bf16 scalar grads must observe in-place updates of the upstream."""
+    n = 1 << 20
+    x = torch.ones(n, dtype=torch.bfloat16, device=flag_gems.device)
+    y = torch.ones(n, dtype=torch.bfloat16, device=flag_gems.device)
+    g = torch.ones((), dtype=torch.bfloat16, device=flag_gems.device)
+
+    grad_x, grad_y = flag_gems.dot_backward(g, x, y)
+    for actual in (grad_x, grad_y):
+        utils.gems_assert_equal(actual, utils.to_reference(torch.ones_like(x)))
+
+    alias = torch.empty_like(g).set_(g.untyped_storage(), 0, (), ())
+    alias.fill_(2)
+    for actual in flag_gems.dot_backward(g, x, y):
+        utils.gems_assert_equal(actual, utils.to_reference(torch.full_like(x, 2)))
+
+    g.zero_()
+    flag_gems.dot_backward(g, x, y)
+    version = g._version
+    alias.copy_(torch.tensor(-0.0, dtype=g.dtype))
+    assert torch.signbit(g.cpu())
+    assert g._version == version
+    for actual in flag_gems.dot_backward(g, x, y):
+        utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(x)))
+        assert torch.signbit(actual.cpu()).all()
+
+
+@pytest.mark.dot_backward
 def test_dot_backward_use_gems_entry():
     """Dispatch path: ``torch.dot`` under ``only_enable`` runs the FlagGems
     forward, and pairing it with ``DotFunction`` drives the Triton backward.
@@ -138,7 +168,7 @@ def test_dot_backward_use_gems_entry():
     # scopes the registration to this test, matching the teardown the
     # flag_gems.use_gems() context manager would otherwise need.
     expected_fwd = torch.dot(x, y)
-    gems_fwd = dot(x, y)
+    gems_fwd = flag_gems.dot(x, y)
 
     lib = torch.library.Library("aten", "IMPL")
     try:
@@ -162,7 +192,7 @@ def test_dot_backward_use_gems_entry():
 
     res_x = x.clone().requires_grad_(True)
     res_y = y.clone().requires_grad_(True)
-    res_out = DotFunction.apply(res_x, res_y)
+    res_out = flag_gems.DotFunction.apply(res_x, res_y)
     res_grad_x, res_grad_y = torch.autograd.grad(res_out, (res_x, res_y), grad)
 
     # Mirror the reference side onto the same device as the result. Under

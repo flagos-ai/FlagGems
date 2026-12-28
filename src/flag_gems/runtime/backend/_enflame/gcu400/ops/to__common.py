@@ -188,6 +188,58 @@ def _allocate_preserve_format(x: torch.Tensor, empty_kwargs: dict) -> torch.Tens
     return torch.empty_like(x, memory_format=torch.preserve_format, **empty_kwargs)
 
 
+def to_copy_backward(grad_output: torch.Tensor, input_dtype: torch.dtype):
+    """Cast ``grad_output`` back to the dtype of the original ``_to_copy`` input."""
+    logger.debug("GEMS_ENFLAME_GCU400 TO_COPY_BACKWARD")
+    if not grad_output.is_floating_point():
+        raise TypeError("to_copy_backward: grad_output must be floating point")
+    if not input_dtype.is_floating_point:
+        raise TypeError("to_copy_backward: input_dtype must be floating point")
+
+    # ATen's backward uses to(copy=False), so a matching dtype reuses the gradient.
+    if grad_output.dtype == input_dtype:
+        return grad_output
+
+    grad_output = grad_output.resolve_neg().contiguous()
+    grad_input = torch.empty_like(
+        grad_output,
+        dtype=input_dtype,
+        memory_format=torch.contiguous_format,
+    )
+    if grad_input.numel() == 0:
+        return grad_input
+    if _flat_cast(grad_output, grad_input):
+        return grad_input
+    return _to_copy_func(grad_output, out0=grad_input)
+
+
+def _to_copy_same_device(x, target_dtype, target_device, target_memory_format):
+    logger.debug("GEMS_ENFLAME_GCU400 TO_COPY")
+    empty_kwargs = {"dtype": target_dtype, "device": target_device}
+
+    if target_memory_format is torch.preserve_format:
+        out = _allocate_preserve_format(x, empty_kwargs)
+    else:
+        out = torch.empty_like(x, memory_format=target_memory_format, **empty_kwargs)
+
+    if _flat_cast(x, out):
+        return out
+    return _to_copy_func(x, out0=out)
+
+
+class ToCopyFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, target_dtype, target_device, target_memory_format):
+        ctx.input_dtype = x.dtype
+        return _to_copy_same_device(
+            x, target_dtype, target_device, target_memory_format
+        )
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return to_copy_backward(grad_output, ctx.input_dtype), None, None, None
+
+
 # func: _to_copy(Tensor self, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None,
 #   bool? pin_memory=None, bool non_blocking=False, MemoryFormat? memory_format=None) -> Tensor
 def to_copy(
@@ -278,14 +330,8 @@ def to_copy(
             memory_format=target_memory_format,
         )
 
-    logger.debug("GEMS_ENFLAME TO_COPY")
-    empty_kwargs = {"dtype": target_dtype, "device": target_device}
-
-    if target_memory_format is torch.preserve_format:
-        out = _allocate_preserve_format(x, empty_kwargs)
-    else:
-        out = torch.empty_like(x, memory_format=target_memory_format, **empty_kwargs)
-
-    if _flat_cast(x, out):
-        return out
-    return _to_copy_func(x, out0=out)
+    if torch.is_grad_enabled() and x.requires_grad:
+        return ToCopyFunction.apply(
+            x, target_dtype, target_device, target_memory_format
+        )
+    return _to_copy_same_device(x, target_dtype, target_device, target_memory_format)

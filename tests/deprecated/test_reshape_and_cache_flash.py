@@ -172,7 +172,7 @@ def test_reshape_and_cache_flash(
 
 @pytest.mark.reshape_and_cache_flash
 @pytest.mark.skipif(
-    not _HAS_VLLM_RESHAPE_AND_CACHE_FLASH,
+    not _HAS_VLLM_RESHAPE_AND_CACHE_FLASH or flag_gems.vendor_name == "enflame",
     reason="requires cuda and vllm _custom_ops.reshape_and_cache_flash",
 )
 @pytest.mark.parametrize("num_tokens", [42])

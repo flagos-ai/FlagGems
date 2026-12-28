@@ -1,3 +1,4 @@
+import logging
 import math
 from typing import List, Tuple, Union
 
@@ -7,6 +8,9 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.memory_overlap import assert_no_overlap
+
+logger = logging.getLogger(__name__)
 
 _ASCEND_MAX_CORE_DIM = 65535
 
@@ -153,6 +157,28 @@ def cat(
     ],
     dim: int = 0,
 ):
+    logger.debug("GEMS_ASCEND CAT")
+    from flag_gems.ops.cat import _needs_graph_op
+    from flag_gems.ops.cat import cat as _generic_cat
+
+    if _needs_graph_op(tuple(A)):
+        return _generic_cat(A, dim)
+    # The raw Triton copy has no autograd history. Reuse the shared CatFunction
+    # for gradient-tracked inputs and keep the tuned copy path for inference.
+    grad_enabled = torch.is_grad_enabled()
+    if any(
+        (grad_enabled and t.requires_grad)
+        or t.ndim == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        return _generic_cat(A, dim)
+    return _cat_impl(A, dim)
+
+
+def _cat_impl(A, dim):
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if len(A) == 0:
@@ -182,6 +208,32 @@ def cat_out(
     *,
     out: torch.Tensor,
 ):
+    from flag_gems.ops.cat import _needs_graph_op
+
+    if (
+        _needs_graph_op(list(A), out)
+        or not out.is_contiguous()
+        or any(
+            t.ndim == 0
+            or not t.is_contiguous()
+            or t.numel() > 2**31 - 1
+            or t.device != out.device
+            or t.dtype != out.dtype
+            or t.dtype != A[0].dtype
+            for t in A
+        )
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    if any(t.shape != torch.Size([0]) for t in A):
+        output_numel = sum(t.numel() for t in A)
+        for tensor in A:
+            assert_no_overlap(out, tensor)
+            if output_numel != out.numel():
+                assert_no_overlap(out, tensor, destination_numel=output_numel)
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if not torch.can_cast(dtype, out.dtype):
