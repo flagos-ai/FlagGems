@@ -14,6 +14,8 @@
 
 import logging
 
+import torch
+
 from .batch_norm import batch_norm_backward
 
 logger = logging.getLogger(__name__)
@@ -39,13 +41,12 @@ def cudnn_batch_norm_backward(
 
     cuDNN accumulates and returns the weight/bias gradients in the parameter
     dtype, while the shared Kunlunxin ``batch_norm_backward`` operates in the
-    input element dtype (it allocates dw/db with that dtype and selects a
-    precompiled tle.raw payload typed to it).  For mixed-precision calls (half
-    input, float32 parameters) the reduction is therefore evaluated in the
-    parameter dtype and the input gradient is cast back; this preserves the
-    float32 parameter-gradient contract and keeps every raw-payload pointer
-    consistently typed.  Keeping the adaptation local leaves the
-    ``native_batch_norm_backward`` contract unchanged.
+    input element dtype and selects fast paths typed to it.  For half and
+    bfloat16 operands the reduction is therefore evaluated in float32 (and in
+    float64 for float64 operands), and the input and parameter gradients are
+    cast back to their owning dtypes.  This preserves the parameter-gradient
+    dtype contract and avoids the input-dtype fast paths that mishandle
+    mixed-precision or low-precision operands.
     """
     logger.debug("GEMS_KUNLUNXIN CUDNN_BATCH_NORM_BACKWARD")
     if save_mean is None or save_var is None:
@@ -56,20 +57,35 @@ def cudnn_batch_norm_backward(
         raise ValueError("cudnn_batch_norm_backward requires an affine weight tensor")
 
     param_dtype = weight.dtype
-    backward_input = input
-    backward_grad_output = grad_output
-    if input.dtype != param_dtype:
-        backward_input = input.to(param_dtype)
-        backward_grad_output = grad_output.to(param_dtype)
+    if input.dtype == torch.float64 or param_dtype == torch.float64:
+        compute_dtype = torch.float64
+    else:
+        compute_dtype = torch.float32
+
+    backward_input = input if input.dtype == compute_dtype else input.to(compute_dtype)
+    backward_grad_output = (
+        grad_output
+        if grad_output.dtype == compute_dtype
+        else grad_output.to(compute_dtype)
+    )
+    backward_weight = (
+        weight if weight.dtype == compute_dtype else weight.to(compute_dtype)
+    )
+    backward_save_mean = (
+        save_mean if save_mean.dtype == compute_dtype else save_mean.to(compute_dtype)
+    )
+    backward_save_var = (
+        save_var if save_var.dtype == compute_dtype else save_var.to(compute_dtype)
+    )
 
     input_grad, weight_grad, bias_grad = batch_norm_backward(
         backward_grad_output,
         backward_input,
-        weight,
+        backward_weight,
         running_mean,
         running_var,
-        save_mean,
-        save_var,
+        backward_save_mean,
+        backward_save_var,
         train=True,
         eps=epsilon,
         output_mask=(True, True, True),
