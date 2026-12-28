@@ -101,6 +101,7 @@ def _fast_params(A, B, alpha, inplace):
         isinstance(A, torch.Tensor)
         and isinstance(B, torch.Tensor)
         and isinstance(alpha, (int, float))
+        and not isinstance(alpha, bool)
         and A.dtype in _FAST_DTYPES
         and A.dtype == B.dtype
         and A.shape == B.shape

@@ -43,6 +43,15 @@ def test_rsub_tensor(shape, dtype):
 
 
 @pytest.mark.rsub
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_rsub_wide_integer():
+    x = torch.tensor([-(2**42) + 3, -1, 0, 2**37 + 5])
+    y = torch.tensor([7, -5, 3, -9])
+    actual = flag_gems.rsub_tensor(x.to(flag_gems.device), y.to(flag_gems.device))
+    gems_assert_equal(actual, torch.rsub(x, y))
+
+
+@pytest.mark.rsub
 @pytest.mark.rsub_scalar
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)

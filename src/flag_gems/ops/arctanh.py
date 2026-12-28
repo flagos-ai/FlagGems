@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +92,9 @@ def _arctanh_kernel(
             xf = x.to(tl.float32)
         else:
             xf = x
-        u = tl.fdiv(1.0 + xf, 1.0 - xf, ieee_rounding=False)
-        y = 0.5 * tl.log(u)
+        # libdevice atanhf preserves the sign at ±0.0 exactly as ATen
+        # does; the 0.5*log((1+x)/(1-x)) form returns +0.0 for x = -0.0.
+        y = tl_extra_shim.atanh(xf)
         if EVEN:
             tl.store(out_ptr + offs, y.to(out_ptr.dtype.element_ty))
         else:
@@ -124,9 +126,14 @@ def _arctanh_strided_kernel(
         src = i1 * s1 + i2 * s2 + i3 * s3 + i4 * s4
         x = tl.load(x_ptr + src, mask=mask, other=0.0)
         xf = x.to(tl.float32)
-        u = tl.fdiv(1.0 + xf, 1.0 - xf, ieee_rounding=False)
-        y = 0.5 * tl.log(u)
-        tl.store(out_ptr + src, y.to(out_ptr.dtype.element_ty), mask=mask)
+        # libdevice atanhf preserves the sign at ±0.0 exactly as ATen
+        # does; the 0.5*log((1+x)/(1-x)) form returns +0.0 for x = -0.0.
+        y = tl_extra_shim.atanh(xf)
+        # Store at the flat output index, not at `src`: for a broadcast
+        # (stride-0) input the input offset repeats while the output
+        # location must advance with `offs`, or every element after the
+        # first reads and writes the same slot.
+        tl.store(out_ptr + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
         base += step
 
 
@@ -200,7 +207,14 @@ def _plan(key, build):
 
 
 def _collapse_layout(shape, strides):
-    """Merge adjacent dims that are already contiguous in memory."""
+    """Merge adjacent dims that are already contiguous in memory.
+
+    Two dims (a, sa), (b, sb) merge into (a*b, sb) when sb * b == sa: the
+    inner block is dense, so the merged dim walks with the inner stride.
+    For a (20, 320, 15) tensor sliced [::2] (strides 9600/15/1), the
+    (320, 15) pair merges to (4800, stride 1) — keeping the outer stride
+    (15) would enumerate elements in the wrong order and read garbage.
+    """
     dims, sts = [], []
     for size, stride in zip(shape, strides):
         if size == 1:
