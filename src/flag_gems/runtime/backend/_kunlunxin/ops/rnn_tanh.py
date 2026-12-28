@@ -149,6 +149,7 @@ def _bias_kernel(
     b_ptr,
     n_elements,
     H: tl.constexpr,
+    st_bih,
     ACC_DTYPE: tl.constexpr,
     ROUND_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -157,7 +158,7 @@ def _bias_kernel(
     mask = offsets < n_elements
     o = offsets % H
     v = tl.load(buf_ptr + offsets, mask=mask, other=0.0).to(ACC_DTYPE)
-    bias = tl.load(b_ptr + o, mask=mask, other=0.0).to(ACC_DTYPE)
+    bias = tl.load(b_ptr + o * st_bih, mask=mask, other=0.0).to(ACC_DTYPE)
     v = _round(v + bias, ROUND_DTYPE, ACC_DTYPE)
     tl.store(buf_ptr + offsets, v.to(buf_ptr.dtype.element_ty), mask=mask)
 
@@ -258,6 +259,7 @@ def _proj_vec_kernel(
     BLOCK_HC: tl.constexpr,
     BLOCK_KK: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    NCHK: tl.constexpr,
     PAD_HC: tl.constexpr,
     PAD_K: tl.constexpr,
 ):
@@ -280,6 +282,23 @@ def _proj_vec_kernel(
         n = tn % N
         xv = _ld1(x_ptr + t * st_xt + n * st_xn + k_off * st_xi, k_mask, PAD_K)
         acc = tl.sum(wv * xv[None, :], axis=1)
+        # Accumulate the remaining input-feature chunks in fp32, matching the
+        # recurrence's NCHK loop; the store rounds through the input dtype once.
+        for j in tl.static_range(1, NCHK):
+            kj = j * BLOCK_KK + tl.arange(0, BLOCK_KK)
+            kj_mask = kj < tl.full([BLOCK_KK], I, tl.int32)
+            kj_safe = tl.where(kj_mask, kj, 0)
+            xj = _ld1(
+                x_ptr + t * st_xt + n * st_xn + kj_safe * st_xi,
+                kj_mask,
+                PAD_K,
+            )
+            wj = _ld2(
+                w_ih_ptr + o_off[:, None] * st_wh + kj_safe[None, :] * st_wi,
+                o_mask[:, None] & kj_mask[None, :],
+                PAD_HC or PAD_K,
+            )
+            acc += tl.sum(wj * xj[None, :], axis=1)
         _st1(pre_ptr + tn * H + o_off, acc, o_mask, PAD_HC)
 
 
@@ -380,6 +399,7 @@ def _launch_projection(x, x_strides, input_size, hidden_size, w_ih, b_ih, pre, T
         BLOCK_HC=phc,
         BLOCK_KK=pkk,
         BLOCK_R=1,
+        NCHK=pnchk,
         PAD_HC=ppad_hc,
         PAD_K=ppad_k,
         num_warps=4,
@@ -391,6 +411,7 @@ def _launch_projection(x, x_strides, input_size, hidden_size, w_ih, b_ih, pre, T
             b_ih,
             n_elements,
             H=hidden_size,
+            st_bih=b_ih.stride(0),
             ACC_DTYPE=_ACC_DTYPE[dtype],
             ROUND_DTYPE=_ROUND_DTYPE[dtype],
             BLOCK=_ACT_BLOCK,
