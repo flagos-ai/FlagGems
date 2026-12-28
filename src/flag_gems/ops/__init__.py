@@ -490,6 +490,9 @@ from flag_gems.ops._thnn_fused_gru_cell import (
 )
 from flag_gems.ops._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
 from flag_gems.ops._thnn_fused_lstm_cell_backward import _thnn_fused_lstm_cell_backward
+from flag_gems.ops._thnn_fused_lstm_cell_backward import (
+    _thnn_fused_lstm_cell_backward as thnn_fused_lstm_cell_backward,
+)
 from flag_gems.ops._thnn_fused_lstm_cell_backward_impl import (
     _thnn_fused_lstm_cell_backward_impl,
 )
@@ -3906,6 +3909,7 @@ __all__ = [
     "tensordot",
     "tensordot_out",
     "thnn_conv2d",
+    "thnn_fused_lstm_cell_backward",
     "thnn_fused_lstm_cell_backward_impl",
     "threshold",
     "threshold_",
