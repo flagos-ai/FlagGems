@@ -25,7 +25,6 @@ from flag_gems.ops.le import le as _generic_le
 from flag_gems.ops.le_ import le_ as _generic_le_
 from flag_gems.runtime import device
 
-from ..utils.compare_fp64 import compare_fp64
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -60,8 +59,6 @@ def le(A, B):
     # Mixed operands need ATen's common dtype, including weak 0-D tensors.
     if A.dtype != B.dtype:
         return _generic_le(A, B)
-    if A.dtype == torch.float64:
-        return compare_fp64(A, B, "le")
     # Native fused-compare fast path (mirrors less_equal.py, identical x <= y
     # semantics). Contiguous same-shape float tensor-tensor compares write the
     # bool result directly -- no fp32 buffer, no _copy_from -- via wide tiled

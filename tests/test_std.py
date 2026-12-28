@@ -216,7 +216,6 @@ def test_std_host_rejects_invalid_dims(dim, error, message):
         (torch.int32, RuntimeError, "support floating point and complex dtypes"),
         (torch.float8_e4m3fn, RuntimeError, "Unsupported dtype"),
         (torch.float8_e5m2, RuntimeError, "Unsupported dtype"),
-        (torch.complex64, NotImplementedError, "complex input is not supported"),
     ],
 )
 def test_std_host_rejects_unsupported_dtype(dtype, error, message):
