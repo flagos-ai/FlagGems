@@ -64,8 +64,13 @@ def test_argmax(shape, dim, keepdim, dtype):
     else:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp)
-
+    # Native torch_npu argmax returns shape [1] for a global reduction
+    # with keepdim=True. The CPU reference retains every reduced axis.
+    ref_inp = (
+        inp.cpu()
+        if flag_gems.vendor_name == "ascend" and dim is None and keepdim
+        else utils.to_reference(inp)
+    )
     ref_out = torch.argmax(ref_inp, dim=dim, keepdim=keepdim)
     res_out = flag_gems.argmax(inp, dim=dim, keepdim=keepdim)
 
