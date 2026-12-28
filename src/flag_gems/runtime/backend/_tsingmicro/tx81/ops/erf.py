@@ -32,8 +32,3 @@ def erf_func(x):
 def erf(x):
     logger.debug("GEMS_TSINGMICRO_TX81 ERF")
     return erf_func(x)
-
-
-def erf_(x):
-    logger.debug("GEMS_TSINGMICRO_TX81 ERF_")
-    return erf_func(x, out0=x)

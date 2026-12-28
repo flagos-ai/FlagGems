@@ -68,8 +68,3 @@ def bitwise_or_scalar_(A, B):
     if isinstance(B, torch.Tensor) and B.dtype == torch.int64:
         B = B.to(torch.int32)
     return bitwise_or_func_scalar(A, B, out0=A)
-
-
-def bitwise_or_scalar_tensor(A, B):
-    logger.debug("GEMS_ENFLAME_GCU300 BITWISE_OR_SCALAR_TENSOR")
-    return bitwise_or_func_scalar(B, A)

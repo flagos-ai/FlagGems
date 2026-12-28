@@ -38,9 +38,3 @@ def relu(self):
     logger.debug("GEMS_TSINGMICRO_TX81 RELU")
     output = relu_forward(self)
     return output
-
-
-def relu_(A):
-    logger.debug("GEMS_TSINGMICRO_TX81 RELU_")
-    out = relu_forward(A, out0=A)
-    return out

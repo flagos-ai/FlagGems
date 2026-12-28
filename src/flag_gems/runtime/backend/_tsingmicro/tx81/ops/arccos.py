@@ -32,12 +32,6 @@ def arccos_kernel(x):
     return tl_extra_shim.acos(x.to(tl.float32))
 
 
-def arccos(x):
-    logger.debug("GEMS_TSINGMICRO_TX81 ARCCOS")
-    y = arccos_kernel(x)
-    return y
-
-
 def arccos_(x):
     logger.debug("GEMS_TSINGMICRO_TX81 ARCCOS_")
     arccos_kernel(x, out0=x)

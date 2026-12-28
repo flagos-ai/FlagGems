@@ -61,16 +61,6 @@ def xlogy_func(x, y):
 
 
 @pointwise_dynamic(
-    is_tensor=[True, False],
-    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
-    config=_OP_CODEGEN_CONFIG,
-)
-@triton.jit
-def xlogy_func_tensor_scalar(x, y):
-    return _xlogy_compute(x, y)
-
-
-@pointwise_dynamic(
     is_tensor=[False, True],
     promotion_methods=[(0, 1, "INT_TO_FLOAT")],
     config=_OP_CODEGEN_CONFIG,
@@ -83,23 +73,6 @@ def xlogy_func_scalar_tensor(x, y):
 def xlogy(self, other):
     logger.debug("GEMS_ASCEND XLOGY")
     return xlogy_func(self, other)
-
-
-def xlogy_out(self, other, out):
-    logger.debug("GEMS XLOGY_OUT")
-    xlogy_func(self, other, out0=out)
-    return out
-
-
-def xlogy_tensor_scalar(self, other):
-    logger.debug("GEMS XLOGY_TENSOR_SCALAR")
-    return xlogy_func_tensor_scalar(self, other)
-
-
-def xlogy_tensor_scalar_out(self, other, out):
-    logger.debug("GEMS XLOGY_TENSOR_SCALAR_OUT")
-    xlogy_func_tensor_scalar(self, other, out0=out)
-    return out
 
 
 def xlogy_scalar_tensor(self, other):

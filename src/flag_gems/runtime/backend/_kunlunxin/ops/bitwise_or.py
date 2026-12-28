@@ -85,11 +85,6 @@ def bitwise_or_tensor(A, B):
     return bitwise_or_func(A, B)
 
 
-def bitwise_or_tensor_(A, B):
-    logger.debug("GEMS_KUNLUNXIN BITWISE_OR_")
-    return bitwise_or_func(A, B, out0=A)
-
-
 @pointwise_dynamic(
     is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")], config=config_
 )

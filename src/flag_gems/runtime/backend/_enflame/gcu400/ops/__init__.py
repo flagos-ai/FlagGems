@@ -376,7 +376,6 @@ from .kron import kron
 from .layernorm import layer_norm, layer_norm_backward
 from .le import le, le_scalar
 from .leaky_relu import leaky_relu, leaky_relu_, leaky_relu_out
-from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
 from .less_equal import less_equal, less_equal_scalar
 from .lgamma_ import lgamma, lgamma_
 from .lgamma_ import lgamma_backward
@@ -1058,7 +1057,7 @@ from .adaptive_max_pool1d import adaptive_max_pool1d
 from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .addbmm import addbmm, addbmm_, addbmm_backward
-from .addcdiv import addcdiv, addcdiv_, addcdiv_out
+from .addcdiv import addcdiv
 from .addcdiv import addcdiv_backward
 from .addcmul__common import addcmul_
 from .addmm_ import addmm_
@@ -1273,7 +1272,6 @@ from .float_power_ import (
     float_power_scalar_tensor,
     float_power_scalar_tensor_out,
     float_power_tensor_scalar,
-    float_power_tensor_scalar_,
     float_power_tensor_scalar_out,
     float_power_tensor_tensor,
     float_power_tensor_tensor_,
@@ -1311,13 +1309,11 @@ from .hardshrink_backward import hardshrink_backward, hardshrink_backward_grad_i
 from .hardsigmoid_ import hardsigmoid_
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hardswish import hardswish, hardswish_out
-from .hardswish_backward import hardswish_backward
 from .hardtanh import hardtanh, hardtanh_out
 from .hardtanh_ import hardtanh_
 from .hardtanh_backward import hardtanh_backward
 from .has_same_storage_numel import _has_same_storage_numel as has_same_storage_numel
 from .hash_tensor import hash_tensor
-from .heaviside import heaviside
 from .heaviside_ import heaviside_
 from .hinge_embedding_loss import hinge_embedding_loss
 from .histogram import histogram_bin_ct, histogram_bins_tensor
@@ -1416,10 +1412,9 @@ from .log_ import log_
 from .log_normal import log_normal
 from .log_normal import log_normal_backward_
 from .log_normal_ import log_normal_
-from .log_sigmoid_backward import log_sigmoid_backward, log_sigmoid_backward_out
+from .log_sigmoid_backward import log_sigmoid_backward_out
 from .log_sigmoid_forward import log_sigmoid_forward
 from .logaddexp2 import logaddexp2, logaddexp2_out
-from .logaddexp2_backward import logaddexp2_backward
 from .logcumsumexp import logcumsumexp
 from .logdet import logdet
 from .logical_not__common import logical_not_
@@ -1596,7 +1591,6 @@ from .sgn import sgn_backward
 from .shape_as_tensor import shape_as_tensor
 from .sign import sign, sign_, sign_out
 from .sign import sign_backward
-from .signbit import signbit_out
 from .sinc import sinc, sinc_
 from .sinh import sinh
 from .slice_copy import slice_copy, slice_copy_out
@@ -1662,7 +1656,6 @@ from .special_gammainc import special_gammainc
 from .special_gammaincc import special_gammaincc
 from .special_gammaln import special_gammaln, special_gammaln_out
 from .special_hermite_polynomial_h import special_hermite_polynomial_h
-from .special_hermite_polynomial_he import special_hermite_polynomial_he
 from .special_i0 import special_i0, special_i0_out
 from .special_i1e import special_i1e, special_i1e_out
 from .special_legendre_polynomial_p import special_legendre_polynomial_p
@@ -1692,22 +1685,15 @@ from .special_scaled_modified_bessel_k1 import (
     special_scaled_modified_bessel_k1,
     special_scaled_modified_bessel_k1_out,
 )
-from .special_shifted_chebyshev_polynomial_t import (
-    special_shifted_chebyshev_polynomial_t,
-)
 from .special_shifted_chebyshev_polynomial_u import (
     special_shifted_chebyshev_polynomial_u,
     special_shifted_chebyshev_polynomial_u_,
-)
-from .special_shifted_chebyshev_polynomial_v import (
-    special_shifted_chebyshev_polynomial_v,
 )
 from .special_shifted_chebyshev_polynomial_w import (
     special_shifted_chebyshev_polynomial_w,
 )
 from .special_sinc import special_sinc
 from .special_softmax import special_softmax
-from .special_spherical_bessel_j0 import special_spherical_bessel_j0
 from .special_xlog1py import special_xlog1py
 from .special_zeta import (
     special_zeta,
@@ -2270,9 +2256,7 @@ __all__ = [
     "addbmm_",
     "addbmm_backward",
     "addcdiv",
-    "addcdiv_",
     "addcdiv_backward",
-    "addcdiv_out",
     "addcmul",
     "addcmul_",
     "addcmul_backward",
@@ -2688,7 +2672,6 @@ __all__ = [
     "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",
-    "float_power_tensor_scalar_",
     "float_power_tensor_scalar_out",
     "float_power_tensor_tensor",
     "float_power_tensor_tensor_",
@@ -2795,7 +2778,6 @@ __all__ = [
     "hardsigmoid_out",
     "hardswish",
     "hardswish_",
-    "hardswish_backward",
     "hardswish_out",
     "hardtanh",
     "hardtanh_",
@@ -2803,7 +2785,6 @@ __all__ = [
     "hardtanh_out",
     "has_same_storage_numel",
     "hash_tensor",
-    "heaviside",
     "heaviside_",
     "hinge_embedding_loss",
     "histc",
@@ -2902,10 +2883,6 @@ __all__ = [
     "leaky_relu_backward",
     "leaky_relu_backward_",
     "leaky_relu_out",
-    "lerp_scalar",
-    "lerp_scalar_",
-    "lerp_tensor",
-    "lerp_tensor_",
     "less_",
     "less_equal",
     "less_equal_",
@@ -3006,7 +2983,6 @@ __all__ = [
     "log_normal_",
     "log_normal_backward_",
     "log_sigmoid",
-    "log_sigmoid_backward",
     "log_sigmoid_backward_out",
     "log_sigmoid_forward",
     "log_softmax",
@@ -3015,7 +2991,6 @@ __all__ = [
     "log_softmax_out",
     "logaddexp",
     "logaddexp2",
-    "logaddexp2_backward",
     "logaddexp2_out",
     "logaddexp_backward",
     "logaddexp_out",
@@ -3500,7 +3475,6 @@ __all__ = [
     "special_gammaln",
     "special_gammaln_out",
     "special_hermite_polynomial_h",
-    "special_hermite_polynomial_he",
     "special_i0",
     "special_i0_out",
     "special_i0e",
@@ -3538,14 +3512,11 @@ __all__ = [
     "special_scaled_modified_bessel_k0_out",
     "special_scaled_modified_bessel_k1",
     "special_scaled_modified_bessel_k1_out",
-    "special_shifted_chebyshev_polynomial_t",
     "special_shifted_chebyshev_polynomial_u",
     "special_shifted_chebyshev_polynomial_u_",
-    "special_shifted_chebyshev_polynomial_v",
     "special_shifted_chebyshev_polynomial_w",
     "special_sinc",
     "special_softmax",
-    "special_spherical_bessel_j0",
     "special_xlog1py",
     "special_xlogy",
     "special_xlogy_",

@@ -220,9 +220,3 @@ def tanh_backward(grad_output, output):
         return _tanh_backward_fast(grad_output, output)
     in_grad = tanh_backward_kernel(output, grad_output)
     return in_grad
-
-
-def tanh_(A):
-    logger.debug("GEMS_KUNLUNXIN TANH_")
-    out = tanh_kernel(A, out0=A)
-    return out

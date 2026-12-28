@@ -41,17 +41,6 @@ def float_power_tensor_tensor_(A, exponent):
     return float_power_func(A, exponent, out0=A)
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def float_power_func_tensor_scalar(x, exponent):
-    return _pow(x.to(tl.float32), exponent.to(tl.float32))
-
-
-def float_power_tensor_scalar_(A, exponent):
-    logger.debug("GEMS_ENFLAME_GCU400 FLOAT_POWER_TENSOR_SCALAR_")
-    return float_power_func_tensor_scalar(A, exponent, out0=A)
-
-
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def float_power_tensor_tensor_func(x, exponent):

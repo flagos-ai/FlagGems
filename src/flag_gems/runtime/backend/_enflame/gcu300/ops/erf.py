@@ -32,8 +32,3 @@ def erf_func(x):
 def erf(x):
     logger.debug("GEMS_ENFLAME_GCU300 ERF")
     return erf_func(x)
-
-
-def erf_(x):
-    logger.debug("GEMS_ENFLAME_GCU300 ERF_")
-    return erf_func(x, out0=x)

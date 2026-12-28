@@ -19,17 +19,15 @@ __all__ = []
 if arch_version == 300:
     from .gcu300.concat_and_cache_mla import concat_and_cache_mla  # noqa: F401
     from .gcu300.cross_entropy_loss import cross_entropy_loss
-    from .gcu300.FLA import (  # noqa: F401
-        chunk_gated_delta_rule_fwd,
-        fused_recurrent_gated_delta_rule_fwd,
-    )
+    from .gcu300.FLA import chunk_gated_delta_rule_fwd  # noqa: F401
+    from .gcu300.FLA import fused_recurrent_gated_delta_rule_fwd
     from .gcu300.flash_mla import flash_mla
     from .gcu300.fused_add_rms_norm import fused_add_rms_norm
     from .gcu300.fused_deepseek_v4_qnorm_rope_kv_rope_insert import (  # noqa: F401
         fused_deepseek_v4_qnorm_rope_kv_rope_insert,
     )
-    from .gcu300.fused_moe import (  # noqa: F401
-        dispatch_fused_moe_kernel,
+    from .gcu300.fused_moe import dispatch_fused_moe_kernel  # noqa: F401
+    from .gcu300.fused_moe import (
         fused_experts_impl,
         inplace_fused_experts,
         invoke_fused_moe_triton_kernel,
@@ -44,13 +42,11 @@ if arch_version == 300:
     from .gcu300.mrope import mrope  # noqa: F401
     from .gcu300.per_token_group_quant_fp8 import per_token_group_quant_fp8
     from .gcu300.rotary_embedding import apply_rotary_pos_emb  # noqa: F401
-    from .gcu300.silu_and_mul import silu_and_mul
     from .gcu300.skip_layernorm import skip_layer_norm
 
     __all__ = [
         "per_token_group_quant_fp8",
         "apply_rotary_pos_emb",
-        "silu_and_mul",
         "gelu_and_mul",
         "cross_entropy_loss",
         "flash_mla",
@@ -75,8 +71,8 @@ elif arch_version == 400 or arch_version == 410:
     from .gcu400.chunk_gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
     from .gcu400.cp_gather_indexer_k_quant_cache import cp_gather_indexer_k_quant_cache
     from .gcu400.cross_entropy_loss import cross_entropy_loss
-    from .gcu400.cutlass_scaled_mm import (  # noqa: F401
-        cutlass_scaled_mm,
+    from .gcu400.cutlass_scaled_mm import cutlass_scaled_mm  # noqa: F401
+    from .gcu400.cutlass_scaled_mm import (
         cutlass_scaled_mm_fp8,
         cutlass_scaled_mm_sm75,
         cutlass_scaled_mm_sm80,
@@ -92,10 +88,8 @@ elif arch_version == 400 or arch_version == 410:
     from .gcu400.FLA import fused_recurrent_gated_delta_rule_fwd
     from .gcu400.flash_mla import flash_mla
     from .gcu400.flash_mla_sparse_fwd import flash_mla_sparse_fwd
-    from .gcu400.fp8_fp4_mega_moe import (  # noqa: F401
-        fp8_fp4_mega_moe,
-        fp8_fp4_mega_moe_torch_ref,
-    )
+    from .gcu400.fp8_fp4_mega_moe import fp8_fp4_mega_moe  # noqa: F401
+    from .gcu400.fp8_fp4_mega_moe import fp8_fp4_mega_moe_torch_ref
     from .gcu400.fp8_fp4_mqa_logits import fp8_fp4_mqa_logits
     from .gcu400.fp8_fp4_paged_mqa_logits import fp8_fp4_paged_mqa_logits
     from .gcu400.fp8_mqa_logits import fp8_mqa_logits
@@ -106,8 +100,8 @@ elif arch_version == 400 or arch_version == 410:
     )
     from .gcu400.fused_indexer_q_rope_quant import fused_indexer_q_rope_quant
     from .gcu400.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
-    from .gcu400.fused_moe import (  # noqa: F401
-        dispatch_fused_moe_kernel,
+    from .gcu400.fused_moe import dispatch_fused_moe_kernel  # noqa: F401
+    from .gcu400.fused_moe import (
         fused_experts_impl,
         inplace_fused_experts,
         invoke_fused_moe_triton_kernel,
@@ -116,8 +110,8 @@ elif arch_version == 400 or arch_version == 410:
     from .gcu400.geglu import dgeglu, geglu
     from .gcu400.gelu_and_mul import gelu_and_mul
     from .gcu400.get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
-    from .gcu400.get_scheduler_metadata import (  # noqa: F401
-        get_num_splits,
+    from .gcu400.get_scheduler_metadata import get_num_splits  # noqa: F401
+    from .gcu400.get_scheduler_metadata import (
         get_optimal_block_mn,
         get_pack_gqa,
         get_pagedkv_tma,
@@ -129,11 +123,8 @@ elif arch_version == 400 or arch_version == 410:
         tile_size_fwd_sm90,
         use_one_mma_wg,
     )
-    from .gcu400.grouped_topk import (  # noqa: F401
-        group_idx_and_topk_triton,
-        grouped_topk,
-        topk_with_k2_triton,
-    )
+    from .gcu400.grouped_topk import group_idx_and_topk_triton  # noqa: F401
+    from .gcu400.grouped_topk import grouped_topk, topk_with_k2_triton
     from .gcu400.indexer_k_quant_and_cache import indexer_k_quant_and_cache
     from .gcu400.indexer_k_tiled import triton_lighting_indexer_k_tiled_interface
     from .gcu400.matmuladd import matmuladd

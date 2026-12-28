@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import importlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
+from functools import cached_property
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -24,6 +26,7 @@ from triton import language as tl
 from triton.runtime.jit import JITFunction
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend.pointwise import get_pointwise_override
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig, get_codegen_config
@@ -1402,6 +1405,27 @@ class PointwiseDynamicFunction:
 
     # -------------------- call entry --------------------
 
+    @cached_property
+    def _backend_implementation(self):
+        fn = self._scalar_fn
+        override = get_pointwise_override(fn.__module__, fn.__name__)
+        if override is None:
+            return None
+
+        implementation = override.implementation or PointwiseDynamicFunction
+        config = replace(override.config) if override.config is not None else None
+        runner = implementation(self.fx, fn, config)
+        if implementation is PointwiseDynamicFunction:
+            # A configuration-only override uses the common generator once.
+            runner._backend_implementation = None
+
+        # Backend wrappers may have a different ABI even for the same scalar
+        # source and task rank. Keep their generated files in separate slots.
+        identity = (implementation.__module__, fn.__module__, runner.config)
+        fingerprint = hashlib.sha256(repr(identity).encode()).hexdigest()[:16]
+        runner._scalar_fn_cache_key = f"{self._scalar_fn_cache_key}_{fingerprint}"
+        return runner
+
     def __call__(self, *args, **kwargs):
         if self._should_use_complex_path(args):
             return self._call_complex_dispatch(*args, **kwargs)
@@ -1409,6 +1433,10 @@ class PointwiseDynamicFunction:
 
     def _call_real_impl(self, *args, **kwargs):
         """Single entry point for real kernel invocation."""
+        runner = self._backend_implementation
+        if runner is not None:
+            return runner(*args, **kwargs)
+
         ndim, args, kwargs = self.prepare_args(*args, **kwargs)
         overload = self.instantiate(ndim)
         out = overload(*args, **kwargs)
@@ -1815,11 +1843,20 @@ class PointwiseDynamicFunction:
 
         return kernel_name, wrapper_name, file_path
 
+    def _overload_key(self, ndim):
+        return f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
+
     def instantiate(self, ndim):
         # NOTE: manually instantiated overload does not have `prepare_args` as
         # preprocessing, so you have to manually allocate output and make sure that
         # the inputs & ouputs actually fits the manually instantiated overload
-        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
+        runner = self._backend_implementation
+        if runner is not None:
+            return runner.instantiate(ndim)
+        return self._instantiate_common(ndim)
+
+    def _instantiate_common(self, ndim):
+        key = self._overload_key(ndim)
         if key in self.overloads:
             return self.overloads[key]
 
@@ -1925,9 +1962,10 @@ class PointwiseDynamicFunction:
         accepted, so different token counts reuse the same materialization.
         """
 
-        key = f"{ndim}_{self.config.prefer_block_pointer}"
+        # PT2 passes the raw kernel its common ABI and calculates its own grid.
+        key = self._overload_key(ndim)
         if key not in self._materialization_cache:
-            self.instantiate(ndim)
+            self._instantiate_common(ndim)
         return self._materialization_cache[key]
 
     def get_kernel_info(self, ndim: int) -> KernelInfo:
@@ -1944,11 +1982,11 @@ class PointwiseDynamicFunction:
         Returns:
             KernelInfo with file_path, kernel_name, wrapper_name, and ndim
         """
-        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
+        key = self._overload_key(ndim)
 
         # Ensure the kernel is instantiated
         if key not in self._kernel_info_cache:
-            self.instantiate(ndim)
+            self._instantiate_common(ndim)
 
         return self._kernel_info_cache[key]
 

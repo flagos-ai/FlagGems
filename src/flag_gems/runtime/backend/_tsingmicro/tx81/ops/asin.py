@@ -271,9 +271,3 @@ def asin_backward(grad_output, x):
     if x.dtype in (torch.float16, torch.bfloat16):
         return _asin_backward_lowp(grad_output, x)
     return asin_backward_kernel(grad_output, x)
-
-
-def asin_(x):
-    logger.debug("GEMS_TSINGMICRO_TX81 ASIN_")
-    asin_kernel(x, out0=x)
-    return x

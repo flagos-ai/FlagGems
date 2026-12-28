@@ -17,7 +17,7 @@ from ._linalg_eigvals import _linalg_eigvals
 from ._safe_softmax import _safe_softmax
 from ._sparse_semi_structured_mm import _sparse_semi_structured_mm
 from ._upsample_nearest_exact1d import _upsample_nearest_exact1d
-from .abs import abs, abs_
+from .abs import abs
 from .add import add, add_
 from .addmm import addmm, addmm_out
 from .amax import amax, amax_out  # noqa: F401
@@ -25,8 +25,8 @@ from .amin import amin, amin_out  # noqa: F401
 from .aminmax import aminmax, aminmax_out  # noqa: F401
 from .angle import angle
 from .arcsinh import arcsinh, arcsinh_out
-from .attention import (  # noqa: F401
-    ScaleDotProductAttention,
+from .attention import ScaleDotProductAttention  # noqa: F401
+from .attention import (
     flash_attention_forward,
     flash_attn_varlen_func,
     scaled_dot_product_attention,
@@ -34,37 +34,17 @@ from .attention import (  # noqa: F401
     scaled_dot_product_attention_forward,
 )
 from .avg_pool3d import avg_pool3d, avg_pool3d_backward
-from .bitwise_and import (
-    bitwise_and_scalar,
-    bitwise_and_scalar_,
-    bitwise_and_scalar_tensor,
-    bitwise_and_tensor,
-    bitwise_and_tensor_,
-)
-from .bitwise_left_shift import (  # noqa: F401
-    bitwise_left_shift,
-    bitwise_left_shift_,
-    bitwise_left_shift_out,
-)
-from .bitwise_right_shift import (  # noqa: F401
-    bitwise_right_shift,
-    bitwise_right_shift_,
-    bitwise_right_shift_out,
-)
+from .bitwise_left_shift import bitwise_left_shift  # noqa: F401
+from .bitwise_left_shift import bitwise_left_shift_, bitwise_left_shift_out
+from .bitwise_right_shift import bitwise_right_shift  # noqa: F401
+from .bitwise_right_shift import bitwise_right_shift_, bitwise_right_shift_out
 from .cat import cat, cat_out
-from .clamp import (  # noqa: F401
-    clamp,
-    clamp_,
-    clamp_min,
-    clamp_min_,
-    clamp_min_out,
-    clamp_tensor,
-    clamp_tensor_,
-)
+from .clamp import clamp_min_  # noqa: F401
+from .clamp import clamp, clamp_, clamp_min, clamp_min_out, clamp_tensor, clamp_tensor_
 from .concatenate import concatenate
 from .conj_physical import conj_physical
 from .conv2d import conv2d
-from .cos import cos, cos_
+from .cos import cos
 from .count_nonzero import count_nonzero
 from .ctc_loss import ctc_loss
 from .cumsum import cumsum, cumsum_out, normed_cumsum
@@ -114,20 +94,15 @@ from .index_put import index_put, index_put_
 from .index_reduce import index_reduce_
 from .index_select import index_select
 from .isin import isin
-from .isnan import isnan
 from .layernorm import layer_norm, layer_norm_backward
 from .lift_fresh_copy import lift_fresh_copy, lift_fresh_copy_out  # noqa: F401
 from .linspace import linspace
 from .log_softmax import log_softmax, log_softmax_backward
-from .logaddexp import logaddexp, logaddexp_out
-from .logical_and import logical_and
-from .logical_or import logical_or, logical_or_
+from .logaddexp import logaddexp
 from .margin_ranking_loss import margin_ranking_loss
 from .masked_select import masked_select
-from .max_pool3d_with_indices import (  # noqa: F401
-    max_pool3d_backward,
-    max_pool3d_with_indices,
-)
+from .max_pool3d_with_indices import max_pool3d_backward  # noqa: F401
+from .max_pool3d_with_indices import max_pool3d_with_indices
 from .mean import mean, mean_dim
 from .median import median, median_dim, median_dim_values, median_out
 from .mm import mm, mm_out, router_gemm
@@ -141,13 +116,7 @@ from .nonzero import nonzero
 from .one_hot import one_hot
 from .pad import constant_pad_nd, pad
 from .polar import polar
-from .pow import (
-    pow_scalar,
-    pow_tensor_scalar,
-    pow_tensor_scalar_,
-    pow_tensor_tensor,
-    pow_tensor_tensor_,
-)
+from .pow import pow_scalar, pow_tensor_scalar, pow_tensor_tensor
 from .prelu import prelu
 from .quantile import quantile
 from .randperm import randperm
@@ -198,12 +167,7 @@ from .upsample_bicubic2d import upsample_bicubic2d
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .vdot import vdot
-from .where import (  # noqa: F401
-    where_scalar_other,
-    where_scalar_self,
-    where_self,
-    where_self_out,
-)
+from .where import where_self  # noqa: F401
 from .zero import zero, zero_out
 
 # Run after runtime initialization; importing tensor_wrapper in _sunrise/__init__.py
@@ -218,7 +182,6 @@ __all__ = [
     "_unique2",
     "_upsample_nearest_exact1d",
     "abs",
-    "abs_",
     "add",
     "add_",
     "addmm",
@@ -231,11 +194,6 @@ __all__ = [
     "arcsinh_out",
     "avg_pool3d",
     "avg_pool3d_backward",
-    "bitwise_and_scalar",
-    "bitwise_and_scalar_",
-    "bitwise_and_scalar_tensor",
-    "bitwise_and_tensor",
-    "bitwise_and_tensor_",
     "bitwise_left_shift",
     "bitwise_left_shift_",
     "bitwise_right_shift",
@@ -253,7 +211,6 @@ __all__ = [
     "constant_pad_nd",
     "conv2d",
     "cos",
-    "cos_",
     "count_nonzero",
     "ctc_loss",
     "cumsum",
@@ -303,7 +260,6 @@ __all__ = [
     "index_reduce_",
     "index_select",
     "isin",
-    "isnan",
     "layer_norm",
     "layer_norm_backward",
     "lift_fresh_copy",
@@ -311,10 +267,6 @@ __all__ = [
     "log_softmax",
     "log_softmax_backward",
     "logaddexp",
-    "logaddexp_out",
-    "logical_and",
-    "logical_or",
-    "logical_or_",
     "margin_ranking_loss",
     "masked_select",
     "max_pool3d_with_indices",
@@ -341,9 +293,7 @@ __all__ = [
     "polar",
     "pow_scalar",
     "pow_tensor_scalar",
-    "pow_tensor_scalar_",
     "pow_tensor_tensor",
-    "pow_tensor_tensor_",
     "prelu",
     "quantile",
     "randperm",
@@ -413,10 +363,7 @@ __all__ = [
     "upsample_linear1d",
     "upsample_nearest2d",
     "vdot",
-    "where_scalar_other",
-    "where_scalar_self",
     "where_self",
-    "where_self_out",
     "zero",
     "zero_out",
 ]

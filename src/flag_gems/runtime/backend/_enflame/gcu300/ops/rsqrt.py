@@ -31,8 +31,3 @@ def rsqrt_func(x):
 def rsqrt(A):
     logger.debug("GEMS_ENFLAME_GCU300 RSQRT")
     return rsqrt_func(A)
-
-
-def rsqrt_(A):
-    logger.debug("GEMS_ENFLAME_GCU300 RSQRT_")
-    return rsqrt_func(A, out0=A)

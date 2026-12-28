@@ -44,9 +44,3 @@ def cos_func(x):
 def cos(A):
     logger.debug("GEMS_KUNLUNXIN COS")
     return cos_func(A)
-
-
-def cos_(A):
-    logger.debug("GEMS_KUNLUNXIN COS_")
-    cos_func(A, out0=A)
-    return A

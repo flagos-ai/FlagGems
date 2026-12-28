@@ -64,7 +64,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .signbit import signbit_func
+from flag_gems.ops.signbit import signbit_func
 
 logger = logging.getLogger(__name__)
 

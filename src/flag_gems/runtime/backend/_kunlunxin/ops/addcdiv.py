@@ -59,15 +59,3 @@ def addcdiv(inp, tensor1, tensor2, value=1.0, out=None):
     addcdiv_kernel(inp, tensor1, tensor2, value, out0=out)
 
     return out
-
-
-def addcdiv_out(inp, tensor1, tensor2, *, value=1.0, out):
-    logger.debug("GEMS_KUNLUNXIN ADDCDIV_OUT")
-    addcdiv_kernel(inp, tensor1, tensor2, value, out0=out)
-    return out
-
-
-def addcdiv_(inp, tensor1, tensor2, value=1.0):
-    logger.debug("GEMS_KUNLUNXIN ADDCDIV_")
-    addcdiv_kernel(inp, tensor1, tensor2, value, out0=inp)
-    return inp

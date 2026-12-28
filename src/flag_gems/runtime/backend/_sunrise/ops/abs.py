@@ -42,9 +42,3 @@ def abs_func(x):
 def abs(A):
     logger.debug("GEMS_SUNRISE ABS")
     return abs_func(A)
-
-
-def abs_(A):
-    logger.debug("GEMS_SUNRISE ABS_")
-    abs_func(A, out0=A)
-    return A

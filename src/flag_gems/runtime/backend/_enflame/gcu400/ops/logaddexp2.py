@@ -163,9 +163,8 @@ class Logaddexp2Function(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         logger.debug("GEMS_ENFLAME_GCU400 LOGADDEXP2_BACKWARD")
-        # Imported lazily: logaddexp2_backward is loaded right after this module
-        # in ops/__init__.py, so a top-level import would cycle.
-        from .logaddexp2_backward import (
+        # Share the common backward implementation with the public operator.
+        from flag_gems.ops.logaddexp2 import (
             _can_use_backward_fast_path,
             _launch_backward_fast_path,
             _unbroadcast,

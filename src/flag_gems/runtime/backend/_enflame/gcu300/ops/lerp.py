@@ -58,11 +58,6 @@ def lerp_tensor(input, end, weight):
     return out
 
 
-def lerp_tensor_(input, end, weight):
-    logger.debug("GEMS_ENFLAME_GCU300 LERP_INPLACE_TENSOR")
-    return lerp_tensor_kernel(input, end, weight, out0=input)
-
-
 def lerp_scalar(input, end, weight):
     logger.debug("GEMS_ENFLAME_GCU300 LERP_TENSOR")
     if weight < 0.5:
@@ -70,11 +65,3 @@ def lerp_scalar(input, end, weight):
     else:
         out = lerp_scalar_kernel_tail(input, end, weight)
     return out
-
-
-def lerp_scalar_(input, end, weight):
-    logger.debug("GEMS_ENFLAME_GCU300 LERP_INPLACE_TENSOR")
-    if weight < 0.5:
-        return lerp_scalar_kernel_head(input, end, weight, out0=input)
-    else:
-        return lerp_scalar_kernel_tail(input, end, weight, out0=input)

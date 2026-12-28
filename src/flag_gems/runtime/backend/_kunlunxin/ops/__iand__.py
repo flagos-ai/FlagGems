@@ -14,7 +14,9 @@
 
 import logging
 
-from .bitwise_and import bitwise_and_scalar_, bitwise_and_tensor_
+from flag_gems.ops.bitwise_and import bitwise_and_tensor_
+
+from .bitwise_and import bitwise_and_scalar_
 
 logger = logging.getLogger(__name__)
 

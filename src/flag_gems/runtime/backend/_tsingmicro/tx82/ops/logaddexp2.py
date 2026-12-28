@@ -42,9 +42,3 @@ def logaddexp2_func(x, y):
 def logaddexp2(self, other):
     logger.debug("GEMS_TSINGMICRO_TX82 LOGADDEXP2")
     return logaddexp2_func(self, other)
-
-
-def logaddexp2_out(self, other, out):
-    logger.debug("GEMS_TSINGMICRO LOGADDEXP2_OUT")
-    logaddexp2_func(self, other, out0=out)
-    return out

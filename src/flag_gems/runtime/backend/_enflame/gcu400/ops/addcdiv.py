@@ -55,18 +55,6 @@ def addcdiv(inp, tensor1, tensor2, value=1.0):
     return _addcdiv_impl(inp, tensor1, tensor2, value=value)
 
 
-def addcdiv_out(inp, tensor1, tensor2, *, value=1.0, out):
-    logger.debug("GEMS_ENFLAME_GCU400 ADDCDIV_OUT")
-    addcdiv_kernel(inp, tensor1, tensor2, value, out0=out)
-    return out
-
-
-def addcdiv_(inp, tensor1, tensor2, value=1.0):
-    logger.debug("GEMS_ENFLAME_GCU400 ADDCDIV_")
-    addcdiv_kernel(inp, tensor1, tensor2, value, out0=inp)
-    return inp
-
-
 @pointwise_dynamic(
     is_tensor=[True, True, True, False],
     promotion_methods=[

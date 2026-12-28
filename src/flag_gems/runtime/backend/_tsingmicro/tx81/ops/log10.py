@@ -90,13 +90,3 @@ def log10(A):
     if torch.is_grad_enabled() and A.requires_grad:
         return Log10Function.apply(A)
     return log10_func(A)
-
-
-def log10_(A):
-    logger.debug("GEMS_TSINGMICRO_TX81 LOG10_")
-    return log10_func(A, out0=A)
-
-
-def log10_out(A, out):
-    logger.debug("GEMS_TSINGMICRO LOG10_OUT")
-    return log10_func(A, out0=out)

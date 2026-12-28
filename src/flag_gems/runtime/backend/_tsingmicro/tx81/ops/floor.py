@@ -31,11 +31,3 @@ def floor_func(x):
 def floor(A):
     logger.debug("GEMS_TSINGMICRO_TX81 FLOOR")
     return floor_func(A)
-
-
-def floor_out(A, *, out=None):
-    logger.debug("GEMS_TSINGMICRO FLOOR_OUT")
-    if out is None:
-        return floor_func(A)
-    floor_func(A, out0=out)
-    return out

@@ -12,23 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
+"""Pointwise policies for operators shared with the common implementation."""
 
-import triton
-import triton.language as tl
+from flag_gems.runtime.backend.pointwise import PointwiseOverride
 
-from ..utils.pointwise_dynamic import pointwise_dynamic
+from .utils.pointwise_dynamic import PointwiseDynamicFunction
 
-logger = logging.getLogger(__name__)
+_BACKEND = PointwiseOverride(implementation=PointwiseDynamicFunction)
 
-
-@pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")])
-@triton.jit
-def log_sigmoid_forward(x):
-    return tl.minimum(x, 0.0) - tl.log(1.0 + tl.exp(-tl.abs(x).to(tl.float32)))
-
-
-def log_sigmoid(x):
-    logger.debug("GEMS_TSINGMICRO_TX82 LOG_SIGMOID")
-
-    return log_sigmoid_forward(x)
+POINTWISE_OVERRIDES = {
+    "ops.lerp.lerp_scalar_kernel_head": _BACKEND,
+    "ops.lerp.lerp_scalar_kernel_tail": _BACKEND,
+    "ops.lerp.lerp_tensor_kernel": _BACKEND,
+}

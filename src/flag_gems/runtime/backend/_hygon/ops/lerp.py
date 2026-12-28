@@ -160,11 +160,3 @@ def lerp_scalar(input, end, weight):
     else:
         out = lerp_scalar_kernel_tail(input, end, weight)
     return out
-
-
-def lerp_scalar_(input, end, weight):
-    logger.debug("GEMS_HYGON LERP_INPLACE_TENSOR")
-    if weight < 0.5:
-        return lerp_scalar_kernel_head(input, end, weight, out0=input)
-    else:
-        return lerp_scalar_kernel_tail(input, end, weight, out0=input)

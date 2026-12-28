@@ -20,8 +20,8 @@ from .fused_add_rms_norm import fused_add_rms_norm
 from .fused_deepseek_v4_qnorm_rope_kv_rope_insert import (
     fused_deepseek_v4_qnorm_rope_kv_rope_insert,
 )
-from .fused_moe import (  # noqa: F401
-    dispatch_fused_moe_kernel,
+from .fused_moe import dispatch_fused_moe_kernel  # noqa: F401
+from .fused_moe import (
     fused_experts_impl,
     inplace_fused_experts,
     invoke_fused_moe_triton_kernel,
@@ -30,12 +30,10 @@ from .fused_moe import (  # noqa: F401
 from .gelu_and_mul import gelu_and_mul
 from .matmuladd import matmuladd
 from .outer import outer
-from .per_token_group_quant_fp8 import (  # noqa: F401
-    SUPPORTED_FP8_DTYPE,
-    per_token_group_quant_fp8,
-)
+from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE  # noqa: F401
+from .per_token_group_quant_fp8 import per_token_group_quant_fp8
 from .rwkv_mm_sparsity import rwkv_mm_sparsity
-from .silu_and_mul import silu_and_mul, silu_and_mul_out
+from .silu_and_mul import silu_and_mul
 from .skip_layernorm import skip_layer_norm
 from .top_k_per_row_decode import top_k_per_row_decode
 from .weight_norm import weight_norm
@@ -56,7 +54,6 @@ __all__ = [
     "outplace_fused_experts",
     "rwkv_mm_sparsity",
     "silu_and_mul",
-    "silu_and_mul_out",
     "skip_layer_norm",
     "top_k_per_row_decode",
     "triton_sparse_mla_fwd_interface",

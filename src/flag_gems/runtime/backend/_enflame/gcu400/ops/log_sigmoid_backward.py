@@ -55,15 +55,6 @@ def log_sigmoid_backward_kernel(grad_output, self):
     return grad_output * derivative
 
 
-@pointwise_dynamic(is_tensor=[True, True, True], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def log_sigmoid_backward_buffer_kernel(grad_output, self, buffer):
-    self_fp32 = self.to(tl.float32)
-    z = buffer.to(tl.float32)
-    derivative = tl.where(self_fp32 < 0.0, 1.0, z) / (1.0 + z)
-    return grad_output * derivative
-
-
 @triton.jit(do_not_specialize=["n_elements"])
 def log_sigmoid_backward_contiguous_kernel(
     grad_output,
@@ -132,19 +123,6 @@ def _launch_contiguous_kernel(grad_output, self, buffer, grad_input):
             BLOCK_SIZE=block_size,
         )
     return grad_input
-
-
-def log_sigmoid_backward(grad_output, self, buffer):
-    logger.debug("GEMS_ENFLAME_GCU400 LOG_SIGMOID_BACKWARD")
-
-    if (
-        buffer.shape == self.shape
-        and buffer.dtype == self.dtype
-        and buffer.is_contiguous()
-        and self.dtype != torch.float32
-    ):
-        return log_sigmoid_backward_buffer_kernel(grad_output, self, buffer)
-    return log_sigmoid_backward_kernel(grad_output, self)
 
 
 def log_sigmoid_backward_out(grad_output, self, buffer, *, grad_input):

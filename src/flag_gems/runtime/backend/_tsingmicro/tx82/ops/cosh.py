@@ -32,13 +32,3 @@ def cosh_func(x):
 def cosh(A):
     logger.debug("GEMS_TSINGMICRO_TX82 COSH")
     return cosh_func(A)
-
-
-def cosh_(A):
-    logger.debug("GEMS_TSINGMICRO_TX82 COSH_")
-    return cosh_func(A, out0=A)
-
-
-def cosh_out(A, out):
-    logger.debug("GEMS_TSINGMICRO COSH_OUT")
-    return cosh_func(A, out0=out)

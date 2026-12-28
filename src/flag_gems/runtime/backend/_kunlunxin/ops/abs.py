@@ -348,9 +348,3 @@ def abs(A):
     if torch.is_grad_enabled() and A.requires_grad:
         return AbsFunction.apply(A)
     return abs_func(A)
-
-
-def abs_(A):
-    logger.debug("GEMS_KUNLUNXIN ABS_")
-    abs_func(A, out0=A)
-    return A

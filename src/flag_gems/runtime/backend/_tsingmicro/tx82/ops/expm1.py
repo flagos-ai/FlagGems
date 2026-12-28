@@ -33,12 +33,4 @@ def expm1(A):
     return expm1_func(A)
 
 
-def expm1_(A):
-    logger.debug("GEMS_TSINGMICRO_TX82 EXPM1_")
-    return expm1_func(A, out0=A)
-
-
 # expm1.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
-def expm1_out(A, out):
-    logger.debug("GEMS_TSINGMICRO EXPM1_OUT")
-    return expm1_func(A, out0=out)

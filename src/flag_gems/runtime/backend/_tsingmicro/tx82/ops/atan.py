@@ -35,9 +35,3 @@ def atan(A):
     logger.debug("GEMS_TSINGMICRO_TX82 ATAN")
     out = atan_kernel(A)
     return out
-
-
-def atan_(A):
-    logger.debug("GEMS_TSINGMICRO_TX82 ATAN_")
-    atan_kernel(A, out0=A)
-    return A

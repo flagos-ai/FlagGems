@@ -46,12 +46,6 @@ def logaddexp2(self, other):
     return logaddexp2_func(self, other)
 
 
-def logaddexp2_out(self, other, out):
-    logger.debug("GEMS_TSINGMICRO LOGADDEXP2_OUT")
-    logaddexp2_func(self, other, out0=out)
-    return out
-
-
 # The gradients of logaddexp2 follow the base-2 weights
 #
 #   d/dx log2(2**x + 2**y) = 2**x / (2**x + 2**y) = 1 / (1 + 2**(y - x))

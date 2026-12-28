@@ -31,9 +31,3 @@ def cos_func(x):
 def cos(A):
     logger.debug("GEMS_ENFLAME_GCU300 COS")
     return cos_func(A)
-
-
-def cos_(A):
-    logger.debug("GEMS_ENFLAME_GCU300 COS_")
-    cos_func(A, out0=A)
-    return A

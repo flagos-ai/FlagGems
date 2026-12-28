@@ -35,14 +35,3 @@ def atan2_kernel(x, y):
 def atan2(input, other):
     logger.debug("GEMS_TSINGMICRO_TX81 ATAN2")
     return atan2_kernel(input, other)
-
-
-def atan2_out(input, other, out):
-    logger.debug("GEMS_TSINGMICRO ATAN2_OUT")
-    # ATen rejects an integer or bool out buffer (the float result cannot be
-    # cast into it); mirror that instead of silently truncating.
-    if not out.dtype.is_floating_point:
-        raise RuntimeError(
-            "result type Float can't be cast to the desired output type " f"{out.dtype}"
-        )
-    return atan2_kernel(input, other, out0=out)

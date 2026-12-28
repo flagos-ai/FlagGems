@@ -17,28 +17,10 @@
 import logging
 
 import torch
-import triton
 
-from ..utils.pointwise_dynamic import pointwise_dynamic
+from flag_gems.ops.addcmul import addcmul_out
 
 logger = logging.getLogger(__name__)
-
-
-@pointwise_dynamic(
-    is_tensor=[True, True, True, False], promotion_methods=[(0, 1, 2, "DEFAULT")]
-)
-@triton.jit
-def _addcmul_kernel(x, t1, t2, value):
-    return x + value * t1 * t2
-
-
-def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
-    logger.debug("GEMS_TSINGMICRO ADDCMUL_OUT")
-    broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
-    if list(out.shape) != list(broadcast_shape):
-        out.resize_(broadcast_shape)
-    _addcmul_kernel(inp, tensor1, tensor2, value, out0=out)
-    return out
 
 
 def addcmul(inp, tensor1, tensor2, *, value=1.0):
@@ -50,9 +32,3 @@ def addcmul(inp, tensor1, tensor2, *, value=1.0):
     )
     out = torch.empty(broadcast_shape, device=inp.device, dtype=dtype)
     return addcmul_out(inp, tensor1, tensor2, value=value, out=out)
-
-
-def addcmul_(inp, tensor1, tensor2, *, value=1.0):
-    logger.debug("GEMS_TSINGMICRO_TX82 ADDCMUL_")
-    _addcmul_kernel(inp, tensor1, tensor2, value, out0=inp)
-    return inp
