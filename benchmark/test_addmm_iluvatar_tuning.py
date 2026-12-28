@@ -21,6 +21,25 @@ import torch
 import flag_gems
 
 
+class _EmptyConfigCache:
+    """Minimal ConfigCache stand-in: always miss, never write."""
+
+    def __contains__(self, key):
+        return False
+
+    def get(self, key):
+        return None
+
+    def set(self, key, config):
+        pass
+
+    def __getitem__(self, key):
+        raise KeyError
+
+    def __setitem__(self, key, config):
+        pass
+
+
 def _bench(fn, warmup=10, repeat=50):
     for _ in range(warmup):
         fn()
@@ -66,6 +85,7 @@ def test_addmm_iluvatar_tuning_benchmark(M):
                 return res
 
             entry_mod.LibTuner._select_and_launch = wrapped
+            tuner.cache = _EmptyConfigCache()
             tuner.cache_results = False
             if hasattr(tuner, "configs_top_k"):
                 tuner.configs_top_k = top_k
