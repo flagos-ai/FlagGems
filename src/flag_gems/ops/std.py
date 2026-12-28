@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.std_mean import std_mean_correction
+from flag_gems.ops.std_mean import _std_backward_kunlun_grouped, std_mean_correction
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.reduction_helpers import (
@@ -419,6 +419,16 @@ def _std_backward_impl(
             grad_mean = torch.view_as_real(grad_mean)
         grad_mean = grad_mean.expand(expanded_shape)
     grad = torch.empty(shape, dtype=x.dtype, device=x.device)
+    if (
+        runtime.device.vendor_name == "kunlunxin"
+        and not is_complex
+        and count > 1
+        and grad.numel() > count
+        and not native_empty_dim_correction_one
+    ):
+        return _std_backward_kunlun_grouped(
+            x, mean, std, grad_std, grad_mean, grad, keep_shape, denominator, count
+        )
     if grad.numel():
         inner_size = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
         _std_backward_kernel[(triton.cdiv(grad.numel(), 256),)](
@@ -463,6 +473,7 @@ class _Std(torch.autograd.Function):
         n = 1
         for d in dims:
             n *= x.shape[d]
+        ctx.count = n if runtime.device.vendor_name == "kunlunxin" else 1
         # Standalone std uses the signed explicit-axis divisor for both
         # components. At N == correction the gradients are NaN, whereas
         # N < correction and an infinite std give zero for finite gradients.
@@ -491,7 +502,7 @@ class _Std(torch.autograd.Function):
             None,
             ctx.keep_shape,
             ctx.denominator,
-            1,
+            ctx.count,
             native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
             global_complex_nan=ctx.global_complex_nan,
         )

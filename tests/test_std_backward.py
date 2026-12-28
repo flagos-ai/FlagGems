@@ -85,9 +85,11 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
         inp.fill_(1)
     inp.requires_grad_()
     # Ascend device ATen returns Inf/zero gradients for constant input with
-    # correction greater than the explicit reduction size. Independently
-    # compare these undefined-variance cases to CPU ATen (NaN/NaN).
-    use_cpu_ref = (
+    # correction greater than the explicit reduction size. Kunlunxin native
+    # std backward also disagrees with independent ATen for real reductions
+    # (for example, size-two axes with nearly equal inputs). Validate the
+    # device result against CPU FP64 on these reference-limited backends.
+    use_cpu_ref = flag_gems.vendor_name == "kunlunxin" or (
         flag_gems.vendor_name == "ascend"
         and constant
         and isinstance(dim, int)
@@ -141,7 +143,9 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
 
 
 @pytest.mark.std_backward
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize(
+    "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize("dim", [None, -1, []])
 @pytest.mark.parametrize("correction", [0, 1])
 def test_std_backward_complex(dtype, dim, correction):
@@ -159,7 +163,13 @@ def test_std_backward_complex(dtype, dim, correction):
     sample_device = "cpu" if is_ascend else flag_gems.device
     sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
     inp = sample.to(flag_gems.device).detach().requires_grad_()
-    ref_inp = utils.to_reference(sample, True).detach().requires_grad_()
+    # Kunlunxin native ATen std does not implement complex input. The
+    # registered FlagGems operation and its VJP still execute on the device.
+    ref_inp = (
+        sample.detach().cpu().to(torch.complex128).requires_grad_()
+        if flag_gems.vendor_name == "kunlunxin"
+        else utils.to_reference(sample, True).detach().requires_grad_()
+    )
     ref = torch.std(ref_inp, dim=dim, correction=correction)
     lib = torch.library.Library("aten", "IMPL")
     try:
