@@ -15,6 +15,7 @@
 from flag_gems.ops.__iand__ import __iand___scalar, __iand___tensor
 from flag_gems.ops.__ilshift__ import __ilshift__
 from flag_gems.ops.__irshift__ import __irshift__
+from flag_gems.ops.__irshift__ import __irshift__ as irshift
 from flag_gems.ops.__lshift__ import __lshift__
 from flag_gems.ops.__rshift__ import __rshift__
 from flag_gems.ops.__xor__ import xor_scalar  # noqa: F401
@@ -277,6 +278,9 @@ from flag_gems.ops._fw_primal import _fw_primal
 from flag_gems.ops._gather_sparse_backward import _gather_sparse_backward
 from flag_gems.ops._has_compatible_shallow_copy_type import (
     _has_compatible_shallow_copy_type,
+)
+from flag_gems.ops._has_compatible_shallow_copy_type import (
+    _has_compatible_shallow_copy_type as has_compatible_shallow_copy_type,
 )
 from flag_gems.ops._histogramdd_from_bin_cts import (
     _histogramdd_from_bin_cts,
@@ -3045,6 +3049,7 @@ __all__ = [
     "hardtanh_",
     "hardtanh_backward",
     "hardtanh_out",
+    "has_compatible_shallow_copy_type",
     "has_same_storage_numel",
     "hash_tensor",
     "heaviside",
@@ -3107,6 +3112,7 @@ __all__ = [
     "inverse",
     "ior_scalar",
     "ior_tensor",
+    "irshift",
     "is_nonzero",
     "is_same_size",
     "isclose",
