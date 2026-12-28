@@ -365,7 +365,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_NVIDIA_HOPPER FLASH_ATTENTION_BACKWARD")
     varlen = query.ndim == 3
     rank = 3 if varlen else 4
     if query.ndim not in (3, 4) or any(

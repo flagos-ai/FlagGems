@@ -84,7 +84,9 @@ def ldl_factor_ex(A, hermitian=False, check_errors=False):
     pivots = torch.empty(batch_shape + (n,), dtype=torch.int32, device=A.device)
     info = torch.empty(batch_shape, dtype=torch.int32, device=A.device)
 
-    logger.debug("GEMS_ENFLAME LINALG_LDL_FACTOR_EX, shape: %s, n: %d", A.shape, n)
+    logger.debug(
+        "GEMS_ENFLAME_GCU400 LINALG_LDL_FACTOR_EX, shape: %s, n: %d", A.shape, n
+    )
 
     batch_size = 1
     for dim in batch_shape:

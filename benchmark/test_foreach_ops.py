@@ -130,6 +130,38 @@ def _torch_op(key):
     return getattr(op, overload) if overload else op
 
 
+# Static aggregate marker declarations for AST-based operator discovery. The
+# per-parameter markers above are generated with getattr and attached at
+# collection time, which a static parser cannot see; these declarations mirror
+# the runtime aggregate marks without adding a collected benchmark case.
+@pytest.mark.foreach_add
+@pytest.mark.foreach_add_
+@pytest.mark.foreach_addcdiv
+@pytest.mark.foreach_addcdiv_
+@pytest.mark.foreach_addcmul
+@pytest.mark.foreach_addcmul_
+@pytest.mark.foreach_clamp_max
+@pytest.mark.foreach_clamp_max_
+@pytest.mark.foreach_clamp_min
+@pytest.mark.foreach_clamp_min_
+@pytest.mark.foreach_div
+@pytest.mark.foreach_div_
+@pytest.mark.foreach_lerp
+@pytest.mark.foreach_lerp_
+@pytest.mark.foreach_maximum
+@pytest.mark.foreach_maximum_
+@pytest.mark.foreach_minimum
+@pytest.mark.foreach_minimum_
+@pytest.mark.foreach_mul
+@pytest.mark.foreach_mul_
+@pytest.mark.foreach_norm
+@pytest.mark.foreach_pow_
+@pytest.mark.foreach_sub
+@pytest.mark.foreach_sub_
+def _operator_markers_are_declared():
+    """Placeholder carrying aggregate markers for static discovery."""
+
+
 BENCH_KEYS = [k for k in ALL_KEYS if not k.endswith(".ScalarAndTensor")]
 
 # The specific mark must stay first: conftest keys its JSON report off the

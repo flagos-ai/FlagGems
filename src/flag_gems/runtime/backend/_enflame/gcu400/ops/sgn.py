@@ -76,14 +76,17 @@ def sgn_real_kernel(
         offsets = block_id * BLOCK_SIZE + arange
         mask = offsets < n_elements
 
-        x = tl.load(x_ptr + offsets, mask=mask, other=0)
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
         if IS_BOOL:
             result = x
         else:
-            pos = x > 0
-            neg = x < 0
-            result = pos.to(x.dtype) - neg.to(x.dtype)
+            # float32 relay: Triton rejects int1 -> fp8 stores and int32 other
+            # cannot cast to fp8 pointers on this backend.
+            xf = x.to(tl.float32)
+            pos = xf > 0
+            neg = xf < 0
+            result = pos.to(tl.float32) - neg.to(tl.float32)
 
         tl.store(out_ptr + offsets, result, mask=mask)
 
@@ -260,7 +263,7 @@ def sgn_backward(
     x: torch.Tensor, grad_output: torch.Tensor, result: torch.Tensor
 ) -> torch.Tensor:
     """Compute the derivative used by ``aten::sgn`` in one Triton launch."""
-    logger.debug("GEMS_ENFLAME SGN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SGN_BACKWARD")
     if x.device != grad_output.device or x.device != result.device:
         raise RuntimeError("input, grad_output, and result must be on the same device")
     if x.dtype != grad_output.dtype or x.dtype != result.dtype:
@@ -325,7 +328,7 @@ class SgnAutogradFunction(torch.autograd.Function):
 
 
 def sgn(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SGN")
+    logger.debug("GEMS_ENFLAME_GCU400 SGN")
     if torch.is_grad_enabled() and x.requires_grad:
         return SgnAutogradFunction.apply(x)
     out = torch.empty_like(x)
@@ -333,5 +336,5 @@ def sgn(x: torch.Tensor):
 
 
 def sgn_out(x: torch.Tensor, *, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SGN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SGN_OUT")
     return _sgn_impl(x, out)

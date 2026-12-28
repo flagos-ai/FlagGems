@@ -46,6 +46,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops.nllloss import _validate_nll2d_targets
 from flag_gems.utils import libentry
 
 _common = importlib.import_module("flag_gems.ops.nll_loss2d")
@@ -54,6 +55,7 @@ logger = logging.getLogger(__name__)
 
 _NUM_STAGES = 2
 _STAGES_2D = 1
+_FIXED_GRID = 48
 
 # Upper bound on the output element count for completing the whole reduction in
 # a single program.
@@ -97,7 +99,7 @@ def _zero_scalar(dtype, device):
 
 
 def _partial_buffers(num_blocks, device):
-    # Returns two independent flat buffers so callers skip the partials[0] /
+    # Returns three independent flat buffers so callers skip the partials[0] /
     # partials[1] slicing (two aten calls, not cheap under the benchmark
     # dispatch mode).
     key = (num_blocks, device)
@@ -106,10 +108,22 @@ def _partial_buffers(num_blocks, device):
         cached = (
             torch.empty((num_blocks,), dtype=torch.float32, device=device),
             torch.empty((num_blocks,), dtype=torch.float32, device=device),
+            torch.empty((num_blocks,), dtype=torch.float32, device=device),
         )
         if len(_PARTIAL_CACHE) > 64:  # bound growth across many shape combos
             _PARTIAL_CACHE.clear()
         _PARTIAL_CACHE[key] = cached
+    return cached
+
+
+_BAD_SCALAR_CACHE = {}
+
+
+def _bad_scalar(device):
+    cached = _BAD_SCALAR_CACHE.get(device)
+    if cached is None:
+        cached = torch.empty((), dtype=torch.float32, device=device)
+        _BAD_SCALAR_CACHE[device] = cached
     return cached
 
 
@@ -167,9 +181,12 @@ def _nll_loss2d_reduce_gcu400_kernel(
     weight_ptr,
     partial_loss_ptr,
     partial_weight_ptr,
+    partial_bad_ptr,
     C,
     HW,
     total,
+    num_blocks,
+    HW_SHIFT: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     REDUCTION: tl.constexpr,
     IGNORE_INDEX: tl.constexpr,
@@ -178,27 +195,34 @@ def _nll_loss2d_reduce_gcu400_kernel(
     # Stage 1: each program writes only its own partial, so no pre-zeroing and no
     # atomic counter is needed.
     pid = tl.program_id(0)
-    offsets = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < total
-    num_pos = offsets // HW
-    hw = offsets - num_pos * HW
+    nprog = tl.num_programs(0)
+    for bid in tl.range(pid, num_blocks, nprog):
+        offsets = bid * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < total
+        if HW_SHIFT >= 0:
+            num_pos = offsets >> HW_SHIFT
+        else:
+            num_pos = offsets // HW
+        hw = offsets - num_pos * HW
 
-    t = tl.load(target_ptr + offsets, mask=mask, other=IGNORE_INDEX)
-    valid = (t != IGNORE_INDEX) & mask
-    t_clamped = tl.where(valid, t, 0)
-    gathered = tl.load(
-        self_input_ptr + (num_pos * C + t_clamped) * HW + hw, mask=mask, other=0.0
-    ).to(tl.float32)
+        t = tl.load(target_ptr + offsets, mask=mask, other=IGNORE_INDEX)
+        valid = (t != IGNORE_INDEX) & mask
+        in_range = (t >= 0) & (t < C)
+        safe = valid & in_range
+        t_safe = tl.where(safe, t, 0)
+        gathered = tl.load(
+            self_input_ptr + (num_pos * C + t_safe) * HW + hw, mask=mask, other=0.0
+        ).to(tl.float32)
 
-    if HAS_WEIGHT:
-        wgt = tl.load(weight_ptr + t_clamped, mask=mask, other=0.0).to(tl.float32)
-    else:
-        wgt = tl.full((BLOCK,), 1.0, dtype=tl.float32)
+        if HAS_WEIGHT:
+            wgt = tl.load(weight_ptr + t_safe, mask=mask, other=0.0).to(tl.float32)
+        else:
+            wgt = tl.full((BLOCK,), 1.0, dtype=tl.float32)
 
-    loss = tl.where(valid, -gathered * wgt, 0.0)
-    tl.store(partial_loss_ptr + pid, tl.sum(loss))
-    if REDUCTION == 1:
-        tl.store(partial_weight_ptr + pid, tl.sum(tl.where(valid, wgt, 0.0)))
+        loss = tl.where(safe, -gathered * wgt, 0.0)
+        tl.store(partial_loss_ptr + bid, tl.sum(loss))
+        tl.store(partial_weight_ptr + bid, tl.sum(tl.where(safe, wgt, 0.0)))
+        tl.store(partial_bad_ptr + bid, tl.sum((valid & (~in_range)).to(tl.float32)))
 
 
 @libentry()
@@ -206,8 +230,10 @@ def _nll_loss2d_reduce_gcu400_kernel(
 def _nll_loss2d_finalize_gcu400_kernel(
     partial_loss_ptr,
     partial_weight_ptr,
+    partial_bad_ptr,
     out_ptr,
     total_weight_ptr,
+    bad_out_ptr,
     num_blocks,
     REDUCTION: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
@@ -218,13 +244,15 @@ def _nll_loss2d_finalize_gcu400_kernel(
     offsets = tl.arange(0, BLOCK)
     mask = offsets < num_blocks
     loss = tl.sum(tl.load(partial_loss_ptr + offsets, mask=mask, other=0.0))
+    total_w = tl.sum(tl.load(partial_weight_ptr + offsets, mask=mask, other=0.0))
+    bad = tl.sum(tl.load(partial_bad_ptr + offsets, mask=mask, other=0.0))
     if REDUCTION == 1:
-        total_w = tl.sum(tl.load(partial_weight_ptr + offsets, mask=mask, other=0.0))
         result = loss / total_w
-        tl.store(total_weight_ptr, total_w)
     else:
         result = loss
+    tl.store(total_weight_ptr, total_w.to(OUT_DTYPE))
     tl.store(out_ptr, result.to(OUT_DTYPE))
+    tl.store(bad_out_ptr, bad)
 
 
 @libentry()
@@ -235,6 +263,7 @@ def _nll_loss2d_oneshot_gcu400_kernel(
     weight_ptr,
     out_ptr,
     total_weight_ptr,
+    bad_out_ptr,
     C,
     HW,
     total,
@@ -253,24 +282,29 @@ def _nll_loss2d_oneshot_gcu400_kernel(
 
     t = tl.load(target_ptr + offsets, mask=mask, other=IGNORE_INDEX)
     valid = (t != IGNORE_INDEX) & mask
-    t_clamped = tl.where(valid, t, 0)
+    in_range = (t >= 0) & (t < C)
+    safe = valid & in_range
+    t_safe = tl.where(safe, t, 0)
     gathered = tl.load(
-        self_input_ptr + (num_pos * C + t_clamped) * HW + hw, mask=mask, other=0.0
+        self_input_ptr + (num_pos * C + t_safe) * HW + hw, mask=mask, other=0.0
     ).to(tl.float32)
 
     if HAS_WEIGHT:
-        wgt = tl.load(weight_ptr + t_clamped, mask=mask, other=0.0).to(tl.float32)
+        wgt = tl.load(weight_ptr + t_safe, mask=mask, other=0.0).to(tl.float32)
     else:
         wgt = tl.full((BLOCK,), 1.0, dtype=tl.float32)
 
-    loss = tl.where(valid, -gathered * wgt, 0.0)
+    loss = tl.where(safe, -gathered * wgt, 0.0)
     total_loss = tl.sum(loss)
+    total_w = tl.sum(tl.where(safe, wgt, 0.0))
+    bad = tl.sum((valid & (~in_range)).to(tl.float32))
     if REDUCTION == 1:
-        total_w = tl.sum(tl.where(valid, wgt, 0.0))
-        tl.store(out_ptr, (total_loss / total_w).to(OUT_DTYPE))
-        tl.store(total_weight_ptr, total_w)
+        result = total_loss / total_w
     else:
-        tl.store(out_ptr, total_loss.to(OUT_DTYPE))
+        result = total_loss
+    tl.store(out_ptr, result.to(OUT_DTYPE))
+    tl.store(total_weight_ptr, total_w.to(OUT_DTYPE))
+    tl.store(bad_out_ptr, bad)
 
 
 @libentry()
@@ -353,7 +387,8 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
         return out, _zero_scalar(out_dtype, self.device)
 
     out = torch.empty((), dtype=out_dtype, device=self.device)
-    total_weight = torch.empty((), dtype=torch.float32, device=self.device)
+    total_weight = torch.empty((), dtype=out_dtype, device=self.device)
+    bad = _bad_scalar(self.device)
 
     if total <= _ONESHOT_MAX_TOTAL:
         # Small output: the whole op collapses into a single launch.
@@ -364,6 +399,7 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
             weight,
             out,
             total_weight,
+            bad,
             C,
             HW,
             total,
@@ -375,24 +411,30 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
             num_warps=4,
             num_stages=_STAGES_2D,
         )
-        if reduction_val != 1:
-            return out, _zero_scalar(out_dtype, self.device)
+        if bad.item() != 0.0:
+            raise IndexError("Target is out of bounds")
         return out, total_weight
 
     BLOCK, num_warps = _launch_config(total)
+    if self.dtype != torch.float32 and total >= (1 << 21):
+        BLOCK = 8192
     num_blocks = triton.cdiv(total, BLOCK)
-    # Reuse internal scratch: the loss and weight partial arrays share one cached
-    # buffer.
-    partial_loss, partial_weight = _partial_buffers(num_blocks, self.device)
-    _nll_loss2d_reduce_gcu400_kernel[(num_blocks,)](
+    partial_loss, partial_weight, partial_bad = _partial_buffers(
+        num_blocks, self.device
+    )
+    hw_shift = HW.bit_length() - 1 if HW > 0 and (HW & (HW - 1)) == 0 else -1
+    _nll_loss2d_reduce_gcu400_kernel[(min(num_blocks, _FIXED_GRID),)](
         self,
         target,
         weight,
         partial_loss,
         partial_weight,
+        partial_bad,
         C,
         HW,
         total,
+        num_blocks,
+        HW_SHIFT=hw_shift,
         HAS_WEIGHT=has_weight,
         REDUCTION=reduction_val,
         IGNORE_INDEX=ignore_index_val,
@@ -403,29 +445,78 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
     _nll_loss2d_finalize_gcu400_kernel[(1,)](
         partial_loss,
         partial_weight,
+        partial_bad,
         out,
         total_weight,
+        bad,
         num_blocks,
         REDUCTION=reduction_val,
         OUT_DTYPE=tl_dtype,
         BLOCK=triton.next_power_of_2(num_blocks),
     )
-    if reduction_val != 1:
-        return out, _zero_scalar(out_dtype, self.device)
+    if bad.item() != 0.0:
+        raise IndexError("Target is out of bounds")
     return out, total_weight
 
 
+def _nll2d_forward_compute(self, target, weight, red, ign):
+    if target.dtype not in (torch.int64, torch.uint8):
+        raise RuntimeError("nll_loss2d expects an int64 or uint8 target")
+    if self.device != target.device or (
+        weight is not None and weight.device != self.device
+    ):
+        raise RuntimeError("input, target and weight must be on the same device")
+    target_c = _contiguous_if_needed(target)
+    self_c = _contiguous_if_needed(self)
+    weight_c = _contiguous_if_needed(weight) if weight is not None else None
+    if red == 0:
+        _validate_nll2d_targets(self_c, target_c, weight_c, ign)
+    return _forward_impl(self_c, target_c, weight_c, red, ign)
+
+
+class NllLoss2dForwardFunctionGCU400(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self, target, weight, reduction, ignore_index):
+        red = _as_int(reduction)
+        ign = _as_int(ignore_index)
+        output, total_weight = _nll2d_forward_compute(self, target, weight, red, ign)
+        ctx.mark_non_differentiable(total_weight)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(self, target, total_weight, weight)
+        ctx.reduction = red
+        ctx.ignore_index = ign
+        return output, total_weight
+
+    @staticmethod
+    def backward(ctx, grad_output, grad_total_weight):
+        if grad_output is None:
+            return (None, None, None, None, None)
+        self, target, total_weight, weight = ctx.saved_tensors
+        grad_input = nll_loss2d_backward(
+            grad_output,
+            self,
+            target,
+            weight,
+            ctx.reduction,
+            ctx.ignore_index,
+            total_weight,
+        )
+        return grad_input, None, None, None, None
+
+
 def nll_loss2d_forward(self, target, weight=None, reduction=1, ignore_index=-100):
-    logger.debug("GEMS_ENFLAME NLL_LOSS2D_FWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS2D_FWD")
     if self.device.type != flag_gems.device or target.device.type != flag_gems.device:
         raise RuntimeError("nll_loss2d_forward: expected tensors on the GCU device")
     assert self.ndim == 4, "nll_loss2d_forward: expected 4D input (N, C, H, W)"
-    target = _contiguous_if_needed(target)
-    self = _contiguous_if_needed(self)
-    if weight is not None:
-        weight = _contiguous_if_needed(weight)
-    return _forward_impl(
-        self, target, weight, _as_int(reduction), _as_int(ignore_index)
+    if not torch.is_grad_enabled() or not (
+        self.requires_grad or (weight is not None and weight.requires_grad)
+    ):
+        return _nll2d_forward_compute(
+            self, target, weight, _as_int(reduction), _as_int(ignore_index)
+        )
+    return NllLoss2dForwardFunctionGCU400.apply(
+        self, target, weight, reduction, ignore_index
     )
 
 
@@ -438,7 +529,7 @@ def nll_loss2d_backward(
     ignore_index=-100,
     total_weight=None,
 ):
-    logger.debug("GEMS_ENFLAME NLL_LOSS2D_BWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS2D_BWD")
     N, C, H, W = self.shape
     HW = H * W
     total = N * HW
@@ -449,7 +540,8 @@ def nll_loss2d_backward(
     # Non-contiguous layouts would require host copies that lower to forbidden
     # aten::clone/zero_; use the shared stride-aware Triton implementation.
     if (
-        not self.is_contiguous()
+        (reduction_val == 1 and total_weight is None)
+        or not self.is_contiguous()
         or not grad_output.is_contiguous()
         or not target.is_contiguous()
         or (has_weight and not weight.is_contiguous())
@@ -655,7 +747,7 @@ def nll_loss_backward(
     ignore_index=-100,
     total_weight=None,
 ):
-    logger.debug("GEMS_ENFLAME NLL_LOSS_BWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS_BWD")
     N = 1 if self.ndim == 1 else self.shape[0]
     C = self.shape[-1]
     reduction = _as_int(reduction)
@@ -982,7 +1074,7 @@ def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     # V1 (skip autograd.Function wrapper) rolled back: the Autograd-key
     # override swallows grad-mode recording, so without apply() the
     # aten::nll_loss output loses requires_grad entirely (verified).
-    logger.debug("GEMS_ENFLAME NLL_LOSS_FWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS_FWD")
     return NllLossForwardFunctionGCU400.apply(
         self, target, weight, reduction, ignore_index
     )

@@ -543,7 +543,7 @@ def _launch_grid(theta, N, H, W, out):
 
 
 def cudnn_affine_grid_generator(theta, N, C, H, W):
-    logger.debug("GEMS_ENFLAMECUDNN_AFFINE_GRID_GENERATOR")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_AFFINE_GRID_GENERATOR")
     return _cudnn_affine_grid_generator_impl(theta, N, C, H, W)
 
 

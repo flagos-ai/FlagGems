@@ -26,6 +26,7 @@ from flag_gems.ops.layernorm import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 
 logger = logging.getLogger(__name__)
 PERSISTENT_WIDTH_LIMIT = 16384
@@ -70,6 +71,10 @@ def layer_norm(
         or input.shape[-len(normalized_shape) :] != normalized_shape
     ):
         raise ValueError("normalized_shape must match a nonempty suffix of input.shape")
+    if input.dtype == torch.float64 and runtime.device.support_fp64:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+
+        return generic_forward(input, normalized_shape, weight, bias, eps)
     if input.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise TypeError("layer_norm supports float16, bfloat16, and float32 inputs")
     for parameter in (weight, bias):
@@ -82,20 +87,18 @@ def layer_norm(
                 raise TypeError(
                     "affine parameters must have input dtype or float32 dtype"
                 )
-    width = math.prod(normalized_shape)
-    if width == 0:
-        raise NotImplementedError("zero-sized normalized dimensions are not supported")
-    rows = input.numel() // width
-    if rows == 0:
-        return (
-            torch.empty_like(input),
-            torch.empty(0, dtype=torch.float32, device=input.device),
-            torch.empty(0, dtype=torch.float32, device=input.device),
-        )
+    if input.numel() == 0:
+        # The shared path returns ATen's correctly shaped empty statistics
+        # and handles zero reduced extent without launching a native tile.
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+        return generic_forward(input, normalized_shape, weight, bias, eps)
+    width = math.prod(normalized_shape)
+    rows = input.numel() // width
+
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     output = torch.empty_like(input)
     # Native LayerNorm exposes FP32 statistics for half-precision inputs.
     mean = torch.empty(rows, dtype=torch.float32, device=input.device)

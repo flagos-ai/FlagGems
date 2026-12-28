@@ -1061,7 +1061,7 @@ def igammac_backward(grad_out: torch.Tensor, a: torch.Tensor, x: torch.Tensor):
     the autograd wrapper. The gradient with respect to ``a`` has no elementary
     closed form and is not implemented (returns None).
     """
-    logger.debug("GEMS_ENFLAME IGAMMAC_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 IGAMMAC_BACKWARD")
     if a.device.type != flag_gems.device or x.device.type != flag_gems.device:
         raise ValueError(
             f"igammac_backward: inputs must be on {flag_gems.device} device"
@@ -1115,7 +1115,7 @@ class IgammacFunction(torch.autograd.Function):
 
 
 def igammac(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
-    logger.debug("GEMS_ENFLAME IGAMMAC")
+    logger.debug("GEMS_ENFLAME_GCU400 IGAMMAC")
     if out is not None:
         return _igammac_forward(a, x, out=out)
     return IgammacFunction.apply(a, x)
@@ -1165,5 +1165,5 @@ def _igammac_forward(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = No
 
 
 def igammac_out(a: torch.Tensor, x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME IGAMMAC_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 IGAMMAC_OUT")
     return igammac(a, x, out=out)

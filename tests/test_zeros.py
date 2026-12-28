@@ -14,6 +14,7 @@
 
 import importlib
 import math
+import types
 
 import pytest
 import torch
@@ -43,6 +44,99 @@ def test_zeros(shape, dtype):
 
     utils.gems_assert_equal(
         res_out, torch.zeros(shape, dtype=dtype, device=expected_dev)
+    )
+
+
+# Launch-grid capping for tensors whose 1-D grid would exceed the backend
+# program limit (Issue #8848). Vendors shipping their own zeros kernel skip
+# these, they are covered by their own launch-planning tests.
+GENERIC_BLOCK_SIZE = 1024
+
+
+@pytest.fixture
+def generic_zeros_ops():
+    ops = importlib.import_module(flag_gems.zeros.__module__)
+    if ops.__name__ != "flag_gems.ops.zeros":
+        pytest.skip(f"{ops.__name__} overrides the generic zeros launcher")
+    return ops
+
+
+def _metadata_only_tensor(numel):
+    class MetadataOnlyTensor:
+        dtype = torch.bool
+        device = torch.device(flag_gems.device)
+
+        def numel(self):
+            return numel
+
+        def is_contiguous(self):
+            return True
+
+    return MetadataOnlyTensor()
+
+
+@pytest.mark.zeros
+@pytest.mark.zero_
+@pytest.mark.parametrize("numel", [1023, 1024, 1025, 4096 * 1024 + 1, 2**24 * 1024])
+def test_zero_launch_grid_capped_at_program_limit(
+    generic_zeros_ops, monkeypatch, numel
+):
+    # gridX >= 2**24 is rejected by the Hygon launch path (#8848), so the grid
+    # must stay within the vendor program budget pointwise_dynamic honours.
+    max_programs = 4096
+    monkeypatch.setattr(
+        generic_zeros_ops,
+        "get_codegen_config",
+        lambda: types.SimpleNamespace(max_grid_size=(max_programs, 1, 1)),
+    )
+    tensor = _metadata_only_tensor(numel)
+    launches = []
+
+    class CaptureKernel:
+        def __getitem__(self, grid):
+            def capture(out, size, **meta):
+                assert out is tensor
+                assert size == numel
+                launches.append(grid(meta) if callable(grid) else grid)
+
+            return capture
+
+    monkeypatch.setattr(generic_zeros_ops, "zeros_kernel", CaptureKernel())
+    assert generic_zeros_ops.zero_(tensor) is tensor
+    assert launches
+    expected_grid = (min(math.ceil(numel / GENERIC_BLOCK_SIZE), max_programs),)
+    for grid in launches:
+        assert grid == expected_grid
+
+
+@pytest.mark.zeros
+@pytest.mark.zero_
+def test_zero_capped_grid_covers_all_tiles(generic_zeros_ops, monkeypatch):
+    # Force several grid-stride rounds on a small tensor; guards and gaps in the
+    # backing storage catch blocks that are missed or written twice.
+    monkeypatch.setattr(
+        generic_zeros_ops,
+        "get_codegen_config",
+        lambda: types.SimpleNamespace(max_grid_size=(2, 1, 1)),
+    )
+    guard = 37
+    numel = 9 * GENERIC_BLOCK_SIZE + 257
+    base = torch.full(
+        (numel + 2 * guard,), 7, dtype=torch.int8, device=flag_gems.device
+    )
+    view = base[guard : guard + numel]
+    flag_gems.zero_(view)
+    torch.testing.assert_close(
+        view.cpu(), torch.zeros(numel, dtype=torch.int8), rtol=0, atol=0
+    )
+    guards = torch.cat((base[:guard].cpu(), base[-guard:].cpu()))
+    torch.testing.assert_close(
+        guards, torch.full((2 * guard,), 7, dtype=torch.int8), rtol=0, atol=0
+    )
+
+    out = flag_gems.zeros((numel,), dtype=torch.int8, device=flag_gems.device)
+    torch.testing.assert_close(
+        out.cpu(), torch.zeros(numel, dtype=torch.int8), rtol=0, atol=0
     )
 
 

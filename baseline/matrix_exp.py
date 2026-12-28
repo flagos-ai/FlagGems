@@ -17,13 +17,8 @@ NATIVE_UNAVAILABLE_REASON = None
 BASELINE_STATUS = "IMPLEMENTED_UNVERIFIED"
 BENCHMARK_SOURCES = ["benchmark/test_matrix_exp.py"]
 
-GRID = [
-    {"shape": [64], "key": [64]},
-    {"shape": [1024], "key": [1024]},
-    {"shape": [2048], "key": [2048]},
-    {"shape": [4096], "key": [4096]},
-    {"shape": [65536], "key": [65536]},
-]
+# benchmark/test_matrix_exp.py::MatrixExpBenchmark uses square inputs.
+GRID = [(n, n) for n in (16, 32, 64, 128, 256, 512)]
 
 
 def native():
@@ -39,15 +34,15 @@ def grid():
 
 
 def build_inputs(binding, dtype, device):
-    shape = binding["shape"]
+    shape = binding
     # Generate input based on benchmark's input_fn
-    args = (_common.randn_like_dtype(shape, dtype, device),)
+    args = (torch.randn(shape, dtype=dtype, device=device) * 0.1,)
     kwargs = {}
     return args, kwargs
 
 
 def key_shape(binding):
-    return binding["key"]
+    return list(binding)
 
 
 def config(binding, dtype):

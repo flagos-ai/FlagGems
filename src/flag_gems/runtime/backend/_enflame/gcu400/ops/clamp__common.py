@@ -34,23 +34,27 @@ _FLAT_MAX_ELEMS = 1 << 31
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
 @triton.jit
 def clamp_func_tensor(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min_tensor(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 def clamp_tensor(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_TENSOR")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
@@ -62,7 +66,7 @@ def clamp_tensor(A, mini=None, maxi=None):
 
 
 def clamp_tensor_(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP__TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP__TENSOR")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
@@ -78,19 +82,23 @@ def clamp_tensor_(A, mini=None, maxi=None):
 )
 @triton.jit
 def clamp_func(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min(x, mini):
-    return tl.maximum(x.to(tl.float32), mini)
+    return tl.maximum(x.to(tl.float32), mini, propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 # --------------------------------------------------------------------------
@@ -133,11 +141,18 @@ def clamp_min_flat_kernel(
             if BODY == 2:
                 x = tl.load(x_ptr + off).to(tl.float32)
                 m = tl.load(mini_ptr + off).to(tl.float32)
-                tl.store(out_ptr + off, tl.maximum(m, x).to(out_ptr.dtype.element_ty))
+                tl.store(
+                    out_ptr + off,
+                    tl.maximum(m, x, propagate_nan=tl.PropagateNan.ALL).to(
+                        out_ptr.dtype.element_ty
+                    ),
+                )
             else:
                 x = tl.load(x_ptr + off)
                 m = tl.load(mini_ptr + off)
-                tl.store(out_ptr + off, tl.maximum(m, x))
+                tl.store(
+                    out_ptr + off, tl.maximum(m, x, propagate_nan=tl.PropagateNan.ALL)
+                )
         else:
             mask = off < N_total
             if BODY == 2:
@@ -145,13 +160,19 @@ def clamp_min_flat_kernel(
                 m = tl.load(mini_ptr + off, mask=mask).to(tl.float32)
                 tl.store(
                     out_ptr + off,
-                    tl.maximum(m, x).to(out_ptr.dtype.element_ty),
+                    tl.maximum(m, x, propagate_nan=tl.PropagateNan.ALL).to(
+                        out_ptr.dtype.element_ty
+                    ),
                     mask=mask,
                 )
             else:
                 x = tl.load(x_ptr + off, mask=mask)
                 m = tl.load(mini_ptr + off, mask=mask)
-                tl.store(out_ptr + off, tl.maximum(m, x), mask=mask)
+                tl.store(
+                    out_ptr + off,
+                    tl.maximum(m, x, propagate_nan=tl.PropagateNan.ALL),
+                    mask=mask,
+                )
 
 
 def _choose_cfg(n_total, dtype, inplace):
@@ -255,6 +276,12 @@ def clamp_min(A, mini):
     return _clamp_min_forward(A, mini)
 
 
+def _contiguous_bound(bound):
+    if isinstance(bound, torch.Tensor) and not bound.is_contiguous():
+        return bound.contiguous()
+    return bound
+
+
 def _clamp_min_forward(A, mini):
     if _flat_eligible(A, mini):
         out = torch.empty_like(A)
@@ -272,12 +299,18 @@ def _clamp_min_forward(A, mini):
                 f"Expected all tensors to be on the same device, "
                 f"but found at least two devices, {A.device} and {mini.device}"
             )
-        return clamp_func_min_tensor(A, mini)
+        mini_work = _contiguous_bound(mini)
+        if A.is_contiguous():
+            return clamp_func_min_tensor(A, mini_work)
+        res = clamp_func_min_tensor(A.contiguous(), mini_work)
+        out = torch.empty_like(A)
+        out.copy_(res)
+        return out
     return clamp_func_min(A, mini)
 
 
 def clamp_min_(A, mini):
-    logger.debug("GEMS_ENFLAME CLAMP__MIN")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP__MIN")
     if mini is None:
         raise ValueError("Mini must not be None")
     if _flat_eligible(A, mini):
@@ -295,12 +328,17 @@ def clamp_min_(A, mini):
                 f"Expected all tensors to be on the same device, "
                 f"but found at least two devices, {A.device} and {mini.device}"
             )
-        return clamp_func_min_tensor(A, mini, out0=A)
+        mini_work = _contiguous_bound(mini)
+        if A.is_contiguous():
+            return clamp_func_min_tensor(A, mini_work, out0=A)
+        res = clamp_func_min_tensor(A.contiguous(), mini_work)
+        A.copy_(res)
+        return A
     return clamp_func_min(A, mini, out0=A)
 
 
 def clamp(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
@@ -312,7 +350,7 @@ def clamp(A, mini=None, maxi=None):
 
 
 def clamp_(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP_")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:

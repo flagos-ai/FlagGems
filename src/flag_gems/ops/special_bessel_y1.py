@@ -48,6 +48,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
@@ -347,6 +348,10 @@ def _launch(x, out, n):
         block = _BLOCK_BIG
     else:
         block = min(max(_BLOCK, triton.next_power_of_2(n)), _BLOCK_BIG)
+    if block > _BLOCK and runtime.device.vendor_name == "metax":
+        # The 16384-element tile with one warp needs >4 KB/thread of private
+        # local memory on MetaX C550; the 1024-element tile stays in budget.
+        block = _BLOCK
     nblocks = triton.cdiv(n, block)
     if nblocks <= _TARGET_ITERS:
         grid_n = nblocks
@@ -390,6 +395,18 @@ def _launch(x, out, n):
 
 def special_bessel_y1(A):
     logger.debug("GEMS SPECIAL_BESSEL_Y1")
+    # ATen has no bessel_y1 CUDA kernel for float8 and raises NotImplementedError;
+    # the FlagGems contract matches special_psi: reject fp8 input.
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise TypeError(
+            f"special_bessel_y1: unsupported dtype {A.dtype}, only float32 and float64 are supported"
+        )
+    # ATen promotes integral inputs to float32 (wrapped-number semantics) and
+    # only rejects non-floating dtypes.
+    # The libdevice path stores back into the input dtype, so upcast the input
+    # before dispatching: int8 in, float32 out, matching ATen.
+    if A.dtype in (torch.int8, torch.uint8):
+        A = A.float()
     if A.dtype != torch.float32:
         # float64 needs the libdevice path for its tighter tolerance; every
         # other dtype keeps the previous promotion/validation behaviour.

@@ -100,7 +100,7 @@ def _launch_flat(inp, out):
 
 
 def square(A):
-    logger.debug("GEMS_ENFLAME SQUARE")
+    logger.debug("GEMS_ENFLAME_GCU400 SQUARE")
     n = A.numel()
     if (
         n < 256

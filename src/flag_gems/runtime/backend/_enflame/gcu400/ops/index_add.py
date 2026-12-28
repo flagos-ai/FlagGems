@@ -40,7 +40,12 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-from .index_select import index_select
+from .index_select import (
+    GCU_MAX_GRID_Y,
+    MAX_GRID_DIM,
+    index_select,
+    index_select_contiguous_kernel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -582,10 +587,238 @@ def _index_add_forward(inp, dim, index, src, alpha):
     return out
 
 
+# Contiguous-gather plans keyed by (dtype, shape, dim, index_len) cache the whole
+# host-side dispatch, including the compiled launcher, for repeated backward calls.
+_ISEL_PLANS = {}
+_ISEL_PLAN_CACHE_MAX = 256
+
+
+def _isel_hooks_active():
+    enter_hook = triton.knobs.runtime.launch_enter_hook
+    exit_hook = triton.knobs.runtime.launch_exit_hook
+    return bool(getattr(enter_hook, "calls", enter_hook)) or bool(
+        getattr(exit_hook, "calls", exit_hook)
+    )
+
+
+def _index_select_contiguous_launch(inp, dim, index):
+    """Replicates the contiguous fast path of index_select from a cached plan."""
+    if not inp.is_contiguous():
+        inp = inp.contiguous()
+    index_len = index.numel()
+    key = (
+        inp.dtype,
+        inp.shape,
+        dim,
+        index_len,
+        inp.data_ptr() % 16 == 0,
+        index.data_ptr() % 16 == 0,
+    )
+    plan = _ISEL_PLANS.get(key)
+    if plan is None:
+        shape = list(inp.shape)
+        if index_len == 0:
+            out_shape = list(shape)
+            out_shape[dim] = 0
+            _ISEL_PLANS[key] = (None, out_shape)
+            return inp.new_empty(out_shape)
+        N = shape[dim]
+        inner = 1
+        for size in shape[dim + 1 :]:
+            inner *= size
+        outer = inp.numel() // (N * inner)
+        total_p = outer * index_len
+        out_shape = list(shape)
+        out_shape[dim] = index_len
+        block_i = min(triton.next_power_of_2(inner), 65536)
+        if block_i <= 256 and total_p >= 32:
+            cap_j = max(16, min(1024, 8192 // block_i))
+            block_j = min(cap_j, max(16, triton.next_power_of_2(total_p // 16)))
+        else:
+            block_j = 1
+        grid_x = min(triton.cdiv(total_p, block_j), MAX_GRID_DIM)
+        grid_y = min(triton.cdiv(inner, block_i), GCU_MAX_GRID_Y)
+        if block_j > 1:
+            warps = 1
+        elif block_i <= 4096:
+            warps = 2
+        elif block_i <= 32768:
+            warps = 4
+        else:
+            warps = 2
+        fast = block_j > 1 and inner == block_i and total_p % block_j == 0
+        index_shift = index_len.bit_length() - 1
+        index_pow2 = (index_len & (index_len - 1)) == 0
+        outer_one = outer == 1
+        out = inp.new_empty(out_shape)
+        compiled = index_select_contiguous_kernel.fn[(grid_x, grid_y, 1)](
+            inp,
+            out,
+            index,
+            N,
+            inner,
+            index_len,
+            total_p,
+            index_shift,
+            block_i,
+            block_j,
+            grid_x,
+            outer_one,
+            fast,
+            index_pow2,
+            num_warps=warps,
+        )
+        plan = (
+            compiled.run,
+            compiled.function,
+            compiled.packed_metadata,
+            out_shape,
+            grid_x,
+            grid_y,
+            N,
+            inner,
+            index_len,
+            total_p,
+            index_shift,
+            block_i,
+            block_j,
+            outer_one,
+            fast,
+            index_pow2,
+        )
+        if len(_ISEL_PLANS) >= _ISEL_PLAN_CACHE_MAX:
+            _ISEL_PLANS.pop(next(iter(_ISEL_PLANS)))
+        _ISEL_PLANS[key] = plan
+        return out
+    if plan[0] is None:
+        return inp.new_empty(plan[1])
+    (
+        launcher,
+        function,
+        packed_metadata,
+        out_shape,
+        grid_x,
+        grid_y,
+        N,
+        inner,
+        index_len,
+        total_p,
+        index_shift,
+        block_i,
+        block_j,
+        outer_one,
+        fast,
+        index_pow2,
+    ) = plan
+    if _isel_hooks_active():
+        return index_select(inp, dim, index)
+    out = inp.new_empty(out_shape)
+    stream = triton.runtime.driver.active.get_current_stream(inp.device.index or 0)
+    launcher(
+        grid_x,
+        grid_y,
+        1,
+        stream,
+        function,
+        packed_metadata,
+        None,
+        None,
+        None,
+        inp,
+        out,
+        index,
+        N,
+        inner,
+        index_len,
+        total_p,
+        index_shift,
+        block_i,
+        block_j,
+        grid_x,
+        outer_one,
+        fast,
+        index_pow2,
+    )
+    return out
+
+
 def index_add_backward(grad_output, dim, index, alpha=1):
     """Source gradient: gather the output gradient at the scattered indices, scaled by alpha."""
-    logger.debug("GEMS_ENFLAME INDEX_ADD_BACKWARD")
-    grad_src = index_select(grad_output, dim, index)
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_ADD_BACKWARD")
+    dim = dim % grad_output.ndim
+    if index.ndim == 0:
+        index = index.unsqueeze(0)
+    index = index.contiguous()
+    if grad_output.is_contiguous() and not _isel_hooks_active():
+        plan = _ISEL_PLANS.get(
+            (
+                grad_output.dtype,
+                grad_output.shape,
+                dim,
+                index.numel(),
+                grad_output.data_ptr() % 16 == 0,
+                index.data_ptr() % 16 == 0,
+            )
+        )
+        if plan is not None and plan[0] is not None:
+            (
+                launcher,
+                function,
+                packed_metadata,
+                out_shape,
+                grid_x,
+                grid_y,
+                N,
+                inner,
+                index_len,
+                total_p,
+                index_shift,
+                block_i,
+                block_j,
+                outer_one,
+                fast,
+                index_pow2,
+            ) = plan
+            grad_src = grad_output.new_empty(out_shape)
+            stream = triton.runtime.driver.active.get_current_stream(
+                grad_output.device.index or 0
+            )
+            launcher(
+                grid_x,
+                grid_y,
+                1,
+                stream,
+                function,
+                packed_metadata,
+                None,
+                None,
+                None,
+                grad_output,
+                grad_src,
+                index,
+                N,
+                inner,
+                index_len,
+                total_p,
+                index_shift,
+                block_i,
+                block_j,
+                grid_x,
+                outer_one,
+                fast,
+                index_pow2,
+            )
+            if alpha == 1:
+                return grad_src
+            return grad_src * alpha
+    ndim = grad_output.ndim
+    inner = 1
+    for size in grad_output.shape[dim + 1 :]:
+        inner *= size
+    if dim != ndim - 1 and inner > 1 and index.numel() > 0 and grad_output.numel() > 0:
+        grad_src = _index_select_contiguous_launch(grad_output, dim, index)
+    else:
+        grad_src = index_select(grad_output, dim, index)
     if alpha == 1:
         return grad_src
     return grad_src * alpha
@@ -610,12 +843,12 @@ class _IndexAddOpFunction(torch.autograd.Function):
 
 
 def index_add(inp, dim, index, src, alpha=1):
-    logger.debug("GEMS_ENFLAME INDEX_ADD")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_ADD")
     return _IndexAddOpFunction.apply(inp, dim, index, src, alpha)
 
 
 def index_add_(inp, dim, index, src, alpha=1):
-    logger.debug("GEMS_ENFLAME INDEX_ADD_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_ADD_")
     _check_args(inp, dim, index, src)
     _index_add_impl(inp, index, src, dim, alpha)
     return inp

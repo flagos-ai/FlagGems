@@ -88,15 +88,41 @@ def _launch_cos(inp, out):
     return out
 
 
-def cos(A):
-    logger.debug("GEMS_ENFLAME COS")
+class CosFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        return _cos_forward(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.cos import _CosBackward
+        from flag_gems.ops.cos_backward import cos_backward
+
+        (A,) = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            return _CosBackward.apply(A, grad_output)
+        return cos_backward(grad_output, A)
+
+
+def _cos_forward(A):
     if _is_fast_path_applicable(A):
         return _launch_cos(A, torch.empty_like(A))
     return cos_func(A)
 
 
+def cos(A):
+    logger.debug("GEMS_ENFLAME_GCU400 COS")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return CosFunction.apply(A)
+    return _cos_forward(A)
+
+
+cos.attaches_autograd = True
+
+
 def cos_(A):
-    logger.debug("GEMS_ENFLAME COS_")
+    logger.debug("GEMS_ENFLAME_GCU400 COS_")
     if _is_fast_path_applicable(A):
         return _launch_cos(A, A)
     cos_func(A, out0=A)

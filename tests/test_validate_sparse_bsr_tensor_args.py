@@ -204,6 +204,9 @@ flag_gems.runtime.torch_device_fn.synchronize()
         env=child_env,
         capture_output=True,
         text=True,
+        # Vendor runtimes can print raw non-UTF-8 bytes in a device-assert
+        # message; decode tolerantly so the assertion below sees the text.
+        errors="replace",
         timeout=60,
     )
     assert result.returncode != 0, "invalid index content was silently accepted"
