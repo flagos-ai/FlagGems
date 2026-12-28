@@ -420,7 +420,7 @@ def test__coalesce_nan_inf(case, dtype, scenario):
     assert not inp.is_coalesced()
 
 
-@pytest.mark.underscore_coalesce_out
+@pytest.mark.coalesce_out
 @pytest.mark.parametrize("case", _COALESCE_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test__coalesce_out(case, dtype):
@@ -497,7 +497,7 @@ def test__coalesce_dense_dims(shape, dense_shape, dtype):
     assert not inp.is_coalesced()
 
 
-@pytest.mark.underscore_coalesce_out
+@pytest.mark.coalesce_out
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
     if dtype == torch.float64 and not utils.fp64_is_supported:
@@ -523,7 +523,7 @@ def test__coalesce_rejects_coalesced_input():
         flag_gems._coalesce(inp)
 
 
-@pytest.mark.underscore_coalesce_out
+@pytest.mark.coalesce_out
 def test__coalesce_out_rejects_wrong_dtype_and_shape():
     inp = _make_sparse_input((8, 8), 40, torch.float32)
     # FP64 out tensors are silently coerced on backends without FP64 support,
