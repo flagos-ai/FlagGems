@@ -660,7 +660,7 @@ def _foreach_add__List(self, other, alpha=1):
     logger.debug("GEMS_MTHREADS _FOREACH_ADD__LIST")
 
     if not _list_supported(self):
-        return default_foreach_add__List(self, other, alpha)
+        return default_foreach_add__List(self, other, alpha=alpha)
 
     with torch_device_fn.device(
         self[0].device

@@ -325,8 +325,8 @@ def test_logical_view_flags(kind, requires_grad):
             torch.autograd.grad(y, x, grad)[0].cpu(),
             utils.to_reference(grad.reshape(1).cpu()),
         )
-    if y.device.type == "npu":
-        # NPU fill_ writes physical storage without applying logical flags.
+    if y.device.type == "npu" or flag_gems.vendor_name == "enflame":
+        # NPU/GCU fill_ writes physical storage without applying logical flags.
         # Write through an unflagged alias, keeping the same version counter.
         physical = y
         value = 2 + 1j
@@ -353,4 +353,7 @@ def test_noncontiguous_negative_gradient():
     expected = torch.ops.aten._unsafe_view(x, (2,))
     got = torch.autograd.grad(actual, x, grad)[0]
     want = torch.autograd.grad(expected, x, grad)[0]
+    if flag_gems.vendor_name == "enflame":
+        # GCU assert_close compares physical storage and ignores the lazy neg flag.
+        want = want.cpu()
     utils.gems_assert_equal(got, utils.to_reference(want))

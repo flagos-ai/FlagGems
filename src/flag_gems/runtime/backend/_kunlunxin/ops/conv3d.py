@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -222,15 +223,42 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     else:
         stride_depth = stride_height = stride_width = stride
 
-    if isinstance(padding, (list, tuple)):
-        padding_depth, padding_height, padding_width = padding
-    else:
-        padding_depth = padding_height = padding_width = padding
-
     if isinstance(dilation, (list, tuple)):
         dilation_depth, dilation_height, dilation_width = dilation
     else:
         dilation_depth = dilation_height = dilation_width = dilation
+
+    output_crop = None
+    if isinstance(padding, str):
+        if padding == "same":
+            assert (stride_depth, stride_height, stride_width) == (1, 1, 1), (
+                "Doesn't support any stride values other than 1 in "
+                f"padding = 'same' mode, received stride value {stride}"
+            )
+            dilations = (dilation_depth, dilation_height, dilation_width)
+            kernels = weight.shape[2:]
+            padding_dims = [
+                math.ceil(d * (k - 1) / 2) for d, k in zip(dilations, kernels)
+            ]
+            # Symmetric padding is one element too wide when the total pad is
+            # odd; drop the extra leading slice to match torch's
+            # floor-left/ceil-right split.
+            output_crop = [
+                max(0, 2 * p - d * (k - 1))
+                for p, d, k in zip(padding_dims, dilations, kernels)
+            ]
+        elif padding == "valid":
+            padding_dims = [0, 0, 0]
+        else:
+            raise ValueError(
+                f"Unsupported padding string: {padding}, "
+                "only 'valid'/'same' are allowed."
+            )
+        padding_depth, padding_height, padding_width = padding_dims
+    elif isinstance(padding, (list, tuple)):
+        padding_depth, padding_height, padding_width = padding
+    else:
+        padding_depth = padding_height = padding_width = padding
 
     in_n, in_c, input_depth, input_height, input_width = input.shape
     out_c, weight_c, weight_depth, weight_height, weight_width = weight.shape
@@ -380,5 +408,16 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     # Convert back to original dtype if we promoted to fp32
     if output_dtype != torch.float32:
         accumulator = accumulator.to(output_dtype)
+
+    if output_crop is not None and any(output_crop):
+        accumulator = accumulator.narrow(
+            2, output_crop[0], accumulator.shape[2] - output_crop[0]
+        )
+        accumulator = accumulator.narrow(
+            3, output_crop[1], accumulator.shape[3] - output_crop[1]
+        )
+        accumulator = accumulator.narrow(
+            4, output_crop[2], accumulator.shape[4] - output_crop[2]
+        )
 
     return accumulator

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import sys
 
 import torch
 import triton
@@ -162,7 +163,12 @@ def tril_backward(
 
     def grid(meta):
         tiles = triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(M, meta["BLOCK_M"]) * B
-        return (min(tiles, _MAX_GRID_X),)
+        # The common tril_backward module mirrors this entry and exposes
+        # _GRID_LIMIT, which tests monkeypatch to exercise the strided grid.
+        common = sys.modules.get("flag_gems.ops.tril_backward")
+        limit = getattr(common, "_GRID_LIMIT", None)
+        limit = _MAX_GRID_X if limit is None else min(limit, _MAX_GRID_X)
+        return (min(tiles, limit),)
 
     with torch_device_fn.device(grad.device):
         _tril_backward_kernel[grid](

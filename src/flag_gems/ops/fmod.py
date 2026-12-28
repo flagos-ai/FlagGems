@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+import re
+from importlib.metadata import PackageNotFoundError, version
 
 import torch
 import triton
@@ -21,43 +23,113 @@ import triton.language as tl
 from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.ops.sum import sum_dim
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    FP8_STORAGE_DTYPES,
+    cast_operand,
+    kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
+    pointwise_output,
+    promoted_dtypes,
+    scalar_payload,
+)
 from flag_gems.utils.triton_lang_extension import fmod as _fmod
 from flag_gems.utils.triton_lang_extension import trunc as _trunc
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+def _musa_fmod_uses_wide_scalar():
+    # torch_musa 2.9.1 stopped rounding vector scalars to the storage dtype.
+    try:
+        release = re.match(r"(\d+)\.(\d+)\.(\d+)", version("torch-musa"))
+    except PackageNotFoundError:
+        return False
+    return release is not None and tuple(map(int, release.groups())) >= (2, 9, 1)
+
+
+_MUSA_FMOD_WIDE_SCALAR = _musa_fmod_uses_wide_scalar()
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def fmod_func(x, y):
-    # Integer dtypes take the native remainder: the fp32 roundtrip loses the
-    # C-division-by-zero contract (ATen yields -1 / 255 there, the fp32 path
-    # yields 0) and int64 values above 2**24 would round in the fp32 cast.
-    # Native % matches ATen's srem semantics exactly (sign follows dividend).
-    if x.dtype.is_int() or y.dtype.is_int():
+def fmod_func(x, y, DTYPE: tl.constexpr):
+    # fmod converts operands to the common dtype before evaluating opmath.
+    x = x.to(DTYPE)
+    y = y.to(DTYPE)
+    if DTYPE.is_int():
         return x % y
-    # Convert to float32 for computation to avoid libdevice float16/bfloat16 issues
-    dtype = x.dtype
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-    result = _fmod(x_fp32, y_fp32)
-    return result.to(dtype)
+    elif DTYPE == tl.float64:
+        return _fmod(x, y)
+    else:
+        return _fmod(x.to(tl.float32), y.to(tl.float32))
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def fmod_func_tensor_scalar(x, y):
-    if x.dtype.is_int():
-        # The scalar y carries no dtype of its own; cast it into the tensor's
-        # window (wrapped-number semantics) before the remainder so Triton's
-        # int32 promotion cannot trip the signedness check against uint8.
-        return (x % y.to(x.dtype)).to(x.dtype)
-    # Convert to float32 for computation to avoid libdevice float16/bfloat16 issues
-    dtype = x.dtype
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-    result = _fmod(x_fp32, y_fp32)
-    return result.to(dtype)
+def fmod_func_tensor_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    x = x.to(DTYPE)
+    y = cast_operand(y, DTYPE, Y_BITS)
+    if DTYPE.is_int():
+        return x % y
+    elif DTYPE == tl.float64:
+        return _fmod(x, y)
+    else:
+        return _fmod(x.to(tl.float32), y.to(tl.float32))
+
+
+def _fmod_impl(A, B, out=None):
+    tensor_rhs = isinstance(B, torch.Tensor)
+    _, result = promoted_dtypes(A, B, allow_fp8_storage=tensor_rhs)
+    # A mixed bool/numeric call can promote to a supported numeric dtype.
+    if result == torch.bool:
+        raise NotImplementedError("fmod is not implemented for Bool")
+    output = pointwise_output((A, B), result, out)
+    if tensor_rhs:
+        if A.device.type == "npu" and (
+            A.dtype == torch.float64 or B.dtype == torch.float64
+        ):
+            A, B = narrow_ascend_weak_fp64_tensors(A, B, result)
+        # FP8 is a storage dtype. Evaluate in FP32 and use the FP8 output.
+        compute = tl.float32 if result in FP8_STORAGE_DTYPES else kernel_dtype(result)
+        if (
+            A.device.type == "npu"
+            and result == output.dtype == torch.float16
+            and A.dtype != B.dtype
+            and A.dtype != torch.float64
+            and B.dtype != torch.float64
+        ):
+            from flag_gems.runtime.backend._ascend.fmod_fp32 import fmod_low_tensor
+
+            return fmod_low_tensor(A, B, compute, out0=output)
+        return fmod_func(A, B, compute, out0=output)
+    if result == output.dtype == torch.float64 and A.device.type == "npu":
+        from flag_gems.runtime.backend._ascend.fmod_fp64 import (
+            SIGNED_FP64_SOURCE_DTYPES,
+            scalar_forward,
+        )
+
+        if A.dtype == torch.float64 or A.dtype in SIGNED_FP64_SOURCE_DTYPES:
+            return scalar_forward(A, B, output)
+    scalar_dtype = result
+    # Older MUSA uses a wide scalar for the singleton kernel only.
+    if (
+        A.device.type == "musa"
+        and result in (torch.float16, torch.bfloat16)
+        and (_MUSA_FMOD_WIDE_SCALAR or A.numel() == 1)
+    ):
+        scalar_dtype = torch.float32
+    scalar, is_bits = scalar_payload(B, scalar_dtype)
+    return fmod_func_tensor_scalar(
+        A, scalar, kernel_dtype(scalar_dtype), is_bits, out0=output
+    )
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -98,7 +170,7 @@ class _FmodTensor(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, y):
         ctx.save_for_backward(x, y)
-        return fmod_func(x, y)
+        return _fmod_impl(x, y)
 
     @staticmethod
     def backward(ctx, grad):
@@ -118,44 +190,32 @@ class _FmodTensor(torch.autograd.Function):
 class _FmodScalar(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, y):
-        return fmod_func_tensor_scalar(x, y)
+        return _fmod_impl(x, y)
 
     @staticmethod
     def backward(ctx, grad):
         return grad, None
 
 
-def _reject_bool(*operands):
-    # ATen has no fmod kernel for bool ("fmod_cuda" not implemented for
-    # 'Bool'); mirror that instead of computing on a silently promoted path.
-    for op in operands:
-        if isinstance(op, torch.Tensor) and op.dtype == torch.bool:
-            raise NotImplementedError("\"fmod_cuda\" not implemented for 'Bool'")
-
-
 def fmod_tensor(A, B):
     logger.debug("GEMS FMOD_TENSOR")
-    _reject_bool(A, B)
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return _FmodTensor.apply(A, B)
-    return fmod_func(A, B)
+    return _fmod_impl(A, B)
 
 
 def fmod_scalar(A, B):
     logger.debug("GEMS FMOD_SCALAR")
-    _reject_bool(A)
     if torch.is_grad_enabled() and A.requires_grad:
         return _FmodScalar.apply(A, B)
-    return fmod_func_tensor_scalar(A, B)
+    return _fmod_impl(A, B)
 
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS FMOD_TENSOR_")
-    _reject_bool(A, B)
-    return fmod_func(A, B, out0=A)
+    return _fmod_impl(A, B, A)
 
 
 def fmod_scalar_(A, B):
     logger.debug("GEMS FMOD_SCALAR_")
-    _reject_bool(A)
-    return fmod_func_tensor_scalar(A, B, out0=A)
+    return _fmod_impl(A, B, A)

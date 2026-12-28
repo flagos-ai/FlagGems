@@ -25,7 +25,7 @@ from .acos_ import acos_
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import run as adaptive_max_pool3d_backward
-from .addmm import addmm, addmm_out
+from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmm_ import addmm_
 from .arccos_ import arccos_
 from .arccosh_ import arccosh_
@@ -60,6 +60,7 @@ from .embedding_bag_backward import _embedding_bag_backward
 from .expand_copy import expand_copy
 from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
 from .feature_dropout import feature_dropout
+from .fft_ifftshift import fft_ifftshift
 from .float_power_scalar_tensor import (
     float_power_scalar_tensor,
     float_power_scalar_tensor_out,
@@ -211,6 +212,8 @@ __all__ = [
     "adaptive_max_pool3d_backward",
     "addmm",
     "addmm_",
+    "addmm_dtype",
+    "addmm_dtype_out",
     "addmm_out",
     "arccos_",
     "arccosh_",
@@ -239,6 +242,7 @@ __all__ = [
     "expand_copy",
     "fake_quantize_per_tensor_affine",
     "feature_dropout",
+    "fft_ifftshift",
     "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",
