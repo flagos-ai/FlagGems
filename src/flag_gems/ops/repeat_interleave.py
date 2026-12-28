@@ -735,7 +735,9 @@ def _repeat_gather(inp, repeats, dim, output_size, prefix_fn=None, indices_fn=No
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_SELF_TENSOR")
-    if _needs_gather(inp):
+    # On Ascend, separate the prefix search from the indirect input load.
+    # BiSheng can abort when both are fused in the generic copy kernel.
+    if device.name == "npu" or _needs_gather(inp):
         return _repeat_gather(inp, repeats, dim, output_size)
     if (
         output_size is None
