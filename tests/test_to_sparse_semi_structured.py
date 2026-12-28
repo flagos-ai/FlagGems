@@ -231,6 +231,10 @@ def _assert_sss_klx(dense, equal_nan=False):
 @pytest.mark.to_sparse_semi_structured
 @pytest.mark.parametrize("dtype", _dtype_params(DTYPES))
 @pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aten::_to_sparse_semi_structured is not supported on Ascend and has no CPU fallback kernel",
+)
 def test_to_sparse_semi_structured(shape, dtype):
     if _IS_KUNLUNXIN:
         _assert_sss_klx(_valid_dense(shape, dtype))
@@ -240,6 +244,10 @@ def test_to_sparse_semi_structured(shape, dtype):
 
 @pytest.mark.to_sparse_semi_structured
 @pytest.mark.parametrize("dtype", _dtype_params(DTYPES))
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aten::_to_sparse_semi_structured is not supported on Ascend and has no CPU fallback kernel",
+)
 def test_to_sparse_semi_structured_strided(dtype):
     # The mask buffer follows the tensor's own iteration order. For contiguous
     # inputs the fast kernel emits packed directly; a transposed view has dim0
@@ -266,6 +274,10 @@ def test_to_sparse_semi_structured_strided(dtype):
 @pytest.mark.to_sparse_semi_structured
 @pytest.mark.parametrize(
     "dtype", _dtype_params([torch.float16, torch.bfloat16, torch.float32])
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aten::_to_sparse_semi_structured is not supported on Ascend and has no CPU fallback kernel",
 )
 def test_to_sparse_semi_structured_special_values(dtype):
     rows, cols = (32, 64)
