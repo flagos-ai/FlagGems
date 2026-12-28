@@ -359,6 +359,7 @@ from .hardsigmoid import hardsigmoid
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hardsigmoid_out import hardsigmoid_out
 from .hardswish import hardswish
+from .hardswish_ import hardswish_
 from .hardswish_out import hardswish_out
 from .hardtanh_backward import hardtanh_backward
 from .hinge_embedding_loss import hinge_embedding_loss
@@ -1007,6 +1008,7 @@ __all__ = [
     "hardsigmoid_backward",
     "hardsigmoid_out",
     "hardswish",
+    "hardswish_",
     "hardswish_out",
     "hardtanh_backward",
     "hinge_embedding_loss",
