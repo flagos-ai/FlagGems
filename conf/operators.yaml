@@ -5356,6 +5356,7 @@ ops:
   - cudnn_affine_grid_generator_backward
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - Math
@@ -5368,6 +5369,7 @@ ops:
   - cudnn_affine_grid_generator_backward.out
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - Math
@@ -5380,6 +5382,7 @@ ops:
   - cudnn_affine_grid_generator.out
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
@@ -5662,6 +5665,7 @@ ops:
   - _cudnn_rnn_flatten_weight
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
@@ -5674,6 +5678,7 @@ ops:
   - _cudnn_rnn_flatten_weight.out
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
@@ -12073,6 +12078,7 @@ ops:
   - indices_copy
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - Sparse
@@ -12085,6 +12091,7 @@ ops:
   - indices_copy.out
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - Sparse
