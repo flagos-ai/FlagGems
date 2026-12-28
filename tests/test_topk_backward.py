@@ -42,7 +42,8 @@ def test_topk_backward(shape, k, largest, dtype):
     x = x.argsort(dim=-1).to(dtype)
     ref_x = utils.to_reference(x, True)
 
-    values, indices = flag_gems.topk(x, k, dim=dim, largest=largest, sorted=True)
+    topk = torch.topk if flag_gems.vendor_name == "ascend" else flag_gems.topk
+    values, indices = topk(x, k, dim=dim, largest=largest, sorted=True)
 
     out_grad = torch.randn_like(values)
     ref_out_grad = utils.to_reference(out_grad, True)

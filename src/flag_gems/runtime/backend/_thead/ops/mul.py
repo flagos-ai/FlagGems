@@ -16,6 +16,8 @@ from flag_gems.ops.mul import (
     _mul_,
     _mul_contiguous_tile,
     _prune_contiguous_configs,
+    _store_mul_result,
+    _widen_fp8,
     mul_broadcast_get_configs,
     mul_kernel,
 )
@@ -67,8 +69,10 @@ def mul_contiguous_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, y_ptr.dtype.element_ty)
         out = x & y if IS_BOOL else x * y
-        tl.store(output_ptr + offsets, out, mask=mask)
+        _store_mul_result(output_ptr + offsets, out, mask=mask)
 
 
 def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
@@ -261,13 +265,15 @@ def mul_scalar_kernel(
     # grids, so only the final partial tile requires a mask.
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x * 0.5 if HALF else (x & scalar if IS_BOOL else x * scalar)
-        tl.store(output_ptr + offsets, value)
+        _store_mul_result(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x * 0.5 if HALF else (x & scalar if IS_BOOL else x * scalar)
-        tl.store(output_ptr + offsets, value, mask=mask)
+        _store_mul_result(output_ptr + offsets, value, mask=mask)
 
 
 def _launch_scalar(tensor, scalar, output, dtype):
@@ -397,14 +403,18 @@ def mul_broadcast_2d_kernel(
     if EVEN_SIZE:
         a = tl.load(a_ptr + row * a_s0 + col * a_s1)
         b = tl.load(b_ptr + row * b_s0 + col * b_s1)
+        a = _widen_fp8(a, a_ptr.dtype.element_ty)
+        b = _widen_fp8(b, b_ptr.dtype.element_ty)
         value = a & b if IS_BOOL else a * b
-        tl.store(out_ptr + row * out_s0 + col * out_s1, value)
+        _store_mul_result(out_ptr + row * out_s0 + col * out_s1, value)
     else:
         mask = offsets < n_elements
-        a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask=mask, other=0)
-        b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask=mask, other=0)
+        a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask=mask)
+        b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask=mask)
+        a = _widen_fp8(a, a_ptr.dtype.element_ty)
+        b = _widen_fp8(b, b_ptr.dtype.element_ty)
         value = a & b if IS_BOOL else a * b
-        tl.store(out_ptr + row * out_s0 + col * out_s1, value, mask=mask)
+        _store_mul_result(out_ptr + row * out_s0 + col * out_s1, value, mask=mask)
 
 
 # Reuse common validation and fallbacks with this backend's launch policies.

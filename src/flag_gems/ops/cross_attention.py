@@ -22,6 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.device_info import get_max_shared_memory
@@ -464,6 +465,11 @@ def cross_attention(query, key, value, attn_mask=None, scale=None):
         batch,
         query_heads,
     )
+    if runtime.device.vendor_name == "mthreads" and block_m == 128 and num_warps == 4:
+        # MUSA's Triton backend miscompiles the 128x128 4-warp tile (rows near
+        # the end of each query tile come out wrong); 8 warps compute it
+        # correctly at the same tile size.
+        num_warps = 8
     # The tiling table is tuned on a 227 KB-smem part; a 128-wide K/V tile at
     # two pipeline stages needs 128-147 KB, which a 64 KB device (Hygon)
     # rejects at launch. Keep the Q/V operand tiles, then shrink the pipelined
