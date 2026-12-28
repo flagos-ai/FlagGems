@@ -24,6 +24,7 @@ from .accuracy_utils import (
     POINTWISE_SHAPES,
     SCALARS,
     gems_assert_close,
+    gems_assert_equal,
     randint_in_range,
     ref_fmod,
     to_reference,
@@ -36,6 +37,26 @@ pytestmark = pytest.mark.skipif(
     flag_gems.vendor_name == "ascend",
     reason="fmod kernels fail to lower on Ascend (MLIRCompilationError)",
 )
+
+
+def _scalar_fmod_reference(inp, scalar, *, inplace=False):
+    ref = to_reference(inp)
+    if (
+        flag_gems.vendor_name == "mthreads"
+        and ref.device.type == "cpu"
+        and ref.dtype in (torch.float16, torch.bfloat16)
+    ):
+        if utils._reference_fmod_scalar_dtype(ref, ref.dtype) == torch.float32:
+            # The MUSA wide-scalar path keeps Python scalars in FP32. CPU half and bfloat16
+            # fmod round the divisor first, so reproduce MUSA opmath on CPU
+            # and independently check it against the native device operator.
+            expected = ref_fmod(ref.float(), scalar).to(ref.dtype)
+            native = inp.clone().fmod_(scalar) if inplace else torch.fmod(inp, scalar)
+            native = to_reference(native)
+            assert native.dtype == expected.dtype
+            gems_assert_equal(native.view(torch.int16), expected.view(torch.int16))
+            return expected
+    return ref_fmod(ref, scalar)
 
 
 @pytest.mark.fmod
@@ -80,8 +101,7 @@ def test_fmod_tensor_byte(shape, dtype):
 def test_fmod_scalar(shape, scalar, dtype):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = scalar if scalar != 0 else 1.0
-    ref_inp1 = to_reference(inp1, True)
-    ref_out = ref_fmod(ref_inp1, inp2)
+    ref_out = _scalar_fmod_reference(inp1, inp2)
     res_out = flag_gems.fmod_scalar(inp1, inp2)
     atol = 1e-3 if abs(scalar) < 0.01 else 1e-4
     gems_assert_close(res_out, ref_out, dtype, atol=atol)
@@ -108,8 +128,7 @@ def test_fmod_tensor_inplace(shape, dtype):
 def test_fmod_scalar_inplace(shape, scalar, dtype):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = scalar if scalar != 0 else 1.0
-    ref_inp1 = to_reference(inp1.clone(), True)
-    ref_out = ref_fmod(ref_inp1, inp2)
+    ref_out = _scalar_fmod_reference(inp1.clone(), inp2, inplace=True)
     res_out = flag_gems.fmod_scalar_(inp1, inp2)
     atol = 1e-3 if abs(scalar) < 0.01 else 1e-4
     gems_assert_close(res_out, ref_out, dtype, atol=atol)
@@ -196,7 +215,7 @@ def test_fmod_scalar_value_ranges(shape, rng, dtype):
     inp1 = _make_fmod_input(shape, dtype, lo, hi)
     ref_inp1 = to_reference(inp1, True)
 
-    ref_out = ref_fmod(ref_inp1, 3.0)
+    ref_out = ref_fmod(ref_inp1, 3.0, scalar_dtype=dtype)
     res_out = flag_gems.fmod_scalar(inp1, 3.0)
     gems_assert_close(res_out, ref_out, dtype)
 
@@ -233,7 +252,7 @@ def test_fmod_scalar_params(shape, val, dtype):
     inp2 = val if val != 0 else 1.0
     ref_inp1 = to_reference(inp1, True)
 
-    ref_out = ref_fmod(ref_inp1, inp2)
+    ref_out = ref_fmod(ref_inp1, inp2, scalar_dtype=dtype)
     res_out = flag_gems.fmod_scalar(inp1, inp2)
     gems_assert_close(res_out, ref_out, dtype, atol=1e-3, equal_nan=True)
 
@@ -258,9 +277,56 @@ def test_fmod_scalar_broadcast(shapes, dtype):
     expanded = inp1.expand(shape)
     ref_inp1 = to_reference(expanded, True)
 
-    ref_out = ref_fmod(ref_inp1, 3.0)
+    ref_out = ref_fmod(ref_inp1, 3.0, scalar_dtype=dtype)
     res_out = flag_gems.fmod_scalar(expanded, 3.0)
     gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
+def test_fmod_preserves_wide_values(dtype):
+    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref = torch.tensor([16777217, -16777217, 2**40 + 1], dtype=dtype)
+    rhs = torch.full_like(ref, 3)
+    actual = flag_gems.fmod_tensor(ref.to(flag_gems.device), rhs.to(flag_gems.device))
+    expected = torch.fmod(ref, rhs)
+    if dtype == torch.int64:
+        gems_assert_equal(actual, expected)
+    else:
+        gems_assert_close(actual, expected, expected.dtype)
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.fmod_scalar_
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("divisor", [-0.999, 0.1])
+@pytest.mark.parametrize("shape", [(), (1, 1), (2,), (64, 128), (128, 64)])
+def test_mthreads_fmod_scalar_precision(dtype, divisor, shape):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("MUSA scalar precision contract")
+    if len(shape) == 2 and max(shape) > 1:
+        values = torch.arange(-4096, 4096, dtype=torch.float32).div_(257)
+        values = values.to(device=flag_gems.device, dtype=dtype).reshape(64, 128)
+        if shape == (128, 64):
+            values = values.t()
+    else:
+        values = torch.full(shape, 4.99609375, device=flag_gems.device, dtype=dtype)
+
+    expected = torch.fmod(values, divisor)
+    actual = flag_gems.fmod_scalar(values, divisor)
+    assert actual.device == expected.device
+    # MUSA-specific exact scalar rounding, including the in-place variant.
+    gems_assert_equal(actual, to_reference(expected))
+
+    expected = values.clone()
+    actual = values.clone()
+    expected.fmod_(divisor)
+    ret = flag_gems.fmod_scalar_(actual, divisor)
+    assert ret is actual
+    assert actual.device == expected.device
+    # MUSA-specific exact scalar rounding, including the in-place variant.
+    gems_assert_equal(actual, to_reference(expected))
 
 
 # ---------------------------------------------------------------------------
@@ -508,3 +574,37 @@ def test_fmod_tensor_bool_rejects(dtype):
     other = torch.tensor([True, True], device=flag_gems.device)
     with pytest.raises(NotImplementedError):
         flag_gems.fmod_tensor(inp, other)
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.fmod_scalar_
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("divisor", [-0.999, 0.1001])
+def test_fmod_scalar_reference_rounding_before_widening(dtype, divisor):
+    values = torch.tensor(
+        [
+            -3.0,
+            -2.0,
+            -1.0,
+            -0.99609375,
+            -0.0,
+            0.0,
+            0.99609375,
+            1.0,
+            1.4765625,
+            2.0,
+            2.34375,
+            4.99609375,
+        ],
+        dtype=dtype,
+    )
+    rounded = torch.tensor(
+        divisor, dtype=utils._reference_fmod_scalar_dtype(values, dtype)
+    ).double()
+    expected = torch.fmod(values.double(), rounded).to(dtype)
+    gold = ref_fmod(values.double(), divisor, scalar_dtype=dtype).to(dtype)
+    utils.gems_assert_equal(gold, expected)
+    candidate = values.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.fmod_scalar(candidate, divisor), expected)
+    assert flag_gems.fmod_scalar_(candidate, divisor) is candidate
+    utils.gems_assert_equal(candidate, expected)
