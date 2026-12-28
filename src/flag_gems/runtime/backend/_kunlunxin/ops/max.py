@@ -68,9 +68,18 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 # editing any .xpu -- the compile-cache key is the .o content digest, so a stale
 # .o silently keeps the old code.
 _MAX_OBJ = os.path.join(os.path.dirname(_HERE), "payload", "obj", "max.o")
+# NaN-propagating full-reduction payload (source: ops/max_nan_payload.xpu).
+# It folds the NaN bitmask into the same vectorized pass and combine kernel
+# instead of running a separate post-pass over the input.
+_MAX_NAN_OBJ = os.path.join(os.path.dirname(_HERE), "payload", "obj", "max_nan.o")
 _NCLUSTER = 12  # P800 (xpu3): one Triton program == one cluster of 64 cores
 # Payload scalars are i32 (do_not_specialize); guard the byte range.
 _RAW_MAX_ELEMS = 2**31 - 1
+# One cluster covers small/medium reductions in a single launch; above this
+# many elements the 12-cluster partial + combine pair is faster.
+_NAN_1C_MAX_ELEMS = 131072
+_NAN_TYPE_CODE = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}
+_NAN_PAYLOAD_OK = False
 
 _RAW_TYPE_CODE = {
     torch.float32: 0,
@@ -124,6 +133,35 @@ if _TLE_OK:
 
     except Exception:  # pragma: no cover - environment without tle.raw object= support
         _TLE_OK = False
+
+if _TLE_OK:
+    try:
+
+        @tle.raw.dialect("xpu3", object=_MAX_NAN_OBJ, arch=3)
+        def m_full_nan_raw(in_, mid, M, esz, type_code, per, slot): ...
+
+        @triton.jit(do_not_specialize=["M", "esz", "type_code", "per"])
+        def max_full_nan_raw_kernel(In, Mid, M, esz, type_code, per):
+            pid = tl.program_id(0)
+            tle.raw.call(m_full_nan_raw, (In, Mid, M, esz, type_code, per, pid))
+
+        @tle.raw.dialect("xpu3", object=_MAX_NAN_OBJ, arch=3)
+        def m_full_nan_combine(mid, out, n, esz, type_code): ...
+
+        @triton.jit(do_not_specialize=["n", "esz", "type_code"])
+        def max_full_nan_combine_kernel(Mid, Out, n, esz, type_code):
+            tle.raw.call(m_full_nan_combine, (Mid, Out, n, esz, type_code))
+
+        @tle.raw.dialect("xpu3", object=_MAX_NAN_OBJ, arch=3)
+        def m_full_nan_1c(in_, out, M, esz, type_code): ...
+
+        @triton.jit(do_not_specialize=["M", "esz", "type_code"])
+        def max_full_nan_1c_kernel(In, Out, M, esz, type_code):
+            tle.raw.call(m_full_nan_1c, (In, Out, M, esz, type_code))
+
+        _NAN_PAYLOAD_OK = True
+    except Exception:  # pragma: no cover - object unavailable in an older tle
+        _NAN_PAYLOAD_OK = False
 
 
 def _view_u8(t):
@@ -562,10 +600,34 @@ def max(inp):
     if M == 1:
         return inp.reshape([])
 
-    # Fast path: hand-written cluster-C payload (per-core partials + combine)
-    # beats the Triton packed-key full reduction on the measured dtypes.  It
-    # computes a plain maximum, so floating-point inputs still need the NaN
-    # override below to follow the reduction contract.
+    # Fast path: the NaN-propagating cluster-C payload (single pass, NaN flag
+    # folded into the vector max and carried through the partial/combine chain)
+    # covers the measured float dtypes without a post-pass.  Small/medium
+    # reductions run in one cluster in a single launch; larger ones split across
+    # all 12 clusters and combine 12 partials.
+    nan_type_code = _NAN_TYPE_CODE.get(dtype)
+    if _NAN_PAYLOAD_OK and nan_type_code is not None and M > 0:
+        esz = inp.element_size()
+        with torch_device_fn.device(inp.device):
+            if M <= _NAN_1C_MAX_ELEMS:
+                max_full_nan_1c_kernel[(1,)](
+                    _view_u8(inp), _view_u8(out), M, esz, nan_type_code
+                )
+                return out
+            ncores = _NCLUSTER * 64
+            per = (M + ncores - 1) // ncores
+            mid = torch.empty(_NCLUSTER, dtype=torch.float32, device=inp.device)
+            max_full_nan_raw_kernel[(_NCLUSTER,)](
+                _view_u8(inp), mid, M, esz, nan_type_code, per
+            )
+            max_full_nan_combine_kernel[(1,)](
+                mid, _view_u8(out), _NCLUSTER, esz, nan_type_code
+            )
+        return out
+
+    # Fallback: plain maximum payload (integer dtypes, and float dtypes such as
+    # float64 that max_nan.o does not cover).  Floats keep the NaN override so
+    # the reduction contract holds on every path.
     raw_out = _raw_max_full(inp) if _TLE_OK else None
     if raw_out is not None:
         if inp.dtype.is_floating_point:
@@ -1046,7 +1108,9 @@ def max_backward(grad_output, self, result, indices, dim):
         return fallback(grad_output, self, result, indices, dim)
     grad = _contiguous(grad_output)
     index = _contiguous(indices)
-    out = torch.zeros_like(self)
+    # The scatter kernels address a contiguous flat slab; preserve_format would
+    # keep non-contiguous input strides and write to the wrong offsets.
+    out = torch.zeros(self.shape, dtype=self.dtype, device=self.device)
     if out.numel() == 0:
         return out
     with _active_device_context(self.device):

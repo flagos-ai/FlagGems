@@ -71,12 +71,8 @@ def test_max(shape, dtype):
 def test_max_propagates_nan(dtype):
     inp = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
     inp[1] = float("nan")
-    if flag_gems.vendor_name == "kunlunxin":
-        ref_inp = inp.cpu()
-    else:
-        ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.max(ref_inp)
+    ref_out = utils.ref_max_nan(inp)
     res_out = flag_gems.max(inp)
 
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
@@ -299,6 +295,76 @@ def test_max_backward_dim(shape, dim, keepdim, dtype):
     utils.gems_assert_close(res_grad, ref_grad, dtype)
 
 
+# Non-contiguous inputs exercise the scatter path with a contiguous output slab:
+# the flat offsets (rows * reduction + idx / outer * reduction * inner + ...)
+# only match a contiguous allocation, not ``zeros_like(self)``'s preserved
+# strides.  Cases cover the innermost reduction (with and without the
+# aligned-tile scatter kernel) and interior dimensions, plus the generic
+# fallback when ``inner`` does not divide the vendor tile.
+NONCONTIG_BACKWARD_CASES = [
+    ((256, 4096), (1, 0), 1),
+    ((256, 4096), (1, 0), -1),
+    ((256, 4096), (1, 0), 0),
+    ((64, 200, 256), (1, 0, 2), 1),
+    ((64, 200, 256), (1, 0, 2), -2),
+    ((64, 200, 192), (1, 0, 2), 1),
+]
+
+
+@pytest.mark.max_backward
+@pytest.mark.parametrize("shape, perm, dim", NONCONTIG_BACKWARD_CASES)
+@pytest.mark.parametrize("keepdim", [True, False])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_backward_dim_noncontiguous(shape, perm, dim, keepdim, dtype):
+    """Backward must write a contiguous gradient slab for non-contiguous ``self``."""
+    base = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = base.permute(*perm)
+    assert not inp.is_contiguous()
+
+    res_values, res_indices = flag_gems.max_dim(inp, dim=dim, keepdim=keepdim)
+    out_grad = torch.randn(res_values.shape, dtype=dtype, device=flag_gems.device)
+
+    ref_base = base.detach().cpu().to(torch.float64).requires_grad_(True)
+    ref_leaf = ref_base.permute(*perm)
+    ref_values, _ = torch.max(ref_leaf, dim=dim, keepdim=keepdim)
+    ref_root_grad = torch.autograd.grad(
+        ref_values, ref_base, out_grad.detach().cpu().to(torch.float64)
+    )[0]
+    ref_grad = ref_root_grad.permute(*perm)
+
+    res_grad = flag_gems.max_backward(out_grad, inp, res_values, res_indices, dim)
+
+    assert res_grad.shape == inp.shape
+    assert res_grad.dtype == inp.dtype
+    assert res_grad.is_contiguous()
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.max_backward
+@pytest.mark.parametrize("shape, perm, dim", NONCONTIG_BACKWARD_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_backward_dim_noncontiguous_autograd(shape, perm, dim, dtype):
+    """``MaxDimFunction`` saves the original non-contiguous input too."""
+    base = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    leaf = base.permute(*perm)
+    assert not leaf.is_contiguous()
+
+    res_values = flag_gems.max_dim(leaf, dim=dim).values.to(dtype=base.dtype)
+    out_grad = torch.randn(res_values.shape, dtype=dtype, device=flag_gems.device)
+    (res_grad,) = torch.autograd.grad(res_values, base, out_grad)
+
+    ref_base = base.detach().cpu().to(torch.float64).requires_grad_(True)
+    ref_leaf = ref_base.permute(*perm)
+    ref_values, _ = torch.max(ref_leaf, dim=dim)
+    ref_grad = torch.autograd.grad(
+        ref_values, ref_base, out_grad.detach().cpu().to(torch.float64)
+    )[0]
+
+    assert res_grad.shape == base.shape
+    assert res_grad.dtype == base.dtype
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
 @pytest.mark.max_backward
 @pytest.mark.parametrize("keepdim", [True, False])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -361,25 +427,12 @@ def test_max_backward_dim_nan(dtype):
     inp = torch.randn((64, 128), dtype=dtype, device=flag_gems.device)
     inp[3, 17] = float("nan")
     inp[40, 0] = float("nan")
-    if flag_gems.vendor_name == "kunlunxin":
-        values, indices = torch.max(inp.cpu(), dim=1)
-        values = values.to(inp.device)
-        indices = indices.to(inp.device)
-    else:
-        values, indices = torch.max(inp, dim=1)
+    ref_values, ref_indices = utils.ref_max_dim_nan(inp, dim=1)
+    values = ref_values.to(device=inp.device, dtype=inp.dtype)
+    indices = ref_indices.to(device=inp.device)
 
     out_grad = torch.randn(values.shape, dtype=dtype, device=flag_gems.device)
-    if flag_gems.vendor_name == "kunlunxin":
-        ref_leaf = _reference_leaf(inp.cpu())
-    else:
-        ref_leaf = _reference_leaf(inp)
-    ref_values, ref_indices = torch.max(ref_leaf, dim=1)
-    if flag_gems.vendor_name == "kunlunxin":
-        ref_grad = torch.autograd.grad(ref_values, ref_leaf, out_grad.cpu())[0]
-    else:
-        ref_grad = torch.autograd.grad(
-            ref_values, ref_leaf, utils.to_reference(out_grad, True)
-        )[0]
+    ref_grad = utils.ref_max_backward_nan(out_grad, inp, dim=1)
 
     utils.gems_assert_equal(indices, ref_indices)
     res_grad = flag_gems.max_backward(out_grad, inp, values, indices, 1)
@@ -396,18 +449,9 @@ def test_max_backward_full_reduction_nan(dtype):
     inp = torch.randn((256, 128), dtype=dtype, device=flag_gems.device)
     inp[7, 9] = float("nan")
     inp[100, 3] = float("nan")
-    if flag_gems.vendor_name == "kunlunxin":
-        ref_leaf = _reference_leaf(inp.cpu())
-    else:
-        ref_leaf = _reference_leaf(inp)
 
     out_grad = torch.randn((), dtype=dtype, device=flag_gems.device)
-    if flag_gems.vendor_name == "kunlunxin":
-        ref_grad = torch.autograd.grad(torch.max(ref_leaf), ref_leaf, out_grad.cpu())[0]
-    else:
-        ref_grad = torch.autograd.grad(
-            torch.max(ref_leaf), ref_leaf, utils.to_reference(out_grad, True)
-        )[0]
+    ref_grad = utils.ref_max_backward_nan(out_grad, inp)
 
     if flag_gems.vendor_name == "kunlunxin":
         result = flag_gems.max(inp)
@@ -419,7 +463,7 @@ def test_max_backward_full_reduction_nan(dtype):
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert torch.count_nonzero(res_grad) == 2
     utils.gems_assert_close(
-        res_grad[7, 9], utils.to_reference(out_grad, True) / 2, dtype
+        res_grad[7, 9], out_grad.detach().cpu().to(torch.float64) / 2, dtype
     )
 
 
