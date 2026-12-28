@@ -267,7 +267,15 @@ def _select_bmm_config(Batch, M, N, K, dtype):
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "stride_ab",
+        "stride_am",
+        "stride_bb",
+        "stride_bk",
+        "stride_bn",
+    ]
+)
 def bmm_kernel(
     A,
     B,
@@ -276,15 +284,15 @@ def bmm_kernel(
     M,
     N,
     K,
-    stride_ab: tl.constexpr,
-    stride_am: tl.constexpr,
-    stride_ak: tl.constexpr,
-    stride_bb: tl.constexpr,
-    stride_bk: tl.constexpr,
-    stride_bn: tl.constexpr,
+    stride_ab,
+    stride_am,
+    stride_bb,
+    stride_bk,
+    stride_bn,
     stride_cb: tl.constexpr,
     stride_cm: tl.constexpr,
     stride_cn: tl.constexpr,
+    B_TRANS: tl.constexpr,
     dot_out_dtype: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -314,19 +322,29 @@ def bmm_kernel(
         a_bp = tl.make_block_ptr(
             base=A + pid_b * stride_ab,
             shape=(M, K),
-            strides=(stride_am, stride_ak),
+            strides=(stride_am, 1),
             offsets=(pid_m * BLOCK_M, 0),
             block_shape=(BLOCK_M, BLOCK_K),
             order=(1, 0),
         )
-        b_bp = tl.make_block_ptr(
-            base=B + pid_b * stride_bb,
-            shape=(K, N),
-            strides=(stride_bk, stride_bn),
-            offsets=(0, pid_n * BLOCK_N),
-            block_shape=(BLOCK_K, BLOCK_N),
-            order=(1, 0),
-        )
+        if B_TRANS:
+            b_bp = tl.make_block_ptr(
+                base=B + pid_b * stride_bb,
+                shape=(K, N),
+                strides=(1, stride_bn),
+                offsets=(0, pid_n * BLOCK_N),
+                block_shape=(BLOCK_K, BLOCK_N),
+                order=(1, 0),
+            )
+        else:
+            b_bp = tl.make_block_ptr(
+                base=B + pid_b * stride_bb,
+                shape=(K, N),
+                strides=(stride_bk, 1),
+                offsets=(0, pid_n * BLOCK_N),
+                block_shape=(BLOCK_K, BLOCK_N),
+                order=(1, 0),
+            )
 
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
         # EVEN is a compile-time constant, so the compiler statically trims it to a single loop,
@@ -430,7 +448,9 @@ def _run_bmm_kernel(
 ):
     total_tiles = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
     grid = (min(total_tiles, 24 if warp_specialize else _GRID_CAP),)
+    b_trans = B.stride(1) == 1 and B.stride(2) != 1
     launch = dict(
+        B_TRANS=b_trans,
         dot_out_dtype=tl.float32,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
@@ -451,7 +471,6 @@ def _run_bmm_kernel(
         K,
         A.stride(0),
         A.stride(1),
-        A.stride(2),
         B.stride(0),
         B.stride(1),
         B.stride(2),
@@ -473,6 +492,7 @@ def _run_bmm_kernel(
         grid = (min(total_tiles, _GRID_CAP),)
         bmm_kernel[grid](
             *args,
+            B_TRANS=b_trans,
             dot_out_dtype=tl.float32,
             BLOCK_M=block_m,
             BLOCK_N=block_n,
@@ -492,9 +512,9 @@ def _as_gemm_friendly(A, B):
     # an extra kernel: (2,512^3) measured 24.1us copy+kernel vs 19.5us strided
     # (native 25.1us). Only layouts with no unit stride on either axis (e.g. a
     # sliced/broadcast view) still get a copy.
-    if A.stride(2) != 1 and not A.is_contiguous():
+    if A.stride(2) != 1:
         A = A.contiguous()
-    if B.stride(2) != 1 and B.stride(1) != 1 and not B.is_contiguous():
+    if B.stride(2) != 1 and B.stride(1) != 1:
         B = B.contiguous()
     return A, B
 

@@ -22,6 +22,7 @@ from . import accuracy_utils as utils
 RSHIFT_DTYPES = utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
 
 
+@pytest.mark.rshift
 @pytest.mark.rshift_tensor
 # Covers one-, two-, and three-dimensional pointwise inputs.
 @pytest.mark.parametrize("shape", [(1024,), (7, 13), (2, 3, 5)])

@@ -41,6 +41,7 @@ from flag_gems.ops.argsort import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.sort_utils import validate_sort_extent
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
@@ -3107,6 +3108,7 @@ def _argsort_impl(inp, dim, descending, *, allow_ascendc):
     n = inp.shape[dim] if rank else 1
     if inp.numel() == 0:
         return torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
+    validate_sort_extent(n, inp.numel() // n)
     # Account for per-row launches and the 256-element pack/unpack tiles.
     # Partition entire rows, so every merge chain remains inside its launch.
     programs_per_row = max(1, triton.cdiv(triton.next_power_of_2(n), 256))
