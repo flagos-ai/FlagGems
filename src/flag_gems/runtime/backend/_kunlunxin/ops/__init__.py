@@ -1230,6 +1230,7 @@ from .to import to_copy
 from .to_dense_backward import to_dense_backward  # noqa: F401
 from .topk import topk
 from .trace import trace
+from .transpose_copy import transpose_copy
 from .trapezoid import trapezoid_x  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out  # noqa: F401
 from .tril import tril, tril_, tril_out
@@ -2600,6 +2601,7 @@ __all__ = [
     "to_dense_backward",
     "topk",
     "trace",
+    "transpose_copy",
     "trapezoid_x",
     "triangular_solve",
     "triangular_solve_out",

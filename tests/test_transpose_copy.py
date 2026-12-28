@@ -111,32 +111,49 @@ def _complex_params():
         if not hasattr(torch, name):
             continue
         dtype = getattr(torch, name)
-        for metadata in ("plain", "conj", "neg", "conj_neg"):
-            marks = []
-            try:
-                # Byte transfers avoid native complex arithmetic and FP64 casts.
-                probe_bytes = torch.zeros((2, 3), dtype=dtype).view(torch.uint8)
-                probe = probe_bytes.to(flag_gems.device).view(dtype)
-                torch.empty((2, 3), dtype=dtype, device=flag_gems.device).view(
-                    torch.uint8
-                )
-                probe.view(torch.uint8).cpu()
-                if "conj" in metadata:
-                    probe = probe.conj()
-                if "neg" in metadata:
-                    probe = torch._neg_view(probe)
-            except (NotImplementedError, RuntimeError, TypeError) as error:
-                message = str(error).lower()
-                if not any(
-                    text in message
-                    for text in ("not support", "unsupported", "not implemented")
-                ):
-                    raise
-                marks.append(
-                    pytest.mark.skip(
-                        reason=f"{flag_gems.vendor_name}: {name}/{metadata}: {error}"
+        dtype_marks = []
+        if flag_gems.vendor_name == "kunlunxin" and dtype is torch.complex128:
+            # kunlunxin reports support_fp64=False and its allocator silently
+            # narrows torch.empty(complex128) to complex64, so complex128
+            # storage does not exist on the device and this operator cannot
+            # produce an exact complex128 result there.
+            dtype_marks.append(
+                pytest.mark.skip(
+                    reason=(
+                        "kunlunxin: support_fp64 is False, so the device cannot "
+                        "allocate complex128 storage (torch.empty returns complex64)"
                     )
                 )
+            )
+        for metadata in ("plain", "conj", "neg", "conj_neg"):
+            marks = list(dtype_marks)
+            if not marks:
+                try:
+                    # Byte transfers avoid native complex arithmetic and FP64 casts.
+                    probe_bytes = torch.zeros((2, 3), dtype=dtype).view(torch.uint8)
+                    probe = probe_bytes.to(flag_gems.device).view(dtype)
+                    torch.empty((2, 3), dtype=dtype, device=flag_gems.device).view(
+                        torch.uint8
+                    )
+                    probe.view(torch.uint8).cpu()
+                    if "conj" in metadata:
+                        probe = probe.conj()
+                    if "neg" in metadata:
+                        probe = torch._neg_view(probe)
+                except (NotImplementedError, RuntimeError, TypeError) as error:
+                    message = str(error).lower()
+                    if not any(
+                        text in message
+                        for text in ("not support", "unsupported", "not implemented")
+                    ):
+                        raise
+                    marks.append(
+                        pytest.mark.skip(
+                            reason=(
+                                f"{flag_gems.vendor_name}: {name}/{metadata}: {error}"
+                            )
+                        )
+                    )
             params.append(
                 pytest.param(dtype, metadata, marks=marks, id=f"{name}-{metadata}")
             )
