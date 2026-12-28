@@ -1080,3 +1080,8 @@ def quantized_gru_data(
         num_warps=4,
     )
     return output, hidden
+
+
+# Export the vendor override under the operator id expected by the
+# ``check_exported_symbols`` ratchet; the implementation lives above.
+quantized_gru = quantized_gru_input
