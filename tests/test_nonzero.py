@@ -18,8 +18,11 @@ import time
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 import flag_gems
+from flag_gems.utils import triton_lang_extension as ext
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -253,3 +256,25 @@ def test_nonzero_musa_compact_provider(shape, kind):
         for axis, ref in zip(axes, expected.unbind(1)):
             assert axis.stride() == (1,)
             utils.gems_assert_equal(axis.cpu(), ref)
+
+
+@triton.jit
+def _nonzero_column_offsets(out, count):
+    for col in tl.static_range(4):
+        tl.store(out + col, ext.column_offset(count, col))
+
+
+@pytest.mark.nonzero
+@pytest.mark.nonzero_numpy
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("nvidia", "mthreads", "metax"),
+    reason="64-bit coordinate writers",
+)
+@pytest.mark.parametrize("count", [715827882, 715827883, 805306368, 2**31 - 1])
+def test_nonzero_wide_column_offsets(count):
+    # Exercise the production index expression at the int32 boundary
+    # without allocating a 24 GiB result or dereferencing a wrapped address.
+    offsets = torch.empty(4, dtype=torch.int64, device=flag_gems.device)
+    _nonzero_column_offsets[(1,)](offsets, count)
+    expected = torch.arange(4, dtype=torch.int64) * count
+    utils.gems_assert_equal(offsets.cpu(), expected)

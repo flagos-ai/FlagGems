@@ -33,7 +33,7 @@ def _nonzero_kernel(rank):
     code = IndentedBuffer()
     code.writeline("import triton")
     code.writeline("import triton.language as tl")
-    code.writeline("from flag_gems.utils import libentry")
+    code.writeline("from flag_gems.utils import libentry, triton_lang_extension as ext")
     args = ["n", "count"] + [f"size{d}" for d in range(rank)]
     code.writeline("@libentry()")
     code.writeline(f"@triton.jit(do_not_specialize={args!r})")
@@ -58,7 +58,7 @@ def _nonzero_kernel(rank):
                 code.writeline(f"coord = rem % size{d}")
                 code.writeline(f"rem = rem // size{d}")
                 code.writeline(
-                    f"tl.store(out + row + {d} * count, coord, valid & selected)"
+                    f"tl.store(out + row + ext.column_offset(count, {d}), coord, valid & selected)"
                 )
     path = code_cache_dir() / f"nonzero_column_major_{rank}.py"
     write_atomic(path, code.getvalue())

@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems.ops.nonzero_numpy import nonzero_numpy as default_nonzero_numpy
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
@@ -147,18 +148,18 @@ def nonzero_fill_kernel(
     if ndim >= 4:
         d = idx_flat % s3
         idx_flat = idx_flat // s3
-        tl.store(out + 3 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 3) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 3:
         d = idx_flat % s2
         idx_flat = idx_flat // s2
-        tl.store(out + 2 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 2) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 2:
         d = idx_flat % s1
         idx_flat = idx_flat // s1
-        tl.store(out + 1 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 1) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 1:
         d = idx_flat % s0
-        tl.store(out + 0 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 0) + pos, d.to(tl.int64), mask=nz)
 
 
 def _shape_scalars(inp):
@@ -242,7 +243,7 @@ def _use_triton_kernel(inp) -> bool:
         return False
     # The optimized kernels decompose the flat index using per-axis scalar
     # arguments up to MAX_NDIM; higher-rank inputs defer to the generic path.
-    if inp.ndim == 0 or inp.ndim > MAX_NDIM:
+    if inp.ndim == 0 or inp.ndim > MAX_NDIM or inp.numel() >= 2**31:
         return False
     return True
 

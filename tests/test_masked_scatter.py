@@ -395,3 +395,23 @@ def test_masked_scatter_exact_source_pair(left, right):
     utils.gems_assert_equal(inp.cpu(), expected)
     for actual in (out, inp):
         utils.gems_assert_equal(torch.signbit(actual.cpu()), torch.signbit(expected))
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA checked eager")
+@pytest.mark.parametrize("n", [4096, 4097])
+def test_masked_scatter_musa_short_source_preserves_destination(n):
+    capture = getattr(torch.musa, "is_current_stream_capturing", None)
+    if capture is None or capture() is not False:
+        pytest.skip("MUSA eager host validation requires a known noncapturing stream")
+    host = torch.arange(n, dtype=torch.float32)
+    inp = host.to(flag_gems.device)
+    mask = torch.ones(n, device=inp.device, dtype=torch.bool)
+    source = torch.zeros(n - 1, device=inp.device)
+    with _registered_dispatch("masked_scatter", "masked_scatter_"):
+        with pytest.raises(RuntimeError, match="source has too few elements"):
+            torch.masked_scatter(inp, mask, source)
+        with pytest.raises(RuntimeError, match="source has too few elements"):
+            inp.masked_scatter_(mask, source)
+    utils.gems_assert_equal(inp.cpu(), host)

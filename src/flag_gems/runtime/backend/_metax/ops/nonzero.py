@@ -77,7 +77,7 @@ def generate_nonzero_kernel(
 
             code.writeline("inp_vals = tl.load(inp + offset, mask=mask)")
             code.writeline("out_offset = tl.load(prefix_sum + offset, mask=mask) - 1")
-            code.writeline("nonzero_mask = mask and inp_vals == True  # noqa")
+            code.writeline("nonzero_mask = mask & (inp_vals != 0)")
             code.writeline("idx_flat = offset")
             code.newline()
 
@@ -85,7 +85,7 @@ def generate_nonzero_kernel(
                 code.writeline(f"remainder = idx_flat % dim{i}_size")
                 code.writeline(f"idx_flat //= dim{i}_size")
                 code.writeline(
-                    f"tl.store(out + out_offset + {i} * count, remainder, mask=nonzero_mask)"
+                    f"tl.store(out + out_offset + ext.column_offset(count, {i}), remainder, mask=nonzero_mask)"
                 )
                 code.newline()
 
