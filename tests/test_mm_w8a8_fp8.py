@@ -1288,6 +1288,8 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, 
             op._Plan(op._Algorithm.LOCAL_SPLIT_K_WIDE, 16, 96),
             op._Plan(op._Algorithm.DIRECT_LDS_SMALL_M, 32, 96),
             op._Plan(op._Algorithm.DIRECT_LDS, 128, 128),
+            # This WS_DEEP tile needs four producer and four consumer waves.
+            op._Plan(op._Algorithm.WS_DEEP, 64, 128),
             op._Plan(op._Algorithm.WS_RECT, 128, 192),
             op._Plan(op._Algorithm.WS_PANEL, 64, 256),
             op._Plan(op._Algorithm.WS_PANEL, 128, 256),
@@ -2590,3 +2592,76 @@ def test_mm_w8a8_fp8_hygon_fill_missing_buckets(tmp_path, monkeypatch):
     argv[-1] = str(patch)
     with pytest.raises(SystemExit):
         export.main()
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_optional_aot(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setattr(op, "_aot_launch", None)
+    monkeypatch.setattr(op._fp8_host, "_extension", lambda: SimpleNamespace())
+    assert op.prepare_aot() == 0
+    assert op._aot_launch is None
+
+    def fail(*args):
+        raise RuntimeError("AOT failure")
+
+    monkeypatch.setattr(op, "_instrumented", lambda: False)
+    monkeypatch.setattr(
+        op._fp8_host, "_extension", lambda: SimpleNamespace(prepare_aot=fail)
+    )
+    with pytest.raises(RuntimeError, match="AOT failure"):
+        op.prepare_aot()
+    assert op._aot_launch is None
+    monkeypatch.setattr(op, "_aot_launch", fail)
+    dummy = torch.empty(1)
+    with pytest.raises(RuntimeError, match="AOT failure"):
+        op.mm_w8a8_fp8_out(dummy, dummy, dummy, dummy, out=dummy)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_aot_graph(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    if not hasattr(op._fp8_host._extension(), "prepare_aot"):
+        pytest.skip("requires ENABLE_HYGON_FP8_AOT")
+    if not op._is_gfx938(torch.device(flag_gems.device)):
+        pytest.skip("requires gfx938")
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_WS_WIDE", "1")
+    monkeypatch.delenv("FLAGGEMS_HYGON_FP8_PROFILE", raising=False)
+    monkeypatch.setattr(op, "_aot_launch", None)
+    monkeypatch.setattr(op, "_run", lambda *args, **kw: pytest.fail("AOT fallback"))
+    monkeypatch.setattr(op.triton, "compile", lambda *args, **kw: pytest.fail("JIT"))
+    assert op.prepare_aot() == op.prepare_aot() == 141
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for m, n, k in (
+            (3, 1792, 5120),
+            (12, 25600, 6144),
+            (12, 32768, 1280),
+            (16, 4608, 5120),
+            (32, 4096, 1280),
+            (257, 1792, 5120),
+            (232, 4608, 5120),
+            (994, 4608, 5120),
+        ):
+            a = torch.randn(m, k, device="cuda").to(torch.float8_e4m3fn)
+            b = torch.randn(n, k, device="cuda").to(a.dtype).T
+            sa = torch.rand(m, 1, device="cuda")
+            sb = torch.rand(1, n, device="cuda")
+            ref = _scaled_fp8_reference(a, b, sa, sb).bfloat16()
+            out = op.mm_w8a8_fp8(a, b, sa, sb)
+            torch.testing.assert_close(out, ref, atol=0.01, rtol=0.01)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.testing.assert_close(out, ref, atol=0.01, rtol=0.01)
+        assert not op._try_aot(a, b, sa, sb, out.float())
+        assert not op._try_aot(a, b, sa[1:], sb, out)
+        monkeypatch.setenv("FLAGGEMS_HYGON_FP8_PROFILE", "override.json")
+        assert not op._try_aot(a, b, sa, sb, out)
+    stream.synchronize()

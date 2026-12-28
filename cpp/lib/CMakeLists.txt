@@ -80,6 +80,7 @@ elseif(FLAGGEMS_BACKEND STREQUAL HCU)
     target_sources(operators PRIVATE hygon_fp8_host.cpp)
     if(ENABLE_HYGON_FP8_AOT)
       include(GenerateHygonFP8)
+      target_sources(operators PRIVATE hygon_fp8_aot.cpp)
     endif()
     target_link_hcu_libraries(operators)
     target_link_libraries(operators

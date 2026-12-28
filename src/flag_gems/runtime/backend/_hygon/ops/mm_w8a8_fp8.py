@@ -4245,7 +4245,51 @@ def _dispatch(a, b, sa, sb, out, m, n, k, eligible, cacheable=True):
     return out
 
 
+# ---- Optional preloaded inference path ----
+
+_aot_launch = None
+_PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
+
+
+def _instrumented():
+    return (
+        _fp8_host.hooks_active()
+        or triton.knobs.runtime.debug
+        or triton.knobs.compilation.instrumentation_mode
+        or getattr(sys.modules.get("flagtree._flagprism"), "_components", False)
+    )
+
+
+def _try_aot(a, b, sa, sb, out):
+    # The native entry validates the current mode, device, tensors and stream.
+    # A False result guarantees that no part of the plan has been submitted.
+    if _instrumented() or not all(
+        type(x) in _PLAIN_TENSORS for x in (a, b, sa, sb, out)
+    ):
+        return False
+    return _aot_launch(a, b, sa, sb, out)
+
+
 # ---- Public API ----
+
+
+def prepare_aot():
+    """Bind the embedded gfx938 kernels on the current worker before capture.
+
+    Return the number of bound kernels, or zero for an installation without
+    AOT. An enabled build requires heuristic inference and one HCU per worker.
+    Driver failures propagate before the new dispatcher is published.
+    """
+    global _aot_launch
+    ext = _fp8_host._extension()
+    if not hasattr(ext, "prepare_aot"):
+        return 0
+    if _instrumented():
+        raise RuntimeError("Cannot prepare HCU FP8 AOT while instrumentation is active")
+    with _LOCK:
+        count = ext.prepare_aot(torch.cuda.current_device())
+        _aot_launch = ext.try_aot
+        return count
 
 
 def mm_w8a8_fp8(a, b, scale_a, scale_b, out_dtype=torch.bfloat16):
@@ -4259,11 +4303,15 @@ def mm_w8a8_fp8(a, b, scale_a, scale_b, out_dtype=torch.bfloat16):
     if out_dtype not in _FLOATS:
         raise TypeError("unsupported output dtype")
     out = torch.empty((m, n), device=a.device, dtype=out_dtype)
+    if _aot_launch is not None and _try_aot(a, b, scale_a, scale_b, out):
+        return out
     return _run(a, b, scale_a, scale_b, out, m, n, k)
 
 
 def mm_w8a8_fp8_out(a, b, scale_a, scale_b, *, out):
     """``torch._scaled_mm.out``-compatible variant with a caller-owned output."""
+    if _aot_launch is not None and _try_aot(a, b, scale_a, scale_b, out):
+        return out
     # The stricter launch-cache tensor contract subsumes the general validation.
     # Only flatten contiguous scales here. The generic path handles strided
     # scales and retains the public API's errors for malformed inputs.

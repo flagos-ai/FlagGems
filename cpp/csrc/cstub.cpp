@@ -19,6 +19,9 @@
 #include "flag_gems/operators.h"
 #ifdef FLAGGEMS_USE_HCU
 #include "flag_gems/hygon_fp8_host.h"
+#ifdef FLAGGEMS_HYGON_FP8_AOT
+#include "flag_gems/hygon_fp8_aot.h"
+#endif
 #endif
 
 namespace py = pybind11;
@@ -29,6 +32,10 @@ PYBIND11_MODULE(c_operators, m) {
 #ifdef FLAGGEMS_USE_HCU
   auto fp8 = m.def_submodule("_hygon_fp8_host");
   fp8.def("eligible", &flag_gems::hygon_fp8::eligible);
+#ifdef FLAGGEMS_HYGON_FP8_AOT
+  fp8.def("prepare_aot", &flag_gems::hygon_fp8::aot::prepare, py::arg("device"));
+  fp8.def("try_aot", &flag_gems::hygon_fp8::aot::try_run);
+#endif
   using Launch = flag_gems::hygon_fp8::Launch;
   py::class_<Launch>(fp8, "Launch")
       .def(py::init<uintptr_t,
