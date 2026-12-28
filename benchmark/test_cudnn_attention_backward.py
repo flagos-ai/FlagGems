@@ -248,6 +248,17 @@ def _cudnn_attn_bwd_gems(
         "cannot serve the benchmark, so there is no native baseline"
     ),
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "thead",
+    reason=(
+        "T-Head ACDNN cuDNN Frontend rejects "
+        "aten::_scaled_dot_product_cudnn_attention (SetAttribute "
+        "CUDNN_ATTR_TENSOR_IS_BY_VALUE Failed cudnn_status: "
+        "ACDNN_STATUS_BAD_PARAM; repeated calls segfault), so the native "
+        "forward state and aten::_cudnn_attention_backward baseline cannot "
+        "run on this vendor"
+    ),
+)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.cudnn_attention_backward
 def test_perf_cudnn_attention_backward():
