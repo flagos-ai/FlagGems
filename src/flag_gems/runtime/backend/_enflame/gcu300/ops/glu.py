@@ -36,7 +36,7 @@ def glu_kernel(a, b):
 
 def glu(self, dim=-1):
     assert self.shape[dim] % 2 == 0, "Split dimension must be even"
-    logger.debug("GEMS_ENFLAME GLU")
+    logger.debug("GEMS_ENFLAME_GCU300 GLU")
     return_type = self.dtype
     if self.dtype == torch.int64:
         self = self.to(torch.in32)
@@ -63,7 +63,7 @@ def glu_backward_kernel(grad_output, a, b):
 
 def glu_backward(grad_output, self, dim=-1):
     assert self.shape[dim] % 2 == 0, "Split dimension must be even"
-    logger.debug("GEMS_ENFLAME GLU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 GLU_BACKWARD")
     a, b = torch.chunk(self, 2, dim=dim)
     grad_input = torch.empty_like(self, memory_format=torch.contiguous_format)
     grad_a, grad_b = torch.chunk(grad_input, 2, dim=dim)

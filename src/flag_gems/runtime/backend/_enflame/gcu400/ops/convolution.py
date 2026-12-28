@@ -211,6 +211,7 @@ def _conv_spatial_kernel(
     w_ptr,
     b_ptr,
     out_ptr,
+    aux_ptr,
     N,
     C_in_pg,
     C_out_pg,
@@ -248,104 +249,510 @@ def _conv_spatial_kernel(
     out_0s,
     out_1s,
     out_2s,
+    groups,
     F32: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    MODE: tl.constexpr,
+    ND: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    OUT0_C: tl.constexpr,
+    OUT1_C: tl.constexpr,
+    OUT2_C: tl.constexpr,
+    IN0_C: tl.constexpr,
+    IN1_C: tl.constexpr,
+    IN2_C: tl.constexpr,
+    KVOL_C: tl.constexpr,
+    K12_C: tl.constexpr,
+    K2_C: tl.constexpr,
+    CINP_C: tl.constexpr,
+    COUTP_C: tl.constexpr,
+    S0_C: tl.constexpr,
+    S1_C: tl.constexpr,
+    S2_C: tl.constexpr,
+    P0_C: tl.constexpr,
+    P1_C: tl.constexpr,
+    P2_C: tl.constexpr,
+    DL0_C: tl.constexpr,
+    DL1_C: tl.constexpr,
+    DL2_C: tl.constexpr,
 ):
-    pid_s = tl.program_id(0)
-    pid_c = tl.program_id(1)
-    pid_g = tl.program_id(2)
+    if MODE == 0:
+        pid_s = tl.program_id(0)
+        pid_c = tl.program_id(1)
+        pid_g = tl.program_id(2)
 
-    M = N * OUT0 * OUT1 * OUT2
+        M = N * OUT0 * OUT1 * OUT2
 
-    offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
-    mask_s = offs_s < M
+        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask_s = offs_s < M
 
-    o2 = offs_s % OUT2
-    t1 = offs_s // OUT2
-    o1 = t1 % OUT1
-    t0 = t1 // OUT1
-    o0 = t0 % OUT0
-    bidx = t0 // OUT0
+        o2 = offs_s % OUT2
+        t1 = offs_s // OUT2
+        o1 = t1 % OUT1
+        t0 = t1 // OUT1
+        o0 = t0 % OUT0
+        bidx = t0 // OUT0
 
-    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    mask_c = offs_c < C_out_pg
-    co_g = pid_g * C_out_pg + offs_c
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C_out_pg
+        co_g = pid_g * C_out_pg + offs_c
 
-    acc = tl.zeros((BLOCK_C, BLOCK_S), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_C, BLOCK_S), dtype=tl.float32)
 
-    k_off = tl.arange(0, BLOCK_K)
+        k_off = tl.arange(0, BLOCK_K)
 
-    for kstart in range(0, KDIM, BLOCK_K):
-        ks = kstart + k_off
-        kmask = ks < KDIM
+        for kstart in range(0, KDIM, BLOCK_K):
+            ks = kstart + k_off
+            kmask = ks < KDIM
 
-        ci_loc = ks // KVOL
-        rem = ks % KVOL
-        ka = rem // K12
-        rem2 = rem % K12
-        kb = rem2 // K2
-        kc = rem2 % K2
+            ci_loc = ks // KVOL
+            rem = ks % KVOL
+            ka = rem // K12
+            rem2 = rem % K12
+            kb = rem2 // K2
+            kc = rem2 % K2
 
-        ci_g = pid_g * C_in_pg + ci_loc
+            ci_g = pid_g * C_in_pg + ci_loc
 
-        ci_loc_v = tl.where(kmask, ci_loc, 0)
-        ci_g_v = tl.where(kmask, ci_g, 0)
+            ci_loc_v = tl.where(kmask, ci_loc, 0)
+            ci_g_v = tl.where(kmask, ci_g, 0)
 
-        i0 = o0[None, :] * S0 - P0 + ka[:, None] * DL0
-        v0 = (i0 >= 0) & (i0 < IN0)
-        i1 = o1[None, :] * S1 - P1 + kb[:, None] * DL1
-        v1 = (i1 >= 0) & (i1 < IN1)
-        i2 = o2[None, :] * S2 - P2 + kc[:, None] * DL2
-        v2 = (i2 >= 0) & (i2 < IN2)
+            i0 = o0[None, :] * S0 - P0 + ka[:, None] * DL0
+            v0 = (i0 >= 0) & (i0 < IN0)
+            i1 = o1[None, :] * S1 - P1 + kb[:, None] * DL1
+            v1 = (i1 >= 0) & (i1 < IN1)
+            i2 = o2[None, :] * S2 - P2 + kc[:, None] * DL2
+            v2 = (i2 >= 0) & (i2 < IN2)
 
-        i0 = tl.where(v0, i0, 0)
-        i1 = tl.where(v1, i1, 0)
-        i2 = tl.where(v2, i2, 0)
+            i0 = tl.where(v0, i0, 0)
+            i1 = tl.where(v1, i1, 0)
+            i2 = tl.where(v2, i2, 0)
 
-        xmask = kmask[:, None] & mask_s[None, :] & v0 & v1 & v2
-        xoff = (
-            (ci_g_v * x_cs)[:, None]
-            + (bidx * x_ns)[None, :]
-            + i0 * x_0s
-            + i1 * x_1s
-            + i2 * x_2s
+            xmask = kmask[:, None] & mask_s[None, :] & v0 & v1 & v2
+            xoff = (
+                (ci_g_v * x_cs)[:, None]
+                + (bidx * x_ns)[None, :]
+                + i0 * x_0s
+                + i1 * x_1s
+                + i2 * x_2s
+            )
+            xt = tl.load(x_ptr + xoff, mask=xmask, other=0.0)
+
+            ocv = tl.where(mask_c, co_g, 0)
+            woff = (
+                ocv[:, None] * w_oc_s
+                + ci_loc_v[None, :] * w_ic_s
+                + ka[None, :] * w_k0_s
+                + kb[None, :] * w_k1_s
+                + kc[None, :] * w_k2_s
+            )
+            wmask = mask_c[:, None] & kmask[None, :]
+            wt = tl.load(w_ptr + woff, mask=wmask, other=0.0)
+
+            if F32:
+                acc = tl.dot(wt, xt, acc, input_precision="ieee")
+            else:
+                acc = tl.dot(wt, xt, acc)
+
+        if HAS_BIAS:
+            bv = tl.load(b_ptr + tl.where(mask_c, co_g, 0), mask=mask_c, other=0.0).to(
+                tl.float32
+            )
+            acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[:, None]
+
+        ooff = (
+            (co_g * out_cs)[:, None]
+            + (bidx * out_ns)[None, :]
+            + (o0 * out_0s)[None, :]
+            + (o1 * out_1s)[None, :]
+            + (o2 * out_2s)[None, :]
         )
-        xt = tl.load(x_ptr + xoff, mask=xmask, other=0.0)
+        smask = mask_c[:, None] & mask_s[None, :]
+        tl.store(out_ptr + ooff, acc.to(out_ptr.dtype.element_ty), mask=smask)
 
-        ocv = tl.where(mask_c, co_g, 0)
-        woff = (
-            ocv[:, None] * w_oc_s
-            + ci_loc_v[None, :] * w_ic_s
-            + ka[None, :] * w_k0_s
-            + kb[None, :] * w_k1_s
-            + kc[None, :] * w_k2_s
-        )
-        wmask = mask_c[:, None] & kmask[None, :]
-        wt = tl.load(w_ptr + woff, mask=wmask, other=0.0)
+    elif MODE == 1:
+        pid_s = tl.program_id(0)
+        co_loc = tl.program_id(1)
+        pid_ng = tl.program_id(2)
+        n = pid_ng // groups
+        gi = pid_ng % groups
+        co_g = gi * C_out_pg + co_loc
 
-        if F32:
-            acc = tl.dot(wt, xt, acc, input_precision="ieee")
+        total_sp = OUT0 * OUT1 * OUT2
+        s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask = s < total_sp
+        sc = tl.minimum(s, total_sp - 1)
+        if ND == 1:
+            o0 = sc
+            o1 = sc * 0
+            o2 = sc * 0
+        elif ND == 2:
+            o0 = sc // OUT1
+            o1 = sc - o0 * OUT1
+            o2 = sc * 0
         else:
-            acc = tl.dot(wt, xt, acc)
+            t1 = sc // OUT2
+            o2 = sc - t1 * OUT2
+            o0 = t1 // OUT1
+            o1 = t1 - o0 * OUT1
 
-    if HAS_BIAS:
-        bv = tl.load(b_ptr + tl.where(mask_c, co_g, 0), mask=mask_c, other=0.0).to(
-            tl.float32
-        )
-        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[:, None]
+        acc = tl.zeros((BLOCK_S,), dtype=tl.float32)
+        x_n_ch = n * x_ns + gi * C_in_pg * x_cs
+        w_co = co_g * w_oc_s
+        k0_lim = KVOL // K12
+        k1_lim = K12 // K2
+        for k0 in range(0, k0_lim):
+            i0 = o0 * S0 - P0 + k0 * DL0
+            v0 = (i0 >= 0) & (i0 < IN0)
+            i0c = tl.where(v0, i0, 0)
+            for k1 in range(0, k1_lim):
+                i1 = o1 * S1 - P1 + k1 * DL1
+                v1 = (i1 >= 0) & (i1 < IN1)
+                i1c = tl.where(v1, i1, 0)
+                for k2 in range(0, K2):
+                    i2 = o2 * S2 - P2 + k2 * DL2
+                    v2 = (i2 >= 0) & (i2 < IN2)
+                    i2c = tl.where(v2, i2, 0)
+                    ok = mask & v0 & v1 & v2
+                    xa = x_n_ch + i0c * x_0s + i1c * x_1s + i2c * x_2s
+                    wa = w_co + k0 * w_k0_s + k1 * w_k1_s + k2 * w_k2_s
+                    for ci0 in range(0, C_in_pg, 2):
+                        ci_a = ci0
+                        ci_b = tl.minimum(ci0 + 1, C_in_pg - 1)
+                        ok_b = ok & (ci0 + 1 < C_in_pg)
+                        xa_a = xa + ci_a * x_cs
+                        xa_b = xa + ci_b * x_cs
+                        wa_a = wa + ci_a * w_ic_s
+                        wa_b = wa + ci_b * w_ic_s
+                        xv_a = tl.load(x_ptr + xa_a, mask=ok, other=0.0).to(tl.float32)
+                        wv_a = tl.load(w_ptr + wa_a).to(tl.float32)
+                        xv_b = tl.load(x_ptr + xa_b, mask=ok_b, other=0.0).to(
+                            tl.float32
+                        )
+                        wv_b = tl.load(w_ptr + wa_b).to(tl.float32)
+                        acc += xv_a * wv_a + xv_b * wv_b
 
-    ooff = (
-        (co_g * out_cs)[:, None]
-        + (bidx * out_ns)[None, :]
-        + (o0 * out_0s)[None, :]
-        + (o1 * out_1s)[None, :]
-        + (o2 * out_2s)[None, :]
-    )
-    smask = mask_c[:, None] & mask_s[None, :]
-    tl.store(out_ptr + ooff, acc.to(out_ptr.dtype.element_ty), mask=smask)
+        if HAS_BIAS:
+            bv = tl.load(b_ptr + co_g).to(tl.float32)
+            acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv
+
+        oa = n * out_ns + co_g * out_cs + o0 * out_0s + o1 * out_1s + o2 * out_2s
+        tl.store(out_ptr + oa, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+    elif MODE == 2:
+        pid_s = tl.program_id(0)
+        n = tl.program_id(1)
+        pid_ci = tl.program_id(2)
+
+        HW = OUT0 * OUT1 * OUT2
+        M_total = N * HW
+        C_in = C_in_pg * groups
+        K0 = KVOL // K12
+        K1 = K12 // K2
+
+        s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        smask = s < HW
+        sc = tl.minimum(s, HW - 1)
+        if ND == 1:
+            o0 = sc
+            o1 = sc * 0
+            o2 = sc * 0
+        elif ND == 2:
+            o0 = sc // OUT1
+            o1 = sc - o0 * OUT1
+            o2 = sc * 0
+        else:
+            t1 = sc // OUT2
+            o2 = sc - t1 * OUT2
+            o0 = t1 // OUT1
+            o1 = t1 - o0 * OUT1
+
+        ci = pid_ci * BLOCK_C + tl.arange(0, BLOCK_C)
+        cmask = ci < C_in
+        ci_c = tl.where(cmask, ci, 0)
+        m = n * HW + sc
+        x_row = n * x_ns
+
+        for k0 in range(0, K0):
+            i0 = o0 * S0 - P0 + k0 * DL0
+            ok0 = (i0 >= 0) & (i0 < IN0)
+            i0c = tl.where(ok0, i0, 0)
+            for k1 in range(0, K1):
+                i1 = o1 * S1 - P1 + k1 * DL1
+                ok1 = (i1 >= 0) & (i1 < IN1)
+                i1c = tl.where(ok1, i1, 0)
+                for k2 in range(0, K2):
+                    i2 = o2 * S2 - P2 + k2 * DL2
+                    ok2 = (i2 >= 0) & (i2 < IN2)
+                    i2c = tl.where(ok2, i2, 0)
+                    ok = smask & ok0 & ok1 & ok2
+                    sp = i0c * x_0s + i1c * x_1s + i2c * x_2s
+                    xoff = (ci_c * x_cs)[:, None] + x_row + sp[None, :]
+                    xmask = cmask[:, None] & ok[None, :]
+                    xv = tl.load(x_ptr + xoff, mask=xmask, other=0.0)
+                    tap = (k0 * K1 + k1) * K2 + k2
+                    krow = ci_c * KVOL + tap
+                    coff = krow[:, None] * M_total + m[None, :]
+                    colmask = cmask[:, None] & smask[None, :]
+                    tl.store(aux_ptr + coff, xv, mask=colmask)
+
+    elif MODE == 4:
+        pid_s = tl.program_id(0)
+        n = tl.program_id(1)
+        pid_ci = tl.program_id(2)
+
+        HW = OUT0 * OUT1 * OUT2
+        M_total = N * HW
+        K0 = KVOL // K12
+        K1 = K12 // K2
+
+        s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        if ND == 1:
+            o0 = s
+            o1 = s * 0
+            o2 = s * 0
+        elif ND == 2:
+            o0 = s // OUT1
+            o1 = s - o0 * OUT1
+            o2 = s * 0
+        else:
+            t1 = s // OUT2
+            o2 = s - t1 * OUT2
+            o0 = t1 // OUT1
+            o1 = t1 - o0 * OUT1
+
+        ci = pid_ci * BLOCK_C + tl.arange(0, BLOCK_C)
+        x_row = n * x_ns
+        m = n * HW + s
+
+        for k0 in range(0, K0):
+            i0 = o0 * S0 - P0 + k0 * DL0
+            ok0 = (i0 >= 0) & (i0 < IN0)
+            i0c = tl.where(ok0, i0, 0)
+            for k1 in range(0, K1):
+                i1 = o1 * S1 - P1 + k1 * DL1
+                ok1 = (i1 >= 0) & (i1 < IN1)
+                i1c = tl.where(ok1, i1, 0)
+                for k2 in range(0, K2):
+                    i2 = o2 * S2 - P2 + k2 * DL2
+                    ok2 = (i2 >= 0) & (i2 < IN2)
+                    i2c = tl.where(ok2, i2, 0)
+                    ok = ok0 & ok1 & ok2
+                    sp = i0c * x_0s + i1c * x_1s + i2c * x_2s
+                    xoff = (ci * x_cs)[:, None] + x_row + sp[None, :]
+                    xv = tl.load(x_ptr + xoff, mask=ok[None, :], other=0.0)
+                    tap = (k0 * K1 + k1) * K2 + k2
+                    krow = ci * KVOL + tap
+                    coff = krow[:, None] * M_total + m[None, :]
+                    tl.store(aux_ptr + coff, xv)
+
+    elif MODE == 5:
+        pid_s = tl.program_id(0)
+        co_loc = tl.program_id(1)
+        pid_ng = tl.program_id(2)
+        n = pid_ng // groups
+        gi = pid_ng % groups
+        co_g = gi * COUTP_C + co_loc
+
+        total_sp = OUT0_C * OUT1_C * OUT2_C
+        s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask = s < total_sp
+        sc = tl.minimum(s, total_sp - 1)
+        if ND == 1:
+            o0 = sc
+            o1 = sc * 0
+            o2 = sc * 0
+        elif ND == 2:
+            o0 = sc // OUT1_C
+            o1 = sc - o0 * OUT1_C
+            o2 = sc * 0
+        else:
+            t1 = sc // OUT2_C
+            o2 = sc - t1 * OUT2_C
+            o0 = t1 // OUT1_C
+            o1 = t1 - o0 * OUT1_C
+
+        acc = tl.zeros((BLOCK_S,), dtype=tl.float32)
+        x_n_ch = n * x_ns + gi * CINP_C * x_cs
+        w_co = co_g * w_oc_s
+        k0_lim = KVOL_C // K12_C
+        k1_lim = K12_C // K2_C
+        for k0 in range(0, k0_lim):
+            i0 = o0 * S0_C - P0_C + k0 * DL0_C
+            v0 = (i0 >= 0) & (i0 < IN0_C)
+            i0c = tl.where(v0, i0, 0)
+            for k1 in range(0, k1_lim):
+                i1 = o1 * S1_C - P1_C + k1 * DL1_C
+                v1 = (i1 >= 0) & (i1 < IN1_C)
+                i1c = tl.where(v1, i1, 0)
+                for k2 in range(0, K2_C):
+                    i2 = o2 * S2_C - P2_C + k2 * DL2_C
+                    v2 = (i2 >= 0) & (i2 < IN2_C)
+                    i2c = tl.where(v2, i2, 0)
+                    ok = mask & v0 & v1 & v2
+                    xa = x_n_ch + i0c * x_0s + i1c * x_1s + i2c * x_2s
+                    wa = w_co + k0 * w_k0_s + k1 * w_k1_s + k2 * w_k2_s
+                    for ci0 in range(0, CINP_C, 2):
+                        ci_a = ci0
+                        ci_b = tl.minimum(ci0 + 1, CINP_C - 1)
+                        ok_b = ok & (ci0 + 1 < CINP_C)
+                        xa_a = xa + ci_a * x_cs
+                        xa_b = xa + ci_b * x_cs
+                        wa_a = wa + ci_a * w_ic_s
+                        wa_b = wa + ci_b * w_ic_s
+                        xv_a = tl.load(x_ptr + xa_a, mask=ok, other=0.0).to(tl.float32)
+                        wv_a = tl.load(w_ptr + wa_a).to(tl.float32)
+                        xv_b = tl.load(x_ptr + xa_b, mask=ok_b, other=0.0).to(
+                            tl.float32
+                        )
+                        wv_b = tl.load(w_ptr + wa_b).to(tl.float32)
+                        acc += xv_a * wv_a + xv_b * wv_b
+
+        if HAS_BIAS:
+            bv = tl.load(b_ptr + co_g).to(tl.float32)
+            acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv
+
+        oa = n * out_ns + co_g * out_cs + o0 * out_0s + o1 * out_1s + o2 * out_2s
+        tl.store(out_ptr + oa, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+    elif MODE == 6:
+        pid_s = tl.program_id(0)
+        co_loc = tl.program_id(1)
+        pid_ng = tl.program_id(2)
+        n = pid_ng // groups
+        gi = pid_ng % groups
+        co_g = gi * COUTP_C + co_loc
+
+        total_sp = OUT0_C * OUT1_C * OUT2_C
+        s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask = s < total_sp
+        sc = tl.minimum(s, total_sp - 1)
+        if ND == 1:
+            o0 = sc
+            o1 = sc * 0
+            o2 = sc * 0
+        elif ND == 2:
+            o0 = sc // OUT1_C
+            o1 = sc - o0 * OUT1_C
+            o2 = sc * 0
+        else:
+            t1 = sc // OUT2_C
+            o2 = sc - t1 * OUT2_C
+            o0 = t1 // OUT1_C
+            o1 = t1 - o0 * OUT1_C
+
+        acc = tl.zeros((BLOCK_S,), dtype=tl.float32)
+        k_off = tl.arange(0, BLOCK_K)
+        KDIM = CINP_C * KVOL_C
+        for kstart in range(0, KDIM, BLOCK_K):
+            ks = kstart + k_off
+            km = ks < KDIM
+            ci = ks // KVOL_C
+            rem = ks - ci * KVOL_C
+            ka = rem // K12_C
+            r2 = rem - ka * K12_C
+            kb = r2 // K2_C
+            kc = r2 - kb * K2_C
+            ci_v = tl.where(km, ci, 0)
+            ci_g = gi * CINP_C + ci_v
+
+            i0 = o0[None, :] * S0_C - P0_C + ka[:, None] * DL0_C
+            v0 = (i0 >= 0) & (i0 < IN0_C)
+            i1 = o1[None, :] * S1_C - P1_C + kb[:, None] * DL1_C
+            v1 = (i1 >= 0) & (i1 < IN1_C)
+            i2 = o2[None, :] * S2_C - P2_C + kc[:, None] * DL2_C
+            v2 = (i2 >= 0) & (i2 < IN2_C)
+            i0 = tl.where(v0, i0, 0)
+            i1 = tl.where(v1, i1, 0)
+            i2 = tl.where(v2, i2, 0)
+
+            xmask = km[:, None] & mask[None, :] & v0 & v1 & v2
+            xoff = (
+                (ci_g * x_cs)[:, None] + (n * x_ns) + i0 * x_0s + i1 * x_1s + i2 * x_2s
+            )
+            xt = tl.load(x_ptr + xoff, mask=xmask, other=0.0).to(tl.float32)
+            woff = (
+                co_g * w_oc_s + ci_v * w_ic_s + ka * w_k0_s + kb * w_k1_s + kc * w_k2_s
+            )
+            wv = tl.load(w_ptr + woff, mask=km, other=0.0).to(tl.float32)
+            acc += tl.sum(xt * wv[:, None], axis=0)
+
+        if HAS_BIAS:
+            bv = tl.load(b_ptr + co_g).to(tl.float32)
+            acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv
+
+        oa = n * out_ns + co_g * out_cs + o0 * out_0s + o1 * out_1s + o2 * out_2s
+        tl.store(out_ptr + oa, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+    else:
+        pid_s = tl.program_id(0)
+        co_loc = tl.program_id(1)
+        pid_ng = tl.program_id(2)
+        n = pid_ng // groups
+        gi = pid_ng % groups
+        co_g = gi * C_out_pg + co_loc
+
+        total_sp = OUT0 * OUT1 * OUT2
+        s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        mask = s < total_sp
+        sc = tl.minimum(s, total_sp - 1)
+        if ND == 1:
+            o0 = sc
+            o1 = sc * 0
+            o2 = sc * 0
+        elif ND == 2:
+            o0 = sc // OUT1
+            o1 = sc - o0 * OUT1
+            o2 = sc * 0
+        else:
+            t1 = sc // OUT2
+            o2 = sc - t1 * OUT2
+            o0 = t1 // OUT1
+            o1 = t1 - o0 * OUT1
+
+        acc = tl.zeros((BLOCK_S,), dtype=tl.float32)
+        k_off = tl.arange(0, BLOCK_K)
+        for kstart in range(0, KDIM, BLOCK_K):
+            ks = kstart + k_off
+            km = ks < KDIM
+            ci = ks // KVOL
+            rem = ks - ci * KVOL
+            ka = rem // K12
+            r2 = rem - ka * K12
+            kb = r2 // K2
+            kc = r2 - kb * K2
+            ci_v = tl.where(km, ci, 0)
+            ci_g = gi * C_in_pg + ci_v
+
+            i0 = o0[None, :] * S0 - P0 + ka[:, None] * DL0
+            v0 = (i0 >= 0) & (i0 < IN0)
+            i1 = o1[None, :] * S1 - P1 + kb[:, None] * DL1
+            v1 = (i1 >= 0) & (i1 < IN1)
+            i2 = o2[None, :] * S2 - P2 + kc[:, None] * DL2
+            v2 = (i2 >= 0) & (i2 < IN2)
+            i0 = tl.where(v0, i0, 0)
+            i1 = tl.where(v1, i1, 0)
+            i2 = tl.where(v2, i2, 0)
+
+            xmask = km[:, None] & mask[None, :] & v0 & v1 & v2
+            xoff = (
+                (ci_g * x_cs)[:, None] + (n * x_ns) + i0 * x_0s + i1 * x_1s + i2 * x_2s
+            )
+            xt = tl.load(x_ptr + xoff, mask=xmask, other=0.0).to(tl.float32)
+            woff = (
+                co_g * w_oc_s + ci_v * w_ic_s + ka * w_k0_s + kb * w_k1_s + kc * w_k2_s
+            )
+            wv = tl.load(w_ptr + woff, mask=km, other=0.0).to(tl.float32)
+            acc += tl.sum(xt * wv[:, None], axis=0)
+
+        if HAS_BIAS:
+            bv = tl.load(b_ptr + co_g).to(tl.float32)
+            acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv
+
+        oa = n * out_ns + co_g * out_cs + o0 * out_0s + o1 * out_1s + o2 * out_2s
+        tl.store(out_ptr + oa, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def _next_pow2(v, lo, hi):
@@ -362,15 +769,15 @@ def _conv_1x1_kernel(
     w_ptr,
     b_ptr,
     out_ptr,
-    N,
-    C_in_pg,
-    C_out_pg,
+    CW,
+    X_K,
     HW,
-    g,
+    groups,
     x_ns,
-    x_cs,
+    x_gs,
+    x_row_s,
+    w_gs,
     w_oc_s,
-    w_ic_s,
     out_ns,
     out_cs,
     F32: tl.constexpr,
@@ -383,31 +790,30 @@ def _conv_1x1_kernel(
     pid_c = tl.program_id(1)
     pid_ng = tl.program_id(2)
 
-    n = pid_ng // g
-    gi = pid_ng % g
+    n = pid_ng // groups
+    gi = pid_ng % groups
 
     offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    mask_c = offs_c < C_out_pg
-    co_g = gi * C_out_pg + offs_c
-    ci_base = gi * C_in_pg
+    mask_c = offs_c < CW
+    co_g = gi * CW + offs_c
 
-    x_base = n * x_ns + ci_base * x_cs
-    w_base = gi * C_out_pg * w_oc_s + ci_base * w_ic_s
+    x_base = x_ptr + n * x_ns + gi * x_gs
+    w_base = w_ptr + gi * w_gs
 
     acc = tl.zeros((BLOCK_C, BLOCK_S), dtype=tl.float32)
-    for kstart in range(0, C_in_pg, BLOCK_K):
+    for kstart in range(0, X_K, BLOCK_K):
         x_bp = tl.make_block_ptr(
-            base=x_ptr + x_base,
-            shape=(C_in_pg, HW),
-            strides=(x_cs, 1),
+            base=x_base,
+            shape=(X_K, HW),
+            strides=(x_row_s, 1),
             offsets=(kstart, pid_s * BLOCK_S),
             block_shape=(BLOCK_K, BLOCK_S),
             order=(1, 0),
         )
         w_bp = tl.make_block_ptr(
-            base=w_ptr + w_base,
-            shape=(C_out_pg, C_in_pg),
-            strides=(w_oc_s, w_ic_s),
+            base=w_base,
+            shape=(CW, X_K),
+            strides=(w_oc_s, 1),
             offsets=(pid_c * BLOCK_C, kstart),
             block_shape=(BLOCK_C, BLOCK_K),
             order=(1, 0),
@@ -426,8 +832,8 @@ def _conv_1x1_kernel(
         acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[:, None]
 
     o_bp = tl.make_block_ptr(
-        base=out_ptr + n * out_ns + gi * C_out_pg * out_cs,
-        shape=(C_out_pg, HW),
+        base=out_ptr + n * out_ns + gi * CW * out_cs,
+        shape=(CW, HW),
         strides=(out_cs, 1),
         offsets=(pid_c * BLOCK_C, pid_s * BLOCK_S),
         block_shape=(BLOCK_C, BLOCK_S),
@@ -439,6 +845,29 @@ def _conv_1x1_kernel(
 # Below this many implicit-GEMM MACs the kernel retires inside its own launch
 # latency, so the tiling cannot be the bottleneck and is left alone.
 _COMPUTE_BOUND_MACS = 1 << 20
+
+_SPATIAL_C_ZEROS = {
+    "OUT0_C": 1,
+    "OUT1_C": 1,
+    "OUT2_C": 1,
+    "IN0_C": 1,
+    "IN1_C": 1,
+    "IN2_C": 1,
+    "KVOL_C": 1,
+    "K12_C": 1,
+    "K2_C": 1,
+    "CINP_C": 1,
+    "COUTP_C": 1,
+    "S0_C": 1,
+    "S1_C": 1,
+    "S2_C": 1,
+    "P0_C": 1,
+    "P1_C": 1,
+    "P2_C": 1,
+    "DL0_C": 1,
+    "DL1_C": 1,
+    "DL2_C": 1,
+}
 
 
 def _select_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd):
@@ -513,7 +942,7 @@ def _select_spatial_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd, dilated=False):
             return 16, 32, 32, 1
         return 16, 64, 32, 1
     if is_ieee_fp32:
-        return 64, 64, 32, 1
+        return 64, 128, 32, 1
     if nd == 1:
         return 64, 512, 32, 1
     if nd == 3:
@@ -523,6 +952,36 @@ def _select_spatial_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd, dilated=False):
         # amortizes that address math over twice as many MACs.
         return 64, 128, 64, 1
     return 64, 128, 32, 1
+
+
+def _select_gemm_tiles(CW, X_K, is_ieee_fp32, nd, HW):
+    """Tiles for the block_ptr GEMM stage: (BLOCK_C, BLOCK_S, BLOCK_K, warps)."""
+    if nd == 1:
+        bc = _next_pow2(CW, 32, 128)
+        bs = 256
+        bk = 64 if is_ieee_fp32 else 128
+    else:
+        bc = _next_pow2(CW, 32, 64)
+        bs = 512
+        bk = 64 if is_ieee_fp32 else 128
+    if HW < bs:
+        bs = _next_pow2(HW, 16, bs)
+    return bc, bs, bk, 2
+
+
+def _select_im2col_tiles(C_in, HW):
+    """Tiles for the column-major im2col gather: (BLOCK_S, BLOCK_C)."""
+    bci = _next_pow2(C_in, 4, 32)
+    if bci <= 8:
+        if HW >= 2048:
+            bs = 2048
+        elif HW >= 1024:
+            bs = 1024
+        else:
+            bs = _next_pow2(HW, 128, 1024)
+    else:
+        bs = 512 if HW >= 512 else _next_pow2(HW, 128, 512)
+    return bs, bci
 
 
 def _gv(v, i, d):
@@ -568,24 +1027,47 @@ def _conv_key(
     )
 
 
-def _launch_plan(plan, x, w, bias):
+def _launch_small(plan, x, w, bias):
+    kind, out_shape, runtimes, grid, ce, nw = plan
+    out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
+    b_ptr = bias if ce["HAS_BIAS"] else x
+    _conv_spatial_kernel[grid](x, w, b_ptr, out, x, *runtimes, **ce, num_warps=nw)
+    return out
+
+
+def _launch_gemm(plan, x, w, bias):
+    kind, out_shape, gargs, grid, ce, nw = plan
+    out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
+    b_ptr = bias if ce["HAS_BIAS"] else x
+    _conv_1x1_kernel[grid](x, w, b_ptr, out, *gargs, **ce, num_warps=nw)
+    return out
+
+
+def _launch_im2col(plan, x, w, bias):
+    kind, out_shape, col_shape, runtimes, igrid, ice, inw, gargs, ggrid, gce, gnw = plan
+    out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
+    col = torch.empty(col_shape, device=x.device, dtype=x.dtype)
+    _conv_spatial_kernel[igrid](x, w, x, col, col, *runtimes, **ice, num_warps=inw)
+    b_ptr = bias if gce["HAS_BIAS"] else x
+    _conv_1x1_kernel[ggrid](col, w, b_ptr, out, *gargs, **gce, num_warps=gnw)
+    return out
+
+
+def _launch_fallback(plan, x, w, bias):
     kind, out_shape, runtimes, grid, ce, nw = plan
     out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
     b_ptr = bias if ce["HAS_BIAS"] else x
     if kind == "transposed":
-        kernel = _conv_kernel
-    elif kind == "1x1":
-        kernel = _conv_1x1_kernel
+        _conv_kernel[grid](x, w, b_ptr, out, *runtimes[:-1], **ce, num_warps=nw)
     else:
-        kernel = _conv_spatial_kernel
-    kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
+        _conv_spatial_kernel[grid](x, w, b_ptr, out, x, *runtimes, **ce, num_warps=nw)
     return out
 
 
 def convolution(
     input, weight, bias, stride, padding, dilation, transposed, output_padding, groups
 ):
-    logger.debug("GEMS_ENFLAME CONVOLUTION")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVOLUTION")
     key = _conv_key(
         input,
         weight,
@@ -599,7 +1081,14 @@ def convolution(
     )
     plan = _PLAN_CACHE.get(key)
     if plan is not None:
-        return _launch_plan(plan, input, weight, bias)
+        kind = plan[0]
+        if kind == "small":
+            return _launch_small(plan, input, weight, bias)
+        if kind == "im2col":
+            return _launch_im2col(plan, input, weight, bias)
+        if kind == "gemm":
+            return _launch_gemm(plan, input, weight, bias)
+        return _launch_fallback(plan, input, weight, bias)
 
     x = input
     w = weight
@@ -795,7 +1284,6 @@ def convolution(
     w_k2_s = int(w.stride(4)) if nd >= 3 else 0
 
     has_bias = bias is not None and getattr(bias, "numel", lambda: 0)() > 0
-    b_ptr = bias if has_bias else x
 
     out_ns = int(out.stride(0))
     out_cs = int(out.stride(1))
@@ -837,11 +1325,82 @@ def convolution(
         out_0s,
         out_1s,
         out_2s,
+        g,
     )
     out_shape = tuple(out.shape)
+    HW = OUT[0] * OUT[1] * OUT[2]
+    f32 = x.dtype == torch.float32
+    fp_ok = x.dtype in (torch.float16, torch.bfloat16, torch.float32)
 
+    plan = None
     if (
         not is_transposed
+        and fp_ok
+        and M * C_out_pg * KDIM < _COMPUTE_BOUND_MACS
+        and int(n_) * g <= 255
+    ):
+        bs = 128
+        grid = (triton.cdiv(HW, bs), C_out_pg, n_ * g)
+        mode = 3 if (KDIM >= 24 or (nd == 1 and KDIM >= 14)) else 1
+        use_c = True
+        if mode == 3:
+            if f32:
+                if nd == 1:
+                    mode = 5
+                elif KDIM >= 48:
+                    mode = 6
+                else:
+                    use_c = False
+            else:
+                if KDIM < 24 and C_in_pg % 2 == 0:
+                    mode = 5
+                elif KDIM >= 48 and nd != 1:
+                    use_c = False
+                else:
+                    mode = 6
+        else:
+            mode = 5
+        if use_c:
+            small_c = {
+                "OUT0_C": OUT[0],
+                "OUT1_C": OUT[1],
+                "OUT2_C": OUT[2],
+                "IN0_C": IN[0],
+                "IN1_C": IN[1],
+                "IN2_C": IN[2],
+                "KVOL_C": KVOL,
+                "K12_C": K12,
+                "K2_C": K[2],
+                "CINP_C": C_in_pg,
+                "COUTP_C": C_out_pg,
+                "S0_C": S[0],
+                "S1_C": S[1],
+                "S2_C": S[2],
+                "P0_C": P[0],
+                "P1_C": P[1],
+                "P2_C": P[2],
+                "DL0_C": DL[0],
+                "DL1_C": DL[1],
+                "DL2_C": DL[2],
+            }
+        else:
+            small_c = _SPATIAL_C_ZEROS
+        ce = {
+            "F32": f32,
+            "HAS_BIAS": has_bias,
+            "MODE": mode,
+            "ND": nd,
+            "BLOCK_C": 16,
+            "BLOCK_S": bs,
+            "BLOCK_K": 32,
+            **small_c,
+        }
+        plan = ("small", out_shape, runtimes, grid, ce, 1)
+
+    if (
+        plan is None
+        and not is_transposed
+        and fp_ok
         and KVOL == 1
         and S[0] == 1
         and S[1] == 1
@@ -851,77 +1410,165 @@ def convolution(
         and P[2] == 0
         and x.is_contiguous()
         and out.is_contiguous()
-        and n_ * g <= 255
+        and int(w.stride(1)) == 1
+        and int(n_) * g <= 255
     ):
-        HW = OUT[0] * OUT[1] * OUT[2]
         BC = _next_pow2(C_out_pg, 16, 64)
         BKC = _next_pow2(C_in_pg, 16, 64)
-        BS = _next_pow2(HW, 16, 1024)
+        BS = _next_pow2(HW, 16, 512 if f32 else 1024)
+        nw = 4 if f32 else 1
         grid = (triton.cdiv(HW, BS), triton.cdiv(C_out_pg, BC), n_ * g)
-        r1 = (
-            n_,
-            C_in_pg,
+        gargs = (
             C_out_pg,
+            C_in_pg,
             HW,
             g,
             int(x.stride(0)),
+            C_in_pg * int(x.stride(1)),
             int(x.stride(1)),
-            int(w.stride(0)),
-            int(w.stride(1)),
+            C_out_pg * w_oc_s,
+            w_oc_s,
             out_ns,
             out_cs,
         )
         ce = {
-            "F32": x.dtype == torch.float32,
+            "F32": f32,
             "HAS_BIAS": has_bias,
             "BLOCK_C": BC,
             "BLOCK_S": BS,
             "BLOCK_K": BKC,
         }
-        nw = 1
-        _conv_1x1_kernel[grid](x, w, b_ptr, out, *r1, **ce, num_warps=nw)
-        if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
-            _PLAN_CACHE.clear()
-        _PLAN_CACHE[key] = ("1x1", out_shape, r1, grid, ce, nw)
-        return out
+        plan = ("gemm", out_shape, gargs, grid, ce, nw)
 
-    if is_transposed:
-        BM, BN, BK, nw = _select_tiles(M, C_out_pg, KDIM, x.dtype == torch.float32, nd)
-        grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
-        ce = {
-            "F32": x.dtype == torch.float32,
-            "HAS_BIAS": has_bias,
-            "TRANSPOSED": True,
-            "BLOCK_M": BM,
-            "BLOCK_N": BN,
-            "BLOCK_K": BK,
-        }
-        _conv_kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
-        kind = "transposed"
-    else:
-        BC, BS, BK, nw = _select_spatial_tiles(
-            M,
-            C_out_pg,
-            KDIM,
-            x.dtype == torch.float32,
-            nd,
-            any(DL[i] > 1 for i in range(nd)),
+    if (
+        plan is None
+        and not is_transposed
+        and fp_ok
+        and x.is_contiguous()
+        and w.is_contiguous()
+        and out.is_contiguous()
+        and KVOL > 1
+        and (C_in_pg >= 8 or KVOL >= 16)
+        and C_in * KVOL * n_ * HW <= (64 << 20)
+        and int(n_) * g <= 255
+    ):
+        KDIM_pg = C_in_pg * KVOL
+        BCG, BSG, BKG, NWG = _select_gemm_tiles(C_out_pg, KDIM_pg, f32, nd, HW)
+        BS_I, BCI = _select_im2col_tiles(C_in, HW)
+        exact = HW % BS_I == 0 and C_in % BCI == 0
+        if exact and nd == 3 and HW >= 2048 and HW % 1024 == 0:
+            BS_I = 1024
+        if exact:
+            inw = 4 if (f32 or nd in (1, 3)) else 2
+        else:
+            inw = 1 if f32 else 2
+        igrid = (triton.cdiv(HW, BS_I), n_, triton.cdiv(C_in, BCI))
+        ggrid = (
+            triton.cdiv(HW, BSG),
+            triton.cdiv(C_out_pg, BCG),
+            n_ * g,
         )
-        grid = (triton.cdiv(M, BS), triton.cdiv(C_out_pg, BC), g)
-        ce = {
-            "F32": x.dtype == torch.float32,
-            "HAS_BIAS": has_bias,
-            "BLOCK_C": BC,
-            "BLOCK_S": BS,
-            "BLOCK_K": BK,
-        }
-        _conv_spatial_kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
-        kind = "spatial"
+        if (
+            igrid[0] <= 65535
+            and n_ <= 255
+            and igrid[2] <= 255
+            and ggrid[0] <= 65535
+            and ggrid[1] <= 255
+            and ggrid[2] <= 255
+        ):
+            M_total = n_ * HW
+            col_shape = (C_in * KVOL, M_total)
+            ice = {
+                "F32": f32,
+                "HAS_BIAS": has_bias,
+                "MODE": 4 if exact else 2,
+                "ND": nd,
+                "BLOCK_C": BCI,
+                "BLOCK_S": BS_I,
+                "BLOCK_K": 32,
+                **_SPATIAL_C_ZEROS,
+            }
+            gargs = (
+                C_out_pg,
+                KDIM_pg,
+                HW,
+                g,
+                HW,
+                KDIM_pg * M_total,
+                M_total,
+                C_out_pg * w_oc_s,
+                w_oc_s,
+                out_ns,
+                out_cs,
+            )
+            gce = {
+                "F32": f32,
+                "HAS_BIAS": has_bias,
+                "BLOCK_C": BCG,
+                "BLOCK_S": BSG,
+                "BLOCK_K": BKG,
+            }
+            plan = (
+                "im2col",
+                out_shape,
+                col_shape,
+                runtimes,
+                igrid,
+                ice,
+                inw,
+                gargs,
+                ggrid,
+                gce,
+                NWG,
+            )
+
+    if plan is None:
+        if is_transposed:
+            BM, BN, BK, nw = _select_tiles(M, C_out_pg, KDIM, f32, nd)
+            grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
+            ce = {
+                "F32": f32,
+                "HAS_BIAS": has_bias,
+                "TRANSPOSED": True,
+                "BLOCK_M": BM,
+                "BLOCK_N": BN,
+                "BLOCK_K": BK,
+            }
+            plan = ("transposed", out_shape, runtimes, grid, ce, nw)
+        else:
+            BC, BS, BK, nw = _select_spatial_tiles(
+                M,
+                C_out_pg,
+                KDIM,
+                f32,
+                nd,
+                any(DL[i] > 1 for i in range(nd)),
+            )
+            grid = (triton.cdiv(M, BS), triton.cdiv(C_out_pg, BC), g)
+            ce = {
+                "F32": f32,
+                "HAS_BIAS": has_bias,
+                "MODE": 0,
+                "ND": nd,
+                "BLOCK_C": BC,
+                "BLOCK_S": BS,
+                "BLOCK_K": BK,
+                **_SPATIAL_C_ZEROS,
+            }
+            plan = ("spatial", out_shape, runtimes, grid, ce, nw)
 
     if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
         _PLAN_CACHE.clear()
-    _PLAN_CACHE[key] = (kind, out_shape, runtimes, grid, ce, nw)
-    return out
+    _PLAN_CACHE[key] = plan
+
+    kind = plan[0]
+    if kind == "small":
+        return _launch_small(plan, input, weight, bias)
+    if kind == "im2col":
+        return _launch_im2col(plan, input, weight, bias)
+    if kind == "gemm":
+        return _launch_gemm(plan, input, weight, bias)
+    return _launch_fallback(plan, input, weight, bias)
 
 
 __all__ = ["convolution"]

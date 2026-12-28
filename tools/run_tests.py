@@ -123,11 +123,17 @@ from importlib import metadata
 from multiprocessing import Process, Queue
 from pathlib import Path
 
-import consts
 import distro
 import yaml
 
 import flag_gems
+
+try:
+    # Imported as a module (e.g. `from tools import run_tests`).
+    from . import consts
+except ImportError:
+    # Run as a script (`python tools/run_tests.py`): tools/ is on sys.path.
+    import consts
 
 getcontext().prec = 18
 RED = "\033[31m"
@@ -375,6 +381,24 @@ def _probe_torch():
     except Exception:
         pass
 
+    if dev_count > 0:
+        return
+
+    try:
+        # Is this an EVAS LPU?
+        import torch_lpu  # noqa: F401
+
+        if hasattr(torch, "lpu"):
+            dev_count = torch.lpu.device_count()
+            ENV_INFO["torch"]["device_count"] = dev_count
+            pinfo(f"Torch LPU device count ... {dev_count}")
+            if dev_count > 0:
+                dev_name = torch.lpu.get_device_name()
+                ENV_INFO["torch"]["device_name"] = dev_name
+                pinfo(f"Torch LPU device name ... {dev_name}")
+    except Exception:
+        pass
+
 
 def _probe_triton():
     try:
@@ -539,6 +563,29 @@ def _read_ppu_version():
     return None
 
 
+def _read_evas_version():
+    """Read EVAS runtime version from the ``Runtime_Version:`` field of ``ev-smi``."""
+    ev_smi = shutil.which("ev-smi")
+    if not ev_smi:
+        sdk_root = os.environ.get("EVAS_SDK_ROOT")
+        if sdk_root:
+            candidate = Path(sdk_root) / "tools" / "ev-smi" / "bin" / "ev-smi"
+            if candidate.is_file():
+                ev_smi = str(candidate)
+    if not ev_smi:
+        return None
+    try:
+        out = subprocess.run(
+            [ev_smi], capture_output=True, text=True, timeout=30
+        ).stdout
+        m = re.search(r"Runtime_Version:\s*([\d.]+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def _probe_sdk():
     """Probe the accelerator SDK version.
 
@@ -580,6 +627,9 @@ def _probe_sdk():
         elif vendor == "enflame":
             name = "TOPS"
             version = _read_tops_version()
+        elif vendor == "evas":
+            name = "EVAS"
+            version = _read_evas_version()
         elif vendor == "thead":
             name = "PPU"
             version = _read_ppu_version()
@@ -623,6 +673,7 @@ def get_env(gpu_ids):
         "kunlunxin": ["CUDA_VISIBLE_DEVICES"],
         "sunrise": ["TANG_VISIBLE_DEVICES"],
         "enflame": ["TOPS_VISIBLE_DEVICES"],
+        "evas": ["EV_SET_DEVICES"],
     }
 
     env_vars = vendor_env_map.get(vendor, None)
@@ -774,6 +825,49 @@ def parse_accuracy_data(result_file):
     return result
 
 
+_PERF_OUTCOME_PRIORITY = {"skipped": 0, "passed": 1, "failed": 2}
+
+
+def _normalize_perf_key(key):
+    """Normalize a benchmark result key for operator matching.
+
+    ``benchmark/conftest.py`` records timing details under the benchmark's
+    ``op_name`` but records the pass/fail outcome under the first pytest marker
+    mapped back to an operator id. The two spellings can differ from the
+    operator id being parsed (``copy_from_and_resize`` vs
+    ``underscore_copy_from_and_resize``, ``_linalg_eigvals`` vs
+    ``linalg_eigvals``), so strip the ``underscore_`` marker prefix, leading
+    underscores and the dot separator before comparing.
+    """
+    key = key.replace(".", "_")
+    while key.startswith("underscore_"):
+        key = key[len("underscore_") :]
+    return key.lstrip("_")
+
+
+def _perf_entries_for_op(raw_data, op):
+    """Select the benchmark result entries grouped under the requested marker.
+
+    The result file is produced by a single ``-m <marker>`` run, so every entry
+    belongs to the requested marker group. Tests selected by that marker can be
+    filed under sibling keys (e.g. ``<op>`` plus ``<op>_grad_input``, or
+    ``histogram.bin_ct`` / ``histogram.bins_tensor``), so collect every entry
+    whose normalized key is ``op`` or starts with ``<op>_``: a failing sibling
+    case has to count even when the default case passes.
+    """
+    normalized_op = _normalize_perf_key(op)
+    entries = []
+    for key, entry in raw_data.items():
+        if not isinstance(entry, dict):
+            continue
+        normalized_key = _normalize_perf_key(key)
+        if normalized_key == normalized_op or normalized_key.startswith(
+            normalized_op + "_"
+        ):
+            entries.append(entry)
+    return entries
+
+
 def parse_perf_data(op, result_file):
     raw_data = {}
     try:
@@ -785,20 +879,33 @@ def parse_perf_data(op, result_file):
             "reason": f"Invalid JSON in {result_file}",
         }
 
-    data = raw_data.get(op, {})
-    if not data:
+    entries = _perf_entries_for_op(raw_data, op)
+    if not entries:
         return {"status": "NotFound"}
 
-    result = data.get("result", "NotFound")
+    # Details and outcome may be filed under different key spellings; pick the
+    # strongest outcome recorded for this operator.
+    outcome = None
+    for entry in entries:
+        if "result" not in entry:
+            continue
+        if outcome is None or _PERF_OUTCOME_PRIORITY.get(
+            entry.get("result"), -1
+        ) > _PERF_OUTCOME_PRIORITY.get(outcome.get("result"), -1):
+            outcome = entry
+
+    result = outcome.get("result", "NotFound") if outcome else "NotFound"
     if result in ["failed", "skipped"]:
         return {
             "status": result.title(),
-            "reason": data.get("reason", "Unknown"),
-            "test_case": data.get("test_case", "Unknown"),
+            "reason": outcome.get("reason", "Unknown"),
+            "test_case": outcome.get("test_case", "Unknown"),
         }
 
     bench_res = {}
-    records = data.get("details", [])
+    records = []
+    for entry in entries:
+        records.extend(entry.get("details") or [])
 
     # Collect, deduplicated, every "no baseline match" reason reported by the
     # benchmark layer (op / shape / dtype missing). Only populated when
@@ -808,9 +915,13 @@ def parse_perf_data(op, result_file):
 
     for item in records:
         dtype = consts.DTYPE_MAP.get(item["dtype"], item["dtype"])
-        details = {}
-        total = 0.0
-        count = 0
+        # An operator may have several sub-tests emitting entries for the same
+        # dtype (e.g. histogram.bin_ct and histogram.bins_tensor), so merge
+        # per-dtype details instead of letting the last group overwrite.
+        bench_entry = bench_res.setdefault(
+            dtype, {"result": "Unknown", "details": {}, "speedup": None}
+        )
+        details = bench_entry["details"]
         for res in item.get("result", []):
             shape = str(res.get("shape_detail", "Unknown")).replace(" ", "")
             details.setdefault(shape, {})
@@ -858,35 +969,32 @@ def parse_perf_data(op, result_file):
                 if miss not in seen_reasons:
                     seen_reasons.add(miss)
                     base_miss_reasons.append(miss)
-            if isinstance(speedup, (int, float)):
-                count += 1
-                total += speedup
 
-        if count:
-            bench_res[dtype] = {
-                "result": "OK",
-                "details": details,
-                "speedup": total / count,
-            }
-        elif details:
+    for bench_entry in bench_res.values():
+        # Average the final merged shape rows so a row overwritten by a later
+        # measurement of the same shape is not counted twice.
+        speedups = [
+            row["speedup"]
+            for row in bench_entry["details"].values()
+            if isinstance(row.get("speedup"), (int, float))
+        ]
+        if speedups:
+            bench_entry["result"] = "OK"
+            bench_entry["speedup"] = sum(speedups) / len(speedups)
+        elif bench_entry["details"]:
             # Only latency was measured (no valid speedup for any shape):
             # report Unknown with the latency details and no speedup.
-            bench_res[dtype] = {
-                "result": "Unknown",
-                "details": details,
-                "speedup": None,
-            }
+            bench_entry["result"] = "Unknown"
+            bench_entry["speedup"] = None
         else:
-            bench_res[dtype] = {
-                "result": "Unknown",
-                "details": {},
-                "speedup": 0,
-            }
+            bench_entry["result"] = "Unknown"
+            bench_entry["details"] = {}
+            bench_entry["speedup"] = 0
 
     record = {
         "status": result.title(),
         "data": bench_res,
-        "test_case": data.get("test_case", "Unknown"),
+        "test_case": outcome.get("test_case", "Unknown") if outcome else "Unknown",
     }
     if base_miss_reasons:
         record["base_miss_reasons"] = base_miss_reasons

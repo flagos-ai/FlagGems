@@ -240,7 +240,7 @@ def _launch_strided(x, out, n):
 
 
 def cast_Short(self, non_blocking=False):
-    logger.debug("GEMS_ENFLAME CAST_SHORT")
+    logger.debug("GEMS_ENFLAME_GCU400 CAST_SHORT")
     if self.dtype == torch.int16:
         return self
     if self.is_complex() and self.device.type == "gcu":

@@ -37,7 +37,7 @@ def multiply(A, B):
     kernel with contiguous fast paths), the same pattern already used by
     this backend's ``multiply_``.
     """
-    logger.debug("GEMS_ENFLAME MULTIPLY")
+    logger.debug("GEMS_ENFLAME_GCU400 MULTIPLY")
     if not isinstance(A, torch.Tensor):
         raise ValueError("Unreachable.")
     return mul(A, B)

@@ -483,6 +483,8 @@ def _make_empty_hybrid_out(shape, dense_shape, dtype, device):
 @pytest.mark.underscore_coalesce
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_dense_dims(shape, dense_shape, dtype):
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("FP64 is not supported on this backend")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
@@ -498,6 +500,8 @@ def test__coalesce_dense_dims(shape, dense_shape, dtype):
 @pytest.mark.underscore_coalesce_out
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("FP64 is not supported on this backend")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
@@ -522,7 +526,10 @@ def test__coalesce_rejects_coalesced_input():
 @pytest.mark.underscore_coalesce_out
 def test__coalesce_out_rejects_wrong_dtype_and_shape():
     inp = _make_sparse_input((8, 8), 40, torch.float32)
-    out_bad_dtype = _make_empty_out((8, 8), torch.float64, flag_gems.device)
+    # FP64 out tensors are silently coerced on backends without FP64 support,
+    # which would hide the dtype mismatch; use another supported wrong dtype.
+    wrong_dtype = torch.float64 if utils.fp64_is_supported else torch.int32
+    out_bad_dtype = _make_empty_out((8, 8), wrong_dtype, flag_gems.device)
     with pytest.raises(RuntimeError, match="dtype"):
         flag_gems._coalesce(inp, out=out_bad_dtype)
     out_bad_shape = _make_empty_out((9, 8), torch.float32, flag_gems.device)
@@ -551,6 +558,11 @@ def test__coalesce_rejects_csr_input():
 
 @pytest.mark.underscore_coalesce
 def test__coalesce_rejects_fp8_input():
+    if not utils.fp8_is_supported:
+        # The backend has no device float8 support at all (XPU zero_/copy of
+        # float8 is NOT IMPLEMENTED), so an FP8 sparse COO input cannot be
+        # constructed to exercise the rejection path.
+        pytest.skip("device backend does not support float8 tensors")
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
     values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)

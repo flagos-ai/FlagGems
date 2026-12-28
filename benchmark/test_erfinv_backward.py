@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.erfinv_backward import ErfinvFunction
+import flag_gems
 
 from . import base, consts
 
@@ -55,7 +55,7 @@ def test_erfinv_backward():
     bench = ErfinvBenchmark(
         op_name="erfinv_backward",
         torch_op=torch.erfinv,
-        gems_op=ErfinvFunction.apply,
+        gems_op=flag_gems.ErfinvFunction.apply,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

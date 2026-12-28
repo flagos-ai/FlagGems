@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Tuned launch parameters (fixed; verified through formal evaluation rounds)
@@ -286,6 +290,7 @@ def _fused_plan(a0, b0, a1, b1, a2, b2, a3, b3, n, key, dev, block):
 
 
 def foreach_maximum_list_(self, other):
+    logger.debug("GEMS_METAX FOREACH_MAXIMUM_LIST_")
     global _FAST_OK
     n_pairs = len(self)
     if len(other) != n_pairs:

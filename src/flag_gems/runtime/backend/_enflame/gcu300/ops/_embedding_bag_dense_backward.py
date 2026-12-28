@@ -369,7 +369,7 @@ def _embedding_bag_dense_backward(
     Returns:
         Gradient tensor of shape (num_weights, embedding_dim)
     """
-    logger.debug("GEMS_ENFLAME _EMBEDDING_BAG_DENSE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 _EMBEDDING_BAG_DENSE_BACKWARD")
 
     assert indices.dtype in (
         torch.int32,

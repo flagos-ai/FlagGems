@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import operator
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # device kernels
@@ -304,6 +307,7 @@ def _sm_count(device):
 
 
 def histc(self, bins=100, min=0, max=0):
+    logger.debug("GEMS_METAX HISTC")
     n_bins = operator.index(bins)
     if n_bins <= 0:
         raise RuntimeError("bins must be > 0")

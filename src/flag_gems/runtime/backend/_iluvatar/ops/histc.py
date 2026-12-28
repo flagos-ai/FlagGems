@@ -13,10 +13,13 @@
 # limitations under the License.
 
 import builtins
+import logging
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +206,7 @@ def _next_pow2(v):
 
 
 def histc(inp, bins=100, min=0, max=0):
+    logger.debug("GEMS_ILUVATAR HISTC")
     n = inp.numel()
     dtype = inp.dtype
     if dtype == torch.float64:

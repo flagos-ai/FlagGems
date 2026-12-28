@@ -27,9 +27,13 @@ C ``pow`` special cases patched back in (negative base, integral exponent,
 ``y == 0``, ``x == 1``).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -361,6 +365,7 @@ def _fused_args(xs, ys, count):
 
 
 def foreach_pow_list_(self, exponent):
+    logger.debug("GEMS_ASCEND FOREACH_POW_LIST_")
     if isinstance(self, (list, tuple)):
         xs = self
     elif isinstance(self, torch.Tensor):

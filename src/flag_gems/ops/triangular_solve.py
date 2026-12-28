@@ -686,11 +686,15 @@ def _launch_panel(grid, args):
     kernel = _panel_solve_kernel
     knobs = getattr(triton, "knobs", None)
     # Older Triton installations and other vendors retain ordinary JIT dispatch.
+    # The cache key below reads ``compilation.instrumentation_mode``, which does
+    # not exist on every Triton release (3.5.0 has no such knob); its absence
+    # also means "use ordinary dispatch".
     if (
         runtime.device.vendor_name != "nvidia"
         or knobs is None
         or not hasattr(kernel, "device_caches")
         or not hasattr(knobs, "nvidia")
+        or getattr(knobs.compilation, "instrumentation_mode", None) is None
         or kernel.pre_run_hooks
     ):
         kernel[grid](*args, num_warps=4)
@@ -855,8 +859,76 @@ def _solve_dense(A, B, *, upper, unitriangular, out=None, coefficient, original)
     return result
 
 
+class TriangularSolveFunction(torch.autograd.Function):
+    """Autograd node for the legacy ``triangular_solve`` operator.
+
+    ``aten::triangular_solve`` is CompositeExplicitAutograd: PyTorch derives the
+    gradient from the ``TriangularSolveBackward0`` node attached to the composite
+    decomposition. Registering a device-key implementation replaces that
+    decomposition, so without an Autograd fallthrough the device result carries
+    no derivative at all. The fallthrough hands the differentiable path to this
+    node, whose ``backward`` runs the Triton kernels in
+    ``flag_gems.ops.triangular_solve_backward``.
+
+    Both outputs are differentiable: ``cloned_coefficient`` is an independent
+    copy of ``A`` and contributes its upstream gradient to ``grad_A``.
+    """
+
+    @staticmethod
+    def forward(ctx, B, A, upper, transpose, unitriangular):
+        solution, coefficient = _triangular_solve(
+            B,
+            A,
+            upper,
+            transpose,
+            unitriangular,
+            _solve_dense,
+            solver_out=True,
+            solver_coeff=True,
+        )
+        # The backward needs A's values (it solves against them again) and the
+        # solution; the shape of B only feeds the gradient's layout.
+        ctx.save_for_backward(A, solution)
+        ctx.B_shape = B.shape
+        ctx.upper = upper
+        ctx.transpose = transpose
+        ctx.unitriangular = unitriangular
+        return solution, coefficient
+
+    @staticmethod
+    def backward(ctx, grad_solution, grad_coefficient):
+        A, solution = ctx.saved_tensors
+        from flag_gems.ops.triangular_solve_backward import triangular_solve_backward
+
+        if grad_solution is None:
+            grad_solution = torch.zeros_like(solution)
+        if grad_coefficient is None:
+            grad_coefficient = torch.zeros_like(A)
+
+        grad_b, grad_a = triangular_solve_backward(
+            grad_solution,
+            grad_coefficient,
+            A.new_empty(ctx.B_shape),
+            A,
+            solution,
+            ctx.upper,
+            ctx.transpose,
+            ctx.unitriangular,
+        )
+        needs = ctx.needs_input_grad
+        return (
+            grad_b if needs[0] else None,
+            grad_a if needs[1] else None,
+            None,
+            None,
+            None,
+        )
+
+
 def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
     logger.debug("GEMS TRIANGULAR_SOLVE")
+    if torch.is_grad_enabled() and (B.requires_grad or A.requires_grad):
+        return TriangularSolveFunction.apply(B, A, upper, transpose, unitriangular)
     return _triangular_solve(
         B,
         A,

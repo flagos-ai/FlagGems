@@ -69,7 +69,8 @@ def sqrt_flat_kernel(
             f = tl.where(x * x == x, 1.0, tl.rsqrt(x))
             out = x * f
         else:
-            out = tl.sqrt(x)
+            # GCU tl.sqrt flushes the sign of -0.0; select keeps IEEE signed zero.
+            out = tl.where(x == 0.0, x, tl.sqrt(x))
         tl.store(out_ptr + off, out, mask=mask)
 
 
@@ -101,7 +102,7 @@ def _launch_sqrt(inp, out, N_total):
 
 
 def sqrt(A):
-    logger.debug("GEMS_ENFLAME SQRT")
+    logger.debug("GEMS_ENFLAME_GCU400 SQRT")
     inp = A.contiguous()
     N_total = inp.numel()
     out = torch.empty_like(inp)
@@ -110,7 +111,7 @@ def sqrt(A):
 
 
 def sqrt_(A):
-    logger.debug("GEMS_ENFLAME SQRT_")
+    logger.debug("GEMS_ENFLAME_GCU400 SQRT_")
     inp = A.contiguous()
     N_total = inp.numel()
     _launch_sqrt(inp, A, N_total)

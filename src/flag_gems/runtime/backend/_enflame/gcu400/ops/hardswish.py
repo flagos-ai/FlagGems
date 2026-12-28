@@ -166,7 +166,7 @@ def _launch_flat(kernel, args, n_total, block, num_warps, grid_cap):
 
 
 def hardswish(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HARDSWISH")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSWISH")
     if not isinstance(x, torch.Tensor):
         raise TypeError("hardswish(): expected a Tensor")
     if x.dtype not in _FLAT_DTYPES:
@@ -186,7 +186,7 @@ def hardswish(x: torch.Tensor):
 
 
 def hardswish_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HARDSWISH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSWISH_OUT")
     if not isinstance(x, torch.Tensor) or not isinstance(out, torch.Tensor):
         raise TypeError("hardswish_out(): expected Tensors")
     assert x.numel() == out.numel()

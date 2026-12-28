@@ -55,16 +55,14 @@ global barrier and only 2-3 tiles are ever live:
     L11 = chol(A11) ; L21 = A21 @ inv(L11)^T ; A22 -= L21 @ L21^T
 """
 
+import logging
+
 import torch
-
-try:  # torch_npu has to be imported before triton on this target
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover - non NPU hosts
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Largest UB-resident tile (a 64x64 fp32 tile needs ~6 live copies).
 _MAX_BV = 64
@@ -346,6 +344,7 @@ def _ceil_div(a, b):
 
 
 def linalg_cholesky(A, upper=False):
+    logger.debug("GEMS_ASCEND LINALG_CHOLESKY")
     if not isinstance(A, torch.Tensor):
         raise TypeError("linalg_cholesky expects a tensor")
     if A.dim() < 2:
