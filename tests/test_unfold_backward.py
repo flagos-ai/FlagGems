@@ -85,3 +85,22 @@ def test_metax_overlap_add_other_window():
     expected = torch.ops.aten.unfold_backward.default(grad.cpu(), *args)
     actual = flag_gems.unfold_backward(grad, *args)
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.unfold_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX strided windows")
+@pytest.mark.parametrize("layout", ["dense", "transposed", "expanded"])
+def test_metax_overlap_add_neg_view(layout):
+    data = torch.randn(2, 16, 5)
+    grad = data.to(flag_gems.device)
+    if layout == "expanded":
+        grad = grad[0, :, 0].expand(2, 5, 16)
+    else:
+        grad = grad.transpose(1, 2)
+        if layout == "dense":
+            grad = grad.contiguous()
+    expected = torch.ops.aten.unfold_backward.default(-grad.cpu(), (2, 32), 1, 16, 4)
+    view = grad._neg_view()
+    assert view.is_neg()
+    output = flag_gems.unfold_backward(view, (2, 32), 1, 16, 4)
+    torch.testing.assert_close(output.cpu(), expected, rtol=1e-6, atol=1e-6)

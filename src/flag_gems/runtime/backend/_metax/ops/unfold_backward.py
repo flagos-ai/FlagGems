@@ -54,6 +54,10 @@ def _overlap_add_16(
 def unfold_backward(grad_in: torch.Tensor, input_sizes, dim: int, size: int, step: int):
     """Read strided FP32 windows directly for 16-point, hop-four overlap-add."""
     logger.debug("GEMS_METAX UNFOLD_BACKWARD")
+    if grad_in.is_neg():
+        from flag_gems.ops.resolve_neg import resolve_neg
+
+        grad_in = resolve_neg(grad_in)
     sizes = tuple(input_sizes)
     if not (
         grad_in.is_cuda
