@@ -112,6 +112,106 @@ def min_kernel(
     tl.store(out_index_ptrs, argmin_values, mask=mask1)
 
 
+@triton.jit
+def _min_with_index(value_a, index_a, value_b, index_b):
+    # NaN wins over any number and ties keep the lowest index, matching torch.
+    nan_a = value_a != value_a
+    nan_b = value_b != value_b
+    tie = (value_a == value_b) | (nan_a & nan_b)
+    better = (value_b < value_a) | (nan_b & (value_a == value_a))
+    take_b = better | (tie & (index_b < index_a))
+    return tl.where(take_b, value_b, value_a), tl.where(take_b, index_b, index_a)
+
+
+@libentry()
+@triton.heuristics(runtime.get_heuristic_config("softmax_non_inner"))
+@triton.jit
+def min_dim_kernel_non_inner(
+    inp,
+    out_value,
+    out_index,
+    M,
+    N,
+    K,
+    TILE_K: tl.constexpr,
+    TILE_N: tl.constexpr,
+    ONE_TILE_PER_CTA: tl.constexpr,
+):
+    # Split the input into (M, N, K) and reduce over N with a strided read,
+    # avoiding the dim_compress copy.
+    pid_m = ext.program_id(0)
+    pid_k = ext.program_id(1)
+    k_offset = pid_k * TILE_K + tl.arange(0, TILE_K)
+    n_offset = tl.arange(0, TILE_N)[:, None]
+    row = inp + pid_m * N * K
+    pad = get_dtype_max(inp.dtype.element_ty)
+
+    mask = (k_offset < K) & (n_offset < N)
+    values = tl.load(row + n_offset * K + k_offset, mask=mask, other=pad)
+    indices = tl.broadcast_to(n_offset, (TILE_N, TILE_K))
+    if not ONE_TILE_PER_CTA:
+        # Each lane keeps its own best; the lanes are merged once at the end.
+        for start_n in range(TILE_N, N, TILE_N):
+            n = start_n + n_offset
+            mask = (k_offset < K) & (n < N)
+            x = tl.load(row + n * K + k_offset, mask=mask, other=pad)
+            values, indices = _min_with_index(values, indices, x, n)
+    value, index = tl.reduce((values, indices), 0, _min_with_index)
+    offset_index = pid_m * K + k_offset
+    tl.store(out_value + offset_index, value, mask=k_offset < K)
+    tl.store(out_index + offset_index, index, mask=k_offset < K)
+
+
+@libentry()
+@triton.heuristics(runtime.get_heuristic_config("softmax_inner"))
+@triton.jit
+def min_dim_kernel_inner(
+    inp,
+    out_value,
+    out_index,
+    M,
+    N,
+    TILE_N: tl.constexpr,
+    ONE_TILE_PER_CTA: tl.constexpr,
+):
+    pid_m = ext.program_id(0)
+    n_offset = tl.arange(0, TILE_N)
+    row = inp + pid_m * N
+    pad = get_dtype_max(inp.dtype.element_ty)
+
+    values = tl.load(row + n_offset, mask=n_offset < N, other=pad)
+    indices = n_offset
+    if not ONE_TILE_PER_CTA:
+        for start_n in range(TILE_N, N, TILE_N):
+            n = start_n + n_offset
+            x = tl.load(row + n, mask=n < N, other=pad)
+            values, indices = _min_with_index(values, indices, x, n)
+    value, index = tl.reduce((values, indices), 0, _min_with_index)
+    tl.store(out_value + pid_m, value)
+    tl.store(out_index + pid_m, index)
+
+
+def _min_single_dim(inp, dim, keepdim):
+    # Reduce over N of an (M, N, K) view without the dim_compress copy.
+    shape = list(inp.shape)
+    N = shape[dim]
+    M = math.prod(shape[:dim])
+    K = math.prod(shape[dim + 1 :])
+    shape[dim] = 1
+    values = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    indices = torch.empty(shape, dtype=torch.int64, device=inp.device)
+    inp = inp.contiguous()
+    with torch_device_fn.device(inp.device):
+        if K == 1:
+            min_dim_kernel_inner[(M, 1, 1)](inp, values, indices, M, N)
+        else:
+            grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
+            min_dim_kernel_non_inner[grid](inp, values, indices, M, N, K)
+    if not keepdim:
+        values, indices = values.squeeze(dim), indices.squeeze(dim)
+    return namedtuple("min", ["values", "indices"])(values, indices)
+
+
 def min(inp):
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         return MinFunction.apply(inp)
@@ -139,6 +239,9 @@ def min_dim(inp, dim=None, keepdim=False):
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = list(inp.shape)
     dim = dim % inp.ndim
+    # Larger inputs could overflow int32 offsets or the launch grid.
+    if runtime.device.vendor_name == "nvidia" and 0 < inp.numel() <= 2**28:
+        return _min_single_dim(inp, dim, keepdim)
     inp = dim_compress(inp, dim)
     N = shape[dim]
     shape[dim] = 1
