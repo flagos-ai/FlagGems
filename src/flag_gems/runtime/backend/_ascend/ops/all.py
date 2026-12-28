@@ -23,6 +23,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import normalize_dims
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +134,8 @@ def all(inp):
     inp = inp.contiguous()
     n_elements = inp.numel()
 
-    out = torch.empty([], dtype=torch.bool, device=inp.device)
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    out = torch.empty([], dtype=dtype, device=inp.device)
     if n_elements == 0:
         # torch.all of an empty tensor is True.
         out.fill_(True)
@@ -154,59 +156,38 @@ def all(inp):
 
 
 def all_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ASCEND ALL_DIM")
-    shape = list(inp.shape)
-    if dim is None:
-        out = all(inp)
-        if keepdim:
-            out = torch.reshape(out, [1] * inp.ndim)
-    else:
-        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-        dim = dim % inp.ndim
-        inp = dim_compress(inp, dim)
-        N = shape[dim]
-        shape[dim] = 1
-        M = inp.numel() // N
-
-        out = torch.empty(shape, dtype=torch.bool, device=inp.device)
-
-        def grid(meta):
-            axis0 = triton.cdiv(M, meta["BLOCK_M"])
-            axis0 = axis0 if axis0 < 40 else 40
-            return (axis0,)
-
-        with torch_device_fn.device(inp.device):
-            all_kernel_dim[grid](inp, out, M, N)
-        if not keepdim:
-            out = out.squeeze(dim=dim)
-    return out
+    return all_dims(inp, dim=dim, keepdim=keepdim)
 
 
 def all_dims(inp, dim=None, keepdim=False):
     logger.debug("GEMS_ASCEND ALL_DIMS")
+    if dim is None:
+        result = all(inp)
+        return result.reshape([1] * inp.ndim) if keepdim else result
 
-    if dim is None or isinstance(dim, int):
-        return all_dim(inp, dim=dim, keepdim=keepdim)
-    assert ((i >= -inp.ndim and i < inp.ndim) for i in dim), "Invalid dim"
+    # An explicitly empty axis list applies the truth test elementwise.
+    dims = [] if dim == [] or dim == () else normalize_dims(inp, dim)
+    if inp.ndim == 0:
+        return all(inp)
 
-    shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
-    inp = dim_compress(inp, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = inp.numel() // N
+    shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+    final_shape = (
+        shape if keepdim else [size for d, size in enumerate(shape) if d not in dims]
+    )
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    out = torch.empty(final_shape, dtype=dtype, device=inp.device)
+    N = math.prod(inp.shape[d] for d in dims)
+    M = out.numel()
+    if M == 0:
+        return out
+    if N == 0:
+        return out.fill_(True)
 
-    out = torch.empty(shape, dtype=torch.bool, device=inp.device)
+    inp = dim_compress(inp, dims) if dims else inp.contiguous()
 
     def grid(meta):
-        axis0 = triton.cdiv(M, meta["BLOCK_M"])
-        axis0 = axis0 if axis0 < 40 else 40
-        return (axis0,)
+        return (min(triton.cdiv(M, meta["BLOCK_M"]), 40),)
 
     with torch_device_fn.device(inp.device):
         all_kernel_dim[grid](inp, out, M, N)
-    if not keepdim:
-        out = out.squeeze(dim=dim)
     return out

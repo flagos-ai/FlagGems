@@ -133,9 +133,15 @@ def _ge_contig_kernel(
         else:
             b = tl.load(other_ptr + idx, mask=idx < numel, other=0).to(CT)
     if EVEN:
-        tl.store(self_ptr + idx, (a >= b).to(OT))
+        # tl.where keeps the 0/1 result in float32 so a bfloat16 receiver does
+        # not fold it into an int1 -> bfloat16 cast (invalid llvm.uitofp on MACA).
+        tl.store(self_ptr + idx, tl.where(a >= b, 1.0, 0.0).to(OT))
     else:
-        tl.store(self_ptr + idx, (a >= b).to(OT), mask=idx < numel)
+        tl.store(
+            self_ptr + idx,
+            tl.where(a >= b, 1.0, 0.0).to(OT),
+            mask=idx < numel,
+        )
 
 
 @triton.jit(do_not_specialize=["other_scalar"])
@@ -176,7 +182,11 @@ def _ge_nd_kernel(
         b = tl.full([BLOCK], other_scalar, CT)
     else:
         b = tl.load(other_ptr + off_o, mask=mask, other=0).to(CT)
-    tl.store(self_ptr + off_s, (a >= b).to(OT), mask=mask)
+    tl.store(
+        self_ptr + off_s,
+        tl.where(a >= b, 1.0, 0.0).to(OT),
+        mask=mask,
+    )
 
 
 def _byte_view(tensor):

@@ -21,19 +21,15 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.reduction_helpers import contiguous_cast, normalize_dims
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    variance_mean_from_shift,
+    variance_shift,
+    welford_combine,
+)
 
 logger = logging.getLogger(__name__)
-
-
-@triton.jit
-def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    count = count_x + count_y
-    _count = tl.maximum(count, 1)
-    mc_x = mean_x * count_x
-    mc_y = mean_y * count_y
-    mean = (mc_x + mc_y) / _count
-    M = M_x + mc_x * mean_x + M_y + mc_y * mean_y - count * mean * mean
-    return mean, count, M
 
 
 @libentry()
@@ -56,28 +52,27 @@ def var_mean_welford_kernel(
     Mean = Mean + pid
     row_mask = pid < M
 
-    _mean = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    _acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    _count = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    origin = variance_shift(tl.load(X, row_mask, other=0.0).to(tl.float32))
+    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    direct = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask & col_mask
-
+        mask = row_mask & (cols < N)
         x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-
-        count = _count + mask
-        cnt = tl.maximum(count, 1)
-        cur_mean = (_mean * _count + x) / cnt
-        _acc += (x - cur_mean) * (x - _mean) * mask
-        _mean = cur_mean
-        _count = count
-
-    mean, _, acc = tl.reduce((_mean, _count, _acc), axis=1, combine_fn=welford_func)
-    var = acc / (N - correction)
-    mean = mean[:, None]
-    var = var[:, None]
-    # Write mean / var
+        _sum += tl.where(mask, x - origin, 0.0)
+        direct += x
+    offset_mean = tl.sum(_sum, axis=1)[:, None] / N
+    mean = variance_mean_from_shift(
+        origin, offset_mean, tl.sum(direct, axis=1)[:, None] / N
+    )
+    _acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for off in range(0, N, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        mask = row_mask & (cols < N)
+        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
+        delta = (x - origin) - offset_mean
+        _acc += tl.where(mask, delta * delta, 0.0)
+    var = tl.sum(_acc, axis=1)[:, None] / tl.maximum(N - correction, 0.0)
     tl.store(Mean, mean, row_mask)
     tl.store(Var, var, row_mask)
 
@@ -88,6 +83,7 @@ def var_mean_kernel_1(
     X,
     Acc,
     Average,
+    Direct_average,
     Count,
     N,
     BLOCK_N: tl.constexpr,
@@ -96,29 +92,28 @@ def var_mean_kernel_1(
     pid = tl.program_id(0)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    X = X + offset
-    Acc = Acc + pid
-    Average = Average + pid
-    Count = Count + pid
+    origin = variance_shift(tl.load(X).to(tl.float32))
     mask = offset < N
-
-    x = tl.load(X, mask, other=0.0).to(tl.float32)
-
+    x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
     count = tl.sum(mask.to(tl.float32))
-    average = tl.sum(x) / count
-    acc = tl.sum(x * x) - count * average * average
-
-    tl.store(Average, average)
-    tl.store(Acc, acc)
-    tl.store(Count, count)
+    centered = tl.where(mask, x - origin, 0.0)
+    average = tl.sum(centered) / count
+    delta = centered - average
+    acc = tl.sum(tl.where(mask, delta * delta, 0.0))
+    tl.store(Average + pid, average)
+    tl.store(Direct_average + pid, tl.sum(x) / count)
+    tl.store(Acc + pid, acc)
+    tl.store(Count + pid, count)
 
 
 @libentry()
 @triton.heuristics(runtime.get_heuristic_config("var_mean"))
 @triton.jit(do_not_specialize=["correction"])
 def var_mean_kernel_2(
+    X,
     Acc,
     Average,
+    Direct_average,
     Count,
     Var,
     Mean,
@@ -136,38 +131,62 @@ def var_mean_kernel_2(
     average = tl.load(Average, mask, other=0.0).to(tl.float32)
     count = tl.load(Count, mask, other=0.0).to(tl.float32)
 
-    mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_func)
-
-    var = nvar / (N - correction)
+    offset_mean, _, nvar = tl.reduce(
+        (average, count, acc), axis=0, combine_fn=welford_combine
+    )
+    direct = tl.load(Direct_average + offset, mask, other=0.0).to(tl.float32)
+    mean = variance_mean_from_shift(
+        variance_shift(tl.load(X).to(tl.float32)),
+        offset_mean,
+        tl.sum(direct * (count / N)),
+    )
+    var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Mean, mean)
     tl.store(Var, var)
 
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU300 VAR_MEAN")
+    check_variance_dtype(x.dtype, "var_mean")
+    if x.numel() == 0 or x.dtype == torch.float64:
+        from flag_gems.ops.var_mean import _var_mean_forward
+
+        return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
     if correction is None:
         correction = 1.0
 
-    if dim is None or len(dim) == x.ndim:
-        dim = list(range(x.ndim))
+    dim = normalize_dims(x, dim)
+    if len(dim) == x.ndim:
         shape = [1] * x.ndim
         N = x.numel()
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
         mean = torch.empty(shape, dtype=x.dtype, device=x.device)
         BLOCK_N = 512 * 32 * 2
         BLOCK_NUM = triton.cdiv(N, BLOCK_N)
-        acc = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        average = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        count = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
+        x = contiguous_cast(x)
+        acc = torch.empty([BLOCK_NUM], dtype=torch.float32, device=x.device)
+        average = torch.empty_like(acc)
+        direct_average = torch.empty_like(acc)
+        count = torch.empty_like(acc)
 
         with torch_device_fn.device(x.device):
-            var_mean_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
+            var_mean_kernel_1[(BLOCK_NUM,)](
+                x, acc, average, direct_average, count, N, BLOCK_N=BLOCK_N
+            )
             var_mean_kernel_2[(1,)](
-                acc, average, count, var, mean, N, correction, BLOCK_NUM
+                x,
+                acc,
+                average,
+                direct_average,
+                count,
+                var,
+                mean,
+                N,
+                correction,
+                BLOCK_NUM,
             )
     else:
         shape = list(x.shape)
-        dim = [d % x.ndim for d in dim]
         x = dim_compress(x, dim)
         N = 1
         for i in dim:

@@ -146,8 +146,11 @@ def _reduce_kernel(pds_ptr, pdz_ptr, out_s_ptr, out_z_ptr, g, gf, BLOCK: tl.cons
     for start in range(0, g, BLOCK):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < g
-        ds = tl.load(pds_ptr + offs, mask=mask, other=0.0)
-        dz = tl.load(pdz_ptr + offs, mask=mask, other=0.0)
+        # A masked load with a partial tail inside a dynamic loop returns
+        # garbage on XPU; clamp the index and select the masked lanes instead.
+        safe = tl.where(mask, offs, 0)
+        ds = tl.where(mask, tl.load(pds_ptr + safe), 0.0)
+        dz = tl.where(mask, tl.load(pdz_ptr + safe), 0.0)
         acc_ds += tl.sum(ds, axis=0)
         acc_dz += tl.sum(dz, axis=0)
     tl.store(out_s_ptr, acc_ds * gf)

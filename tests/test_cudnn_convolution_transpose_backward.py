@@ -32,7 +32,7 @@ _GENERIC_BRIDGE = (
     == "flag_gems.ops.cudnn_convolution_transpose"
 )
 _requires_generic_bridge = pytest.mark.skipif(
-    not _GENERIC_BRIDGE,
+    not _GENERIC_BRIDGE and flag_gems.vendor_name != "enflame",
     reason="Backend supplies its own transposed convolution backward",
 )
 
@@ -91,6 +91,11 @@ def isolate_cudnn_tf32():
 def test_cudnn_convolution_transpose_backward(
     shape, kernel, padding, output_padding, stride, dilation, groups, dtype
 ):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame native aten conv_transpose2d backward is unsupported "
+            "(TOPSATEN_STATUS_NOT_SUPPORT abort); --ref cpu provides the reference"
+        )
     torch.manual_seed(0)
 
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
@@ -245,6 +250,11 @@ def test_cudnn_convolution_transpose_backward_through_dispatcher():
     """
     if utils.TO_CPU:
         pytest.skip("only_enable registers CUDA kernels; nothing to dispatch on CPU")
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame native aten conv_transpose2d rejects non-zero output_padding "
+            "(TOPSATEN_STATUS_BAD_PARAM abort)"
+        )
 
     # The autouse ``isolate_cudnn_tf32`` fixture already pins cuDNN TF32 off
     # for this test and restores the caller's setting afterwards.
@@ -433,7 +443,9 @@ def test_cudnn_convolution_transpose_backward_honours_allow_tf32(
     unaffected by the fp32-only switch.
     """
     backward_mod = importlib.import_module(
-        "flag_gems.ops.cudnn_convolution_transpose_backward"
+        flag_gems.cudnn_convolution_transpose_backward.__module__
+        if flag_gems.vendor_name == "enflame"
+        else "flag_gems.ops.cudnn_convolution_transpose_backward"
     )
 
     inp = torch.randn((1, 2, 5, 5), dtype=dtype, device=flag_gems.device)
