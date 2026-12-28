@@ -103,10 +103,29 @@ def _choose_block(N, is_fp32):
     return max(128, min(4096, triton.next_power_of_2(max(N, 1))))
 
 
+def _narrow_payload(tensor):
+    """Metadata-only fp32 view of a GCU400 fp64 tensor's payload.
+
+    GCU400 has no fp64 Triton pointer lanes; an fp64 tensor stores one fp32
+    payload per element. Writing through this alias keeps the host-visible
+    dtype (ATen promotion) while the kernel computes in fp32.
+    """
+    alias = torch.empty(0, dtype=torch.float32, device=tensor.device)
+    alias.set_(
+        tensor.untyped_storage(),
+        tensor.storage_offset(),
+        tensor.shape,
+        tensor.stride(),
+    )
+    return alias
+
+
 def _launch(inp, out):
     N = inp.numel()
     if N == 0:
         return out
+    if out.dtype == torch.float64:
+        out = _narrow_payload(out)
     is_fp32 = inp.dtype == torch.float32
     BLOCK = _choose_block(N, is_fp32)
     num_warps = 2 if is_fp32 else 4
@@ -125,15 +144,23 @@ def _launch(inp, out):
 
 
 def arccos(A):
-    logger.debug("GEMS_ENFLAME ARCCOS")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOS")
     inp = A if A.is_contiguous() else A.contiguous()
-    out = torch.empty_like(inp)
+    if inp.dtype.is_floating_point:
+        out = torch.empty_like(inp)
+    else:
+        # ATen promotes integer inputs to the current default floating dtype.
+        out = torch.empty(inp.shape, dtype=torch.get_default_dtype(), device=inp.device)
     _launch(inp, out)
     return out
 
 
 def arccos_(x):
-    logger.debug("GEMS_ENFLAME ARCCOS_")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOS_")
+    if not x.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{x.dtype}"
+        )
     if x.numel() == 0:
         return x
     if not x.is_contiguous():

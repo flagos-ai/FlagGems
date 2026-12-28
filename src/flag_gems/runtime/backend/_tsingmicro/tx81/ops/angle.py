@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.angle import angle_backward
 from flag_gems.utils import tl_extra_shim
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -50,8 +51,7 @@ def angle_float_and_int(real):
     return result
 
 
-def angle(input_tensor: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_TSINGMICRO ANGLE")
+def _angle_impl(input_tensor: torch.Tensor) -> torch.Tensor:
     if input_tensor.dtype == torch.complex32 or input_tensor.dtype == torch.complex64:
         real = input_tensor.real
         imag = input_tensor.imag
@@ -59,3 +59,27 @@ def angle(input_tensor: torch.Tensor) -> torch.Tensor:
     else:
         real = input_tensor
         return angle_float_and_int(real)
+
+
+# The specialization above replaces the generic flag_gems.ops.angle module, so
+# the autograd wrapper has to be restored here: without it torch.angle on a
+# requires_grad tensor returns a leaf without grad_fn. The generic backward
+# kernel (d/dx = -y/|z|^2, d/dy = x/|z|^2, zero for real inputs) runs unchanged
+# on this backend, so it is reused instead of duplicated.
+class AngleFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input_tensor):
+        ctx.save_for_backward(input_tensor)
+        return _angle_impl(input_tensor)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input_tensor,) = ctx.saved_tensors
+        return angle_backward(grad_output, input_tensor)
+
+
+def angle(input_tensor: torch.Tensor) -> torch.Tensor:
+    logger.debug("GEMS_TSINGMICRO_TX81 ANGLE")
+    if torch.is_grad_enabled() and input_tensor.requires_grad:
+        return AngleFunction.apply(input_tensor)
+    return _angle_impl(input_tensor)

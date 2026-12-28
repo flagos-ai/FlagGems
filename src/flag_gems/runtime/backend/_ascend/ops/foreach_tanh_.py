@@ -43,9 +43,13 @@ ATen raises for an in-place transcendental, stride-0 writes raise the ATen
 overlap error, and an empty list raises.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_SLOTS = 16
 _MAX_RANK = 8
@@ -546,6 +550,7 @@ def _launch_strided(t, numel, layout):
 
 
 def foreach_tanh_(self):
+    logger.debug("GEMS_ASCEND FOREACH_TANH_")
     tensors = self
     if not isinstance(tensors, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")

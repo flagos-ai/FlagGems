@@ -29,8 +29,6 @@ import torch
 import triton
 import triton.language as tl
 
-EPS = 1e-10
-
 
 def _get_autotune_configs():
     """Generate autotune configurations for different tile sizes and warps."""
@@ -391,90 +389,10 @@ def mhc_bwd(
             BLOCK_S=BLOCK_S,
         )
     else:
-        res = mhc_bwd_ref(out, dout, cg_iters=cg_iters)
+        raise NotImplementedError(
+            f"mhc_bwd supports n_stream == 4 only, got {n_stream}"
+        )
 
-    return res
-
-
-def mhc_bwd_ref(
-    out: torch.Tensor,
-    dout: torch.Tensor,
-    cg_iters: int = None,
-) -> torch.Tensor:
-    """PyTorch reference implementation of Sinkhorn backward via implicit CG.
-
-    Args:
-        out: Sinkhorn output R, shape (seqlen, n_stream, n_stream), float32.
-        dout: Upstream gradient dR, same shape as out, float32.
-        cg_iters: Number of CG iterations. Defaults to 2 * n_stream.
-
-    Returns:
-        Gradient w.r.t. pre-Sinkhorn input, same shape as out.
-    """
-    seqlen, n_stream, _ = out.shape
-    if cg_iters is None:
-        cg_iters = 2 * n_stream
-
-    R = out.float()
-    dR = dout.float()
-
-    # RdR = R * dR
-    RdR = R * dR
-
-    # b1 = sum(RdR, dim=-1), b2 = sum(RdR, dim=-2)
-    b1 = RdR.sum(dim=-1)  # (seqlen, n_stream)
-    b2 = RdR.sum(dim=-2)  # (seqlen, n_stream)
-
-    # Initialize CG
-    x1 = torch.zeros_like(b1)
-    x2 = torch.zeros_like(b2)
-
-    def matvec(r, x1_in, x2_in):
-        # y1[i] = sum_j(R[i,j] * x2[j]) + x1[i]
-        y1 = (r * x2_in.unsqueeze(-2)).sum(dim=-1) + x1_in
-        # y2[j] = sum_i(R[i,j] * x1[i]) + x2[j]
-        y2 = (r * x1_in.unsqueeze(-1)).sum(dim=-2) + x2_in
-        return y1, y2
-
-    # r = b - A*x (with x=0, r = b)
-    r1, r2 = b1.clone(), b2.clone()
-    p1, p2 = r1.clone(), r2.clone()
-    r_normsq = (r1 * r1 + r2 * r2).sum(dim=-1)  # (seqlen,)
-
-    for _ in range(cg_iters):
-        # Ap = A * p
-        Ap1, Ap2 = matvec(R, p1, p2)
-
-        # pAp = dot(p, Ap)
-        pAp = (p1 * Ap1 + p2 * Ap2).sum(dim=-1)  # (seqlen,)
-
-        # alpha = r_normsq / (pAp + eps)
-        alpha = r_normsq / (pAp + EPS)
-        alpha = alpha.unsqueeze(-1)  # (seqlen, 1)
-
-        # x = x + alpha * p
-        x1 = x1 + alpha * p1
-        x2 = x2 + alpha * p2
-
-        # r = r - alpha * Ap
-        r1 = r1 - alpha * Ap1
-        r2 = r2 - alpha * Ap2
-
-        # r_new_normsq = dot(r, r)
-        r_new_normsq = (r1 * r1 + r2 * r2).sum(dim=-1)
-
-        # beta = r_new_normsq / (r_normsq + eps)
-        beta = r_new_normsq / (r_normsq + EPS)
-        beta = beta.unsqueeze(-1)
-
-        # p = r + beta * p
-        p1 = r1 + beta * p1
-        p2 = r2 + beta * p2
-
-        r_normsq = r_new_normsq
-
-    # res = (dR - x1 - x2) * R
-    res = (dR - x1.unsqueeze(-1) - x2.unsqueeze(-2)) * R
     return res
 
 

@@ -739,6 +739,12 @@ def multilabel_margin_loss_forward(
             )
 
             invalid_block = triton.next_power_of_2(validation_grid)
+            # DTK miscompiles the cross-wave flag reduction on gfx936 (wave64).
+            reduce_options = (
+                {"num_warps": 1}
+                if runtime_device.vendor_name == "hygon" and invalid_block > 64
+                else {}
+            )
             _reduce_invalid_flags_kernel[(1,)](
                 invalid_flags,
                 target_lengths,
@@ -747,6 +753,7 @@ def multilabel_margin_loss_forward(
                 n_rows,
                 RETURN_MAX_TARGET_LENGTH=_RETURN_MAX_TARGET_LENGTH,
                 BLOCK=invalid_block,
+                **reduce_options,
             )
 
         # Synchronizing one scalar is deliberate: invalid targets must raise
