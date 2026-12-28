@@ -33,6 +33,7 @@ from flag_gems.utils.layer_norm_backward import (
     layer_norm_backward_kernel,
     weight_bias_backward_kernel,
 )
+from flag_gems.utils.normalization_helpers import resolve_norm_operand
 
 logger = logging.getLogger(__name__)
 
@@ -289,8 +290,6 @@ def _layer_norm_impl(input, normalized_shape, weight, bias, eps, keepdim):
     ):
         raise RuntimeError("normalized_shape must match the trailing input dimensions")
     n = math.prod(normalized_shape)
-    if n <= 0:
-        raise RuntimeError("normalized dimensions must be positive")
     input_device = input.device
     input_dtype = input.dtype
     for name, value in (("weight", weight), ("bias", bias)):
@@ -306,7 +305,7 @@ def _layer_norm_impl(input, normalized_shape, weight, bias, eps, keepdim):
                 raise RuntimeError(f"{name} must match input dtype or be float32")
     if weight is not None and bias is not None and weight.dtype != bias.dtype:
         raise RuntimeError("weight and bias must have the same dtype")
-    if input_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if n == 0 or input_dtype not in (torch.float16, torch.bfloat16, torch.float32):
         result = _generic_layer_norm(input, normalized_shape, weight, bias, eps)
         if keepdim:
             stats_shape = input_shape[: -len(normalized_shape)] + (1,) * len(
@@ -314,9 +313,9 @@ def _layer_norm_impl(input, normalized_shape, weight, bias, eps, keepdim):
             )
             return result[0], result[1].view(stats_shape), result[2].view(stats_shape)
         return result
-    x = input.contiguous()
-    w = None if weight is None else weight.contiguous()
-    b = None if bias is None else bias.contiguous()
+    x = resolve_norm_operand(input).contiguous()
+    w = None if weight is None else resolve_norm_operand(weight).contiguous()
+    b = None if bias is None else resolve_norm_operand(bias).contiguous()
     m = input.numel() // n
     y = torch.empty_like(x)
     # ATen MUSA exports FP32 statistics for half / BF16 as well as FP32 input.
@@ -628,9 +627,7 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS LAYERNORM BACKWARD")
-
-    # Empty normalized dimensions use the generic allocation-only contract.
-    if math.prod(normalized_shape) == 0:
+    if input.dtype == torch.float64 or input.numel() == 0:
         return _generic_layer_norm_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )
