@@ -26,6 +26,7 @@ from .accuracy_utils import (
     QUICK_MODE,
     fp64_is_supported,
     gems_assert_close,
+    randn,
     to_reference,
 )
 from .conftest import TO_CPU
@@ -230,10 +231,10 @@ def test_accuracy_rnn_tanh_cell_complex_rejected():
     """Complex input is rejected, as it is by ATen."""
     batch, input_size, hidden_size = 4, 8, 8
     dev = flag_gems.device
-    input = torch.randn(batch, input_size, dtype=torch.complex64, device=dev)
-    hx = torch.randn(batch, hidden_size, dtype=torch.complex64, device=dev)
-    w_ih = torch.randn(hidden_size, input_size, dtype=torch.complex64, device=dev)
-    w_hh = torch.randn(hidden_size, hidden_size, dtype=torch.complex64, device=dev)
+    input = randn(batch, input_size, dtype=torch.complex64, device=dev)
+    hx = randn(batch, hidden_size, dtype=torch.complex64, device=dev)
+    w_ih = randn(hidden_size, input_size, dtype=torch.complex64, device=dev)
+    w_hh = randn(hidden_size, hidden_size, dtype=torch.complex64, device=dev)
 
     with pytest.raises(RuntimeError):
         flag_gems.rnn_tanh_cell(input, hx, w_ih, w_hh)

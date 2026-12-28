@@ -50,6 +50,7 @@ from .consts import (
 )
 from .gemm_shapes import blas_cases, input_metadata
 from .reference import reference_failure
+from .utils import randn, randn_like
 
 torch_backend_device = flag_gems.runtime.torch_backend_device
 torch_device_fn = flag_gems.runtime.torch_device_fn
@@ -332,10 +333,15 @@ class Benchmark:
         # forward.  Keep at least the shapes that fit within the limit.
         if self.is_backward and self.MAX_BACKWARD_ELEMENTS is not None:
             filtered = [
-                s for s in self.shapes if math.prod(s) <= self.MAX_BACKWARD_ELEMENTS
+                s
+                for s in self.shapes
+                if self.shape_numel(s) <= self.MAX_BACKWARD_ELEMENTS
             ]
             if filtered:
                 self.shapes = filtered
+
+    def shape_numel(self, shape):
+        return math.prod(shape)
 
     def set_more_shapes(self) -> Optional[list[list[Any] | tuple[Any]]]:
         """Base method (optional to override in subclasses).
@@ -371,12 +377,12 @@ class Benchmark:
         if vendor_name == "kunlunxin":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flag_gems/runtime/backend/_kunlunxin/core_shapes.yaml",
+                "platform_shapes/_kunlunxin.yaml",
             )  # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         elif vendor_name == "enflame":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flag_gems/runtime/backend/_enflame/core_shapes.yaml",
+                "platform_shapes/_enflame.yaml",
             )
         self.set_shapes(Config.shape_file)
 
@@ -396,7 +402,7 @@ class Benchmark:
         xs = None
         if self.is_backward:
             out = fn()
-            dout = torch.randn_like(out)
+            dout = randn_like(out)
             # fn = lambda: out.backward(dout, retain_graph=True)
             xs = list(filter(lambda x: torch.is_tensor(x) and x.requires_grad, args))
             fn = lambda: torch.autograd.grad(
@@ -983,7 +989,14 @@ class Benchmark:
                 record["error"] = str(exc)
                 raise
             finally:
-                del args, kwargs
+                # ``fn`` closes over the input tensors; release it before the
+                # next case is built so large shapes do not accumulate memory.
+                try:
+                    del fn, args, kwargs
+                except NameError:
+                    pass
+                if hasattr(torch_device_fn, "empty_cache"):
+                    torch_device_fn.empty_cache()
             record["status"] = "passed"
             Config.executed_case_ids.add(case.case_id)
             executed.append(case.case_id)
@@ -1025,9 +1038,11 @@ class Benchmark:
             finally:
                 # release references to potentially large tensors
                 try:
-                    del args, kwargs
+                    del fn, args, kwargs, input_iter, input_data
                 except NameError:
                     pass
+                if hasattr(torch_device_fn, "empty_cache"):
+                    torch_device_fn.empty_cache()
             record["status"] = "passed"
             Config.available_case_ids.add(case_id)
             Config.executed_case_ids.add(case_id)
@@ -1579,7 +1594,7 @@ class TexGluBackwardBenchmark(TexGluBenchmark):
             out_shape = list(shape)
             out_shape[-1] = out_shape[-1] // 2
 
-            grad_out = torch.randn(out_shape, dtype=dtype, device=self.device)
+            grad_out = randn(out_shape, dtype=dtype, device=self.device)
 
             yield grad_out, inp, None
 
@@ -1609,7 +1624,7 @@ class TexGluBackwardBenchmark(TexGluBenchmark):
         plan = case.builder_args[0]
         shape, grad_out_shape = plan.builder_args
         inp = generate_tensor_input(shape, case.dtype, self.device)
-        grad_out = torch.randn(grad_out_shape, dtype=case.dtype, device=self.device)
+        grad_out = randn(grad_out_shape, dtype=case.dtype, device=self.device)
         return grad_out, inp, plan.params["quantizer"]
 
     def get_tflops(self, op, *args, **kwargs):
@@ -1957,7 +1972,7 @@ def generate_tensor_input(shape, dtype, device):
     elif dtype in consts.BOOL_DTYPES:
         return torch.randint(0, 2, size=shape, dtype=dtype, device="cpu").to(device)
     elif dtype in consts.COMPLEX_DTYPES:
-        return torch.randn(shape, dtype=dtype, device=device)
+        return randn(shape, dtype=dtype, device=device)
 
 
 def binary_input_fn(shape, cur_dtype, device):

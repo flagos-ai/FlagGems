@@ -22,12 +22,6 @@ Vector engine, UB -> GM bulk DMA (MTE3).  One output tile per program.
 import logging
 
 import torch
-
-try:  # this environment requires torch_npu before triton
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

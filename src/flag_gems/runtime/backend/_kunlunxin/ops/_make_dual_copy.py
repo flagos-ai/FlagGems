@@ -107,7 +107,7 @@ def _copy_strided_kernel(
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     rem = offs
     c3 = rem % s3
     rem = rem // s3
