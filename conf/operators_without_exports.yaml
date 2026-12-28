@@ -51,7 +51,6 @@
 - cslt_sparse_mm
 - ctc_loss_backward
 - cummax_helper
-- cummin_helper
 - dimI
 - dirichlet_grad
 - div_out
@@ -72,7 +71,6 @@
 - exponential_backward_
 - fake_quantize_learnable_per_channel_affine
 - fake_quantize_learnable_per_channel_affine_backward
-- fake_quantize_learnable_per_tensor_affine
 - fake_quantize_learnable_per_tensor_affine_backward
 - fake_quantize_per_tensor_affine_cachemask_tensor_qparams
 - fill_backward
@@ -90,8 +88,6 @@
 - functional_sym_constrain_range_for_size
 - fused_adagrad_
 - fused_adam
-- fused_rms_norm
-- fused_rms_norm_backward
 - fw_primal_copy
 - fw_primal_copy_out
 - gather_sparse_backward
@@ -106,7 +102,6 @@
 - iand_scalar
 - iand_tensor
 - ilshift
-- index_put_impl_
 - int_repr_out
 - irshift
 - is_all_true
@@ -198,7 +193,6 @@
 - polygamma_backward_
 - pow_backward
 - prelu_kernel
-- prelu_kernel_backward
 - prod_backward
 - prod_dim_int
 - quantized_gru
@@ -279,7 +273,6 @@
 - thnn_fused_gru_cell_out
 - thnn_fused_lstm_cell_backward
 - topk_w8a16
-- trapezoid
 - trilinear_out
 - underscore_linalg_det
 - underscore_sobol_engine_scramble_
