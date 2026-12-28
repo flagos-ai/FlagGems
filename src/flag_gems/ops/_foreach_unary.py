@@ -67,7 +67,6 @@ from flag_gems.ops.log1p import log1p_func
 from flag_gems.ops.log2 import log2_func
 from flag_gems.ops.log10 import log10_func
 from flag_gems.ops.neg import neg_func
-from flag_gems.ops.reciprocal import reciprocal_func
 from flag_gems.ops.sigmoid import sigmoid_forward
 from flag_gems.ops.sin import sin_func
 from flag_gems.ops.sinh import sinh_kernel
@@ -402,6 +401,14 @@ def _round_func(x):
 
 
 @triton.jit
+def _reciprocal_func(x):
+    # Foreach invokes a unary callable; reciprocal_func also requires a DTYPE.
+    if x.dtype == tl.float64:
+        return 1.0 / x
+    return 1.0 / x.to(tl.float32)
+
+
+@triton.jit
 def _rsqrt_func(x):
     # ``tl.rsqrt`` measured bitwise identical to ``torch.rsqrt`` on fp32, fp16
     # and bf16 over the suite's sample range and on grids near 1e-6 and 1.0;
@@ -663,7 +670,7 @@ UNARY_OPS: Dict[str, UnaryOp] = {
         UnaryOp("neg", _scalar_fn(neg_func), same_dtype, NO_BOOL, c_neg),
         UnaryOp(
             "reciprocal",
-            _scalar_fn(reciprocal_func),
+            _reciprocal_func,
             int_to_float,
             NO_COMPLEX32,
             c_reciprocal,

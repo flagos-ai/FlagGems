@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._foreach_unary import UNARY_OPS
+from flag_gems.ops.neg import _negative_value
 from flag_gems.utils.foreach import check_tensor_list, foreach_unary, tl_dtype
 
 from .neg import neg_, neg_func
@@ -32,6 +33,15 @@ logger = logging.getLogger(__name__)
 _META_BLOCK = 8192
 _META_NUM_WARPS = 8
 _POINTWISE_MIN_BYTES = 64 * 1024 * 1024  # total input bytes
+
+
+@triton.jit
+def _grouped_neg(x):
+    # XPU widens BF16 lanes before the sign-bit cast. Flip the sign in FP32
+    # for the mixed-list fallback, retaining the original scalar rule otherwise.
+    if x.dtype == tl.bfloat16:
+        return _negative_value(x.to(tl.float32)).to(tl.bfloat16)
+    return _negative_value(x)
 
 
 @triton.jit
@@ -112,7 +122,7 @@ def _apply(tensors, inplace):
     if inplace:
         foreach_unary(
             tensors,
-            op.fn,
+            _grouped_neg,
             complex_fn=op.complex_fn,
             out_dtype_fn=op.out_dtype_fn,
             inplace=True,
@@ -121,7 +131,7 @@ def _apply(tensors, inplace):
         return None
     return foreach_unary(
         tensors,
-        op.fn,
+        _grouped_neg,
         complex_fn=op.complex_fn,
         out_dtype_fn=op.out_dtype_fn,
         allowed_dtypes=op.allowed,
