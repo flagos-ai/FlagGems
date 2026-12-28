@@ -313,6 +313,7 @@ def test_round_backward_noncontiguous(dtype):
         "so kernel launch counts cannot be observed on this backend"
     ),
 )
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_round_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 

@@ -46,7 +46,7 @@ _STRIDED_WARPS = 4
 # Tiles are sized per element width because a 16-bit tile and an fp32 tile
 # fill different DSM fractions at the same count; each BLOCK pins one num_warps.
 _TINY_16BIT_BLOCK = 4096
-_TINY_FP32_BLOCK = 1024
+_TINY_FP32_BLOCK = 2048
 _TINY_LIMIT = 1 << 13
 _MID_LIMIT = 1 << 16
 _MID_BLOCK = 8192
@@ -62,13 +62,11 @@ def deg2rad_backward_flat_kernel(
     N_total,
     BLOCK: tl.constexpr,
     EVEN: tl.constexpr,
+    SINGLE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    num_pids = tl.num_programs(0)
-    arange = tl.arange(0, BLOCK)
-    num_blocks = (N_total + BLOCK - 1) // BLOCK
-    for block_id in tl.range(pid, num_blocks, num_pids):
-        off = block_id * BLOCK + arange
+    if SINGLE:
+        off = pid * BLOCK + tl.arange(0, BLOCK)
         if EVEN:
             grad = tl.load(grad_ptr + off)
             tl.store(out_ptr + off, grad * 0.017453292519943295)
@@ -76,6 +74,19 @@ def deg2rad_backward_flat_kernel(
             mask = off < N_total
             grad = tl.load(grad_ptr + off, mask=mask)
             tl.store(out_ptr + off, grad * 0.017453292519943295, mask=mask)
+    else:
+        num_pids = tl.num_programs(0)
+        arange = tl.arange(0, BLOCK)
+        num_blocks = (N_total + BLOCK - 1) // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids):
+            off = block_id * BLOCK + arange
+            if EVEN:
+                grad = tl.load(grad_ptr + off)
+                tl.store(out_ptr + off, grad * 0.017453292519943295)
+            else:
+                mask = off < N_total
+                grad = tl.load(grad_ptr + off, mask=mask)
+                tl.store(out_ptr + off, grad * 0.017453292519943295, mask=mask)
 
 
 @libentry()
@@ -108,6 +119,8 @@ def _flat_launch_config(n_total, itemsize):
         block = _TINY_FP32_BLOCK if itemsize == 4 else _TINY_16BIT_BLOCK
         return block, 1
     if n_total <= _MID_LIMIT:
+        if itemsize == 4:
+            return 4096, 4
         return _MID_BLOCK, 2
     if itemsize == 4:
         return _WIDE_FP32_BLOCK, 4
@@ -117,7 +130,9 @@ def _flat_launch_config(n_total, itemsize):
 def _launch_flat(grad, out):
     n_total = grad.numel()
     block, num_warps = _flat_launch_config(n_total, grad.element_size())
-    grid_size = min(triton.cdiv(n_total, block), NUM_SIPS * 2)
+    n_tiles = triton.cdiv(n_total, block)
+    grid_size = min(n_tiles, NUM_SIPS * 2)
+    single = n_tiles <= NUM_SIPS * 2
     # The external llvm converter intermittently fails on cold compiles on
     # shared nodes; retrying recompiles and succeeds (deg2rad.py precedent).
     for attempt in range(3):
@@ -131,6 +146,7 @@ def _launch_flat(grad, out):
                 n_total,
                 BLOCK=block,
                 EVEN=n_total % block == 0,
+                SINGLE=single,
                 num_warps=num_warps,
             )
             return out

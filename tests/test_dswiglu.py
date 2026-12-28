@@ -39,7 +39,13 @@ except RuntimeError as te_import_error:
             "supported on this backend (torch aten/TE not supported on GCU)",
             allow_module_level=True,
         )
-    raise
+    if flag_gems.vendor_name == "kunlunxin" and "cudnn shared object not found" in str(
+        te_import_error
+    ):
+        # This P800 image ships TE without cuDNN. Use the existing KLX reference.
+        TE_OP = None
+    else:
+        raise
 
 
 def generate_input(
