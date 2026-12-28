@@ -190,7 +190,7 @@ def test_registered_forward_backward(op):
     inputs, p = make_case("scatter_add", torch.float32)
     xs = [x.detach().requires_grad_() for x in inputs]
     refs = [x.detach().requires_grad_() for x in inputs]
-    # Keep the native grad_fn for the existing type check.
+    # GCU300 uses a custom VJP and an independent CPU reference.
     if _CPU_SCATTER_REF:
         expected = forward([t.cpu() for t in refs], to_cpu(p))
     else:
@@ -215,7 +215,10 @@ def test_registered_forward_backward(op):
                 got = torch.autograd.grad(actual, xs, grad)
         else:
             utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
-            assert type(actual.grad_fn) is type(expected.grad_fn)
+            if flag_gems.scatter_add.__module__.endswith("gcu300.ops.scatter_add"):
+                assert type(actual.grad_fn).__name__ == "IndexBackwardFunctionBackward"
+            else:
+                assert type(actual.grad_fn) is type(expected.grad_fn)
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
         utils.gems_assert_close(
