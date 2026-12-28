@@ -655,12 +655,10 @@ def _gather_values(inp):
     import flag_gems
 
     if device.name == "npu":
-        # Read physical lanes before applying the two independent signs.
-        # On older NPU stacks .real can return a copy without the imaginary
-        # storage, so reconstructing imag from its storage offset is unsafe.
-        raw = inp.conj() if inp.is_conj() else inp
-        if raw.is_neg():
-            raw = raw._neg_view()
+        # Rebind the physical storage without dispatching conj/neg on a
+        # strided complex view. Offsets and strides here are in complex units.
+        raw = torch.empty(0, dtype=inp.dtype, device=inp.device)
+        raw.set_(inp.untyped_storage(), inp.storage_offset(), inp.shape, inp.stride())
         lanes = contiguous_cast(torch.view_as_real(raw))
         if not (inp.is_neg() or inp.is_conj()):
             return lanes
