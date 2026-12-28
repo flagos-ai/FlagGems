@@ -138,7 +138,8 @@ addbmm_inplace_kernel = libentry()(
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("addmm"),
-    key=["B", "M", "N", "K"],
+    # Each gradient is a different kernel body, so each is tuned on its own.
+    key=["B", "M", "N", "K", "NEED_BIAS", "NEED_BATCH1", "NEED_BATCH2"],
 )
 @triton.jit(do_not_specialize=["alpha", "beta"])
 def addbmm_backward_kernel(
