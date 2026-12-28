@@ -78,6 +78,9 @@ elseif(FLAGGEMS_BACKEND STREQUAL "GCU")
       PRIVATE TritonJIT::triton_jit)
 elseif(FLAGGEMS_BACKEND STREQUAL HCU)
     target_sources(operators PRIVATE hygon_fp8_host.cpp)
+    if(ENABLE_HYGON_FP8_AOT)
+      include(GenerateHygonFP8)
+    endif()
     target_link_hcu_libraries(operators)
     target_link_libraries(operators
       PUBLIC Torch::Torch
