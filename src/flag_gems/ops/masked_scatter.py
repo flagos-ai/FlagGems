@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from contextlib import nullcontext
 
 import torch
 import triton
@@ -21,16 +22,14 @@ import triton.language as tl
 from flag_gems.ops.resolve_neg import resolve_neg
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.indexing_kernels import copy_strided
+from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to
 
 logger = logging.getLogger(__name__)
-
-# XPU lacks device assertions. On Ascend, masked-off negative addresses
-# can still fault. Use bounded reads and validate tight sources before writes.
-_BOUNDED = device.vendor_name in ("kunlunxin", "ascend")
+_HOST_SOURCE_CHECK = device.vendor_name == "kunlunxin"
+_NVIDIA = device.vendor_name == "nvidia"
 
 
-@libentry()
+@libentry(cache_binding=_NVIDIA)
 @triton.jit(debug=True, do_not_specialize=["n", "source_n"])
 def _small_masked_scatter(out, mask, source, n, source_n, BLOCK: tl.constexpr):
     i = tl.arange(0, BLOCK).to(tl.int64)
@@ -45,7 +44,7 @@ def _small_masked_scatter(out, mask, source, n, source_n, BLOCK: tl.constexpr):
     tl.store(out + i, value, write)
 
 
-@libentry()
+@libentry(cache_binding=_NVIDIA)
 @triton.jit(do_not_specialize=["n"])
 def _masked_scatter_tile_counts(
     mask, counts, n, BLOCK: tl.constexpr, BOUNDED: tl.constexpr = False
@@ -61,7 +60,7 @@ def _masked_scatter_tile_counts(
     tl.store(counts + tile, tl.sum(selected.to(tl.int32), 0))
 
 
-@libentry()
+@libentry(cache_binding=_NVIDIA)
 @triton.jit(debug=True, do_not_specialize=["n", "source_n", "tiles"])
 def _masked_scatter(
     out,
@@ -90,7 +89,7 @@ def _masked_scatter(
     tl.store(out + i, value, write)
 
 
-@libentry()
+@libentry(cache_binding=_NVIDIA)
 @triton.jit(debug=False, do_not_specialize=["n", "source_n"])
 def _masked_scatter_dense_out(
     inp,
@@ -132,10 +131,30 @@ def _masked_scatter_dense_out(
     tl.store(out + i, tl.where(write, value, unchanged), active)
 
 
+def _tile_prefix(counts):
+    # Both compaction and masked writes consume an inclusive scan of tile
+    # populations. A single CUDA program can scan these fresh counts in
+    # place. The project scan widens integer accumulators before summing.
+    n = counts.numel()
+    if n == 1:
+        return counts
+    if _NVIDIA and n <= 16384:
+        from flag_gems.ops.cumsum import scan_part_sum_kernel
+
+        block = triton.next_power_of_2(n)
+        scan_part_sum_kernel[(1,)](
+            counts, counts, None, n, 1, block, num_warps=8 if block > 2048 else 4
+        )
+        return counts
+    from flag_gems.ops.cumsum import cumsum
+
+    return cumsum(counts, dim=0, dtype=counts.dtype)
+
+
 def _masked_scatter_dense(inp, out, mask, source):
     n = out.numel()
     with torch_device_fn.device(out.device):
-        check = _BOUNDED and source.numel() < n
+        check = _HOST_SOURCE_CHECK and source.numel() < n
         if n <= 4096 and not check:
             _masked_scatter_dense_out[(1,)](
                 inp,
@@ -147,22 +166,22 @@ def _masked_scatter_dense(inp, out, mask, source):
                 source.numel(),
                 BLOCK=triton.next_power_of_2(n),
                 HAS_PREFIX=False,
-                BOUNDED=_BOUNDED,
+                BOUNDED=_HOST_SOURCE_CHECK,
             )
         else:
             # The fused dense kernel also reads the input and writes every lane.
             # Limit its live vectors relative to the sparse update kernel.
-            block = 2048 if device.vendor_name == "kunlunxin" else 512
+            block = 2048 if _HOST_SOURCE_CHECK else (1024 if _NVIDIA else 512)
             tiles = triton.cdiv(n, block)
             count_dtype = torch.int32 if n < 2**31 else torch.int64
             counts = torch.empty(tiles, dtype=count_dtype, device=out.device)
             _masked_scatter_tile_counts[(tiles,)](
-                mask, counts, n, BLOCK=block, BOUNDED=_BOUNDED
+                mask, counts, n, BLOCK=block, BOUNDED=_HOST_SOURCE_CHECK
             )
-            if _BOUNDED:
+            if _HOST_SOURCE_CHECK:
                 import flag_gems
 
-                # Use the backend scan for the carry between groups. Validate
+                # Use the XPU scan for the carry between groups. Validate
                 # tight sources before writing any element of the destination.
                 prefix = flag_gems.cumsum(counts, dim=0, dtype=count_dtype)
                 if check and prefix[-1].item() > source.numel():
@@ -170,9 +189,7 @@ def _masked_scatter_dense(inp, out, mask, source):
                 if not source.numel():
                     return out
             else:
-                from flag_gems.ops.cumsum import cumsum
-
-                prefix = cumsum(counts, dim=0, dtype=count_dtype)
+                prefix = _tile_prefix(counts)
             _masked_scatter_dense_out[(tiles,)](
                 inp,
                 out,
@@ -183,17 +200,9 @@ def _masked_scatter_dense(inp, out, mask, source):
                 source.numel(),
                 BLOCK=block,
                 HAS_PREFIX=True,
-                BOUNDED=_BOUNDED,
+                BOUNDED=_HOST_SOURCE_CHECK,
             )
     return out
-
-
-def _dense_flat(tensor):
-    if tensor.is_contiguous():
-        return tensor.view(-1)
-    flat = torch.empty(tensor.numel(), dtype=tensor.dtype, device=tensor.device)
-    copy_strided(tensor, flat.view(tensor.shape))
-    return flat
 
 
 def _validate(inp, mask, source):
@@ -201,22 +210,39 @@ def _validate(inp, mask, source):
         raise RuntimeError("masked_scatter mask must have bool dtype")
     if inp.dtype != source.dtype:
         raise RuntimeError("masked_scatter source and input dtypes must match")
-    if inp.device != mask.device or inp.device != source.device:
+    target = inp.device
+    if target != mask.device or target != source.device:
         raise RuntimeError("masked_scatter operands must be on the same device")
-    return tuple(torch.broadcast_shapes(inp.shape, mask.shape))
+    shape = inp.shape
+    mask_shape = mask.shape
+    if shape == mask_shape:
+        return shape
+    return torch.broadcast_shapes(shape, mask_shape)
 
 
-def _run(out, mask, source):
-    from flag_gems.ops.cumsum import cumsum
-
+def _run(out, mask, source, try_eager):
     n = out.numel()
     if n == 0:
         return out
-    mask = _dense_flat(mask.expand(out.shape))
-    source = _dense_flat(source)
-    if _BOUNDED:
+    if mask.shape != out.shape:
+        mask = mask.expand(out.shape)
+    mask = contiguous_cast(mask)
+    source = contiguous_cast(source)
+    if _HOST_SOURCE_CHECK:
         return _masked_scatter_dense(out, out, mask, source)
-    with torch_device_fn.device(out.device):
+    target = out.device
+    guard = (
+        nullcontext()
+        if n <= 4096
+        and device.vendor_name == "nvidia"
+        and torch_device_fn.current_device() == target.index
+        else torch_device_fn.device(target)
+    )
+    with guard:
+        if try_eager is not None:
+            result = try_eager(out, out, mask, source, False)
+            if result is not None:
+                return result
         if n <= 4096:
             _small_masked_scatter[(1,)](
                 out, mask, source, n, source.numel(), BLOCK=triton.next_power_of_2(n)
@@ -228,7 +254,8 @@ def _run(out, mask, source):
             count_dtype = torch.int32 if n < 2**31 else torch.int64
             counts = torch.empty(tiles, dtype=count_dtype, device=out.device)
             _masked_scatter_tile_counts[(tiles,)](mask, counts, n, BLOCK=block)
-            prefix = cumsum(counts, dim=0, dtype=count_dtype)
+            prefix = _tile_prefix(counts)
+            check_source = source.numel() < n
             _masked_scatter[(tiles,)](
                 out,
                 mask,
@@ -238,13 +265,12 @@ def _run(out, mask, source):
                 source.numel(),
                 tiles,
                 BLOCK=block,
-                CHECK_SOURCE=source.numel() < n,
+                CHECK_SOURCE=check_source,
             )
     return out
 
 
-def masked_scatter(inp, mask, source):
-    logger.debug("GEMS MASKED_SCATTER")
+def _masked_scatter_impl(inp, mask, source, try_eager):
     shape = _validate(inp, mask, source)
     # Direct calls bypass the dispatcher's Negative key. Triton reads storage.
     if inp.is_neg():
@@ -260,20 +286,22 @@ def masked_scatter(inp, mask, source):
         and inp.is_contiguous()
         and mask.is_contiguous()
         and source.is_contiguous()
-        and source.numel() >= out.numel()
     ):
-        return _masked_scatter_dense(inp, out, mask, source)
-    copy_strided(inp.expand(shape), out)
-    return _run(out, mask, source)
+        if source.numel() >= out.numel():
+            return _masked_scatter_dense(inp, out, mask, source)
+        if try_eager is not None:
+            with torch_device_fn.device(out.device):
+                result = try_eager(inp, out, mask, source, True)
+                if result is not None:
+                    return result
+    copy_to(out, inp.expand(shape))
+    return _run(out, mask, source, try_eager)
 
 
-def masked_scatter_(inp, mask, source):
-    logger.debug("GEMS MASKED_SCATTER_")
+def _masked_scatter_inplace_impl(inp, mask, source, try_eager):
     shape = _validate(inp, mask, source)
-    if shape != tuple(inp.shape):
+    if shape != inp.shape:
         raise RuntimeError("masked_scatter_ cannot expand its destination")
-    if torch._debug_has_internal_overlap(inp) == 1:
-        raise RuntimeError("masked_scatter_ destination has internal overlap")
     result = inp
     if inp.is_neg():
         # Update physical storage with the opposite source sign. Leave
@@ -283,10 +311,22 @@ def masked_scatter_(inp, mask, source):
     if source.is_neg():
         source = resolve_neg(source)
     if inp.is_contiguous():
-        _run(inp, mask, source)
+        _run(inp, mask, source, try_eager)
         return result
+    if torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("masked_scatter_ destination has internal overlap")
     work = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
-    copy_strided(inp, work)
-    _run(work, mask, source)
-    copy_strided(work, inp)
+    copy_to(work, inp)
+    _run(work, mask, source, try_eager)
+    copy_to(inp, work)
     return result
+
+
+def masked_scatter(inp, mask, source):
+    logger.debug("GEMS MASKED_SCATTER")
+    return _masked_scatter_impl(inp, mask, source, None)
+
+
+def masked_scatter_(inp, mask, source):
+    logger.debug("GEMS MASKED_SCATTER_")
+    return _masked_scatter_inplace_impl(inp, mask, source, None)

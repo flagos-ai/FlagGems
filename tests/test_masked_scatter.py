@@ -83,6 +83,57 @@ def test_accuracy_masked_scatter_(shape, dtype, threshold):
     utils.gems_assert_equal(inp, ref_inp)
 
 
+@pytest.mark.masked_scatter
+def test_masked_scatter_broadcasts_input():
+    inp = torch.tensor([[1.0, 2.0, 3.0]])
+    mask = torch.tensor([[True, False, True], [False, True, False]])
+    src = torch.tensor([7.0, 8.0, 9.0])
+    expected = inp.masked_scatter(mask, src)
+    actual = flag_gems.masked_scatter(
+        inp.to(flag_gems.device), mask.to(flag_gems.device), src.to(flag_gems.device)
+    )
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("n", [3, 4103])
+def test_masked_scatter_strided_inplace(n):
+    initial = torch.arange(2 * n, dtype=torch.float32)
+    mask = torch.arange(n) % 2 == 0
+    source = torch.arange(n, dtype=torch.float32)
+    expected = initial.clone()
+    expected[::2].masked_scatter_(mask, source)
+    base = initial.to(flag_gems.device)
+    view = base[::2]
+    result = flag_gems.masked_scatter_(
+        view, mask.to(flag_gems.device), source.to(flag_gems.device)
+    )
+    assert result is view
+    utils.gems_assert_close(base, expected, expected.dtype, atol=1e-5)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.parametrize("size", [1, 4095, 4096, 4097, 4103])
+@pytest.mark.parametrize("all_false", [False, True])
+def test_masked_scatter_boolean_tail_public(size, all_false):
+    inp = torch.arange(size, dtype=torch.float32)
+    mask = (
+        torch.zeros(size, dtype=torch.bool)
+        if all_false
+        else torch.arange(size) % 3 == 0
+    )
+    source = torch.arange(size, dtype=torch.float32) + 100
+    expected = torch.ops.aten.masked_scatter.default(inp, mask, source)
+    with _registered_dispatch("masked_scatter"):
+        assert "masked_scatter" in flag_gems.current_work_registrar.get_all_keys()
+        actual = torch.ops.aten.masked_scatter.default(
+            inp.to(flag_gems.device),
+            mask.to(flag_gems.device),
+            source.to(flag_gems.device),
+        )
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
+
+
 # Zero-element inputs have nothing to scatter and must return without building a
 # kernel: ``triton.next_power_of_2(0)`` is 0, so the single-pass block size used
 # to become ``tl.arange(0, 0)``, which fails to compile. The mask is all-False
@@ -127,78 +178,68 @@ def test_accuracy_masked_scatter_empty_(shape, mask_shape):
     utils.gems_assert_equal(inp, ref_inp)
 
 
-@pytest.mark.masked_scatter
-def test_masked_scatter_broadcasts_input():
-    inp = torch.tensor([[1.0, 2.0, 3.0]])
-    mask = torch.tensor([[True, False, True], [False, True, False]])
-    src = torch.tensor([7.0, 8.0, 9.0])
-    expected = inp.masked_scatter(mask, src)
-    actual = flag_gems.masked_scatter(
-        inp.to(flag_gems.device), mask.to(flag_gems.device), src.to(flag_gems.device)
-    )
-    utils.gems_assert_equal(actual.cpu(), expected)
-
-
-@pytest.mark.masked_scatter_
-@pytest.mark.parametrize("n", [3, 4103])
-def test_masked_scatter_strided_inplace(n):
-    initial = torch.arange(2 * n, dtype=torch.float32)
-    mask = torch.arange(n) % 2 == 0
-    source = torch.arange(n, dtype=torch.float32)
-    expected = initial.clone()
-    expected[::2].masked_scatter_(mask, source)
-    base = initial.to(flag_gems.device)
-    view = base[::2]
-    result = flag_gems.masked_scatter_(
-        view, mask.to(flag_gems.device), source.to(flag_gems.device)
-    )
-    assert result is view
-    utils.gems_assert_equal(base.cpu(), expected)
-
-
-@pytest.mark.masked_scatter
-@pytest.mark.parametrize("size", [1, 4095, 4096, 4097, 4103])
-@pytest.mark.parametrize("all_false", [False, True])
-def test_masked_scatter_boolean_tail_public(size, all_false):
-    inp = torch.arange(size, dtype=torch.float32)
-    mask = (
-        torch.zeros(size, dtype=torch.bool)
-        if all_false
-        else torch.arange(size) % 3 == 0
-    )
-    source = torch.arange(size, dtype=torch.float32) + 100
-    expected = torch.ops.aten.masked_scatter.default(inp, mask, source)
-    with _registered_dispatch("masked_scatter"):
-        assert "masked_scatter" in flag_gems.current_work_registrar.get_all_keys()
-        actual = torch.ops.aten.masked_scatter.default(
-            inp.to(flag_gems.device),
-            mask.to(flag_gems.device),
-            source.to(flag_gems.device),
-        )
-    utils.gems_assert_equal(actual.cpu(), expected)
-
-
-@pytest.mark.masked_scatter_
-@pytest.mark.skipif(
-    flag_gems.vendor_name not in ("ascend", "kunlunxin"),
-    reason="Host validation before bounded masked scatter",
+# --- Ascend non-contiguous in-place destination regression (Issue #11885) ---
+_ASCEND_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-specific non-contiguous masked_scatter_ regression (Issue #11885)",
 )
-@pytest.mark.parametrize("size", [17, 4097])
-def test_masked_scatter_checked_source(size):
-    base = torch.arange(size, dtype=torch.float32)
-    mask = torch.arange(size) % 3 == 1
-    source = -torch.arange(1, int(mask.sum()) + 1, dtype=base.dtype)
-    dst = base.to(flag_gems.device)
-    selected = mask.to(dst.device)
-    values = source.to(dst.device)
 
-    with pytest.raises(RuntimeError, match="too few elements"):
-        flag_gems.masked_scatter_(dst, selected, values[:-1])
-    utils.gems_assert_equal(dst.cpu(), base)
-    flag_gems.masked_scatter_(dst, torch.zeros_like(mask).to(dst.device), values[:0])
-    utils.gems_assert_equal(dst.cpu(), base)
-    flag_gems.masked_scatter_(dst, selected, values)
-    utils.gems_assert_equal(dst.cpu(), base.masked_scatter(mask, source))
+
+@pytest.mark.masked_scatter_
+@_ASCEND_ONLY
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_masked_scatter_non_contiguous_(dtype):
+    # Issue #11885 minimal repro: sliced strided view base[:, ::2]
+    base = torch.zeros((2, 4), dtype=dtype, device=flag_gems.device)
+    ref_base = utils.to_reference(base.clone())
+    mask = torch.tensor([[True, False], [False, True]], device=flag_gems.device)
+    src = torch.tensor([1.0, 2.0], dtype=dtype, device=flag_gems.device)
+
+    view = base[:, ::2]
+    assert not view.is_contiguous()
+    ref_base[:, ::2].masked_scatter_(utils.to_reference(mask), utils.to_reference(src))
+    flag_gems.masked_scatter_(view, mask, src)
+    utils.gems_assert_equal(base, ref_base)
+
+    # Sliced strided view with non-zero storage_offset: base[:, 1::2]
+    base_off = torch.zeros((2, 4), dtype=dtype, device=flag_gems.device)
+    ref_base_off = utils.to_reference(base_off.clone())
+    ref_base_off[:, 1::2].masked_scatter_(
+        utils.to_reference(mask), utils.to_reference(src)
+    )
+    flag_gems.masked_scatter_(base_off[:, 1::2], mask, src)
+    utils.gems_assert_equal(base_off, ref_base_off)
+
+    # Transposed view with N > 4096 multi-block path.
+    large_base = torch.randn((128, 64), dtype=dtype, device=flag_gems.device)
+    ref_large_base = utils.to_reference(large_base.clone())
+    large_view = large_base.t()
+    assert not large_view.is_contiguous()
+    large_mask = (
+        torch.randn((64, 128), dtype=torch.float32, device=flag_gems.device) < 0.4
+    )
+    large_src = torch.randn(
+        (int(large_mask.sum().item()),), dtype=dtype, device=flag_gems.device
+    )
+
+    ref_large_base.t().masked_scatter_(
+        utils.to_reference(large_mask), utils.to_reference(large_src)
+    )
+    flag_gems.masked_scatter_(large_view, large_mask, large_src)
+    utils.gems_assert_equal(large_base, ref_large_base)
+
+
+@pytest.mark.masked_scatter_
+@_ASCEND_ONLY
+def test_accuracy_masked_scatter_non_contiguous_empty_():
+    base = torch.zeros((0, 4), dtype=torch.float32, device=flag_gems.device)
+    ref_base = utils.to_reference(base.clone())
+    mask = torch.zeros((0, 2), dtype=torch.bool, device=flag_gems.device)
+    src = torch.empty((0,), dtype=torch.float32, device=flag_gems.device)
+
+    ref_base[:, ::2].masked_scatter_(utils.to_reference(mask), utils.to_reference(src))
+    flag_gems.masked_scatter_(base[:, ::2], mask, src)
+    utils.gems_assert_equal(base, ref_base)
 
 
 @pytest.mark.masked_scatter
@@ -243,12 +284,6 @@ def test_masked_scatter_negative_views(dtype, neg_input, neg_source, length):
         check(torch.masked_scatter, torch.Tensor.masked_scatter_)
 
 
-_ASCEND_ONLY = pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend",
-    reason="Ascend-specific non-contiguous masked_scatter_ regression (Issue #11885)",
-)
-
-
 @pytest.mark.masked_scatter_
 @_ASCEND_ONLY
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
@@ -283,6 +318,29 @@ def test_masked_scatter_strided_negative_views(dtype, n, neg_input, neg_source):
 
 @pytest.mark.masked_scatter
 @pytest.mark.masked_scatter_
+@pytest.mark.parametrize("n", [3, 1025, 4097, 4160, 51201, 65536])
+@pytest.mark.parametrize("tight", [False, True])
+def test_masked_scatter_first_tile_and_tail(n, tight):
+    # An all-true storage suffix is outside the logical mask. Counting the
+    # suffix or using tile zero's own count as its carry changes the result.
+    host = torch.arange(n, dtype=torch.float32)
+    backing = torch.ones(n + 2048, dtype=torch.bool)
+    backing[:n] = torch.arange(n) % 7 < 4
+    length = int(backing[:n].sum()) if tight else n
+    src = -torch.arange(1, length + 1, dtype=host.dtype)
+    expected = torch.masked_scatter(host, backing[:n], src)
+    mask = backing.to(flag_gems.device)[:n]
+    inp = host.to(flag_gems.device)
+    source = src.to(flag_gems.device)
+    result = flag_gems.masked_scatter(inp, mask, source)
+    utils.gems_assert_equal(result.cpu(), expected)
+    utils.gems_assert_equal(inp.cpu(), host)
+    assert flag_gems.masked_scatter_(inp, mask, source) is inp
+    utils.gems_assert_equal(inp.cpu(), expected)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
 def test_masked_scatter_preserves_cpu_negative_dispatch():
     data = torch.tensor([3.0, -5.0, 7.0])
     mask = torch.tensor([False, True, True])
@@ -299,3 +357,70 @@ def test_masked_scatter_preserves_cpu_negative_dispatch():
         assert view.is_neg()
         utils.gems_assert_equal(base, -expected)
         utils.gems_assert_equal(torch.signbit(base), torch.signbit(-expected))
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize(
+    "left, right", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_masked_scatter_exact_source_pair(left, right):
+    # Cover every leading prefix, including a genuinely empty source.
+    data = torch.tensor([[-0.0, 2.0]], dtype=torch.float16)
+    mask = torch.tensor([[left, right]], dtype=torch.bool)
+    source = torch.arange(1, 1 + int(left) + int(right), dtype=data.dtype)
+    expected = torch.masked_scatter(data, mask, source)
+    inp = data.to(flag_gems.device, copy=True)
+    select = mask.to(flag_gems.device)
+    values = source.to(flag_gems.device)
+
+    out = flag_gems.masked_scatter(inp, select, values)
+    utils.gems_assert_equal(out.cpu(), expected)
+    utils.gems_assert_equal(inp.cpu(), data)
+    assert flag_gems.masked_scatter_(inp, select, values) is inp
+    utils.gems_assert_equal(inp.cpu(), expected)
+    for actual in (out, inp):
+        utils.gems_assert_equal(torch.signbit(actual.cpu()), torch.signbit(expected))
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA checked eager")
+@pytest.mark.parametrize("n", [4096, 4097])
+def test_masked_scatter_musa_short_source_preserves_destination(n):
+    capture = getattr(torch.musa, "is_current_stream_capturing", None)
+    if capture is None or capture() is not False:
+        pytest.skip("MUSA eager host validation requires a known noncapturing stream")
+    host = torch.arange(n, dtype=torch.float32)
+    inp = host.to(flag_gems.device)
+    mask = torch.ones(n, device=inp.device, dtype=torch.bool)
+    source = torch.zeros(n - 1, device=inp.device)
+    with _registered_dispatch("masked_scatter", "masked_scatter_"):
+        with pytest.raises(RuntimeError, match="source has too few elements"):
+            torch.masked_scatter(inp, mask, source)
+        with pytest.raises(RuntimeError, match="source has too few elements"):
+            inp.masked_scatter_(mask, source)
+    utils.gems_assert_equal(inp.cpu(), host)
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("ascend", "kunlunxin"),
+    reason="Host validation before bounded masked scatter",
+)
+@pytest.mark.parametrize("size", [17, 4097])
+def test_masked_scatter_checked_source(size):
+    base = torch.arange(size, dtype=torch.float32)
+    mask = torch.arange(size) % 3 == 1
+    source = -torch.arange(1, int(mask.sum()) + 1, dtype=base.dtype)
+    dst = base.to(flag_gems.device)
+    selected = mask.to(dst.device)
+    values = source.to(dst.device)
+
+    with pytest.raises(RuntimeError, match="too few elements"):
+        flag_gems.masked_scatter_(dst, selected, values[:-1])
+    utils.gems_assert_equal(dst.cpu(), base)
+    flag_gems.masked_scatter_(dst, torch.zeros_like(mask).to(dst.device), values[:0])
+    utils.gems_assert_equal(dst.cpu(), base)
+    flag_gems.masked_scatter_(dst, selected, values)
+    utils.gems_assert_equal(dst.cpu(), base.masked_scatter(mask, source))

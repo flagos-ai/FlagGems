@@ -19,10 +19,11 @@ import logging
 import torch
 import triton
 
+from flag_gems.ops.copy import _copy_to_bool_kernel
+from flag_gems.ops.logical_or import logical_or_func
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
-from flag_gems.utils.indexing_kernels import copy_strided, launch_index
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ def _nonzero_kernel(rank):
     code = IndentedBuffer()
     code.writeline("import triton")
     code.writeline("import triton.language as tl")
-    code.writeline("from flag_gems.utils import libentry")
+    code.writeline("from flag_gems.utils import libentry, triton_lang_extension as ext")
     args = ["n", "count"] + [f"size{d}" for d in range(rank)]
     code.writeline("@libentry()")
     code.writeline(f"@triton.jit(do_not_specialize={args!r})")
@@ -57,7 +58,7 @@ def _nonzero_kernel(rank):
                 code.writeline(f"coord = rem % size{d}")
                 code.writeline(f"rem = rem // size{d}")
                 code.writeline(
-                    f"tl.store(out + row + {d} * count, coord, valid & selected)"
+                    f"tl.store(out + row + ext.column_offset(count, {d}), coord, valid & selected)"
                 )
     path = code_cache_dir() / f"nonzero_column_major_{rank}.py"
     write_atomic(path, code.getvalue())
@@ -87,10 +88,9 @@ def nonzero(inp, *, as_tuple=False):
             inp = inp._neg_view()
         if inp.is_complex():
             parts = torch.view_as_real(inp.conj() if inp.is_conj() else inp)
-            copy_strided(parts.select(-1, 0), predicate)
-            launch_index(parts.select(-1, 1), (), [], predicate, mode="or")
+            logical_or_func(parts.select(-1, 0), parts.select(-1, 1), out0=predicate)
         else:
-            copy_strided(inp, predicate)
+            _copy_to_bool_kernel(inp, out0=predicate)
         predicate = predicate.view(-1)
         prefix = cumsum(predicate, dim=0, dtype=torch.int64)
         # This is the dynamic-output API. Exact allocation avoids retaining an

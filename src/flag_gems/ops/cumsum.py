@@ -271,8 +271,9 @@ def _gcu_integer_scan_words(inp, out, ROWS, N, K, BLOCK: tl.constexpr):
             # Keep the scalar row/tile base 64-bit. The host bounds the
             # lane offsets (including word reinterpretation) to int32.
             safe_lane = tl.minimum(lane, N - 1 - start).to(tl.int32)
-            offset = safe_lane * K.to(tl.int32)
-            tile_base = base + start.to(tl.int64) * K
+            # K can be the Python constant 1 after specialization.
+            offset = safe_lane * tl.cast(K, tl.int32)
+            tile_base = base + tl.cast(start, tl.int64) * K
             if inp.dtype.element_ty == tl.int64:
                 # The GCU integer storage ABI uses little-endian words.
                 ip = inp.to(tl.pointer_type(tl.uint32)) + 2 * tile_base
