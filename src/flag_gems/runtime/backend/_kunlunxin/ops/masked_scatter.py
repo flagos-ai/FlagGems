@@ -15,6 +15,7 @@
 import logging
 
 import torch
+import triton
 
 from flag_gems.runtime import torch_device_fn
 
@@ -148,7 +149,7 @@ def _tle_eligible(inp, mask, source):
 
 
 def _tle_ms_where(out, inp, mask, src):
-    # Resolve support before launching. Do not replay a partially written op.
+    # Only stage two writes the destination. Compilation errors precede its launch.
     n = inp.numel()
     elt = "int" if inp.dtype == torch.float32 else "short"
     s2 = _MS_TLE["stage2"][elt]
@@ -161,8 +162,15 @@ def _tle_ms_where(out, inp, mask, src):
         data = data.view(torch.int16)
         values = values.view(torch.int16)
     with torch_device_fn.device(inp.device):
-        _MS_TLE["stage1"][(_MS_GRID,)](tcnt, ctot, u8mask, n)
-        s2[(_MS_GRID,)](dst, data, u8mask, values, tcnt, ctot, n, inp.element_size())
+        try:
+            _MS_TLE["stage1"][(_MS_GRID,)](tcnt, ctot, u8mask, n)
+            s2[(_MS_GRID,)](
+                dst, data, u8mask, values, tcnt, ctot, n, inp.element_size()
+            )
+        except triton.compiler.errors.CompilationError as exc:
+            logger.debug("GEMS_KUNLUNXIN MASKED_SCATTER TLE unavailable: %r", exc)
+            _MS_TLE["ok"] = False
+            return None
     return out
 
 
@@ -171,7 +179,9 @@ def masked_scatter(inp, mask, source):
     from flag_gems.ops.masked_scatter import masked_scatter as common_scatter
 
     if _tle_eligible(inp, mask, source):
-        return _tle_ms_where(torch.empty_like(inp), inp, mask, source)
+        result = _tle_ms_where(torch.empty_like(inp), inp, mask, source)
+        if result is not None:
+            return result
     return common_scatter(inp, mask, source)
 
 
@@ -180,5 +190,7 @@ def masked_scatter_(inp, mask, source):
     from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
 
     if _tle_eligible(inp, mask, source):
-        return _tle_ms_where(inp, inp, mask, source)
+        result = _tle_ms_where(inp, inp, mask, source)
+        if result is not None:
+            return result
     return common_scatter(inp, mask, source)

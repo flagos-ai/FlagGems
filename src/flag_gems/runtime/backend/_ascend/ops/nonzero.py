@@ -49,7 +49,7 @@ import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils import triton_lang_extension as ext
 
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
@@ -62,6 +62,13 @@ _TILE = 1024
 _SCAN_BLOCK = 4096
 
 logger = logging.getLogger(__name__)
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
+@triton.jit
+def _complex_nonzero(real, imag):
+    # Numeric-to-int1 casts can drop fractions and NaNs on Ascend.
+    return (real != 0) | (imag != 0)
 
 
 @libentry()
@@ -205,15 +212,16 @@ def _nonzero_impl(inp, *, as_tuple=False):
         return common_nonzero(inp, as_tuple=as_tuple)
 
     # Logical sign and conjugation do not affect the zero predicate.
-    if inp.is_neg():
-        inp = inp._neg_view()
     if inp.is_complex():
-        from flag_gems.ops.logical_or import logical_or_func
-
-        parts = torch.view_as_real(inp.conj() if inp.is_conj() else inp)
+        # Avoid materializing a strided conjugate via the NPU conj operator.
+        raw = torch.empty(0, dtype=inp.dtype, device=inp.device)
+        raw.set_(inp.untyped_storage(), inp.storage_offset(), inp.shape, inp.stride())
+        parts = torch.view_as_real(raw)
         inp = torch.empty(inp.shape, dtype=torch.bool, device=device)
-        logical_or_func(parts.select(-1, 0), parts.select(-1, 1), out0=inp)
+        _complex_nonzero(parts.select(-1, 0), parts.select(-1, 1), out0=inp)
     else:
+        if inp.is_neg():
+            inp = inp._neg_view()
         inp = inp.contiguous()
 
     num_tiles = triton.cdiv(n_elements, _TILE)
