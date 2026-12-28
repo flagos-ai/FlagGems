@@ -39,7 +39,7 @@ def aminmax_out(self, dim=None, keepdim=False, *, min, max):
         if self.numel() == 0:
             raise RuntimeError("aminmax(): cannot reduce an empty tensor")
         # CUDA's whole-tensor reduction returns scalars even with keepdim.
-        keepdim = keepdim and not self.is_cuda
+        keepdim = keepdim and flag_gems.device != "cuda"
         shape = [1] * self.ndim if keepdim else []
     else:
         if self.size(dim) == 0:

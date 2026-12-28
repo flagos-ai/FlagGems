@@ -36,7 +36,9 @@ def test_aminmax_out(shape, dtype, dim, keepdim, caplog):
     else:
         inp = torch.randint(-100, 100, shape, dtype=dtype).to(flag_gems.device)
     # CUDA drops singleton dimensions on a full reduction, even with keepdim.
-    ref_keepdim = keepdim and not (inp.is_cuda and dim is None and utils.TO_CPU)
+    ref_keepdim = keepdim and not (
+        flag_gems.device == "cuda" and dim is None and utils.TO_CPU
+    )
     ref = torch.aminmax(utils.to_reference(inp), dim=dim, keepdim=ref_keepdim)
     # Exercise both a supplied buffer and one requiring resize.
     lo, hi = inp.new_empty(ref[0].shape), inp.new_empty(0)
