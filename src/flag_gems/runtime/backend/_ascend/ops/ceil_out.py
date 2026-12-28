@@ -29,12 +29,6 @@ masked tl.load/tl.store path, where no bulk DMA is expressible.
 import logging
 
 import torch
-
-try:  # noqa: F401  (must be imported before triton on the Ascend backend)
-    import torch_npu  # noqa: F401
-except ImportError:  # pragma: no cover
-    torch_npu = None
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
@@ -77,6 +71,13 @@ def _ceil_small_kernel(in_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
 
 def ceil_out(A, out=None):
     logger.debug("GEMS_ASCEND CEIL_OUT")
+    from flag_gems.ops.ceil import _ceil_tensor, _metadata_only
+
+    # The DMA kernels use flat storage offsets for both tensors.
+    if _metadata_only(A) or not A.is_contiguous():
+        return _ceil_tensor(A, out)
+    if out is not None and (_metadata_only(out) or not out.is_contiguous()):
+        return _ceil_tensor(A, out)
     if out is None:
         out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
     n = A.numel()

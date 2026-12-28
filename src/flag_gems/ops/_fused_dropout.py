@@ -189,6 +189,64 @@ def _fused_dropout_kernel(
     tl.store(M + y_index, keep.to(tl.uint8), valid)
 
 
+# Kunlunxin XPU miscompiles the (BLOCK, 4) broadcast/select above: the stored
+# words differ between launches with the same seed and offset. Use flat 1-D
+# word lanes so every lane has a scalar index; repeating each Philox group four
+# times preserves the generic word stream.
+@triton.jit(do_not_specialize=["seed", "offset"])
+def _fused_dropout_kernel_1d(
+    X,
+    Y,
+    M,
+    N,
+    seed,
+    offset,
+    P: tl.constexpr,
+    SHAPE: tl.constexpr,
+    X_STRIDES: tl.constexpr,
+    Y_STRIDES: tl.constexpr,
+    FLAT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0).to(tl.int64) * (BLOCK * 4) + tl.arange(0, BLOCK * 4)
+    group = index // 4
+    counter = (offset.to(tl.uint64) >> 2) + group.to(tl.uint64)
+    c0 = counter.to(tl.uint32)
+    c1 = (counter >> 32).to(tl.uint32)
+    zero = c0 * 0
+    r0, r1, r2, r3 = tl.philox(seed.to(tl.uint64), c0, c1, zero, zero)
+    component = index % 4
+    bits = tl.where(
+        component == 0,
+        r0,
+        tl.where(component == 1, r1, tl.where(component == 2, r2, r3)),
+    )
+    random = uint_to_uniform_float(bits)
+    valid = index < N
+    if FLAT:
+        x_index = index
+        y_index = index
+    else:
+        remaining = index
+        x_index = tl.full((BLOCK * 4,), 0, tl.int64)
+        y_index = tl.full((BLOCK * 4,), 0, tl.int64)
+        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+            coordinate = remaining % SHAPE[axis]
+            remaining = remaining // SHAPE[axis]
+            x_index += coordinate * X_STRIDES[axis]
+            y_index += coordinate * Y_STRIDES[axis]
+    compute_type: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    probability = tl.full((), P, compute_type)
+    keep = random.to(compute_type) < probability
+    scale = 1.0 / probability
+    x = tl.load(X + x_index, valid, other=0).to(compute_type)
+    y = x * keep.to(compute_type) * scale
+    tl.store(Y + y_index, y, valid)
+    tl.store(M + y_index, keep.to(tl.uint8), valid)
+
+
 # Triton Ascend 3.2 crashes when lowering the (BLOCK, 4) broadcast above.
 # Contiguous 1D word lanes also avoid its strided-store UB addressing bug.
 # Repeating each Philox group four times preserves the generic word stream.
@@ -299,10 +357,11 @@ def _fused_dropout(self, p, generator=None):
         flat = self.stride() == output.stride()
         # Unused dense-layout metadata must not multiply the JIT cache.
         kernel = _fused_dropout_kernel
-        if flag_gems.vendor_name == "ascend" and triton.__version__.split(".")[:2] == [
-            "3",
-            "2",
-        ]:
+        if flag_gems.vendor_name == "kunlunxin":
+            kernel = _fused_dropout_kernel_1d
+        elif flag_gems.vendor_name == "ascend" and triton.__version__.split(".")[
+            :2
+        ] == ["3", "2"]:
             kernel = _fused_dropout_kernel_ascend_32
         kernel_options = {}
         if flag_gems.vendor_name == "iluvatar" and triton.__version__.startswith(

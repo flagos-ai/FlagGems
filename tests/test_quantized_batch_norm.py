@@ -68,8 +68,11 @@ QBN_EMPTY_SHAPES = [
 
 
 def _make_quantized_input(shape, scale, zero_point, dtype, device):
-    fp = torch.randn(shape, device="cpu")
-    return torch.quantize_per_tensor(fp, scale, zero_point, dtype).to(device)
+    # Quantize directly on the target device. A CPU quantized tensor moved with
+    # ``.to(device)`` does not reliably land on the device (and normalizes its
+    # strides), so build the float input where the result must live.
+    fp = torch.randn(shape, device=device)
+    return torch.quantize_per_tensor(fp, scale, zero_point, dtype)
 
 
 def _make_channels_last_input(shape, scale, zero_point, dtype, device):
