@@ -37,6 +37,7 @@ observing the functional kernel's debug record.
 """
 
 import logging
+import math
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import torch
@@ -339,6 +340,7 @@ _B_PAIRED = 0  # element-wise from a paired second list
 _B_VALUE = 1  # one Python number for every tensor (constexpr slot)
 _B_PER_TENSOR = 2  # one number per tensor, from a cached device array
 _B_BROADCAST = 3  # single-element tensor operand, read once per program
+_B_NEG_ZERO = 4  # constexpr -0.0, kept apart from +0.0 in the compile key
 
 # Read-only device buffers cached by content: the kernels re-read the tensor
 # data every call, so reusing a scalar table only skips its H2D upload.
@@ -351,7 +353,8 @@ _BINARY_FLAT_LAUNCH_CACHE: Dict[Any, Any] = {}
 
 def _cached_scalar_buffer(values, dtype, device):
     """A device scalar table (read-only), cached by ``(device, values, dtype)``."""
-    key = (str(device), tuple(values), dtype)
+    zero_signs = tuple(math.copysign(1.0, v) for v in values if v == 0.0)
+    key = (str(device), tuple(values), zero_signs, dtype)
     cached = _SCALAR_CACHE.get(key)
     if cached is not None:
         return cached
@@ -466,6 +469,8 @@ def _foreach_binary_flat_kernel(
     n_elements = tl.load(meta_ptr + 3 * NT + tensor_id)
     if B_MODE == 2:  # _B_PER_TENSOR: one scalar per tensor
         b_scalar = tl.load(scalar_ptr + tensor_id)
+    elif B_MODE == 4:  # _B_NEG_ZERO: -0.0 literal keeps its sign
+        b_scalar = tl.full((), -0.0, OUT_DT)
     else:
         b_scalar = tl.full((), B_SCALAR, OUT_DT)
 
@@ -1019,9 +1024,14 @@ def _flat_binary_scalar(
     meta = _device_meta(in_ptrs + [0] * nt + out_ptrs + numels, device)
 
     if common is not None:
-        b_mode = _B_VALUE
-        scalar_arg = meta
-        b_value = float(common)
+        if common == 0.0 and math.copysign(1.0, common) < 0.0:
+            b_mode = _B_NEG_ZERO
+            scalar_arg = meta
+            b_value = 0.0
+        else:
+            b_mode = _B_VALUE
+            scalar_arg = meta
+            b_value = float(common)
     else:
         b_mode = _B_PER_TENSOR
         scalar_arg = _cached_scalar_buffer([float(v) for v in values], dtype, device)

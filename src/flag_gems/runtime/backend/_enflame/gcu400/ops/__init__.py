@@ -1544,6 +1544,7 @@ from .rand import rand
 from .rand_like import rand_like
 from .randint_like import randint_like
 from .random_ import random_, random_from_, random_to_
+from .random_backward_ import random_backward_
 from .range import range
 from .ravel import ravel
 from .real import real
@@ -1597,7 +1598,14 @@ from .shape_as_tensor import shape_as_tensor
 from .sign import sign, sign_, sign_out
 from .sign import sign_backward
 from .signbit import signbit_out
+
 from .sinc import sinc, sinc_
+from .sinc import (  # noqa: F401
+    _sinc_double_backward,
+    _sinc_mixed_backward,
+    sinc_backward,
+)
+
 from .sinh import sinh
 from .slice_copy import slice_copy, slice_copy_out
 from .slow_conv_dilated3d import slow_conv_dilated3d, slow_conv_dilated3d_out
@@ -3262,6 +3270,7 @@ __all__ = [
     "randn",
     "randn_like",
     "random_",
+    "random_backward_",
     "random_from_",
     "random_to_",
     "randperm",
@@ -3404,6 +3413,7 @@ __all__ = [
     "sin_",
     "sinc",
     "sinc_",
+    "sinc_backward",
     "sinh",
     "sinh_",
     "slice_backward",
