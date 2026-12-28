@@ -53,7 +53,6 @@ because ``tle.dsa.copy`` accepts an explicit shape but no mask.
 import logging
 
 import torch
-import torch_npu  # noqa: F401  -- must precede `import triton` in this env
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
@@ -317,7 +316,7 @@ def _run_complex128(x):
 
 def isreal(self):
     """``isreal(self)`` -> freshly allocated ``bool`` tensor of ``self.shape``."""
-    logger.debug("GEMS ISREAL")
+    logger.debug("GEMS_ASCEND ISREAL")
     if not isinstance(self, torch.Tensor):
         raise TypeError("isreal(): argument 'self' must be a Tensor")
     dt = self.dtype

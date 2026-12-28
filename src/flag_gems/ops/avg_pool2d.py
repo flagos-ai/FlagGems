@@ -101,9 +101,7 @@ def avg_pool2d_forward_kernel(
     h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
     w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
 
-    acc_dtype = (
-        tl.float64 if input_ptr.type.element_ty == tl.float64 else tl.float32
-    )
+    acc_dtype = tl.float64 if input_ptr.type.element_ty == tl.float64 else tl.float32
     sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=acc_dtype)
     count_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.int32)
 
@@ -233,9 +231,7 @@ def avg_pool2d_backward_kernel(
             out_mask = h_out_mask & w_out_mask
 
             if divisor_override != 0:
-                divisor = tl.full(
-                    (BLOCK_H, BLOCK_W), divisor_override, dtype=acc_dtype
-                )
+                divisor = tl.full((BLOCK_H, BLOCK_W), divisor_override, dtype=acc_dtype)
             elif COUNT_INCLUDE_PAD:
                 divisor = tl.full(
                     (BLOCK_H, BLOCK_W), kernel_h * kernel_w, dtype=acc_dtype
@@ -325,7 +321,7 @@ def avg_pool2d(
     count_include_pad=True,
     divisor_override=None,
 ):
-    logger.debug("GEMS AVG_POOL2D_FORWARD")
+    logger.debug("GEMS AVG_POOL2D")
 
     if divisor_override is not None and divisor_override == 0:
         raise ValueError("divisor_override cannot be zero")

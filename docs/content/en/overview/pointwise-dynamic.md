@@ -53,22 +53,21 @@ The principles of our design are:
 - The common internal facilities should be configurable for adaption of different backends.
 
 The result is a decorator `@pointwise_dynamic`.
-It provides a common wrapper for pointwise operator and a mechanism to generate triton kernels
-and corresponding wrappers based on the operation and the input configurations.
+It provides a common wrapper for pointwise operators and a mechanism to generate Triton kernels
+and corresponding wrappers based on the operation and input configurations.
 
 ## 2. Code generation
 
-The basic usage of `pointwise_dynamic` is using it to decorate a `triton.jit` function
-that has return value, which is used to map inputs to outputs.
-The JIT function is similar to a function with `__device__` declaration specifier,
-a function that can be called from device.
-And we generate a triton jit function to call it, which acts like a CUDA kernel
-(a function with `__global__` declaration specifier) that loads and stores data at global memory.
+The basic usage of `pointwise_dynamic` is decorating a `triton.jit` function
+with a return value, which maps inputs to outputs.
+The JIT function is similar to a CUDA `__device__` function that can be called from the device.
+FlagGems then generates a Triton JIT kernel function to call it, acting like a CUDA `__global__` kernel
+that loads and stores data in global memory.
 
-In order to support input tensors of different ranks, shapes and/or  strides,
-we pass the shape of the output tensor (which is also the task-space for pointwise operation) ,
-and the strides of each tensor at every dimension.
-The shape and strides are unpacked and passed to kernel as integers.
+In order to support input tensors of different ranks, shapes, and strides,
+we pass the shape of the output tensor (which represents the task space for the pointwise operation)
+and the strides of each tensor across every dimension.
+The shape and strides are unpacked and passed to the kernel as integers.
 Due to the lack of support for tuple as arguments to Triton kernels,
 we have to generate different kernels for different number of integers in the shape and strides.
 Although Triton supports tuple as arguments since version 3.3, it does not support all operations on tuples
@@ -220,7 +219,7 @@ Examples:
 | Promotion Method   | Sample operators              |
 | ------------------ | ----------------------------- |
 | `DEFAULT`          | `add`                         |
-| `NO_OPMATH`        | ` where`、`nextafter`、`cat`  |
+| `NO_OPMATH`        | `where`, `nextafter`, `cat`   |
 | `INT_TO_FLOAT`     | `sin`                         |
 | `ALWAYS_BOOL`      | `eq`                          |
 | `COMPLEX_TO_FLOAT` | `abs`                         |

@@ -108,7 +108,7 @@ def embedding_sparse_backward(
     padding_idx: int,
     scale_grad_by_freq: bool,
 ):
-    logger.debug("GEMS_ENFLAME EMBEDDING_SPARSE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_SPARSE_BACKWARD")
     assert indices.dtype in (
         torch.int32,
         torch.int64,

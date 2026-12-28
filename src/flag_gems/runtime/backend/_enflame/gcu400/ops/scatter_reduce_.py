@@ -932,7 +932,7 @@ def _finish_inplace(original, work, needs_writeback):
 
 
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_ENFLAME SCATTER_REDUCE_")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_REDUCE_")
     original = inp
     needs_writeback = inp.dtype == torch.float16 or inp.dtype == torch.bfloat16
     if needs_writeback:

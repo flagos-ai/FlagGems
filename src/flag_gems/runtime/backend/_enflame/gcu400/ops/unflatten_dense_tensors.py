@@ -58,7 +58,7 @@ def unflatten_dense_tensors(
     ``flat``'s dtype/device and inherit its strides; a zero-numel template
     returns a fresh empty tensor with no base, matching the native op.
     """
-    logger.debug("GEMS_ENFLAME UNFLATTEN_DENSE_TENSORS")
+    logger.debug("GEMS_ENFLAME_GCU400 UNFLATTEN_DENSE_TENSORS")
 
     # One attribute read per output would still dominate, so the two pieces of
     # per-call state that never change for ``flat`` are read once and the view

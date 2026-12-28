@@ -328,7 +328,7 @@ def _launch_strided(x, out, n):
 
 
 def cast_Byte(self, non_blocking=False):
-    logger.debug("GEMS_ENFLAME CAST_BYTE")
+    logger.debug("GEMS_ENFLAME_GCU400 CAST_BYTE")
     if self.is_complex():
         return _cast_byte_complex_bridge(self, non_blocking=non_blocking)
     if self.dtype == torch.uint8:

@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TILE_CONFIGS = [
     triton.Config({"BH": 16, "BW": 32}, num_warps=2, num_stages=1),
@@ -336,6 +340,7 @@ def _rep_pad3d_bwd_g(
 
 
 def replication_pad3d_backward(grad_output, self, padding):
+    logger.debug("GEMS_METAX REPLICATION_PAD3D_BACKWARD")
     og = grad_output.shape
     sg = self.shape
     nd = len(og)

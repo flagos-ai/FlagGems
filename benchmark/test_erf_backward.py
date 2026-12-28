@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.erf_backward import ErfFunction
+import flag_gems
 
 from . import base, consts
 
@@ -53,7 +53,7 @@ def test_erf_backward():
     bench = ErfBackwardBenchmark(
         op_name="erf_backward",
         torch_op=torch.erf,
-        gems_op=ErfFunction.apply,
+        gems_op=flag_gems.ErfFunction.apply,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

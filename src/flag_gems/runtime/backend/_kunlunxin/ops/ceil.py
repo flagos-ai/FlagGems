@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.ceil import zero_autograd
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -120,7 +122,11 @@ def _ceil_impl(A, out=None):
 
 def ceil(A):
     logger.debug("GEMS_KUNLUNXIN CEIL")
-    return _ceil_impl(A, None)
+    # ceil is locally constant, so its backward is a zero gradient. Reuse the
+    # shared ZeroAutograd wrapper so the KLX fast forward keeps the same
+    # requires_grad/grad_fn contract and cached zero-fill backward launch as
+    # the generic implementation.
+    return zero_autograd(A, lambda x: _ceil_impl(x, None), inplace=False)
 
 
 def ceil_out(A, *, out=None):

@@ -282,7 +282,7 @@ def max_pool2d_with_indices(
     dilation=1,
     ceil_mode=False,
 ):
-    logger.debug("GEMS MAX_POOL2D_WITH_INDICES_FORWARD")
+    logger.debug("GEMS MAX_POOL2D_WITH_INDICES")
     if input.ndim not in (3, 4):
         raise RuntimeError(
             f"non-empty 3D or 4D (batch mode) tensor expected for input, got {input.ndim}D"
