@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
+    next_pow2,
     tensorview_call,
     tile_fits_ub,
     tile_rows_for_ub,
@@ -79,9 +80,15 @@ def _index_select_generic(inp, dim, index):
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
+    index = index.contiguous()
     dim = dim % inp.ndim
     inp_shape = list(inp.shape)
     index_len = index.numel()
+
+    if index_len == 0 or (inp.numel() == 0 and inp_shape[dim] > 0):
+        out_shape = list(inp_shape)
+        out_shape[dim] = index_len
+        return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
 
     # `index_select_kernel` tiles the *selected* axis (BLOCK_N spans `index`),
     # so with dim=0 on a wide contiguous tensor -- e.g. the (vocab, hidden)
@@ -191,6 +198,7 @@ if HAS_TENSORVIEW:
         logger.debug("GEMS_ASCEND INDEX_SELECT(TENSORVIEW)")
         if index.ndim == 0:
             index = index.unsqueeze(0)
+        index = index.contiguous()
         inp = inp.contiguous()
         num_rows = inp.shape[0]
         # Trailing dimensions collapse into one contiguous row.
@@ -198,13 +206,13 @@ if HAS_TENSORVIEW:
         if block_m is None:
             # One gathered tile is live.
             block_m = tile_rows_for_ub(
-                triton.next_power_of_2(width) * inp.element_size(), 1, BLOCK_M
+                next_pow2(width) * inp.element_size(), 1, BLOCK_M
             )
         num_indices = index.numel()
         out = torch.empty(
             (num_indices, *inp.shape[1:]), dtype=inp.dtype, device=inp.device
         )
-        grid = (triton.cdiv(num_indices, block_m),)
+        grid = (-(-num_indices // block_m),)
         index_select_tv_kernel[grid](
             out,
             inp,
@@ -213,7 +221,7 @@ if HAS_TENSORVIEW:
             num_rows,
             WIDTH=width,
             BLOCK_M=block_m,
-            BLOCK_WIDTH=triton.next_power_of_2(width),
+            BLOCK_WIDTH=next_pow2(width),
         )
         return out
 
@@ -234,7 +242,7 @@ if HAS_TENSORVIEW:
         # rounds up to a 131072-wide tile and overflows UB. Mirror the launch's
         # budget here, or that shape reaches the kernel and fails to compile.
         width = math.prod(inp.shape[1:]) if inp.dim() > 1 else 1
-        return tile_fits_ub(triton.next_power_of_2(width) * inp.element_size(), 1)
+        return tile_fits_ub(next_pow2(width) * inp.element_size(), 1)
 
     def index_select(inp, dim, index):
         assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

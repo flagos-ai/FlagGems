@@ -101,3 +101,15 @@ def test_matrix_power_out(batch_shape, dim, n, dtype):
     assert result.data_ptr() == out_pointer
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=dim * max(n, 1))
+
+
+@pytest.mark.matrix_power
+@pytest.mark.parametrize("dim,n", [(2, 2), (2, 3), (8, 2), (8, 8)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_matrix_power_small_k(dim, n, dtype):
+    """Regression: small-K powers must not let AABS shrink the dot's TILE_K."""
+    inp = _make_input((), dim, dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = _matrix_power_golden(ref_inp, n)
+    res_out = flag_gems.matrix_power(inp, n)
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=dim * max(n, 1))

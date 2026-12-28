@@ -5,9 +5,13 @@
 
 """MTHREADS conv_transpose2d with a safe-gather fallback and gated FP32 K3 path."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
@@ -695,6 +699,7 @@ def conv_transpose2d(
     groups=1,
     dilation=1,
 ):
+    logger.debug("GEMS_MTHREADS CONV_TRANSPOSE2D")
     input_was_unbatched = input.dim() == 3
     if input_was_unbatched:
         input = input.unsqueeze(0)

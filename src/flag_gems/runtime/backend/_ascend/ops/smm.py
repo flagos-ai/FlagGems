@@ -36,9 +36,13 @@ A non-coalesced input takes a counting-sort fallback
 (``_smm_count``/``_smm_scan``/``_smm_permute``) before the same main kernel.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- kernels
 
@@ -251,6 +255,7 @@ def _pow2_ge(x):
 
 
 def smm(self, mat2):
+    logger.debug("GEMS_ASCEND SMM")
     if not isinstance(self, torch.Tensor) or not isinstance(mat2, torch.Tensor):
         raise TypeError("smm expects two tensors")
     if not self.is_sparse:

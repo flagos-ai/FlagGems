@@ -251,7 +251,7 @@ def _expand_like(src: torch.Tensor, target_shape: torch.Size) -> torch.Tensor:
 def copy(
     template: torch.Tensor, src: torch.Tensor, *, non_blocking: Optional[bool] = False
 ):
-    logger.debug("GEMS_TSINGMICRO COPY (functional)")
+    logger.debug("GEMS_TSINGMICRO_TX81 COPY (functional)")
     out = torch.empty_strided(
         template.size(), template.stride(), dtype=template.dtype, device=template.device
     )
@@ -346,7 +346,7 @@ def _cudagraph_copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool):
 
 
 def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
-    logger.debug("GEMS_TSINGMICRO COPY_")
+    logger.debug("GEMS_TSINGMICRO_TX81 COPY_")
     if _FORCE_CUDAGRAPH:
         return _cudagraph_copy_(dst, src, non_blocking)
     if isinstance(src, (int, float, bool)):
@@ -453,18 +453,3 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         if precision_token is not None:
             restore_precision_mode(precision_token)
     return dst
-
-
-def contiguous_on_device(t: torch.Tensor) -> torch.Tensor:
-    """``t.contiguous()`` that always routes through the FlagGems copy kernel.
-
-    The native TXDA backend mishandles some permuted int64 copies (e.g. a 2-D
-    transpose of int64 data), so op implementations must not rely on aten
-    ``contiguous()``/``copy_`` when the FlagGems dispatcher may be inactive
-    (direct ``flag_gems.<op>`` function calls).
-    """
-    if t.is_contiguous():
-        return t
-    out = torch.empty(t.shape, dtype=t.dtype, device=t.device)
-    copy_(out, t, False)
-    return out

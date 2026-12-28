@@ -109,7 +109,7 @@ def sparse_resize_(
     operators, so no round trip through this backend's own Python kernels is
     needed and there is no re-entry into this operator.
     """
-    logger.debug("GEMS_ENFLAME SPARSE_RESIZE_")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_RESIZE_")
     if self.layout != torch.sparse_coo:
         raise NotImplementedError("sparse_resize_ supports a sparse COO tensor")
 

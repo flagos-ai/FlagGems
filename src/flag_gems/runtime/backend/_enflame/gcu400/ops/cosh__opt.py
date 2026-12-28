@@ -169,7 +169,7 @@ def _cosh_forward(A):
             if attempt == 2:
                 raise
             logger.warning(
-                "GEMS_ENFLAME cosh flat kernel launch failed (attempt %d): %s",
+                "GEMS_ENFLAME_GCU400 cosh flat kernel launch failed (attempt %d): %s",
                 attempt + 1,
                 exc,
             )
@@ -198,7 +198,7 @@ class CoshFunction(torch.autograd.Function):
 
 
 def cosh(A):
-    logger.debug("GEMS_ENFLAME COSH")
+    logger.debug("GEMS_ENFLAME_GCU400 COSH")
     if torch.is_grad_enabled() and A.requires_grad:
         return CoshFunction.apply(A)
     return _cosh_forward(A)
