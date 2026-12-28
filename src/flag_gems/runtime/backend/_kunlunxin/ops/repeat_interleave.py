@@ -326,11 +326,17 @@ def repeat_interleave_self_tensor_kernel(
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    from flag_gems.ops.repeat_interleave import _tensor_input
+    from flag_gems.ops.repeat_interleave import (
+        _needs_gather,
+        _repeat_gather,
+        _tensor_input,
+    )
 
     from .index_select import index_select
 
     logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_SELF_TENSOR")
+    if _needs_gather(inp):
+        return _repeat_gather(inp, repeats, dim, output_size, _xpu_prefix, _indices)
     inp, dim, prefix, shape = _tensor_input(inp, repeats, dim, output_size, _xpu_prefix)
     total = shape[dim]
     if not total or not inp.numel():

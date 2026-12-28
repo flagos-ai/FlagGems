@@ -328,13 +328,16 @@ def _uniform_input(inp, repeats, dim):
     return resolve_neg(inp) if inp.is_neg() else inp, repeats
 
 
-def _input_dim(inp, dim):
+def _input_dim(inp, dim, *, preserve_views=False):
     if inp.ndim == 0 and dim is not None:
         raise IndexError("repeat_interleave dimension out of range for a scalar")
     # Triton reads physical storage, including when a lazy negative view is dense.
-    if inp.is_neg():
+    if not preserve_views and inp.is_neg():
         inp = resolve_neg(inp)
     if dim is None:
+        if preserve_views:
+            # Defer flattening until the gather has unpacked logical lanes.
+            return inp, None
         inp = contiguous_cast(inp).view(-1)
         dim = 0
     if not -inp.ndim <= dim < inp.ndim:
@@ -359,6 +362,10 @@ def _prefix(repeats, output_size):
     kunlun = device.vendor_name == "kunlunxin"
     gcu300 = device.name == "gcu" and not device.support_int64
     if not (kunlun or gcu300) and 0 < repeats.numel() <= 256:
+        # The Ascend short scan cannot lower a fused int32 load, cast
+        # and int64 cumsum. Materialize the same wide terms before launch.
+        if device.name == "npu" and repeats.dtype == torch.int32:
+            repeats = contiguous_cast(repeats, dtype=torch.int64)
         prefix = torch.empty(repeats.numel(), device=repeats.device, dtype=torch.int64)
         total = -1 if output_size is None else output_size
         with torch_device_fn.device(repeats.device):
@@ -506,23 +513,28 @@ def repeat_interleave_tensor(repeats, *, output_size=None):
     return _launch(repeats, prefix, out, 0, repeats.numel(), kind="indices")
 
 
-def _tensor_input(inp, repeats, dim, output_size, prefix_fn=None):
+def _tensor_input(
+    inp, repeats, dim, output_size, prefix_fn=None, *, preserve_views=False
+):
     if output_size is not None:
         _check_output(inp, dim, output_size)
-    inp, dim = _input_dim(inp, dim)
+    inp, dim = _input_dim(inp, dim, preserve_views=preserve_views)
     if repeats.ndim > 1:
         raise RuntimeError("repeats must be a scalar or vector")
     if repeats.device != inp.device:
         if repeats.device.type != "cpu":
             raise RuntimeError("repeats must be on CPU or the input device")
         repeats = repeats.to(device=inp.device)
+    count = inp.numel() if dim is None else inp.shape[dim]
     if repeats.numel() == 1:
-        repeats = repeats.reshape(1).expand(inp.shape[dim])
-    elif repeats.numel() != inp.shape[dim]:
+        repeats = repeats.reshape(1).expand(count)
+    elif repeats.numel() != count:
         raise RuntimeError("repeats length must match the input dimension")
     prefix, total = (prefix_fn or _prefix)(repeats, output_size)
     if output_size is None:
         _check_output(inp, dim, total)
+    if dim is None:
+        return inp, dim, prefix, [total]
     shape = list(inp.shape)
     shape[dim] = total
     return inp, dim, prefix, shape
@@ -572,8 +584,108 @@ def _repeat_first_axis(inp, repeats):
     return out
 
 
+def _needs_gather(inp):
+    return inp.is_complex() or (torch.is_grad_enabled() and inp.requires_grad)
+
+
+def _gather_values(inp):
+    if not inp.is_complex():
+        return resolve_neg(inp) if inp.is_neg() else inp
+    if not (inp.is_conj() or inp.is_neg()):
+        return torch.view_as_real(inp)
+
+    import flag_gems
+
+    # The imaginary component follows the real one in interleaved storage.
+    # Its sign also includes conjugation. Avoid inp.imag redispatching to
+    # _conj while the full set of registered operators is active.
+    real = inp.real
+    imag = real.as_strided(real.shape, real.stride(), real.storage_offset() + 1)
+    if inp.is_conj():
+        imag = imag._neg_view()
+    return flag_gems.stack((resolve_neg(real), resolve_neg(imag)), dim=-1)
+
+
+class _RepeatInterleaveGather(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, indices):
+        import flag_gems
+
+        ctx.save_for_backward(indices)
+        ctx.original_shape = inp.shape
+        ctx.input_shape = (inp.numel(),) if dim is None else inp.shape
+        ctx.dim = 0 if dim is None else dim
+        if not inp.numel() or not indices.numel():
+            shape = list(ctx.input_shape)
+            shape[ctx.dim] = indices.numel()
+            return inp.new_empty(shape)
+
+        with torch_device_fn.device(inp.device):
+            values = _gather_values(inp)
+            if dim is None:
+                values = (
+                    values.reshape(-1, 2) if inp.is_complex() else values.reshape(-1)
+                )
+            out = flag_gems.index_select(values, ctx.dim, indices)
+        return torch.view_as_complex(out) if inp.is_complex() else out
+
+    @staticmethod
+    def backward(ctx, grad):
+        (indices,) = ctx.saved_tensors
+        result = _RepeatInterleaveGatherBackward.apply(
+            grad, ctx.input_shape, ctx.dim, indices
+        )
+        return result.reshape(ctx.original_shape), None, None
+
+
+class _RepeatInterleaveGatherBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, shape, dim, indices):
+        import flag_gems
+
+        ctx.save_for_backward(indices)
+        ctx.dim = dim
+        if not grad.numel():
+            return grad.new_zeros(shape)
+        sizes = (*shape, 2) if grad.is_complex() else shape
+        with torch_device_fn.device(grad.device):
+            out = flag_gems.index_select_backward(
+                _gather_values(grad).contiguous(), sizes, dim, indices
+            )
+        return torch.view_as_complex(out) if grad.is_complex() else out
+
+    @staticmethod
+    def backward(ctx, grad_inp):
+        (indices,) = ctx.saved_tensors
+        return (
+            _RepeatInterleaveGather.apply(grad_inp, ctx.dim, indices),
+            None,
+            None,
+            None,
+        )
+
+
+def _repeat_gather(inp, repeats, dim, output_size, prefix_fn=None, indices_fn=None):
+    # Keep the original view connected to autograd. The custom gather
+    # resolves lazy bits inside forward and saves only the checked row map.
+    inp, dim, prefix, shape = _tensor_input(
+        inp, repeats, dim, output_size, prefix_fn, preserve_views=True
+    )
+    total = shape[0 if dim is None else dim]
+    if total > _MAX_SIZE // 8:
+        raise RuntimeError("repeat_interleave index storage size overflow")
+    if indices_fn is not None:
+        indices = indices_fn(prefix, total, torch.int64)
+    else:
+        indices = torch.empty(total, dtype=torch.int64, device=inp.device)
+        _launch(prefix, prefix, indices, 0, prefix.numel(), kind="indices")
+    return _RepeatInterleaveGather.apply(inp, dim, indices)
+
+
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_SELF_TENSOR")
+    if _needs_gather(inp):
+        return _repeat_gather(inp, repeats, dim, output_size)
     if (
         output_size is None
         and device.vendor_name == "nvidia"

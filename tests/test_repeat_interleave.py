@@ -369,6 +369,123 @@ def test_repeat_interleave_short_spans(n, dtype):
 
 
 @pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.parametrize("output_size", [None, 3])
+def test_repeat_interleave_registered_backward(output_size):
+    x = torch.tensor([1.0, 2.0], device=flag_gems.device, requires_grad=True)
+    repeats = torch.tensor([2, 1], dtype=torch.int64, device=x.device)
+    with _registered_dispatch("repeat_interleave_self_tensor"):
+        y = torch.repeat_interleave(x, repeats, dim=0, output_size=output_size)
+    utils.gems_assert_equal(y.cpu(), torch.tensor([1.0, 1.0, 2.0]))
+    y.sum().backward()
+    utils.gems_assert_equal(x.grad.cpu(), torch.tensor([2.0, 1.0]))
+
+
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.parametrize("dim", [None, -1])
+@pytest.mark.parametrize("view", ["plain", "conj", "negative", "both"])
+def test_repeat_interleave_complex_vjp(dim, view):
+    # Transfer real lanes for devices without a native complex copy kernel.
+    host = torch.tensor(
+        [[7 - 2j, 3j], [1 + 3j, 2 - 4j], [2 + 7j, -1 - 2j]],
+        dtype=torch.complex64,
+        requires_grad=True,
+    )
+    data = torch.view_as_real(host.detach()).to(flag_gems.device)
+    src = torch.view_as_complex(data).requires_grad_()
+    counts = torch.tensor([2, 0, 1, 2] if dim is None else [2, 1])
+    total = int(counts.sum())
+
+    def transform(t):
+        t = t[1:].T
+        assert t.storage_offset() == 2 and not t.is_contiguous()
+        if view in ("negative", "both"):
+            # Keep the lazy neg bit on the complex view but let its
+            # upstream VJP use real lanes on devices without complex neg.
+            t = torch.view_as_complex(torch.view_as_real(t)._neg_view())
+            assert t.is_neg()
+        if view in ("conj", "both"):
+            t = t.conj()
+        return t
+
+    expected = torch.repeat_interleave(transform(host), counts, dim, output_size=total)
+    with _registered_dispatch("repeat_interleave_self_tensor"):
+        actual = torch.repeat_interleave(
+            transform(src), counts.to(src.device), dim, output_size=total
+        )
+    assert actual.device == src.device and actual.dtype == host.dtype
+    assert actual.shape == expected.shape and actual.stride() == expected.stride()
+
+    def compare(got, want):
+        got = torch.view_as_real(got.resolve_conj().resolve_neg())
+        want = torch.view_as_real(want.resolve_conj().resolve_neg())
+        utils.gems_assert_equal(got.cpu(), want)
+
+    compare(actual, expected)
+    weights = torch.arange(expected.numel() * 2, dtype=torch.float32)
+    dz = torch.view_as_complex(weights.reshape(*expected.shape, 2)).requires_grad_()
+    d_out = torch.view_as_complex(torch.view_as_real(dz.detach()).to(src.device))
+    d_out.requires_grad_()
+    (want,) = torch.autograd.grad(expected, host, dz, create_graph=True)
+    (got,) = torch.autograd.grad(actual, src, d_out, create_graph=True)
+    compare(got, want)
+    (want2,) = torch.autograd.grad(want, dz, host.detach())
+    (got2,) = torch.autograd.grad(got, d_out, src.detach())
+    compare(got2, want2)
+
+
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.parametrize("n", [0, 2])
+def test_repeat_interleave_empty_backward(n):
+    inp = torch.empty(n, 4, device=flag_gems.device, requires_grad=True)
+    repeats = torch.zeros(n, dtype=torch.int64, device=inp.device)
+    with _registered_dispatch("repeat_interleave_self_tensor"):
+        out = torch.repeat_interleave(inp, repeats, dim=0, output_size=0)
+    assert out.shape == (0, 4)
+    (grad,) = torch.autograd.grad(out, inp, torch.empty_like(out))
+    utils.gems_assert_equal(grad.cpu(), torch.zeros(n, 4))
+
+
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.parametrize("width", [4, 128])
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend TLE metadata")
+def test_repeat_interleave_ascend_checked_counts(width):
+    x = torch.arange(2 * width, dtype=torch.float32).reshape(2, width)
+    inp = x.to(flag_gems.device)
+    for counts, total, message in [
+        ([1, 1], 3, "output_size"),
+        ([1, 1], 1, "output_size"),
+        ([1, -1], 0, "non-negative"),
+        ([2], 3, "output_size"),
+        ([2**32, 1], 1, "overflow"),
+        ([2**31 - 1, 1], 2, "overflow"),
+    ]:
+        rep = torch.tensor(counts, dtype=torch.int64, device=inp.device)
+        with pytest.raises(RuntimeError, match=message):
+            flag_gems.repeat_interleave_self_tensor(inp, rep, 0, output_size=total)
+    for counts in [torch.tensor(2), torch.tensor([2]), torch.tensor([2, 0])]:
+        expected = torch.repeat_interleave(x, counts, 0)
+        got = flag_gems.repeat_interleave_self_tensor(
+            inp, counts.to(inp.device), 0, output_size=expected.shape[0]
+        )
+        utils.gems_assert_equal(got.cpu(), expected)
+
+
+@pytest.mark.repeat_interleave_self_tensor
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend TLE gather tile")
+def test_repeat_interleave_ascend_full_slab():
+    host = torch.arange(64 * 32, dtype=torch.float32).view(64, 32)
+    counts = (torch.arange(64) * 17 + 11) % 31
+    want = torch.repeat_interleave(host, counts, 0)
+    got = flag_gems.repeat_interleave_self_tensor(
+        host.to(flag_gems.device),
+        counts.to(flag_gems.device),
+        0,
+        output_size=want.size(0),
+    )
+    utils.gems_assert_equal(got.cpu(), want)
+
+
+@pytest.mark.repeat_interleave_self_tensor
 @pytest.mark.parametrize("n", [1, 16, 31, 32, 33])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_repeat_interleave_wide_slices(n, dtype):
