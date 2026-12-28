@@ -1536,6 +1536,7 @@ from flag_gems.ops.quantized_batch_norm import (
     quantized_batch_norm_out,
 )
 from flag_gems.ops.quantized_gru import (  # noqa: F401
+    quantized_gru,
     quantized_gru_data,
     quantized_gru_impl,
     quantized_gru_input,
@@ -3515,6 +3516,7 @@ __all__ = [
     "quantize_per_tensor_out",
     "quantized_batch_norm",
     "quantized_batch_norm_out",
+    "quantized_gru",
     "quantized_gru_data",
     "quantized_gru_input",
     "quantized_lstm",

@@ -195,7 +195,6 @@
 - prelu_kernel
 - prod_backward
 - prod_dim_int
-- quantized_gru
 - remainder_scalar
 - remainder_scalar_
 - remainder_scalar_tensor

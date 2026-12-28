@@ -1359,6 +1359,8 @@ def quantized_gru_data(
     )
 
 
-# Backwards-compatible Python import name.  Aten registration uses the two
-# overload-specific wrappers above.
+# Backwards-compatible Python import names.  Aten registration uses the two
+# overload-specific wrappers above; ``quantized_gru`` is the exporter name
+# required by check_exported_symbols for the ``quantized_gru`` operator id.
 quantized_gru_impl = quantized_gru_input
+quantized_gru = quantized_gru_input
