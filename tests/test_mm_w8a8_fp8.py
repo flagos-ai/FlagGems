@@ -880,6 +880,16 @@ def test_mm_w8a8_fp8_hygon_dynamic_m_program():
         assert operands[sum(abi[:-1]) + 15] == "15"
         assert "~{s47}" not in operands and "s_mov_b32 s47," not in asm
 
+    for plan, n, k, first in (
+        (op._Plan(op._Algorithm.WS_DEEP, 128, 96), 1792, 5120, 257),
+        (op._Plan(op._Algorithm.WS_RECT, 128, 192), 4608, 5120, 232),
+    ):
+        program = op._asm_program(first, n, k, plan)
+        assert program == op._asm_program(first + 8, n, k, plan)
+        asm, constraints, abi = program
+        assert abi[0] == 16 and constraints.split(",")[15] == "={s46}"
+        assert "s_lshl_b32 s14, s46, 2" in asm
+
     # Full tiles can use unbounded stores. Keep these distinct from tails.
     for plan, n, k, full in (
         (wide, 5120, 2304, 256),
@@ -1775,7 +1785,7 @@ def test_mm_w8a8_fp8_hygon_derived_plans(monkeypatch):
     square = op._plan(wide, 256, 256)
     grouped = op._plan(wide, 256, 256, 1)
     assert square != grouped
-    assert square.group_rows(768, 8192) == 0 and grouped.group_rows(768, 6144) == 3
+    assert not square.grouped(8192) and grouped.grouped(6144)
     assert (
         square.descriptor_stride(8192) == 8192
         and grouped.descriptor_stride(6144) == 1024
@@ -2208,12 +2218,12 @@ def test_mm_w8a8_fp8_hygon_reference_profile(tmp_path):
         (
             25600,
             6144,
-            "c0af6df976b33ec1003a24969b7701b5d3ce585889742c8a02eacf79623e2af8",
+            "34e0edc7393382b6cbae8d1a77045e49cd4fa1ac02b78caa4e8fbd41157b9946",
         ),
         (
             32768,
             1280,
-            "df26a450f78d5b4492f3e79dfd999a02c352d7209680889545079cbecbd228a6",
+            "7bae1ff97553b69e310ebb7030acede17a1dea31475c8c39d0b9947d78398a6e",
         ),
     ],
 )

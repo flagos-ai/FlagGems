@@ -194,15 +194,14 @@ class _Plan(NamedTuple):
             _Algorithm.DIRECT_LDS_SMALL_M,
         )
 
-    def group_rows(self, m, k):
+    def grouped(self, k):
         a = self.algorithm
-        grouped = (
+        return (
             (a == _Algorithm.WS_WIDE and (self.bm < 256 or self.long_k))
             or a == _Algorithm.WS_TRANSPOSED
             or (a == _Algorithm.WS_RECT and self.bm == 256)
             or (a == _Algorithm.WS_PANEL and self.bm == 128 and k == 8192)
         )
-        return triton.cdiv(m, self.bm) if grouped else 0
 
     def descriptor_stride(self, k):
         # For these projections one index per row removes the residual
@@ -1345,7 +1344,7 @@ _WS_RECT_PIPELINE = """
 """
 
 
-def _panel_scale_loads(n, block_n, *, ws_deep_narrow, tail_m=0):
+def _panel_scale_loads(n, block_n, *, ws_deep_narrow, tail_m=False):
     # Each column scale covers a 16-column group for this lane.
     if ws_deep_narrow:
         rows, row_base, col_base, addr = 4, 104, 108, 232
@@ -1355,7 +1354,7 @@ def _panel_scale_loads(n, block_n, *, ws_deep_narrow, tail_m=0):
         wait = target = ".Lws_rect_wait_scales${:uid}"
     if tail_m:
         yield "s_mov_b64 s[12:13], s[94:95]"
-        yield f"s_mov_b32 s14, {4 * tail_m}"
+        yield "s_lshl_b32 s14, s46, 2"
     for row in range(rows):
         if tail_m:
             yield f"buffer_load_dword v{row_base + row}, v{addr + 1}, s[12:15], 0 offen offset:{16 * row}"
@@ -1940,19 +1939,19 @@ def _ws_transposed_epilogue():
     return "\n".join(code)
 
 
-def _ws_rect_large_epilogue(m, n):
+def _ws_rect_large_epilogue(tail, n):
     code = [".Lout${:uid}:"]
-    if m % 256:
+    if tail:
         # Both consumer phases enter at .Lout. C is tile-relative, SA is global.
         code += [
             f"s_mul_i32 s18, s47, {2*n}",
             "s_mov_b64 s[12:13], s[98:99]",
-            f"s_mov_b32 s14, {4*m}",
+            "s_lshl_b32 s14, s46, 2",
         ]
     for q in range(12):
         code.append(f"global_load_dword v{136+q}, v250, s[96:97] offset:{64*q}")
     for t in range(8):
-        if m % 256:
+        if tail:
             code.append(
                 f"buffer_load_dword v{152+t}, v251, s[12:15], 0 offen offset:{16*t}"
             )
@@ -2052,11 +2051,9 @@ def _asm_program(m, n, k, plan, writeback_flags=False):
     """Build the program and its register constraints from the same tile plan."""
     if not _shape_supported(plan, m, n, k):
         raise ValueError("Unsupported FP8 assembly tile or tail")
-    # Only small-M schedules and global SA bounds in the narrow/rectangular
-    # epilogues still encode the exact row count in their assembly text.
-    static = plan.small_m or plan.narrow_deep or plan.algorithm == _Algorithm.WS_RECT
+    # Decode schedules unroll the active rows. Prefill passes M in an SGPR.
     return _asm_template(
-        m if static else None,
+        m if plan.small_m else None,
         n,
         k,
         plan,
@@ -2081,13 +2078,13 @@ def _asm_template(static_m, n, k, plan, writeback_flags, compiler_store, tail):
     )
     if bounded or (a == _Algorithm.WS_RECT and bm == 256 and tail):
         code.append("s_mov_b32 s47, s14")
-    _expand_mainloop(code, schedule, plan, n, static_m, tail)
+    _expand_mainloop(code, schedule, plan, n, tail)
     if bounded:
         code.append(f"s_mul_i32 s18, s47, {2*n}")
     if a == _Algorithm.WS_TRANSPOSED:
         code.append(_ws_transposed_epilogue())
     elif a == _Algorithm.WS_RECT and bm == 256:
-        code.append(_ws_rect_large_epilogue(static_m, n))
+        code.append(_ws_rect_large_epilogue(tail, n))
     elif a == _Algorithm.WS_WIDE:
         cached = (bm == 256 and not plan.long_k) or writeback_flags
         code.append(_asm_epilogue(bm, cached, compiler_store))
@@ -2146,7 +2143,7 @@ def _scalar_initialization(m, n, k, plan, compiler_store):
     return [f"s_mov_b32 s{r}, 0x{v:x}" for r, v in constants.items()]
 
 
-def _expand_mainloop(code, schedule, plan, n, static_m, tail):
+def _expand_mainloop(code, schedule, plan, n, tail):
     a, block_m, block_n, _ = plan
     scale_base = 96 if plan.packed_deep else 92
     for line in _expand_asm_schedule(schedule, plan):
@@ -2186,7 +2183,7 @@ def _expand_mainloop(code, schedule, plan, n, static_m, tail):
                     n,
                     block_n,
                     ws_deep_narrow=line == "@write_deep",
-                    tail_m=static_m if tail else 0,
+                    tail_m=tail,
                 )
             )
         elif a == _Algorithm.LOCAL_SPLIT_K:
@@ -2225,6 +2222,9 @@ def _build_asm_constraints(code, plan, compiler_store):
         a == _Algorithm.WS_WIDE and (not compiler_store or block_m == 192)
     ):
         fixed.append(47)
+    elif plan.narrow_deep or a == _Algorithm.WS_RECT:
+        # Global SA uses all M rows while s47 tracks rows left in this tile.
+        fixed.append(46)
     # Scalar operands 0..14 carry the fixed ABI, then each schedule
     # exports its live VGPRs and optional output descriptor.
     offset_regs = scales = ()
@@ -2569,14 +2569,10 @@ def _store_direct_small(
 def _tile_coordinates(SHORTS: tl.constexpr, GROUP_ROWS: tl.constexpr):
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
-    if SHORTS == 16 or SHORTS == 64 or SHORTS == 96:
+    if GROUP_ROWS or SHORTS == 16 or SHORTS == 64 or SHORTS == 96:
         linear = pid_m * tl.num_programs(0) + pid_n
-        pid_m = linear % tl.num_programs(1)
         pid_n = linear // tl.num_programs(1)
-    elif GROUP_ROWS:
-        linear = pid_m * tl.num_programs(0) + pid_n
-        pid_n = linear // GROUP_ROWS
-        pid_m = linear % GROUP_ROWS
+        pid_m = linear % tl.num_programs(1)
     return pid_m, pid_n
 
 
@@ -3239,7 +3235,7 @@ def _asm_launch(a, b, sa, sb, c, plan, writeback_flags, record=None):
         PHYSICAL=num_warps in (10, 12),
         DESC_STRIDE=plan.descriptor_stride(k),
         TILE_M=block_m,
-        GROUP_ROWS=plan.group_rows(m, k),
+        GROUP_ROWS=plan.grouped(k),
         SMALL_M_ROWS=m if plan.small_m else 0,
         SMALL_M_N=n if plan.small_m else 0,
         SMALL_M_BLOCK_N=block_n if plan.small_m else 0,
@@ -3756,9 +3752,9 @@ def _gfx938_rules():
     for n, k in ((4608, 5120), (5120, 2304), (5120, 8192)):
         prefer(n, k, (8, 16), local_wide)
         prefer(n, k, (24, 32), direct_small)
-    prefer(25600, 6144, (8, 16), tile(alg.DEFAULT, 16, 32, 256, 2, group=8))
+    prefer(25600, 6144, (8, 12, 16), tile(alg.DEFAULT, 16, 32, 256, 2, group=8))
     prefer(25600, 6144, (24, 32), tile(alg.DEFAULT, 32, 64, 256, 4, group=8))
-    prefer(32768, 1280, (8, 16), tile(alg.DEFAULT, 16, 32, 256, 1, group=8))
+    prefer(32768, 1280, (8, 12, 16), tile(alg.DEFAULT, 16, 32, 256, 1, group=8))
     prefer(32768, 1280, (24, 32), tile(alg.DEFAULT, 32, 64, 256, 4))
 
     prefer(1792, 5120, (432, 488, 504), deep128)
