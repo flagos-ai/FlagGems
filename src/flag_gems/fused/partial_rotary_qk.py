@@ -104,6 +104,14 @@ def partial_rotary_qk(q, k, phases, scale=1.0):
     b, t, width = q.shape
     if b * t > 65535:
         raise ValueError("batch times tokens must not exceed 65535")
+    if q.is_neg() or k.is_neg() or phases.is_neg():
+        from flag_gems.ops.resolve_neg import resolve_neg
+
+        q, k, phases = resolve_neg(q), resolve_neg(k), resolve_neg(phases)
+        # The kernel shares Q/K strides. Resolving just one packed slice can
+        # make that slice dense while the other still has the original pitch.
+        if q.stride() != k.stride():
+            q, k = q.contiguous(), k.contiguous()
     rotary = phases.size(2)
     out_q = torch.empty_like(q, memory_format=torch.contiguous_format)
     out_k = torch.empty_like(k, memory_format=torch.contiguous_format)
