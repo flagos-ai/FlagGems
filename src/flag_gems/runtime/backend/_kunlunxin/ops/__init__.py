@@ -372,6 +372,7 @@ from .arcsin import arcsin, arcsin_, arcsin_out
 from .arcsinh import arcsinh, arcsinh_, arcsinh_out  # noqa: F401
 from .arctan import arctan, arctan_
 from .arctan2 import arctan2, arctan2_
+from .arctanh import arctanh, arctanh_, arctanh_out  # noqa: F401
 from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort, argsort_stable  # noqa: F401
@@ -582,6 +583,7 @@ from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
+from .embedding_renorm_ import embedding_renorm_
 from .embedding_spmdm import embedding_spmdm
 from .embedding_spmdm_grad import embedding_spmdm_grad
 from .empty import empty  # noqa: F401
@@ -634,6 +636,7 @@ from .fill import (
 )
 from .fix import fix, fix_out  # noqa: F401
 from .fix_ import fix_  # noqa: F401
+from .flatten_dense_tensors import flatten_dense_tensors
 from .flip import flip
 from .fliplr import fliplr
 from .flipud import flipud  # noqa: F401
@@ -718,6 +721,7 @@ from .hardshrink_backward import (  # noqa: F401
 from .hardsigmoid import hardsigmoid, hardsigmoid_, hardsigmoid_out
 from .hardsigmoid_backward import hardsigmoid_backward  # noqa: F401
 from .hardswish_ import hardswish_  # noqa: F401
+from .hardtanh import hardtanh, hardtanh_out  # noqa: F401
 from .hardtanh_backward import hardtanh_backward  # noqa: F401
 from .hash_tensor import hash_tensor
 from .heaviside_ import heaviside_  # noqa: F401
@@ -754,6 +758,9 @@ from .index_reduce_functional import (
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy, indices_copy_out  # noqa: F401
+from .infinitely_differentiable_gelu_backward import (
+    infinitely_differentiable_gelu_backward,
+)
 from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .int_repr import int_repr
 from .inverse import inverse
@@ -813,6 +820,7 @@ from .linalg_multi_dot import linalg_multi_dot_out
 from .linalg_multi_dot_kernel import linalg_multi_dot
 from .linalg_norm import linalg_norm
 from .linalg_polar import linalg_polar, linalg_polar_out
+from .linalg_qr import linalg_qr, linalg_qr_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve import linalg_solve
 from .linalg_solve_ex import _linalg_solve_ex, linalg_solve_ex  # noqa: F401
@@ -1018,7 +1026,7 @@ from .reflection_pad2d_backward import reflection_pad2d_backward
 from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F401
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .relu import relu, relu_
-from .relu6 import relu6  # noqa: F401
+from .relu6 import relu6, relu6_  # noqa: F401
 from .renorm import renorm, renorm_
 from .repeat import repeat
 from .repeat_interleave import (
@@ -1102,6 +1110,7 @@ from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_ou
 from .softplus import softplus, softplus_backward, softplus_backward_out
 from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
+from .sparse_broadcast_to import sparse_broadcast_to  # noqa: F401
 from .sparse_broadcast_to_copy import sparse_broadcast_to_copy  # noqa: F401
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
@@ -1919,6 +1928,7 @@ __all__ = [
     "embedding_backward",
     "embedding_bag",
     "embedding_dense_backward",
+    "embedding_renorm_",
     "embedding_spmdm",
     "embedding_spmdm_grad",
     "eq",
@@ -1966,6 +1976,7 @@ __all__ = [
     "fix_",
     "flash_attention_forward",
     "flash_attn_varlen_func",
+    "flatten_dense_tensors",
     "flip",
     "fliplr",
     "flipud",
@@ -2073,6 +2084,7 @@ __all__ = [
     "index_select_backward",
     "indices_copy",
     "indices_copy_out",
+    "infinitely_differentiable_gelu_backward",
     "inplace_fused_experts",
     "int_repr",
     "inverse",
@@ -2155,6 +2167,8 @@ __all__ = [
     "linalg_norm",
     "linalg_polar",
     "linalg_polar_out",
+    "linalg_qr",
+    "linalg_qr_out",
     "linalg_slogdet",
     "linalg_solve",
     "linalg_solve_ex",
@@ -2490,6 +2504,7 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_broadcast_to",
     "sparse_broadcast_to_copy",
     "sparse_coo_tensor",
     "sparse_coo_tensor_with_dims_and_tensors",
