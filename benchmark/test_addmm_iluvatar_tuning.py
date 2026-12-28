@@ -64,13 +64,13 @@ def test_addmm_iluvatar_tuning_benchmark(M):
     from flag_gems.runtime.backend._iluvatar.ops.addmm import addmm_kernel
 
     entry_mod = importlib.import_module("flag_gems.utils.libentry")
-    tuner = addmm_kernel.fn
     N = K = 4096
     dtype = torch.float16
     torch.manual_seed(0)
 
     device = flag_gems.runtime.torch_device_fn.current_device()
     orig_select = entry_mod.LibTuner._select_and_launch
+    orig_cache_binding = getattr(addmm_kernel, "_cache_binding", False)
     results = {}
 
     try:
@@ -85,11 +85,18 @@ def test_addmm_iluvatar_tuning_benchmark(M):
                 return res
 
             entry_mod.LibTuner._select_and_launch = wrapped
+
+            tuner = addmm_kernel.fn
             tuner.cache = _EmptyConfigCache()
             tuner.cache_results = False
             if hasattr(tuner, "configs_top_k"):
                 tuner.configs_top_k = top_k
-            addmm_kernel.kernel_cache[device].clear()
+            addmm_kernel._cache_binding = False
+            for c in addmm_kernel.kernel_cache:
+                c.clear()
+            if hasattr(addmm_kernel, "_launch_plans"):
+                addmm_kernel._launch_plans.clear()
+            addmm_kernel._cpu_cache.clear()
 
             mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
             mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
@@ -109,6 +116,7 @@ def test_addmm_iluvatar_tuning_benchmark(M):
             results[top_k] = (steady_ms, cold_ms, cfg)
     finally:
         entry_mod.LibTuner._select_and_launch = orig_select
+        addmm_kernel._cache_binding = orig_cache_binding
 
     for top_k, (steady_ms, cold_ms, cfg) in results.items():
         print(
