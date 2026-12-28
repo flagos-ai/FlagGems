@@ -64,8 +64,8 @@ def test_ceil_out(shape, dtype):
 @pytest.mark.ceil
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
 def test_ceil_float64_keeps_every_bit():
-    # The first two values lie within the float32 resolution of an integer and
-    # the last three lie outside the resolution or the range of float32.
+    # The first three values lie closer to an integer than the resolution of
+    # float32; the last three lie outside its resolution or its range.
     inp = torch.tensor(
         [1 + 2.0**-30, -1 + 2.0**-30, 1.0 - 2.0**-30, 2.0**53 + 2.0, 1e300, -1e300],
         dtype=torch.float64,
@@ -81,21 +81,21 @@ def test_ceil_float64_keeps_every_bit():
 
 
 @pytest.mark.ceil
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
-def test_ceil_integer_input(dtype):
+def test_ceil_integer_input():
     # An integer is its own ceil, and values above 2**24 are not exact in float32.
-    info = torch.iinfo(dtype)
-    inp = torch.tensor(
-        [int(info.min), -(2**24) - 1, -1, 0, 1, 2**24 + 1, int(info.max)],
-        dtype=torch.int64,
-    )
-    inp = inp.clamp(int(info.min), int(info.max)).to(dtype).to(flag_gems.device)
+    for dtype in utils.ALL_INT_DTYPES + utils.BYTE_DTYPES:
+        info = torch.iinfo(dtype)
+        inp = torch.tensor(
+            [int(info.min), -(2**24) - 1, -1, 0, 1, 2**24 + 1, int(info.max)],
+            dtype=torch.int64,
+        )
+        inp = inp.clamp(int(info.min), int(info.max)).to(dtype).to(flag_gems.device)
 
-    ref_out = torch.ceil(inp.cpu())
-    res_out = flag_gems.ceil(inp)
+        ref_out = torch.ceil(inp.cpu())
+        res_out = flag_gems.ceil(inp)
 
-    assert res_out.dtype == dtype
-    utils.gems_assert_equal(res_out, ref_out)
+        assert res_out.dtype == dtype
+        utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.fixture
