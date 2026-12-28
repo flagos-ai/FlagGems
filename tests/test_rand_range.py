@@ -70,7 +70,8 @@ def test_rand_like_preserves_layout_and_input(dtype, layout, override_dtype):
     metadata = (inp.shape, inp.stride(), inp.storage_offset())
     out = flag_gems.rand_like(inp, dtype=dtype if override_dtype else None)
     _assert_range(out, inp.shape, dtype)
-    assert out.stride() == torch.empty_like(view(storage), dtype=dtype).stride()
+    ref = torch.rand_like(inp, dtype=dtype if override_dtype else None)
+    assert out.stride() == ref.stride()
     assert out.data_ptr() != inp.data_ptr()
     assert (inp.shape, inp.stride(), inp.storage_offset()) == metadata
     utils.gems_assert_close(
