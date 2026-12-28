@@ -44,6 +44,10 @@ def _neg_kernel(
 
 def negative(x):
     logger.debug("GEMS_ASCEND NEGATIVE")
+    # The kernel walks one row, and view(-1) below needs one: a tensor of other
+    # strides, an upstream gradient of the backward included, is read through a
+    # contiguous copy, as the copies of the other backends read it.
+    x = x.contiguous()
     out = torch.empty_like(x)
     numel = x.numel()
     if numel == 0:

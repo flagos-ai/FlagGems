@@ -98,6 +98,20 @@ def test_negative__input_gradient(shape, dtype):
 
 
 @pytest.mark.negative_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_negative__input_gradient_strided_upstream(dtype):
+    # The upstream gradient may have other strides than the output.
+    cases.inplace_input_gradient(
+        flag_gems.negative_,
+        torch.negative_,
+        "negative_",
+        dtype,
+        (19, 37),
+        strided_grad=True,
+    )
+
+
+@pytest.mark.negative_
 def test_negative__input_gradient_rules():
     cases.inplace_rules(flag_gems.negative_, "negative_", torch.negative_)
 

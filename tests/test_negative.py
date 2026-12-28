@@ -102,3 +102,29 @@ def test_negative_cpu_input_gradient():
 def test_negative_keyword_argument():
     # The entry point takes the tensor under the keyword of its kernel.
     cases.keyword_argument(flag_gems.negative, torch.negative, "x")
+
+
+@pytest.mark.negative
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_negative_strided_view(dtype):
+    # ATen takes a tensor of any strides.
+    inp = torch.randn((37, 19), dtype=dtype, device=flag_gems.device).t()
+    ref_out = torch.negative(utils.to_reference(inp))
+    candidate = get_candidate("negative", reference=torch.negative)
+    res_out = candidate(inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.negative
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_negative_input_gradient_strided_upstream(dtype):
+    # The upstream gradient may have other strides than the output.
+    cases.input_gradient(
+        flag_gems.negative,
+        torch.negative,
+        "negative",
+        dtype,
+        (19, 37),
+        strided_grad=True,
+    )

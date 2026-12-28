@@ -49,14 +49,24 @@ def _input(shape, dtype):
     return x.t() if x.ndim == 2 else x
 
 
-def input_gradient(op, reference, name, dtype, shape, backward=None):
+def _upstream(x, strided):
+    """An upstream gradient of the shape of `x`: contiguous, or transposed, so that it has other strides."""
+    if strided:
+        return torch.randn(x.shape[::-1], dtype=x.dtype, device=x.device).t()
+    return torch.randn_like(x, memory_format=torch.contiguous_format)
+
+
+def input_gradient(
+    op, reference, name, dtype, shape, backward=None, strided_grad=False
+):
     """`op` has the gradient of `reference`, called directly and through the dispatcher.
 
     `backward(grad, out)`, if given, is the gradient of `reference` from its output.
+    With `strided_grad` the upstream gradient is a transposed tensor.
     """
     x = _input(shape, dtype).requires_grad_()
     ref_x = utils.to_reference(x.detach()).requires_grad_()
-    grad = torch.randn_like(x, memory_format=torch.contiguous_format)
+    grad = _upstream(x, strided_grad)
 
     out = op(x)
     ref_out = reference(ref_x)
@@ -81,19 +91,28 @@ def input_gradient(op, reference, name, dtype, shape, backward=None):
     utils.gems_assert_close(dx, ref_dx, dtype)
 
 
-def inplace_input_gradient(op, reference, name, dtype, shape):
-    """The in-place `op` on a tensor of the graph has the gradient of `reference`."""
+def inplace_input_gradient(op, reference, name, dtype, shape, strided_grad=False):
+    """The in-place `op` on a tensor of the graph has the gradient of `reference`.
+
+    With `strided_grad` the upstream gradient is a transposed tensor.
+    """
     x = _input(shape, dtype).requires_grad_()
     ref_x = utils.to_reference(x.detach()).requires_grad_()
+    grad = _upstream(x, strided_grad) if strided_grad else None
 
-    def value_and_gradient(function, value):
+    def value_and_gradient(function, value, given):
         y = torch.sin(value)
         out = function(y)
-        (dx,) = torch.autograd.grad(out.sum(), value)
+        if given is None:
+            (dx,) = torch.autograd.grad(out.sum(), value)
+        else:
+            (dx,) = torch.autograd.grad(out, value, given)
         return out, dx
 
-    out, dx = value_and_gradient(op, x)
-    ref_out, ref_dx = value_and_gradient(reference, ref_x)
+    out, dx = value_and_gradient(op, x, grad)
+    ref_out, ref_dx = value_and_gradient(
+        reference, ref_x, utils.to_reference(grad) if grad is not None else None
+    )
     utils.gems_assert_close(out, ref_out, dtype)
     utils.gems_assert_close(dx, ref_dx, dtype)
 
@@ -103,7 +122,7 @@ def inplace_input_gradient(op, reference, name, dtype, shape):
             warnings.filterwarnings(
                 "error", message=".*autograd kernel was not registered.*"
             )
-            _, dx = value_and_gradient(reference, x)
+            _, dx = value_and_gradient(reference, x, grad)
     utils.gems_assert_close(dx, ref_dx, dtype)
 
 
