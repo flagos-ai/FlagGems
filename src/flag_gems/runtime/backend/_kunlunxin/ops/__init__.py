@@ -38,6 +38,9 @@ from ._embedding_bag_per_sample_weights_backward import (  # noqa: F401
     _embedding_bag_per_sample_weights_backward,
 )
 from ._euclidean_dist import _euclidean_dist
+from ._fake_quantize_learnable_per_tensor_affine import (  # noqa: F401
+    _fake_quantize_learnable_per_tensor_affine,
+)
 from ._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (  # noqa: F401
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
 )
@@ -647,9 +650,7 @@ from .float_power_tensor_tensor import float_power_tensor_tensor
 from .floor import floor, floor_, floor_out
 from .fmax import fmax, fmax_out
 from .fmin import fmin, fmin_out
-from .fmod import fmod_scalar
-from .fmod import fmod_scalar_ as _vendor_fmod_scalar_
-from .fmod import fmod_tensor, fmod_tensor_
+from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from .foreach_acos import _foreach_acos, _foreach_acos_  # noqa: F401
 from .foreach_clamp_max_list_ import _foreach_clamp_max__List  # noqa: F401
 from .foreach_div import (  # noqa: F401
@@ -1429,17 +1430,6 @@ _patch_lu_unpack_ops_module()
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
-
-def _checked_fmod_scalar_(A, B):
-    if not A.dtype.is_floating_point and not A.dtype.is_complex:
-        from flag_gems.utils.scalar_promotion import validate_inplace_cast
-
-        validate_inplace_cast(A, B, kind="DEFAULT")
-    return _vendor_fmod_scalar_(A, B)
-
-
-fmod_scalar_ = _checked_fmod_scalar_
-
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
@@ -1479,6 +1469,7 @@ __all__ = [
     "_embedding_bag_forward_only",
     "_euclidean_dist",
     "_fake_quantize_learnable_per_channel_affine",
+    "_fake_quantize_learnable_per_tensor_affine",
     "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
     "_flash_attention_forward",
     "_foreach_abs",

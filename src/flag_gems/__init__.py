@@ -41,6 +41,7 @@ from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
+from flag_gems.runtime.functionalization import foreach_copy_functionalize
 from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
 
@@ -461,7 +462,12 @@ _FULL_CONFIG = (
     ("_foreach_clamp_min_.Scalar", _foreach_clamp_min__Scalar),
     ("_foreach_clamp_min_.ScalarList", _foreach_clamp_min__ScalarList),
     ("_foreach_copy", _foreach_copy),
-    ("_foreach_copy_", _foreach_copy_),
+    (
+        "_foreach_copy_",
+        _foreach_copy_,
+        None,
+        [("Functionalize", foreach_copy_functionalize)],
+    ),
     ("_foreach_cos", _foreach_cos),
     ("_foreach_cos_", _foreach_cos_),
     ("_foreach_cosh", _foreach_cosh),
@@ -1593,7 +1599,7 @@ _FULL_CONFIG = (
         None,
         (f"Autograd{backend_info.dispatch_key}",),
     ),
-    ("cholesky", cholesky),
+    ("cholesky", cholesky, lambda: torch_has_aten_overload("cholesky", "default")),
     (
         "cholesky_inverse",
         cholesky_inverse,
@@ -2527,7 +2533,12 @@ _FULL_CONFIG = (
     ("logaddexp.out", logaddexp_out),
     ("logaddexp2", logaddexp2),
     ("logaddexp2.out", logaddexp2_out),
-    ("logcumsumexp", logcumsumexp),
+    (
+        "logcumsumexp",
+        logcumsumexp,
+        None,
+        ("AutogradCUDA",) if vendor_name == "metax" else (),
+    ),
     ("logcumsumexp.out", logcumsumexp_out),
     ("logdet", logdet),
     ("logical_and", logical_and),
@@ -3051,7 +3062,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("repeat_interleave.self_int", repeat_interleave_self_int),
-    ("repeat_interleave.self_Tensor", repeat_interleave_self_tensor),
+    (
+        "repeat_interleave.self_Tensor",
+        repeat_interleave_self_tensor,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("repeat_interleave.Tensor", repeat_interleave_tensor),
     ("replication_pad1d", replication_pad1d),
     ("replication_pad1d.out", replication_pad1d_out),
@@ -3693,15 +3709,15 @@ _FULL_CONFIG = (
     ("var", var),
     ("var.correction", var_correction),
     ("var.dim", var_dim),
-    # Only the generic wrapper builds a VarMeanFunction node. Forward-only
-    # backend overrides need ATen's autograd formula.
+    # Providers that attach VarMeanFunction own the precision-preserving
+    # backward. Forward-only overrides retain ATen's autograd formula.
     (
         "var_mean.correction",
         var_mean,
         None,
         (
             ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
-            if var_mean is _ops.var_mean
+            if getattr(var_mean, "attaches_autograd", False)
             else ()
         ),
     ),
