@@ -1,9 +1,11 @@
 import logging
 import os
+from contextlib import nullcontext
 
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver
 
 from flag_gems import runtime
 from flag_gems.ops.copy import copy_ as _gems_strided_copy_
@@ -1078,6 +1080,273 @@ _SB_WIDE = 8192
 _SB_N1_BLOCK = 8192
 
 
+_FLAT_MISS = object()
+_FLAT = _FLAT_MISS
+
+
+def _flat_launchers():
+    """Resolve `driver.active.flat_launchers` once; attribute walks cost ~us."""
+    global _FLAT
+    if _FLAT is _FLAT_MISS:
+        _FLAT = getattr(driver.active, "flat_launchers", None)
+    return _FLAT
+
+
+@triton.jit(
+    do_not_specialize=["M"],
+    do_not_specialize_on_alignment=["out_ptr", "out_grad_ptr", "in_grad_ptr"],
+)
+def softmax_backward_kernel_multirow_ns(
+    out_ptr,
+    out_grad_ptr,
+    in_grad_ptr,
+    M,
+    N: tl.constexpr,
+    TILE_M: tl.constexpr,
+):
+    # Same body as `softmax_backward_kernel_multirow`, compiled without
+    # pointer-alignment / M specialization so a compiled binary can be replayed
+    # through `driver.active.flat_launchers` (see `_sb_multirow_flat`).
+    pid = tl.program_id(0)
+    mo = pid * TILE_M + tl.arange(0, TILE_M)
+    no = tl.arange(0, N)
+    off = mo[:, None] * N + no[None, :]
+    o = tl.load(out_ptr + off).to(tl.float32)
+    g = tl.load(out_grad_ptr + off).to(tl.float32)
+    s = tl.sum(o * g, 1)
+    tl.store(in_grad_ptr + off, o * (g - s[:, None]))
+
+
+@triton.jit(do_not_specialize_on_alignment=["out_ptr", "out_grad_ptr", "partial_ptr"])
+def softmax_backward_kernel_split_sum_ns(
+    out_ptr,
+    out_grad_ptr,
+    partial_ptr,
+    TILES: tl.constexpr,
+    W: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    base = pid * TILES * W
+    acc = tl.zeros([W], dtype=tl.float32)
+    for i in range(TILES):
+        offs = base + i * W + tl.arange(0, W)
+        o = tl.load(out_ptr + offs).to(tl.float32)
+        g = tl.load(out_grad_ptr + offs).to(tl.float32)
+        acc += o * g
+    tl.store(partial_ptr + pid, tl.sum(acc, 0))
+
+
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "out_ptr",
+        "out_grad_ptr",
+        "in_grad_ptr",
+        "partial_ptr",
+    ]
+)
+def softmax_backward_kernel_split_out_ns(
+    out_ptr,
+    out_grad_ptr,
+    in_grad_ptr,
+    partial_ptr,
+    TILES: tl.constexpr,
+    W: tl.constexpr,
+    NC: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    partial = tl.load(partial_ptr + tl.arange(0, NC))
+    scale = tl.sum(partial, 0)
+    base = pid * TILES * W
+    for i in range(TILES):
+        offs = base + i * W + tl.arange(0, W)
+        o = tl.load(out_ptr + offs).to(tl.float32)
+        g = tl.load(out_grad_ptr + offs).to(tl.float32)
+        tl.store(in_grad_ptr + offs, o * (g - scale))
+
+
+_SB_MR_PLAN = {}
+_SB_SPLIT_PLAN = {}
+
+
+def _sb_mrow_plan(M, N):
+    key = (M, N)
+    plan = _SB_MR_PLAN.get(key)
+    if plan is not None:
+        return plan
+    is_pow2 = (N & (N - 1)) == 0
+    TILE_M = 4
+    for n_hi, tm in _SB_N_TILE_M if is_pow2 else _SB_N_TILE_M_PAD:
+        if N <= n_hi:
+            TILE_M = tm
+            break
+    while TILE_M > 1 and M % TILE_M != 0:
+        TILE_M >>= 1
+    grid = ((M + TILE_M - 1) // TILE_M,)
+    exact = is_pow2 and M % TILE_M == 0
+    buf_limit = 2048 if (exact and N >= 1024) else None
+    plan = (exact, TILE_M, grid, buf_limit)
+    if len(_SB_MR_PLAN) < 1024:
+        _SB_MR_PLAN[key] = plan
+    return plan
+
+
+def _sb_multirow_flat(output, grad_output, in_grad, M, N, TILE_M, grid, buf_limit):
+    opts = {"num_warps": 8}
+    if buf_limit is not None:
+        opts["buffer_size_limit"] = buf_limit
+    launchers = _flat_launchers()
+    if launchers is None:
+        softmax_backward_kernel_multirow_ns[grid](
+            output,
+            grad_output,
+            in_grad,
+            M,
+            N=N,
+            TILE_M=TILE_M,
+            **opts,
+        )
+        return
+    key = (
+        output.dtype,
+        grad_output.dtype,
+        in_grad.dtype,
+        N,
+        TILE_M,
+        grid[0],
+        buf_limit or 0,
+    )
+    launch, stream = launchers.acquire(softmax_backward_kernel_multirow_ns, key)
+    if launch is None:
+        kernel = softmax_backward_kernel_multirow_ns[grid](
+            output,
+            grad_output,
+            in_grad,
+            M,
+            N=N,
+            TILE_M=TILE_M,
+            **opts,
+        )
+        launchers.bind(softmax_backward_kernel_multirow_ns, key, kernel, grid)
+        return
+    launch(
+        stream,
+        output.data_ptr(),
+        grad_output.data_ptr(),
+        in_grad.data_ptr(),
+        M,
+    )
+
+
+def _sb_split_plan_1row(N):
+    plan = _SB_SPLIT_PLAN.get(N)
+    if plan is not None:
+        return plan
+    units = N // _SB_WIDE
+    chunks = 1
+    # Cap the chunk count at 64: on the 1 MiB row probe, 64 programs x 2 tiles
+    # measured ~0.052 ms vs ~0.061 ms for 128 programs x 1 tile (fewer
+    # program waves), and 64 lanes keeps `tl.sum(partial)` in the exact range.
+    max_chunks = min(units, 64)
+    while chunks * 2 <= max_chunks and units % (chunks * 2) == 0:
+        chunks *= 2
+    plan = (chunks, units // chunks) if chunks >= 8 else (0, 0)
+    if len(_SB_SPLIT_PLAN) < 1024:
+        _SB_SPLIT_PLAN[N] = plan
+    return plan
+
+
+def _sb_split_launch(output, grad_output, in_grad, partial, chunks, tiles):
+    launchers = _flat_launchers()
+    if launchers is None:
+        softmax_backward_kernel_split_sum_ns[(chunks,)](
+            output,
+            grad_output,
+            partial,
+            TILES=tiles,
+            W=_SB_WIDE,
+            num_warps=4,
+        )
+        softmax_backward_kernel_split_out_ns[(chunks,)](
+            output,
+            grad_output,
+            in_grad,
+            partial,
+            TILES=tiles,
+            W=_SB_WIDE,
+            NC=chunks,
+            num_warps=4,
+        )
+        return
+    key_sum = (
+        output.dtype,
+        grad_output.dtype,
+        _SB_WIDE,
+        tiles,
+        chunks,
+    )
+    launch_sum, stream_sum = launchers.acquire(
+        softmax_backward_kernel_split_sum_ns, key_sum
+    )
+    if launch_sum is None:
+        kernel = softmax_backward_kernel_split_sum_ns[(chunks,)](
+            output,
+            grad_output,
+            partial,
+            TILES=tiles,
+            W=_SB_WIDE,
+            num_warps=4,
+        )
+        launchers.bind(
+            softmax_backward_kernel_split_sum_ns,
+            key_sum,
+            kernel,
+            (chunks,),
+        )
+    else:
+        launch_sum(
+            stream_sum,
+            output.data_ptr(),
+            grad_output.data_ptr(),
+            partial.data_ptr(),
+        )
+    key_out = (
+        output.dtype,
+        grad_output.dtype,
+        in_grad.dtype,
+        _SB_WIDE,
+        tiles,
+        chunks,
+    )
+    launch_out, stream_out = launchers.acquire(
+        softmax_backward_kernel_split_out_ns, key_out
+    )
+    if launch_out is None:
+        kernel = softmax_backward_kernel_split_out_ns[(chunks,)](
+            output,
+            grad_output,
+            in_grad,
+            partial,
+            TILES=tiles,
+            W=_SB_WIDE,
+            NC=chunks,
+            num_warps=4,
+        )
+        launchers.bind(
+            softmax_backward_kernel_split_out_ns,
+            key_out,
+            kernel,
+            (chunks,),
+        )
+    else:
+        launch_out(
+            stream_out,
+            output.data_ptr(),
+            grad_output.data_ptr(),
+            in_grad.data_ptr(),
+            partial.data_ptr(),
+        )
+
+
 @triton.jit
 def softmax_backward_kernel_n1(
     out_ptr,
@@ -1291,6 +1560,130 @@ def softmax_backward_kernel_split_out(
         tl.store(in_grad_ptr + offs, o * (g - scale))
 
 
+@triton.jit(
+    do_not_specialize=["N"],
+    do_not_specialize_on_alignment=["out_desc", "out_grad_desc", "in_grad_desc"],
+)
+def softmax_backward_kernel_tle(
+    out_desc,
+    out_grad_desc,
+    in_grad_desc,
+    N,
+    XBLOCK: tl.constexpr,
+    YBLOCK: tl.constexpr,
+    IN_DTYPE: tl.constexpr,
+):
+    # One-pass row backward on the cluster DMA path: both operands are brought
+    # into local memory as [XBLOCK, YBLOCK] tiles (YBLOCK covers the full row),
+    # the row sum is core-local, and the output tile is written back from the
+    # first operand's buffer.  Used for exact 4096-wide rows (see
+    # `_sb_tle_eligible`).
+    pid = tl.program_id(0)
+    row_off = pid * XBLOCK
+    a_lmem = tle.gpu.alloc(
+        [XBLOCK, YBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    b_lmem = tle.gpu.alloc(
+        [XBLOCK, YBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    row_ids = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
+    col_ids = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
+    a_ptrs = tle.gpu.local_ptr(a_lmem, (row_ids, col_ids))
+    b_ptrs = tle.gpu.local_ptr(b_lmem, (row_ids, col_ids))
+    tle.gpu.copy(out_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, 0])
+    tle.gpu.copy(out_grad_desc, b_lmem, [XBLOCK, YBLOCK], [row_off, 0])
+    o = tl.load(a_ptrs).to(tl.float32)
+    g = tl.load(b_ptrs).to(tl.float32)
+    s = tl.sum(o * g, 1)
+    ig = o * (g - s[:, None])
+    tl.store(a_ptrs, ig.to(IN_DTYPE))
+    tle.gpu.copy(a_lmem, in_grad_desc, [XBLOCK, YBLOCK], [row_off, 0])
+
+
+_SB_TLE_PLANS = {}
+_SB_TLE_BROKEN = False
+
+
+def _sb_tle_eligible(output, grad_output, in_grad, M, N):
+    if not _TLE_AVAILABLE or _SB_TLE_BROKEN or N != 4096:
+        return False
+    dtype = in_grad.dtype
+    if dtype not in _TLE_TL_DTYPE:
+        return False
+    if output.dtype != dtype or grad_output.dtype != dtype:
+        return False
+    if output.shape != (M, N) or grad_output.shape != (M, N) or in_grad.shape != (M, N):
+        return False
+    if not (
+        output.is_contiguous()
+        and grad_output.is_contiguous()
+        and in_grad.is_contiguous()
+    ):
+        return False
+    xb = 16 if dtype == torch.float16 else 8
+    return M >= xb and M % xb == 0
+
+
+def _sb_tle_launch(output, grad_output, in_grad, M, N):
+    """Launch the one-pass TLE backward (`True` when it handled the call)."""
+    dtype = in_grad.dtype
+    plan_key = (dtype, M, N)
+    plan = _SB_TLE_PLANS.get(plan_key)
+    if plan is None:
+        xb = 16 if dtype == torch.float16 else 8
+        yb = N
+        grid = (M // xb,)
+        meta = (M, N, N, 1)
+        key = (dtype, xb, yb, M, N, grid[0])
+        plan = (xb, yb, grid, meta, key)
+        if len(_SB_TLE_PLANS) < 1024:
+            _SB_TLE_PLANS[plan_key] = plan
+    xb, yb, grid, meta, key = plan
+    tl_dt = _TLE_TL_DTYPE[dtype]
+    launchers = _flat_launchers()
+    if launchers is None:
+        o_desc = TensorDescriptor.from_tensor(output, block_shape=[xb, yb])
+        g_desc = TensorDescriptor.from_tensor(grad_output, block_shape=[xb, yb])
+        i_desc = TensorDescriptor.from_tensor(in_grad, block_shape=[xb, yb])
+        softmax_backward_kernel_tle[grid](
+            o_desc,
+            g_desc,
+            i_desc,
+            N,
+            XBLOCK=xb,
+            YBLOCK=yb,
+            IN_DTYPE=tl_dt,
+        )
+        return True
+    launch, stream = launchers.acquire(softmax_backward_kernel_tle, key)
+    if launch is None:
+        o_desc = TensorDescriptor.from_tensor(output, block_shape=[xb, yb])
+        g_desc = TensorDescriptor.from_tensor(grad_output, block_shape=[xb, yb])
+        i_desc = TensorDescriptor.from_tensor(in_grad, block_shape=[xb, yb])
+        kernel = softmax_backward_kernel_tle[grid](
+            o_desc,
+            g_desc,
+            i_desc,
+            N,
+            XBLOCK=xb,
+            YBLOCK=yb,
+            IN_DTYPE=tl_dt,
+        )
+        launchers.bind(softmax_backward_kernel_tle, key, kernel, grid)
+        return True
+    launch(
+        stream,
+        output.data_ptr(),
+        *meta,
+        grad_output.data_ptr(),
+        *meta,
+        in_grad.data_ptr(),
+        *meta,
+        N,
+    )
+    return True
+
+
 def _softmax_backward_split_1row(output, grad_output, in_grad, N):
     """Chunk-parallel two-pass path for a single very long reduction row.
 
@@ -1298,67 +1691,44 @@ def _softmax_backward_split_1row(output, grad_output, in_grad, N):
     whole row serially. Here several programs cover the row and only the
     per-chunk sums round-trip through a tiny scratch vector.
     """
-    units = N // _SB_WIDE
-    chunks = 1
-    while chunks * 2 <= min(units, 1024) and units % (chunks * 2) == 0:
-        chunks *= 2
-    if chunks < 8:
+    chunks, tiles = _sb_split_plan_1row(N)
+    if chunks == 0:
         return False
-    tiles = units // chunks
     partial = torch.empty((chunks,), dtype=torch.float32, device=in_grad.device)
-    softmax_backward_kernel_split_sum[(chunks,)](
-        output,
-        grad_output,
-        partial,
-        TILES=tiles,
-        W=_SB_WIDE,
-        num_warps=4,
-    )
-    softmax_backward_kernel_split_out[(chunks,)](
-        output,
-        grad_output,
-        in_grad,
-        partial,
-        TILES=tiles,
-        W=_SB_WIDE,
-        NC=chunks,
-        num_warps=4,
-    )
+    _sb_split_launch(output, grad_output, in_grad, partial, chunks, tiles)
     return True
 
 
 def _softmax_backward_launch_k1(output, grad_output, in_grad, M, N, input_dtype):
+    if N == 4096 and _sb_tle_eligible(output, grad_output, in_grad, M, N):
+        try:
+            if _sb_tle_launch(output, grad_output, in_grad, M, N):
+                return
+        except Exception as exc:  # noqa: BLE001
+            # A failed TLE compile leaves the output untouched; latch it off for
+            # the process and keep the pointer path as the correct fallback.
+            global _SB_TLE_BROKEN
+            _SB_TLE_BROKEN = True
+            logger.debug(
+                "GEMS_KUNLUNXIN SOFTMAX_BACKWARD tle unavailable (%s); pointer path",
+                exc,
+            )
     if N <= _SB_MR_MAX_N:
-        is_pow2 = N == triton.next_power_of_2(N)
-        TILE_M = 4
-        for n_hi, tm in _SB_N_TILE_M if is_pow2 else _SB_N_TILE_M_PAD:
-            if N <= n_hi:
-                TILE_M = tm
-                break
-        # Shrink (by halving) until it divides M: the clamped-index `_pad`
-        # kernel loses the affine address pattern and is far slower than the
-        # exact kernel, so taking a smaller exact tile always wins.
-        while TILE_M > 1 and M % TILE_M != 0:
-            TILE_M >>= 1
-        grid = (triton.cdiv(M, TILE_M),)
-        if is_pow2 and M % TILE_M == 0:
-            softmax_backward_kernel_multirow[grid](
-                output,
-                grad_output,
-                in_grad,
-                M,
-                N=N,
-                TILE_M=TILE_M,
-                num_warps=8,
+        exact, TILE_M, grid, buf_limit = _sb_mrow_plan(M, N)
+        if exact:
+            _sb_multirow_flat(
+                output, grad_output, in_grad, M, N, TILE_M, grid, buf_limit
             )
         else:
+            # The clamped-index `_pad` kernel keeps the original schedule;
+            # exact affine tiles always win when M divides TILE_M.
             softmax_backward_kernel_multirow_pad[grid](
                 output,
                 grad_output,
                 in_grad,
                 M,
                 N,
-                W=triton.next_power_of_2(N),
+                W=_npo2(N),
                 TILE_M=TILE_M,
                 num_warps=8,
             )
@@ -1451,8 +1821,8 @@ def softmax(self, dim, half_to_float=False):
         if K > 1:
             inp_view = self.view(M, N, K).transpose(1, 2)
             inp_reshaped = torch.empty((M * K, N), dtype=self.dtype, device=self.device)
-            if not tle_copy(inp_view, inp_reshaped):
-                torch.ops.aten._copy_from(inp_view, inp_reshaped, False)
+            if not tle_copy(inp_view, inp_reshaped.view(M, K, N)):
+                _gems_strided_copy_(inp_reshaped.view(M, K, N), inp_view)
             out_reshaped = torch.empty((M * K, N), dtype=dtype, device=self.device)
 
             _softmax_forward_launch(out_reshaped, inp_reshaped, M * K, N)
@@ -1500,11 +1870,12 @@ def _native_contiguous(t):
     `Tensor.contiguous()` lowers to aten::contiguous -> aten::copy_, and
     `copy_` IS a gems-registered op, so inside `flag_gems.use_gems()` it turns
     into a gems strided pointwise copy, which is far slower than the native XPU
-    strided copy. `aten::_copy_from` is never overridden by gems.
+    strided copy primitive that gems never overrides has been retired from
+    this backend; fall back to the in-tree gems strided copy kernel instead.
     """
     dst = torch.empty(t.shape, dtype=t.dtype, device=t.device)
     if not tle_copy(t, dst):
-        torch.ops.aten._copy_from(t, dst, False)
+        _gems_strided_copy_(dst, t)
     return dst
 
 
@@ -1552,31 +1923,31 @@ def softmax_out(self, dim, half_to_float=False, *, out):
             inp_t = torch.empty((M * K, N), dtype=inp.dtype, device=inp.device)
             inp_view = inp.view(M, N, K).transpose(1, 2)
             if not tle_copy(inp_view, inp_t.view(M, K, N)):
-                torch.ops.aten._copy_from(inp_view, inp_t.view(M, K, N), False)
+                _gems_strided_copy_(inp_t.view(M, K, N), inp_view)
             tmp = torch.empty((M * K, N), dtype=dtype, device=inp.device)
             _softmax_forward_launch(tmp, inp_t, M * K, N)
             src = tmp.view(M, K, N).transpose(1, 2)
             if out.is_contiguous():
                 if not tle_copy(src, out.view(M, N, K)):
-                    torch.ops.aten._copy_from(src, out.view(M, N, K), False)
+                    _gems_strided_copy_(out.view(M, N, K), src)
             else:
                 scratch = torch.empty((M, N, K), dtype=dtype, device=out.device)
                 if not tle_copy(src, scratch):
-                    torch.ops.aten._copy_from(src, scratch, False)
+                    _gems_strided_copy_(scratch, src)
                 if not tle_copy(scratch.view(self.shape), out):
-                    torch.ops.aten._copy_from(scratch.view(self.shape), out, False)
+                    _gems_strided_copy_(out, scratch.view(self.shape))
         elif not out.is_contiguous():
             tmp = torch.empty(self.shape, dtype=dtype, device=self.device)
             _softmax_forward_launch(tmp, inp, M, N)
             if not tle_copy(tmp, out):
-                torch.ops.aten._copy_from(tmp, out, False)
+                _gems_strided_copy_(out, tmp)
         else:
             _softmax_forward_launch(out, inp, M, N)
     return out
 
 
 def softmax_backward(grad_output, output, dim, input_dtype, grad_input=None):
-    logger.debug("GEMS_KUNLUNXIN SOFTMAX_VJP")
+    logger.debug("GEMS_KUNLUNXIN SOFTMAX_BACKWARD")
 
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
@@ -1584,6 +1955,14 @@ def softmax_backward(grad_output, output, dim, input_dtype, grad_input=None):
     N = output.shape[dim]
     for i in range(dim):
         M *= output.shape[i]
+
+    if output.numel() == 0:
+        # Nothing to reduce (this also covers an empty reduction dim, where
+        # `K = numel // M // N` would divide by zero). Launching a kernel on a
+        # zero-element buffer would write past the allocation.
+        if grad_input is not None:
+            return grad_input
+        return torch.empty_like(output, dtype=input_dtype)
 
     grad_output = (
         grad_output if grad_output.is_contiguous() else _native_contiguous(grad_output)
@@ -1595,7 +1974,12 @@ def softmax_backward(grad_output, output, dim, input_dtype, grad_input=None):
     else:
         in_grad = torch.empty_like(output, dtype=input_dtype)
 
-    with torch_device_fn.device(in_grad.device):
+    dev_idx = in_grad.device.index
+    if dev_idx is not None and dev_idx == torch.cuda.current_device():
+        dev_ctx = nullcontext()
+    else:
+        dev_ctx = torch_device_fn.device(in_grad.device)
+    with dev_ctx:
         if N == 1 and in_grad.is_contiguous():
             # The reduction is a single element, so the result is plain
             # elementwise `o * (g - o * g)`; no transpose/reshape or per-row
@@ -1630,7 +2014,7 @@ def softmax_backward(grad_output, output, dim, input_dtype, grad_input=None):
 
 
 def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
-    logger.debug("GEMS_KUNLUNXIN SOFTMAX_VJP_OUT")
+    logger.debug("GEMS_KUNLUNXIN SOFTMAX_BACKWARD_OUT")
     if tuple(grad_input.shape) != tuple(output.shape):
         grad_input.resize_(output.shape)
     if grad_input.dtype != input_dtype:
@@ -1647,5 +2031,5 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     )
     if result is not grad_input:
         if not tle_copy(result, grad_input):
-            torch.ops.aten._copy_from(result, grad_input, False)
+            _gems_strided_copy_(grad_input, result)
     return grad_input

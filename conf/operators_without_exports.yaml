@@ -205,7 +205,6 @@
 - resize_output
 - resize_output_
 - rms_norm_w8a16
-- rowwise_prune
 - rshift_scalar
 - rshift_scalar_out
 - rshift_tensor
