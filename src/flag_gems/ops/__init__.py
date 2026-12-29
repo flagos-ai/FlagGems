@@ -413,6 +413,9 @@ from flag_gems.ops._scaled_grouped_mm_v2 import _scaled_grouped_mm_v2
 from flag_gems.ops._scaled_mm_v2 import _scaled_mm_v2
 from flag_gems.ops._slow_conv2d_backward import _slow_conv2d_backward
 from flag_gems.ops._slow_conv2d_backward import (
+    _slow_conv2d_backward as slow_conv2d_backward,
+)
+from flag_gems.ops._slow_conv2d_backward import (
     _slow_conv2d_backward as slow_conv2d_forward_backward,
 )
 from flag_gems.ops._slow_conv2d_forward import _slow_conv2d_forward
@@ -3698,6 +3701,7 @@ __all__ = [
     "slice_scatter",
     "slice_scatter_backward",
     "slogdet",
+    "slow_conv2d_backward",
     "slow_conv2d_forward_backward",
     "slow_conv_dilated2d",
     "slow_conv_dilated2d_backward",
