@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+
 from ..utils.codegen_config_utils import CodeGenConfig
 from ..utils.pointwise_dynamic import pointwise_dynamic
 from ..utils.tle_copy import tle_copy
@@ -152,6 +154,12 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
             ) from None
     if dst.numel() == 0:
         return dst
+    if has_internal_overlapping(dst) == MemOverlap.Yes:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
 
     logger.debug("GEMS_KUNLUNXIN COPY_")
 
