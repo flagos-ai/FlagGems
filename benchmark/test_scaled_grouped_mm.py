@@ -203,26 +203,37 @@ class ScaledGroupedMMBenchmark(base.Benchmark):
         return total_flops
 
 
+def _skip_unsupported_native(test):
+    if flag_gems.vendor_name == "kunlunxin":
+        return pytest.mark.skip_native(
+            vendors="kunlunxin",
+            reason=(
+                "native torch._scaled_grouped_mm has no executable XPU kernel: the FP8 "
+                "schema ships Meta/CPU kernels only, while FP16 torch._grouped_mm does "
+                "work on the device; only the FlagGems candidate is benchmarked"
+            ),
+        )(test)
+    if (
+        flag_gems.vendor_name == "nvidia"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] not in (9, 10)
+    ):
+        return pytest.mark.skip_native(
+            vendors="nvidia",
+            reason="NVIDIA native scaled grouped MM requires SM9x or SM10x",
+        )(test)
+    return test
+
+
 @pytest.mark.scaled_grouped_mm
-@pytest.mark.skip_native(
-    vendors="kunlunxin",
-    reason=(
-        "native torch._scaled_grouped_mm has no executable XPU kernel: the FP8 "
-        "schema ships Meta/CPU kernels only, while FP16 torch._grouped_mm does "
-        "work on the device; only the FlagGems candidate is benchmarked"
-    ),
-)
+@_skip_unsupported_native
 @pytest.mark.skipif(
     flag_gems.vendor_name in _NATIVE_UNSUPPORTED,
     reason=_NATIVE_UNSUPPORTED.get(flag_gems.vendor_name, "native baseline available"),
 )
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "nvidia"
-    and (
-        not torch.cuda.is_available()
-        or torch.cuda.get_device_capability()[0] not in (9, 10)
-    ),
-    reason="NVIDIA native scaled grouped MM requires SM9x or SM10x",
+    flag_gems.vendor_name == "nvidia" and not torch.cuda.is_available(),
+    reason="scaled_grouped_mm requires an available CUDA device on NVIDIA",
 )
 def test_scaled_grouped_mm_benchmark():
     bench = ScaledGroupedMMBenchmark()
