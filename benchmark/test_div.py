@@ -21,6 +21,7 @@ from . import base, consts, utils
 
 
 # TODO(0x45f): Fix OOM when dtypes includes COMPLEX_DTYPES (Issue #2693).
+@pytest.mark.div
 @pytest.mark.div_tensor
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -34,6 +35,7 @@ def test_div():
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_tensor_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -68,6 +70,7 @@ def _div_mode_dtypes(rounding_mode):
     return [torch.float32] if rounding_mode == "trunc" else consts.FLOAT_DTYPES
 
 
+@pytest.mark.div
 @pytest.mark.div_tensor_mode
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -83,6 +86,7 @@ def test_div_tensor_mode(rounding_mode):
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_tensor_mode_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -99,6 +103,7 @@ def test_div_tensor_mode_inplace(rounding_mode):
     bench.run()
 
 
+@pytest.mark.div
 @pytest.mark.div_scalar_mode
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -114,6 +119,7 @@ def test_div_scalar_mode(rounding_mode):
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_scalar_mode_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -130,6 +136,7 @@ def test_div_scalar_mode_inplace(rounding_mode):
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_scalar_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -149,6 +156,7 @@ def test_div_scalar_inplace():
     bench.run()
 
 
+@pytest.mark.div
 @pytest.mark.div_out
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

@@ -15,58 +15,59 @@
 import pytest
 import torch
 
-from flag_gems.fused.DSA.indexer_k_tiled import (
-    triton_lighting_indexer_k_tiled_interface,
+import flag_gems
+from tests.deprecated.test_DSA.test_indexer_k_tiled import (
+    make_lighting_indexer_input,
+    reference_lighting_indexer_implementation,
 )
 
 from . import base
 
-
-def _lighting_ks_ke(q_len, kv_len, device):
-    """Deterministic per-query [ks, ke) kv ranges (causal layout)."""
-    ks = torch.zeros(q_len, dtype=torch.int32, device=device)
-    ke = torch.minimum(
-        torch.arange(1, q_len + 1, dtype=torch.int32, device=device),
-        torch.full((q_len,), kv_len, dtype=torch.int32, device=device),
-    )
-    return ks, ke
+# (seq_len_q, seq_len_kv, num_heads, qk_dim)
+LIGHTING_INDEXER_SHAPES = [
+    (1024, 2048, 16, 64),
+    (2048, 4096, 32, 64),
+    (4096, 8192, 64, 128),
+]
 
 
-def _lighting_indexer_input_fn(config, dtype, device):
-    q_len, kv_len, num_heads, qk_dim = config
-    q = torch.randn((q_len, num_heads, qk_dim), device=device, dtype=dtype)
-    kv = torch.randn((kv_len, qk_dim), device=device, dtype=dtype)
-    weights = torch.randn((q_len, num_heads), device=device, dtype=torch.float32)
-    ks, ke = _lighting_ks_ke(q_len, kv_len, device)
-    yield q, kv, weights, ks, ke
+def reference_lighting_indexer_logits(q, kv, weights, ks, ke):
+    # tests/ reference returns (logits, cost); the operator returns logits only.
+    logits, _ = reference_lighting_indexer_implementation(q, kv, weights, ks, ke)
+    return logits
 
 
-class LightingIndexerKTiledBenchmark(base.GenericBenchmark):
+class LightingIndexerBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
-        # (num_queries, num_kv, num_heads, qk_dim)
-        self.shapes = [
-            (256, 512, 16, 64),
-            (512, 2048, 32, 64),
-            (1024, 4096, 32, 128),
-            (2048, 8192, 32, 128),
-            (4096, 16384, 64, 128),
-        ]
-        self.shape_desc = "num_queries, num_kv, num_heads, qk_dim"
+        self.shapes = LIGHTING_INDEXER_SHAPES
+        self.shape_desc = "seq_len_q, seq_len_kv, num_heads, qk_dim"
 
     def set_more_shapes(self):
         return []
 
+    def get_input_iter(self, dtype):
+        for seq_len_q, seq_len_kv, num_heads, qk_dim in self.shapes:
+            yield make_lighting_indexer_input(
+                seq_len_q,
+                seq_len_kv,
+                num_heads,
+                qk_dim,
+                dtype,
+                self.device,
+            )
 
+
+@pytest.mark.skipif(flag_gems.device == "cpu", reason="Unsupported in CPU mode")
 @pytest.mark.triton_lighting_indexer_k_tiled_interface
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires cuda")
-def test_triton_lighting_indexer_k_tiled_interface_benchmark():
-    """
-    Benchmark the FlagGems DSA fp8 lighting indexer K-tiled kernel.
-    """
-    bench = LightingIndexerKTiledBenchmark(
+def test_triton_lighting_indexer_k_tiled_interface():
+    bench = LightingIndexerBenchmark(
         op_name="triton_lighting_indexer_k_tiled_interface",
-        torch_op=triton_lighting_indexer_k_tiled_interface,
-        input_fn=_lighting_indexer_input_fn,
+        # Baseline reuses the torch reference from
+        # tests/deprecated/test_DSA/torch_src/fp8_lighting_indexer.py (per-head
+        # einsum, relu and weighted reduction): the same semantic reference the
+        # accuracy gate uses.
+        torch_op=reference_lighting_indexer_logits,
         dtypes=[torch.bfloat16],
     )
+    bench.set_gems(flag_gems.triton_lighting_indexer_k_tiled_interface)
     bench.run()

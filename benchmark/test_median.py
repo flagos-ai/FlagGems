@@ -17,6 +17,8 @@ from typing import Generator
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
 
 
@@ -90,6 +92,13 @@ def test_median_out():
     bench.run()
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native call aborts the "
+        "process (SIGABRT), so there is no native baseline to time"
+    ),
+)
 @pytest.mark.median_dim
 def test_median_dim():
     bench = MedianReductionBenchmark(
@@ -100,6 +109,13 @@ def test_median_dim():
     bench.run()
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::median.dim_values has no usable GCU kernel; the native call "
+        "aborts the process (SIGABRT), so there is no native baseline to time"
+    ),
+)
 @pytest.mark.median_dim_values
 def test_median_dim_values():
     bench = MedianReductionBenchmark(
@@ -111,83 +127,121 @@ def test_median_dim_values():
     bench.run()
 
 
-class MedianFlatBenchmark(base.GenericBenchmark):
-    """Median-family benchmark that reduces the whole tensor (no dim)."""
+def _entry_numel(entry):
+    """Element count of a core-shape entry that may carry trailing arguments.
+
+    `median_dim` shapes are either a bare shape (`[1536, 640]`) or
+    `[shape, dim, keepdim]`; the backward VRAM filter needs the shape part only.
+    Returns 0 for entries it cannot interpret so they are kept, not dropped.
+    """
+    shape = entry[0] if entry and isinstance(entry[0], (list, tuple)) else entry
+    if not isinstance(shape, (list, tuple)):
+        return 0
+    numel = 1
+    for dim in shape:
+        if not isinstance(dim, int):
+            return 0
+        numel *= dim
+    return numel
+
+
+class _ForwardShapeBenchmark:
+    """Resolve the core shapes of the forward operator for a backward bench.
+
+    `Benchmark.__init__` appends `_backward` to `op_name`, but `core_shapes.yaml`
+    only carries the forward entries (`median`, `median_dim`). Resolve the
+    forward entry instead of silently falling back to `Benchmark` shapes so the
+    backward benchmark covers exactly the same cases as the forward one.
+    """
 
     def set_shapes(self, shape_file_path=None):
-        # Whole-tensor median reduction width is capped by the flag_gems
-        # median kernels (fp32/fp16/bf16 key-select limit 16384, int-select
-        # limit 16384), so keep numel <= 16384.
-        self.shapes = [
-            (64,),
-            (256,),
-            (1024,),
-            (4096,),
-            (16384,),
-        ]
-        self.shape_desc = "input shape"
+        op_name = self.op_name
+        if op_name.endswith("_backward"):
+            self.op_name = op_name[: -len("_backward")]
+        try:
+            if self.is_backward:
+                # `Benchmark.set_shapes` applies its backward VRAM filter with
+                # `math.prod()` over every core-shape entry. `median_dim` also
+                # ships argument tuples such as `[[32, 384, 128], 1, false]`,
+                # where `math.prod()` raises TypeError before any kernel runs,
+                # on every vendor. Load without that filter, then apply it to
+                # the shape part of each entry so the memory budget is still
+                # honoured.
+                self.is_backward = False
+                try:
+                    super().set_shapes(shape_file_path)
+                finally:
+                    self.is_backward = True
+                limit = self.MAX_BACKWARD_ELEMENTS
+                if limit is not None:
+                    kept = [s for s in self.shapes if _entry_numel(s) <= limit]
+                    if kept:
+                        self.shapes = kept
+            else:
+                super().set_shapes(shape_file_path)
+        finally:
+            self.op_name = op_name
 
 
-class MedianDimBenchmark(base.GenericBenchmark):
-    """Median-family benchmark that reduces over the last dimension."""
+class MedianNoDimBackwardBenchmark(_ForwardShapeBenchmark, MedianNoDimBenchmark):
+    """Times `torch.autograd.grad` of the global median.
 
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = [
-            (64, 64),
-            (256, 256),
-            (1024, 1024),
-            (256, 4096),
-        ]
-        self.shape_desc = "M, N"
+    `is_backward=True` makes `Benchmark.unpack_to_args_kwargs` turn the input
+    into a differentiable leaf and `_benchmark_callable` time
+    `torch.autograd.grad` with a retained graph.
+    """
 
 
-def _median_out_input_fn(shape, dtype, device):
-    inp = utils.generate_tensor_input(shape, dtype, device)
-    out = torch.empty((), dtype=dtype, device=device)
-    yield inp, {"out": out}
+class MedianDimBackwardBenchmark(_ForwardShapeBenchmark, MedianReductionBenchmark):
+    def shape_numel(self, shape_spec):
+        shape = (
+            shape_spec[0]
+            if shape_spec and isinstance(shape_spec[0], (list, tuple))
+            else shape_spec
+        )
+        return super().shape_numel(shape)
+
+    def _benchmark_callable(self, op, *args, **kwargs):
+        inp = args[0]
+        dim = args[1]
+        keepdim = kwargs.get("keepdim", False)
+        values = op(inp, dim=dim, keepdim=keepdim)[0]
+        dout = torch.randn_like(values)
+        xs = [arg for arg in args if torch.is_tensor(arg) and arg.requires_grad]
+        return (
+            lambda: torch.autograd.grad(
+                (values,), xs, grad_outputs=(dout,), retain_graph=True
+            ),
+            xs,
+        )
 
 
-def _median_dim_input_fn(shape, dtype, device):
-    inp = utils.generate_tensor_input(shape, dtype, device)
-    yield inp, {"dim": -1}
-
-
-def _median_dim_values_input_fn(shape, dtype, device):
-    inp = utils.generate_tensor_input(shape, dtype, device)
-    out_shape = tuple(shape[:-1])
-    out_values = torch.empty(out_shape, dtype=dtype, device=device)
-    out_indices = torch.empty(out_shape, dtype=torch.long, device=device)
-    yield inp, {"dim": -1, "out": (out_values, out_indices)}
-
-
-@pytest.mark.median_out
-def test_perf_median_out():
-    bench = MedianFlatBenchmark(
-        input_fn=_median_out_input_fn,
-        op_name="median_out",
-        torch_op=torch.ops.aten.median.out,
-        dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES,
+@pytest.mark.median_backward
+def test_median_backward():
+    bench = MedianNoDimBackwardBenchmark(
+        op_name="median",
+        torch_op=torch.median,
+        gems_op=flag_gems.median,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()
 
 
-@pytest.mark.median_dim
-def test_perf_median_dim():
-    bench = MedianDimBenchmark(
-        input_fn=_median_dim_input_fn,
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::median.dim_values has no usable GCU kernel; the native call "
+        "aborts the process (SIGABRT), so there is no native baseline to time"
+    ),
+)
+@pytest.mark.median_backward
+def test_median_dim_backward():
+    bench = MedianDimBackwardBenchmark(
         op_name="median_dim",
         torch_op=torch.median,
-        dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES,
-    )
-    bench.run()
-
-
-@pytest.mark.median_dim_values
-def test_perf_median_dim_values():
-    bench = MedianDimBenchmark(
-        input_fn=_median_dim_values_input_fn,
-        op_name="median_dim_values",
-        torch_op=torch.median,
-        dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES,
+        gems_op=flag_gems.median_dim,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()

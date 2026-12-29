@@ -153,3 +153,10 @@ def test_linear_backward_grad_bias_only(batch, in_features, out_features, dtype)
     res_grad_bias = res[2]
 
     utils.gems_assert_close(res_grad_bias, ref_grad_bias, dtype)
+
+
+@pytest.mark.linear_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX aligned GEMM")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_linear_backward_aligned(dtype):
+    test_linear_backward(64, 128, 128, dtype)

@@ -40,19 +40,20 @@ def test_special_erfinv_out():
     bench.run()
 
 
-def _erfinv_input_fn(shape, dtype, device):
-    x = torch.empty(shape, dtype=dtype, device=device).uniform_(-0.9, 0.9)
-    yield x,
+# GCU registers the in-place operator while the community case set has no entry
+# for it, so the case exists only on the enflame backend. Other vendors keep
+# exactly the two cases above and never collect a special_erfinv_ marker.
+if flag_gems.vendor_name == "enflame":
 
-
-@pytest.mark.special_erfinv_
-def test_special_erfinv_():
-    bench = base.GenericBenchmark(
-        op_name="special_erfinv_",
-        input_fn=_erfinv_input_fn,
-        torch_op=torch.ops.aten.erfinv_,
-        gems_op=flag_gems.ops.special_erfinv_,
-        dtypes=consts.FLOAT_DTYPES,
-        is_inplace=True,
-    )
-    bench.run()
+    @pytest.mark.special_erfinv_
+    def test_special_erfinv_():
+        # This build exposes no in-place ``aten::special_erfinv_`` op, so the
+        # baseline leg uses ``Tensor.erfinv_``, which has the same real-dtype
+        # semantics (mirrors ``benchmark/test_erfinv_.py``).
+        bench = base.UnaryPointwiseBenchmark(
+            op_name="special_erfinv_",
+            torch_op=lambda a: a.erfinv_(),
+            dtypes=consts.FLOAT_DTYPES,
+            is_inplace=True,
+        )
+        bench.run()
