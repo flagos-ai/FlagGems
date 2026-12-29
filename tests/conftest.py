@@ -659,6 +659,25 @@ def _skip_unavailable_compressed_backward_reference(items):
         )
 
 
+def _skip_unavailable_sparse_backward_tests(items):
+    """Skip sparse backward suites whose native reference is unavailable."""
+    if flag_gems.vendor_name != "ascend":
+        return
+    target_files = {
+        "tests/test_sparse_compressed_tensor_backward.py",
+        "tests/test_sparse_mask_backward.py",
+        "tests/test_sparse_sampled_addmm_backward.py",
+    }
+    selected = [item for item in items if item.nodeid.split("::")[0] in target_files]
+    for item in selected:
+        item.add_marker(
+            pytest.mark.skip(
+                reason="native Ascend sparse reference kernels (aten::mul.out / "
+                "SparseCsr sampled_addmm) are unavailable"
+            )
+        )
+
+
 def _adjust_enflame_foreach_items(items):
     """Make marker-selected foreach tests exercise the vendor path on gcu300.
 
@@ -713,6 +732,7 @@ def pytest_collection_modifyitems(session, config, items):
     if flag_gems.vendor_name == "enflame":
         _adjust_enflame_foreach_items(items)
         _skip_unavailable_compressed_backward_reference(items)
+    _skip_unavailable_sparse_backward_tests(items)
 
     if first_parameter_only:
         # Group items by test function (module + class + function name)
