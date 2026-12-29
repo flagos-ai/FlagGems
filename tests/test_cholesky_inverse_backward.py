@@ -27,10 +27,16 @@ CUSTOM_BACKWARD = (
 )
 
 
-def _use_cpu_reference():
-    # --ref cpu requires the reference autograd graph on CPU; on kunlunxin the
-    # device-side native backward for a (0, 4, 4) batch fails in xblas bmm.
-    return utils.TO_CPU and flag_gems.vendor_name == "kunlunxin"
+def _use_cpu_reference(t):
+    # --ref cpu requires the reference autograd graph on CPU. On kunlunxin the
+    # device-side native backward for an empty batch with n > 0 (e.g.
+    # (0, 4, 4)) fails in xblas bmm, so those cases also keep the reference on
+    # the CPU.
+    if flag_gems.vendor_name != "kunlunxin":
+        return False
+    if utils.TO_CPU:
+        return True
+    return t.numel() == 0 and t.shape[-1] > 0 and any(d == 0 for d in t.shape[:-2])
 
 
 def _reference_leaf(t):
@@ -84,7 +90,7 @@ def test_cholesky_inverse_backward(dtype, shape, upper, strided):
         storage[..., 1] = value
         value = storage[..., 1]
     x = value.detach().requires_grad_()
-    cpu_ref = _use_cpu_reference()
+    cpu_ref = _use_cpu_reference(x)
     ref = (
         _reference_leaf(x.detach()).requires_grad_()
         if cpu_ref
@@ -97,6 +103,8 @@ def test_cholesky_inverse_backward(dtype, shape, upper, strided):
     ref_grad = _reference_leaf(grad.detach()) if cpu_ref else grad
     expected_grad = torch.autograd.grad(expected, ref, ref_grad)[0]
     tolerance = 1e-05 if dtype == torch.float32 else 1e-10
+    if cpu_ref:
+        assert out.device == x.device and actual_grad.device == x.device
     out_cmp = out.cpu() if cpu_ref else out
     actual_grad_cmp = actual_grad.cpu() if cpu_ref else actual_grad
     torch.testing.assert_close(out_cmp, expected, rtol=tolerance, atol=tolerance)
@@ -117,7 +125,7 @@ def test_cholesky_inverse_backward_boundaries(dtype, n, upper):
     value = value.triu() if upper else value.tril()
     value = value + torch.eye(n, device=value.device, dtype=dtype) * 2
     x = value.detach().requires_grad_()
-    cpu_ref = _use_cpu_reference()
+    cpu_ref = _use_cpu_reference(x)
     reference_x = (
         _reference_leaf(x.detach()).requires_grad_()
         if cpu_ref
@@ -130,6 +138,8 @@ def test_cholesky_inverse_backward_boundaries(dtype, n, upper):
     ref_grad = _reference_leaf(grad.detach()) if cpu_ref else grad
     expected_grad = torch.autograd.grad(expected, reference_x, ref_grad)[0]
     tolerance = 1e-05 if dtype == torch.float32 else 1e-10
+    if cpu_ref:
+        assert actual.device == x.device and actual_grad.device == x.device
     actual_cmp = actual.cpu() if cpu_ref else actual
     actual_grad_cmp = actual_grad.cpu() if cpu_ref else actual_grad
     torch.testing.assert_close(actual_cmp, expected, rtol=tolerance, atol=tolerance)
