@@ -58,6 +58,8 @@ def test_any(shape, dtype, kind):
 @pytest.mark.parametrize("kind, keepdim, dim, shape", KIND_KEEPDIM_DIMS_SHAPE)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + [torch.bool])
 def test_any_dims(shape, dim, keepdim, dtype, kind):
+    if flag_gems.vendor_name == "tsingmicro" and isinstance(dim, list):
+        pytest.skip("multi-dim reduction segfaults in the tsingmicro compiler")
     if kind == "allFalse":
         inp = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
     else:

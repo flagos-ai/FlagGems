@@ -129,11 +129,7 @@ def test_upsample_nearest1d_backward_half_scale(shape, dtype):
     ref_grad_output = utils.to_reference(grad_output)
     output_size = (output_w,)
     input_size = (batch, channels, input_w)
-    # The upstream body calls _assert_result_abi without binding expected_abi, so this
-    # case raises NameError on every backend. Bind it for enflame only; every other
-    # vendor still fails with NameError and never reaches the assertion.
-    if flag_gems.vendor_name == "enflame":
-        expected_abi = (grad_output.device, grad_output.dtype, input_size)
+    expected_abi = (grad_output.device, grad_output.dtype, input_size)
 
     reference = torch.ops.aten.upsample_nearest1d_backward.default(
         ref_grad_output, output_size, input_size, scale
