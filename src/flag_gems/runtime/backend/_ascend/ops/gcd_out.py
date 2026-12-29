@@ -701,6 +701,13 @@ def _launch_strided(a, b, out, promoted_dtype, num_cores):
     osh = out.shape
     a_v = a.expand(osh)
     b_v = b.expand(osh)
+    # Ascend's strided kernel accepts zero strides for ordinary views, but a
+    # fully broadcast scalar can be misread when the row is coalesced. Make
+    # broadcasted operands contiguous before deriving runtime strides.
+    if any(stride == 0 for stride in a_v.stride()) and a_v.numel() > 1:
+        a_v = a_v.contiguous()
+    if any(stride == 0 for stride in b_v.stride()) and b_v.numel() > 1:
+        b_v = b_v.contiguous()
 
     keep = [i for i in range(len(osh)) if osh[i] != 1]
     if not keep:

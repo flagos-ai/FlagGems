@@ -239,6 +239,11 @@ def gcd(self, other, *, out=None):
     if out is None:
         return result
 
+    # ``out`` may alias an input with a shape that must grow to the broadcast
+    # shape.  Compute from the intact broadcasted inputs before resizing the
+    # destination, then copy into the resized storage.
+    if tuple(out.shape) != tuple(result.shape):
+        out.resize_(result.shape)
     out.copy_(result)
     return out
 
