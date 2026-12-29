@@ -20,6 +20,14 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.reduction_helpers import normalize_dims
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    variance_center_coordinates,
+    variance_mean_from_shift,
+    variance_shift,
+    welford_combine,
+)
 
 from ..utils.config_utils import MAX_GRID_DIM
 
@@ -59,21 +67,29 @@ def var_mean_kernel(
         m_offset = tile_id * BLOCK_M + tl.arange(0, BLOCK_M)
         row_mask = m_offset < M
 
+        origin = variance_shift(
+            tl.load(X + m_offset * N, row_mask, other=0.0).to(tl.float32)
+        )
         _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        _sum2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        direct = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
         for col_off in tl.range(0, N, BLOCK_N):
             n_offset = col_off + tl.arange(0, BLOCK_N)
             offset = m_offset[:, None] * N + n_offset[None, :]
             mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
             x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
-            _sum += x
-            _sum2 += x * x
-
-        total_sum = tl.sum(_sum, axis=1)
-        total_sum2 = tl.sum(_sum2, axis=1)
-        mean = total_sum / N
-        var = (total_sum2 - total_sum * total_sum / N) / (N - correction)
-        var = tl.maximum(var, 0.0)
+            _sum += tl.where(mask, x - origin[:, None], 0.0)
+            direct += x
+        offset_mean = tl.sum(_sum, axis=1) / N
+        mean = variance_mean_from_shift(origin, offset_mean, tl.sum(direct, axis=1) / N)
+        _m2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for col_off in tl.range(0, N, BLOCK_N):
+            n_offset = col_off + tl.arange(0, BLOCK_N)
+            offset = m_offset[:, None] * N + n_offset[None, :]
+            mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+            x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
+            delta = (x - origin[:, None]) - offset_mean[:, None]
+            _m2 += tl.where(mask, delta * delta, 0.0)
+        var = tl.sum(_m2, axis=1) / tl.maximum(N - correction, 0.0)
 
         tl.store(Mean + m_offset, mean, row_mask)
         tl.store(Var + m_offset, var, row_mask)
@@ -85,6 +101,7 @@ def var_mean_global_kernel_1(
     X,
     Mid_sum,
     Mid_sum2,
+    Mid_direct,
     M,
     BLOCK_SIZE: tl.constexpr,
     num_stages: tl.constexpr = 1,
@@ -92,26 +109,34 @@ def var_mean_global_kernel_1(
     pid = tl.program_id(0)
     num_prog = tl.num_programs(0)
     num_tile = (M + BLOCK_SIZE - 1) // BLOCK_SIZE
+    origin = variance_shift(tl.load(X).to(tl.float32))
     for tile_id in tl.range(pid, num_tile, num_prog, num_stages=num_stages):
         offset = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offset < M
         x = tl.load(X + offset, mask=mask, other=0.0).to(tl.float32)
-        sum_val = tl.sum(x, axis=0)
-        sum2_val = tl.sum(x * x, axis=0)
-        tl.store(Mid_sum + tile_id, sum_val)
-        tl.store(Mid_sum2 + tile_id, sum2_val)
+        count = tl.minimum(BLOCK_SIZE, M - tile_id * BLOCK_SIZE)
+        centered = tl.where(mask, x - origin, 0.0)
+        offset_mean = tl.sum(centered, axis=0) / count
+        delta = centered - offset_mean
+        m2 = tl.sum(tl.where(mask, delta * delta, 0.0), axis=0)
+        tl.store(Mid_sum + tile_id, offset_mean)
+        tl.store(Mid_sum2 + tile_id, m2)
+        tl.store(Mid_direct + tile_id, tl.sum(x, axis=0) / count)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["correction"])
 def var_mean_global_kernel_2(
+    X,
     Mid_sum,
     Mid_sum2,
+    Mid_direct,
     Var,
     Mean,
     N,
     correction,
     MID_SIZE,
+    BLOCK_SIZE: tl.constexpr,
     BLOCK_MID: tl.constexpr,
 ):
     offset = tl.arange(0, BLOCK_MID)
@@ -119,12 +144,19 @@ def var_mean_global_kernel_2(
     partial_sum = tl.load(Mid_sum + offset, mask=mask, other=0.0).to(tl.float32)
     partial_sum2 = tl.load(Mid_sum2 + offset, mask=mask, other=0.0).to(tl.float32)
 
-    total_sum = tl.sum(partial_sum)
-    total_sum2 = tl.sum(partial_sum2)
-
-    mean = total_sum / N
-    var = (total_sum2 - total_sum * total_sum / N) / (N - correction)
-    var = tl.maximum(var, 0.0)
+    count = tl.where(
+        mask, tl.minimum(BLOCK_SIZE, N - offset.to(tl.int64) * BLOCK_SIZE), 0
+    ).to(tl.float32)
+    offset_mean, _, m2 = tl.reduce(
+        (partial_sum, count, partial_sum2), axis=0, combine_fn=welford_combine
+    )
+    direct = tl.load(Mid_direct + offset, mask=mask, other=0.0).to(tl.float32)
+    mean = variance_mean_from_shift(
+        variance_shift(tl.load(X).to(tl.float32)),
+        offset_mean,
+        tl.sum(direct * (count / N)),
+    )
+    var = m2 / tl.maximum(N - correction, 0.0)
 
     tl.store(Mean, mean)
     tl.store(Var, var)
@@ -154,11 +186,16 @@ def _dim_path_geometry(reduction_len):
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 VAR_MEAN")
+    check_variance_dtype(x.dtype, "var_mean")
+    if x.numel() == 0 or x.dtype == torch.float64:
+        from flag_gems.ops.var_mean import _var_mean_forward
+
+        return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
     if correction is None:
         correction = 1.0
 
-    if dim is None or len(dim) == x.ndim:
-        dim = list(range(x.ndim))
+    dim = normalize_dims(x, dim)
+    if len(dim) == x.ndim:
         shape = [1] * x.ndim
         N = x.numel()
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
@@ -180,6 +217,8 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
 
         mid_sum = torch.empty([mid_size], dtype=torch.float32, device=x.device)
         mid_sum2 = torch.empty([mid_size], dtype=torch.float32, device=x.device)
+        mid_direct = torch.empty_like(mid_sum2)
+        x = x.contiguous()
 
         grid_size = min(mid_size, 8)
 
@@ -188,25 +227,28 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
                 x,
                 mid_sum,
                 mid_sum2,
+                mid_direct,
                 N,
                 BLOCK_SIZE=block_size,
                 num_stages=num_stages,
                 num_warps=1,
             )
             var_mean_global_kernel_2[(1, 1, 1)](
+                x,
                 mid_sum,
                 mid_sum2,
+                mid_direct,
                 var,
                 mean,
                 N,
                 correction,
                 mid_size,
+                BLOCK_SIZE=block_size,
                 BLOCK_MID=block_mid,
                 num_warps=1,
             )
     else:
         shape = list(x.shape)
-        dim = [d % x.ndim for d in dim]
         x = dim_compress(x, dim)
         N = 1
         for i in dim:
@@ -258,12 +300,15 @@ def _bwd_tile(n):
 
 
 @triton.jit
-def _vm_bwd_coefficients(gv, gm, N, correction: tl.constexpr, ACC64: tl.constexpr):
+def _vm_bwd_coefficients(
+    gv, gm, N, correction: tl.constexpr, ACC64: tl.constexpr, EMPTY_DIMS: tl.constexpr
+):
     dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
     gv = gv.to(dtype)
     gm = gm.to(dtype)
     n = tl.full((), N, dtype)
-    dof = n - tl.full((), correction, dtype)
+    extent = tl.full((), 1, dtype) if EMPTY_DIMS else n
+    dof = extent - tl.full((), correction, dtype)
     return gv, (2.0 * gv) / dof, gm / n
 
 
@@ -281,6 +326,7 @@ def _vm_bwd_row_kernel(
     I64: tl.constexpr,
     ACC64: tl.constexpr,
     DEGEN: tl.constexpr,
+    EMPTY_DIMS: tl.constexpr,
 ):
     # Grid is clamped to 65535, so each program strides over rows.
     pid = tl.program_id(0)
@@ -293,38 +339,70 @@ def _vm_bwd_row_kernel(
             base = row * N
 
         gv, a, c0 = _vm_bwd_coefficients(
-            tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, correction, ACC64
+            tl.load(gv_ptr + row),
+            tl.load(gm_ptr + row),
+            N,
+            correction,
+            ACC64,
+            EMPTY_DIMS,
         )
 
+        # Keep the mean in coordinates relative to a safe row origin.
+        # Reconstructing the rounded absolute FP32 mean loses the residual
+        # that the variance gradient needs for a large common offset.
+        raw_origin = tl.load(x_ptr + base)
+        origin = raw_origin.to(tl.float64) if ACC64 else raw_origin.to(tl.float32)
+        if DEGEN:
+            # Preserve ATen's existing nonpositive-dof equality convention.
+            origin = tl.full((), 0.0, tl.float64 if ACC64 else tl.float32)
+        else:
+            origin = variance_shift(origin)
         if EXACT:
             cols = tl.arange(0, BLOCK_K)
             raw = tl.load(x_ptr + base + cols)
-            x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-            mean = tl.sum(x, 0) / N
+            raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            x = raw_x - origin
+            offset_mean = tl.sum(x, 0) / N
+            if not DEGEN:
+                origin, offset_mean = variance_center_coordinates(
+                    origin, offset_mean, tl.sum(raw_x, 0) / N
+                )
+                x = raw_x - origin
             if DEGEN:
-                res = gv * tl.where(x == mean, float("nan"), float("inf"))
+                res = gv * tl.where(x == offset_mean, float("nan"), float("inf"))
             else:
-                res = a * (x - mean) + c0
+                res = a * (x - offset_mean) + c0
             tl.store(out_ptr + base + cols, res.to(et))
         else:
             if ACC64:
                 acc = tl.zeros([BLOCK_K], dtype=tl.float64)
             else:
                 acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+            if not DEGEN:
+                direct_acc = tl.zeros(
+                    [BLOCK_K], dtype=tl.float64 if ACC64 else tl.float32
+                )
             for k0 in range(0, N, BLOCK_K):
                 cols = k0 + tl.arange(0, BLOCK_K)
                 raw = tl.load(x_ptr + base + cols, mask=cols < N, other=0.0)
-                acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
-            mean = tl.sum(acc, 0) / N
+                raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+                acc = acc + tl.where(cols < N, raw_x - origin, 0.0)
+                if not DEGEN:
+                    direct_acc = direct_acc + tl.where(cols < N, raw_x, 0.0)
+            offset_mean = tl.sum(acc, 0) / N
+            if not DEGEN:
+                origin, offset_mean = variance_center_coordinates(
+                    origin, offset_mean, tl.sum(direct_acc, 0) / N
+                )
             for k0 in range(0, N, BLOCK_K):
                 cols = k0 + tl.arange(0, BLOCK_K)
                 mask = cols < N
                 raw = tl.load(x_ptr + base + cols, mask=mask, other=0.0)
-                x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+                x = (raw.to(tl.float64) if ACC64 else raw.to(tl.float32)) - origin
                 if DEGEN:
-                    res = gv * tl.where(x == mean, float("nan"), float("inf"))
+                    res = gv * tl.where(x == offset_mean, float("nan"), float("inf"))
                 else:
-                    res = a * (x - mean) + c0
+                    res = a * (x - offset_mean) + c0
                 tl.store(out_ptr + base + cols, res.to(et), mask=mask)
 
 
@@ -346,13 +424,14 @@ def _vm_bwd_gen_kernel(
     RED_STRIDE: tl.constexpr,
     ACC64: tl.constexpr,
     DEGEN: tl.constexpr,
+    EMPTY_DIMS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     step = tl.num_programs(0)
     et = out_ptr.dtype.element_ty
     for j in tl.range(pid, GROUPS, step):
         gv, a, c0 = _vm_bwd_coefficients(
-            tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, correction, ACC64
+            tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, correction, ACC64, EMPTY_DIMS
         )
 
         # Reversed so the row-major decode matches grad_var's group ordering.
@@ -364,10 +443,22 @@ def _vm_bwd_gen_kernel(
             base = base + (rem % s).to(tl.int64) * st
             rem = rem // s
 
+        # Keep the mean in coordinates relative to a safe row origin.
+        # Reconstructing the rounded absolute FP32 mean loses the residual
+        # that the variance gradient needs for a large common offset.
+        raw_origin = tl.load(x_ptr + base)
+        origin = raw_origin.to(tl.float64) if ACC64 else raw_origin.to(tl.float32)
+        if DEGEN:
+            # Preserve ATen's existing nonpositive-dof equality convention.
+            origin = tl.full((), 0.0, tl.float64 if ACC64 else tl.float32)
+        else:
+            origin = variance_shift(origin)
         if ACC64:
             acc = tl.zeros([BLOCK_K], dtype=tl.float64)
         else:
             acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+        if not DEGEN:
+            direct_acc = tl.zeros([BLOCK_K], dtype=tl.float64 if ACC64 else tl.float32)
         for k0 in range(0, N, BLOCK_K):
             t = k0 + tl.arange(0, BLOCK_K)
             rt = t
@@ -378,9 +469,16 @@ def _vm_bwd_gen_kernel(
                 off = off + (rt % s).to(tl.int64) * st
                 rt = rt // s
             raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
-            acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
+            raw_x = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            acc = acc + tl.where(t < N, raw_x - origin, 0.0)
+            if not DEGEN:
+                direct_acc = direct_acc + tl.where(t < N, raw_x, 0.0)
 
-        mean = tl.sum(acc, 0) / N
+        offset_mean = tl.sum(acc, 0) / N
+        if not DEGEN:
+            origin, offset_mean = variance_center_coordinates(
+                origin, offset_mean, tl.sum(direct_acc, 0) / N
+            )
 
         for k0 in range(0, N, BLOCK_K):
             t = k0 + tl.arange(0, BLOCK_K)
@@ -393,11 +491,11 @@ def _vm_bwd_gen_kernel(
                 rt = rt // s
             m = t < N
             raw = tl.load(x_ptr + off, mask=m, other=0.0)
-            xv = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            xv = (raw.to(tl.float64) if ACC64 else raw.to(tl.float32)) - origin
             if DEGEN:
-                res = gv * tl.where(xv == mean, float("nan"), float("inf"))
+                res = gv * tl.where(xv == offset_mean, float("nan"), float("inf"))
             else:
-                res = a * (xv - mean) + c0
+                res = a * (xv - offset_mean) + c0
             tl.store(out_ptr + off, res.to(et), mask=m)
 
 
@@ -414,12 +512,8 @@ def var_mean_backward(
     ndim = x.ndim
     shape = list(x.shape)
 
-    if ndim == 0 or dim is None:
-        red = list(range(ndim))
-    elif isinstance(dim, int):
-        red = [dim % ndim]
-    else:
-        red = sorted({int(d) % ndim for d in dim})
+    empty_dims = isinstance(dim, (tuple, list)) and not dim
+    red = sorted(normalize_dims(x, dim))
     red_set = set(red)
     keep = [d for d in range(ndim) if d not in red_set]
 
@@ -435,7 +529,7 @@ def var_mean_backward(
 
     corr = 1.0 if correction is None else float(correction)
     acc64 = x.dtype == torch.float64
-    degen = dim is None and (N - corr) <= 0
+    degen = (dim is None or ndim == 0) and (N - corr) <= 0
 
     # View layouts with holes or stride 0 get dense copies so strides are valid.
     if x.stride() != out.stride():
@@ -459,6 +553,7 @@ def var_mean_backward(
             I64=bool(out.numel() >= 2**31),
             ACC64=acc64,
             DEGEN=degen,
+            EMPTY_DIMS=empty_dims,
             num_warps=4,
         )
         return out
@@ -486,6 +581,7 @@ def var_mean_backward(
         RED_STRIDE=red_stride,
         ACC64=acc64,
         DEGEN=degen,
+        EMPTY_DIMS=empty_dims,
         num_warps=4,
     )
     return out

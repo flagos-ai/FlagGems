@@ -428,8 +428,8 @@ class Benchmark:
                 latency = do_bench(
                     fn,
                     # do_bench_npu requires iterations, rather than duration
-                    # warmup=Config.warm_up,
-                    # active=Config.repetition,
+                    warmup=Config.warm_up_times,
+                    active=Config.repet_times,
                 )
             else:
                 do_bench = triton.testing.do_bench

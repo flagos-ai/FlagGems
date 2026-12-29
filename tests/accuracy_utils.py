@@ -15,6 +15,8 @@
 import importlib
 import itertools
 import random
+import re
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -563,7 +565,24 @@ def ref_div_rounding(a, b, rounding_mode):
     return ref
 
 
-def ref_fmod(a, b):
+def _reference_fmod_scalar_dtype(a, dtype):
+    # MUSA 2.9.1 and later use FP32 scalar opmath; the older singleton path
+    # also uses FP32. Other backends use the result/storage scalar type.
+    if flag_gems.vendor_name == "mthreads" and dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        import torch_musa
+
+        release = re.match(r"(\d+)\.(\d+)\.(\d+)", torch_musa.__version__)
+        if a.numel() == 1 or (
+            release and tuple(map(int, release.groups())) >= (2, 9, 1)
+        ):
+            return torch.float32
+    return dtype
+
+
+def ref_fmod(a, b, *, scalar_dtype=None):
     # Kunlunxin eager fmod is not exact on lanes whose quotient is within one
     # ulp of an integer: it returns ~0 there instead of the correct remainder
     # (~|y|), so the reference is computed in float64 on CPU there. The kernel
@@ -576,6 +595,20 @@ def ref_fmod(a, b):
     # quotient overflows fp32, where the non-vectorized path, the fp64 path and
     # the FlagGems kernel all return the correct signed remainder (fmod is an
     # exact operation, so fp32, fp64 and the device results agree).
+    cpu_ref = (
+        TO_CPU and isinstance(a, torch.Tensor) and a.dtype.is_floating_point
+    ) or flag_gems.vendor_name == "kunlunxin"
+    if (
+        (cpu_ref or scalar_dtype is not None)
+        and isinstance(a, torch.Tensor)
+        and not isinstance(b, torch.Tensor)
+    ):
+        dtype = _reference_fmod_scalar_dtype(a, scalar_dtype or a.dtype)
+        if dtype.is_floating_point:
+            # A Python scalar participates in ATen promotion *before* opmath.
+            # Preserve that rounding (e.g. -0.999 -> -1 in BF16) even if the
+            # mathematical reference is evaluated in FP64 to avoid overflow.
+            b = torch.tensor(b, dtype=dtype, device="cpu").item()
     if TO_CPU and isinstance(a, torch.Tensor) and a.dtype.is_floating_point:
         a_cpu = a.cpu().to(torch.float64)
         b_cpu = b.cpu().to(torch.float64) if isinstance(b, torch.Tensor) else b
@@ -590,6 +623,62 @@ def ref_fmod(a, b):
         # here lets the reference travel back to a device without fp64 support.
         ref = ref.to(a.dtype).to(a.device)
     return ref
+
+
+def _max_nan_reference_leaf(inp):
+    """Leaf for the NaN-propagating max/max_dim reference.
+
+    Kunlunxin: the native device max/max_dim drops NaN and the backend advertises
+    no fp64, so the reference runs on CPU in float64 (``to_reference(...,
+    upcast=True)`` would only reach float32 there). Other backends keep the
+    shared ``to_reference(..., upcast=True)`` path.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        return inp.detach().to("cpu", torch.float64).requires_grad_(True)
+    return to_reference(inp, True).requires_grad_(True)
+
+
+def ref_max_nan(inp):
+    """Reference full-reduction max for an input that may contain NaN.
+
+    Kunlunxin's native device max drops NaN while the FlagGems reduction follows
+    the NaN-propagating contract; there the reference is computed on CPU in
+    float64 and returned in the input dtype/device (or CPU under ``--ref cpu``).
+    Other backends keep the shared ``to_reference`` path.
+    """
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.max(to_reference(inp))
+    ref = torch.max(inp.detach().to("cpu", torch.float64))
+    return ref.to(inp.dtype).to("cpu" if TO_CPU else inp.device)
+
+
+def ref_max_dim_nan(inp, dim, keepdim=False):
+    """Reference ``(values, indices)`` of ``torch.max(inp, dim, keepdim)``.
+
+    Uses the same vendor-aware reference leaf as :func:`ref_max_nan`; values and
+    indices are on the leaf's dtype/device (CPU float64 on kunlunxin).
+    """
+    leaf = _max_nan_reference_leaf(inp)
+    return torch.max(leaf, dim=dim, keepdim=keepdim)
+
+
+def ref_max_backward_nan(grad_output, inp, dim=None, keepdim=False):
+    """Reference gradient of ``torch.max`` for a NaN-containing input.
+
+    Kunlunxin: computed on CPU in float64 because the backend advertises no
+    fp64, so ``to_reference(..., upcast=True)`` would only reach float32 there.
+    Other backends use the shared ``to_reference(..., upcast=True)`` path.
+    """
+    leaf = _max_nan_reference_leaf(inp)
+    if flag_gems.vendor_name == "kunlunxin":
+        grad_ref = grad_output.detach().to("cpu", torch.float64)
+    else:
+        grad_ref = to_reference(grad_output, True)
+    if dim is None:
+        ref_out = torch.max(leaf)
+    else:
+        ref_out = torch.max(leaf, dim=dim, keepdim=keepdim).values
+    return torch.autograd.grad(ref_out, leaf, grad_ref)[0]
 
 
 def ref_thnn_fused_lstm_cell(input_gates, hidden_gates, cx, input_bias, hidden_bias):
@@ -668,10 +757,72 @@ def to_cpu(res, ref):
     return res
 
 
-def gems_assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
+def attention_backward_reference(
+    Q, K, V, dOut, attn_bias, scale, is_causal, top_left_causal=True
+):
+    """Independent float64 math reference for softmax-attention backward.
+
+    Inputs use the (B, H, S, D) layout and may live on any device.  The math
+    runs in float64 on the CPU because some devices (e.g. Iluvatar BI-V150)
+    silently return zeros from a device-side fp64 cast.  GQA/MQA head groups
+    are expanded for the math and the K/V gradients are reduced back to the
+    KV head count.  Causal masking is upper-left aligned, matching the
+    attention kernels exercised by these tests.
+
+    Returns ``(out, lse, dQ, dK, dV, dBias)`` as CPU float64 tensors; ``dBias``
+    has the score shape ``(B, H, S_q, S_k)`` (None when no bias is given).
+    """
+    q = Q.detach().cpu().double()
+    k = K.detach().cpu().double()
+    v = V.detach().cpu().double()
+    do = dOut.detach().cpu().double()
+    bias = None if attn_bias is None else attn_bias.detach().cpu().double()
+
+    hq, hk = q.shape[1], k.shape[1]
+    group = hq // hk
+    if group > 1:
+        k = k.repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
+
+    sq, sk = q.shape[2], k.shape[2]
+    scores = torch.matmul(q, k.transpose(-1, -2)) * scale
+    if bias is not None:
+        scores = scores + bias
+    if is_causal:
+        # Upper-left alignment by default (flash); cuDNN/xformers-style
+        # attention uses bottom-right alignment for q_len != kv_len.
+        q_idx = torch.arange(sq)[:, None]
+        k_idx = torch.arange(sk)[None, :]
+        offset = 0 if top_left_causal else sk - sq
+        scores = scores.masked_fill(k_idx > q_idx + offset, float("-inf"))
+
+    p = torch.softmax(scores, dim=-1)
+    lse = torch.logsumexp(scores, dim=-1)
+    out = torch.matmul(p, v)
+    dv = torch.matmul(p.transpose(-1, -2), do)
+    dp = torch.matmul(do, v.transpose(-1, -2))
+    ds = p * (dp - (dp * p).sum(-1, keepdim=True))
+    dq = torch.matmul(ds, k) * scale
+    dk = torch.matmul(ds.transpose(-1, -2), q) * scale
+    if group > 1:
+        batch = dk.shape[0]
+        dk = dk.view(batch, hk, group, *dk.shape[2:]).sum(2)
+        dv = dv.view(batch, hk, group, *dv.shape[2:]).sum(2)
+    return out, lse, dq, dk, dv, ds
+
+
+def gems_assert_close(
+    res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4, *, rtol=None
+):
     res = to_cpu(res, ref)
     flag_gems.testing.assert_close(
-        res, ref, dtype, equal_nan=equal_nan, reduce_dim=reduce_dim, atol=atol
+        res,
+        ref,
+        dtype,
+        equal_nan=equal_nan,
+        reduce_dim=reduce_dim,
+        atol=atol,
+        rtol=rtol,
     )
 
 
@@ -761,3 +912,15 @@ def gems_log_logger(fn):
     packages are imported under their short name.
     """
     return fn.__module__
+
+
+@contextmanager
+def scoped_reduction_registration(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
