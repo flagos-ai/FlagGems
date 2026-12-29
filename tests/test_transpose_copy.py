@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import math
+import sys
+from unittest import mock
 
 import pytest
 import torch
@@ -350,3 +352,28 @@ def test_accuracy_transpose_copy_float8(shape, dim0, dim1, non_contiguous, dtype
     result = flag_gems.transpose_copy(input, dim0, dim1)
 
     _assert_copy_layout(result.view(torch.uint8), reference.view(torch.uint8), input)
+
+
+@pytest.mark.transpose_copy
+def test_accuracy_transpose_copy_chunked_launch(monkeypatch):
+    """A copy above the per-launch word cap must split into several launches.
+
+    A leading dimension of 1 cannot shrink the work, so splitting on such a
+    dimension keeps re-launching the same word count instead of making
+    progress.
+    """
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("the chunked gather launch is a kunlunxin-only code path")
+    module = sys.modules[flag_gems.transpose_copy.__module__]
+    input = _make_input((1, 2, 60), torch.int8, "cpu").to(flag_gems.device)
+    reference = torch.ops.aten.transpose_copy.int(utils.to_reference(input), 1, 2)
+    monkeypatch.setattr(module, "_MAX_WORDS_PER_LAUNCH", 100)
+
+    kernel = module._gather_copy_kernel
+    with mock.patch.object(module, "_gather_copy_kernel") as counted:
+        counted.__getitem__.side_effect = lambda grid: kernel[grid]
+        result = flag_gems.transpose_copy(input, 1, 2)
+
+    _assert_copy_layout(result, reference, input)
+    # 120 words over a 100-word cap: more than one launch.
+    assert counted.__getitem__.call_count > 1

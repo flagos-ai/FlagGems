@@ -77,7 +77,7 @@ _BLOCK_LADDER = (
     (1 << 10, 4096),
 )
 _BLOCK_MIN = 1024
-# The gather kernel addresses in int32; stay clear of the sign bit.
+# The gather kernel addresses one launch in int32; stay clear of the sign bit.
 _MAX_WORDS_PER_LAUNCH = (1 << 31) - 1
 
 _WORD_DTYPE = {8: torch.int8, 16: torch.int16, 32: torch.int32}
@@ -90,20 +90,26 @@ def _gather_copy_kernel(
     SHAPE: tl.constexpr,
     STRIDES: tl.constexpr,
     N_WORDS: tl.constexpr,
+    START: tl.constexpr,
     WORDS: tl.constexpr,
     SIGN_MASK: tl.constexpr,
     CONJ: tl.constexpr,
     NEG: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Gather ``N_WORDS`` integer words from a strided view into a flat buffer.
+    """Gather ``N_WORDS`` words starting at flat word ``START``.
 
     ``dst`` is contiguous, so the flat word offset *is* the destination offset.
     The digit decomposition peels the innermost dimension first (original dim
     order); reversing that order silently swaps digits on this backend.
+    ``START`` windows the flat word range so an oversized copy can be split
+    without touching the layout; a nonzero window base widens the offsets to
+    int64 so ``START + N_WORDS`` still fits.
     """
     pid = tl.program_id(0)
     offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    if START != 0:
+        offsets = offsets.to(tl.int64) + START
     word = offsets % WORDS
     index = (offsets // WORDS).to(tl.int64)
     source = index * 0
@@ -115,7 +121,7 @@ def _gather_copy_kernel(
     if N_WORDS % BLOCK == 0:
         values = tl.load(src + source)
     else:
-        mask = offsets < N_WORDS
+        mask = offsets < START + N_WORDS
         values = tl.load(src + source, mask=mask, other=0)
     if SIGN_MASK != 0:
         # The sign bit of each IEEE component: the real part lives in word
@@ -125,7 +131,7 @@ def _gather_copy_kernel(
     if N_WORDS % BLOCK == 0:
         tl.store(dst + offsets, values)
     else:
-        tl.store(dst + offsets, values, mask=offsets < N_WORDS)
+        tl.store(dst + offsets, values, mask=offsets < START + N_WORDS)
 
 
 def _pick_block(n_words: int) -> int:
@@ -186,36 +192,39 @@ def _gather_copy(src: torch.Tensor, out: torch.Tensor) -> None:
     conj = src.is_conj()
     neg = _is_neg_view(src)
     shape = tuple(src.shape)
+    n_words = out.numel() * words
+    if n_words == 0:
+        # An empty dimension makes the copy a no-op.
+        return
     # Element strides; the kernel scales them by WORDS when it builds the flat
     # word offset, so they must not be pre-scaled here.
     strides = tuple(src.stride())
     # A zero-stride (expanded) dim contributes the same coordinate twice; keep
     # it, the decomposition handles stride 0 natively.
-    n_words = out.numel() * words
-    if n_words > _MAX_WORDS_PER_LAUNCH and src.ndim > 0:
-        # Split on the outermost dimension so every launch stays in int32.
-        chunk = max(1, _MAX_WORDS_PER_LAUNCH // max(1, n_words // src.shape[0]))
-        for start in range(0, src.shape[0], chunk):
-            stop = min(start + chunk, src.shape[0])
-            _gather_copy(src[start:stop], out[start:stop])
-        return
     block = _pick_block(n_words)
     src_words = StridedBuffer(src, shape=(n_words,), strides=(1,), dtype=word_dtype)
     dst_words = StridedBuffer(out, shape=(n_words,), strides=(1,), dtype=word_dtype)
-    if shape and any(size == 0 for size in shape):
-        return
-    _gather_copy_kernel[(triton.cdiv(n_words, block),)](
-        src_words,
-        dst_words,
-        shape,
-        strides,
-        n_words,
-        words,
-        sign_mask,
-        conj,
-        neg,
-        block,
-    )
+    # Split the *flat word range* so every launch stays in int32.  Splitting on
+    # a dimension instead cannot make progress when a single index of that
+    # dimension already exceeds the cap (a leading dimension of 1, or an
+    # ``expand``ed zero stride), so the window slides over the flat view: every
+    # chunk is non-empty and strictly smaller than the remaining work, which
+    # makes termination independent of the layout.
+    for start in range(0, n_words, _MAX_WORDS_PER_LAUNCH):
+        count = min(_MAX_WORDS_PER_LAUNCH, n_words - start)
+        _gather_copy_kernel[(triton.cdiv(count, block),)](
+            src_words,
+            dst_words,
+            shape,
+            strides,
+            count,
+            start,
+            words,
+            sign_mask,
+            conj,
+            neg,
+            block,
+        )
 
 
 class _RawPtr:
