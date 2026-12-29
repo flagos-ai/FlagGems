@@ -1448,4 +1448,7 @@ else:
 # shared Ascend default (512); heavy kernels keep the conservative default.
 from ._wide_pointwise import apply as _apply_wide_pointwise  # noqa: E402
 
-_apply_wide_pointwise()
+# Simulated registry imports may expose placeholders for imported symbols;
+# only invoke the widening hook when a real callable was loaded.
+if callable(_apply_wide_pointwise):
+    _apply_wide_pointwise()
