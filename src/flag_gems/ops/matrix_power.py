@@ -154,8 +154,20 @@ def _matrix_power(A, n):
             .expand(batch, M, M)
             .contiguous()
         )
-        lu, pivots = torch.linalg.lu_factor(A)
-        A = torch.linalg.lu_solve(lu, pivots, eye).contiguous()
+        try:
+            lu, pivots = torch.linalg.lu_factor(A)
+            A = torch.linalg.lu_solve(lu, pivots, eye).contiguous()
+        except RuntimeError as exc:
+            # ATen may report the zero pivot before returning an ``info``
+            # tensor. Normalize the singular-inverse error used by
+            # matrix_power_out across backend implementations.
+            message = str(exc).lower()
+            if "zero" not in message and "singular" not in message:
+                raise
+            raise RuntimeError(
+                "linalg.inv: The diagonal element is zero, the inversion could "
+                "not be completed because the input matrix is singular."
+            ) from exc
         n = -n
 
     if n == 1:
