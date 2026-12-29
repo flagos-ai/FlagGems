@@ -67,6 +67,52 @@ def test_scaled_dot_product_attention_math_for_mps(
 
 
 @pytest.mark.scaled_dot_product_attention_math_for_mps
+@pytest.mark.parametrize("q_len,kv_len", [(17, 31), (31, 17)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_scaled_dot_product_attention_math_for_mps_rectangular_causal(
+    q_len, kv_len, dtype
+):
+    """Rectangular causal attention must use the top-left mask alignment.
+
+    Regression: the causal diagonal used to be offset by ``kv_len - q_len``,
+    which only matches PyTorch for square inputs. The V below is
+    non-constant, so a misaligned mask changes the output itself, not
+    just the returned weights.
+    """
+    device = flag_gems.device
+    batch, num_head, head_dim = 1, 2, 64
+    q = torch.randn(
+        batch, num_head, q_len, head_dim, dtype=dtype, device=device
+    ).uniform_(-0.1, 0.1)
+    k = torch.randn(
+        batch, num_head, kv_len, head_dim, dtype=dtype, device=device
+    ).uniform_(-0.1, 0.1)
+    v = torch.randn(
+        batch, num_head, kv_len, head_dim, dtype=dtype, device=device
+    ).uniform_(-0.1, 0.1)
+
+    # Top-left causal reference: query row i attends to keys j <= i,
+    # however q_len and kv_len differ.
+    scale = 1.0 / (head_dim**0.5)
+    scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * scale
+    mask = torch.ones(q_len, kv_len, dtype=torch.bool, device=device).tril()
+    scores = scores.masked_fill(~mask, float("-inf"))
+    ref_weights = torch.softmax(scores, dim=-1)
+    ref_output = torch.matmul(ref_weights, v.float())
+    ref_output = utils.to_reference(ref_output.to(dtype))
+    ref_weights = utils.to_reference(ref_weights.to(dtype))
+
+    output, attn_weights = flag_gems._scaled_dot_product_attention_math_for_mps(
+        q, k, v, is_causal=True
+    )
+
+    # output and attn_weights both reduce over the key dimension, so
+    # scale atol by kv_len.
+    gems_assert_close(output, ref_output, dtype, reduce_dim=kv_len)
+    gems_assert_close(attn_weights, ref_weights, dtype, reduce_dim=kv_len)
+
+
+@pytest.mark.scaled_dot_product_attention_math_for_mps
 @pytest.mark.parametrize("seq_len", [16, 32, 70])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("is_causal", [False, True])
