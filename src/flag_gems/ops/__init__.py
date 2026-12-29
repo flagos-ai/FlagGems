@@ -337,7 +337,9 @@ from flag_gems.ops._nested_from_padded import (
 from flag_gems.ops._nested_from_padded_and_nested_example import (
     _nested_from_padded_and_nested_example,
 )
-from flag_gems.ops._nested_from_padded_tensor import _nested_from_padded_tensor
+from flag_gems.ops._nested_from_padded_tensor import (
+    _nested_from_padded_tensor,
+)
 from flag_gems.ops._nested_from_padded_tensor import (
     _nested_from_padded_tensor_backward as nested_from_padded_tensor_backward,
 )
