@@ -64,6 +64,17 @@ def test_softmax_wide_inner_row(n, dtype, neg_inf):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.softmax
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin TLE tail")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_softmax_partial_row_tile(dtype):
+    # Issue #10817: only 17 rows remain in the final 128-row tile.
+    inp = torch.randn((2449, 256), device=flag_gems.device, dtype=dtype)
+    ref = torch.softmax(inp.cpu().float(), dim=-1)
+    result = flag_gems.softmax(inp, -1)
+    utils.gems_assert_close(result.cpu(), ref, dtype)
+
+
 # Issue 2852: This fails at (1, 2) (200, 40999, 3)
 @pytest.mark.softmax
 @pytest.mark.parametrize("shape", SHAPES)

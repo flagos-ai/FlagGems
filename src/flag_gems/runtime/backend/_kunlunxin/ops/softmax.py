@@ -388,6 +388,15 @@ def _tle_softmax(out, inp, M, N):
             )
     else:
         with torch_device_fn.device(inp.device):
+            # A partial row tile can issue a zero-length DMA on KL3 (#10817).
+            # Keep full tiles on TLE and use ordinary loads for only the tail.
+            tail = M % xblock
+            if N == _TLE_MED_ROWS_MAX_N and tail:
+                softmax_kernel_multirow[(tail,)](
+                    c[-tail:], a[-tail:], tail, N=N, TILE_M=1, num_warps=4
+                )
+                a, c = a[:-tail], c[:-tail]
+                row_blocks -= 1
             _tle_softmax_fused_kernel[(row_blocks,)](
                 TensorDescriptor.from_tensor(a, block_shape=[xblock, yblock]),
                 TensorDescriptor.from_tensor(c, block_shape=[xblock, yblock]),
@@ -1450,9 +1459,7 @@ def softmax(self, dim, half_to_float=False):
     with torch_device_fn.device(self.device):
         if K > 1:
             inp_view = self.view(M, N, K).transpose(1, 2)
-            inp_reshaped = torch.empty((M * K, N), dtype=self.dtype, device=self.device)
-            if not tle_copy(inp_view, inp_reshaped):
-                torch.ops.aten._copy_from(inp_view, inp_reshaped, False)
+            inp_reshaped = _native_contiguous(inp_view).view(M * K, N)
             out_reshaped = torch.empty((M * K, N), dtype=dtype, device=self.device)
 
             _softmax_forward_launch(out_reshaped, inp_reshaped, M * K, N)
