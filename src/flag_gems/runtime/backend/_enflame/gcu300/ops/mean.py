@@ -52,12 +52,32 @@ def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_MID: tl.constexpr):
     tl.store(out, sum_val)
 
 
+def _mean_dtype(inp, dtype):
+    if dtype is None:
+        dtype = inp.dtype
+        if not (dtype.is_floating_point or dtype.is_complex):
+            raise RuntimeError(
+                "mean(): could not infer output dtype. Input dtype must be either "
+                f"a floating point or complex dtype. Got: {dtype}"
+            )
+    elif not (dtype.is_floating_point or dtype.is_complex):
+        raise RuntimeError(
+            "mean(): could not infer output dtype. Optional dtype must be either "
+            f"a floating point or complex dtype. Got: {dtype}"
+        )
+    return dtype
+
+
 def mean(inp, *, dtype=None):
+    logger.debug("GEMS_ENFLAME_GCU300 MEAN")
+    dtype = _mean_dtype(inp, dtype)
     if not inp.is_contiguous():
         inp = inp.contiguous()
     M = inp.numel()
-    if dtype is None:
-        dtype = inp.dtype
+    if M == 0:
+        out = torch.empty([], dtype=dtype, device=inp.device)
+        out.fill_(float("nan"))
+        return out
 
     block_size = 32 * 64
     if M < 24 * 16 * 1024:
@@ -226,6 +246,7 @@ def mean_kernel_dim_mid(
 
 
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
+    logger.debug("GEMS_ENFLAME_GCU300 MEAN_DIM")
     if not x.is_contiguous():
         x = x.contiguous()
     return_dtype = x.dtype
@@ -233,6 +254,14 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
         x.dtype = torch.int32
     if dtype is None:
         dtype = x.dtype
+    else:
+        # An explicit dtype (e.g. fp16 input, dtype=float32) is the result
+        # dtype; don't cast back to the input dtype.
+        return_dtype = dtype
+    if isinstance(dim, int):
+        # `torch.mean(x, dim=1)` passes a bare int; everything below indexes and
+        # iterates `dim`, so normalise it once here.
+        dim = (dim,)
     if dim is None:
         out = mean(x, dtype=dtype)
         if not keepdim:
@@ -254,6 +283,23 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
             return inp.to(return_dtype)
         shape[mean_dim] = 1
         out = torch.empty(shape, dtype=dtype, device=x.device)
+        # Empty reductions: no output elements -> empty result; reduced extent
+        # of zero -> the mean is NaN, matching aten. Guard before any
+        # `numel() // reduction_extent` so a zero-size input cannot divide by
+        # zero.
+        out_numel = 1
+        for i, s in enumerate(x.shape):
+            if i != mean_dim:
+                out_numel *= s
+        if out_numel == 0:
+            if not keepdim:
+                out = out.squeeze(dim)
+            return out.to(return_dtype)
+        if x.shape[mean_dim] == 0:
+            out.fill_(float("nan"))
+            if not keepdim:
+                out = out.squeeze(dim)
+            return out.to(return_dtype)
         if mean_dim == 0:
             M = inp.shape[0]
             N = inp.numel() // M
@@ -298,6 +344,22 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
         for i in dim:
             N *= shape[i]
             shape[i] = 1
+        # Same empty-reduction guards as the single-dim path: an empty output
+        # (some kept dim is zero) returns empty; a zero reduced extent fills
+        # NaN. Both must run before `x.numel() // N`.
+        out = torch.empty(shape, dtype=dtype, device=x.device)
+        out_numel = 1
+        for s in shape:
+            out_numel *= s
+        if out_numel == 0:
+            if not keepdim:
+                out = out.squeeze(dim)
+            return out.to(return_dtype)
+        if N == 0:
+            out.fill_(float("nan"))
+            if not keepdim:
+                out = out.squeeze(dim)
+            return out.to(return_dtype)
         M = x.numel() // N
         if M == 1:
             out = mean(x)

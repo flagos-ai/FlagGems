@@ -14,6 +14,7 @@
 
 name: unit-test
 permissions:
+  actions: read
   contents: read
 
 on:
@@ -21,7 +22,6 @@ on:
 
   push:
     branches: [ "master" ]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
 
   pull_request:
     branches: [ "master" ]
@@ -29,34 +29,71 @@ on:
 
 jobs:
   preprocess:
+    # Runs on GitHub-hosted ubuntu-latest: this job only computes metadata via
+    # the GitHub API and git (changed files, PR labels, backend matrix), needs
+    # no self-hosted hardware, and avoids the injected-proxy environment where
+    # octokit cannot tunnel HTTPS to api.github.com. It must not wait for the
+    # triage workflow: that queues on ubuntu-latest and can take longer than any
+    # sane timeout, so gate labels are computed locally (see get-labels). Downstream
+    # jobs are unaffected — needs/runs-on are decoupled, so they still schedule
+    # onto the self-hosted runners (nvidia-a100-0, h20, cpu-runner).
     runs-on: ubuntu-latest
+    concurrency:
+      group: unit-test-${{ (github.event.pull_request && contains(github.event.pull_request.title, 'KernelGen')) && 'kg' || github.run_id }}
+      cancel-in-progress: false
     outputs:
       changed_files: ${{ steps.changed-files.outputs.all_changed_files }}
       pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
       labels: ${{ fromJSON(steps.get-labels.outputs.result) }}
-      backend_matrix: ${{ steps.build-backend-matrix.outputs.matrix }}
+      requires_triton_tests: ${{ steps.test-requirements.outputs.required }}
     steps:
       - id: changed-files
-        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
-      - id: wait-for-triage
-        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
-          workflow: .github/workflows/triage.yaml
+          script: |
+            // Space-separated list of changed paths (same format the downstream
+            // jobs already consume). No checkout needed: use the API.
+            const {owner, repo} = context.repo;
+            let files = [];
+            if (context.eventName === 'pull_request') {
+              const list = await github.paginate(github.rest.pulls.listFiles, {
+                owner, repo, pull_number: context.payload.pull_request.number, per_page: 100,
+              });
+              files = list.map(f => f.filename);
+            } else {
+              const before = context.payload.before;
+              const hasBefore = before && !/^0+$/.test(before);
+              const {data} = hasBefore
+                ? await github.rest.repos.compareCommitsWithBasehead({owner, repo, basehead: `${before}...${context.sha}`})
+                : await github.rest.repos.getCommit({owner, repo, ref: context.sha});
+              files = (data.files || []).map(f => f.filename);
+            }
+            core.setOutput('all_changed_files', files.join(' '));
+      - id: test-requirements
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
+        with:
+          script: |
+            const files = (process.env.CHANGED_FILES || '').split(/\s+/).filter(Boolean);
+            const required = files.some(file =>
+              /^(tests|benchmark|tools)\//.test(file) ||
+              /^src\/flag_gems\/(ops|utils)\//.test(file) ||
+              file === 'src/flag_gems/__init__.py' ||
+              (/^src\/flag_gems\/runtime\//.test(file) &&
+                !/^src\/flag_gems\/runtime\/backend\/_[^/]+\//.test(file))
+            );
+            core.setOutput('required', String(required));
       - id: get-pr-id
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" == "pull_request" ]; then
-            PR_ID=${{ github.event.pull_request.number }}
-          elif [ "${{ github.event_name }}" == "push" ]; then
-            PR_NUMBER=$(git log -1 --pretty=format:'%s' | grep -oE '#[0-9]+' | grep -oE '[0-9]+')
-            PR_ID=${PR_NUMBER}
-          fi
-          echo "PR_ID=${PR_ID}" >> "$GITHUB_OUTPUT"
-          # NOTE: Preserve these line for debugging's purpose
-          echo "PR_ID: ${PR_ID}"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+        run: echo "PR_ID=${PR_NUMBER:-$RUN_ID}" >> "$GITHUB_OUTPUT"
 
       - id: get-labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
         with:
           script: |
             // Determine if the event is a pull request
@@ -65,6 +102,29 @@ jobs:
               return "";
             }
 
+            // Labels the triage workflow would assign, computed locally from the
+            // base branch's labeler.yml instead of waiting for that workflow.
+            // Manually added labels (e.g. vendor labels) are read from the PR.
+            // Both files are fetched from the PR's base commit through the API,
+            // never from the PR head, so a PR cannot change its own gating.
+            const fs = require('fs');
+            const path = require('path');
+            const {owner, repo} = context.repo;
+            const baseSha = context.payload.pull_request.base.sha;
+            const dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'base-'));
+            const fetchBase = async name => {
+              const {data} = await github.rest.repos.getContent({
+                owner, repo, path: name, ref: baseSha, mediaType: {format: 'raw'},
+              });
+              const file = path.join(dir, path.basename(name));
+              fs.writeFileSync(file, data);
+              return file;
+            };
+            const {computeLabels} = require(await fetchBase('.github/scripts/compute_labels.cjs'));
+            const labelerConfig = fs.readFileSync(await fetchBase('.github/labeler.yml'), 'utf8');
+            const changed = (process.env.CHANGED_FILES || "").split(/\s+/).filter(Boolean);
+            const computed = computeLabels(labelerConfig, changed);
+
             const prNumber = context.payload.pull_request.number;
             const { data: labels } = await github.rest.issues.listLabelsOnIssue({
               owner: context.repo.owner,
@@ -72,31 +132,10 @@ jobs:
               issue_number: prNumber,
             });
 
-            console.log('Labels:', labels.map(label => label.name));
-            return JSON.stringify(labels.map(label => label.name));
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          sparse-checkout: .github/backends.json
-          sparse-checkout-cone-mode: false
-
-      - id: build-backend-matrix
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        with:
-          script: |
-            const fs = require('fs');
-            const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
-            const labels = JSON.parse(${{ steps.get-labels.outputs.result }} || '[]');
-            const filtered = backends.filter(b => b.enabled && labels.includes(b.label));
-            const matrix = {
-              backend: filtered.map(b => b.backend),
-              include: filtered.map(b => ({
-                backend: b.backend,
-                runner_label: b.runner_label,
-                gpu_check: b.gpu_check
-              }))
-            };
-            core.setOutput('matrix', JSON.stringify(matrix));
+            const names = [...new Set([...computed, ...labels.map(label => label.name)])];
+            console.log('Computed labels:', computed);
+            console.log('Labels:', names);
+            return JSON.stringify(names);
 
   build-doc:
     needs: preprocess
@@ -104,80 +143,117 @@ jobs:
       github.event.pull_request.merged == true)
     uses: ./.github/workflows/sync-docs.yaml
 
+  ascend-selection:
+    needs: preprocess
+    if: >-
+      github.event_name == 'pull_request' && (
+        contains(needs.preprocess.outputs.changed_files, 'src/flag_gems/ops/') ||
+        contains(needs.preprocess.outputs.changed_files, 'src/flag_gems/__init__.py') ||
+        contains(needs.preprocess.outputs.changed_files, 'src/flag_gems/runtime/op_registrar.py') ||
+        contains(needs.preprocess.outputs.changed_files, 'tests/test_'))
+    runs-on: ubuntu-latest
+    outputs:
+      files: ${{ steps.select.outputs.files }}
+      markers: ${{ steps.select.outputs.markers }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: select
+        env:
+          CHANGED_FILES: ${{ needs.preprocess.outputs.changed_files }}
+          ASCEND_LABELED: ${{ contains(fromJSON(needs.preprocess.outputs.labels), 'vendor/Ascend') }}
+        run: |
+          python3 -m pip install pyyaml==6.0.2
+          python3 tools/ci_checks/derive_changed_operators.py --ascend-pr \
+            --base 'HEAD^1' --changed-files "$CHANGED_FILES"
+
   cpp-op:
     needs: preprocess
     if: contains(needs.preprocess.outputs.labels, 'ops/cpp')
     uses: ./.github/workflows/cpp-op-test.yaml
 
-  python-op:
+  triton-test:
     needs: preprocess
-    if: contains(needs.preprocess.outputs.labels, 'tests')
-    concurrency:
-      group: python-op-${{ needs.preprocess.outputs.pr_id }}
-      cancel-in-progress: true
-    runs-on: jiuding
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        continue-on-error: true
-      - uses: ./.github/actions/checkout-retry
-
-      - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
-      - shell: bash
-        env:
-          CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
-        run: |
-          bash tools/test-op.sh ${{ needs.preprocess.outputs.pr_id }}
+    if: needs.preprocess.outputs.requires_triton_tests == 'true' || contains(needs.preprocess.outputs.labels, 'tests')
+    uses: ./.github/workflows/triton-test.yaml
+    with:
+      run_tag: ${{ needs.preprocess.outputs.pr_id }}
+      changed_files: ${{ needs.preprocess.outputs.changed_files }}
+      concurrency_group: triton-test-${{ needs.preprocess.outputs.pr_id }}
+      kernel_check: true
 
   examples:
     needs: preprocess
     if: contains(needs.preprocess.outputs.labels, 'examples')
-    concurrency:
-      group: examples-test-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
-    runs-on: jiuding
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        continue-on-error: true
-      - uses: ./.github/actions/checkout-retry
-
-      - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
-      - shell: bash
-        env:
-          CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
-        run: |
-          bash tools/test-examples.sh ${{ needs.preprocess.outputs.pr_id }}
+    uses: ./.github/workflows/examples-test.yaml
+    with:
+      run_tag: ${{ needs.preprocess.outputs.pr_id }}
+      changed_files: ${{ needs.preprocess.outputs.changed_files }}
+      concurrency_group: examples-test-${{ github.event.pull_request.number || github.ref }}
 
   backend-tests:
-    needs: preprocess
-    if: fromJSON(needs.preprocess.outputs.backend_matrix).backend[0] != null
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.backend_matrix) }}
-    uses: ./.github/workflows/backend-test.yaml
+    needs: [preprocess, ascend-selection]
+    if: >-
+      !cancelled() && needs.preprocess.result == 'success' &&
+      (needs.ascend-selection.result == 'success' || needs.ascend-selection.result == 'skipped') &&
+      (needs.ascend-selection.outputs.files != '' || contains(needs.preprocess.outputs.labels, 'vendor/'))
+    uses: ./.github/workflows/backend-test-matrix.yaml
     with:
-      backend: ${{ matrix.backend }}
-      runner_label: ${{ matrix.runner_label }}
-      gpu_check_script: ${{ matrix.gpu_check }}
-      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
-      pr_id: ${{ needs.preprocess.outputs.pr_id }}
-    secrets:
-      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+      targets: ${{ needs.ascend-selection.outputs.files != '' && '[{"backend":"ascend-cann900"}]' || '[]' }}
+      labels: ${{ needs.preprocess.outputs.labels || '[]' }}
+      changed_files: ${{ needs.preprocess.outputs.changed_files }}
+      ascend_changed_files: ${{ needs.ascend-selection.outputs.files }}
+      ascend_operator_markers: ${{ needs.ascend-selection.outputs.markers }}
+      run_tag: ${{ needs.preprocess.outputs.pr_id }}
 
-  # TODO(Qiming): This job doesn't require an nvidia backend, the generic
-  # test-op workflow should be fine.
   alpha-ops:
     needs: preprocess
     if: contains(needs.preprocess.outputs.labels, 'ops/alpha')
-    uses: ./.github/workflows/backend-test.yaml
+    uses: ./.github/workflows/backend-test-matrix.yaml
     with:
-      backend: nvidia-cuda133
-      runner_label: h20
-      gpu_check_script: tools/gpu_check_nvidia.sh
-      test_script: tools/test-op-experimental.sh
+      targets: '[{"backend":"nvidia-cuda133"}]'
+      test_mode: experimental
       changed_files: ${{ needs.preprocess.outputs.changed_files }}
-    secrets:
-      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+      run_tag: ${{ needs.preprocess.outputs.pr_id }}
+
+  # Gate job: aggregates the jobs above, most of which are label-gated and
+  # get skipped for PRs without the matching label. Use this job (not the
+  # individual jobs) as the required status check in branch protection
+  # rules, otherwise skipped jobs block merges forever.
+  unittest-required:
+    # cpu-runner is an already-running container; no container: image needed.
+    # Uses self-hosted runner to reduce consumption of organization's public GitHub Actions quota.
+    runs-on: cpu-runner
+    needs:
+      - preprocess
+      - ascend-selection
+      - cpp-op
+      - triton-test
+      - examples
+      - backend-tests
+      - alpha-ops
+    if: always()
+    steps:
+      - name: Install jq
+        run: |
+          if ! command -v jq &> /dev/null; then
+            apt-get update && apt-get install -y jq
+          fi
+      - name: Verify required jobs passed
+        env:
+          ASCEND_FILES: ${{ needs.ascend-selection.outputs.files }}
+          BACKEND_RESULT: ${{ needs.backend-tests.result }}
+        run: |
+          if [[ -n "$ASCEND_FILES" && "$BACKEND_RESULT" != success ]]; then
+            echo "::error::Targeted Ascend regression did not pass"
+            exit 1
+          fi
+          echo '${{ toJSON(needs) }}' | jq .
+          failed=$(echo '${{ toJSON(needs) }}' | jq -r \
+            '[.[] | select(.result != "success" and .result != "skipped")] | length')
+          if [ "$failed" != "0" ]; then
+            echo "::error::One or more required jobs failed"
+            exit 1
+          fi

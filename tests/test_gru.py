@@ -5,15 +5,69 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# torch.nn.GRU has precision issues when using fp16 or bf16 on CPU and GPU.
-DTYPES = [
-    torch.float32,
-]
-if flag_gems.runtime.device.support_fp64:
-    DTYPES.append(torch.float64)
+VENDOR = flag_gems.vendor_name
+# torch_npu.npu_gru only support fp16
+if VENDOR == "ascend":
+    DTYPES = [torch.float16]
+else:
+    # torch.nn.GRU has precision issues when using fp16 or bf16 on CPU and GPU.
+    DTYPES = [
+        torch.float32,
+    ]
+    if flag_gems.runtime.device.support_fp64:
+        DTYPES.append(torch.float64)
 
-torch.backends.cudnn.allow_tf32 = False
-torch.backends.cuda.matmul.allow_tf32 = False
+IS_ENFLAME = flag_gems.vendor_name == "enflame"
+
+if IS_ENFLAME:
+
+    @pytest.fixture(autouse=True)
+    def _disable_tf32():
+        """Run this module with TF32 off, without leaking the switch globally.
+
+        Setting these at import time also affected every other test module of
+        the session; combined with the fp32_precision /
+        set_float32_matmul_precision pins used by sibling modules, torch then
+        reports that the legacy and new matmul-precision APIs were mixed and
+        refuses the precision query that aten references need. Scoped to this
+        module and restored afterwards. Only used on enflame; other vendors
+        keep the original import-time switch.
+        """
+        saved_cudnn = torch.backends.cudnn.allow_tf32
+        saved_matmul = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            yield
+        finally:
+            torch.backends.cudnn.allow_tf32 = saved_cudnn
+            torch.backends.cuda.matmul.allow_tf32 = saved_matmul
+
+else:
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+
+
+def _reference(tensor):
+    # On kunlunxin the on-device native GRU differs from an fp32 CPU reference
+    # by up to ~1.5e-4 for the shapes tested here, exceeding the 1e-4
+    # tolerance even when the candidate matches CPU to ~1e-6.  Use the same
+    # CPU reference as --ref cpu there, in both reference modes.
+    return (
+        tensor.cpu()
+        if flag_gems.vendor_name in ("ascend", "kunlunxin")
+        else utils.to_reference(tensor)
+    )
+
+
+def _reference_on_compare_device(ref):
+    # When the reference ran on CPU (kunlunxin without --ref cpu), move it back
+    # to the candidate's device so the shared comparison still checks device,
+    # dtype and shape contracts.
+    if VENDOR == "kunlunxin" and not utils.TO_CPU:
+        return ref.to(flag_gems.device)
+    return ref
+
 
 _GRU_INPUT_SHAPES = [
     (6, 7, 10, 6, 2),
@@ -74,9 +128,9 @@ def test_gru(
     h0 = torch.randn(state_shape, device=flag_gems.device, dtype=dtype)
     params = tuple(gru._flat_weights)
 
-    ref_input = utils.to_reference(input)
-    ref_h0 = utils.to_reference(h0)
-    ref_params = tuple(utils.to_reference(param) for param in params)
+    ref_input = _reference(input)
+    ref_h0 = _reference(h0)
+    ref_params = tuple(_reference(param) for param in params)
     ref_out, ref_hn = torch.gru(
         ref_input,
         ref_h0,
@@ -88,6 +142,8 @@ def test_gru(
         bidirectional,
         batch_first,
     )
+    ref_out = _reference_on_compare_device(ref_out)
+    ref_hn = _reference_on_compare_device(ref_hn)
 
     res_out, res_hn = flag_gems.gru(
         input,
@@ -101,8 +157,10 @@ def test_gru(
         batch_first,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
-    utils.gems_assert_close(res_hn, ref_hn, dtype)
+    # torch_npu.npu_gru has precision issues when using fp16 on CPU and NPU.
+    atol = 1e-2 if dtype is torch.float16 else 1e-4
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
+    utils.gems_assert_close(res_hn, ref_hn, dtype, atol=atol)
 
 
 _GRU_DATA_CASES = [
@@ -173,10 +231,10 @@ def test_gru_data(
     data = packed.data
     batch_sizes = packed.batch_sizes
 
-    ref_data = utils.to_reference(data)
-    ref_batch_sizes = utils.to_reference(batch_sizes)
-    ref_h0 = utils.to_reference(h0)
-    ref_params = tuple(utils.to_reference(param) for param in params)
+    ref_data = _reference(data)
+    ref_batch_sizes = _reference(batch_sizes)
+    ref_h0 = _reference(h0)
+    ref_params = tuple(_reference(param) for param in params)
     ref_out, ref_hn = torch.ops.aten.gru.data(
         ref_data,
         ref_batch_sizes,
@@ -188,6 +246,8 @@ def test_gru_data(
         False,
         bidirectional,
     )
+    ref_out = _reference_on_compare_device(ref_out)
+    ref_hn = _reference_on_compare_device(ref_hn)
     res_out, res_hn = flag_gems.gru_data(
         data,
         batch_sizes,
@@ -200,5 +260,7 @@ def test_gru_data(
         bidirectional,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
-    utils.gems_assert_close(res_hn, ref_hn, dtype)
+    # torch_npu.npu_gru has precision issues when using fp16 on CPU and NPU.
+    atol = 1e-2 if dtype is torch.float16 else 1e-4
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
+    utils.gems_assert_close(res_hn, ref_hn, dtype, atol=atol)

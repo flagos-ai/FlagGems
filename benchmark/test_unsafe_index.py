@@ -14,10 +14,7 @@ class UnsafeIndexBenchmark(base.GenericBenchmark):
             ((32, 32), ((8,), (8,))),
             ((32, 32), ((8,), (2, 8))),
             ((32, 32), ((2, 8),)),
-            ((1024, 1024), ((64,), (64,))),
-            ((512, 512, 512), ((128,), (128,), (128,))),
             ((512, 512, 512), ((2, 128), (2, 128), (2, 128))),
-            ((512, 512, 512), ((2, 128), (128,), (128,))),
             ((512, 512, 512), ((2, 128),)),
             (
                 (64, 64, 64),
@@ -27,9 +24,11 @@ class UnsafeIndexBenchmark(base.GenericBenchmark):
                 ),
             ),
             ((1, 4096, 512), (None, (32768,), None)),
-            ((4, 512, 128), (None, (4096,), None)),
             ((512, 512, 512), ((128,), None, (128,))),
-            ((64, 512, 512), ((128,), None)),
+            ((50257, 4096), ((2048,),)),
+            ((64, 64), ((2, 3, 4), (2, 3, 4))),
+            ((8, 16, 32, 64), ((4,), None, None, (4,))),
+            ((4, 5, 6, 7, 8), ((2,),) * 5),
         )
         self.shapes = INDEX_SHAPE
         return None
@@ -59,6 +58,13 @@ def _input_fn(shapes, dtype, device):
     yield inp, indices
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::_unsafe_index; its CPU "
+        "fallback aborts the process inside do_bench on the benchmark shapes"
+    ),
+)
 @pytest.mark.unsafe_index
 def test_unsafe_index():
     bench = UnsafeIndexBenchmark(

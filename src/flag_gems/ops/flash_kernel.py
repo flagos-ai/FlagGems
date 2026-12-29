@@ -274,7 +274,7 @@ def keep(cfg, must_keep=None):
     w = cfg.num_warps
 
     # we always keep configurations in `must_keep`
-    return (BM, BN, w) in ((128, 32, 4), (128, 128, 8)) or (
+    return (BM, BN, w) in ((128, 32, 4), (128, 128, 8), (64, 16, 4), (64, 16, 8)) or (
         must_keep and cfg in must_keep
     )
 
@@ -763,13 +763,21 @@ def flash_fwd_splitkv_kernel_heur_block_k(args):
     return triton.next_power_of_2(args["d"])
 
 
+def flash_fwd_splitkv_kernel_heur_num_warps(args):
+    # MUSA miscompiles the 128-row split-KV tile with 4 warps (rows in the
+    # masked branch lose the row max); 8 warps compute it correctly.
+    if runtime.device.vendor_name == "mthreads" and args["d"] <= 128:
+        return 8
+    return 4
+
+
 @libentry()
 @triton.heuristics(
     values={
         "BLOCK_M": block_m_splitkv_heuristic_spec_args,
         "BLOCK_N": block_n_splitkv_heuristic_spec_args,
         "BLOCK_K": flash_fwd_splitkv_kernel_heur_block_k,
-        "num_warps": lambda args: 4,
+        "num_warps": flash_fwd_splitkv_kernel_heur_num_warps,
         "num_stages": lambda args: 3,
         "PRE_LOAD_V": lambda args: True,
         "IS_EVEN_MN": is_even_mn_spec_args,
@@ -1124,12 +1132,13 @@ def flash_fwd_splitkv_combine_kernel(
     BLOCK_K: tl.constexpr,
     q_total,
     MAX_N_SPLITS: tl.constexpr,
+    num_heads: tl.constexpr,
+    seqlen_q: tl.constexpr,
 ):
     pid = tl.program_id(0)
     lse_splits_ptr += pid * BLOCK_M
     lse_ptr += pid * BLOCK_M
     out_splits_ptr += pid * BLOCK_M * head_size
-    out_ptr += pid * BLOCK_M * head_size
 
     # Subtracting maximum from each of the split lse's for better numerical stability
     lse_split_offset = (
@@ -1170,8 +1179,21 @@ def flash_fwd_splitkv_combine_kernel(
     out = tl.sum(Zi_Z[:, :, None] * out_splits, 1)
     out = out.to(out_ptr.type.element_ty)
 
-    # Write back output
-    out_offset = tl.arange(0, BLOCK_M)[:, None] * out_s_stride + tl.arange(0, BLOCK_K)
+    # Write back output.
+    # The split buffers flatten [batch, head, query], but `out` is a BSHD view
+    # whose batch/head/query strides need not follow that storage order. Decode
+    # each row into batch/head/query and use the real output strides, instead
+    # of advancing the base by a contiguous row pitch.
+    row = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    batch = row // (num_heads * seqlen_q)
+    head = (row // seqlen_q) % num_heads
+    query = row % seqlen_q
+    out_offset = (
+        batch[:, None] * out_b_stride
+        + head[:, None] * out_h_stride
+        + query[:, None] * out_s_stride
+        + tl.arange(0, BLOCK_K)[None, :]
+    )
     dmask = tl.arange(0, BLOCK_K) < head_size
     tl.store(out_ptr + out_offset, out, mask=out_mask[:, None] & dmask[None, :])
 

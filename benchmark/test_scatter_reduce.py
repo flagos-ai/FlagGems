@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+import math
+
 import pytest
 import torch
 
@@ -20,176 +23,149 @@ from flag_gems.utils import shape_utils
 
 from . import base, consts
 
+skip_tsingmicro = pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
 
-class TensorSelectBenchmark(base.GenericBenchmark2DOnly):
+REDUCE_MODES = ("sum", "prod", "mean", "amax", "amin")
+LEGACY_REDUCE_MODES = ("add", "multiply")
+# None exercises the schema default by omitting the include_self keyword.
+INCLUDE_SELF_CASES = (None, False)
+
+
+def scatter_reduce_more_shapes(shapes):
+    """Keep scatter_reduce comprehensive shapes bounded and two-dimensional."""
+    if flag_gems.vendor_name == "kunlunxin":
+        return []
+
+    return [(1, 262145), (1, 524287)] + [
+        shape for shape in shapes if len(shape) == 2 and shape[0] > 16 and shape[1] > 16
+    ]
+
+
+class ScatterReduceBenchmark(base.GenericBenchmark2DOnly):
+    def get_latency(self, op, *args, **kwargs):
+        measure = super().get_latency
+        if (
+            flag_gems.vendor_name != "ascend"
+            or base.Config.mode != consts.BenchMode.KERNEL
+        ):
+            return measure(op, *args, **kwargs)
+        try:
+            latency = measure(op, *args, **kwargs)
+            # FlagTree can count CANN's zero-duration task-id rollover marker
+            # (PLACE_HOLDER_SQE) as an extra task and invalidate the sample.
+            if math.isinf(latency):
+                logging.getLogger(__name__).warning(
+                    "Ascend profiler returned infinite latency. Repeating the sample."
+                )
+                latency = measure(op, *args, **kwargs)
+            if not math.isfinite(latency) or latency <= 0:
+                raise RuntimeError(f"Invalid Ascend scatter kernel latency: {latency}")
+            return latency
+        except RuntimeError:
+            logging.getLogger(__name__).error(
+                "%s failed for shape=%s dtype=%s dim=%s reduce=%s include_self=%s",
+                self.op_name,
+                tuple(args[0].shape),
+                args[0].dtype,
+                args[1],
+                kwargs["reduce"],
+                kwargs.get("include_self", True),
+            )
+            raise
+
+
+class TensorSelectBenchmark(ScatterReduceBenchmark):
+    """Benchmark scatter-style ATen operators with tensor index inputs."""
+
     def set_more_metrics(self):
+        """Add effective memory bandwidth to comprehensive benchmark runs."""
         return ["gbps"]
 
     def set_more_shapes(self):
-        # Speed Up Benchmark Test, Big Shape Will Cause Timeout
-        if flag_gems.vendor_name == "kunlunxin":
-            return []
-
-        shapes = super().set_more_shapes()
-        shapes = [
-            # this filter is for scatter
-            shape
-            for shape in shapes
-            if len(shape) == 2 and shape[0] > 16 and shape[1] > 16
-        ]
-        return shapes
+        return scatter_reduce_more_shapes(super().set_more_shapes())
 
 
-def gather_input_fn(shape, dtype, device):
-    inp = torch.randn(shape, dtype=dtype, device=device)
-
-    dim = -1
-    size_dim = shape[dim]
-    index_shape = list(shape)
-    index_shape[dim] = 2 * shape[dim]
-    index = torch.randint(0, size_dim, index_shape, dtype=torch.long, device=device)
-    yield inp, dim, index
+class ScatterReduceInplaceBenchmark(ScatterReduceBenchmark):
+    def set_more_shapes(self):
+        generic_shapes = super().set_more_shapes()
+        scatter_shapes = scatter_reduce_more_shapes(generic_shapes)
+        return list(dict.fromkeys(scatter_shapes + generic_shapes))
 
 
-def scatter_input_fn_factory(reduce=None):
+def scatter_reduce_input_fn_factory(*, use_out=False, is_inplace=False, legacy=False):
+    """Yield every parameter combination in one benchmark record per dtype."""
+    reduce_modes = LEGACY_REDUCE_MODES if legacy else REDUCE_MODES
+    include_self_cases = (None,) if legacy else INCLUDE_SELF_CASES
+
     def inner(shape, dtype, device):
-        input_gen = gather_input_fn(shape, dtype, device)
-        inp, dim, index = next(input_gen)
-        src_shape = [size + 16 for size in index.shape]
-        src = torch.randn(src_shape, dtype=dtype, device=device)
+        for reduce in reduce_modes:
+            for include_self in include_self_cases:
+                inp = torch.randn(shape, dtype=dtype, device=device)
+                dim = -1
+                index = torch.randint(
+                    0, shape[dim], shape, dtype=torch.long, device=device
+                )
+                if is_inplace and reduce in ("add", "sum"):
+                    src = torch.zeros(shape, dtype=dtype, device=device)
+                elif is_inplace and reduce in ("multiply", "prod"):
+                    src = torch.ones(shape, dtype=dtype, device=device)
+                else:
+                    src = torch.randn(shape, dtype=dtype, device=device)
 
-        if reduce is None:
-            yield inp, dim, index, src
-        else:
-            yield inp, dim, index, src, {"reduce": reduce}
-
-    return inner
-
-
-def scatter_reduce_input_fn_factory(reduce="sum"):
-    def inner(shape, dtype, device):
-        inp = torch.randn(shape, dtype=dtype, device=device)
-        dim = -1
-        size_dim = shape[dim]
-        index = torch.randint(0, size_dim, shape, dtype=torch.long, device=device)
-        src = torch.randn(shape, dtype=dtype, device=device)
-        yield inp, dim, index, src, {"reduce": reduce}
-
-    return inner
-
-
-def scatter_inplace_input_fn_factory(reduce=None):
-    def inner(shape, dtype, device):
-        inp = torch.randn(shape, dtype=dtype, device=device)
-        dim = -1
-        size_dim = shape[dim]
-        index = torch.randint(0, size_dim, shape, dtype=torch.long, device=device)
-        src = torch.randn(shape, dtype=dtype, device=device)
-
-        if reduce is None:
-            yield inp, dim, index, src
-        else:
-            yield inp, dim, index, src, {"reduce": reduce}
+                kwargs = {"reduce": reduce}
+                if include_self is not None:
+                    kwargs["include_self"] = include_self
+                if use_out:
+                    kwargs["out"] = torch.empty_like(inp)
+                yield inp, dim, index, src, kwargs
 
     return inner
 
 
 def gather_scatter_gbps(bench_fn_args, latency):
-    inp, dim, index = bench_fn_args[:3]
-    data_shape = list(inp.shape)
-    data_shape[dim] = index.shape[dim]
-    data = torch.empty(data_shape, dtype=inp.dtype, device=inp.device)
-    io_amount = sum([shape_utils.size_in_bytes(item) for item in [index, data, data]])
+    """Estimate tensor traffic for aten scatter_reduce benchmark arguments."""
+    inp, _, index, src = bench_fn_args[:4]
+    io_amount = sum(shape_utils.size_in_bytes(item) for item in (inp, index, src, inp))
     return io_amount * 1e-9 / (latency * 1e-3)
 
 
 @pytest.mark.scatter_reduce
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+@skip_tsingmicro
+@pytest.mark.skip_native(
+    vendors=["ascend", "enflame"],
+    reason="Ascend lacks a native NPU baseline for the full legacy add/multiply "
+    "benchmark, and Enflame cannot time the native scatter reduction",
 )
-def test_scatter_reduce_add():
+def test_scatter_reduce_optest():
+    """Benchmark the legacy tensor-source aten::scatter.reduce overload."""
+
     bench = TensorSelectBenchmark(
         op_name="scatter_reduce",
-        torch_op=torch.scatter,
-        input_fn=scatter_input_fn_factory("add"),
-        get_gbps=gather_scatter_gbps,
-        dtypes=[torch.float16, torch.float32],
-    )
-    bench.run()
-
-
-@pytest.mark.scatter_reduce
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-def test_scatter_reduce_multiply():
-    bench = TensorSelectBenchmark(
-        op_name="scatter_reduce",
-        torch_op=torch.scatter,
-        input_fn=scatter_input_fn_factory("multiply"),
-        get_gbps=gather_scatter_gbps,
-        dtypes=[torch.float16, torch.float32],
-    )
-    bench.run()
-
-
-@pytest.mark.scatter_reduce_
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-def test_scatter_reduce_add_inplace():
-    bench = TensorSelectBenchmark(
-        op_name="scatter_reduce_",
-        torch_op=torch.Tensor.scatter_,
-        input_fn=scatter_inplace_input_fn_factory("add"),
-        get_gbps=gather_scatter_gbps,
-        dtypes=[torch.float16, torch.float32],
-        is_inplace=True,
-    )
-    bench.run()
-
-
-@pytest.mark.scatter_reduce_
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-def test_scatter_reduce_multiply_inplace():
-    bench = TensorSelectBenchmark(
-        op_name="scatter_reduce_",
-        torch_op=torch.Tensor.scatter_,
-        input_fn=scatter_inplace_input_fn_factory("multiply"),
-        get_gbps=gather_scatter_gbps,
-        dtypes=[torch.float16, torch.float32],
-        is_inplace=True,
-    )
-    bench.run()
-
-
-@pytest.mark.scatter_reduce_two
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-def test_scatter_reduce_two_sum():
-    bench = TensorSelectBenchmark(
-        op_name="scatter_reduce.two",
-        torch_op=torch.scatter_reduce,
-        input_fn=scatter_reduce_input_fn_factory("sum"),
+        torch_op=torch.ops.aten.scatter.reduce,
+        gems_op=flag_gems.scatter,
+        input_fn=scatter_reduce_input_fn_factory(legacy=True),
         get_gbps=gather_scatter_gbps,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
 
 
-@pytest.mark.scatter_reduce_two
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+@pytest.mark.scatter_reduce_
+@skip_tsingmicro
+@pytest.mark.skip_native(
+    vendors=["ascend", "enflame"],
+    reason="Ascend lacks a native NPU baseline for the full legacy add/multiply "
+    "benchmark, and Enflame cannot time the native scatter reduction",
 )
-def test_scatter_reduce_two_amax():
-    bench = TensorSelectBenchmark(
-        op_name="scatter_reduce.two",
-        torch_op=torch.scatter_reduce,
-        input_fn=scatter_reduce_input_fn_factory("amax"),
-        get_gbps=gather_scatter_gbps,
+def test_scatter_reduce_legacy_inplace():
+    bench = ScatterReduceInplaceBenchmark(
+        op_name="scatter_reduce_",
+        torch_op=torch.ops.aten.scatter_.reduce,
+        gems_op=flag_gems.scatter_,
+        input_fn=scatter_reduce_input_fn_factory(is_inplace=True, legacy=True),
         dtypes=consts.FLOAT_DTYPES,
+        is_inplace=True,
     )
     bench.run()

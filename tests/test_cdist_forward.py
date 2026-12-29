@@ -2,9 +2,10 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.cdist import _cdist_forward
 
 from . import accuracy_utils as utils
+
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 # Shapes for cdist test: (P, M), (R, M) -> (P, R)
 # Note: torch.cdist doesn't support float16 on CUDA
@@ -28,13 +29,15 @@ def test_cdist_forward(shapes, dtype):
     x1 = torch.randn(*shape1, dtype=dtype, device=flag_gems.device)
     x2 = torch.randn(*shape2, dtype=dtype, device=flag_gems.device)
 
-    ref_x1 = utils.to_reference(x1)
-    ref_x2 = utils.to_reference(x2)
+    if IS_KUNLUNXIN:
+        ref_x1 = x1.cpu()
+        ref_x2 = x2.cpu()
+    else:
+        ref_x1 = utils.to_reference(x1)
+        ref_x2 = utils.to_reference(x2)
 
     ref_out = torch.cdist(ref_x1, ref_x2, p=2.0)
-
-    with flag_gems.use_gems():
-        res_out = _cdist_forward(x1, x2, p=2.0)
+    res_out = flag_gems._cdist_forward(x1, x2, p=2.0)
 
     # cdist L2 computation accumulates error over feature dimension (M up to 128);
     # atol=0.01 is sufficient for float32 comparison

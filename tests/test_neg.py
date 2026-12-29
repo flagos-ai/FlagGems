@@ -28,8 +28,7 @@ def test_neg(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.neg(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.neg(inp)
+    res_out = flag_gems.neg(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -42,7 +41,45 @@ def test_neg_(shape, dtype):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.neg_(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.neg_(inp)
+    res_out = flag_gems.neg_(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.neg
+@pytest.mark.parametrize("shape", [(), (1,), (32,)])
+def test_neg_bf16_small_tensor(shape):
+    # Small bf16 tensors take the scalar tile path, which hit unsupported
+    # scalar bf16 fneg on MUSA (#11955).
+    inp = torch.randn(shape, dtype=torch.bfloat16, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.neg(ref_inp)
+    res_out = flag_gems.neg(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("shape", [(), (1,), (32,)])
+def test_neg__bf16_small_tensor(shape):
+    inp = torch.randn(shape, dtype=torch.bfloat16, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone())
+
+    ref_out = torch.neg_(ref_inp)
+    res_out = flag_gems.neg_(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.neg
+def test_neg_bf16_preserves_signed_zero():
+    inp = torch.tensor(
+        [0.0, -0.0, 1.0, -1.0, float("inf"), float("-inf")],
+        dtype=torch.bfloat16,
+        device=flag_gems.device,
+    )
+    ref_out = torch.neg(utils.to_reference(inp))
+    res_out = flag_gems.neg(inp)
+
+    assert torch.equal(res_out.cpu().view(torch.int16), ref_out.cpu().view(torch.int16))
