@@ -227,6 +227,27 @@ def _make_xlogy_range_input(shape, dtype, lo, hi):
     return inp
 
 
+def _xlogy_reference(x, y):
+    """Reference for fp32 tensor-tensor ``xlogy``.
+
+    Kunlunxin device ``torch.xlogy`` uses the approximate XPU log (identical to
+    Triton ``tl.log``), whose relative error reaches ~1.5e-4 near ``y == 1``.
+    The FlagGems kernel computes an accurate log matching the fp64/CPU
+    reference (and ``--ref cpu``), so compare against that fp64 reference here
+    instead of the low-precision device eager result.  Other backends and
+    dtypes keep the original on-device reference.
+    """
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and not utils.TO_CPU
+        and x.dtype == torch.float32
+        and y.dtype == torch.float32
+    ):
+        ref = torch.xlogy(x.cpu().double(), y.cpu().double())
+        return ref.to(x.dtype).to(x.device)
+    return torch.xlogy(x, y)
+
+
 def _xlogy_params_skip(dtype, val):
     """int64-range scalars overflow at::Half on GPU init, matching ATen's
     integer-scalar conversion window; skip those combos."""
@@ -262,7 +283,7 @@ def test_xlogy_value_ranges_x(shape, rng, dtype):
 
     ref_x = utils.to_reference(x, True)
     ref_y = utils.to_reference(y, True)
-    ref_out = torch.xlogy(ref_x, ref_y)
+    ref_out = _xlogy_reference(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -379,7 +400,7 @@ def test_xlogy_params(shape, val, dtype):
 
     ref_x = utils.to_reference(x, True)
     ref_y = utils.to_reference(y, True)
-    ref_out = torch.xlogy(ref_x, ref_y)
+    ref_out = _xlogy_reference(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
