@@ -60,6 +60,10 @@ def test_native_batch_norm(shape, dtype, affine, caplog):
     ref_bias = utils.to_reference(bias, True)
     ref_running_mean = utils.to_reference(running_mean, True)
     ref_running_var = utils.to_reference(running_var, True)
+    if flag_gems.vendor_name == "kunlunxin" and not cfg.TO_CPU:
+        # FP32 references can alias the inputs, and native updates both in place.
+        ref_running_mean = ref_running_mean.clone()
+        ref_running_var = ref_running_var.clone()
     ref_result = torch.ops.aten.native_batch_norm.default(
         ref_inp,
         ref_weight,
@@ -95,7 +99,15 @@ def test_native_batch_norm(shape, dtype, affine, caplog):
     utils.gems_assert_close(result[1], ref_result[1], dtype, reduce_dim=reduce_dim)
     utils.gems_assert_close(result[2], ref_result[2], dtype, reduce_dim=reduce_dim)
     utils.gems_assert_close(running_mean, ref_running_mean, dtype)
-    utils.gems_assert_close(running_var, ref_running_var, dtype)
+    if flag_gems.vendor_name == "kunlunxin" and not cfg.TO_CPU:
+        # Native XPU updates running_var with the biased batch variance.
+        # Recompute the unbiased update from the initial ones and momentum 0.1.
+        sample_dims = (0, *range(2, inp.ndim))
+        batch_var = inp.cpu().float().var(dim=sample_dims, unbiased=True)
+        expected_running_var = 0.9 + 0.1 * batch_var
+        utils.gems_assert_close(running_var, expected_running_var, dtype)
+    else:
+        utils.gems_assert_close(running_var, ref_running_var, dtype)
 
 
 @pytest.mark.batch_norm
