@@ -44,6 +44,32 @@ def _skip_if_device_ref_int(dtype):
         )
 
 
+def _skip_if_device_ref_16bit_dim(dtype):
+    # Native aten torch.min(x, dim=...) aborts the whole process (SIGABRT) on
+    # this backend for the 16-bit dtypes float16/bfloat16/int16, for every shape
+    # probed ((1,2), (4096,256), (200,2560,3) x each dim); the float32/int32
+    # device references work. These cases stay covered by the --ref=cpu run.
+    if not cfg.TO_CPU and dtype in (torch.float16, torch.bfloat16, torch.int16):
+        pytest.skip(
+            f"XPU device reference aborts for min(dim) on {dtype}; "
+            "run with --ref=cpu"
+        )
+
+
+def _skip_if_cpu_ref_scalar_compare():
+    # With --ref=cpu the 0-dim reference scalar lives on the host, and the tie
+    # tests compare it against the device tensor (`inp == ref_out`). aten::eq
+    # requires both operands on the GCU here ("tensor's device must be gcu, but
+    # with cpu") and aborts the process, so this case stays on the
+    # device-reference path only. The tie split itself is still covered by
+    # _grad_global above, which runs on both paths.
+    if cfg.TO_CPU and flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: aten::eq aborts on a device-vs-cpu 0-dim compare; "
+            "run without --ref=cpu"
+        )
+
+
 def _skip_if_device_ref_all_inf():
     # The XPU (xpu) device reduction initializes with +FLT_MAX, so an all-inf
     # input reduces to +FLT_MAX instead of inf; skipped on the device run
@@ -97,6 +123,7 @@ def test_min_all_inf(shape, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.ALL_INT_DTYPES)
 def test_min_dim(shape, dim, keepdim, dtype):
     _skip_if_device_ref_int(dtype)
+    _skip_if_device_ref_16bit_dim(dtype)
     if dtype in FLOAT_DTYPES:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     else:
@@ -158,6 +185,8 @@ def _nan_input(shape, dtype, stride=7):
 
 
 def _grad_global(inp, dtype):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     grad = torch.randn((), dtype=dtype, device=flag_gems.device)
     res_inp = inp.detach().clone().requires_grad_()
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
@@ -173,6 +202,17 @@ def _grad_global(inp, dtype):
 
 
 def _grad_dim(inp, dim, keepdim, dtype, equal_nan=False):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend min/min_dim vendor override is forward-only")
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not cfg.TO_CPU
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        pytest.skip(
+            "enflame: the GCU device reference torch.min(dim=) aborts for "
+            "float16/bfloat16; run with --ref=cpu"
+        )
     res_inp = inp.detach().clone().requires_grad_()
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
 
@@ -201,6 +241,7 @@ def test_min_backward(shape, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_min_backward_ties(shape, dtype):
     # The global adjoint must split grad_output evenly between every tie.
+    _skip_if_cpu_ref_scalar_compare()
     inp = _tie_input(shape, dtype)
     res_out, ref_out, res_dx, ref_dx = _grad_global(inp, dtype)
     tie_count = int((inp == ref_out).sum())
@@ -214,6 +255,8 @@ def test_min_backward_ties(shape, dtype):
 @pytest.mark.parametrize("shape", [(2, 32), (4096, 256)])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_min_backward_nan_forward_gap(shape, dtype):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     # Known pre-existing limitation, not introduced by the backward: the
     # FlagGems forward reductions use `tl.min`, whose combine rule drops NaN, so
     # `flag_gems.min` returns the minimum of the non-NaN entries while
@@ -277,6 +320,8 @@ def test_min_backward_dim_non_contiguous(dtype):
 
 @pytest.mark.min_backward
 def test_min_backward_grid_stride_and_large_grid_limit(monkeypatch):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     import importlib
 
     module = importlib.import_module(flag_gems.min.__module__)

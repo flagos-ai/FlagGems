@@ -19,7 +19,11 @@
 complex64 (``c_rsqrt``); complex32 is rejected, matching ATen.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_RSQRT, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_RSQRT,
@@ -32,6 +36,7 @@ _SPEC = _Spec(
 
 
 def foreach_rsqrt(self):
+    logger.debug("GEMS_ASCEND FOREACH_RSQRT")
     return _run(_SPEC, self, inplace=False)
 
 

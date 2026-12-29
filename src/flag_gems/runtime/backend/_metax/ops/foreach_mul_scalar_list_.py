@@ -33,12 +33,15 @@ Design
 * No allocation, no data movement, no framework compute; returns ``None``.
 """
 
+import logging
 import math
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _f32 = struct.Struct("<f")
 
@@ -370,6 +373,7 @@ def _try_fused(tensors, sl, K):
 
 
 def foreach_mul_scalar_list_(self=None, scalars=None, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_MUL_SCALAR_LIST_")
     tensors = self
     if tensors is None and "self" in kwargs:
         tensors = kwargs["self"]

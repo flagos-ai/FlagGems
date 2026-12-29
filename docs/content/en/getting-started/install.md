@@ -108,6 +108,12 @@ to `pip` otherwise. Override the installer explicitly with `--pip`:
 flaggems-setup nvidia-cuda128 --pip "pip"
 ```
 
+For CANN 9.0 deployments using [Torch-FL](https://github.com/flagos-ai/Torch-FL),
+use `flaggems-setup ascend-flagos` or install the `flag-gems[ascend-flagos]`
+extra. Install the matching Torch-FL CANN wheel and use a FlagTree wheel with
+the Torch-FL Ascend launcher policy. This profile selects CPU PyTorch and
+FlagTree, with Torch-FL providing the accelerator device module.
+
 `flaggems-setup` also installs a Triton-family compiler for you. By default it
 selects **FlagTree** when the backend provides one, and falls back to **Triton**
 otherwise — the same policy as `setup.sh`. Override the choice with the
@@ -265,7 +271,7 @@ The following environment variables are essential during installation, build, an
 
 For detailed specifications and advanced build parameters, please refer to the dedicated reference document:
 
-- **[Full Accelerator Backends Matrix](build-options.md#1-supported-accelerator-backends)**: View all supported hardware platform identifiers (`nvidia-cuda128`, `ascend-cann900`, `hygon-dtk2604`, `metax-maca3810`, `mthreads-musa520`, etc.) and dependencies.
+- **[Full Accelerator Backends Matrix](build-options.md#1-supported-accelerator-backends)**: View all supported hardware platform identifiers (`nvidia-cuda128`, `ascend-cann900`, `hygon-dtk2604`, `hygon-dtk2610`, `metax-maca3810`, `mthreads-musa520`, etc.) and dependencies.
 - **[CMake Options Reference](build-options.md#cmake-options)** {#cmake-options}: Definitions for `FLAGGEMS_BUILD_C_EXTENSIONS`, `FLAGGEMS_BACKEND`, `FLAGGEMS_BUILD_CTESTS`, and `CMAKE_ARGS` usage.
 - **[`scikit-build-core` Configuration](build-options.md#scikit-build-core-options)** {#scikit-build-core-options}: Build backend settings for packaging C++ extensions (`SKBUILD_CMAKE_BUILD_TYPE`, `SKBUILD_BUILD_DIR`).
 - **[External `libtriton_jit` Integration](build-options.md#libtriton-jit)** {#libtriton-jit}: Instructions for linking custom-built TritonJIT libraries.

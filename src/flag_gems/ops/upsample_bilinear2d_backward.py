@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.cann_version import get_cann_version
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +33,8 @@ _ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
 _CANN_VERSION = None
 _CANN_SIZE_RATIO = False
 if runtime_device.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
-
     _CANN_VERSION = get_cann_version()
-    _CANN_SIZE_RATIO = _CANN_VERSION in ("8.5.0", "9.0.0")
+    _CANN_SIZE_RATIO = _CANN_VERSION in ("8.5.0", "9.0.0", "9.1.1")
 
 
 @triton.jit
@@ -304,6 +303,15 @@ def _upsample_bilinear2d_backward_scalar_kernel(
                     )
                     result += tl.where(active, contribution, 0.0)
         tl.store(GradInput + n * IS0 + c * IS1 + y * IS2 + x * IS3, result)
+
+
+def _bilinear_backward_ascend_grid(tiles, device):
+    if _CANN_VERSION == "9.2.1":
+        properties = triton.runtime.driver.active.utils.get_device_properties(
+            device.index
+        )
+        tiles = min(tiles, properties.get("num_vectorcore", 40))
+    return (tiles,)
 
 
 def _bilinear_backward_fill_or_copy(source, destination, zero):
@@ -1031,8 +1039,9 @@ def upsample_bilinear2d_backward(
         return grad_input
 
     copy = ih == oh and iw == ow
-    # Verified CANN 8.5.0/9.0.0 nonidentity backward uses size ratios. Identity keeps
-    # the explicit copy contract, including when scales were supplied.
+    # Verified CANN 8.5.0/9.0.0/9.1.1 nonidentity backward uses size ratios.
+    # Identity keeps the explicit copy contract, including when scales were
+    # supplied.
     if _CANN_SIZE_RATIO and not copy:
         scales_h = scales_w = None
     if align_corners:
@@ -1053,6 +1062,10 @@ def upsample_bilinear2d_backward(
     exact_down = exact_down and runtime_device.vendor_name != "iluvatar"
     exact_down = exact_down and max(ih, iw, oh, ow) <= 2**20
     exact_up = exact_up and runtime_device.vendor_name != "iluvatar"
+    # The exact-2x kernel unrolls a 5x5 tap loop whose ELF stack stays over the
+    # XPU hardware limit (the compiler's buffer_size_limit retune halving ends
+    # in "Failed to tune buffer size."), so route through the general kernel.
+    exact_up = exact_up and runtime_device.vendor_name != "kunlunxin"
     exact_up = exact_up and max(ih, iw, oh, ow) <= 2**20
     kh = oh if sh == 0 or ih == 1 else min(oh, math.ceil(2 / sh) + 2)
     kw = ow if sw == 0 or iw == 1 else min(ow, math.ceil(2 / sw) + 2)
@@ -1082,13 +1095,28 @@ def upsample_bilinear2d_backward(
     )
     # Ascend cannot legalize the disjoint kernel's multiple masked stores.
     disjoint = disjoint and not is_ascend
+    # On XPU the disjoint scatter drops the writes for the clamped last
+    # row/column corners (align_corners=True leaves them zero); the general
+    # gather kernel handles these shapes correctly.
+    disjoint = disjoint and runtime_device.vendor_name != "kunlunxin"
     disjoint = disjoint and n * c * ih * iw >= 65536 and oh * ow > 1
+    # Keep the FP64 and clamped-tail fallbacks. Tiled gathers form signed
+    # 32-bit inverse coordinates before masking positions outside the patch.
+    ascend_tiled = _CANN_VERSION == "9.0.0" or (
+        _CANN_VERSION == "9.2.1"
+        and grad_output.dtype != torch.float64
+        and (
+            copy
+            or (last_h < ih and last_w < iw and ih <= sh * 2**30 and iw <= sw * 2**30)
+        )
+    )
     with torch_device_fn.device(grad_output.device):
-        if copy and _CANN_VERSION == "9.0.0":
+        if copy and ascend_tiled:
             # Identity backward: every output pixel maps to exactly one input pixel.
             # Use a direct device copy when layouts are compatible.
             if (
-                grad_output.is_contiguous()
+                _CANN_VERSION == "9.0.0"
+                and grad_output.is_contiguous()
                 and grad_input.is_contiguous()
                 and grad_output.dtype == grad_input.dtype
             ):
@@ -1103,7 +1131,8 @@ def upsample_bilinear2d_backward(
                 )
             ):
                 programs = triton.cdiv(n * c * ih * iw, 4096)
-                _upsample_bilinear2d_backward_ascend_copy[(programs,)](
+                grid = _bilinear_backward_ascend_grid(programs, grad_output.device)
+                _upsample_bilinear2d_backward_ascend_copy[grid](
                     grad_output, grad_input, n * c * ih * iw, 4096
                 )
                 return grad_input
@@ -1295,7 +1324,7 @@ def upsample_bilinear2d_backward(
             )
             return grad_input
         if (
-            _CANN_VERSION == "9.0.0"
+            ascend_tiled
             and not index64
             and grad_output.dtype != torch.float64
             and grad_output.is_contiguous()
@@ -1304,9 +1333,10 @@ def upsample_bilinear2d_backward(
             if exact_down and ow <= 512:
                 # The four quarter-weight taps occupy disjoint input tiles.
                 rows = min(8, 512 // triton.next_power_of_2(ow))
-                _upsample_bilinear2d_backward_ascend_down2[
-                    (n * c * triton.cdiv(oh, rows),)
-                ](
+                grid = _bilinear_backward_ascend_grid(
+                    n * c * triton.cdiv(oh, rows), grad_output.device
+                )
+                _upsample_bilinear2d_backward_ascend_down2[grid](
                     grad_output,
                     grad_input,
                     n * c,
@@ -1326,16 +1356,18 @@ def upsample_bilinear2d_backward(
             fractional = ih < oh and iw < ow and 0.5 <= sh <= 0.75 and 0.5 <= sw <= 0.75
             if (
                 (double or fractional)
+                and (align_corners or (scales_h is None and scales_w is None))
                 and n * c * ih * iw >= 4096
                 and max(oh, ow) <= 256
                 and min(ih, iw) >= 24
             ):
-                rows = 4
+                rows = 8 if double and _CANN_VERSION == "9.2.1" else 4
                 taps_h, taps_w = (5, 5) if double else (kh, kw)
                 patch_rows = min(oh, math.ceil((rows - 1) / sh) + taps_h + 2)
-                _upsample_bilinear2d_backward_ascend_fused[
-                    (n * c * triton.cdiv(ih, rows),)
-                ](
+                grid = _bilinear_backward_ascend_grid(
+                    n * c * triton.cdiv(ih, rows), grad_output.device
+                )
+                _upsample_bilinear2d_backward_ascend_fused[grid](
                     grad_output,
                     grad_input,
                     n * c,
@@ -1412,7 +1444,7 @@ def upsample_bilinear2d_backward(
             )
             return grad_input
         if (
-            _CANN_VERSION == "9.0.0"
+            ascend_tiled
             and not copy
             and not index64
             and sh > 0
@@ -1506,7 +1538,10 @@ def upsample_bilinear2d_backward(
                         programs = (n if channels_last else n * c) * triton.cdiv(
                             h, rows
                         )
-                        _upsample_bilinear2d_backward_ascend_axis[(programs,)](
+                        grid = _bilinear_backward_ascend_grid(
+                            programs, grad_output.device
+                        )
+                        _upsample_bilinear2d_backward_ascend_axis[grid](
                             source,
                             destination,
                             n,
@@ -1533,7 +1568,7 @@ def upsample_bilinear2d_backward(
                         _bilinear_backward_fill_or_copy(axis_output, grad_input, False)
                     return grad_input
         if (
-            _CANN_VERSION == "9.0.0"
+            ascend_tiled
             and not copy
             and not index64
             and sh > 0
@@ -1569,7 +1604,8 @@ def upsample_bilinear2d_backward(
                         input_size, dtype=grad_input.dtype, device=grad_input.device
                     )
                 programs = n * c * triton.cdiv(ih, rows)
-                _upsample_bilinear2d_backward_ascend_rows[(programs,)](
+                grid = _bilinear_backward_ascend_grid(programs, grad_output.device)
+                _upsample_bilinear2d_backward_ascend_rows[grid](
                     source,
                     destination,
                     n * c,
