@@ -256,5 +256,12 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         snapshot = torch.empty(dst.shape, dtype=src.dtype, device=src.device)
         overload(expanded_src, out0=snapshot)
         expanded_src = snapshot
-    overload(expanded_src, out0=dst)
+    # XPU represents bool pointers as uint8. A plain store would preserve
+    # nonzero bytes such as 2 instead of writing the canonical True value.
+    if expanded_src.dtype == torch.uint8 and dst.dtype == torch.bool:
+        from .ne import ne_func_scalar
+
+        ne_func_scalar(expanded_src, 0, out0=dst)
+    else:
+        overload(expanded_src, out0=dst)
     return dst
