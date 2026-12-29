@@ -32,6 +32,15 @@ def default_heuristics_for_num_warps(tile_size):
         return 16
 
 
+def nvidia_heuristics_for_num_warps(tile_size):
+    # Extra warps can read elements that another warp overwrites in place.
+    if tile_size < 64:
+        return 1
+    if tile_size < 128:
+        return 2
+    return default_heuristics_for_num_warps(tile_size)
+
+
 def metax_heuristics_for_num_warps(tile_size):
     if tile_size <= 1024:
         return 4
@@ -212,7 +221,7 @@ CODEGEN_COFIGS = {
 }
 
 HEURISTICS_CONFIG = {
-    vendors.NVIDIA: default_heuristics_for_num_warps,
+    vendors.NVIDIA: nvidia_heuristics_for_num_warps,
     vendors.METAX: metax_heuristics_for_num_warps,
     vendors.CAMBRICON: cambricon_heuristics_for_num_warps,
     vendors.HYGON: hygon_heuristics_for_num_warps,
@@ -238,9 +247,7 @@ def get_heuristics_for_num_warps_fn():
     buckets may remain symbolic without re-running backend dispatch in a graph.
     """
 
-    if device.vendor not in HEURISTICS_CONFIG:
-        return HEURISTICS_CONFIG.get(vendors.NVIDIA)
-    return HEURISTICS_CONFIG.get(device.vendor)
+    return HEURISTICS_CONFIG.get(device.vendor, default_heuristics_for_num_warps)
 
 
 def get_heuristics_for_num_warps(tile_size):
