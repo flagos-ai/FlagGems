@@ -541,6 +541,7 @@ def rot90(input, k=1, dims=[0, 1]):
     Returns:
         Rotated tensor
     """
+    logger.debug("GEMS_ENFLAME_GCU400 ROT90")
     dims = _normalize_dims(dims)
     if torch.is_grad_enabled() and input.requires_grad:
         return Rot90AutogradFunction.apply(input, k, dims)

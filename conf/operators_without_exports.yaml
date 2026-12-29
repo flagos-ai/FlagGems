@@ -48,7 +48,6 @@
 - convolution_mode
 - copy_from_and_resize
 - copy_from_and_resize_out
-- cslt_sparse_mm
 - ctc_loss_backward
 - cummax_helper
 - dimI
@@ -192,7 +191,6 @@
 - polygamma_backward
 - polygamma_backward_
 - pow_backward
-- prelu_kernel
 - prod_backward
 - prod_dim_int
 - quantized_gru
@@ -244,7 +242,6 @@
 - sparse_mm_reduce_impl_backward
 - sparse_sampled_addmm_backward
 - sparse_semi_structured_addmm
-- sparse_semi_structured_apply
 - sparse_semi_structured_apply_dense
 - sparse_semi_structured_linear
 - sparse_semi_structured_mm
@@ -255,10 +252,6 @@
 - sparse_sparse_matmul
 - sparse_sum
 - sparse_sum_backward
-- special_entr_backward
-- special_erfcx_backward
-- special_i0e_backward
-- special_i1_backward
 - special_xlog1py_backward
 - special_zeta_backward
 - stack_backward
@@ -301,7 +294,6 @@
 - validate_sparse_compressed_tensor_args
 - validate_sparse_coo_tensor_args
 - validate_sparse_csc_tensor_args
-- validate_sparse_csr_tensor_args
 - weight_int4pack_mm_with_scales_and_zeros
 - wrapped_linear_prepack
 - wrapped_quantized_linear_prepacked

@@ -307,6 +307,7 @@ def _torch_einsum_eligible(operands):
 
 
 def einsum(equation, *operands, **kwargs):
+    logger.debug("GEMS_ENFLAME_GCU400 EINSUM")
     if kwargs:
         return _ORIGINAL_EINSUM(equation, *operands, **kwargs)
     return _dispatch(equation, operands)
