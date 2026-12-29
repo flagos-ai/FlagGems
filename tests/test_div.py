@@ -1269,8 +1269,21 @@ def test_inplace_pointwise_rejects_floating_result_for_integer_destination():
             ref.clone().div_(2.5, rounding_mode=mode)
         with pytest.raises(RuntimeError):
             flag_gems.div_mode_(x, 2.5, rounding_mode=mode)
+        utils.gems_assert_equal(x, ref)
     with pytest.raises(RuntimeError):
         flag_gems.fmod_scalar_(x, 2.5)
+    utils.gems_assert_equal(x, ref)
+
+
+@pytest.mark.div_mode_
+@pytest.mark.parametrize("mode", [None, "trunc", "floor"])
+def test_inplace_div_rejects_float_tensor_for_integer_destination(mode):
+    ref = torch.tensor([5, -5], dtype=torch.int32)
+    x = ref.to(flag_gems.device)
+    divisor = torch.tensor([2.5, 1.5], device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.div_mode_(x, divisor, rounding_mode=mode)
+    utils.gems_assert_equal(x, ref)
 
 
 @pytest.mark.div_mode

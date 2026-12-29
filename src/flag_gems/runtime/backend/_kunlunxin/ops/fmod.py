@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.fmod import fmod_scalar_ as _generic_fmod_scalar_
 from flag_gems.ops.fmod import fmod_tensor as _generic_fmod_tensor
 from flag_gems.ops.fmod import fmod_tensor_ as _generic_fmod_tensor_
 from flag_gems.utils import tl_extra_shim
@@ -178,6 +179,9 @@ def fmod_tensor_(A, B):
 
 
 def fmod_scalar_(A, B):
+    logger.debug("GEMS_KUNLUNXIN FMOD_SCALAR_")
+    if not A.is_floating_point() and not isinstance(B, int):
+        return _generic_fmod_scalar_(A, B)
     if _p80_candidate_supported(A, B):
         return _p80_fmod_scalar_inplace_run(A, B)
     return fmod_func_tensor_scalar(A, B, out0=A)
