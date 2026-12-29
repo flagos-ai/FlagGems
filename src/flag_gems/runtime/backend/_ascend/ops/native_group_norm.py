@@ -88,10 +88,11 @@ comparing values.
 import logging
 
 import torch
-import torch_npu  # noqa: F401  -- must be imported before triton on Ascend
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from ..utils import get_vector_core_count
 
 logger = logging.getLogger(__name__)
 
@@ -103,33 +104,6 @@ logger = logging.getLogger(__name__)
 # SINGLE path, which is sized by CH_BLOCK x HW_BLOCK.
 _BLOCK_M = 4096
 _SINGLE_MAX_LANES = 4096
-_CACHED_CORE_NUM = None
-
-
-def _vector_core_num():
-    """Number of vector engines, queried from the device (never hard-coded).
-
-    The submission target (Ascend910B2) and the development/evaluation device
-    (Ascend910B4) do not report the same core count, so the value is read at
-    run time and the grid is capped by it.
-    """
-    global _CACHED_CORE_NUM
-    if _CACHED_CORE_NUM is None:
-        num = 0
-        try:
-            from triton.runtime import driver as _driver
-
-            props = _driver.active.utils.get_device_properties(
-                torch.npu.current_device()
-            )
-            try:
-                num = int(props["num_vectorcore"])
-            except (TypeError, KeyError, IndexError):
-                num = int(getattr(props, "num_vectorcore", 0) or 0)
-        except Exception:  # noqa: BLE001
-            num = 0
-        _CACHED_CORE_NUM = num if num > 0 else 0
-    return _CACHED_CORE_NUM
 
 
 @triton.jit
@@ -308,7 +282,7 @@ def run(input, weight, bias, N, C, HxW, group, eps=1e-5):
     single = ch_block * hw_block <= _SINGLE_MAX_LANES
 
     grid_n = total_pairs
-    ncore = _vector_core_num()
+    ncore = get_vector_core_count(input.device, default=0)
     if ncore > 0:
         grid_n = min(grid_n, ncore)
 

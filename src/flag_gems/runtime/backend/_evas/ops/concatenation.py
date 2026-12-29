@@ -1,6 +1,7 @@
 """Strided concatenation with static coordinates and complete storage copies."""
 
 import logging
+import math
 
 import torch
 import triton
@@ -10,10 +11,91 @@ from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
+from ..utils.inference_views import materialize_detached_inference_view
 from ..utils.int64 import fp32_from_words
 from .gather import _word_buffer
 
 logger = logging.getLogger(__name__)
+
+
+@libentry()
+@triton.jit
+def _copy_piece_contig_1d(
+    src,
+    dst,
+    col_offset,
+    count,
+    BLOCK: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    total_tiles = tl.cdiv(count, BLOCK)
+    for tile_id in range(pid, total_tiles, NUM_PROGS):
+        offs = tile_id * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < count
+        val = tl.load(src + offs, mask=mask, other=0)
+        tl.store(dst + col_offset + offs, val, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _copy_piece_contig_2d(
+    src,
+    dst,
+    outer,
+    inner_in,
+    inner_out,
+    col_offset,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_r_tiles = tl.cdiv(outer, BLOCK_R)
+    num_c_tiles = tl.cdiv(inner_in, BLOCK_C)
+    total_tiles = num_r_tiles * num_c_tiles
+    for tile_id in range(pid, total_tiles, NUM_PROGS):
+        r_tile = tile_id // num_c_tiles
+        c_tile = tile_id % num_c_tiles
+        rows = r_tile * BLOCK_R + tl.arange(0, BLOCK_R)
+        cols = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = (rows[:, None] < outer) & (cols[None, :] < inner_in)
+        vals = tl.load(
+            src + rows[:, None] * inner_in + cols[None, :],
+            mask=mask,
+            other=0,
+        )
+        tl.store(
+            dst + rows[:, None] * inner_out + (col_offset + cols[None, :]),
+            vals,
+            mask=mask,
+        )
+
+
+@libentry()
+@triton.jit
+def _copy_piece_2d(
+    src,
+    dst,
+    s1,
+    ss0,
+    ss1,
+    ds0,
+    ds1,
+    dst_base,
+    count,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lanes = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int32)
+    valid = lanes < count
+    c1 = lanes % s1
+    c0 = lanes // s1
+    source = c0 * ss0 + c1 * ss1
+    destination = dst_base + c0 * ds0 + c1 * ds1
+    for word in tl.static_range(WORDS):
+        value = tl.load(src + source * WORDS + word, valid, other=0)
+        tl.store(dst + destination * WORDS + word, value, valid)
 
 
 @libentry()
@@ -25,16 +107,16 @@ def _copy_piece(
     src_strides: tl.constexpr,
     dst_strides: tl.constexpr,
     dim: tl.constexpr,
-    start: tl.constexpr,
-    count: tl.constexpr,
+    start,
+    count,
     WORDS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    lanes = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    lanes = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int32)
     valid = lanes < count
     remaining = lanes
-    source = tl.full((BLOCK,), 0, tl.int32)
-    destination = tl.full((BLOCK,), start * dst_strides[dim], tl.int32)
+    source = tl.zeros((BLOCK,), tl.int32)
+    destination = tl.zeros((BLOCK,), tl.int32) + start * dst_strides[dim]
     for axis in tl.static_range(len(shape) - 1, -1, -1):
         coordinate = remaining % shape[axis]
         remaining //= shape[axis]
@@ -189,25 +271,93 @@ def _copy_pieces(pieces, out, dim, min_ndim=0, stacked=False):
     start = 0
     words = max(out.element_size() // 4, 1)
     destination = _word_buffer(out, words)
+    out_contig_dense = (
+        words == 1
+        and out.is_contiguous()
+        and out.storage_offset() == 0
+        and out.numel() < (1 << 30)
+    )
     for tensor in pieces:
         shape, _ = _geometry(tensor, dim, min_ndim, stacked)
         if tensor.numel():
+            tensor = materialize_detached_inference_view(tensor)
             source = _cast_input(tensor, out.dtype)
             shape, strides = _geometry(source, dim, min_ndim, stacked)
-            _copy_piece[(triton.cdiv(source.numel(), 512),)](
-                _word_buffer(source, words),
-                destination,
-                shape,
-                strides,
-                tuple(out.stride()),
-                dim,
-                start,
-                source.numel(),
-                WORDS=words,
-                BLOCK=512,
-                num_warps=1,
-                num_stages=1,
-            )
+            out_strides = tuple(out.stride())
+            if (
+                out_contig_dense
+                and source.is_contiguous()
+                and source.storage_offset() == 0
+            ):
+                outer = math.prod(shape[:dim])
+                inner_in = math.prod(shape[dim:])
+                inner_out = math.prod(out.shape[dim:])
+                col_offset = start * math.prod(out.shape[dim + 1 :])
+                src_buf = _word_buffer(source, 1)
+                num_progs = 32
+                if outer == 1:
+                    block = 1024
+                    total_tiles = triton.cdiv(inner_in, block)
+                    _copy_piece_contig_1d[(min(total_tiles, num_progs),)](
+                        src_buf,
+                        destination,
+                        col_offset,
+                        inner_in,
+                        BLOCK=block,
+                        NUM_PROGS=num_progs,
+                        num_warps=1,
+                        num_stages=1,
+                    )
+                else:
+                    block_c = min(256, max(64, triton.next_power_of_2(inner_in)))
+                    block_r = 1024 // block_c
+                    total_tiles = triton.cdiv(outer, block_r) * triton.cdiv(
+                        inner_in, block_c
+                    )
+                    _copy_piece_contig_2d[(min(total_tiles, num_progs),)](
+                        src_buf,
+                        destination,
+                        outer,
+                        inner_in,
+                        inner_out,
+                        col_offset,
+                        BLOCK_R=block_r,
+                        BLOCK_C=block_c,
+                        NUM_PROGS=num_progs,
+                        num_warps=1,
+                        num_stages=1,
+                    )
+            elif len(shape) == 2:
+                _copy_piece_2d[(triton.cdiv(source.numel(), 512),)](
+                    _word_buffer(source, words),
+                    destination,
+                    shape[1],
+                    strides[0],
+                    strides[1],
+                    out_strides[0],
+                    out_strides[1],
+                    start * out_strides[dim],
+                    source.numel(),
+                    WORDS=words,
+                    BLOCK=512,
+                    num_warps=1,
+                    num_stages=1,
+                )
+            else:
+                _copy_piece[(triton.cdiv(source.numel(), 512),)](
+                    _word_buffer(source, words),
+                    destination,
+                    shape,
+                    strides,
+                    out_strides,
+                    dim,
+                    start,
+                    source.numel(),
+                    WORDS=words,
+                    BLOCK=512,
+                    num_warps=1,
+                    num_stages=1,
+                )
         start += shape[dim]
     return out
 
@@ -310,6 +460,9 @@ def _concatenate(tensors, dim, out=None, min_ndim=0, stacked=False):
 
 def cat(tensors, dim=0):
     logger.debug("GEMS_EVAS CAT")
+    tensors = tuple(tensors)
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        return _ConcatAutograd.apply(dim, 0, *tensors)
     return _concatenate(tensors, dim)
 
 
@@ -320,9 +473,6 @@ def cat_out(tensors, dim=0, *, out):
 
 def concatenate(tensors, dim=0):
     logger.debug("GEMS_EVAS CONCATENATE")
-    tensors = tuple(tensors)
-    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
-        return _ConcatAutograd.apply(dim, 0, *tensors)
     return cat(tensors, dim)
 
 
@@ -402,16 +552,16 @@ def _split_piece(
     src_strides: tl.constexpr,
     dst_strides: tl.constexpr,
     dim: tl.constexpr,
-    start: tl.constexpr,
-    count: tl.constexpr,
+    start,
+    count,
     WORDS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    lanes = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    lanes = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int32)
     valid = lanes < count
     remaining = lanes
-    source = tl.full((BLOCK,), start * src_strides[dim], tl.int32)
-    destination = tl.full((BLOCK,), 0, tl.int32)
+    source = tl.zeros((BLOCK,), tl.int32) + start * src_strides[dim]
+    destination = tl.zeros((BLOCK,), tl.int32)
     for axis in tl.static_range(len(shape) - 1, -1, -1):
         coordinate = remaining % shape[axis]
         remaining //= shape[axis]
