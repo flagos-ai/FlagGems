@@ -358,6 +358,31 @@ def test_not_equal_scalar_kernel_per_input(monkeypatch, layout, expected):
 
 @pytest.mark.not_equal
 @pytest.mark.not_equal_scalar
+@pytest.mark.parametrize("dtype", [torch.int32, torch.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice", "rank_nine"])
+def test_not_equal_scalar_negative_view(dtype, layout):
+    if _generic_scalar_namespace() is None:
+        pytest.skip("the backend serves the scalar entry with a kernel of its own")
+    # A kernel reads the storage without the negative flag of a view. The values
+    # cover -2 and 2: the first is equal to the scalar once negated, the second
+    # only in the storage.
+    if layout == "rank_nine":
+        inp = torch.arange(-16, 16, dtype=dtype).reshape(2, 2, 1, 1, 2, 1, 2, 1, 2)
+    elif layout == "contiguous":
+        inp = torch.arange(-16, 16, dtype=dtype)
+    else:
+        inp = torch.arange(-16, 16, dtype=dtype).reshape(8, 4)
+        inp = inp.t() if layout == "transpose" else inp[::2]
+    inp = torch._neg_view(inp.to(flag_gems.device))
+    if layout == "rank_nine":
+        inp = inp.transpose(0, 1)
+    scalar = 2
+    expected = inp.cpu() != scalar
+    utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, scalar), expected)
+
+
+@pytest.mark.not_equal
+@pytest.mark.not_equal_scalar
 @pytest.mark.parametrize("contiguous", [True, False])
 def test_not_equal_scalar_rank_above_eight(contiguous):
     if _generic_scalar_namespace() is None:

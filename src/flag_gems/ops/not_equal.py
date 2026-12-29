@@ -464,6 +464,10 @@ def _run_scalar(t, s):
         return out
     if isinstance(s, bool):
         s = int(s)
+    # A kernel reads the storage without the negative flag of a view, and
+    # (-x != s) is (x != -s).
+    if t.is_neg():
+        s = -s
     if isinstance(s, float):
         cast = _DTYPE_CODE.get(t.dtype, 1) if t.is_floating_point() else 1
         arg = float(s)
