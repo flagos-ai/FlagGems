@@ -53,7 +53,8 @@ def _inputs(op, shape, dtype, device, reduce):
     m, d = shape
     p = {"op": "scatter_reduce"}
     inputs = [x]
-    index = torch.randint(0, d, (m, d // 2), device=device)
+    index_dtype = torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64
+    index = torch.randint(0, d, (m, d // 2), device=device, dtype=index_dtype)
     p.update(index=index, dim=1, reduce=reduce, include_self=True)
     inputs.append(
         torch.randn(index.shape, device=device, dtype=dtype, requires_grad=True)

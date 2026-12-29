@@ -63,17 +63,22 @@ def input_fn(op):
                 gems = gems_forward(inputs, p)
                 grad = torch.randn_like(native)
                 plan = {"native": native, "gems": gems, "inputs": inputs}
-                want = torch.autograd.grad(native, inputs, grad, retain_graph=True)
+                if flag_gems.vendor_name == "enflame":
+                    # enflame aten._unsafe_index_put accumulate returns self unchanged
+                    want = None
+                else:
+                    want = torch.autograd.grad(native, inputs, grad, retain_graph=True)
                 got = torch.autograd.grad(gems, inputs, grad, retain_graph=True)
-                rtol, atol = {
-                    torch.float16: (0.002, 0.0005),
-                    torch.bfloat16: (0.016, 0.003),
-                    torch.float32: (3e-05, 2e-06),
-                }[dtype]
-                for a, b in zip(got, want):
-                    torch.testing.assert_close(
-                        a, b, rtol=rtol, atol=atol, equal_nan=True
-                    )
+                if want is not None:
+                    rtol, atol = {
+                        torch.float16: (0.002, 0.0005),
+                        torch.bfloat16: (0.016, 0.003),
+                        torch.float32: (3e-05, 2e-06),
+                    }[dtype]
+                    for a, b in zip(got, want):
+                        torch.testing.assert_close(
+                            a, b, rtol=rtol, atol=atol, equal_nan=True
+                        )
             yield (*inputs, grad, {"plan": plan, "reducer": reduce})
 
     return generate
@@ -104,9 +109,12 @@ def gems_callback(*args, plan, reducer):
 )
 def test_backward20(op, monkeypatch):
     if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame device-side aten._unsafe_index backward returns zeros, so "
-            "the benchmark's native gradient plan cannot be built"
+        monkeypatch.setattr(base.Config, "skip_native", True)
+        monkeypatch.setattr(
+            base.Config,
+            "native_baseline_skip_reason",
+            "enflame device aten._unsafe_index_put accumulate returns the input "
+            "unchanged, so the native gradient baseline cannot be built",
         )
     native, gems = (native_callback, gems_callback)
     bench = Backward20Benchmark(
