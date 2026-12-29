@@ -877,6 +877,320 @@ def _attn_bwd(
         tl.store(dq_ptrs, dq, mask=offs_m_mask[:, None] & hd_mask[None, :])
 
 
+@libentry()
+@triton.jit
+def _attn_decode_gqa_kernel(
+    Q,
+    K,
+    V,
+    sm_scale,
+    M_or_PLSE,
+    Out_or_PO,
+    stride_qb,
+    stride_qh,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_vd,
+    stride_ob,
+    stride_oh,
+    stride_os,
+    stride_od,
+    stride_mb,
+    stride_mh,
+    stride_ms,
+    kv_head_num,
+    KV_CTX,
+    NUM_SPLITS,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEAD_DIM_ACTUAL: tl.constexpr,
+    IS_SPLIT: tl.constexpr,
+):
+    _RCP_LN2: tl.constexpr = 1.4426950408889634
+    pid_bh = tl.program_id(0)
+    pid_s = tl.program_id(1)
+
+    batch_id = pid_bh // kv_head_num
+    kv_head_id = pid_bh % kv_head_num
+    q_head_start = kv_head_id * GROUP_SIZE
+
+    offs_g = tl.arange(0, BLOCK_G)
+    g_mask = offs_g < GROUP_SIZE
+    offs_d = tl.arange(0, HEAD_DIM)
+    d_mask = offs_d < HEAD_DIM_ACTUAL
+
+    total_tiles = tl.cdiv(KV_CTX, BLOCK_N)
+    tiles_per_split = tl.cdiv(total_tiles, NUM_SPLITS)
+    start_n = pid_s * tiles_per_split * BLOCK_N
+    end_n = tl.minimum(start_n + tiles_per_split * BLOCK_N, KV_CTX)
+
+    lse_ptrs = (
+        M_or_PLSE
+        + batch_id.to(tl.int64) * stride_mb
+        + (q_head_start + offs_g).to(tl.int64) * stride_mh
+        + pid_s.to(tl.int64) * stride_ms
+    )
+    if IS_SPLIT and start_n >= end_n:
+        tl.store(
+            lse_ptrs,
+            tl.full([BLOCK_G], float("-inf"), dtype=tl.float32),
+            mask=g_mask,
+        )
+        return
+
+    q_ptrs = (
+        Q
+        + batch_id.to(tl.int64) * stride_qb
+        + (q_head_start + offs_g[:, None]).to(tl.int64) * stride_qh
+        + offs_d[None, :].to(tl.int64) * stride_qd
+    )
+    q = tl.load(q_ptrs, mask=g_mask[:, None] & d_mask[None, :], other=0.0)
+
+    k_base = batch_id.to(tl.int64) * stride_kb + kv_head_id.to(tl.int64) * stride_kh
+    v_base = batch_id.to(tl.int64) * stride_vb + kv_head_id.to(tl.int64) * stride_vh
+
+    m_i = tl.full([BLOCK_G], float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
+    qk_scale = sm_scale * _RCP_LN2
+
+    for start in range(start_n, end_n, BLOCK_N):
+        offs_n = start + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < end_n
+        k_ptrs = (
+            K
+            + k_base
+            + offs_d[:, None].to(tl.int64) * stride_kd
+            + offs_n[None, :].to(tl.int64) * stride_kn
+        )
+        k = tl.load(k_ptrs, mask=d_mask[:, None] & n_mask[None, :], other=0.0)
+        qk = tl.dot(q, k).to(tl.float32) * qk_scale
+        qk = tl.where(n_mask[None, :], qk, float("-inf"))
+
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        p = tl.math.exp2(qk - m_ij[:, None])
+        alpha = tl.math.exp2(m_i - m_ij)
+        acc = acc * alpha[:, None]
+
+        v_ptrs = (
+            V
+            + v_base
+            + offs_n[:, None].to(tl.int64) * stride_vn
+            + offs_d[None, :].to(tl.int64) * stride_vd
+        )
+        v = tl.load(v_ptrs, mask=n_mask[:, None] & d_mask[None, :], other=0.0)
+        acc += tl.dot(p.to(v.dtype), v).to(tl.float32)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_ij
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    out = acc * inv_l[:, None]
+    lse = m_i + tl.math.log2(l_i)
+    tl.store(lse_ptrs, lse, mask=g_mask)
+
+    o_ptrs = (
+        Out_or_PO
+        + batch_id.to(tl.int64) * stride_ob
+        + (q_head_start + offs_g[:, None]).to(tl.int64) * stride_oh
+        + pid_s.to(tl.int64) * stride_os
+        + offs_d[None, :].to(tl.int64) * stride_od
+    )
+    if IS_SPLIT:
+        tl.store(o_ptrs, out, mask=g_mask[:, None] & d_mask[None, :])
+    else:
+        tl.store(
+            o_ptrs,
+            out.to(Out_or_PO.dtype.element_ty),
+            mask=g_mask[:, None] & d_mask[None, :],
+        )
+
+
+@libentry()
+@triton.jit
+def _attn_decode_combine_kernel(
+    PO,
+    PLSE,
+    Out,
+    M,
+    stride_pob,
+    stride_poh,
+    stride_pos,
+    stride_pod,
+    stride_plb,
+    stride_plh,
+    stride_pls,
+    stride_ob,
+    stride_oh,
+    stride_od,
+    stride_mb,
+    stride_mh,
+    q_head_num,
+    NUM_SPLITS,
+    BLOCK_S: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEAD_DIM_ACTUAL: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    batch_id = pid // q_head_num
+    head_id = pid % q_head_num
+
+    offs_s = tl.arange(0, BLOCK_S)
+    s_mask = offs_s < NUM_SPLITS
+    offs_d = tl.arange(0, HEAD_DIM)
+    d_mask = offs_d < HEAD_DIM_ACTUAL
+
+    plse_ptrs = (
+        PLSE
+        + batch_id.to(tl.int64) * stride_plb
+        + head_id.to(tl.int64) * stride_plh
+        + offs_s.to(tl.int64) * stride_pls
+    )
+    lse = tl.load(plse_ptrs, mask=s_mask, other=float("-inf"))
+    m_max = tl.max(lse, axis=0)
+    w = tl.where(s_mask & (lse > float("-inf")), tl.math.exp2(lse - m_max), 0.0)
+    w_sum = tl.sum(w, axis=0)
+    inv_sum = tl.where(w_sum > 0.0, 1.0 / w_sum, 0.0)
+    w_norm = w * inv_sum
+
+    po_ptrs = (
+        PO
+        + batch_id.to(tl.int64) * stride_pob
+        + head_id.to(tl.int64) * stride_poh
+        + offs_s[:, None].to(tl.int64) * stride_pos
+        + offs_d[None, :].to(tl.int64) * stride_pod
+    )
+    po = tl.load(po_ptrs, mask=s_mask[:, None] & d_mask[None, :], other=0.0)
+    out = tl.sum(po * w_norm[:, None], axis=0)
+
+    o_ptrs = (
+        Out
+        + batch_id.to(tl.int64) * stride_ob
+        + head_id.to(tl.int64) * stride_oh
+        + offs_d.to(tl.int64) * stride_od
+    )
+    tl.store(o_ptrs, out.to(Out.dtype.element_ty), mask=d_mask)
+
+    m_ptr = M + batch_id.to(tl.int64) * stride_mb + head_id.to(tl.int64) * stride_mh
+    tl.store(m_ptr, m_max + tl.math.log2(w_sum))
+
+
+def _scaled_dot_product_attention_gqa_decode(
+    query, key, value, sm_scale, head_dim_k, head_dim_actual
+):
+    batch_size, q_head_num, _, _ = query.shape
+    kv_head_num = key.shape[1]
+    kv_ctx = key.shape[2]
+    group_size = q_head_num // kv_head_num
+
+    o = torch.empty_like(query, dtype=value.dtype)
+    M = torch.empty(
+        (batch_size, q_head_num, 1), device=query.device, dtype=torch.float32
+    )
+
+    sm_count = (
+        torch.cuda.get_device_properties(query.device).multi_processor_count
+        if query.device.type == "cuda"
+        else 108
+    )
+    block_n = 64 if head_dim_k >= 128 else 128
+    base_blocks = batch_size * kv_head_num
+    max_splits = min(64, max(1, kv_ctx // (2 * block_n)))
+    if base_blocks < 2 * sm_count and max_splits > 1:
+        target_splits = (2 * sm_count + base_blocks - 1) // base_blocks
+        num_splits = min(max_splits, max(1, target_splits))
+    else:
+        num_splits = 1
+
+    is_split = num_splits > 1
+    if is_split:
+        po = torch.empty(
+            (batch_size, q_head_num, num_splits, head_dim_actual),
+            device=query.device,
+            dtype=torch.float32,
+        )
+        plse = torch.empty(
+            (batch_size, q_head_num, num_splits),
+            device=query.device,
+            dtype=torch.float32,
+        )
+        o_dst, m_dst = po, plse
+        o_strides = (po.stride(0), po.stride(1), po.stride(2), po.stride(3))
+        m_strides = (plse.stride(0), plse.stride(1), plse.stride(2))
+    else:
+        o_dst, m_dst = o, M
+        o_strides = (o.stride(0), o.stride(1), 0, o.stride(3))
+        m_strides = (M.stride(0), M.stride(1), 0)
+
+    block_g = max(16, triton.next_power_of_2(group_size))
+    with torch_device_fn.device(query.device):
+        _attn_decode_gqa_kernel[(batch_size * kv_head_num, num_splits)](
+            query,
+            key,
+            value,
+            sm_scale,
+            m_dst,
+            o_dst,
+            query.stride(0),
+            query.stride(1),
+            query.stride(3),
+            key.stride(0),
+            key.stride(1),
+            key.stride(2),
+            key.stride(3),
+            value.stride(0),
+            value.stride(1),
+            value.stride(2),
+            value.stride(3),
+            *o_strides,
+            *m_strides,
+            kv_head_num,
+            kv_ctx,
+            num_splits,
+            GROUP_SIZE=group_size,
+            BLOCK_G=block_g,
+            BLOCK_N=block_n,
+            HEAD_DIM=head_dim_k,
+            HEAD_DIM_ACTUAL=head_dim_actual,
+            IS_SPLIT=is_split,
+            num_warps=4,
+            num_stages=2,
+        )
+        if is_split:
+            _attn_decode_combine_kernel[(batch_size * q_head_num,)](
+                po,
+                plse,
+                o,
+                M,
+                po.stride(0),
+                po.stride(1),
+                po.stride(2),
+                po.stride(3),
+                plse.stride(0),
+                plse.stride(1),
+                plse.stride(2),
+                o.stride(0),
+                o.stride(1),
+                o.stride(3),
+                M.stride(0),
+                M.stride(1),
+                q_head_num,
+                num_splits,
+                BLOCK_S=triton.next_power_of_2(num_splits),
+                HEAD_DIM=head_dim_k,
+                HEAD_DIM_ACTUAL=head_dim_actual,
+                num_warps=4,
+            )
+    return o, M
+
+
 def scaled_dot_product_attention_forward(
     query,
     key,
@@ -917,6 +1231,23 @@ def scaled_dot_product_attention_forward(
         f"q_head_num {q_head_num} != kv_head_num {kv_head_num}, "
         "enable_gqa must be True to support different head numbers."
     )
+
+    if (
+        query.shape[2] == 1
+        and attn_mask is None
+        and not is_causal
+        and key.shape[2] >= 64
+        and q_head_num > kv_head_num
+        and q_head_num % kv_head_num == 0
+        and (q_head_num // kv_head_num) <= 16
+        and HEAD_DIM_K <= 256
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+    ):
+        return _scaled_dot_product_attention_gqa_decode(
+            query, key, value, sm_scale, HEAD_DIM_K, HEAD_DIM_ACTUAL
+        )
 
     grid = lambda args: (
         triton.cdiv(query.shape[2], args["BLOCK_M"]),
