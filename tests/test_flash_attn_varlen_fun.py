@@ -49,7 +49,9 @@ def test_flash_attn_varlen_fun_cpu_reference(dtype, causal):
     atol = 1e-2 if dtype == torch.bfloat16 else 1e-5
     rtol = atol
 
-    actual = flag_gems.flash_attn_varlen_fun(q, k, v, cu_q, cu_k, scale, 4, 3, 4, causal)
+    actual = flag_gems.flash_attn_varlen_fun(
+        q, k, v, cu_q, cu_k, scale, 4, 3, 4, causal
+    )
     assert actual.shape == q.shape
     assert actual.dtype == q.dtype
     torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
