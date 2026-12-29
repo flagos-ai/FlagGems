@@ -241,8 +241,8 @@ from .floor_ import floor_
 from .floor_divide import floor_divide, floor_divide_
 from .floor_out import floor_out
 from .fmod_scalar_ import fmod_scalar_
-from .foreach_abs import _foreach_abs, foreach_abs  # noqa: F401
-from .foreach_abs_ import _foreach_abs_, foreach_abs_  # noqa: F401
+from .foreach_abs import foreach_abs
+from .foreach_abs_ import foreach_abs_
 from .foreach_acos_ import foreach_acos_
 from .foreach_add_scalar_list_ import foreach_add_scalar_list_
 from .foreach_addcdiv_scalar import foreach_addcdiv_scalar, foreach_addcdiv_scalar_list
@@ -313,8 +313,8 @@ from .foreach_rsqrt import foreach_rsqrt
 from .foreach_rsqrt_ import foreach_rsqrt_
 from .foreach_sigmoid_ import foreach_sigmoid_
 from .foreach_sign_ import foreach_sign_
-from .foreach_sin import _foreach_sin, foreach_sin  # noqa: F401
-from .foreach_sin_ import _foreach_sin_, foreach_sin_  # noqa: F401
+from .foreach_sin import foreach_sin
+from .foreach_sin_ import foreach_sin_
 from .foreach_sinh import foreach_sinh
 from .foreach_sinh_ import foreach_sinh_
 from .foreach_sqrt_ import foreach_sqrt_
@@ -717,14 +717,10 @@ __all__ = [
     "_embedding_bag_forward_only",
     "_embedding_bag_per_sample_weights_backward",
     "_flash_attention_forward",
-    "_foreach_abs",
-    "_foreach_abs_",
     "_foreach_clamp_max__ScalarList",
     "_foreach_copy_",
     "_foreach_round",
     "_foreach_round_",
-    "_foreach_sin",
-    "_foreach_sin_",
     "_foreach_sub__List",
     "_foreach_sub_List",
     "_functional_sym_constrain_range",

@@ -263,7 +263,10 @@ def group_by_device_dtype(
 
 
 def _pick_block(
-    numels: Sequence[int], max_programs: int = 1 << 18, start: int = 1024
+    numels: Sequence[int],
+    max_programs: int = 1 << 18,
+    start: int = 1024,
+    ascend_tile: bool = False,
 ) -> int:
     """Block size balancing per-program work against the 2D grid size.
 
@@ -287,6 +290,15 @@ def _pick_block(
     """
     nt = len(numels)
     max_numel = max(numels)
+    if ascend_tile and _runtime_device.vendor_name == "ascend":
+        # Ascend pays a noticeable per-program cost, so use the largest tile
+        # that compiles for the generic unary bodies (8192 lanes) instead of
+        # the smallest one that keeps the grid under max_programs.  Small
+        # tensors keep the 1024 floor to avoid wasting lanes.
+        block = 1024
+        while block < 8192 and block < max_numel:
+            block *= 2
+        return block
     for block in (1024, 2048, 4096, 8192, 16384):
         if block < start:
             continue
@@ -296,6 +308,11 @@ def _pick_block(
 
 
 _PACK_DTYPES = frozenset((torch.float16, torch.bfloat16))
+
+# The four-wide packed unary kernel is much slower than the element kernel on
+# Ascend (it splits/repacks 16-bit words with shifts and expands each fn call
+# four times per lane), so keep the element-indexed body there.
+_UNARY_PACK_OK = _runtime_device.vendor_name != "ascend"
 
 # A packed word is split by bitcasting a 16-bit value, which the XPU lowering
 # cannot carry for bf16 (``TritonXPUDtypeConvert`` fails with "Cannot bitcast
@@ -1837,7 +1854,7 @@ def _launch_group(
     max_numel = max(numels)
     if max_numel == 0:
         return
-    block = _pick_block(numels)
+    block = _pick_block(numels, ascend_tile=True)
 
     nt = len(srcs)
     # One flat Python list -> one tensor -> one H2D transfer.  Building this as
@@ -1884,7 +1901,7 @@ def _launch_group(
     else:
         kernel = (
             foreach_unary_kernel_p4
-            if _pack_ok((in_dtype, dsts[0].dtype), max_numel, values)
+            if _UNARY_PACK_OK and _pack_ok((in_dtype, dsts[0].dtype), max_numel, values)
             else foreach_unary_kernel
         )
         _launch_executor_kernel(

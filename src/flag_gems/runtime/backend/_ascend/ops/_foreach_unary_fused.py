@@ -127,6 +127,13 @@ KIND_BOOL_SRC = tl.constexpr(2)  # bool promoted to float32
 
 _MAX_SLOTS = 16
 _MAX_RANK = 8
+# A bucket whose total element count is this small is launched one tensor at a
+# time.  The fused form pays off only once the work can amortise the per-launch
+# cost, and every distinct bucket size compiles a separate K-specialised kernel,
+# so fusing a handful of tiny correctness-sized tensors buys nothing and costs a
+# compile per list length.
+_FUSE_MIN_WORK = 4096
+
 # ``round`` / ``trunc`` are built from these constants.
 #
 # libdevice's ``rint`` / ``nearbyint`` / ``round`` / ``trunc`` all exist in this
@@ -1284,29 +1291,6 @@ def _prepare(t, out_dtype, flat, inplace):
     return src, dst, out, kind, cplx
 
 
-_GENERIC_FALLBACK_WORK = 1 << 20
-_TINY_WORK_FALLBACK = 1 << 16
-
-
-def _should_use_generic(tensors):
-    """Use the generic executor for tiny or long-list small workloads.
-
-    The fused kernel packs at most ``_MAX_SLOTS`` tensors per launch, so a
-    list longer than that pays one launch per chunk, and a small tensor gives
-    it a grid smaller than the core count while each program walks all slots
-    serially.  The generic executor covers the whole list in one launch with
-    one program per tensor and its cached metadata keeps the host cost low.
-    """
-    if not isinstance(tensors, (list, tuple)) or not all(
-        isinstance(t, torch.Tensor) for t in tensors
-    ):
-        return False
-    total = sum(t.numel() for t in tensors)
-    if len(tensors) > 1 and total < _TINY_WORK_FALLBACK:
-        return True
-    return len(tensors) > _MAX_SLOTS and total < _GENERIC_FALLBACK_WORK
-
-
 def _run(spec, tensors, inplace):
     """Shared entry point: validate, bucket, and launch."""
     if isinstance(tensors, torch.Tensor):
@@ -1388,10 +1372,7 @@ def _run(spec, tensors, inplace):
     for (numel, tile, num_stages), tensors in trunc_groups.items():
         _apply_trunc(tensors, numel, tile, num_stages)
     for (kind, cplx, numel, block), items in buckets.items():
-        # Always pack up to _MAX_SLOTS tensors into one launch: separate
-        # per-tensor launches cost far more than the extra inactive lanes of
-        # a fused kernel on tiny tensors.
-        slots = _MAX_SLOTS
+        slots = _MAX_SLOTS if numel * len(items) > _FUSE_MIN_WORK else 1
         for start in range(0, len(items), slots):
             chunk = items[start : start + slots]
             _apply_flat(

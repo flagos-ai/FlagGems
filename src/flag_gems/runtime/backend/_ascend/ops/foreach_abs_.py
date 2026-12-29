@@ -48,8 +48,6 @@ amortises the per-program tile setup.
 
 import logging
 
-from ._foreach_unary_fused import _should_use_generic
-
 import torch
 import triton
 import triton.language as tl
@@ -361,10 +359,6 @@ def foreach_abs_(self, *extra):
         raise TypeError("argument 'self' must be tuple of Tensors")
     if len(tensors) == 0:
         raise RuntimeError("Tensor list must have at least one tensor.")
-    if _should_use_generic(tensors):
-        from flag_gems.ops._foreach_unary import apply_unary
-
-        return apply_unary("abs", tensors, inplace=True)
 
     groups = {}
     for t in tensors:
@@ -401,10 +395,3 @@ def foreach_abs_(self, *extra):
             for i in range(0, len(group), _NT):
                 _abs_group(group[i : i + _NT])
     return None
-
-
-# The aten entry point is registered under the leading-underscore name
-# (``_foreach_abs_``); the backend collects the functions of this package by
-# their attribute name, so the underscore alias is what makes the override live
-# for the dispatcher as well as for ``flag_gems._foreach_abs_``.
-_foreach_abs_ = foreach_abs_

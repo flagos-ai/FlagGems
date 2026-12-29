@@ -39,8 +39,6 @@ Architecture:
 
 import logging
 
-from ._foreach_unary_fused import _should_use_generic
-
 import torch
 import triton
 import triton.language as tl
@@ -415,10 +413,6 @@ def _apply_one(t):
 def foreach_sin_(self):
     logger.debug("GEMS_ASCEND FOREACH_SIN_")
     tensors = self
-    if _should_use_generic(tensors):
-        from flag_gems.ops._foreach_unary import apply_unary
-
-        return apply_unary("sin", tensors, inplace=True)
     if not isinstance(tensors, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     if len(tensors) == 0:
@@ -464,10 +458,3 @@ def foreach_sin_(self):
         for t in gappy:
             _apply_strided(t)
     return None
-
-
-# The aten entry point is registered under the leading-underscore name
-# (``_foreach_sin_``); the backend collects the functions of this package by
-# their attribute name, so the underscore alias is what makes the override live
-# for the dispatcher as well as for ``flag_gems._foreach_sin_``.
-_foreach_sin_ = foreach_sin_
