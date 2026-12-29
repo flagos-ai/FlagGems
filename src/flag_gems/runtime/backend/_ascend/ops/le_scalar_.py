@@ -102,6 +102,7 @@ _CMP_NATIVE = 0
 _CMP_F32 = 1
 _CMP_I32 = 2
 _CMP_FP64 = 3
+_CMP_BOOL_F32 = 4
 
 
 @triton.jit
@@ -120,6 +121,11 @@ def _eval_le(
         )
     if CMP_MODE == 1:
         cmp = x.to(tl.float32) <= s.to(tl.float32)
+        return cmp.to(et)
+    if CMP_MODE == 4:
+        # Bool storage is viewed as uint8 for the in-place write.  Convert
+        # every nonzero byte back to ATen truthiness before promotion.
+        cmp = (x != 0).to(tl.float32) <= s.to(tl.float32)
         return cmp.to(et)
     if CMP_MODE == 2:
         cmp = x.to(tl.int32) <= s.to(tl.int32)
@@ -273,7 +279,7 @@ def _prepare_scalar(A, B):
                 bf = float("inf")
             elif bf < -_FP32_MAX:
                 bf = float("-inf")
-        return A.view(torch.uint8), bf, _CMP_F32
+        return A.view(torch.uint8), bf, _CMP_BOOL_F32
 
     if dtype == torch.float64:
         try:
