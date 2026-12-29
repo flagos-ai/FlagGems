@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.mode import _mode_sort_histogram, _mode_sort_sweep
+from flag_gems.ops.mode import _mode_sort_histogram, _mode_sort_sweep, mode_backward
 from flag_gems.ops.topk import _get_iinfo_val
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -174,9 +174,7 @@ def _radix_sort(arr, k_bits=8, descending=False):
     return (arr_in, indices_in)
 
 
-def mode(inp, dim=-1, keepdim=False):
-    logger.debug("GEMS_METAX MODE")
-    assert -inp.ndim <= dim < inp.ndim, "Invalid dim"
+def _mode_forward(inp, dim=-1, keepdim=False):
     if inp.dtype in (torch.int8, torch.uint8) and inp.shape[dim] > 0:
         from flag_gems.ops.mode import _mode_byte
 
@@ -202,6 +200,38 @@ def mode(inp, dim=-1, keepdim=False):
         values = values.unsqueeze(dim)
         indices = indices.unsqueeze(dim)
     return ModeOut(values, indices)
+
+
+class _MetaxModeFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        values, indices = _mode_forward(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(indices)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        ctx.sizes = tuple(inp.shape)
+        ctx.mark_non_differentiable(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        if not ctx.needs_input_grad[0] or grad_values is None:
+            return None, None, None
+        (indices,) = ctx.saved_tensors
+        return (
+            mode_backward(grad_values, ctx.dim, indices, ctx.sizes, ctx.keepdim),
+            None,
+            None,
+        )
+
+
+def mode(inp, dim=-1, keepdim=False):
+    logger.debug("GEMS_METAX MODE")
+    assert -inp.ndim <= dim < inp.ndim, "Invalid dim"
+    if torch.is_grad_enabled() and inp.requires_grad:
+        values, indices = _MetaxModeFunction.apply(inp, dim, keepdim)
+        return ModeOut(values, indices)
+    return _mode_forward(inp, dim=dim, keepdim=keepdim)
 
 
 __all__ = ["mode"]
