@@ -21,6 +21,7 @@ and asymptotic expansions for large |x|.
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -29,7 +30,7 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def special_airy_ai_func(x):
     xf = x.to(tl.float32)
@@ -343,16 +344,27 @@ def special_airy_ai_func(x):
     # Override for x < -20 (negative asymptotic)
     result = tl.where(xf < -20.0, neg_asym_result, result)
 
-    return result.to(x.dtype)
+    return result
 
 
 def special_airy_ai(A):
     logger.debug("GEMS SPECIAL_AIRY_AI")
+    # ATen has no airy_ai CUDA kernel for float8 and raises NotImplementedError;
+    # the FlagGems contract matches special_psi: reject fp8 input.
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise TypeError(
+            f"special_airy_ai: unsupported dtype {A.dtype}, only float32 and float64 are supported"
+        )
+    # Match ATen: this API does not construct an autograd graph.
     return special_airy_ai_func(A)
 
 
 def special_airy_ai_out(A, *, out=None):
     logger.debug("GEMS SPECIAL_AIRY_AI_OUT")
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise TypeError(
+            f"special_airy_ai_out: unsupported dtype {A.dtype}, only float32 and float64 are supported"
+        )
     if out is None:
         return special_airy_ai_func(A)
     special_airy_ai_func(A, out0=out)

@@ -21,9 +21,15 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -122,10 +128,44 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    BLOCK_SIZE = triton.next_power_of_2(N)
-    x = x.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight)
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+    if M == 0 or N == 0:
+        if N == 0:
+            fill_scalar_(inv_rms, float("nan"))
+        return y, inv_rms
+    # Ascend's single-row tile can exceed UB. Reuse its existing bounded
+    # row-loop kernels with the fused, rather than standalone, rounding mode.
+    if runtime.device.vendor_name == "ascend" and N > 4096:
+        from flag_gems.runtime.backend._ascend.ops.rms_norm import (
+            _fused_rms_norm_forward_bounded,
+        )
+
+        return _fused_rms_norm_forward_bounded(
+            y, inv_rms, x, None if weight is None else weight.contiguous(), M, N, eps
+        )
+    # MetaX cannot launch a single 65536-lane row on a normal 40999-wide
+    # input. Reuse the bounded RMS loop (the MetaX configs use 512/1024
+    # columns), preserving this fused operator's FP32 multiply before the
+    # final storage cast. Other backends retain their original fast path.
+    if runtime.device.vendor_name == "metax" and N > 4096:
+        from flag_gems.ops.rms_norm import rms_norm_loop_kernel
+
+        with torch_device_fn.device(x.device):
+            rms_norm_loop_kernel[M,](
+                y,
+                inv_rms,
+                x,
+                x if weight is None else weight.contiguous(),
+                N,
+                eps,
+                HAS_WEIGHT=weight is not None,
+                ROUND_BEFORE_WEIGHT=False,
+            )
+        return y, inv_rms
+    BLOCK_SIZE = triton.next_power_of_2(N)
 
     with torch_device_fn.device(x.device):
         if weight is not None:
@@ -311,15 +351,64 @@ def _fused_rms_norm_backward(
     M = math.prod(input.shape[:dim])
     N = math.prod(normalized_shape)
 
+    if M == 0 or N == 0:
+        dx = (
+            torch.empty_like(input, memory_format=torch.contiguous_format)
+            if output_mask[0]
+            else None
+        )
+        dw = (
+            fill_scalar_(
+                torch.empty_like(weight, memory_format=torch.contiguous_format), 0
+            )
+            if output_mask[1]
+            else None
+        )
+        return dx, dw
     BLOCK_SIZE = triton.next_power_of_2(N)
-    x = input.contiguous()
-    dy = grad_out.contiguous()
+    x = resolve_norm_operand(input).contiguous()
+    dy = resolve_norm_operand(grad_out).contiguous()
+    weight = resolve_norm_operand(weight)
+    rstd = dense_norm_operand(rstd)
 
     dx = None
     if output_mask[0]:
         dx = torch.empty_like(x)
         with torch_device_fn.device(x.device):
-            if weight is not None:
+            if runtime.device.vendor_name == "ascend" and N > 4096:
+                from flag_gems.runtime.backend._ascend.ops.rms_norm import (
+                    _fused_rms_norm_dx_bounded,
+                )
+
+                _fused_rms_norm_dx_bounded(
+                    dx,
+                    dy,
+                    rstd,
+                    x,
+                    None if weight is None else weight.contiguous(),
+                    M,
+                    N,
+                    eps,
+                )
+            elif runtime.device.vendor_name == "metax" and N > 4096:
+                from flag_gems.ops.rms_norm import rms_norm_grad_dx_loop_kernel
+
+                rms_norm_grad_dx_loop_kernel[M,](
+                    x,
+                    dy,
+                    rstd,
+                    dx,
+                    x if weight is None else weight.contiguous(),
+                    N,
+                    1,
+                    N,
+                    1,
+                    N,
+                    eps,
+                    1024,
+                    HAS_WEIGHT=weight is not None,
+                )
+            elif weight is not None:
                 weight = weight.contiguous()
                 _fused_rms_norm_grad_dx_kernel[M,](
                     x, dy, rstd, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
