@@ -304,6 +304,7 @@ tests/test_special_gammainc.py  # test_special_gammainc_broadcast fails on NPU
 tests/test_special_hermite_polynomial_h.py  # test_special_hermite_polynomial_h_out_of_range fails on NPU
 tests/test_special_modified_bessel_k0.py  # test_special_modified_bessel_k0 fails on NPU
 tests/test_special_psi.py  # test_special_psi fails on NPU
+tests/test_special_legendre_polynomial_p.py  # times out on NPU (BiShengHIR hang on static_range recurrence kernel)
 tests/test_special_round.py  # test_special_round fails on NPU
 tests/test_special_scaled_modified_bessel_k0.py  # test_special_scaled_modified_bessel_k0 fails on NPU
 tests/test_special_shifted_chebyshev_polynomial_u.py  # test_special_shifted_chebyshev_polynomial_u_scalar_n fails on NPU
