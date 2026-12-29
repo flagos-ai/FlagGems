@@ -542,7 +542,7 @@ def _eigh_real_padded(A_flat, n, UPLO, compute_v):
             PAD=pad,
             num_warps=4,
         )
-    sweeps = 7 if pad <= 64 else 6
+    sweeps = 7 if pad <= 64 else 9
     _launch_jacobi_padded(W_T, V_T, n, pad, batch, sweeps)
     LAM = torch.empty((batch, pad), dtype=torch.float32, device=A_flat.device)
     W_out = torch.empty((batch, n), dtype=torch.float32, device=A_flat.device)
@@ -644,7 +644,7 @@ def _eigh_complex_impl(A_flat, n, UPLO, compute_v):
             PAD=pad,
             num_warps=4,
         )
-    sweeps = 7 if pad <= 64 else 6
+    sweeps = 7 if pad <= 64 else 9
     _launch_jacobi_padded(W_T, V_T, real_n, pad, batch, sweeps)
     LAM = torch.empty((batch, pad), dtype=torch.float32, device=A_flat.device)
     W_real = torch.empty((batch, real_n), dtype=torch.float32, device=A_flat.device)
