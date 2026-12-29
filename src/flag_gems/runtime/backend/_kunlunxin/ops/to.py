@@ -20,6 +20,9 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.to import (
+    _allocate_preserve_format as _generic_allocate_preserve_format,
+)
 from flag_gems.runtime import torch_device_fn
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -35,7 +38,7 @@ logger = logging.getLogger(__name__)
 # dispatch key (dispatch is driven by the destination device, so plain calls
 # would recurse into the registered to_copy/copy_ overrides).
 try:
-    _XPU_NATIVE_CPU_COPY = torch.library.get_kernel(torch.ops.aten.copy_.default, "CPU")
+    _XPU_NATIVE_CPU_COPY = torch.library.get_kernel("aten::copy_", "CPU")
     _CPU_KS = torch._C.DispatchKeySet(torch._C.DispatchKey.CPU)
 except Exception:  # pragma: no cover - defensive fallback
     _XPU_NATIVE_CPU_COPY = None
@@ -170,7 +173,11 @@ def _to_copy_contiguous(inp, out, target_dtype):
         # Inline bit-length instead of triton.next_power_of_2 (identical result:
         # smallest pow2 >= n) -- the triton helper costs ~2.8us/call of pure
         # Python, which on a tiny host-bound cast chain is pure latency tax.
+        # Small contiguous casts keep a 256-element minimum tile: a masked
+        # over-sized tile is safe and avoids the slow small-tile case.
         block_size = 1 << (n_elements - 1).bit_length() if n_elements > 1 else 1
+        if block_size < 256:
+            block_size = 256
         if block_size > 16384:
             block_size = 16384
     else:
@@ -261,11 +268,18 @@ def _normalize_memory_format(
 
 
 def _allocate_preserve_format(x: torch.Tensor, empty_kwargs: dict) -> torch.Tensor:
-    """Recreate tensor storage while honoring preserve_format semantics."""
-    if torch.ops.aten.is_non_overlapping_and_dense(x):
-        return torch.empty_strided(x.size(), x.stride(), **empty_kwargs)
-    # Fall back to PyTorch's best-effort layout suggestion when stride replication is unsafe.
-    return torch.empty_like(x, memory_format=torch.preserve_format, **empty_kwargs)
+    shape = tuple(x.size())
+    strides = x.stride()
+    if (
+        len(shape) == 2
+        and shape[0] > 1
+        and shape[1] > 1
+        and strides[0] > 0
+        and strides[1] > strides[0] * (shape[0] - 1)
+        and (strides[0] != 1 or strides[1] != shape[0])
+    ):
+        return torch.empty_strided(shape, (1, shape[0]), **empty_kwargs)
+    return _generic_allocate_preserve_format(x, empty_kwargs)
 
 
 # func: _to_copy(Tensor self, *, ScalarType? dtype=None, Layout? layout=None, Device? device=None,
@@ -280,6 +294,7 @@ def to_copy(
     non_blocking=False,
     memory_format=None,
 ):
+    logger.debug("GEMS_KUNLUNXIN TO_COPY")
     if x.dtype == torch.bfloat16:
         to_dtype_fn = _to_copy_func_close_interleave
     else:
@@ -351,7 +366,7 @@ def to_copy(
         # anywhere in FlagGems) so a later resolve_conj materializes the
         # conjugated values as expected.
         if x.is_conj() and not out.is_conj():
-            out = torch.ops.aten.conj(out)
+            out = out.conj()
         return out
 
     if target_device != x.device or (
@@ -377,7 +392,6 @@ def to_copy(
         _XPU_NATIVE_CPU_COPY.call_boxed(_CPU_KS, out, x.contiguous(), False)
         return out
 
-    logger.debug("GEMS_KUNLUNXIN TO_COPY")
     empty_kwargs = {"dtype": target_dtype, "device": target_device}
 
     if target_memory_format is torch.preserve_format:
