@@ -16,6 +16,7 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.deprecated.cutlass_scaled_mm import (
@@ -23,6 +24,7 @@ from flag_gems.deprecated.cutlass_scaled_mm import (
 )
 from flag_gems.deprecated.cutlass_scaled_mm import cutlass_scaled_mm_fp8 as _csmm
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 FP8_DTYPES = tuple(
@@ -136,7 +138,48 @@ def _prepare_scaled_mm(
     return scale_a, scale_b, bias, out, row_a, row_b
 
 
-def _scaled_mm_impl(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, out):
+@libentry()
+@triton.jit
+def _widen_inputs(A, B, X, Y, P, Q, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    a = tl.load(A + i, i < P, other=0.0)
+    b = tl.load(B + i, i < Q, other=0.0)
+    tl.store(X + i, a.to(tl.float16), i < P)
+    tl.store(Y + i, b.to(tl.float16), i < Q)
+
+
+def _is_large_dense_fp8_pair(a, b):
+    if a.ndim != 2 or b.ndim != 2:
+        return False
+    m, k = a.shape
+    n = b.shape[1]
+    fp8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+    return (
+        min(m, n, k) >= 256
+        and m % 64 == n % 64 == k % 64 == 0
+        and a.dtype in fp8
+        and b.dtype in fp8
+        and a.stride() == (k, 1)
+        and b.stride() == (1, k)
+        # Bound the two temporary FP16 buffers to 16 MiB in total.
+        and a.numel() + b.numel() <= 8 * 1024 * 1024
+    )
+
+
+def _scaled_mm_impl(
+    self,
+    mat2,
+    scale_a,
+    scale_b,
+    bias,
+    scale_result,
+    out_dtype,
+    out,
+    *,
+    tile=(32, 64, 32),
+    widen=False,
+    **launch_options,
+):
     scale_a, scale_b, bias, out, row_a, row_b = _prepare_scaled_mm(
         self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, out
     )
@@ -148,7 +191,17 @@ def _scaled_mm_impl(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
         if _can_use_cutlass_scaled_mm(self, mat2, scale_a, scale_b, bias, out):
             _csmm(out, self, mat2, scale_a, scale_b, bias)
         else:
-            bm, bn, bk = (32, 64, 32)
+            if widen:
+                # Dense inputs only. Decode each element once and preserve
+                # the column-major layout of the right-hand matrix.
+                a = torch.empty_like(self, dtype=torch.float16)
+                b = torch.empty_like(mat2, dtype=torch.float16)
+                p, q = a.numel(), b.numel()
+                _widen_inputs[(triton.cdiv(max(p, q), 1024),)](
+                    self, mat2, a, b, p, q, 1024
+                )
+                self, mat2 = a, b
+            bm, bn, bk = tile
             scaled_mm_kernel[(triton.cdiv(M, bm), triton.cdiv(N, bn))](
                 self,
                 mat2,
@@ -169,6 +222,7 @@ def _scaled_mm_impl(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
                 bn,
                 bk,
                 False,
+                **launch_options,
             )
     return out
 
