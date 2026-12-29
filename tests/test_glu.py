@@ -59,3 +59,15 @@ def test_glu_backward(shape, dtype):
         res_in_grad = flag_gems.glu_backward(res_out, res_inp, dim=dim)
 
         utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.glu
+@pytest.mark.parametrize("shape", [(16, 16384), (64, 32768)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_glu_large_last_dim(shape, dtype):
+    res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(res_inp, True)
+
+    ref_out = torch.nn.functional.glu(ref_inp, dim=-1)
+    res_out = flag_gems.glu(res_inp, dim=-1)
+    utils.gems_assert_close(res_out, ref_out, dtype)

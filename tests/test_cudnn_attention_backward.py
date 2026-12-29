@@ -70,6 +70,87 @@ def _skip_without_aten_reference():
     _skip_acdnn_unsupported()
 
 
+def _cudnn_backward_ref(
+    Q_bhsd,
+    K_bhsd,
+    V_bhsd,
+    dOut_bhsd,
+    out_bhsd,
+    lse,
+    philox_seed,
+    philox_offset,
+    bias_for_aten,
+    math_bias,
+    q_seq_len,
+    kv_seq_len,
+    is_causal,
+    scale,
+):
+    """Return ``(dQ, dK, dV, lse_for_gems, saved_out)`` in BHSD layout.
+
+    On Iluvatar the ATen forward drops an additive bias from the saved LSE and
+    the ATen biased backward disagrees with the fp64 math reference, so biased
+    cases compare against an independent math reference instead.  That forward
+    is also biased-inaccurate for causal non-square shapes, so the math
+    forward's ``out`` is returned as the candidate's saved forward state: the
+    backward must receive ``out`` and ``lse`` from the *same* forward.
+    """
+    if flag_gems.vendor_name == "iluvatar" and math_bias is not None:
+        math_out, math_lse, math_dQ, math_dK, math_dV, _ = (
+            utils.attention_backward_reference(
+                Q_bhsd,
+                K_bhsd,
+                V_bhsd,
+                dOut_bhsd,
+                math_bias,
+                scale,
+                is_causal,
+                top_left_causal=False,
+            )
+        )
+        return (
+            math_dQ,
+            math_dK,
+            math_dV,
+            math_lse.float().to(flag_gems.device),
+            math_out,
+        )
+
+    ref_dQ_bhsd, ref_dK_bhsd, ref_dV_bhsd = torch.ops.aten._cudnn_attention_backward(
+        utils.to_reference(dOut_bhsd),
+        utils.to_reference(Q_bhsd),
+        utils.to_reference(K_bhsd),
+        utils.to_reference(V_bhsd),
+        utils.to_reference(out_bhsd),
+        utils.to_reference(lse),
+        philox_seed,
+        philox_offset,
+        bias_for_aten,
+        None,
+        None,
+        q_seq_len,
+        kv_seq_len,
+        0.0,
+        is_causal,
+        scale=scale,
+    )
+    return ref_dQ_bhsd, ref_dK_bhsd, ref_dV_bhsd, _lse_for_gems(lse), None
+
+
+def _lse_for_gems(lse):
+    """Return the saved LSE in the natural-log convention FlagGems expects.
+
+    Iluvatar's opaque ATen attention forwards (corex 4.5.0) save
+    ``-log2(sum(exp(scores)))`` instead of the natural-log logsumexp produced
+    by FlagGems' own forward/backward pair.  The vendor backward is calibrated
+    to the vendor convention, so it keeps receiving the raw value; only the
+    FlagGems candidate is given the converted one.
+    """
+    if flag_gems.vendor_name == "iluvatar":
+        return -lse * math.log(2)
+    return lse
+
+
 def make_qkv(batch, num_head, q_seq_len, kv_seq_len, head_size, dtype, device):
     dev = torch_device_fn.current_device()
     set_philox_state(1234567890, 0, dev)
@@ -207,38 +288,38 @@ def test_cudnn_attention_backward(
     out_bhsd = out.permute(0, 2, 1, 3).contiguous()
     dOut_bhsd = dOut.permute(0, 2, 1, 3).contiguous()
 
-    ref_dOut_bhsd = utils.to_reference(dOut_bhsd)
-    ref_Q_bhsd = utils.to_reference(Q_bhsd)
-    ref_K_bhsd = utils.to_reference(K_bhsd)
-    ref_V_bhsd = utils.to_reference(V_bhsd)
-    ref_out_bhsd = utils.to_reference(out_bhsd)
-    ref_lse = utils.to_reference(lse)
-
     (
         ref_dQ_bhsd,
         ref_dK_bhsd,
         ref_dV_bhsd,
-    ) = torch.ops.aten._cudnn_attention_backward(
-        ref_dOut_bhsd,
-        ref_Q_bhsd,
-        ref_K_bhsd,
-        ref_V_bhsd,
-        ref_out_bhsd,
-        ref_lse,
+        lse_gems,
+        saved_out,
+    ) = _cudnn_backward_ref(
+        Q_bhsd,
+        K_bhsd,
+        V_bhsd,
+        dOut_bhsd,
+        out_bhsd,
+        lse,
         philox_seed,
         philox_offset,
         attn_bias,
-        None,
-        None,
+        attn_bias,
         q_seq_len,
         kv_seq_len,
-        0.0,
         is_causal,
-        scale=scale,
+        scale,
     )
     ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
+
+    if saved_out is not None:
+        # Biased case: the reference is the math forward.  Give the candidate
+        # that same forward state so `out` and `lse` are mutually consistent.
+        saved_out = saved_out.to(dtype).to(flag_gems.device)
+    else:
+        saved_out = out_bhsd
 
     (
         dQ_bhsd,
@@ -249,8 +330,8 @@ def test_cudnn_attention_backward(
         Q_bhsd,
         K_bhsd,
         V_bhsd,
-        out_bhsd,
-        lse,
+        saved_out,
+        lse_gems,
         philox_seed,
         philox_offset,
         attn_bias,
@@ -267,9 +348,13 @@ def test_cudnn_attention_backward(
     dK = dK_bhsd.permute(0, 2, 1, 3).contiguous()
     dV = dV_bhsd.permute(0, 2, 1, 3).contiguous()
 
-    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True)
-    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True)
-    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True)
+    # Elements near zero carry an absolute error set by the dtype's
+    # quantization step from a different KV-reduction order; size atol to it
+    # (same rationale as test_cudnn_attention_backward_dual_dim_bias).
+    grad_atol = 8 * torch.finfo(dtype).eps
+    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=grad_atol)
+    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True, atol=grad_atol)
+    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=grad_atol)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -392,48 +477,46 @@ def test_cudnn_attention_backward_dropout_neg_degrades_to_zero(dtype):
     out_bhsd = out.permute(0, 2, 1, 3).contiguous()
     dOut_bhsd = dOut.permute(0, 2, 1, 3).contiguous()
 
-    ref_dOut_bhsd = utils.to_reference(dOut_bhsd)
-    ref_Q_bhsd = utils.to_reference(Q_bhsd)
-    ref_K_bhsd = utils.to_reference(K_bhsd)
-    ref_V_bhsd = utils.to_reference(V_bhsd)
-    ref_out_bhsd = utils.to_reference(out_bhsd)
-    ref_lse = utils.to_reference(lse)
-
-    # ATen reference computed with dropout_p=0.0: negative dropout_p takes the
-    # no-dropout path, so the gradients must match the ATen no-dropout result.
     (
         ref_dQ_bhsd,
         ref_dK_bhsd,
         ref_dV_bhsd,
-    ) = torch.ops.aten._cudnn_attention_backward(
-        ref_dOut_bhsd,
-        ref_Q_bhsd,
-        ref_K_bhsd,
-        ref_V_bhsd,
-        ref_out_bhsd,
-        ref_lse,
+        lse_gems,
+        saved_out,
+    ) = _cudnn_backward_ref(
+        Q_bhsd,
+        K_bhsd,
+        V_bhsd,
+        dOut_bhsd,
+        out_bhsd,
+        lse,
         philox_seed,
         philox_offset,
         None,
         None,
-        None,
         q_seq_len,
         kv_seq_len,
-        0.0,
         False,
-        scale=scale,
+        scale,
     )
     ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
+
+    if saved_out is not None:
+        # Biased case: the reference is the math forward.  Give the candidate
+        # that same forward state so `out` and `lse` are mutually consistent.
+        saved_out = saved_out.to(dtype).to(flag_gems.device)
+    else:
+        saved_out = out_bhsd
 
     dQ_neg_bhsd, dK_neg_bhsd, dV_neg_bhsd = flag_gems.cudnn_attention_backward(
         dOut_bhsd,
         Q_bhsd,
         K_bhsd,
         V_bhsd,
-        out_bhsd,
-        lse,
+        saved_out,
+        lse_gems,
         philox_seed,
         philox_offset,
         None,
@@ -518,46 +601,46 @@ def test_cudnn_attention_backward_scale(dtype, softmax_scale):
     out_bhsd = out.permute(0, 2, 1, 3).contiguous()
     dOut_bhsd = dOut.permute(0, 2, 1, 3).contiguous()
 
-    ref_dOut_bhsd = utils.to_reference(dOut_bhsd)
-    ref_Q_bhsd = utils.to_reference(Q_bhsd)
-    ref_K_bhsd = utils.to_reference(K_bhsd)
-    ref_V_bhsd = utils.to_reference(V_bhsd)
-    ref_out_bhsd = utils.to_reference(out_bhsd)
-    ref_lse = utils.to_reference(lse)
-
     (
         ref_dQ_bhsd,
         ref_dK_bhsd,
         ref_dV_bhsd,
-    ) = torch.ops.aten._cudnn_attention_backward(
-        ref_dOut_bhsd,
-        ref_Q_bhsd,
-        ref_K_bhsd,
-        ref_V_bhsd,
-        ref_out_bhsd,
-        ref_lse,
+        lse_gems,
+        saved_out,
+    ) = _cudnn_backward_ref(
+        Q_bhsd,
+        K_bhsd,
+        V_bhsd,
+        dOut_bhsd,
+        out_bhsd,
+        lse,
         philox_seed,
         philox_offset,
         None,
         None,
-        None,
         q_seq_len,
         kv_seq_len,
-        0.0,
         False,
-        scale=scale,
+        scale,
     )
     ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
+
+    if saved_out is not None:
+        # Biased case: the reference is the math forward.  Give the candidate
+        # that same forward state so `out` and `lse` are mutually consistent.
+        saved_out = saved_out.to(dtype).to(flag_gems.device)
+    else:
+        saved_out = out_bhsd
 
     dQ_bhsd, dK_bhsd, dV_bhsd = flag_gems.cudnn_attention_backward(
         dOut_bhsd,
         Q_bhsd,
         K_bhsd,
         V_bhsd,
-        out_bhsd,
-        lse,
+        saved_out,
+        lse_gems,
         philox_seed,
         philox_offset,
         None,
@@ -574,9 +657,13 @@ def test_cudnn_attention_backward_scale(dtype, softmax_scale):
     dK = dK_bhsd.permute(0, 2, 1, 3).contiguous()
     dV = dV_bhsd.permute(0, 2, 1, 3).contiguous()
 
-    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True)
-    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True)
-    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True)
+    # Elements near zero carry an absolute error set by the dtype's
+    # quantization step from a different KV-reduction order; size atol to it
+    # (same rationale as test_cudnn_attention_backward_dual_dim_bias).
+    grad_atol = 8 * torch.finfo(dtype).eps
+    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=grad_atol)
+    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True, atol=grad_atol)
+    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=grad_atol)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -669,46 +756,46 @@ def test_cudnn_attention_backward_attn_bias_shapes(dtype, batch, bias_shape):
     out_bhsd = out.permute(0, 2, 1, 3).contiguous()
     dOut_bhsd = dOut.permute(0, 2, 1, 3).contiguous()
 
-    ref_dOut_bhsd = utils.to_reference(dOut_bhsd)
-    ref_Q_bhsd = utils.to_reference(Q_bhsd)
-    ref_K_bhsd = utils.to_reference(K_bhsd)
-    ref_V_bhsd = utils.to_reference(V_bhsd)
-    ref_out_bhsd = utils.to_reference(out_bhsd)
-    ref_lse = utils.to_reference(lse)
-
     (
         ref_dQ_bhsd,
         ref_dK_bhsd,
         ref_dV_bhsd,
-    ) = torch.ops.aten._cudnn_attention_backward(
-        ref_dOut_bhsd,
-        ref_Q_bhsd,
-        ref_K_bhsd,
-        ref_V_bhsd,
-        ref_out_bhsd,
-        ref_lse,
+        lse_gems,
+        saved_out,
+    ) = _cudnn_backward_ref(
+        Q_bhsd,
+        K_bhsd,
+        V_bhsd,
+        dOut_bhsd,
+        out_bhsd,
+        lse,
         philox_seed,
         philox_offset,
         bias_4d,
-        None,
-        None,
+        bias_4d,
         q_seq_len,
         kv_seq_len,
-        0.0,
         False,
-        scale=scale,
+        scale,
     )
     ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
+
+    if saved_out is not None:
+        # Biased case: the reference is the math forward.  Give the candidate
+        # that same forward state so `out` and `lse` are mutually consistent.
+        saved_out = saved_out.to(dtype).to(flag_gems.device)
+    else:
+        saved_out = out_bhsd
 
     dQ_bhsd, dK_bhsd, dV_bhsd = flag_gems.cudnn_attention_backward(
         dOut_bhsd,
         Q_bhsd,
         K_bhsd,
         V_bhsd,
-        out_bhsd,
-        lse,
+        saved_out,
+        lse_gems,
         philox_seed,
         philox_offset,
         attn_bias,
@@ -725,9 +812,13 @@ def test_cudnn_attention_backward_attn_bias_shapes(dtype, batch, bias_shape):
     dK = dK_bhsd.permute(0, 2, 1, 3).contiguous()
     dV = dV_bhsd.permute(0, 2, 1, 3).contiguous()
 
-    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True)
-    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True)
-    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True)
+    # Elements near zero carry an absolute error set by the dtype's
+    # quantization step from a different KV-reduction order; size atol to it
+    # (same rationale as test_cudnn_attention_backward_dual_dim_bias).
+    grad_atol = 8 * torch.finfo(dtype).eps
+    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=grad_atol)
+    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True, atol=grad_atol)
+    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=grad_atol)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -831,46 +922,46 @@ def test_cudnn_attention_backward_dual_dim_bias(
     out_bhsd = out.permute(0, 2, 1, 3).contiguous()
     dOut_bhsd = dOut.permute(0, 2, 1, 3).contiguous()
 
-    ref_dOut_bhsd = utils.to_reference(dOut_bhsd)
-    ref_Q_bhsd = utils.to_reference(Q_bhsd)
-    ref_K_bhsd = utils.to_reference(K_bhsd)
-    ref_V_bhsd = utils.to_reference(V_bhsd)
-    ref_out_bhsd = utils.to_reference(out_bhsd)
-    ref_lse = utils.to_reference(lse)
-
     (
         ref_dQ_bhsd,
         ref_dK_bhsd,
         ref_dV_bhsd,
-    ) = torch.ops.aten._cudnn_attention_backward(
-        ref_dOut_bhsd,
-        ref_Q_bhsd,
-        ref_K_bhsd,
-        ref_V_bhsd,
-        ref_out_bhsd,
-        ref_lse,
+        lse_gems,
+        saved_out,
+    ) = _cudnn_backward_ref(
+        Q_bhsd,
+        K_bhsd,
+        V_bhsd,
+        dOut_bhsd,
+        out_bhsd,
+        lse,
         philox_seed,
         philox_offset,
         attn_bias,
-        None,
-        None,
+        attn_bias,
         q_seq_len,
         kv_seq_len,
-        0.0,
         is_causal,
-        scale=scale,
+        scale,
     )
     ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
+
+    if saved_out is not None:
+        # Biased case: the reference is the math forward.  Give the candidate
+        # that same forward state so `out` and `lse` are mutually consistent.
+        saved_out = saved_out.to(dtype).to(flag_gems.device)
+    else:
+        saved_out = out_bhsd
 
     dQ_bhsd, dK_bhsd, dV_bhsd = flag_gems.cudnn_attention_backward(
         dOut_bhsd,
         Q_bhsd,
         K_bhsd,
         V_bhsd,
-        out_bhsd,
-        lse,
+        saved_out,
+        lse_gems,
         philox_seed,
         philox_offset,
         attn_bias,
@@ -1128,46 +1219,46 @@ def test_cudnn_attention_backward_value_head_dim(dtype, head_size, value_head_si
     out_bhsd = out.permute(0, 2, 1, 3).contiguous()
     dOut_bhsd = dOut.permute(0, 2, 1, 3).contiguous()
 
-    ref_dOut_bhsd = utils.to_reference(dOut_bhsd)
-    ref_Q_bhsd = utils.to_reference(Q_bhsd)
-    ref_K_bhsd = utils.to_reference(K_bhsd)
-    ref_V_bhsd = utils.to_reference(V_bhsd)
-    ref_out_bhsd = utils.to_reference(out_bhsd)
-    ref_lse = utils.to_reference(lse)
-
     (
         ref_dQ_bhsd,
         ref_dK_bhsd,
         ref_dV_bhsd,
-    ) = torch.ops.aten._cudnn_attention_backward(
-        ref_dOut_bhsd,
-        ref_Q_bhsd,
-        ref_K_bhsd,
-        ref_V_bhsd,
-        ref_out_bhsd,
-        ref_lse,
+        lse_gems,
+        saved_out,
+    ) = _cudnn_backward_ref(
+        Q_bhsd,
+        K_bhsd,
+        V_bhsd,
+        dOut_bhsd,
+        out_bhsd,
+        lse,
         philox_seed,
         philox_offset,
         None,
         None,
-        None,
         q_seq_len,
         kv_seq_len,
-        0.0,
         False,
-        scale=scale,
+        scale,
     )
     ref_dQ = ref_dQ_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dK = ref_dK_bhsd.permute(0, 2, 1, 3).contiguous()
     ref_dV = ref_dV_bhsd.permute(0, 2, 1, 3).contiguous()
+
+    if saved_out is not None:
+        # Biased case: the reference is the math forward.  Give the candidate
+        # that same forward state so `out` and `lse` are mutually consistent.
+        saved_out = saved_out.to(dtype).to(flag_gems.device)
+    else:
+        saved_out = out_bhsd
 
     dQ_bhsd, dK_bhsd, dV_bhsd = flag_gems.cudnn_attention_backward(
         dOut_bhsd,
         Q_bhsd,
         K_bhsd,
         V_bhsd,
-        out_bhsd,
-        lse,
+        saved_out,
+        lse_gems,
         philox_seed,
         philox_offset,
         None,
@@ -1184,6 +1275,10 @@ def test_cudnn_attention_backward_value_head_dim(dtype, head_size, value_head_si
     dK = dK_bhsd.permute(0, 2, 1, 3).contiguous()
     dV = dV_bhsd.permute(0, 2, 1, 3).contiguous()
 
-    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True)
-    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True)
-    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True)
+    # Elements near zero carry an absolute error set by the dtype's
+    # quantization step from a different KV-reduction order; size atol to it
+    # (same rationale as test_cudnn_attention_backward_dual_dim_bias).
+    grad_atol = 8 * torch.finfo(dtype).eps
+    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=grad_atol)
+    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True, atol=grad_atol)
+    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=grad_atol)
