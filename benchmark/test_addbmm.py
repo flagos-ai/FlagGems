@@ -50,24 +50,3 @@ def test_addbmm():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
-
-
-def _backward_input_fn(b, m, n, k, dtype, device, b_column_major):
-    for bias, inp1, inp2 in _input_fn(b, m, n, k, dtype, device, b_column_major):
-        # Non-unit scales ensure the reference executes the same three scaled
-        # gradients that the fused candidate produces.
-        yield bias, inp1, inp2, {"beta": 0.75, "alpha": -0.5}
-
-
-@pytest.mark.addbmm_backward
-def test_addbmm_backward():
-    bench = base.BlasBenchmark(
-        op_name="addbmm",
-        input_fn=_backward_input_fn,
-        torch_op=torch.addbmm,
-        dtypes=consts.FLOAT_DTYPES,
-        is_backward=True,
-    )
-    # Autograd fallthrough routes the registered torch.addbmm call through the
-    # fused AddbmmFunction backward used by applications.
-    bench.run()
