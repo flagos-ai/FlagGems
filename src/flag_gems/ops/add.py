@@ -25,6 +25,7 @@ from flag_gems.utils.arithmetic_contracts import (
     normalize_binary_devices,
     validate_alpha,
 )
+from flag_gems.utils.lazy_bits import physical_view
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,8 @@ def _add_backward_kernel(
     alpha_imag,
     BLOCK_SIZE: tl.constexpr,
     GRAD_COMPLEX: tl.constexpr,
+    CONJUGATE: tl.constexpr,
+    NEGATIVE: tl.constexpr,
     SELF_COMPLEX: tl.constexpr,
     OTHER_COMPLEX: tl.constexpr,
     STORE_SELF: tl.constexpr,
@@ -89,9 +92,14 @@ def _add_backward_kernel(
         grad_offsets = offsets * 2
         grad_real = tl.load(grad_output_ptr + grad_offsets, mask=mask, other=0.0)
         grad_imag = tl.load(grad_output_ptr + grad_offsets + 1, mask=mask, other=0.0)
+        if CONJUGATE:
+            grad_imag = -grad_imag
     else:
         grad_real = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
         grad_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+    if NEGATIVE:
+        grad_real = -grad_real
+        grad_imag = -grad_imag
 
     # handle_r_to_c for self is either an alias (the common same-dtype path) or
     # a real/complex cast folded into this same kernel.
@@ -140,6 +148,9 @@ def _add_backward_impl(
     if not needs_self and not needs_other:
         return None, None
 
+    # The kernel reads the storage of the gradient and applies the bits of a
+    # conjugate or negative view itself.
+    grad_output, conjugated, negative = physical_view(grad_output)
     grad_output = grad_output.contiguous()
     grad_view = (
         torch.view_as_real(grad_output)  # allow-torch-compute
@@ -148,8 +159,10 @@ def _add_backward_impl(
     )
 
     # The self derivative is identity. Reuse grad_output when its dtype already
-    # matches instead of launching a copy kernel.
-    store_self = needs_self and self_dtype != grad_output.dtype
+    # matches and no bit is set on it, instead of writing another copy.
+    store_self = needs_self and (
+        self_dtype != grad_output.dtype or conjugated or negative
+    )
     if not needs_self:
         grad_self = None
         grad_self_view = grad_view
@@ -166,30 +179,31 @@ def _add_backward_impl(
         grad_other_view = grad_view
 
     n_elements = grad_output.numel()
-    if n_elements == 0 or (not store_self and not needs_other):
-        return grad_self, grad_other
+    if n_elements != 0 and (store_self or needs_other):
+        alpha_value = complex(alpha)
+        # A fixed tile keeps one grid for every shape and dtype. H20 measurements
+        # compare 1024 and 2048 elements before selecting the submitted value.
+        block_size = 2048
+        grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+        with torch_device_fn.device(grad_output.device):
+            _add_backward_kernel[grid](
+                grad_view.reshape(-1),
+                grad_self_view.reshape(-1),
+                grad_other_view.reshape(-1),
+                n_elements,
+                alpha_value.real,
+                alpha_value.imag,
+                BLOCK_SIZE=block_size,
+                GRAD_COMPLEX=grad_output.is_complex(),
+                CONJUGATE=conjugated,
+                NEGATIVE=negative,
+                SELF_COMPLEX=needs_self and self_dtype.is_complex,
+                OTHER_COMPLEX=needs_other and other_dtype.is_complex,
+                STORE_SELF=store_self,
+                STORE_OTHER=needs_other,
+                LARGE=n_elements > 2147483647,
+            )
 
-    alpha_value = complex(alpha)
-    # A fixed tile keeps one grid for every shape and dtype. H20 measurements
-    # compare 1024 and 2048 elements before selecting the submitted value.
-    block_size = 2048
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(grad_output.device):
-        _add_backward_kernel[grid](
-            grad_view.reshape(-1),
-            grad_self_view.reshape(-1),
-            grad_other_view.reshape(-1),
-            n_elements,
-            alpha_value.real,
-            alpha_value.imag,
-            BLOCK_SIZE=block_size,
-            GRAD_COMPLEX=grad_output.is_complex(),
-            SELF_COMPLEX=self_dtype.is_complex,
-            OTHER_COMPLEX=other_dtype.is_complex,
-            STORE_SELF=store_self,
-            STORE_OTHER=needs_other,
-            LARGE=n_elements > 2147483647,
-        )
     return grad_self, grad_other
 
 
@@ -206,8 +220,8 @@ def add_backward(grad_output, alpha=1):
 class AddFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, other, alpha):
-        ctx.self_dtype = input.dtype
-        ctx.other_dtype = other.dtype
+        ctx.self_dtype = input.dtype if isinstance(input, torch.Tensor) else None
+        ctx.other_dtype = other.dtype if isinstance(other, torch.Tensor) else None
         ctx.alpha = alpha
         return _add_impl(input, other, alpha=alpha)
 
@@ -283,11 +297,10 @@ def add(A, B, *, alpha=1):
     logger.debug("GEMS ADD")
     validate_alpha(A, B, alpha)
     A, B = normalize_binary_devices(A, B)
-    if (
-        torch.is_grad_enabled()
-        and isinstance(A, torch.Tensor)
-        and isinstance(B, torch.Tensor)
-        and (A.requires_grad or B.requires_grad)
+    # add.Tensor falls through the Autograd key: the node is built here.
+    if torch.is_grad_enabled() and (
+        (isinstance(A, torch.Tensor) and A.requires_grad)
+        or (isinstance(B, torch.Tensor) and B.requires_grad)
     ):
         return AddFunction.apply(A, B, alpha)
     return _add_impl(A, B, alpha=alpha)
