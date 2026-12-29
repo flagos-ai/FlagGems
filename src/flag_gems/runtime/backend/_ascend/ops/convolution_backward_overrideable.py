@@ -126,6 +126,7 @@ def _im2col_kernel(
 
 
 def _im2col(x, kh, kw, dh, dw, ph, pw, sh, sw, out_h, out_w):
+    x = x.contiguous()
     n, c, h, w = x.shape
     rows_total = c * kh * kw
     L = out_h * out_w
@@ -335,7 +336,7 @@ def _col2im_kernel(
         h_off = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
         w_off = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
         acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
-        input_base = input_ptr + n_idx * in_stride_n
+        input_base = input_ptr + n_idx.to(tl.int64) * in_stride_n
         for kh in tl.static_range(0, KH):
             for kw in tl.static_range(0, KW):
                 h_num = h_off[:, None] + PH - kh * DH
@@ -350,13 +351,22 @@ def _col2im_kernel(
                 c_k = c_idx * KH * KW + kh * KW + kw
                 l_idx = l_h * L_w + l_w
                 val = tl.load(
-                    input_base + c_k * in_stride_ck + l_idx * in_stride_l,
+                    input_base
+                    + c_k.to(tl.int64) * in_stride_ck
+                    + l_idx.to(tl.int64) * in_stride_l,
                     mask=valid,
                     other=0.0,
                 )
                 acc += val
-        out_base = output_ptr + n_idx * out_stride_n + c_idx * out_stride_c
-        out_offsets = h_off[:, None] * out_stride_h + w_off[None, :] * out_stride_w
+        out_base = (
+            output_ptr
+            + n_idx.to(tl.int64) * out_stride_n
+            + c_idx.to(tl.int64) * out_stride_c
+        )
+        out_offsets = (
+            h_off[:, None].to(tl.int64) * out_stride_h
+            + w_off[None, :].to(tl.int64) * out_stride_w
+        )
         out_mask = (h_off[:, None] < out_h) & (w_off[None, :] < out_w)
         tl.store(
             out_base + out_offsets, acc.to(output_ptr.dtype.element_ty), mask=out_mask
@@ -456,6 +466,9 @@ def _compute_bias_grad(out_grad, dtype):
     grad_bias = torch.empty((c,), dtype=dtype, device=out_grad.device)
     if grad_bias.numel() == 0:
         return grad_bias
+    if n == 0 or h == 0 or w == 0:
+        grad_bias.zero_()
+        return grad_bias
     BLOCK_C = 64
     grid = (min(triton.cdiv(c, BLOCK_C), _max_grid(out_grad.device)),)
     with torch_device_fn.device(out_grad.device):
@@ -485,7 +498,7 @@ def _conv2d_grad_weight_group(out_grad, input, weight_shape, stride, padding, di
     L = out_h * out_w
     k = ci * kh * kw
     grad_weight = torch.zeros((oc, k), dtype=input.dtype, device=input.device)
-    if grad_weight.numel() == 0:
+    if grad_weight.numel() == 0 or n == 0 or L == 0:
         return grad_weight.view(oc, ci, kh, kw)
     num_m = triton.cdiv(oc, 32)
     num_n = triton.cdiv(k, 64)
@@ -555,6 +568,11 @@ def _conv2d_grad_input_group(
     grad_input = torch.empty(
         (n, ci, input_h, input_w), dtype=weight.dtype, device=weight.device
     )
+    if grad_input.numel() == 0:
+        return grad_input
+    if oc == 0 or L == 0 or k == 0:
+        grad_input.zero_()
+        return grad_input
     for start in range(0, n, chunk):
         end = min(n, start + chunk)
         b = end - start
