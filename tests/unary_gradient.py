@@ -208,6 +208,39 @@ def inplace_rules(op, name, reference):
         with registered(name):
             assert reference(value) is value
 
+    # An inference tensor outside inference mode is refused. ATen raises after its
+    # kernel has written the tensor (torch 2.16, CPU and CUDA); the op raises before it.
+    with torch.inference_mode():
+        value = torch.randn(5, dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="inference tensor"):
+        reference(value)
+    before = value.clone()
+    with pytest.raises(RuntimeError, match="inference tensor"):
+        op(value)
+    assert torch.equal(value, before)
+
+    # A view made in no-grad mode and a view of a function that returns several: ATen
+    # refuses both under autograd, before it writes.
+    moved = (
+        2
+        * torch.randn(6, dtype=torch.float32, device=flag_gems.device).requires_grad_()
+    )
+    with torch.no_grad():
+        no_grad_view = moved.view(3, 2)
+    with torch.inference_mode():
+        inference_view = moved.view(3, 2)
+    for view, message in (
+        (no_grad_view, "view was created in no_grad mode"),
+        (inference_view, "view was created in inference mode"),
+        (moved.chunk(2)[0], "multiple views"),
+    ):
+        before = moved.detach().clone()
+        with pytest.raises(RuntimeError, match=message):
+            reference(view)
+        with pytest.raises(RuntimeError, match=message):
+            op(view)
+        assert torch.equal(moved.detach(), before)
+
 
 def inplace_then_inplace(op, reference):
     """The in-place `op` followed by another in-place operator: the backward passes

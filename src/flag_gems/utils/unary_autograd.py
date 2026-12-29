@@ -33,7 +33,32 @@ OUTPUT = "output"
 
 def check_inplace(x):
     """The errors ATen raises for an in-place operator on a tensor of the graph."""
+    if x.is_inference() and not torch._C.is_inference_mode_enabled():
+        raise RuntimeError(
+            "Inplace update to inference tensor outside InferenceMode is not allowed."
+        )
     if torch.is_grad_enabled() and x.requires_grad:
+        if x._base is not None:
+            # mark_dirty would report the view only after the kernel wrote it.
+            autograd = torch._C._autograd
+            meta = autograd._get_creation_meta(x)
+            creation = autograd.CreationMeta
+            if meta == creation.MULTI_OUTPUT_NODE:
+                raise RuntimeError(
+                    "A view from a function that returns multiple views "
+                    "cannot be modified inplace."
+                )
+            if meta in (creation.NO_GRAD_MODE, creation.INFERENCE_MODE):
+                mode = "no_grad" if meta == creation.NO_GRAD_MODE else "inference"
+                raise RuntimeError(
+                    f"A view was created in {mode} mode and is being modified "
+                    "inplace with grad mode enabled."
+                )
+            if meta == creation.IN_CUSTOM_FUNCTION:
+                raise RuntimeError(
+                    "Modifying a view created inside a custom Function inplace "
+                    "would override its custom backward."
+                )
         if x.is_leaf:
             raise RuntimeError(
                 "a leaf Variable that requires grad is being used in an in-place operation."
