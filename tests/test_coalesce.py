@@ -348,7 +348,13 @@ def test_coalesce_rejects_csr_input():
 @pytest.mark.coalesce
 def test_coalesce_rejects_fp8_input():
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
-    values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # The XPU runtime cannot allocate fp8 storage directly
+        # (torch.zeros on the device raises NOT IMPLEMENTED); build the values
+        # on the CPU and copy them in.
+        values = torch.zeros(3, dtype=torch.float8_e4m3fn).to(flag_gems.device)
+    else:
+        values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)
     with pytest.raises(RuntimeError):
         torch.ops.aten.coalesce(inp)

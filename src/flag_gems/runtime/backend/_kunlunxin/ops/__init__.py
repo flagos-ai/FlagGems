@@ -454,6 +454,7 @@ from .cast_Char import cast_Char  # noqa: F401
 from .cast_Double import cast_Double  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
 from .cast_Half import cast_Half  # noqa: F401
+from .cast_Int import cast_Int  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
@@ -463,6 +464,7 @@ from .cdist import _cdist_forward, cdist
 from .cdist_backward import _cdist_backward
 from .ceil import ceil, ceil_, ceil_out
 from .celu import celu, celu_
+from .chain_matmul import chain_matmul, chain_matmul_out
 from .channel_shuffle import channel_shuffle
 from .cholesky_inverse import cholesky_inverse
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
@@ -483,6 +485,7 @@ from .clamp import (
 )
 from .clip import clip, clip_
 from .clone import clone  # noqa: F401
+from .coalesce import coalesce
 from .col2im import col2im
 from .col_indices_copy import col_indices_copy, col_indices_copy_out
 from .column_stack import column_stack, column_stack_out
@@ -1821,6 +1824,7 @@ __all__ = [
     "cast_Double",
     "cast_Float",
     "cast_Half",
+    "cast_Int",
     "cast_Long",
     "cast_Short",
     "cat",
@@ -1833,6 +1837,8 @@ __all__ = [
     "ceil_out",
     "celu",
     "celu_",
+    "chain_matmul",
+    "chain_matmul_out",
     "channel_shuffle",
     "cholesky_inverse",
     "cholesky_solve",
@@ -1851,6 +1857,7 @@ __all__ = [
     "clip",
     "clip_",
     "clone",
+    "coalesce",
     "col2im",
     "col_indices_copy",
     "col_indices_copy_out",
