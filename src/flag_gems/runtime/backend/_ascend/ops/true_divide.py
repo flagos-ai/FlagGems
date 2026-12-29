@@ -48,6 +48,23 @@ _MAX_RANK = 8
 
 
 @triton.jit
+def _correct_div_rn(x, y):
+    q = tl.div_rn(x, y)
+    c: tl.constexpr = 4097.0
+    tq = c * q
+    qh = tq - (tq - q)
+    ql = q - qh
+    ty = c * y
+    yh = ty - (ty - y)
+    yl = y - yh
+    p = q * y
+    e = ((qh * yh - p) + qh * yl + ql * yh) + ql * yl
+    residual = (x - p) - e
+    corrected = q + tl.div_rn(residual, y)
+    return tl.where(residual == residual, corrected, q)
+
+
+@triton.jit
 def _div_flat_kernel(
     x_ptr,
     y_ptr,
@@ -74,10 +91,7 @@ def _div_flat_kernel(
             yf = ys
         else:
             yf = tl.load(y_ptr + offs)
-        if HALF:
-            r = xf / yf
-        else:
-            r = xf.to(tl.float32) / yf.to(tl.float32)
+        r = _correct_div_rn(xf.to(tl.float32), yf.to(tl.float32))
         tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty))
     else:
         mask = offs < n
@@ -89,10 +103,7 @@ def _div_flat_kernel(
             yf = ys
         else:
             yf = tl.load(y_ptr + offs, mask=mask, other=0.0)
-        if HALF:
-            r = xf / yf
-        else:
-            r = xf.to(tl.float32) / yf.to(tl.float32)
+        r = _correct_div_rn(xf.to(tl.float32), yf.to(tl.float32))
         tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -203,7 +214,11 @@ def _div_strided_kernel(
         yf = ys.to(tl.float32)
     else:
         yf = tl.load(y_ptr + yoff, mask=mask, other=0.0).to(tl.float32)
-    tl.store(o_ptr + ooff, (xf / yf).to(o_ptr.dtype.element_ty), mask=mask)
+    tl.store(
+        o_ptr + ooff,
+        _correct_div_rn(xf, yf).to(o_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 def _out_dtype(a, b):
