@@ -36,6 +36,10 @@ else:
 @pytest.mark.parametrize("normalization", NORMS)
 @pytest.mark.parametrize("onesided", [True, False])
 def test__fft_r2c_1d(shape, dtype, normalization, onesided):
+    if dtype == torch.float64 and (
+        not utils.fp64_is_supported or flag_gems.vendor_name == "ascend"
+    ):
+        pytest.skip("float64 FFT is not supported on this device")
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     dim = [x.ndim - 1]
     ref_x = utils.to_reference(x)
@@ -52,6 +56,10 @@ def test__fft_r2c_1d(shape, dtype, normalization, onesided):
 @pytest.mark.parametrize("normalization", NORMS)
 @pytest.mark.parametrize("onesided", [True, False])
 def test__fft_r2c_2d(shape, dtype, normalization, onesided):
+    if dtype == torch.float64 and (
+        not utils.fp64_is_supported or flag_gems.vendor_name == "ascend"
+    ):
+        pytest.skip("float64 FFT is not supported on this device")
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     dim = [x.ndim - 2, x.ndim - 1]
     ref_x = utils.to_reference(x)

@@ -35,6 +35,10 @@ else:
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("normalization", NORMS)
 def test__fft_c2r_1d(real_shape, dtype, normalization):
+    if dtype == torch.float64 and (
+        not utils.fp64_is_supported or flag_gems.vendor_name == "ascend"
+    ):
+        pytest.skip("float64 FFT is not supported on this device")
     x_real = torch.randn(real_shape, dtype=dtype, device=flag_gems.device)
     dim = [x_real.ndim - 1]
     z = torch.ops.aten._fft_r2c(x_real, dim, 0, True)
@@ -52,6 +56,10 @@ def test__fft_c2r_1d(real_shape, dtype, normalization):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("normalization", NORMS)
 def test__fft_c2r_2d(real_shape, dtype, normalization):
+    if dtype == torch.float64 and (
+        not utils.fp64_is_supported or flag_gems.vendor_name == "ascend"
+    ):
+        pytest.skip("float64 FFT is not supported on this device")
     x_real = torch.randn(real_shape, dtype=dtype, device=flag_gems.device)
     dim = [x_real.ndim - 2, x_real.ndim - 1]
     z = torch.ops.aten._fft_r2c(x_real, dim, 0, True)
