@@ -46,8 +46,8 @@ Why the generic kernel cannot be used here
 * A kernel that loads and stores the same tile returns the unnormalised values
   (measured), so every pass here is out of place.
 
-Design (five kernels)
----------------------
+General path
+------------
 1. ``_sdpa_scores_kernel``  — QK scores (masked) → the score matrix.
 2. ``_sdpa_stats_kernel``   — score matrix → per-row softmax max (m).
 3. ``_sdpa_weights_kernel`` — score matrix + stats → unnormalised weights.
@@ -55,6 +55,9 @@ Design (five kernels)
    row denominator it recomputes from the weights themselves.
 5. ``_sdpa_pv_kernel``      — ``out = weights @ V`` as a tiled GEMM whose
    operands are both loads.
+
+For complete, unmasked, noncausal rows that fit in one tile, steps 2–4 can
+instead run in a single loop-free kernel over the staged fp32 scores.
 
 Every `tl.dot` operand is an unmasked, affine, in-bounds load and every tile is
 full: the host pads K/V (and the attention mask) up to a multiple of the key
@@ -90,17 +93,20 @@ from .pad import pad
 
 logger = logging.getLogger(__name__)
 
-# What this override supports on top of the generic kernel.  The shared test
-# suite reads these from the module that implements
-# `aten::_scaled_dot_product_attention_math`, so a case is only run where the
-# implementation behind the op actually supports it.
-SUPPORTS_BOOL_ATTN_MASK = True
-SUPPORTS_VALUE_DIM = True
-
 # Only boolean and causal masks use a finite sentinel. An additive bias can
 # legitimately be any finite fp32 value, including the lowest one.
 _MASK_BIAS = tl.constexpr(-1.0e30)
 _FP32_MIN = tl.constexpr(-3.4028234663852886e38)
+
+
+@triton.jit
+def _group_index(off_z, table, SHIFT: tl.constexpr):
+    if SHIFT == 0:
+        return off_z
+    elif SHIFT > 0:
+        return off_z >> SHIFT
+    else:
+        return tl.load(table + off_z)
 
 
 @libentry()
@@ -135,6 +141,7 @@ def _sdpa_scores_kernel(
     HAS_ATTN_MASK: tl.constexpr,
     MASK_IS_BOOL: tl.constexpr,
     K_GROUP,
+    K_SHIFT: tl.constexpr,
     M_OFFSET,
 ):
     """QK^T * sm_scale, masked, written out as the score matrix.
@@ -145,9 +152,7 @@ def _sdpa_scores_kernel(
     start_m = tl.program_id(0)
     off_z = tl.program_id(1)
 
-    # GQA/broadcast: fold the query head onto its K group (the index is
-    # precomputed on the host; flagtree's inliner cannot lower arith.divsi).
-    k_base = K + tl.load(K_GROUP + off_z) * stride_kz
+    k_base = K + _group_index(off_z, K_GROUP, K_SHIFT) * stride_kz
 
     # The only scalar clamp left, and it is on the query axis, outside the key
     # loop: the last query block is shifted back so it reads real rows
@@ -206,6 +211,22 @@ def _sdpa_scores_kernel(
             s_base + offs_m[:, None] * stride_sm + offs_n[None, :] * stride_sn,
             qk,
         )
+
+
+@libentry()
+@triton.jit
+def _sdpa_full_rows_kernel(Scores, Weights, ROWS: tl.constexpr, N: tl.constexpr):
+    # Keep scores in fp32 until after normalisation. Narrowing before the
+    # maximum can turn distinct, finite logits into equal values or infinities.
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    offsets = rows[:, None] * N + tl.arange(0, N)[None, :]
+    scores = tl.load(Scores + offsets)
+    row_max = tl.maximum(tl.max(scores, 1), _FP32_MIN)
+    gap = scores - row_max[:, None]
+    numer = tl.exp(tl.maximum(gap, -104.0))
+    numer = tl.where(gap <= -104.0, 0.0, numer)
+    denom = tl.sum(numer, 1) + 1.0e-12
+    tl.store(Weights + offsets, numer / denom[:, None])
 
 
 @libentry()
@@ -311,19 +332,30 @@ def _sdpa_weights_kernel(
         s = tl.load(
             s_base + offs_m[:, None] * stride_sm + offs_n[None, :] * stride_sn
         ).to(tl.float32)
-        # On this backend exp(-inf) gives NaN and exp(-1e4) gives 2**-23,
-        # so clamp the exponent and explicitly clear masked lanes. Only the
-        # boolean and causal paths encode masked positions with _MASK_BIAS.
-        p = tl.exp(tl.maximum(s - m_i[:, None], -1.0e4))
+        # The device exp can return a small nonzero floor even for huge
+        # negative inputs. exp(-104) rounds to zero in fp32. Test the gap,
+        # not the bias: equal finite minima must still have unit numerator.
+        gap = s - m_i[:, None]
+        p = tl.exp(tl.maximum(gap, -104.0))
+        p = tl.where(gap <= -104.0, 0.0, p)
         if USE_FINITE_SENTINEL:
+            # A fully masked boolean/causal row has zero gaps as well.
             p = tl.where(s <= _MASK_BIAS, 0.0, p)
-        else:
-            # Float masks (including key padding) exclude only -inf.
-            p = tl.where(s <= -float("inf"), 0.0, p)
         tl.store(
             w_base + offs_m[:, None] * stride_wm + offs_n[None, :] * stride_wn,
             p.to(Weights.dtype.element_ty),
         )
+
+
+@libentry()
+@triton.jit
+def _sdpa_scale_row_kernel(Unnorm, Weights, N: tl.constexpr):
+    # For a contiguous full row we can reuse the loaded numerators instead of
+    # rereading them in a second loop. Keep exp in the preceding kernel.
+    offsets = tl.program_id(0) * N + tl.arange(0, N)
+    w = tl.load(Unnorm + offsets).to(tl.float32)
+    denom = tl.sum(w, 0) + 1.0e-12
+    tl.store(Weights + offsets, w / denom)
 
 
 @libentry()
@@ -375,7 +407,7 @@ def _sdpa_scale_kernel(
         l_tile = l_tile + w
     # Seeded above zero so the divide below stays finite; the weights of a fully
     # masked row are already 0, so the seed does not change the result.
-    l_i = tl.sum(l_tile, 1) + 1.0e-6
+    l_i = tl.sum(l_tile, 1) + 1.0e-12
 
     for start_n in range(0, KV_CTX, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
@@ -409,12 +441,13 @@ def _sdpa_pv_kernel(
     BLOCK_N: tl.constexpr,
     EXACT_M: tl.constexpr,
     V_GROUP,
+    V_SHIFT: tl.constexpr,
 ):
     """out[m, :] = sum_n weights[m, n] * v[n, :] — both dot operands are loads."""
     start_m = tl.program_id(0)
     off_z = tl.program_id(1)
 
-    v_base = V + tl.load(V_GROUP + off_z) * stride_vz
+    v_base = V + _group_index(off_z, V_GROUP, V_SHIFT) * stride_vz
 
     if EXACT_M:
         m_base = start_m * BLOCK_M
@@ -485,6 +518,22 @@ def _pad_folded(tensor, padded_len, padded_dim):
     )
 
 
+def _group_mapping(query, bh, group_size):
+    # Each group divides the query head count, so dividing the folded slot
+    # b * heads + h gives b * kv_heads + h // group_size, even across batches.
+    if (group_size & (group_size - 1)) == 0:
+        # The table argument is unused for equal heads and power-of-two groups.
+        return query, group_size.bit_length() - 1
+
+    # Scalar division does not lower reliably in the dot kernels.
+    table = torch.tensor(
+        [slot // group_size for slot in range(bh)],
+        dtype=torch.int32,
+        device=query.device,
+    )
+    return table, -1
+
+
 def _sdpa_math_impl(
     query,
     key,
@@ -493,19 +542,54 @@ def _sdpa_math_impl(
     is_causal=False,
     scale=None,
     causal_diag=None,
+    *,
+    enable_gqa=False,
+    allow_attn_mask=True,
 ):
     """Shared host path for the math and math_for_mps overrides."""
-    assert query.dim() == 4, "expected 4D (batch, heads, seq_len, head_dim) tensors"
+    if attn_mask is not None:
+        if is_causal:
+            raise RuntimeError(
+                "Explicit attn_mask should not be set when is_causal=True"
+            )
+        if not allow_attn_mask:
+            raise NotImplementedError("attn_mask is not supported")
+
+    if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
+        raise RuntimeError("expected 4D (batch, heads, seq_len, head_dim) tensors")
+    batch, heads, q_seq_len, head_dim = query.shape
+    key_batch, key_heads, kv_seq_len, key_dim = key.shape
+    value_batch, value_heads, value_seq_len, value_dim = value.shape
+    if key_batch != batch or value_batch != batch:
+        raise RuntimeError("query, key and value batch sizes must match")
+    if key_dim != head_dim:
+        raise RuntimeError("query/key head_dim must match")
+    if value_seq_len != kv_seq_len:
+        raise RuntimeError("key/value sequence lengths must match")
+
+    # Both folded head indices must stay in bounds, including for math_for_mps
+    # which has no GQA opt-in. K and V can broadcast independently.
+    if enable_gqa:
+        if (
+            key_heads == 0
+            or value_heads == 0
+            or heads % key_heads != 0
+            or heads % value_heads != 0
+        ):
+            raise RuntimeError("query heads must be divisible by key and value heads")
+    elif key_heads not in (1, heads) or value_heads not in (1, heads):
+        raise RuntimeError("key and value heads must match or broadcast to query heads")
+
+    if batch == 0 or heads == 0 or q_seq_len == 0:
+        # Valid empty broadcasts require neither group indices nor a launch.
+        return (
+            query.new_empty((batch, heads, q_seq_len, value_dim)),
+            query.new_empty((batch, heads, q_seq_len, kv_seq_len)),
+        )
 
     query = query.contiguous()
     key = key.contiguous()
     value = value.contiguous()
-
-    batch, heads, q_seq_len, head_dim = query.shape
-    kv_seq_len = key.shape[2]
-    value_dim = value.shape[3]
-    key_heads = key.shape[1]
-    value_heads = value.shape[1]
 
     if scale is None:
         scale = 1.0 / math.sqrt(head_dim)
@@ -514,12 +598,6 @@ def _sdpa_math_impl(
 
     if causal_diag is None:
         causal_diag = 0
-
-    # K/V may have fewer heads than Q (GQA) or a single broadcast head; fold
-    # each query head onto the corresponding K/V group by dividing the folded
-    # (batch, head) index by the group size, exactly as the generic kernel does.
-    key_group_size = heads // key_heads if heads else 1
-    value_group_size = heads // value_heads if heads else 1
 
     bh = batch * heads
 
@@ -544,19 +622,11 @@ def _sdpa_math_impl(
         value.view(batch * value_heads, kv_seq_len, value_dim), padded_kv_len, BLOCK_DV
     )
 
-    # Precompute the folded K/V group index for each (batch, head) slot on the
-    # host.  flagtree's inliner cannot lower arith.divsi inside these kernels,
-    # so the per-head division is done here and the result is loaded instead.
-    k_group = torch.tensor(
-        [slot // key_group_size for slot in range(bh)],
-        dtype=torch.int32,
-        device=query.device,
-    )
-    v_group = torch.tensor(
-        [slot // value_group_size for slot in range(bh)],
-        dtype=torch.int32,
-        device=query.device,
-    )
+    k_group, k_shift = _group_mapping(query, bh, heads // key_heads)
+    if value_heads == key_heads:
+        v_group, v_shift = k_group, k_shift
+    else:
+        v_group, v_shift = _group_mapping(query, bh, heads // value_heads)
 
     # The output carries the value head dim, which may differ from the query
     # head dim.  The buffer is as wide as the padded value dim because the PV
@@ -566,24 +636,28 @@ def _sdpa_math_impl(
         (batch, heads, q_seq_len, BLOCK_DV), dtype=query.dtype, device=query.device
     )
     o2 = out_padded.view(bh, q_seq_len, BLOCK_DV)
-    # `scores` stages the QK matrix between the kernel that produces it and the
-    # one that reduces it; `weights` is the normalised result and the returned
-    # attention weights.  They are separate buffers because the normalisation
-    # pass miscompiles when it writes back over the fp16 scores in place.
-    scores = torch.empty(
-        (bh, q_seq_len, padded_kv_len), dtype=torch.float32, device=query.device
-    )
-    unnorm = torch.empty(
-        (bh, q_seq_len, padded_kv_len), dtype=query.dtype, device=query.device
-    )
-    weights = torch.empty(
-        (bh, q_seq_len, padded_kv_len), dtype=query.dtype, device=query.device
-    )
-    stats_m = torch.empty((bh, q_seq_len), dtype=torch.float32, device=query.device)
-
-    # A mask is needed even when the caller passed none, because the padded key
-    # columns have to read as -inf rather than as real keys.
+    # Padded key columns require a mask even when the caller passed none.
     has_attn_mask = attn_mask is not None or padded_kv_len != kv_seq_len
+    # A fixed 4096-element tile avoids narrow mixed-precision stores. Don't
+    # shrink the tile for a partial row group: use the staged path instead.
+    rows = bh * q_seq_len
+    full_rows = (
+        not has_attn_mask
+        and not is_causal
+        and 64 <= kv_seq_len <= 1024
+        and (kv_seq_len & (kv_seq_len - 1)) == 0
+        and rows % (4096 // kv_seq_len) == 0
+        and rows * kv_seq_len <= 2**31
+    )
+    # Scores must be staged and normalised out of place on this backend.
+    shape = (bh, q_seq_len, padded_kv_len)
+    scores = torch.empty(shape, dtype=torch.float32, device=query.device)
+    if not full_rows:
+        unnorm = torch.empty(shape, dtype=query.dtype, device=query.device)
+    weights = torch.empty(shape, dtype=query.dtype, device=query.device)
+    if not full_rows:
+        stats_m = torch.empty((bh, q_seq_len), dtype=torch.float32, device=query.device)
+
     # A boolean mask follows PyTorch's convention: True attends, False is
     # masked out.  It is read as int8 because a load from a `*i1` pointer does
     # not lower on this backend; the reinterpretation is a pure metadata view.
@@ -611,12 +685,13 @@ def _sdpa_math_impl(
             value=0 if mask_is_bool else -float("inf"),
         )
     if has_attn_mask:
-        # The kernel folds (batch, head) into one grid axis, so the mask offset
-        # for a folded slot is `b * stride(0) + h * stride(1)` -- not
-        # `slot * stride(1)`, which only holds for a single batch.  The division
-        # and modulo are done here because flagtree cannot lower arith.divsi.
-        slots = torch.tensor(list(range(bh)), dtype=torch.int32, device=query.device)
-        m_offset = (slots // heads) * am.stride(0) + (slots % heads) * am.stride(1)
+        # Batch and head strides may broadcast independently.
+        sb, sh = am.stride()[:2]
+        m_offset = torch.tensor(
+            [b * sb + h * sh for b in range(batch) for h in range(heads)],
+            dtype=torch.int32,
+            device=query.device,
+        )
         m_strides = (0, am.stride(2), am.stride(3))
         mask_buf = am
     else:
@@ -667,52 +742,64 @@ def _sdpa_math_impl(
             HAS_ATTN_MASK=has_attn_mask,
             MASK_IS_BOOL=mask_is_bool,
             K_GROUP=k_group,
+            K_SHIFT=k_shift,
             M_OFFSET=m_offset,
         )
-        _sdpa_stats_kernel[grid](
-            scores,
-            stats_m,
-            scores.stride(0),
-            scores.stride(1),
-            scores.stride(2),
-            q_seq_len,
-            kv_ctx,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            EXACT_M=exact_m,
-        )
-        _sdpa_weights_kernel[grid](
-            scores,
-            unnorm,
-            stats_m,
-            scores.stride(0),
-            scores.stride(1),
-            scores.stride(2),
-            unnorm.stride(0),
-            unnorm.stride(1),
-            unnorm.stride(2),
-            q_seq_len,
-            kv_ctx,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            EXACT_M=exact_m,
-            USE_FINITE_SENTINEL=mask_is_bool or is_causal,
-        )
-        _sdpa_scale_kernel[grid](
-            unnorm,
-            weights,
-            unnorm.stride(0),
-            unnorm.stride(1),
-            unnorm.stride(2),
-            weights.stride(0),
-            weights.stride(1),
-            weights.stride(2),
-            q_seq_len,
-            kv_ctx,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=scale_block_n,
-            EXACT_M=exact_m,
-        )
+        if full_rows:
+            tile_rows = 4096 // kv_ctx
+            _sdpa_full_rows_kernel[(rows // tile_rows,)](
+                scores, weights, ROWS=tile_rows, N=kv_ctx
+            )
+        else:
+            _sdpa_stats_kernel[grid](
+                scores,
+                stats_m,
+                scores.stride(0),
+                scores.stride(1),
+                scores.stride(2),
+                q_seq_len,
+                kv_ctx,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                EXACT_M=exact_m,
+            )
+            _sdpa_weights_kernel[grid](
+                scores,
+                unnorm,
+                stats_m,
+                scores.stride(0),
+                scores.stride(1),
+                scores.stride(2),
+                unnorm.stride(0),
+                unnorm.stride(1),
+                unnorm.stride(2),
+                q_seq_len,
+                kv_ctx,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                EXACT_M=exact_m,
+                USE_FINITE_SENTINEL=mask_is_bool or is_causal,
+            )
+            # Decode has only one query row per head. Prefill benefits from
+            # normalising several query rows together in the tiled kernel.
+            if q_seq_len == 1 and 64 <= kv_ctx <= 1024 and (kv_ctx & (kv_ctx - 1)) == 0:
+                _sdpa_scale_row_kernel[(bh,)](unnorm, weights, N=kv_ctx)
+            else:
+                _sdpa_scale_kernel[grid](
+                    unnorm,
+                    weights,
+                    unnorm.stride(0),
+                    unnorm.stride(1),
+                    unnorm.stride(2),
+                    weights.stride(0),
+                    weights.stride(1),
+                    weights.stride(2),
+                    q_seq_len,
+                    kv_ctx,
+                    BLOCK_M=BLOCK_M,
+                    BLOCK_N=scale_block_n,
+                    EXACT_M=exact_m,
+                )
         _sdpa_pv_kernel[grid](
             weights,
             v2,
@@ -734,6 +821,7 @@ def _sdpa_math_impl(
             BLOCK_N=BLOCK_N,
             EXACT_M=exact_m,
             V_GROUP=v_group,
+            V_SHIFT=v_shift,
         )
 
     weights = weights.view(bh, q_seq_len, padded_kv_len)[:, :, :kv_seq_len]
@@ -760,25 +848,15 @@ def _scaled_dot_product_attention_math(
     """Kunlunxin override: math SDPA returning (output, attention weights)."""
     logger.debug("GEMS_KUNLUNXIN _SCALED_DOT_PRODUCT_ATTENTION_MATH")
     assert dropout_p == 0.0, "dropout_p != 0.0 is not supported"
-    assert query.dim() == 4, "expected 4D (batch, heads, seq_len, head_dim) tensors"
-
-    heads = query.shape[1]
-    key_heads = key.shape[1]
-    value_heads = value.shape[1]
-
-    if enable_gqa:
-        if (
-            key_heads == 0
-            or value_heads == 0
-            or heads % key_heads != 0
-            or heads % value_heads != 0
-        ):
-            raise RuntimeError("query heads must be divisible by key and value heads")
-    elif key_heads not in (1, heads) or value_heads not in (1, heads):
-        raise RuntimeError("key and value heads must match or broadcast to query heads")
 
     return _sdpa_math_impl(
-        query, key, value, attn_mask=attn_mask, is_causal=is_causal, scale=scale
+        query,
+        key,
+        value,
+        attn_mask=attn_mask,
+        is_causal=is_causal,
+        scale=scale,
+        enable_gqa=enable_gqa,
     )
 
 

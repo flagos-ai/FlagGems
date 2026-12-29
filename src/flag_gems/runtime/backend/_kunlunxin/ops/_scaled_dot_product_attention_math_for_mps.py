@@ -43,9 +43,7 @@ def _scaled_dot_product_attention_math_for_mps(
     logger.debug("GEMS_KUNLUNXIN _SCALED_DOT_PRODUCT_ATTENTION_MATH_FOR_MPS")
 
     assert dropout_p == 0.0, "Only dropout_p=0.0 is supported"
-    assert attn_mask is None, "attn_mask is not supported"
     assert dropout_mask is None, "dropout_mask is not supported"
-    assert query.shape[-1] == key.shape[-1], "query/key head_dim must match"
 
     # The aten math contract uses top-left causal alignment: query position i
     # attends to key positions j <= i, even when the sequences differ in
@@ -55,10 +53,11 @@ def _scaled_dot_product_attention_math_for_mps(
         query,
         key,
         value,
-        attn_mask=None,
+        attn_mask=attn_mask,
         is_causal=is_causal,
         scale=scale,
         causal_diag=0,
+        allow_attn_mask=False,
     )
 
 
