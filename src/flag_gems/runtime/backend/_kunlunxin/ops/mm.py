@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -741,6 +742,7 @@ def _padded_or_direct(a, b, dest, M, K, N, blk_m, blk_n, dot_out_dtype, device):
     return c, True
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_KUNLUNXIN MM")
     device = a.device
@@ -775,6 +777,7 @@ def mm(a, b):
     return c[:M, :N].contiguous()
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_KUNLUNXIN MM_OUT")
     if is_syrk_transpose_pair(a, b):

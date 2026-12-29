@@ -160,6 +160,6 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
         )
 
     indices = repeat_interleave_tensor(repeats)
-    res = torch.index_select(inp, dim, indices)
+    res = torch.index_select(inp, dim, indices)  # allow-torch-compute
 
     return res

@@ -91,6 +91,10 @@ def special_chebyshev_polynomial_u(x, n):
         The Chebyshev polynomial U_n(x) evaluated at x.
     """
     logger.debug("GEMS SPECIAL_CHEBYSHEV_POLYNOMIAL_U")
+    # ATen promotes integral inputs to float32 (wrapped-number semantics);
+    # fp8 has no CUDA kernel in ATen for this op either.
+    if x.dtype in (torch.int8, torch.uint8):
+        x = x.float()
     assert x.dtype == torch.float32, f"unsupported dtype {x.dtype}"
 
     if isinstance(n, torch.Tensor):
