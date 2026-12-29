@@ -20,9 +20,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
+_IS_ASCEND = tl.constexpr(runtime.device.vendor_name == "ascend")
 
 
 @triton.jit
@@ -36,6 +38,16 @@ elif hasattr(tl, "div_rn"):
     _div_rn = tl.div_rn
 else:
     _div_rn = _div_rn_fallback
+
+
+@triton.jit
+def _round_to_bfloat16(x):
+    # Round in the FP32 bit representation so Ascend keeps the intermediate
+    # BF16 rounding even when the next arithmetic operation uses FP32.
+    bits = x.to(tl.int32, bitcast=True)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & -0x10000
+    is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
+    return tl.where(is_nan, x, rounded.to(tl.float32, bitcast=True))
 
 
 @pointwise_dynamic(
@@ -76,7 +88,13 @@ def addcdiv_backward_kernel(grad_output, tensor1, tensor2, value):
     else:
         tensor1_scale = _div_rn(value, denominator)
         quotient = _div_rn(scaled_numerator, squared_denominator)
-    grad_tensor1 = grad * tensor1_scale.to(tensor2.dtype).to(compute_dtype)
+    if _IS_ASCEND & (tensor2.dtype == tl.bfloat16) & (compute_dtype == tl.float32):
+        tensor1_scale = _round_to_bfloat16(tensor1_scale)
+    else:
+        tensor1_scale = tensor1_scale.to(tensor2.dtype).to(compute_dtype)
+    grad_tensor1 = grad * tensor1_scale
+    if _IS_ASCEND & (grad_output.dtype == tl.bfloat16):
+        grad_tensor1 = _round_to_bfloat16(grad_tensor1)
     quotient = quotient.to(tensor1.dtype)
     grad_tensor2 = -grad_output * quotient
     return grad_self, grad_tensor1, grad_tensor2

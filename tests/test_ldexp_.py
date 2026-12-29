@@ -23,9 +23,11 @@ from .accuracy_utils import _SKIP_FP64
 # Kunlunxin's eager ldexp is the implementation this backend override
 # replaces: it loses the sign of zero, flushes subnormal scales, overflows
 # extreme integral exponents, and has no complex int-exponent overload.
-# Compute the reference on CPU there (the same path ``--ref cpu`` takes);
-# other vendors keep their on-device reference.
-_cpu_reference = flag_gems.vendor_name == "kunlunxin"
+# Iluvatar's device ldexp is likewise inaccurate for negative/subnormal
+# exponents (2**100 * 2**-128 comes back 2 ULP low and 1.0 * 2**128 saturates
+# to FLT_MAX), so compute the reference on CPU there too (the same path
+# ``--ref cpu`` takes); other vendors keep their on-device reference.
+_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "iluvatar")
 
 
 def _to_reference(inp, upcast=False):

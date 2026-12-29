@@ -288,10 +288,12 @@ def _gcu400_aminmax_run(inp, out0=None, out1=None):
                     f"{output.device} instead"
                 )
         # ATen resizes a shape-mismatched output in place to a scalar and preserves object aliasing.
-        if out0.shape != torch.Size([]):
-            out0.resize_(())
-        if out1.shape != torch.Size([]):
-            out1.resize_(())
+        for output in (out0, out1):
+            if output.shape != torch.Size([]):
+                output.resize_(())
+            else:
+                # ATen bumps the output version on every write even when no resize is needed.
+                torch.autograd.graph.increment_version(output)
         min_out, max_out = out0, out1
 
     acc_dtype = _acc_dtype_for(dtype)

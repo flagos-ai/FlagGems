@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -27,13 +27,17 @@ logger = logging.getLogger(__name__)
 
 # Square tiles coalesce the outer-product writes. The matrix-vector reduction
 # can use a different tile in the same launch to spread work across more SMs.
-BACKWARD_BLOCK_M = 64
-BACKWARD_BLOCK_N = 64
+BACKWARD_BLOCK_M = 32 if device.vendor_name == "ascend" else 64
+BACKWARD_BLOCK_N = 32 if device.vendor_name == "ascend" else 64
 
 
-@libentry()
-@triton.autotune(
-    configs=[
+def _addmv_configs():
+    if device.vendor_name == "ascend":
+        return [
+            triton.Config({"BLOCK_N": 16, "BLOCK_M": 64}, num_stages=1, num_warps=4),
+            triton.Config({"BLOCK_N": 32, "BLOCK_M": 64}, num_stages=1, num_warps=4),
+        ]
+    configs = [
         triton.Config({"BLOCK_N": 64, "BLOCK_M": 128}, num_stages=2, num_warps=4),
         triton.Config({"BLOCK_N": 64, "BLOCK_M": 256}, num_stages=2, num_warps=4),
         triton.Config({"BLOCK_N": 64, "BLOCK_M": 512}, num_stages=3, num_warps=8),
@@ -46,7 +50,21 @@ BACKWARD_BLOCK_N = 64
         triton.Config({"BLOCK_N": 256, "BLOCK_M": 1024}, num_stages=3, num_warps=8),
         triton.Config({"BLOCK_N": 256, "BLOCK_M": 2048}, num_stages=4, num_warps=8),
         triton.Config({"BLOCK_N": 512, "BLOCK_M": 1024}, num_stages=4, num_warps=8),
-    ],
+    ]
+    if device.vendor_name == "metax":
+        # MACA limits private memory to 4 KiB/thread; the wider tiles (with
+        # their live int64 pointer/offset vectors) request 5-9 KiB/thread and
+        # fail to launch from the autotuner. Keep tile area at or below 16K
+        # elements (256 elements/thread at 4 warps is still too large).
+        configs = [
+            c for c in configs if c.kwargs["BLOCK_N"] * c.kwargs["BLOCK_M"] <= 16 * 1024
+        ]
+    return configs
+
+
+@libentry()
+@triton.autotune(
+    configs=_addmv_configs(),
     key=["M", "N"],
 )
 @triton.jit(do_not_specialize=["alpha", "beta"])
@@ -188,7 +206,7 @@ def addmv_backward(grad_output, mat, vec, beta=1.0, alpha=1.0):
     num_mat_tiles = num_row_tiles * num_col_tiles
     reduce_m = BACKWARD_BLOCK_M
     reduce_n = BACKWARD_BLOCK_N
-    if M >= 512 and N >= 512 and mat.stride(1) == 1:
+    if device.vendor_name != "ascend" and M >= 512 and N >= 512 and mat.stride(1) == 1:
         # Narrow column tiles increase CTA count for row-major inputs, and
         # taller tiles cut the number of serial reduction steps.
         reduce_m, reduce_n = 512, 16

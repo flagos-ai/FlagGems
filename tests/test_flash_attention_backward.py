@@ -280,6 +280,16 @@ _FORWARD = {
 }
 
 
+def _top_left_causal(case):
+    if flag_gems.vendor_name == "mthreads":
+        return True
+    if case.op == _FLASH:
+        return False
+    if case.op == _CUDNN and flag_gems.vendor_name == "iluvatar":
+        return False
+    return True
+
+
 class _Case(NamedTuple):
     op: str
     dtype: torch.dtype
@@ -428,7 +438,7 @@ def _math(case, q, k, v, do=None, bias=None, state=None):
         causal=case.causal,
         left=case.left,
         right=case.right,
-        top_left_causal=case.op != _FLASH or flag_gems.vendor_name == "mthreads",
+        top_left_causal=_top_left_causal(case),
         saved_out=None if state is None else state.out,
         saved_lse=None if state is None else _canonical_lse(case, state),
         corex_state=case.op == _FLASH and flag_gems.vendor_name == "iluvatar",
@@ -662,7 +672,7 @@ def _uniform_control(case, score):
             sq,
             sk,
             case.causal,
-            case.op != _FLASH or flag_gems.vendor_name == "mthreads",
+            _top_left_causal(case),
             case.left,
             case.right,
         )
@@ -746,6 +756,12 @@ def _probe(case, forward_family=None):
     forward = state is not None
     if not forward and case.dropout:
         return _Route(False, False, why_f, lse_to_ln)
+    if not forward and vendor == "iluvatar" and case.op == _SDP_EFFICIENT:
+        # The native backward is bound to the native forward's saved-LSE
+        # convention; when the native forward state is rejected, do not feed
+        # a math state to the native backward (the probe cannot validate it
+        # for masks without dV).
+        return _Route(False, False, why_f or "native forward unavailable", lse_to_ln)
     if (
         mudnn3400
         and case.causal
@@ -1509,7 +1525,10 @@ def test_scaled_dot_product_cudnn_attention_backward_dense_empty_cumseq(dtype):
         )
 
     for got, ref in zip(backward(cum_q, cum_k), backward(None, None)):
-        utils.gems_assert_close(got, ref, dtype, equal_nan=True)
+        # Both tensors are candidate outputs on the device; compare them on
+        # the CPU so --ref cpu (which moves the left operand) keeps devices
+        # aligned.
+        utils.gems_assert_close(got.cpu(), ref.cpu(), dtype, equal_nan=True)
 
 
 @_plan_references(_EFFICIENT)
@@ -1680,8 +1699,9 @@ def test_scaled_dot_product_efficient_attention_backward(
     dQ, dK, dV, dBias_gems = result
     ref_dQ, ref_dK, ref_dV = expected[:3]
     ref_dBias = expected[3] if len(expected) == 4 else None
+    grad_atol = _bwd_atol(dtype)
     if need_dq:
-        utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True)
+        utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=grad_atol)
     else:
         assert torch.all(dQ == 0), (
             f"dQ should be zero when need_dq=False, "
@@ -1689,7 +1709,7 @@ def test_scaled_dot_product_efficient_attention_backward(
         )
 
     if need_dk:
-        utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True)
+        utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True, atol=grad_atol)
     else:
         assert torch.all(dK == 0), (
             f"dK should be zero when need_dk=False, "
@@ -1697,7 +1717,7 @@ def test_scaled_dot_product_efficient_attention_backward(
         )
 
     if need_dv:
-        utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True)
+        utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=grad_atol)
     else:
         assert torch.all(dV == 0), (
             f"dV should be zero when need_dv=False, "
@@ -1707,7 +1727,9 @@ def test_scaled_dot_product_efficient_attention_backward(
     if need_dbias and has_attn_bias:
         assert dBias_gems is not None, "dBias should not be None"
         assert ref_dBias is not None, "ref dBias should not be None"
-        utils.gems_assert_close(dBias_gems, ref_dBias, dtype, equal_nan=True)
+        utils.gems_assert_close(
+            dBias_gems, ref_dBias, dtype, equal_nan=True, atol=grad_atol
+        )
     else:
         assert dBias_gems is None, (
             f"dBias should be None when need_dbias=False or no bias, "

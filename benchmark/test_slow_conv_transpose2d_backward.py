@@ -33,6 +33,13 @@ class SlowConvTranspose2DBackwardBenchmark(base.GenericBenchmark):
 
 
 @pytest.mark.slow_conv_transpose2d_backward
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "enflame topsatenConvolutionBackward does not support transposed "
+        "convolution backward, so the native baseline cannot be timed"
+    ),
+)
 def test_slow_conv_transpose2d_backward():
     bench = SlowConvTranspose2DBackwardBenchmark(
         op_name="slow_conv_transpose2d_backward",

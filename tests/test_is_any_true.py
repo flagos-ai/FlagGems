@@ -78,10 +78,15 @@ def test_is_any_true_arbitrary_rank(rank):
     input_device = "cpu" if use_cpu_reference else flag_gems.device
     inp = torch.zeros((2,) * rank, dtype=torch.bool, device=input_device)
     inp[(1,) * rank] = True
+    base = inp
     inp = inp.transpose(0, -1)
     if use_cpu_reference:
         ref_inp = inp
         inp = inp.to(flag_gems.device)
+    elif flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+        # Native XPU to("cpu") hangs on a transposed bool view; the reduction
+        # is transpose-invariant, so copy the base tensor and transpose on CPU.
+        ref_inp = utils.to_reference(base).transpose(0, -1)
     else:
         ref_inp = utils.to_reference(inp)
     reference = torch.ops.aten._is_any_true.default(ref_inp)

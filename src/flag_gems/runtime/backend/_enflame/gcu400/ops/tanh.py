@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -76,19 +77,42 @@ def tanh_backward_flat_kernel(
     out_ptr,
     N_total,
     BLOCK: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     arange = tl.arange(0, BLOCK)
 
-    num_blocks = (N_total + BLOCK - 1) // BLOCK
-    for block_id in tl.range(pid, num_blocks, num_pids):
-        off = block_id * BLOCK + arange
-        mask = off < N_total
-        dy = tl.load(dy_ptr + off, mask=mask).to(tl.float32)
-        y = tl.load(y_ptr + off, mask=mask).to(tl.float32)
-        dx = dy * (1.0 - y * y)
-        tl.store(out_ptr + off, dx, mask=mask)
+    # Single-tile shapes skip the grid-stride loop; its setup costs ~0.1us.
+    if SINGLE_TILE:
+        off = pid * BLOCK + arange
+        if EVEN:
+            dy = tl.load(dy_ptr + off).to(tl.float32)
+            y = tl.load(y_ptr + off).to(tl.float32)
+            dx = dy * (1.0 - y * y)
+            tl.store(out_ptr + off, dx)
+        else:
+            mask = off < N_total
+            dy = tl.load(dy_ptr + off, mask=mask).to(tl.float32)
+            y = tl.load(y_ptr + off, mask=mask).to(tl.float32)
+            dx = dy * (1.0 - y * y)
+            tl.store(out_ptr + off, dx, mask=mask)
+    else:
+        num_blocks = (N_total + BLOCK - 1) // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids):
+            off = block_id * BLOCK + arange
+            if EVEN:
+                dy = tl.load(dy_ptr + off).to(tl.float32)
+                y = tl.load(y_ptr + off).to(tl.float32)
+                dx = dy * (1.0 - y * y)
+                tl.store(out_ptr + off, dx)
+            else:
+                mask = off < N_total
+                dy = tl.load(dy_ptr + off, mask=mask).to(tl.float32)
+                y = tl.load(y_ptr + off, mask=mask).to(tl.float32)
+                dx = dy * (1.0 - y * y)
+                tl.store(out_ptr + off, dx, mask=mask)
 
 
 def _choose_block_backward(N_total, itemsize):
@@ -128,7 +152,7 @@ def _choose_block(N_total, itemsize):
     return 32768 if N_total <= (1 << 25) else 65536
 
 
-def tanh(self):
+def _tanh_forward(self):
     logger.debug("GEMS_ENFLAME_GCU400 TANH")
     inp = self.contiguous()
     N_total = inp.numel()
@@ -150,6 +174,30 @@ def tanh(self):
         )
 
     return out
+
+
+class _Tanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        out = _tanh_forward(A)
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        (out,) = ctx.saved_tensors
+        grad_A = None
+        if ctx.needs_input_grad[0]:
+            grad_A = tanh_backward(grad_output, out)
+        return (grad_A,)
+
+
+def tanh(self):
+    logger.debug("GEMS_ENFLAME_GCU400 TANH")
+    if torch.is_grad_enabled() and self.requires_grad:
+        return _Tanh.apply(self)
+    return _tanh_forward(self)
 
 
 def tanh_backward(grad_output, output):
@@ -176,7 +224,12 @@ def tanh_backward(grad_output, output):
 
     NUM_BLOCKS = triton.cdiv(N_total, BLOCK)
     grid_size = min(NUM_BLOCKS, NUM_SIPS * 2)
-    nw = 1 if N_total > (1 << 25) else 2
+    single_tile = NUM_BLOCKS == 1
+    even = N_total % BLOCK == 0
+    if single_tile:
+        nw = 4
+    else:
+        nw = 1 if N_total > (1 << 25) else 2
 
     with torch_device_fn.device(out_y.device):
         tanh_backward_flat_kernel[(grid_size,)](
@@ -185,6 +238,8 @@ def tanh_backward(grad_output, output):
             grad_input,
             N_total,
             BLOCK=BLOCK,
+            SINGLE_TILE=single_tile,
+            EVEN=even,
             num_warps=nw,
         )
     return grad_input
