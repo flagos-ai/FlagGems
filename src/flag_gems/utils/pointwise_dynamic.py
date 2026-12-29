@@ -475,6 +475,16 @@ class KernelGenerator:
             if i < ndim:
                 code.writeline(f"num_tiles{i} = tl.cdiv(s{i}, tile_size{i})")
 
+    def _prepare_output_for_store(self, code, i):
+        # Hygon cannot lower a direct FP64 -> BF16 truncation. Only narrow
+        # at the store so that FP64 outputs retain their full precision.
+        if runtime_device.vendor_name == "hygon":
+            code.writeline(
+                f"if tl.constexpr(out{i}_ptr.type.element_ty == tl.bfloat16 and out{i}.dtype == tl.float64):"
+            )
+            with code.indent():
+                code.writeline(f"out{i} = out{i}.to(tl.float32)")
+
     def gen_body_for_0d(self, code):
         schema = self.fx
         inputs_to_scalar_fn = [self.input_name(i) for i in range(schema.num_inputs())]
@@ -500,6 +510,7 @@ class KernelGenerator:
 
         code.writeline("# stores")
         for i in range(schema.num_output_tensors()):
+            self._prepare_output_for_store(code, i)
             code.writeline(
                 f"tl.store(out{i}_ptr, out{i}.to(out{i}_ptr.type.element_ty))"
             )
@@ -578,6 +589,7 @@ class KernelGenerator:
             "# stores, note that store to block pointer does not automatically cast the value to the pointer's dtype"
         )
         for i in range(schema.num_output_tensors()):
+            self._prepare_output_for_store(code, i)
             strides = _tuple_content(tuple(f"out{i}_stride{j}" for j in range(ndim)))
             order = _tuple_content(
                 tuple(f"out{i}_stride_order{j}" for j in range(ndim))
@@ -658,6 +670,7 @@ class KernelGenerator:
 
         # stores
         for i in range(schema.num_output_tensors()):
+            self._prepare_output_for_store(code, i)
             offsets = tuple(
                 f"offsets{j}{_broadcast_vec(j, ndim)} * out{i}_stride{j}"
                 for j in range(ndim)
@@ -780,6 +793,7 @@ class KernelGenerator:
 
         # stores
         for i in range(schema.num_output_tensors()):
+            self._prepare_output_for_store(code, i)
             offsets = tuple(f"i{j} * out{i}_stride{j}" for j in range(ndim))
             offset_combine = " + ".join(offsets)
             code.writeline(
