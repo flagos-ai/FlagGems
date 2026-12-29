@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils.kernel_utils import PreparedLaunch
@@ -866,7 +867,10 @@ def linalg_eigh(A, UPLO="L", compute_v=True):
         eigenvectors = eye.expand(eye_shape).contiguous().to(out_dtype)
         return eigenvalues, eigenvectors
 
-    if n == 2 and A.is_floating_point() and A.is_contiguous():
+    # The dense kernels rely on NVIDIA's warp layout. Ascend's memory
+    # planner cannot compile the register-resident Jacobi gather.
+    use_dense_solver = runtime_device.vendor_name == "nvidia" and A.is_contiguous()
+    if use_dense_solver and n == 2 and A.is_floating_point():
         device = A.device
         W = torch.empty((*batch_shape, 2), dtype=out_dtype, device=device)
         V = torch.empty_like(A) if compute_v else None
@@ -883,9 +887,9 @@ def linalg_eigh(A, UPLO="L", compute_v=True):
     # Larger tiles exceed the register budget of the single-program solver.
     # Keep the eigensystem used by the existing autograd path.
     if (
-        n <= 96
+        use_dense_solver
+        and n <= 96
         and not A.requires_grad
-        and A.is_contiguous()
         and out_dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         device = A.device
