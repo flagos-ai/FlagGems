@@ -6,9 +6,8 @@ import pytest
 import torch
 
 import flag_gems
-
-from . import accuracy_utils as utils
-from .gemm_utils import GEMM_DTYPES
+from tests import accuracy_utils as utils
+from tests.gemm_utils import GEMM_DTYPES
 
 pytestmark = pytest.mark.skipif(
     flag_gems.vendor_name != "hygon", reason="Hygon kernels"
