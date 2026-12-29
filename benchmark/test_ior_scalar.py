@@ -26,6 +26,7 @@ def _input_fn_scalar(shape, cur_dtype, device):
     yield inp1, inp2
 
 
+@pytest.mark.ior
 @pytest.mark.ior_scalar
 def test_ior_scalar_inplace():
     bench = base.GenericBenchmark(

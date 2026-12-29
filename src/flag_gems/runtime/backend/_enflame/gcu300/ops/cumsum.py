@@ -433,6 +433,12 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         inp = inp.to(torch.int32)
     if dtype == torch.int64:
         dtype = torch.int32
+    # Empty tensor: return early to avoid zero-size divisions in the
+    # dim paths below (issue #4602), matching torch.cumsum semantics.
+    if inp.numel() == 0:
+        if out is None:
+            out = torch.empty_like(inp, dtype=dtype)
+        return out
     # print("cumsum_wrapper dim:", dim)
     shape = inp.shape
     dim = dim % inp.ndim
@@ -498,12 +504,12 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
 
 
 def cumsum(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMSUM")
+    logger.debug("GEMS_ENFLAME_GCU300 CUMSUM")
     return cumsum_wrapper(inp, dim, dtype)
 
 
 def cumsum_out(inp, dim=1, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME CUMSUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 CUMSUM_OUT")
     return cumsum_wrapper(inp, dim, dtype, out)
 
 
@@ -658,7 +664,7 @@ GRID_Y_LIMIT = 255
 
 
 def normed_cumsum(inp, dim=-1):
-    logger.debug("GEMS_ENFLAME NORMED_CUMSUM")
+    logger.debug("GEMS_ENFLAME_GCU300 NORMED_CUMSUM")
     assert inp.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     dim = dim % inp.ndim
     N = inp.numel()

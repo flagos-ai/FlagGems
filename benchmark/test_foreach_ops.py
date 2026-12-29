@@ -112,16 +112,70 @@ def _marker_name(key):
     return ident
 
 
+def _aggregate_mark(key):
+    """The operator-level mark for a key: the per-overload mark minus the
+    overload suffix (``_foreach_add.Scalar`` -> ``foreach_add``). Selecting
+    with ``-m foreach_add`` picks every overload of that operator at once.
+    """
+    core, _, inplace = _parts(key)
+    ident = f"foreach_{core}"
+    if inplace:
+        ident += "_"
+    return ident
+
+
 def _torch_op(key):
     base_name, _, overload = key.partition(".")
     op = getattr(torch.ops.aten, base_name)
     return getattr(op, overload) if overload else op
 
 
+# Static aggregate marker declarations for AST-based operator discovery. The
+# per-parameter markers above are generated with getattr and attached at
+# collection time, which a static parser cannot see; these declarations mirror
+# the runtime aggregate marks without adding a collected benchmark case.
+@pytest.mark.foreach_add
+@pytest.mark.foreach_add_
+@pytest.mark.foreach_addcdiv
+@pytest.mark.foreach_addcdiv_
+@pytest.mark.foreach_addcmul
+@pytest.mark.foreach_addcmul_
+@pytest.mark.foreach_clamp_max
+@pytest.mark.foreach_clamp_max_
+@pytest.mark.foreach_clamp_min
+@pytest.mark.foreach_clamp_min_
+@pytest.mark.foreach_div
+@pytest.mark.foreach_div_
+@pytest.mark.foreach_lerp
+@pytest.mark.foreach_lerp_
+@pytest.mark.foreach_maximum
+@pytest.mark.foreach_maximum_
+@pytest.mark.foreach_minimum
+@pytest.mark.foreach_minimum_
+@pytest.mark.foreach_mul
+@pytest.mark.foreach_mul_
+@pytest.mark.foreach_norm
+@pytest.mark.foreach_pow_
+@pytest.mark.foreach_sub
+@pytest.mark.foreach_sub_
+def _operator_markers_are_declared():
+    """Placeholder carrying aggregate markers for static discovery."""
+
+
 BENCH_KEYS = [k for k in ALL_KEYS if not k.endswith(".ScalarAndTensor")]
 
+# The specific mark must stay first: conftest keys its JSON report off the
+# first non-control mark (``marks[0]``), and an aggregate in that slot would
+# merge every overload of an operator into one report key.
 PARAMS = [
-    pytest.param(k, marks=getattr(pytest.mark, _marker_name(k))) for k in BENCH_KEYS
+    pytest.param(
+        k,
+        marks=[
+            getattr(pytest.mark, _marker_name(k)),
+            getattr(pytest.mark, _aggregate_mark(k)),
+        ],
+    )
+    for k in BENCH_KEYS
 ]
 
 
@@ -155,6 +209,7 @@ class ForeachPowScalarAndTensorBenchmark(ForeachOpsBenchmark):
             yield (2.0, tensors)
 
 
+@pytest.mark.foreach_pow
 @pytest.mark.foreach_pow_scalar_and_tensor
 def test_perf_foreach_pow_scalar_and_tensor():
     bench = ForeachPowScalarAndTensorBenchmark(

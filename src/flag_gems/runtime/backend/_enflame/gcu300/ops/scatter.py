@@ -361,7 +361,7 @@ _scatter_func = ScatterFunction()
 
 
 def scatter(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS_ENFLAME SCATTER")
+    logger.debug("GEMS_ENFLAME_GCU300 SCATTER")
     out = inp.clone()
 
     if reduce is not None:
@@ -396,7 +396,7 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS_ENFLAME SCATTER_")
+    logger.debug("GEMS_ENFLAME_GCU300 SCATTER_")
     out = inp
 
     if reduce is not None:

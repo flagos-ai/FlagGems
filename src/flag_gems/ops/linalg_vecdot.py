@@ -1,6 +1,10 @@
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -31,6 +35,7 @@ def _vecdot_kernel(
 def linalg_vecdot(x, y, dim=-1):
     # Fast path: dim=-1, same shape, already contiguous, no half-precision
     # The benchmark (and most real use cases) hit this path
+    logger.debug("GEMS LINALG_VECDOT")
     if (
         dim == -1
         and x.is_contiguous()
