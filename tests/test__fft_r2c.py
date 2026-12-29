@@ -45,8 +45,13 @@ def test__fft_r2c_1d(shape, dtype, normalization, onesided):
     ref_x = utils.to_reference(x)
     ref_out = torch.ops.aten._fft_r2c(ref_x, dim, normalization, onesided)
     res_out = flag_gems._fft_r2c(x, dim, normalization, onesided)
+    assert res_out.dtype == ref_out.dtype
     utils.gems_assert_close(
-        res_out, ref_out, ref_out.dtype, equal_nan=True, reduce_dim=shape[-1]
+        torch.view_as_real(res_out),
+        torch.view_as_real(ref_out),
+        dtype,
+        equal_nan=True,
+        reduce_dim=shape[-1],
     )
 
 
@@ -65,10 +70,11 @@ def test__fft_r2c_2d(shape, dtype, normalization, onesided):
     ref_x = utils.to_reference(x)
     ref_out = torch.ops.aten._fft_r2c(ref_x, dim, normalization, onesided)
     res_out = flag_gems._fft_r2c(x, dim, normalization, onesided)
+    assert res_out.dtype == ref_out.dtype
     utils.gems_assert_close(
-        res_out,
-        ref_out,
-        ref_out.dtype,
+        torch.view_as_real(res_out),
+        torch.view_as_real(ref_out),
+        dtype,
         equal_nan=True,
         reduce_dim=shape[-2] * shape[-1],
     )
