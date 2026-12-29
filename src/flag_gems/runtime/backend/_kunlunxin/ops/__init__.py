@@ -882,7 +882,7 @@ from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
 from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
-from .max import max, max_dim
+from .max import evenly_distribute_backward, max, max_backward, max_dim
 from .max_pool1d_with_indices import max_pool1d, max_pool1d_with_indices  # noqa: F401
 from .max_pool2d_with_indices import (
     max_pool2d_backward,
@@ -1051,6 +1051,7 @@ from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .rnn_relu import rnn_relu
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
+from .rnn_tanh import rnn_tanh
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .roll import roll
 from .rot90 import rot90
@@ -1942,6 +1943,7 @@ __all__ = [
     "erfc",
     "erfc_",
     "erfinv",
+    "evenly_distribute_backward",
     "exp",
     "exp2",
     "exp2_",
@@ -2241,6 +2243,7 @@ __all__ = [
     "matrix_power",
     "matrix_power_out",
     "max",
+    "max_backward",
     "max_dim",
     "max_pool1d",
     "max_pool1d_with_indices",
@@ -2425,6 +2428,7 @@ __all__ = [
     "rms_norm",
     "rnn_relu",
     "rnn_relu_cell",
+    "rnn_tanh",
     "rnn_tanh_cell",
     "roll",
     "rot90",
