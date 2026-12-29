@@ -86,8 +86,7 @@ def test_le_scalar_empty_and_special(dtype):
 @pytest.mark.le_scalar_
 def test_le_scalar_bool_promotion_and_noncanonical_true():
     inp = torch.tensor([False, True], dtype=torch.bool, device=flag_gems.device)
-    ref = utils.to_reference(inp.clone(), True)
-    expected = ref.le_(0.9999999999)
+    expected = torch.tensor([False, True], dtype=torch.bool).le_(0.9999999999)
     result = flag_gems.le_scalar_(inp, 0.9999999999)
     utils.gems_assert_equal(result, expected)
 
@@ -96,8 +95,7 @@ def test_le_scalar_bool_promotion_and_noncanonical_true():
     # as -1 and gives the wrong result for comparison with zero.
     raw = torch.tensor([255], dtype=torch.uint8, device=flag_gems.device)
     bool_view = raw.view(torch.bool)
-    ref_bool = utils.to_reference(bool_view.clone(), True)
-    expected_bool = ref_bool.le_(0)
+    expected_bool = torch.tensor([True], dtype=torch.bool).le_(0)
     result_bool = flag_gems.le_scalar_(bool_view, 0)
     utils.gems_assert_equal(result_bool, expected_bool)
 
