@@ -14,15 +14,23 @@
 
 import logging
 
-from flag_gems.ops.cauchy import sample_cauchy_
+from flag_gems.ops.cauchy import sample_cauchy_, zero_autograd
 
 logger = logging.getLogger(__name__)
 
 
-def cauchy_(self, median=0, sigma=1, *, generator=None):
-    logger.debug("GEMS_THEAD CAUCHY_")
+def _cauchy_forward(self, median=0, sigma=1, *, generator=None):
     if self.numel() <= 4096:
         block, num_warps = 256, 8
     else:
         block, num_warps = 1024, 4
     return sample_cauchy_(self, median, sigma, generator, block, num_warps)
+
+
+def cauchy_(self, median=0, sigma=1, *, generator=None):
+    logger.debug("GEMS_THEAD CAUCHY_")
+    return zero_autograd(
+        self,
+        lambda value: _cauchy_forward(value, median, sigma, generator=generator),
+        inplace=True,
+    )
