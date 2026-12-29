@@ -634,6 +634,39 @@ def _complex_eigh_pick_kernel(
     tl.store(W + batch * N + w_idx, w_vals, mask=w_mask)
 
 
+@libentry()
+@triton.jit
+def _complex_eigh_pick_column_kernel(
+    V_REAL,
+    V_RI,
+    column,
+    N: tl.constexpr,
+    REAL_N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Recover one complex column and orthogonalize it against completed columns."""
+    batch = tl.program_id(0)
+    rows = tl.arange(0, BLOCK_N)
+    mask = rows < N
+    src = V_REAL + (batch * REAL_N + rows) * REAL_N + column * 2
+    dst = V_RI + (batch * N + rows) * N * 2
+
+    real = tl.load(src, mask, other=0.0)
+    imag = tl.load(src + N * REAL_N, mask, other=0.0)
+    for previous in range(column):
+        prev_real = tl.load(dst + previous * 2, mask, other=0.0)
+        prev_imag = tl.load(dst + previous * 2 + 1, mask, other=0.0)
+        coeff_real = tl.sum(prev_real * real + prev_imag * imag, axis=0)
+        coeff_imag = tl.sum(prev_real * imag - prev_imag * real, axis=0)
+        real = real - prev_real * coeff_real + prev_imag * coeff_imag
+        imag = imag - prev_real * coeff_imag - prev_imag * coeff_real
+
+    norm_sq = tl.sum(real * real + imag * imag, axis=0)
+    inv_norm = tl.rsqrt(tl.maximum(norm_sq, 1.0e-20))
+    tl.store(dst + column * 2, real * inv_norm, mask)
+    tl.store(dst + column * 2 + 1, imag * inv_norm, mask)
+
+
 def _symmetrise_by_uplo(A, UPLO):
     """Build a full symmetric/Hermitian matrix from the chosen triangle of A.
 
@@ -784,16 +817,30 @@ def _jacobi_eigh_complex(A, n, compute_v=True):
     v_ri = torch.view_as_real(V_f32.contiguous()).reshape(batch, n, n, 2)
     block_n = triton.next_power_of_2(n)
     with torch_device_fn.device(A.device):
-        _complex_eigh_pick_kernel[(batch,)](
-            W_real,
-            V_real,
-            W,
-            v_ri,
-            N=n,
-            REAL_N=real_n,
-            BLOCK_N=block_n,
-            num_warps=1,
-        )
+        if runtime_device.vendor_name == "ascend":
+            # CANN cannot compile the square scratch tile for large matrices.
+            # Store each column before launching the next Gram-Schmidt step.
+            for column in range(n):
+                _complex_eigh_pick_column_kernel[(batch,)](
+                    V_real,
+                    v_ri,
+                    column,
+                    N=n,
+                    REAL_N=real_n,
+                    BLOCK_N=block_n,
+                    num_warps=1,
+                )
+        else:
+            _complex_eigh_pick_kernel[(batch,)](
+                W_real,
+                V_real,
+                W,
+                v_ri,
+                N=n,
+                REAL_N=real_n,
+                BLOCK_N=block_n,
+                num_warps=1,
+            )
     V = V_f32.to(A.dtype)
     return W, V
 
