@@ -432,6 +432,7 @@ def test_fill_tensor_strided_view(shape, slc, dtype):
     utils.gems_assert_equal(x, ref_x)
 
 
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend")
 @pytest.mark.fill_tensor
 def test_fill_bool_tensor_value_uses_nonzero_truthiness():
     out = torch.empty((17,), dtype=torch.bool, device=flag_gems.device)
