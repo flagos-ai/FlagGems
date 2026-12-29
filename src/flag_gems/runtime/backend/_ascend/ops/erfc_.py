@@ -44,6 +44,10 @@ def _copy_kernel(src_ptr, dst_ptr, N, BLOCK_SIZE: tl.constexpr):
 
 def erfc_(x):
     logger.debug("GEMS_ASCEND ERFC_")
+    if not torch.is_floating_point(x):
+        raise RuntimeError(
+            f"result type Float can't be cast to the desired output type {x.dtype}"
+        )
     N = x.numel()
     if N == 0:
         return x
