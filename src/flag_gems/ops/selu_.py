@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,21 @@ def selu_kernel_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     tl.store(x_ptr + offsets, y, mask=mask)
 
 
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def selu_strided(x):
+    # selu_kernel_ for any strides: a double input is evaluated in double, the
+    # other floating types in float32.
+    dtype: tl.constexpr = x.dtype
+    if dtype == tl.float64:
+        value = x
+    else:
+        value = x.to(tl.float32)
+    alpha: tl.constexpr = 1.6732632423543772
+    scale: tl.constexpr = 1.0507009873554805
+    return scale * tl.where(value > 0, value, alpha * (tl.exp(value) - 1.0))
+
+
 def selu_(*args, **kwargs):
     logger.debug("GEMS SELU_")
     x = None
@@ -58,17 +74,49 @@ def selu_(*args, **kwargs):
             "selu_ expects a Tensor as the first argument or under 'input'/'self'/'x' keyword."
         )
 
-    supported_dtypes = {torch.float16, torch.bfloat16, torch.float32}
-    if (not x.is_contiguous()) or (x.dtype not in supported_dtypes):
-        torch.ops.aten.selu_(x)
-        return x
+    if not x.is_floating_point():
+        raise RuntimeError(f"selu_ not implemented for '{x.dtype}'")
 
     n_elements = x.numel()
     if n_elements == 0:
         return x
 
-    BLOCK_SIZE = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x.device):
-        selu_kernel_[grid](x, n_elements, BLOCK_SIZE=BLOCK_SIZE)
+        if x.is_contiguous() and x.dtype in {
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+        }:
+            BLOCK_SIZE = 1024
+            grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+            selu_kernel_[grid](x, n_elements, BLOCK_SIZE=BLOCK_SIZE)
+        else:
+            # The ATen operator cannot serve as the fallback: with FlagGems
+            # registered, it is this function.
+            selu_strided(x, out0=x)
     return x
+
+
+@triton.jit
+def selu_backward_from_result_grad(grad, result):
+    # The elu backward of ATen for an in-place operator reads the result:
+    # grad * scale above zero, grad * (result + alpha * scale) at zero and below it,
+    # in float32 or in double.
+    if result.dtype == tl.float64:
+        value, upstream = result, grad
+    else:
+        value, upstream = result.to(tl.float32), grad.to(tl.float32)
+    negcoef: tl.constexpr = 1.7580993408473766
+    scale: tl.constexpr = 1.0507009873554805
+    return tl.where(value <= 0.0, upstream * (value + negcoef), upstream * scale)
+
+
+selu_backward_from_result_func = pointwise_dynamic(
+    promotion_methods=[(0, 1, "DEFAULT")]
+)(selu_backward_from_result_grad)
+
+
+def selu_backward_from_result(grad_output, result):
+    """Input gradient of an in-place selu, read from its result."""
+    logger.debug("GEMS SELU_BACKWARD")
+    return selu_backward_from_result_func(grad_output, result)

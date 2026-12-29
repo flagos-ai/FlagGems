@@ -19,6 +19,7 @@ import flag_gems
 from flag_gems.testing.reference import get_candidate
 
 from . import accuracy_utils as utils
+from . import unary_gradient as cases
 
 
 @pytest.mark.negative
@@ -53,6 +54,9 @@ def test_negative_low_precision(shape, dtype):
     else:
         inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "ascend" and dtype == torch.uint8:
+        # aclnnNeg does not accept unsigned byte inputs.
+        ref_inp = ref_inp.cpu()
 
     ref_out = torch.negative(ref_inp)
     candidate = get_candidate("negative", reference=torch.negative)
@@ -79,3 +83,49 @@ def test_negative_fp8(shape, dtype):
 
     assert res_out.dtype == dtype
     utils.gems_assert_close(res_out.float(), ref_out.float(), torch.float32)
+
+
+@pytest.mark.negative
+@pytest.mark.parametrize("shape", cases.GRADIENT_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_negative_input_gradient(shape, dtype):
+    cases.input_gradient(flag_gems.negative, torch.negative, "negative", dtype, shape)
+
+
+@pytest.mark.negative
+def test_negative_cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_input_gradient(torch.negative, "negative")
+
+
+@pytest.mark.negative
+@cases.generic_entry_point(flag_gems.negative, "negative")
+def test_negative_keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.keyword_argument(flag_gems.negative, torch.negative, "x")
+
+
+@pytest.mark.negative
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_negative_strided_view(dtype):
+    # ATen takes a tensor of any strides.
+    inp = torch.randn((37, 19), dtype=dtype, device=flag_gems.device).t()
+    ref_out = torch.negative(utils.to_reference(inp))
+    candidate = get_candidate("negative", reference=torch.negative)
+    res_out = candidate(inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.negative
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_negative_input_gradient_strided_upstream(dtype):
+    # The upstream gradient may have other strides than the output.
+    cases.input_gradient(
+        flag_gems.negative,
+        torch.negative,
+        "negative",
+        dtype,
+        (19, 37),
+        strided_grad=True,
+    )

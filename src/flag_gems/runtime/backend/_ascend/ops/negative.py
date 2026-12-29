@@ -44,6 +44,13 @@ def _neg_kernel(
 
 def negative(x):
     logger.debug("GEMS_ASCEND NEGATIVE")
+    # The kernel walks one row, and view(-1) below needs one. A tensor of other strides, an
+    # upstream gradient of the backward included, takes the FlagGems kernel of the operator,
+    # which is what the other backends run for every input.
+    if not x.is_contiguous():
+        from flag_gems.ops.negative import negative as generic_negative
+
+        return generic_negative(x)
     out = torch.empty_like(x)
     numel = x.numel()
     if numel == 0:
@@ -61,7 +68,10 @@ def negative(x):
         BLOCK = 1024
         UNROLL = 1
     else:
-        BLOCK = 16384
+        # Byte negation widens the intermediates: 16384 one-byte elements
+        # need 1966080 bits of UB, more than the 1572864 a vector core has,
+        # so the kernel does not compile (negative_ bounds its tile too).
+        BLOCK = 8192 if x.element_size() == 1 else 16384
         UNROLL = 2
     grid = (triton.cdiv(numel, BLOCK * UNROLL),)
     _neg_kernel[grid](xf, of, numel, BLOCK=BLOCK, HALF=HALF, UNROLL=UNROLL)
