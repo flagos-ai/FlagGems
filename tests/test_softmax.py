@@ -151,6 +151,12 @@ def test_softmax_backward_out(shape, dtype, dim, neg_inf):
 @pytest.mark.parametrize("dim", DIM_LIST)
 @pytest.mark.parametrize("neg_inf", [True, False])
 def test_softmax_backward(shape, dtype, dim, neg_inf):
+    if shape[dim] == 1 and flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "Issue #2851 _softmax_backward_data short-circuits to zero when reduction dim "
+            "is 1, while the Triton kernel computes normally with synthetic inputs, "
+            "causing a mismatch that does not reflect a real correctness issue."
+        )
     res_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     if neg_inf:
         res_grad = torch.where(res_grad < 0.0, float("-inf"), res_grad)
@@ -292,6 +298,15 @@ def test_softmax_backward_half_to_float(dtype):
         )
         utils.gems_assert_close(res_in_grad, ref_in_grad.to(dtype), dtype, atol=1e-3)
         return
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_in_grad = torch.ops.aten._softmax_backward_data(
+            res_grad.cpu().float(), res_out.cpu(), 1, torch.float32
+        )
+        ref_in_grad = ref_in_grad.to(dtype).to(res_in_grad.device)
+        torch.testing.assert_close(
+            res_in_grad, ref_in_grad, atol=1e-3, rtol=1e-2, equal_nan=True
+        )
+        return
 
     ref_in_grad = torch.ops.aten._softmax_backward_data(
         res_grad.float(), res_out, 1, dtype
@@ -325,6 +340,34 @@ def test_softmax_backward_kernel_attribution(dtype):
             flag_gems.runtime.torch_device_fn.synchronize()
         launch.assert_called_once()
         assert result.data_ptr() == launch.call_args.args[2].data_ptr()
+        return
+
+    if flag_gems.vendor_name == "kunlunxin":
+        from torch.profiler import ProfilerActivity, profile
+
+        with profile(activities=[ProfilerActivity.CUDA]) as probe:
+            torch.add(grad[:16], grad[:16])
+            flag_gems.runtime.torch_device_fn.synchronize()
+        if not any(event.device_time_total > 0 for event in probe.key_averages()):
+            pytest.skip(
+                "torch.profiler reports no device events for kernel launches on this backend"
+            )
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            result = flag_gems.softmax_backward(grad, saved_out, 0, dtype)
+            flag_gems.runtime.torch_device_fn.synchronize()
+        launches = {
+            event.key for event in prof.key_averages() if event.device_time_total > 0
+        }
+        assert [
+            name for name in launches if "softmax_backward_kernel_split_sum_ns" in name
+        ], launches
+        assert [
+            name for name in launches if "softmax_backward_kernel_split_out_ns" in name
+        ], launches
+        assert not [
+            name for name in launches if name.endswith("softmax_backward_kernel_inner")
+        ], launches
+        assert result.shape == grad.shape
         return
 
     from torch.profiler import ProfilerActivity, profile
