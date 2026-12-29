@@ -1459,9 +1459,7 @@ def softmax(self, dim, half_to_float=False):
     with torch_device_fn.device(self.device):
         if K > 1:
             inp_view = self.view(M, N, K).transpose(1, 2)
-            inp_reshaped = torch.empty((M * K, N), dtype=self.dtype, device=self.device)
-            if not tle_copy(inp_view, inp_reshaped):
-                torch.ops.aten._copy_from(inp_view, inp_reshaped, False)
+            inp_reshaped = _native_contiguous(inp_view).view(M * K, N)
             out_reshaped = torch.empty((M * K, N), dtype=dtype, device=self.device)
 
             _softmax_forward_launch(out_reshaped, inp_reshaped, M * K, N)
