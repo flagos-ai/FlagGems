@@ -51,7 +51,7 @@ def glu_backward_kernel(grad_output, a, b):
 
 
 def glu(self, dim=-1):
-    logger.debug("GEMS_TSINGMICRO GLU")
+    logger.debug("GEMS_TSINGMICRO_TX81 GLU")
     assert self.shape[dim] % 2 == 0, "Split dimension must be even"
     # Split into a and b
     a, b = torch.chunk(self, 2, dim=dim)

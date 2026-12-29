@@ -39,6 +39,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device
+
 logger = logging.getLogger(__name__)
 
 # BLOCK is the per-lane DMA width (threads-per-warp = 1 on this backend), so it
@@ -51,7 +53,18 @@ logger = logging.getLogger(__name__)
 # tile.
 _BLOCK = 16384
 _BLOCK_BYTE = 65536
+if device.vendor_name == "metax":
+    # mxcc hangs compiling the 65536-lane byte kernel at one warp; the 16384
+    # tile compiles and keeps the same grid-stride decomposition.
+    _BLOCK_BYTE = 16384
 _NUM_WARPS = 1
+# The strided/broadcast kernels keep several 8-dimensional int32 index
+# vectors live. At BLOCK=16384 with one warp MACA asks for 7-8 KB/thread of
+# private memory (the limit is 4 KB) and the launch fails with
+# mcErrorMemoryValueTooLarge for 1-byte and 8-byte elements. A 4096 tile fits
+# and measured faster on the affected channels-last shapes (bool 1.62 ms vs
+# 2.93 ms at 8192, int32 1.56 ms vs 5.23 ms at 16384).
+_STRIDED_BLOCK = 4096 if device.vendor_name == "metax" else None
 _MAX_DIMS = 8
 _MAX_GRID = 48
 
@@ -301,6 +314,13 @@ def _block_for(dtype, n):
     return blk
 
 
+def _strided_block(dtype, n):
+    blk = _block_for(dtype, n)
+    if _STRIDED_BLOCK is not None:
+        blk = min(blk, _STRIDED_BLOCK)
+    return blk
+
+
 def _grid(n, block):
     # 48 persistent programs x BLOCK-element tiles reaches the bandwidth
     # roofline on this backend; a wide grid only pays the per-program cost.
@@ -335,7 +355,8 @@ def _tensor_tensor(a, b):
     )
     if len(dims) > _MAX_DIMS:
         raise RuntimeError("bitwise_or: operand rank too large")
-    g = _grid(n, _block_for(out.dtype, n))
+    blk = _strided_block(out.dtype, n)
+    g = _grid(n, blk)
     _or_strided_kernel[(g,)](
         ea,
         eb,
@@ -345,7 +366,7 @@ def _tensor_tensor(a, b):
         *_pad(dims, 1),
         *_pad(sa, 0),
         *_pad(sb, 0),
-        BLOCK=_block_for(out.dtype, n),
+        BLOCK=blk,
         NDIM=len(dims),
         num_warps=_NUM_WARPS,
     )
@@ -363,6 +384,8 @@ def _tensor_scalar(x, val):
     dims, (sx,) = _layout([d if d else 1 for d in x.shape], [list(x.stride())])
     if len(dims) > _MAX_DIMS:
         raise RuntimeError("bitwise_or: operand rank too large")
+    blk = _strided_block(out.dtype, n)
+    g = _grid(n, blk)
     _or_scalar_strided_kernel[(g,)](
         x,
         out,
@@ -371,7 +394,7 @@ def _tensor_scalar(x, val):
         g,
         *_pad(dims, 1),
         *_pad(sx, 0),
-        BLOCK=_block_for(out.dtype, n),
+        BLOCK=blk,
         NDIM=len(dims),
         num_warps=_NUM_WARPS,
     )
