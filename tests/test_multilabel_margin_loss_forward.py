@@ -65,6 +65,28 @@ def _make_target(shape, pattern, device):
     return target.to(device)
 
 
+def _make_wide_target(shape, device):
+    """Active targets spread across the class axis, including the last class,
+    terminated by a ``-1`` sentinel so only the short prefix is active."""
+    n_rows, n_classes = shape
+    target = torch.full(shape, -1, dtype=torch.int64, device=device)
+    base_targets = [
+        0,
+        n_classes - 1,
+        n_classes // 2,
+        min(n_classes - 2, 513),
+        min(n_classes - 3, 257),
+    ]
+    base_targets = list(dict.fromkeys(base_targets))
+    for row in range(n_rows):
+        row_targets = [(target_id + row) % n_classes for target_id in base_targets]
+        target[row, : len(row_targets)] = torch.tensor(
+            row_targets, dtype=torch.int64, device=device
+        )
+        target[row, len(row_targets)] = -1
+    return target
+
+
 def _reference(input, target, reduction):
     input_cpu = input.detach().cpu()
     target_cpu = target.detach().cpu()
@@ -285,6 +307,55 @@ def test_multilabel_margin_loss_forward_large_class_duplicate_tail(dtype, reduct
         reduce_dim=shape[0] * shape[1],
     )
     utils.gems_assert_equal(is_target, ref_mask)
+
+
+@pytest.mark.multilabel_margin_loss_forward
+@pytest.mark.parametrize(
+    "shape",
+    [(4, 513), (4, 1024), (2, 4101), (2, 8192)],
+)
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_multilabel_margin_loss_forward_wide_classes(shape, reduction):
+    """Wide class rows exercise the multi-class-tile loss path (C > 512, with
+    a non-power-of-two tail tile at C = 513) and the tiled validation fallback
+    (C > 4096, non-power-of-two at C = 4101)."""
+    n_rows, n_classes = shape
+    input = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    target = _make_wide_target(shape, flag_gems.device)
+    ref_loss, ref_mask = _reference(input, target, reduction)
+
+    loss, is_target = flag_gems.multilabel_margin_loss_forward(input, target, reduction)
+
+    utils.gems_assert_close(
+        loss,
+        ref_loss,
+        torch.float32,
+        reduce_dim=n_rows * n_classes,
+    )
+    utils.gems_assert_equal(is_target, ref_mask)
+
+
+@pytest.mark.multilabel_margin_loss_forward
+@pytest.mark.parametrize(
+    "shape,invalid_position",
+    [
+        ((2, 4101), 256),
+        ((2, 4101), 4100),
+        ((2, 8192), 8191),
+    ],
+)
+def test_multilabel_margin_loss_forward_wide_classes_invalid_target_raises(
+    shape, invalid_position
+):
+    """The tiled validation fallback (C > 4096) must reject an invalid class
+    both in a full tile and in the partial tail tile, even past the sentinel."""
+    n_rows, n_classes = shape
+    input = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    target = _make_wide_target(shape, flag_gems.device)
+    target[0, invalid_position] = n_classes
+
+    with pytest.raises(RuntimeError, match="target values"):
+        flag_gems.multilabel_margin_loss_forward(input, target, 1)
 
 
 @pytest.mark.multilabel_margin_loss_forward
@@ -560,6 +631,56 @@ def test_multilabel_margin_loss_forward_backward_dtypes(dtype):
     (input_grad,) = torch.autograd.grad(loss, (input,), torch.ones_like(loss))
 
     reference = ref_grad.cpu() if cfg.TO_CPU else ref_grad
+    utils.gems_assert_close(
+        input_grad,
+        reference,
+        dtype,
+        reduce_dim=shape[0] * shape[1],
+    )
+
+
+@pytest.mark.multilabel_margin_loss_forward_backward
+@pytest.mark.parametrize(
+    "shape",
+    [(4, 513), (4, 1024), (2, 4101), (2, 8192)],
+)
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_multilabel_margin_loss_forward_backward_wide_classes(shape, reduction):
+    """Backward for wide class rows, matching the forward multi-class-tile
+    (C > 512) and tiled-validation (C > 4096) coverage."""
+    dtype = torch.float32
+    input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    target = _make_wide_target(shape, flag_gems.device)
+
+    ref_input = input.detach().cpu()
+    ref_target = target.detach().cpu()
+    ref_loss, ref_is_target = torch.ops.aten.multilabel_margin_loss_forward(
+        ref_input, ref_target, reduction
+    )
+    ref_grad = torch.linspace(
+        0.75,
+        1.25,
+        max(1, ref_loss.numel()),
+        dtype=dtype,
+    ).reshape(ref_loss.shape)
+    ref_input_grad = torch.ops.aten.multilabel_margin_loss_backward(
+        ref_grad,
+        ref_input,
+        ref_target,
+        reduction,
+        ref_is_target,
+    )
+
+    input.requires_grad_()
+    loss, is_target = flag_gems.multilabel_margin_loss_forward(input, target, reduction)
+    (input_grad,) = torch.autograd.grad(
+        loss,
+        (input,),
+        ref_grad.to(flag_gems.device),
+    )
+
+    assert not is_target.requires_grad
+    reference = ref_input_grad if cfg.TO_CPU else ref_input_grad.to(flag_gems.device)
     utils.gems_assert_close(
         input_grad,
         reference,

@@ -74,30 +74,33 @@ def _mlml_validate_fast_kernel(
 def _mlml_validate_kernel(
     target_ptr,
     target_lengths_ptr,
-    invalid_ptr,
+    invalid_flags_ptr,
     n_classes,
     BLOCK: tl.constexpr,
 ):
     """Fallback for very wide class rows: validate every target entry and find
-    the active prefix length with a tiled loop."""
+    the active prefix length with a tiled loop.
+
+    The loop accumulates per-lane vectors and reduces them once after the loop;
+    a scalar loop accumulator miscompiles on XPU for partial tail tiles.  Loads
+    are unmasked with a double-clamped offset, matching the fast path."""
     row = tl.program_id(0)
     row_base = row * n_classes
 
-    row_stop = n_classes
-    row_invalid = tl.zeros((), dtype=tl.int32)
+    stop_lanes = tl.full((BLOCK,), n_classes, dtype=tl.int32)
+    invalid_lanes = tl.zeros((BLOCK,), dtype=tl.int32)
     for target_start in range(0, n_classes, BLOCK):
         offs = target_start + tl.arange(0, BLOCK)
         mask = offs < n_classes
-        tids = tl.load(target_ptr + row_base + offs, mask=mask, other=-1)
+        safe = tl.minimum(tl.maximum(offs, 0), n_classes - 1)
+        tids = tl.load(target_ptr + row_base + safe)
         valid = (tids == -1) | ((tids >= 0) & (tids < n_classes))
-        row_invalid += tl.sum((mask & ~valid).to(tl.int32), axis=0)
+        invalid_lanes += (mask & ~valid).to(tl.int32)
         sentinel = tl.where(mask & (tids == -1), offs, n_classes)
-        block_stop = tl.min(sentinel, axis=0)
-        row_stop = tl.where(block_stop < row_stop, block_stop, row_stop)
+        stop_lanes = tl.minimum(stop_lanes, sentinel)
 
-    tl.store(target_lengths_ptr + row, row_stop)
-    if row_invalid != 0:
-        tl.atomic_add(invalid_ptr, 1)
+    tl.store(target_lengths_ptr + row, tl.min(stop_lanes, axis=0))
+    tl.store(invalid_flags_ptr + row, tl.sum(invalid_lanes, axis=0).to(tl.float32))
 
 
 @libentry()
@@ -136,10 +139,14 @@ def _mlml_fused_loss_kernel(
         tid = tl.load(target_ptr + row_base + ti).to(tl.int32)
         is_t = tl.where(class_safe == tid, 1, is_t)
     non_target = class_mask & (is_t == 0)
+    # Store without a mask: out-of-range lanes clamp to the last class and
+    # compute the same ``is_t`` as that lane, so they write the same value to
+    # the same address.  A masked store here miscompiles the subsequent
+    # ``tl.sum(lane_acc)`` on this backend (a tail-tile probe returned
+    # 5 * 509 instead of 25).
     tl.store(
         is_target_ptr + row_base + class_safe,
         tl.where(is_t != 0, 1.0, 0.0),
-        mask=class_mask,
     )
 
     lane_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
@@ -169,11 +176,15 @@ def _mlml_finalize_tiles_kernel(
 ):
     """Combine the per-class-tile partials of one row and divide by the class
     count.  A 1-D class-tile vector avoids the large 2-D row reduction that
-    does not legalize on this backend."""
+    does not legalize on this backend.  The load is unmasked with a clamped
+    offset and the range mask is applied afterwards: on this backend a masked
+    load drops its ``other`` value, so out-of-range lanes would add garbage."""
     row = tl.program_id(0)
     ct = tl.arange(0, BLOCK_CT)
     mask = ct < class_tiles
-    vals = tl.load(partial_ptr + row * class_tiles + ct, mask=mask, other=0.0)
+    safe_ct = tl.minimum(tl.maximum(ct, 0), class_tiles - 1)
+    vals = tl.load(partial_ptr + row * class_tiles + safe_ct)
+    vals = tl.where(mask, vals, 0.0)
     tl.store(row_loss_ptr + row, tl.sum(vals, axis=0) / n_classes)
 
 
@@ -194,12 +205,16 @@ def _mlml_reduce_rows_kernel(
     the backend vector/register budget regardless of the batch size.  The
     per-lane accumulator is reduced once after the loop; accumulating the
     scalar block sum inside the loop miscompiles on XPU for partial tail
-    tiles."""
+    tiles.  Loads are unmasked with a clamped offset and the range mask is
+    applied afterwards because a masked load drops its ``other`` value."""
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    max_offs = tl.maximum(n_rows - 1, 0)
     for row_start in range(0, n_rows, BLOCK):
         offs = row_start + tl.arange(0, BLOCK)
         mask = offs < n_rows
-        vals = tl.load(row_loss_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        safe_offs = tl.minimum(tl.maximum(offs, 0), max_offs)
+        vals = tl.load(row_loss_ptr + safe_offs).to(tl.float32)
+        vals = tl.where(mask, vals, 0.0)
         acc += vals
     tl.store(output_ptr, tl.sum(acc, axis=0) / divisor)
 
@@ -245,10 +260,8 @@ def _mlml_forward_impl(input: torch.Tensor, target: torch.Tensor, reduction=1):
         )
 
     with torch_device_fn.device(input.device):
+        invalid_flags = torch.empty((n_rows,), dtype=torch.float32, device=input.device)
         if n_classes <= _FAST_VALIDATE_MAX_CLASSES:
-            invalid_flags = torch.empty(
-                (n_rows,), dtype=torch.float32, device=input.device
-            )
             _mlml_validate_fast_kernel[(n_rows,)](
                 target_c,
                 target_lengths,
@@ -256,23 +269,22 @@ def _mlml_forward_impl(input: torch.Tensor, target: torch.Tensor, reduction=1):
                 n_classes,
                 BLOCK=triton.next_power_of_2(n_classes),
             )
-            invalid = torch.empty((), dtype=torch.float32, device=input.device)
-            _mlml_reduce_rows_kernel[(1,)](
-                invalid_flags,
-                invalid,
-                n_rows,
-                1.0,
-                BLOCK=_ROW_REDUCE_BLOCK,
-            )
         else:
-            invalid = torch.zeros((), dtype=torch.int32, device=input.device)
             _mlml_validate_kernel[(n_rows,)](
                 target_c,
                 target_lengths,
-                invalid,
+                invalid_flags,
                 n_classes,
                 BLOCK=_VALIDATION_BLOCK,
             )
+        invalid = torch.empty((), dtype=torch.float32, device=input.device)
+        _mlml_reduce_rows_kernel[(1,)](
+            invalid_flags,
+            invalid,
+            n_rows,
+            1.0,
+            BLOCK=_ROW_REDUCE_BLOCK,
+        )
 
         if int(invalid.item()) != 0:
             raise RuntimeError(

@@ -130,14 +130,14 @@ def _mlml_bwd_kernel(
     # Target positions: mirrored term and the multiplicity of every own class.
     right = tl.zeros((BLOCK_C,), dtype=tl.float32)
     multiplicity = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    for ti in range(0, n_classes):
+    for ti in range(0, target_length):
         tid = tl.load(target_ptr + target_base + ti * target_class_stride)
-        use = ti < target_length
-        safe_id = tl.where(use, tid, 0)
+        valid_tid = (tid >= 0) & (tid < n_classes)
+        safe_id = tl.where(valid_tid, tid, 0)
         x_target = tl.load(x_ptr + x_base + safe_id * x_class_stride).to(tl.float32)
-        hit = own_is_non_target & use & ((x_own + (1.0 - x_target)) > 0.0)
+        hit = own_is_non_target & valid_tid & ((x_own + (1.0 - x_target)) > 0.0)
         right += hit.to(tl.float32)
-        multiplicity += (use & (own_offsets == tid)).to(tl.float32)
+        multiplicity += (valid_tid & (own_offsets == tid)).to(tl.float32)
     own_is_target = multiplicity > 0.0
 
     # Class axis: an own class that is a target is the left side of every
