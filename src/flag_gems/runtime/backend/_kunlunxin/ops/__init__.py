@@ -798,6 +798,7 @@ from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_eigh import _linalg_eigh, linalg_eigh  # noqa: F401
+from .linalg_eigvalsh import linalg_eigvalsh, linalg_eigvalsh_out
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv import linalg_inv
 from .linalg_inv_ex import linalg_inv_ex
@@ -2146,6 +2147,8 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eigvalsh",
+    "linalg_eigvalsh_out",
     "linalg_householder_product",
     "linalg_inv",
     "linalg_inv_ex",
@@ -2993,3 +2996,30 @@ from ..stft_fft import install as _install_kunlunxin_fft  # noqa: E402
 
 _install_kunlunxin_fft()
 del _install_kunlunxin_fft
+
+
+# --- Route flag_gems.ops.linalg_eigvalsh* to the vendor kernel -----------------
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``; the master
+# tests call ``flag_gems.ops.linalg_eigvalsh_out`` directly (the .out entry),
+# and the ops submodule can be imported by name, so route the package
+# attributes to the kunlunxin scalar-register Jacobi kernel while leaving the
+# generic module intact for the n > 8 delegation.  Idempotent process-global
+# assignment; ``flag_gems.ops`` is already fully imported when the vendor
+# registrar runs.
+_linalg_eigvalsh_ops_patched = False
+
+
+def _patch_linalg_eigvalsh_ops_module():
+    global _linalg_eigvalsh_ops_patched
+    if _linalg_eigvalsh_ops_patched:
+        return
+    _linalg_eigvalsh_ops_patched = True
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "linalg_eigvalsh", linalg_eigvalsh)
+        setattr(flag_gems.ops, "linalg_eigvalsh_out", linalg_eigvalsh_out)
+
+
+_patch_linalg_eigvalsh_ops_module()
