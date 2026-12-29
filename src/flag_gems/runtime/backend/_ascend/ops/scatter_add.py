@@ -56,7 +56,7 @@ import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
 from flag_gems.ops.scatter import _validate_scatter
-from flag_gems.ops.scatter_add import _scatter_autograd
+from flag_gems.ops.scatter_add import _invoke, _scatter_autograd, _vjp, prepare_index
 from flag_gems.utils.memory_overlap import assert_no_overlap
 from flag_gems.utils.reduction_helpers import copy_to
 from flag_gems.utils.shape_utils import (
@@ -64,6 +64,8 @@ from flag_gems.utils.shape_utils import (
     can_use_int32_index,
     has_internal_overlapping,
 )
+
+from .scatter import _needs_strided_grad_guard, _scatter_with_grad
 
 _MAXR = 8
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
@@ -833,7 +835,11 @@ def _can_use_ascend_add(inp, dim, index, src):
 
 
 def scatter_add(inp, dim, index, src):
-    if not _can_use_ascend_add(inp, dim, index, src):
+    use_ascend = _can_use_ascend_add(inp, dim, index, src)
+    if _needs_strided_grad_guard(inp, src):
+        invoke = _invoke_scatter_add if use_ascend else _invoke
+        return _scatter_with_grad(inp, dim, index, src, invoke, prepare_index, _vjp)
+    if not use_ascend:
         from flag_gems.ops.scatter_add import scatter_add as common_scatter
 
         return common_scatter(inp, dim, index, src)
