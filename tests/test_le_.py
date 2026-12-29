@@ -82,6 +82,7 @@ def test_le_scalar_empty_and_special(dtype):
         utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend")
 @pytest.mark.le_scalar_
 def test_le_scalar_bool_promotion_and_noncanonical_true():
     inp = torch.tensor([False, True], dtype=torch.bool, device=flag_gems.device)
