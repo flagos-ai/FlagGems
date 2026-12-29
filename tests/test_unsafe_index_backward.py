@@ -129,12 +129,6 @@ def test_vjp(op, dtype, variant, strided):
     verify(inputs, p, strided)
 
 
-def gems_forward(inputs, p):
-    x = inputs[0]
-    _ = p["op"]
-    return flag_gems.unsafe_index(x, p["indices"])
-
-
 class NoNativeCompute(TorchDispatchMode):
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
@@ -256,7 +250,7 @@ def test_index_autograd(op, dtype, strided):
     inputs, p = make_case("unsafe_index", dtype, 0, strided)
     inputs = [x.detach().requires_grad_() for x in inputs]
     refs = [x.detach().requires_grad_() for x in inputs]
-    y = gems_forward(inputs, p)
+    y = flag_gems.unsafe_index(inputs[0], p["indices"])
     expected = forward(refs, p)
     utils.gems_assert_close(y, utils.to_reference(expected), y.dtype, equal_nan=False)
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
