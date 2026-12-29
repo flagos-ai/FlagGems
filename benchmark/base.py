@@ -298,6 +298,31 @@ class Benchmark:
                     self.shapes = [
                         shape for shape in self.shapes if math.prod(shape) < 1024 * 1024
                     ]
+            if vendor_name == "enflame":
+                # Drop the 2**30-element shapes inherited from the global
+                # DEFAULT_SHAPES / enflame Benchmark baseline.  On GCU400 a
+                # handful of special-function and reduction ops take tens of
+                # seconds per iteration on those (igamma / special_gammainc:
+                # 68s), and the benchmark still sweeps a representative small
+                # -> 16M range without them.  Keep at least one shape so the
+                # benchmark is never left empty.
+                def _is_giant(shape):
+                    # Some ops (e.g. index_put_) describe a shape as a nested
+                    # list of tensor shapes; only the leading element is the
+                    # output shape, so guard against non-int leaves.
+                    try:
+                        n = math.prod(shape)
+                    except TypeError:
+                        return False
+                    return n >= 2**30
+
+                filtered = [shape for shape in self.shapes if not _is_giant(shape)]
+                if filtered:
+                    self.shapes = filtered
+                else:
+                    # All configured shapes were giant: clamp to the largest
+                    # sub-2**30 prefix shape (a single dim) so sweeps still run.
+                    self.shapes = [(2**24,)]
 
             # merge shapes from subclass If subclass has `set_more_shapes`,
             # call it to merge shapes
