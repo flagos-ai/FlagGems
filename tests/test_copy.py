@@ -108,9 +108,8 @@ def test_copy_host_round_trip(size):
     src = torch.arange(size, dtype=torch.float32, device="cpu")
     dst = torch.empty_like(src, device=flag_gems.device)
     back = torch.empty_like(src)
-    with flag_gems.use_gems(include=["copy_"]):
-        assert dst.copy_(src) is dst
-        assert back.copy_(dst) is back
+    assert flag_gems.copy_(dst, src) is dst
+    assert flag_gems.copy_(back, dst) is back
     assert torch.equal(back, src)
 
 
