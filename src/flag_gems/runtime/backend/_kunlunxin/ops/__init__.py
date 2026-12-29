@@ -694,6 +694,7 @@ from .ge import (
     greater_equal_scalar_,
     greater_equal_tensor_,
 )
+from .ge_backward_ import ge_backward_
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_  # noqa: F401
 from .geqrf import geqrf
@@ -2016,6 +2017,7 @@ __all__ = [
     "gcd_",
     "gcd_out",
     "ge",
+    "ge_backward_",
     "ge_scalar",
     "gelu",
     "gelu_",
@@ -2916,6 +2918,36 @@ def _patch_div_backward_ops_module():
 
 
 _patch_div_backward_ops_module()
+
+
+# --- Route ge_backward_ (including _GeInplace.backward) to the vendor kernel ----
+# ``_GeInplace.backward`` in flag_gems.ops.ge_ resolves ``ge_backward_`` through
+# its module globals; SpecOpRegistrar only swaps the top-level
+# ``flag_gems.ge_backward_``.  Patch the module global so both the public API
+# and the in-place autograd bridge use the XPU zero-fill kernel (the generic
+# masked kernel is ~5-6x slower on large gradients and skips DY when NX == 0).
+_ge_backward_ops_patched = False
+
+
+def _patch_ge_backward_ops_module():
+    global _ge_backward_ops_patched
+    if _ge_backward_ops_patched:
+        return
+    _ge_backward_ops_patched = True
+
+    import importlib
+
+    try:
+        _ge_backward_module = importlib.import_module("flag_gems.ops.ge_")
+    except ImportError:
+        # ``flag_gems.ops`` is not bound yet when a backend is imported
+        # directly as a package; the SpecOpRegistrar top-level swap still
+        # applies in that case.
+        return
+    _ge_backward_module.ge_backward_ = ge_backward_
+
+
+_patch_ge_backward_ops_module()
 
 
 # --- Route flag_gems.ops.cumsum_backward.cumsum_backward to the vendor kernel ----
