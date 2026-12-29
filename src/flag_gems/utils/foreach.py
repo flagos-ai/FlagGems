@@ -1848,6 +1848,12 @@ def _launch_group(
     # plain ints give the same ceiling division.
     grid = (nt, -(-max_numel // block))
     if is_complex:
+        # Ascend's unified buffer cannot hold the register pressure of complex
+        # transcendentals (e.g. acos, exp) at BLOCK=1024: BiShengIR reports UB
+        # overflow during ConvertLinalgIRToBinary.  Capping at 256 fits within
+        # the 1572864-bit on-chip limit measured on the CI runner.
+        if _runtime_device.vendor_name == "ascend":
+            block = min(block, 256)
         real_dtype = _COMPLEX_TO_REAL[in_dtype]
         acc = tl.float32 if real_dtype is not torch.float64 else tl.float64
         kernel = (

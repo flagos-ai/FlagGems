@@ -475,6 +475,12 @@ def test_accuracy_foreach_unary_inplace(name, dtype):
     # the FlagGems call both mutate ``inp`` and the operator runs twice (``log``
     # of its own negative output measured as all-NaN).
     ref_inp = [to_reference(t.clone()) for t in inp]
+    # expm1/log1p at 16-bit compare against an upcast reference for the same
+    # reason as the out-of-place test: ATen's half-specialized CPU path rounds
+    # intermediates differently than the kernel's fp32 computation.
+    upcast = dtype in (torch.float16, torch.bfloat16) and name in ("expm1", "log1p")
+    if upcast:
+        ref_inp = [to_reference(t.clone(), upcast=True) for t in inp]
 
     _torch_op(name, inplace=True)(ref_inp)
     ret = _gems_op(name, inplace=True)(inp)
@@ -484,6 +490,8 @@ def test_accuracy_foreach_unary_inplace(name, dtype):
     # that is the one whose schema says ``-> ()`` and the one a wrapper returning
     # a list would make the dispatcher reject.
     del ret
+    if upcast:
+        ref_inp = [r.to(dtype) for r in ref_inp]
     _assert_lists_close(inp, ref_inp, name)
 
     probe = [_sample((4,), dtype, flag_gems.device, name)]
