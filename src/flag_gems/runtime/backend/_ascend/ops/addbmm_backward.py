@@ -88,6 +88,7 @@ def _addbmm_backward_m1_tle_kernel(
     NEED_B1: tl.constexpr,
     NEED_B2: tl.constexpr,
     USE_TLE_2D: tl.constexpr,
+    B2_COL_MAJOR: tl.constexpr,
 ):
     """Fused AIV vector TLE kernel for M == 1 (GEMV + outer product + bias)."""
     pid = tl.program_id(0)
@@ -196,15 +197,25 @@ def _addbmm_backward_m1_tle_kernel(
                     * alpha
                 )
                 if NEED_B1:
-                    b2_2d = tl.load(
-                        b2_ptr
-                        + b64 * sB2_b
-                        + k_rows * sB2_k
-                        + offs_n[None, :].to(tl.int64) * sB2_n,
-                        mask=m2d,
-                        other=0.0,
-                    ).to(tl.float32)
-                    g1_acc += tl.sum(b2_2d * g_scaled[None, :], axis=1)
+                    if B2_COL_MAJOR:
+                        # Load contiguous K rows. Gathering strided N lanes can
+                        # exhaust UB for a transposed matrix with a large pitch.
+                        b2_nk = tl.load(
+                            b2_ptr
+                            + b64 * sB2_b
+                            + offs_n[:, None].to(tl.int64) * sB2_n
+                            + offs_k[None, :],
+                            mask=mask_n[:, None] & mask_k[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        g1_acc += tl.sum(b2_nk * g_scaled[:, None], axis=0)
+                    else:
+                        b2_2d = tl.load(
+                            b2_ptr + b64 * sB2_b + k_rows * sB2_k + offs_n[None, :],
+                            mask=m2d,
+                            other=0.0,
+                        ).to(tl.float32)
+                        g1_acc += tl.sum(b2_2d * g_scaled[None, :], axis=1)
                 if NEED_B2:
                     tl.store(
                         g2_ptr + b64 * K * N + k_rows * N + offs_n[None, :],
@@ -635,7 +646,8 @@ def addbmm_backward(
     with torch_device_fn.device(device):
         if M == 1:
             bn = min(128, _next_pow2(N, lo=16))
-            bk = 64 if bn <= 64 else 32
+            bk = (2048 if b2_col else 4096) // bn
+            bk = min(64, bk)
             use_tle_2d = (
                 N == bn
                 and K >= bk
@@ -669,6 +681,7 @@ def addbmm_backward(
                 NEED_B1=run_b1,
                 NEED_B2=run_b2,
                 USE_TLE_2D=use_tle_2d,
+                B2_COL_MAJOR=b2_col,
             )
         else:
             bm1, bn1, bk1, bm2, bn2, bk2, grad_res, use_tle_l1 = _select_cube_tiles(

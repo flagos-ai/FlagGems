@@ -285,6 +285,8 @@ def test_addbmm_backward_fused_kernel_count():
     "b,m,n,k,layout",
     [
         (2, 1, 64, 4096, "dense"),
+        (2, 1, 64, 4096, "transpose"),
+        (2, 1, 64, 199, "transpose"),
         (4, 32, 256, 2048, "dense"),
         (8, 65, 127, 1025, "dense"),
         (2, 1, 64, 199, "dense"),
