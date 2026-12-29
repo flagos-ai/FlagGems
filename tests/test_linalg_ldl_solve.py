@@ -27,14 +27,14 @@ LDL_SOLVE_SHAPES = [
 
 # CUDA ldl_factor_ex used to build LD supports float32/float64/complex64/complex128 here.
 # KunlunXin checks native factorization support in _skip_unsupported_dtype.
+LDL_SOLVE_COMPLEX_SUPPORTED = utils.complex_is_supported and utils.fp64_is_supported
 LDL_SOLVE_DTYPES = [torch.float32]
 if IS_KUNLUNXIN or utils.fp64_is_supported:
     LDL_SOLVE_DTYPES.append(torch.float64)
 if IS_KUNLUNXIN or utils.complex_is_supported:
     LDL_SOLVE_DTYPES.append(torch.complex64)
-    if utils.fp64_is_supported:
-        LDL_SOLVE_DTYPES.append(torch.complex128)
-LDL_SOLVE_COMPLEX_SUPPORTED = utils.complex_is_supported and utils.fp64_is_supported
+if LDL_SOLVE_COMPLEX_SUPPORTED:
+    LDL_SOLVE_DTYPES.append(torch.complex128)
 
 
 def _skip_unsupported_dtype(dtype):
