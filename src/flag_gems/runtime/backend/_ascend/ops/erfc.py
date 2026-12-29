@@ -30,12 +30,13 @@ def _erfc_kernel(x_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr):
     x = tl.load(x_ptr + offs, mask=mask, other=0.0)
     xf = x.to(tl.float32)
     res = 1.0 - tl.math.erf(xf)
-    tl.store(out_ptr + offs, res.to(x.dtype), mask=mask)
+    tl.store(out_ptr + offs, res.to(out_ptr.type.element_ty), mask=mask)
 
 
 def _erfc_forward(x):
     xc = x.contiguous()
-    out = torch.empty_like(xc)
+    out_dtype = x.dtype if x.is_floating_point() else torch.float32
+    out = torch.empty(xc.shape, dtype=out_dtype, device=xc.device)
     numel = xc.numel()
     if numel == 0:
         return out

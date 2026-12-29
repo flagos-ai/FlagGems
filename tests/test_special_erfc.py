@@ -94,7 +94,8 @@ def test_erfc_(shape, dtype):
 def test_erfc_byte(shape, dtype):
     # torch promotes integral erfc inputs to float32.
     x = torch.randint(1, 8, shape, dtype=dtype, device=flag_gems.device)
-    ref_x = utils.to_reference(x)
+    # Ascend aclnnErfc does not accept integral inputs; use CPU ATen.
+    ref_x = x.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(x)
 
     ref_out = torch.ops.aten.erfc(ref_x)
     act_out = flag_gems.erfc(x)
