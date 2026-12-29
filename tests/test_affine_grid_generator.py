@@ -21,10 +21,12 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
-# Custom shapes: (N, H, W)
+# Custom shapes: (N, H, W). A height or a width of 1 is an extent that the kernel gets as 1.
 if cfg.QUICK_MODE:
     AFFINE_GRID_SHAPES = [
         (1, 2, 2),
+        (1, 1, 5),
+        (2, 5, 1),
     ]
 else:
     AFFINE_GRID_SHAPES = [
@@ -34,6 +36,9 @@ else:
         (4, 16, 16),
         (1, 32, 32),
         (2, 64, 64),
+        (1, 1, 5),
+        (2, 5, 1),
+        (1, 1, 1),
     ]
 
 
