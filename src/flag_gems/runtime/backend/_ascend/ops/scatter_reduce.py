@@ -140,6 +140,35 @@ def _finish_bucket(
 
 @libentry()
 @triton.jit
+def _scatter_reduce_row_kernel(
+    inp,
+    index,
+    src,
+    out,
+    rows,
+    WIDTH: tl.constexpr,
+    LOG: tl.constexpr,
+    REDUCE: tl.constexpr,
+):
+    # One owner per row. Sort destination/lane pairs in UB so duplicate
+    # destinations form runs in source order, without global scratch or atomics.
+    lane = tl.arange(0, WIDTH)
+    for row in range(tl.program_id(0), rows, tl.num_programs(0)):
+        pos = row * WIDTH + lane
+        key = tl.load(index + pos).to(tl.int32)
+        code = _al.sort((key * WIDTH + lane).to(tl.float32), dim=-1).to(tl.int32)
+        ends = _bucket_ends(code // WIDTH, lane, LOG)
+        starts = _bucket_starts(ends, lane)
+        values = tl.load(src + pos).to(tl.float32)
+        updates = _reduce_bucket_runs(code, values, ends, starts, REDUCE, WIDTH)
+        initial = tl.load(inp + pos).to(tl.float32)
+        tl.store(
+            out + pos, _finish_bucket(updates, ends - starts, initial, REDUCE, True)
+        )
+
+
+@libentry()
+@triton.jit
 def _scatter_bucket_kernel(
     index,
     src,
@@ -700,7 +729,9 @@ def _scatter_reduce_prod(inp, dim, index, src, include_self):
     )
 
 
-def _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self):
+def _scatter_reduce_with_segments(
+    inp, dim, index, src, reduce, include_self, *, legacy=False
+):
     """Select an on-device reduction for the current layout and runtime."""
     if (
         _USE_SEGMENT_SCAN
@@ -714,11 +745,26 @@ def _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self):
         and inp.dtype == src.dtype
         and index.dtype in (torch.int32, torch.int64)
         and reduce in ("sum", "mean", "prod", "amin", "amax")
-        and 1024 <= inp.size(1) <= 65536
+        and 64 <= inp.size(1) <= 65536
         and (inp.size(1) & (inp.size(1) - 1)) == 0
-        and inp.numel() >= 1 << 20
     ):
-        return _scatter_reduce_bucketed(inp, index, src, reduce, include_self)
+        rows, width = inp.shape
+        # 4096-wide segmented scans exceed 910B UB capacity. A 2048-wide
+        # row also keeps the packed integer keys exactly representable in FP32.
+        if (
+            legacy
+            and width <= 2048
+            and 0 < inp.numel() < 2**31
+            and torch_device_fn.get_device_name(inp.device).startswith("Ascend910B")
+        ):
+            out = torch.empty_like(inp)
+            with torch_device_fn.device(inp.device):
+                _scatter_reduce_row_kernel[(min(rows, _MAX_SEGMENT_PROGRAMS),)](
+                    inp, index, src, out, rows, width, width.bit_length() - 1, reduce
+                )
+            return out
+        if width >= 1024 and inp.numel() >= 1 << 20:
+            return _scatter_reduce_bucketed(inp, index, src, reduce, include_self)
     if index.numel() == 0:
         return _generic_scatter_reduce(
             inp,

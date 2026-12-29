@@ -101,7 +101,6 @@ def gems_callback(*args, plan, reducer):
     )
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize(
     "op",
