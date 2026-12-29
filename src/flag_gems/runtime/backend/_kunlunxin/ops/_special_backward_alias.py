@@ -15,27 +15,34 @@
 """Exports for the special-function backward operator IDs on Kunlunxin.
 
 ``conf/operators.yaml`` registers ``special_entr_backward``,
-``special_erfcx_backward``, ``special_i0e_backward`` and
-``special_i1_backward`` for the autograd paths of ``torch.special.*``.  Their
-implementations are the private ``_special_*_backward`` helpers in the generic
-``flag_gems.ops.special_*`` modules.  Re-export those helpers under the
-registered operator IDs here so each ID has a same-named ``__all__`` export
-without modifying the generic operator package or changing dispatch.
+``special_erfcx_backward``, ``special_i0e_backward``,
+``special_i1_backward``, ``special_log_ndtr_backward`` and
+``special_ndtri_backward`` for the autograd paths of ``torch.special.*``.
+Their implementations are the private ``_special_*_backward`` helpers in the
+generic ``flag_gems.ops.special_*`` modules.  Re-export those helpers under
+the registered operator IDs here so each ID has a same-named ``__all__``
+export without modifying the generic operator package or changing dispatch.
 """
 
 from flag_gems.ops.special_entr import _special_entr_backward
 from flag_gems.ops.special_erfcx import _special_erfcx_backward
 from flag_gems.ops.special_i0e import _special_i0e_backward
 from flag_gems.ops.special_i1 import _special_i1_backward
+from flag_gems.ops.special_log_ndtr import _special_log_ndtr_backward
+from flag_gems.ops.special_ndtri import _special_ndtri_backward
 
 special_entr_backward = _special_entr_backward
 special_erfcx_backward = _special_erfcx_backward
 special_i0e_backward = _special_i0e_backward
 special_i1_backward = _special_i1_backward
+special_log_ndtr_backward = _special_log_ndtr_backward
+special_ndtri_backward = _special_ndtri_backward
 
 __all__ = [
     "special_entr_backward",
     "special_erfcx_backward",
     "special_i0e_backward",
     "special_i1_backward",
+    "special_log_ndtr_backward",
+    "special_ndtri_backward",
 ]

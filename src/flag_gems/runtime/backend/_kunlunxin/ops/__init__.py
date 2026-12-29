@@ -279,6 +279,8 @@ from ._special_backward_alias import (  # noqa: F401
     special_erfcx_backward,
     special_i0e_backward,
     special_i1_backward,
+    special_log_ndtr_backward,
+    special_ndtri_backward,
 )
 from ._stack import _stack  # noqa: F401
 from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
@@ -2576,6 +2578,7 @@ __all__ = [
     "special_log1p",
     "special_log1p_out",
     "special_log_ndtr",
+    "special_log_ndtr_backward",
     "special_log_softmax",
     "special_logit",
     "special_logit_out",
@@ -2589,6 +2592,7 @@ __all__ = [
     "special_multigammaln",
     "special_ndtr",
     "special_ndtri",
+    "special_ndtri_backward",
     "special_round",
     "special_round_out",
     "special_scaled_modified_bessel_k0",
