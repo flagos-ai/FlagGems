@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -9,8 +23,10 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.complex_reduction import complex_reduction
+from flag_gems.utils.reduction_helpers import normalize_dims
 
-logger = logging.getLogger("flag_gems." + __name__)
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -48,7 +64,20 @@ def prod_kernel_result(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 
 def prod(inp, *, dtype=None):
-    logger.debug("METAX GEMS PROD")
+    logger.debug("GEMS_METAX PROD")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="prod")
+    # MetaX's fast tree uses FP32 accumulators. Integer products and
+    # explicit casts need the shared kernels' convert-before-reduce semantics.
+    if (
+        inp.numel() == 0
+        or not inp.is_floating_point()
+        or (dtype is not None and dtype != inp.dtype)
+        or (torch.is_grad_enabled() and inp.requires_grad)
+    ):
+        from flag_gems.ops.prod import prod as typed_prod
+
+        return typed_prod(inp, dtype=dtype)
     if dtype is None:
         dtype = inp.dtype
 
@@ -117,7 +146,24 @@ def prod_kernel(
 
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("METAX GEMS PROD DIM")
+    logger.debug("GEMS_METAX PROD_DIM")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        dims = normalize_dims(inp, dim)
+        if inp.ndim == 0 or dim is None:
+            return prod(inp, dtype=dtype)
+        if len(dims) != 1:
+            raise RuntimeError("prod.dim expects one dimension")
+        return complex_reduction(inp, dims[0], keepdim, dtype=dtype, operation="prod")
+    # Resolve empty axes before dividing by M and N to build the grid.
+    if (
+        inp.numel() == 0
+        or not inp.is_floating_point()
+        or (dtype is not None and dtype != inp.dtype)
+        or (torch.is_grad_enabled() and inp.requires_grad)
+    ):
+        from flag_gems.ops.prod import prod_dim as typed_prod_dim
+
+        return typed_prod_dim(inp, dim, keepdim, dtype=dtype)
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = inp.shape

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -8,7 +22,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import libentry
 
-logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -856,9 +870,19 @@ def _unique2(
     return_inverse: bool = False,
     return_counts: bool = False,
 ):
-    logger.debug("GEMS_ASCEND _UNIQUE2")
+    logger.debug("GEMS_ASCEND UNIQUE2")
+    numel = in0.numel()
+    if numel == 0:
+        data_out = torch.empty(0, dtype=in0.dtype, device=in0.device)
+        inverse_indices = (
+            torch.empty(in0.shape, dtype=torch.int64, device=in0.device)
+            if return_inverse
+            else torch.empty(0, dtype=torch.int64, device=in0.device)
+        )
+        counts = torch.empty(0, dtype=torch.int64, device=in0.device)
+        return data_out, inverse_indices, counts
     sorted_data, sorted_indices = torch.sort(in0.ravel())
-    if in0.numel() <= 8192:
+    if numel <= 8192:
         data_out, inverse_indices, counts = simple_unique_flat(
             sorted_data, sorted_indices, return_inverse, return_counts
         )
@@ -866,8 +890,10 @@ def _unique2(
         data_out, inverse_indices, counts = sorted_indices_unique_flat(
             sorted_data, sorted_indices, return_counts
         )
-    return (
-        data_out,
-        inverse_indices if inverse_indices is None else inverse_indices.view_as(in0),
-        counts,
-    )
+    if return_inverse:
+        inverse_out = inverse_indices.view_as(in0)
+    else:
+        inverse_out = torch.empty(0, dtype=torch.int64, device=in0.device)
+    if counts is None:
+        counts = torch.empty(0, dtype=torch.int64, device=in0.device)
+    return data_out, inverse_out, counts

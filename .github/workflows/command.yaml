@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 name: "ondemand test"
 
 on:
@@ -13,14 +27,16 @@ jobs:
   preprocess:
     runs-on: ubuntu-latest
     outputs:
-      continue: ${{ steps.check.outputs.continue }}
-      op: ${{ steps.parse-command.outputs.OP_ID}}
-      runner: ${{ steps.parse-command.outputs.RUNNER }}
-      pull: ${{ steps.parse-command.outputs.PR_NUMBER }}
-      existing: ${{ steps.parse-command.outputs.EXISTING_OP }}
+      continue: ${{ steps.resolve.outputs.continue }}
+      targets: ${{ steps.resolve.outputs.targets }}
+      op: ${{ steps.resolve.outputs.op }}
+      pull: ${{ steps.resolve.outputs.pull }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      baseline_ref: ${{ steps.resolve.outputs.baseline_ref }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - id: check
-        uses: github/command@v2.0.3
+        uses: github/command@3442f3fa1efe01bdb024b157083c337902d17372  # v2.0.3
         with:
           command: "/test"
           allowed_contexts: pull_request
@@ -28,136 +44,49 @@ jobs:
           skip_reviews: "true"
           fork_review_bypass: "true"
           permissions: "write,admin"
-
-      - id: parse-command
-        if: ${{ steps.check.outputs.continue == 'true' }}
+          param_separator: " "
+      - id: resolve
+        if: steps.check.outputs.continue == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         env:
-          PULL_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          # Parse command arguments
-          params=${{ steps.check.outputs.params }}
-          op=$(echo $params | cut -d ':' -f 1)
-          runner=$(echo $params | cut -d ':' -f 2)
-          echo "OP_ID=${op}" >> $GITHUB_OUTPUT
-          echo "RUNNER=${runner}" >> $GITHUB_OUTPUT
-          echo "PR_NUMBER=${PULL_NUMBER}" >> $GITHUB_OUTPUT
-
-          # Detect if operator exists before
-          num=$(grep "pytest.mark.${{ needs.preprocess.outputs.op }}" -r tests | wc -l)
-          if [ "$num" -eq "0" ]; then
-            echo "EXISTING_OP=0" >> $GITHUB_OUTPUT
-          else
-            echo "EXISTING_OP=1" >> $GITHUB_OUTPUT
-          fi
+          COMMENT_BODY: ${{ steps.check.outputs.comment_body }}
+        with:
+          script: |
+            const fs = require('fs');
+            const {resolveBackendTests} = require('./.github/scripts/resolve_backend_tests.cjs');
+            const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
+            const match = process.env.COMMENT_BODY.trim().match(/^\/test\s+([a-zA-Z0-9_]+):([a-zA-Z0-9_-]+)$/);
+            try {
+              if (!match) throw new Error('Expected `/test <operator>:<runner>`');
+              const targets = [{alias: match[2]}];
+              resolveBackendTests(backends, targets, [], context.repo.owner + '/' + context.repo.repo,
+                fs.readFileSync('src/flag_gems/backends.yaml', 'utf8'));
+              const {data: pull} = await github.rest.pulls.get({
+                ...context.repo, pull_number: context.issue.number,
+              });
+              core.setOutput('targets', JSON.stringify(targets));
+              core.setOutput('op', match[1]);
+              core.setOutput('pull', String(pull.number));
+              core.setOutput('checkout_ref', pull.head.sha);
+              core.setOutput('baseline_ref', pull.base.sha);
+              core.setOutput('continue', 'true');
+            } catch (error) {
+              const aliases = backends.flatMap(b => b.command_aliases || []).sort().join(', ');
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number: context.issue.number,
+                body: `${error.message}. Valid runners: ${aliases}.`,
+              });
+              core.setOutput('continue', 'false');
+            }
 
   test-operator:
     needs: preprocess
     if: needs.preprocess.outputs.continue == 'true'
-    runs-on: ${{ needs.preprocess.outputs.runner }}
-    steps:
-      - id: checkout-attempt-1
-        uses: actions/checkout@v6.0.2
-        continue-on-error: true
-      - id: sleep-1
-        if: steps.checkout-attempt-1.outcome == 'failure'
-        shell: bash
-        run: sleep 30s
-
-      - id: checkout-attempt-2
-        if: steps.checkout-attempt-1.outcome == 'failure'
-        uses: actions/checkout@v6.0.2
-        continue-on-error: true
-      - id: sleep-2
-        if: steps.checkout-attempt-2.outcome == 'failure'
-        shell: bash
-        run: sleep 30s
-
-      - id: checkout-attempt-3
-        if: steps.checkout-attempt-2.outcome == 'failure'
-        uses: actions/checkout@v6.0.2
-
-      - id: checkout-pr
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "checking out ${{ needs.preprocess.outputs.pull }}"
-          gh pr checkout ${{ needs.preprocess.outputs.pull }}
-
-      - name: Setup FlagGems
-        shell: bash
-        env:
-          RUNNER_LABEL: ${{ needs.preprocess.outputs.runner }}
-        run: |
-          # Validate vendor names
-          case "${RUNNER_LABEL}" in
-            h20)
-              VENDOR="nvidia"
-              ;;
-            moore)
-              VENDOR="mthreads"
-              ;;
-            *)
-              VENDOR="${RUNNER_LABEL}"
-              ;;
-          esac
-
-          echo "VENDOR=${VENDOR}"
-          echo "VENDOR=${VENDOR}" >> $GITHUB_ENV
-
-          ./setup.sh ${VENDOR}
-
-      - name: Check GPU availability
-        shell: bash
-        run: |
-          bash "tools/gpu_check_${VENDOR}.sh"
-
-      - name: Run tests
-        shell: bash
-        env:
-          EXISTING_OP: ${{ needs.preprocess.outputs.existing }}
-        run: |
-          source .venv/bin/activate
-          source tools/set-env.sh ${VENDOR}
-          tools/run_tests.py --ops ${{ needs.preprocess.outputs.op }} \
-            --dump-output \
-            --output-dir results_new
-
-          if [ "$EXISTING_OP" == "0" ]; then
-            tools/psum_text --format markdown \
-              --output report.md \
-              --single \
-              results_new
-            mv results_new results
-          else
-            git checkout master
-            tools/run_tests.py --ops ${{ needs.preprocess.outputs.op }} \
-              --dump-output \
-              --output-dir results_old
-
-            # merge two data sets into one directory
-            mkdir results
-            mv results_old results/before
-            mv results_new results/after
-
-            tools/psum_text --format markdown \
-              --single \
-              --compare \
-              --output report.md \
-              results
-          fi
-
-      - name: Upload results
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: ondemand-test
-          path: results/
-
-      - name: comment
-        uses: mshick/add-pr-comment@8e4927817251f1ff60c001f04568532b38e0b4a0
-        with:
-          message-path: report.md
-          message-id: ${{ needs.preprocess.outputs.op }}-${{ needs.preprocess.outputs.runner }}
-          allow-repeats: True
-          attach-path: results/*
-          attach-name: report-${{ needs.preprocess.outputs.op }}-${{ needs.preprocess.outputs.runner }}
-          attach-text: '📎 [Download %ATTACH_NAME%](%ARTIFACT_URL%)'
+    uses: ./.github/workflows/backend-test-matrix.yaml
+    with:
+      targets: ${{ needs.preprocess.outputs.targets }}
+      test_mode: ondemand
+      ops: ${{ needs.preprocess.outputs.op }}
+      run_tag: ${{ needs.preprocess.outputs.pull }}
+      checkout_ref: ${{ needs.preprocess.outputs.checkout_ref }}
+      baseline_ref: ${{ needs.preprocess.outputs.baseline_ref }}

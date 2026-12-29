@@ -1,4 +1,18 @@
-from typing import Any, List, Optional
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from typing import Any, List, Optional, Tuple
 
 import pytest
 import torch
@@ -10,10 +24,41 @@ from . import base, utils
 vendor_name = flag_gems.vendor_name
 
 
+def make_paged_kv_cache(
+    num_blocks: int,
+    block_size: int,
+    num_kv_heads: int,
+    head_size: int,
+    dtype: torch.dtype,
+    device: str,
+    non_contiguous: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    shape = (num_blocks, block_size, num_kv_heads, head_size)
+    if not non_contiguous:
+        key_cache = torch.randn(*shape, dtype=dtype, device=device)
+        value_cache = torch.randn_like(key_cache)
+        return key_cache, value_cache
+
+    storage_shape = (num_blocks * 2, block_size, num_kv_heads, head_size)
+    key_storage = torch.randn(*storage_shape, dtype=dtype, device=device)
+    value_storage = torch.randn_like(key_storage)
+    key_cache = key_storage[::2][:num_blocks]
+    value_cache = value_storage[::2][:num_blocks]
+
+    assert key_cache.shape == shape
+    assert value_cache.shape == shape
+    assert key_cache.stride() == value_cache.stride()
+    assert key_cache.stride(-1) == 1
+    assert key_cache.stride(0) != block_size * key_cache.stride(1)
+    return key_cache, value_cache
+
+
 class FlashAttnVarlenBenchmark(base.Benchmark):
     """
     benchmark for flash_attn_varlen_func
     """
+
+    cache_non_contiguous = False
 
     def set_shapes(self, shape_file_path: Optional[List[Any]] = None):
         # Collecting from qwen/Qwen3-1.7B
@@ -149,15 +194,15 @@ class FlashAttnVarlenBenchmark(base.Benchmark):
                 device=device,
             )
             out = torch.empty_like(query)
-            key_cache = torch.randn(
+            key_cache, value_cache = make_paged_kv_cache(
                 num_blocks,
                 block_size,
                 num_kv_heads,
                 head_size,
                 dtype=dtype,
                 device=device,
+                non_contiguous=self.cache_non_contiguous,
             )
-            value_cache = torch.randn_like(key_cache)
             cu_query_lens = torch.tensor(
                 cu_query_lens, dtype=torch.int32, device=device
             )
@@ -285,6 +330,37 @@ def flash_attn_varlen_legacy(*args, **kwargs):
     return result
 
 
+_ENFLAME_NO_NATIVE_BASELINE_REASON = (
+    "vllm.vllm_flash_attn requires the CUDA flash attention extensions "
+    "(_vllm_fa2_C / _vllm_fa3_C), which the enflame GCU backend does not provide, "
+    "so the native flash attention baseline cannot be executed"
+)
+
+# vLLM's Python package can be importable while its compiled flash-attention
+# extension is missing. On the T-Head PPU image importing
+# vllm.vllm_flash_attn raises ModuleNotFoundError: No module named
+# 'vllm._C_stable_libtorch', and torch.ops._vllm_fa2_C.varlen_fwd is not
+# registered either, so the native vllm baseline cannot run (same capability
+# probe as benchmark/test_flash_attn_varlen_opt_init_func.py, #9433).
+# iluvatar uses the legacy flash_attn wrapper instead of vllm (see
+# flash_attn_varlen_legacy) and is not gated here.
+HAS_VLLM_FA2 = hasattr(torch.ops._vllm_fa2_C, "varlen_fwd")
+_VLLM_BASELINE_UNAVAILABLE = (
+    vendor_name not in ("enflame", "iluvatar") and not HAS_VLLM_FA2
+)
+_VLLM_BASELINE_SKIP_REASON = (
+    "vllm.vllm_flash_attn requires its compiled flash-attention extension "
+    "(torch.ops._vllm_fa2_C.varlen_fwd is not registered; on the T-Head PPU "
+    "image importing it raises ModuleNotFoundError: No module named "
+    "'vllm._C_stable_libtorch'), so the native flash_attn_varlen_func "
+    "baseline cannot run"
+)
+
+
+def _enflame_missing_native_baseline(*args, **kwargs):
+    raise RuntimeError(_ENFLAME_NO_NATIVE_BASELINE_REASON)
+
+
 @pytest.mark.skipif(
     utils.SkipVersion("vllm", "<0.9"),
     reason="vLLM version prior to 0.9 does not include the flash_attn_varlen_func API.",
@@ -295,11 +371,15 @@ def flash_attn_varlen_legacy(*args, **kwargs):
 )
 @pytest.mark.skipif(vendor_name == "hygon", reason="#2816: RuntimeError")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="#2886: TypeError")
+@pytest.mark.skipif(_VLLM_BASELINE_UNAVAILABLE, reason=_VLLM_BASELINE_SKIP_REASON)
+@pytest.mark.skip_native(vendors=["enflame"], reason=_ENFLAME_NO_NATIVE_BASELINE_REASON)
 @pytest.mark.flash_attn_varlen_func
 def test_flash_attn_varlen_func(monkeypatch):
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
 
-    if vendor_name == "iluvatar":
+    if vendor_name == "enflame":
+        flash_attn_varlen_func = _enflame_missing_native_baseline
+    elif vendor_name == "iluvatar":
         # iluvatar does not have updated vllm_flash_attn, use conversion wrapper
         flash_attn_varlen_func = flash_attn_varlen_legacy
     else:
@@ -308,7 +388,43 @@ def test_flash_attn_varlen_func(monkeypatch):
     bench = FlashAttnVarlenBenchmark(
         op_name="flash_attn_varlen_func",
         torch_op=flash_attn_varlen_func,
-        gems_op=flag_gems.ops.flash_attn_varlen_func,
+        gems_op=flag_gems.flash_attn_varlen_func,
         dtypes=[torch.float16, torch.bfloat16],
+    )
+    bench.run()
+
+
+@pytest.mark.skipif(
+    utils.SkipVersion("vllm", "<0.9"),
+    reason="vLLM version prior to 0.9 does not include the flash_attn_varlen_func API.",
+)
+@pytest.mark.skipif(
+    utils.SkipVersion("torch", "<2.7"),
+    reason="Torch version prior to 2.7 is not compatible with VLLM.",
+)
+@pytest.mark.skipif(vendor_name == "hygon", reason="#2816: RuntimeError")
+@pytest.mark.skipif(vendor_name == "cambricon", reason="#2886: TypeError")
+@pytest.mark.skipif(_VLLM_BASELINE_UNAVAILABLE, reason=_VLLM_BASELINE_SKIP_REASON)
+@pytest.mark.skip_native(vendors=["enflame"], reason=_ENFLAME_NO_NATIVE_BASELINE_REASON)
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.flash_attn_varlen_func_noncontig
+def test_flash_attn_varlen_func_noncontig(monkeypatch):
+    monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
+
+    if vendor_name == "enflame":
+        flash_attn_varlen_func = _enflame_missing_native_baseline
+    elif vendor_name == "iluvatar":
+        # iluvatar does not have updated vllm_flash_attn, use conversion wrapper
+        flash_attn_varlen_func = flash_attn_varlen_legacy
+    else:
+        from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+
+    bench = FlashAttnVarlenBenchmark(
+        op_name="flash_attn_varlen_func_noncontig",
+        torch_op=flash_attn_varlen_func,
+        gems_op=flag_gems.ops.flash_attn_varlen_func,
+        # Match the supported flash_attn_varlen_func dtype coverage.
+        dtypes=[torch.float16, torch.bfloat16],
+        cache_non_contiguous=True,
     )
     bench.run()

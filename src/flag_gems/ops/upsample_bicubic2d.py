@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 from typing import Sequence
@@ -5,6 +19,8 @@ from typing import Sequence
 import torch
 import triton
 import triton.language as tl
+
+import flag_gems
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +177,7 @@ def upsample_bicubic2d(
     scales_h: float | None = None,
     scales_w: float | None = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS UPSAMPLE BICUBIC2D")
+    logger.debug("GEMS UPSAMPLE_BICUBIC2D")
     scale_factors = (scales_h, scales_w)
 
     if input.dim() != 4:
@@ -191,8 +207,10 @@ def upsample_bicubic2d(
         raise ValueError("Output size must be positive")
 
     device = input.device
-    if not input.is_cuda:
-        raise ValueError("This Triton kernel requires CUDA tensors")
+    if input.device.type != flag_gems.device:
+        raise ValueError(
+            "This Triton kernel requires tensors on the accelerator device"
+        )
 
     if align_corners:
         scale_h = 0.0 if H_out <= 1 else (H_in - 1.0) / (H_out - 1.0)

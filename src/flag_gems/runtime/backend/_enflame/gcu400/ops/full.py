@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -50,7 +64,7 @@ def full_func_scalar(out, fill_value):
 
 
 def full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS FULL")
+    logger.debug("GEMS_ENFLAME_GCU400 FULL")
     if device is None:
         device = torch.device("cpu")
     if dtype is None:
@@ -62,13 +76,10 @@ def full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=N
             dtype = torch.get_default_dtype()
     else:
         fill_value = check_dtype(fill_value, dtype, device)
-    return_dtype = dtype
-    if dtype == torch.int64:
-        dtype = torch.int32
 
     out = torch.empty(size, device=device, dtype=dtype)
 
     if isinstance(fill_value, torch.Tensor):
-        return full_func(out, fill_value, out0=out).to(return_dtype)
+        return full_func(out, fill_value, out0=out)
     else:
-        return full_func_scalar(out, fill_value, out0=out).to(return_dtype)
+        return full_func_scalar(out, fill_value, out0=out)

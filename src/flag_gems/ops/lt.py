@@ -1,30 +1,74 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    comparison_dtype,
+    comparison_payload,
+    kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
+    pointwise_output,
+)
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
 @triton.jit
-def lt_func(x, y):
-    return x.to(tl.float32) < y
+def lt_func(x, y, DTYPE: tl.constexpr):
+    return x.to(DTYPE) < y.to(DTYPE)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
+@triton.jit
+def lt_func_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    return x.to(DTYPE) < cast_operand(y, DTYPE, Y_BITS)
 
 
 def lt(A, B):
     logger.debug("GEMS LT")
-    return lt_func(A, B)
+    dtype = comparison_dtype(A, B)
+    out = pointwise_output((A, B), torch.bool)
+    if A.device.type == "npu" and dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_tensor
 
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
-@triton.jit
-def lt_func_scalar(x, y):
-    return x.to(tl.float32) < y
+        return compare_tensor(A, B, out, "lt")
+    if A.device.type == "npu" and (
+        A.dtype == torch.float64 or B.dtype == torch.float64
+    ):
+        A, B = narrow_ascend_weak_fp64_tensors(A, B, dtype)
+    return lt_func(A, B, kernel_dtype(dtype), out0=out)
 
 
 def lt_scalar(A, B):
-    logger.debug("GEMS LT SCALAR")
-    return lt_func_scalar(A, B)
+    logger.debug("GEMS LT_SCALAR")
+    dtype = comparison_dtype(A, B)
+    out = pointwise_output((A,), torch.bool)
+    value, is_bits = comparison_payload(B, dtype)
+    return lt_func_scalar(A, value, kernel_dtype(dtype), is_bits, out0=out)

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -8,7 +22,7 @@ from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 from flag_gems.utils.shape_utils import c_contiguous_stride
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
-logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
+logger = logging.getLogger(__name__)
 
 
 @pointwise_dynamic(num_inputs=1, promotion_methods=[(0, "DEFAULT")])
@@ -50,7 +64,7 @@ def repeat_interleave_self_int_forward(inp, repeats, dim=None, *, output_size=No
 class RepeatInterleaveSelfIntFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, repeats, dim, output_size):
-        logger.debug("GEMS_CAMBRICON REPEAT_INTERLEAVE_SELF_INT FORWARD")
+        logger.debug("GEMS_CAMBRICON REPEAT_INTERLEAVE_SELF_INT_FORWARD")
         ctx.inp_shape = inp.shape
         ctx.dim = dim
         if dim is None:
@@ -76,7 +90,7 @@ class RepeatInterleaveSelfIntFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        logger.debug("GEMS_CAMBRICON REPEAT_INTERLEAVE_SELF_INT BACKWARD")
+        logger.debug("GEMS_CAMBRICON REPEAT_INTERLEAVE_SELF_INT_BACKWARD")
         dim = ctx.dim
         k = ctx.repeats
         shape = ctx.inp_shape
@@ -95,6 +109,9 @@ class RepeatInterleaveSelfIntFn(torch.autograd.Function):
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     return RepeatInterleaveSelfIntFn.apply(inp, repeats, dim, output_size)
 
 
@@ -118,68 +135,18 @@ def repeat_interleave_tensor_kernel(
 
 
 def repeat_interleave_tensor(repeats, *, output_size=None):
-    logger.debug("GEMS_CAMBRICON REPEAT_INTERLEAVE_TENSOR")
-
-    assert repeats.ndim == 1, "repeat_interleave only accept 1D vector as repeat"
-
-    cumsum = repeats.cumsum(axis=0)
-    result_size = cumsum[-1].item()
-
-    assert result_size >= 0, "repeats can not be negative"
-
-    out = torch.empty((result_size,), dtype=repeats.dtype, device=repeats.device)
-    size = repeats.size(0)
-
-    grid = (size,)
-    BLOCK_SIZE = 32
-    repeat_interleave_tensor_kernel[grid](
-        repeats,
-        cumsum,
-        out,
-        size,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=1,
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_tensor as common_repeat,
     )
-    return out
+
+    return common_repeat(repeats, output_size=output_size)
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS_CAMBRICON REPEAT_INTERLEAVE_SELF_TENSOR")
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_self_tensor as common_repeat,
+    )
 
-    if repeats.numel() == 0:
-        return inp.clone()
-
-    if dim is None:
-        inp = inp.flatten()
-        dim = 0
-    else:
-        if (dim < -inp.ndim) or (dim >= inp.ndim):
-            raise IndexError(
-                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-                    -inp.ndim, inp.ndim - 1, dim
-                )
-            )
-
-    if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
-        return repeat_interleave_self_int(
-            inp, repeats.item(), dim=dim, output_size=output_size
-        )
-    elif repeats.ndim > 1:
-        raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
-
-    inp_shape = list(inp.shape)
-    if dim < 0:
-        dim = dim + len(inp_shape)
-
-    if repeats.size(0) != inp_shape[dim]:
-        raise RuntimeError(
-            "repeats must have the same size as input along dim, but got \
-                repeats.size(0) = {} and input.size({}) = {}".format(
-                repeats.size(0), dim, inp_shape[dim]
-            )
-        )
-
-    indices = repeat_interleave_tensor(repeats)
-    res = torch.index_select(inp, dim, indices)
-
-    return res
+    return common_repeat(inp, repeats, dim, output_size=output_size)

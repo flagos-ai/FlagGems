@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -8,7 +22,6 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +52,9 @@ def layer_norm_persistent_kernel(
 ):
     # using 1d tile makes code clean
     # Map the program id to the row of X and Y it should compute.
-    pid = tl.program_id(0)
+    pid = tl.program_id(0) + tl.program_id(1) * tl.num_programs(0)
+    if pid >= M:
+        return
 
     n_offsets = tl.arange(0, TILE_N)
     mask = n_offsets < N
@@ -141,7 +156,9 @@ def layer_norm_loop_kernel(
     TILE_N: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
-    pid = tl.program_id(0)
+    pid = tl.program_id(0) + tl.program_id(1) * tl.num_programs(0)
+    if pid >= M:
+        return
 
     # Compute mean
     m = tl.zeros((TILE_N,), dtype=tl.float32)  # mean
@@ -254,7 +271,7 @@ def layer_norm_backward_kernel(
     for off in range(0, N, BLOCK_COL_SIZE):
         cols = off + tl.arange(0, BLOCK_COL_SIZE)
         col_mask = cols[None, :] < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
         dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
         x = tl.load(X + cols[None, :], mask).to(tl.float32)
         x = tl.where(mask, x - mean, 0.0)
@@ -273,7 +290,7 @@ def layer_norm_backward_kernel(
     for off in range(0, N, BLOCK_COL_SIZE):
         cols = off + tl.arange(0, BLOCK_COL_SIZE)
         col_mask = cols[None, :] < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
         dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
         x = tl.load(X + cols[None, :], mask).to(tl.float32)
         if W is None:
@@ -305,7 +322,9 @@ def weight_bias_backward_kernel(
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
+    # tl.program_id (int32) — avoid ext.program_id (int64) + arange (int32)
+    # which inserts illegal arith.extsi on GCU300.
+    pid = tl.program_id(0).to(tl.int32) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
     col_mask = pid < N
     dY += pid[None, :]
     X += pid[None, :]
@@ -314,7 +333,7 @@ def weight_bias_backward_kernel(
     for off in range(0, M, BLOCK_ROW_SIZE):
         rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
         row_mask = rows < M
-        mask = row_mask and col_mask[None, :]
+        mask = row_mask & col_mask[None, :]
         dy = tl.load(dY + rows * N, mask).to(tl.float32)
         x = tl.load(X + rows * N, mask).to(tl.float32)
         mean = tl.load(Mean + rows, mask=rows < M).to(tl.float32)
@@ -331,7 +350,9 @@ def weight_bias_backward_kernel(
 
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
-    logger.debug("GEMS LAYERNORM FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 LAYER_NORM")
+
+    MAX_GRID_X = 65535
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
@@ -366,8 +387,9 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
             )
         elif N <= 4096:
             TILE_N = triton.next_power_of_2(N)
-            grid = (M, 1, 1)
-            layer_norm_persistent_kernel[grid](
+            grid_x = min(M, MAX_GRID_X)
+            grid_y = triton.cdiv(M, MAX_GRID_X)
+            layer_norm_persistent_kernel[(grid_x, grid_y, 1)](
                 input,
                 y,
                 weight,
@@ -380,8 +402,9 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
                 TILE_N,
             )
         else:
-            grid = (M, 1, 1)
-            layer_norm_loop_kernel[grid](
+            grid_x = min(M, MAX_GRID_X)
+            grid_y = triton.cdiv(M, MAX_GRID_X)
+            layer_norm_loop_kernel[(grid_x, grid_y, 1)](
                 input,
                 y,
                 weight,
@@ -405,7 +428,7 @@ def layer_norm_backward(
     bias=None,
     output_mask=None,
 ):
-    logger.debug("GEMS LAYERNORM BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 LAYER_NORM_BACKWARD")
 
     grad_out = grad_out.contiguous()
     input = input.contiguous()

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 from typing import List, Tuple, Union
 
@@ -70,10 +84,40 @@ def stack_copy_func_kernel_4(
     tl.store(out_ptr + out_idx, data, mask=mask)
 
 
+class _Stack(torch.autograd.Function):
+    """stack backward: the gradient of each input tensor is the upstream gradient
+    narrowed along the stacked dim, matching ATen."""
+
+    @staticmethod
+    def forward(ctx, dim, *tensors):
+        ctx.dim = dim
+        ctx.num_tensors = len(tensors)
+        return _stack_impl(list(tensors), dim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grads = [
+            grad_output.select(ctx.dim, i) if ctx.needs_input_grad[i + 1] else None
+            for i in range(ctx.num_tensors)
+        ]
+        # one leading None for the non-tensor dim argument
+        return (None,) + tuple(grads)
+
+
 def stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS STACK")
+    if torch.is_grad_enabled() and any(
+        torch.is_tensor(t) and t.requires_grad for t in tensors
+    ):
+        return _Stack.apply(dim, *tensors)
+    return _stack_impl(tensors, dim)
+
+
+def _stack_impl(
+    tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
+) -> torch.Tensor:
 
     if len(tensors) == 0:
         raise RuntimeError("stack expected a non-empty TensorList")

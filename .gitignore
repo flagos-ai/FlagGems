@@ -9,6 +9,9 @@ bin-release/
 __pycache__/
 .vscode/
 .DS_Store
+.claude/*
+!.claude/skills
+!.claude/skills/**
 
 # Python venv directory
 .venv
@@ -23,6 +26,9 @@ dist/
 .skbuild-info.json
 CMakeInit.txt
 
+# Auto-generated version file (setuptools-scm)
+src/flag_gems/_version.py
+
 # An auxiliary product of unittests
 /*.json
 tests/*.json
@@ -33,3 +39,16 @@ tests/*.json
 *.air
 *.ipa
 *.apk
+
+# Generated benchmark data (lives in gh-pages only)
+docs/benchmark/
+
+# Local outputs from FlagTune
+/flagtune*/
+
+# Packaging build outputs (packaging/{debian,rpm} helpers)
+debian-packages/
+rpm-packages/
+
+# flag_gems test-run artifacts
+log/

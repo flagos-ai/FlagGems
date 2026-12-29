@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -7,7 +21,7 @@ import triton.language as tl
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import restride_dim
 
-logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
+logger = logging.getLogger(__name__)
 UB_SIZE_BYTES = 192 * 1024
 
 
@@ -51,7 +65,24 @@ def _gather_flat_kernel_fixed(
 
 
 def gather_flat_fixed(inp: torch.Tensor, dim: int, index: torch.Tensor, out=None):
-    logger.debug("GEMS_ASCEND GATHER (fixed version)")
+    logger.debug("GEMS_ASCEND GATHER")
+
+    # `_gather_flat_kernel_fixed` walks `index` in flat row-major order -- it
+    # loads `index + offset` and never looks at `index.stride()` -- and then
+    # uses the value it loaded as the gather offset into `inp`. A strided index
+    # is therefore read from the wrong addresses, and because those values are
+    # used as offsets the input load goes out of bounds, which the device
+    # reports as
+    #
+    #   NPU function error: c10_npu::acl::AclrtSynchronizeStreamWithTimeout(
+    #   stream), error code is 507035
+    #
+    # `index.expand(...)` is the usual source: expanding along a size-1 axis
+    # leaves stride 0 there, so e.g. an attention gather with
+    # `index.expand(B, 1, H)` faults. Materialise it so the flat order the
+    # kernel assumes matches the logical order `compute_base_offset` encodes.
+    if not index.is_contiguous():
+        index = index.contiguous()
 
     if out is None:
         out = torch.empty_like(index, dtype=inp.dtype, device=inp.device)
@@ -92,7 +123,7 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
 
 
 def gather_backward(grad, self, dim, index, sparse_grad):
-    logger.debug("GEMS_ASCEND GATHER BACKWARD")
+    logger.debug("GEMS_ASCEND GATHER_BACKWARD")
     from .scatter import scatter_
 
     result = grad.new_zeros(self.shape)

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -7,11 +21,11 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
-logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
+logger = logging.getLogger(__name__)
 
 
-@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K", "stride_am", "stride_bk", "stride_ak", "stride_bn"],
@@ -26,6 +40,7 @@ logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
     ],
 )
 @triton.heuristics(runtime.get_heuristic_config("mm"))
+@libentry()
 @triton.jit
 def mm_kernel(
     A,
@@ -121,6 +136,7 @@ def get_higher_dtype(a, b):
             return a
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_CAMBRICON MM")
     device = a.device
@@ -142,6 +158,11 @@ def mm(a, b):
         or N * max(b.stride(1), c.stride(1)) >= 1 << 31
         or K * max(a.stride(1), b.stride(0)) >= 1 << 31
     )
+    # Broadcast tensors from expand() have stride=0, incompatible with TMA
+    if 0 in a.stride():
+        a = a.contiguous()
+    if 0 in b.stride():
+        b = b.contiguous()
     # launch kernel
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
@@ -168,6 +189,7 @@ def mm(a, b):
     return c
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_CAMBRICON MM_OUT")
     # handle non-contiguous inputs if necessary
@@ -188,6 +210,11 @@ def mm_out(a, b, *, out):
         or K * max(a.stride(1), b.stride(0)) >= 1 << 31
     )
     # launch kernel
+    # Broadcast tensors from expand() have stride=0, incompatible with TMA
+    if 0 in a.stride():
+        a = a.contiguous()
+    if 0 in b.stride():
+        b = b.contiguous()
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
         META["SPLIT_K"],
@@ -202,6 +229,45 @@ def mm_out(a, b, *, out):
             K,
             a.stride(0),
             a.stride(1),
+            b.stride(0),
+            b.stride(1),
+            c.stride(0),
+            c.stride(1),
+            dot_out_dtype=dot_out_dtype,
+            GROUP_M=8,
+            UPCAST=UPCAST,
+        )
+    return c
+
+
+def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """bf16 x bf16 -> fp32 GEMM for MoE router gate. weight shape: (N, K)."""
+    if x.stride(0) > 1 and x.stride(1) > 1:
+        x = x.contiguous()
+    M, K = x.shape
+    N = weight.shape[0]
+    c = torch.empty((M, N), device=x.device, dtype=torch.float32)
+    b = weight.t().contiguous()
+    dot_out_dtype = tl.float32
+    UPCAST = (
+        M * max(x.stride(0), c.stride(0)) >= 1 << 31
+        or N * max(b.stride(1), c.stride(1)) >= 1 << 31
+        or K * max(x.stride(1), b.stride(0)) >= 1 << 31
+    )
+    grid = lambda META: (
+        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
+        META["SPLIT_K"],
+    )
+    with torch_device_fn.device(x.device):
+        mm_kernel[grid](
+            x,
+            b,
+            c,
+            M,
+            N,
+            K,
+            x.stride(0),
+            x.stride(1),
             b.stride(0),
             b.stride(1),
             c.stride(0),

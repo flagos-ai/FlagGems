@@ -1,3 +1,18 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import functools
 import logging
 
 import torch
@@ -10,6 +25,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.device_info import get_device_capability, get_sm_count
+from flag_gems.utils.gemm_contract import matrix_contract, prune_small_gemm_configs
 from flag_gems.utils.triton_version_utils import (  # noqa: F401
     HAS_TLE,
     HAS_TLE_DEVICE_MESH,
@@ -45,6 +61,7 @@ def prev_multiple_of(a, b):
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
+    prune_configs_by={"early_config_prune": prune_small_gemm_configs},
     # Add 'stride_am' and 'stride_bk' to trigger autotune for tensors with the same shape but different strides.
     key=["M", "N", "K", "stride_am", "stride_bk"],
     strategy=["align32", "align32", "align32", "align32", "align32"],
@@ -308,7 +325,12 @@ def _run_cluster_remote(
     M, K = a.shape
     N = b.shape[1]
     dot_k = _select_remote_dot_k(bk)
-    use_mask = (M % bm != 0) or (N % bn != 0) or (K % bk != 0)
+    use_mask = (
+        (M % bm != 0)
+        or (N % bn != 0)
+        or (K % bk != 0)
+        or (triton.cdiv(N, bn) % TLE_CLUSTER_SIZE != 0)
+    )
     a_slots = TLE_REMOTE_A_SLOTS
     use_nv_mma_smem_layout = (bk == 32) or (bk == 64 and num_stages <= 2)
     _cluster_remote_gemm_kernel[_grid_cluster_remote(M, N, bm, bn)](
@@ -340,6 +362,12 @@ def _run_cluster_remote(
 
 
 def cluster_remote_mm_scenario(a, b, c, M, N, K):
+    # The TLE cluster/mesh path is a Hopper feature. Hygon reports capability
+    # 9.3 (so the numeric guard below would select it) and ships the TLE
+    # package, but its compiler cannot lower the mesh/cluster intrinsics
+    # ("Failed: at 25:19 ... mesh/cluster"), so keep it on the general kernel.
+    if runtime.device.vendor_name == "hygon":
+        return False
     capability = get_device_capability()
     return (
         HAS_TLE
@@ -538,6 +566,16 @@ def streamk_scenario(a, b, M, N, K):
     # TODO: this my change sometime according to the realbenchmark result
     # Currently, the best configuration for streamk has only been tested on A100(capability[0] == 8).
     # The optimal settings for other devices need to be determined through real testing.
+    #
+    # kunlunxin (XPU): the STREAM-K kernels are not usable here. Their scalar
+    # spin-lock atomics (`locks + tile_id`, tile_id derived via integer
+    # division) fail to lower in TritonSDNNBufferize:
+    #   error: unexpected op in ptr sequence
+    #   note: Pipeline failed while executing [TritonSDNNBufferize ...]
+    # so the kernel never compiles (RuntimeError: PassManager::run failed).
+    # XPU also reports capability (8, 6), which is what selects this path.
+    if runtime.device.vendor_name == "kunlunxin":
+        return False
     capability = get_device_capability()
     return (
         capability[0] == 8
@@ -550,6 +588,7 @@ def streamk_scenario(a, b, M, N, K):
     )
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS MM")
 
@@ -579,6 +618,7 @@ def mm(a, b):
     return general_mm(a, b, c, M, N, K)
 
 
+@matrix_contract(2, out=True, contiguous_out=False)
 def mm_out(a, b, *, out):
     logger.debug("GEMS MM_OUT")
 
@@ -612,3 +652,30 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     c = torch.empty((M, N), device=x.device, dtype=torch.float32)
     b = weight.t().contiguous()
     return general_mm(x, b, c, M, N, K)
+
+
+_HOPPER_MM_BACKWARD = None
+
+
+@functools.lru_cache(maxsize=None)
+def _is_hopper_device(device):
+    """Cache the capability probe: it is on the per-call autograd path."""
+    return torch.cuda.get_device_capability(device)[0] == 9
+
+
+def mm_backward(grad_output, a, b, needs_input_grad=(True, True)):
+    """Return first-order gradients using the NVIDIA Hopper implementation."""
+    global _HOPPER_MM_BACKWARD
+
+    if not a.is_cuda or not _is_hopper_device(a.device):
+        raise NotImplementedError("FlagGems mm_backward requires an NVIDIA Hopper GPU")
+
+    # Resolve the Hopper entry once instead of re-importing on every backward.
+    if _HOPPER_MM_BACKWARD is None:
+        from flag_gems.runtime.backend._nvidia.hopper.ops.mm import (
+            mm_backward as hopper_mm_backward,
+        )
+
+        _HOPPER_MM_BACKWARD = hopper_mm_backward
+
+    return _HOPPER_MM_BACKWARD(grad_output, a, b, needs_input_grad)

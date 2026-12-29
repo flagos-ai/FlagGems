@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import importlib
 import logging
 import os
@@ -8,7 +22,16 @@ import torch
 from flag_gems.utils.code_cache import cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 
-logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
+logger = logging.getLogger(__name__)
+
+_EXACT_CONSTANT_DTYPES = (
+    torch.bool,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
 
 
 # --------------------------- padding wrapper genration -----------------------------------
@@ -139,11 +162,27 @@ def generate_destination_passing_padding_wrapper(
     code.writeline(wrapper_signature)
 
     with code.indent():
+        # Zero-sized output: a negative pad may crop some dimension down to 0
+        # (e.g. pad=(-5, 0) on a size-5 dim).  `next_power_of_2(0)` is 0, so the
+        # grid computation below would divide by a zero tile size.  There is
+        # nothing to launch for an empty output -> return it as-is.
+        code.writeline("if out0.numel() == 0: ")
+        with code.indent():
+            code.writeline("return out0")
+        code.newline()
         # docstring
         code.writeline("num_ctas = 12")
         code.writeline(
             "BLOCK_SIZE = triton.next_power_of_2(triton.cdiv(out0.numel(), num_ctas))"
         )
+        # NOTE (kunlunxin/XPU): cap BLOCK_SIZE so it never becomes a giant
+        # constexpr tile. The original `next_power_of_2(cdiv(numel, 12))` produced
+        # e.g. `tensor<67108864>` (67M-element) tiles for the 655M/1G benchmark
+        # outputs, exploding the IR to ~1.1GB. The kernel already covers the whole
+        # output via `grid = cdiv(numel, BLOCK_SIZE)` + `mask=offset<out_elem_cnt`,
+        # so bounding the tile just uses more (smaller) programs with identical
+        # semantics for every mode.
+        code.writeline("BLOCK_SIZE = min(BLOCK_SIZE, 8192)")
         code.writeline("grid = (triton.cdiv(out0.numel(), BLOCK_SIZE), 1, 1)")
         code.newline()
 
@@ -459,8 +498,97 @@ class PadFunction:
 _pad_func = PadFunction()
 
 
+def _constant_pad_fast(self, pad, value):
+    """Fast path for `mode == "constant"` with non-negative pads.
+
+    The generated `_pad_func` kernel walks every output element and recovers its
+    multi-dim index with per-element `//` / `%` (divmod) against the output
+    strides, which is both compute-heavy and (with the unbounded tile) IR-heavy.
+    For constant padding the result is simply: an output prefilled with `value`,
+    with the input block copied into the interior. That is two pure-bandwidth
+    passes (fill + interior copy) and no index arithmetic, matching how torch
+    itself implements constant pad.
+
+    The interior is a *strided* narrow view of the output. Writing into it with
+    the gems `copy_` (`interior.copy_(self)`) is catastrophic on kunlunxin: the
+    gems triton `_copy_kernel` degrades to fully discrete access for a strided
+    fp16/bf16 destination (~83x slower than native, e.g. 21.6ms vs 0.26ms for a
+    [64,512,512] pad), and its CompositeExplicitAutograd fallback is just as slow.
+    We instead invoke the ATen `_copy_from` primitive directly: gems overrides
+    only `copy_`/`copy`, never `_copy_from`, so this reaches the vendor's native
+    strided-copy engine (fast for every dtype) even while `use_gems` is active.
+    """
+    ndim = self.ndim
+    pad_pairs = len(pad) // 2
+
+    pad_before = [0 for _ in range(ndim)]
+    pad_after = [0 for _ in range(ndim)]
+    for i in range(pad_pairs):
+        pad_before[ndim - 1 - i] = pad[2 * i]
+        pad_after[ndim - 1 - i] = pad[2 * i + 1]
+
+    dst_shape = [self.shape[i] + pad_before[i] + pad_after[i] for i in range(ndim)]
+
+    out = torch.empty(dst_shape, device=self.device, dtype=self.dtype)
+    out.fill_(value)
+    if self.numel() == 0:
+        return out
+
+    # narrow the output down to the interior region that receives the input
+    interior = out
+    for d in range(ndim):
+        interior = interior.narrow(d, pad_before[d], self.shape[d])
+    # Native strided copy (bypasses the slow gems strided copy_). `_copy_from`
+    # copies `self` into `interior` and handles non-contiguous src correctly.
+    torch.ops.aten._copy_from(self, interior, False)
+    return out
+
+
+def _constant_pad_integer(self, pad, value):
+    if len(pad) % 2 or len(pad) > 2 * self.ndim:
+        raise RuntimeError("padding length must be even and at most twice input rank")
+
+    crop_specs = []
+    positive_pads = []
+    for pair in range(len(pad) // 2):
+        axis = self.ndim - pair - 1
+        left, right = pad[2 * pair : 2 * pair + 2]
+        start = max(-left, 0)
+        length = self.size(axis) - start - max(-right, 0)
+        if length < 0:
+            raise RuntimeError("negative padding exceeds the input dimension")
+        crop_specs.append((axis, start, length))
+        positive_pads.extend((max(left, 0), max(right, 0)))
+
+    for axis, start, length in crop_specs:
+        if length != self.size(axis):
+            self = self.narrow(axis, start, length)
+    if not any(positive_pads):
+        from flag_gems import clone
+
+        return clone(self, memory_format=torch.contiguous_format)
+
+    # The shared masked-load kernel does not preserve integral fills on XPU.
+    # Keep the Scalar intact across fill_ and copy the cropped interior.
+    return _constant_pad_fast(self, positive_pads, 0 if value is None else value)
+
+
 def pad(self, pad, mode="constant", value=None):
-    logger.debug("GEMS CONSTANT PAD ND")
+    logger.debug("GEMS_KUNLUNXIN PAD")
+    if mode == "constant" and self.dtype in _EXACT_CONSTANT_DTYPES and self.ndim > 0:
+        return _constant_pad_integer(self, pad, value)
+    if mode == "constant" and (
+        self.ndim == 0
+        or not self.dtype.is_floating_point
+        or self.dtype == torch.float64
+    ):
+        from flag_gems.ops.pad import pad as common_pad
+
+        return common_pad(self, pad, mode, value)
+    if mode == "circular" and any(amount < 0 for amount in pad):
+        from flag_gems.ops.pad import pad as common_pad
+
+        return common_pad(self, pad, mode, value)
 
     ndim = self.ndim
 
@@ -486,9 +614,30 @@ def pad(self, pad, mode="constant", value=None):
                 pad_l <= input_size and pad_r <= input_size
             ), "Padding value causes wrapping around more than once."
 
+    # Fast constant path: only for non-negative pads (negative pads crop, which
+    # the narrow/copy shortcut cannot express -> fall back to the general kernel).
+    #
+    # This path fills the output then writes the input into a strided interior
+    # view via the ATen `_copy_from` primitive (native strided copy). Because it
+    # no longer relies on the gems `copy_` (whose triton kernel is both slow and,
+    # for a last-dim-only narrow on ndim >= 5 fp16/bf16, buggy), there is no rank
+    # restriction: `_copy_from` is correct and fast for every rank and dtype.
+    if mode == "constant" and all(p >= 0 for p in pad):
+        return _constant_pad_fast(self, pad, float(value))
+
     out = _pad_func(self, pad, mode, float(value))
     return out
 
 
 def constant_pad_nd(self, pad_list, value=0):
+    if self.dtype in _EXACT_CONSTANT_DTYPES and self.ndim > 0:
+        return _constant_pad_integer(self, pad_list, value)
+    if (
+        self.ndim == 0
+        or not self.dtype.is_floating_point
+        or self.dtype == torch.float64
+    ):
+        from flag_gems.ops.pad import constant_pad_nd as common_pad
+
+        return common_pad(self, pad_list, value)
     return pad(self, pad_list, mode="constant", value=value)

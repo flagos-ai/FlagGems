@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -106,9 +120,30 @@ def _check_batch_contiguous(tensor, allow_zero_stride=True):
     return True, tensor
 
 
-def triu(A, diagonal=0):
-    logger.debug("GEMS TRIU")
+class TriuFunction(torch.autograd.Function):
+    """Autograd node for ``triu``.
 
+    ``aten::triu`` has no standalone ``triu_backward`` schema, so there is
+    nothing for the dispatcher to register the gradient against. The FlagGems
+    backward is reached by owning the differentiable path here: the
+    ``_FULL_CONFIG`` entry for ``triu`` also installs an Autograd fallthrough,
+    so this wrapper runs instead of ATen's ``TriuBackward0`` and its
+    ``backward`` dispatches to the Triton ``triu_backward`` kernel.
+    """
+
+    @staticmethod
+    def forward(ctx, input, diagonal):
+        ctx.diagonal = diagonal
+        return _triu_impl(input, diagonal)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.triu_backward import triu_backward
+
+        return triu_backward(grad_output, None, ctx.diagonal), None
+
+
+def _triu_impl(A, diagonal=0):
     assert len(A.shape) > 1, "Input tensor must have at least 2 dimensions"
 
     can_use_directly, A_input = _check_batch_contiguous(A, allow_zero_stride=False)
@@ -134,6 +169,14 @@ def triu(A, diagonal=0):
             out = out.view(A.shape)
 
     return out
+
+
+def triu(A, diagonal=0):
+    logger.debug("GEMS TRIU")
+
+    if torch.is_grad_enabled() and A.requires_grad:
+        return TriuFunction.apply(A, int(diagonal))
+    return _triu_impl(A, diagonal)
 
 
 def triu_(A, diagonal=0):

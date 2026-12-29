@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 import triton
@@ -5,6 +19,8 @@ from triton import language as tl
 
 import flag_gems
 from flag_gems.utils import tensor_wrapper
+
+from .accuracy_utils import _SKIP_COMPLEX
 
 
 @triton.jit
@@ -25,6 +41,7 @@ def double(in_ptr, out_ptr, n, TILE_SIZE: tl.constexpr):
     flag_gems.vendor_name == "mthreads",
     reason="Issue #2854: torch.complex not supported",
 )
+@_SKIP_COMPLEX
 def test_typed_pointer():
     real = torch.randn(10, 10, device=flag_gems.device)
     imag = torch.randn(10, 10, device=flag_gems.device)
@@ -51,6 +68,7 @@ def test_typed_pointer():
     flag_gems.vendor_name == "mthreads",
     reason="Issue #2854: torch.complex not supported",
 )
+@_SKIP_COMPLEX
 def test_typed_pointer_reinterpret_with_offset():
     real = torch.randn(100, device=flag_gems.device)
     imag = torch.randn(100, device=flag_gems.device)

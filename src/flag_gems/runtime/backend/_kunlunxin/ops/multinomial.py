@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -7,7 +21,7 @@ import triton.language as tl
 from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset, uniform
 
-logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -35,6 +49,10 @@ def multinomial_with_replacement(
     rv = tl.where(rv > 0.9999, 0.9999, rv)
 
     cdf_ptr += tl.program_id(1) * K
+    if cdf_ptr.dtype.element_ty == tl.bfloat16:
+        # The stored CDF may end just below one after BF16 conversion.
+        # Sample its represented mass so a trailing zero never wins by overflow.
+        rv = rv * tl.load(cdf_ptr + K - 1).to(tl.float32)
     start = tl.zeros((NBLOCK,), dtype=tl.int32)
     end = tl.zeros((NBLOCK,), dtype=tl.int32) + K - 1
     steps = tl.extra.xpu.libdevice.log2(K.to(tl.float32)).to(tl.int32) + 1
@@ -51,10 +69,12 @@ def multinomial_with_replacement(
 
 
 def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
-    logger.debug("GEMS MULTINOMIAL")
+    logger.debug("GEMS_KUNLUNXIN MULTINOMIAL")
     assert prob.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.float64)
     assert 0 < prob.dim() <= 2, "prob_dist must be 1 or 2 dim"
     n_categories = prob.size(-1)
+    if n_categories == 0:
+        raise RuntimeError("multinomial requires at least one category")
     assert n_categories <= (1 << 24), "number of categories cannot exceed 2^24"
     assert (
         with_replacement or n_samples <= n_categories

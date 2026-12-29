@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -17,15 +31,22 @@ def full_like(
     pin_memory=None,
     memory_format=None,
 ):
-    logger.debug("GEMS FULL_LIKE")
-    if device is None:
-        device = x.device
-    if dtype is None:
-        dtype = x.dtype
-    fill_value = check_dtype(fill_value, dtype, device)
-    size = x.size()
-    out = torch.empty(size, device=device, dtype=dtype)
+    logger.debug("GEMS_ENFLAME_GCU400 FULL_LIKE")
+    options = {
+        "device": x.device if device is None else device,
+        "dtype": x.dtype if dtype is None else dtype,
+    }
+    if layout is not None:
+        options["layout"] = layout
+    if pin_memory is not None:
+        options["pin_memory"] = pin_memory
+    if memory_format is not None:
+        options["memory_format"] = memory_format
+    fill_value = check_dtype(fill_value, options["dtype"], options["device"])
+    out = torch.empty_like(x, **options)
+    if out.numel() == 0:
+        return out
     if isinstance(fill_value, torch.Tensor):
-        return full_func(out, fill_value)
+        return full_func(out, fill_value, out0=out)
     else:
-        return full_func_scalar(out, fill_value)
+        return full_func_scalar(out, fill_value, out0=out)

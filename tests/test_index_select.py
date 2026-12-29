@@ -1,5 +1,20 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import math
 import random
+import sys
 import time
 
 import pytest
@@ -21,6 +36,27 @@ random.seed(time.time() // 100)
 
 
 @pytest.mark.index_select
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_index_select_long_row_grid(monkeypatch):
+    x = torch.arange(7 * 32).reshape(7, 32)
+    idx = torch.arange(65537) % 7
+    backend = sys.modules[flag_gems.index_select.__module__]
+    original = backend.launch_contiguous_index_select
+    used_fast_path = False
+
+    def track_path(*args, **kwargs):
+        nonlocal used_fast_path
+        result = original(*args, **kwargs)
+        used_fast_path = result is True
+        return result
+
+    monkeypatch.setattr(backend, "launch_contiguous_index_select", track_path)
+    actual = flag_gems.index_select(x.to(flag_gems.device), 0, idx.to(flag_gems.device))
+    utils.gems_assert_equal(actual, x.index_select(0, idx))
+    assert used_fast_path
+
+
+@pytest.mark.index_select
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dim", DIM_LIST)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -28,14 +64,74 @@ def test_index_select(shape, dim, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     index_size = inp.size(dim)
 
-    index = torch.randint(
-        0, index_size, [math.floor(index_size * 0.8)], device=flag_gems.device
-    )
+    index = utils.random_indices(index_size, [math.floor(index_size * 0.8)])
 
     ref_inp = utils.to_reference(inp)
     ref_index = utils.to_reference(index)
     ref_out = torch.index_select(ref_inp, dim, ref_index)
-    with flag_gems.use_gems():
-        res_out = torch.index_select(inp, dim, index)
+    res_out = flag_gems.index_select(inp, dim, index)
 
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.index_select
+@pytest.mark.parametrize("shape", [(8, 4), (32, 8, 128)])
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_select_non_contiguous_index(shape, dim, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    # Every other element of a longer random index: a valid stride-2 view that
+    # still refers to the full index values.
+    index = utils.random_indices(shape[dim], [shape[dim] * 2])[::2]
+    assert index.stride(0) == 2
+
+    ref_inp = utils.to_reference(inp)
+    ref_index = utils.to_reference(index)
+    ref_out = torch.index_select(ref_inp, dim, ref_index)
+    res_out = flag_gems.index_select(inp, dim, index)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.index_select
+@pytest.mark.parametrize(
+    "shape,strided,dim,indices",
+    [
+        ((8, 16), True, 1, []),
+        ((4, 8), False, 0, []),
+        ((4, 8), False, -1, []),
+        ((2, 4, 8), False, 1, []),
+        ((4, 0), False, 1, []),
+        ((0, 8), False, 1, [0, 1]),
+        ((4, 0), False, 0, [0, 1]),
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_select_empty_index_and_empty_input(
+    monkeypatch, shape, strided, dim, indices, dtype
+):
+    mod_globals = flag_gems.index_select.__globals__
+
+    class _NoLaunch:
+        def __getitem__(self, grid):
+            pytest.fail(f"empty index_select unexpectedly launched kernel grid {grid}")
+
+    if "index_select_kernel" in mod_globals:
+        monkeypatch.setitem(mod_globals, "index_select_kernel", _NoLaunch())
+    if "index_select_tv_kernel" in mod_globals:
+        monkeypatch.setitem(mod_globals, "index_select_tv_kernel", _NoLaunch())
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if strided:
+        inp = inp[::2, ::2]
+    index = torch.tensor(indices, dtype=torch.int64, device=flag_gems.device)
+
+    ref_out = torch.index_select(
+        utils.to_reference(inp), dim, utils.to_reference(index)
+    )
+    res_out = flag_gems.index_select(inp, dim, index)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.stride() == ref_out.stride()
+    assert res_out.dtype == ref_out.dtype
     utils.gems_assert_equal(res_out, ref_out)

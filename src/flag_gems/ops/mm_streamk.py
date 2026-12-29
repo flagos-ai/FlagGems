@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -274,7 +288,7 @@ def first_wave(
         "iters_per_tile",
     ],
 )
-def first_wave_for_bf16(
+def first_wave_fp32_partials(
     A,
     B,
     C,
@@ -485,13 +499,16 @@ def streamk_mm(a, b, c, M, N, K, sm_count=108):
         iters_remaining = total_iters_streamk % tiles_per_wave
         even_k = K % BLOCK_K == 0
 
-        if a.dtype == torch.bfloat16:
+        if a.dtype in (torch.float16, torch.bfloat16):
+            # Accumulate all cooperative K partials in FP32, then cast once.
+            # Atomic adds to an FP16 destination round every partial and make
+            # the result depend on the order in which programs arrive.
             locks = torch.zeros((tiles_per_wave,), device=a.device, dtype=torch.int32)
             P = torch.empty(
                 (tiles_per_wave, BLOCK_M, BLOCK_N), device=a.device, dtype=torch.float32
             )
             # with torch_device_fn.device(a.device):
-            first_wave_for_bf16[(tiles_per_wave,)](
+            first_wave_fp32_partials[(tiles_per_wave,)](
                 a,
                 b,
                 c,

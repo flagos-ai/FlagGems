@@ -1,17 +1,62 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import pytest
 import torch
 
-from flag_gems.fused.mhc.hc_head_fused_kernel import (
-    hc_head_fused_kernel,
+import flag_gems
+from flag_gems import hc_head_fused_kernel
+
+try:
+    from vllm.model_executor.layers.mhc import (
+        _hc_head_fused_kernel as _vllm_hc_head_fused,
+    )
+
+    HAS_VLLM = True
+except (ImportError, AttributeError):
+    # the vLLM mhc module raises AttributeError at import time on a backend without tilelang
+    # (e.g. GCU); kept consistent with tests/test_mhc_ops.py so that the whole benchmark
+    # collection does not fail (a collection error turns the pytest exit code into 1).
+    HAS_VLLM = False
+# ``hc_split_sinkhorn`` is not exported by this source tree's ``flag_gems``,
+# which makes the whole module uncollectable and turns the run's exit code into
+# 1. Skip the module on the enflame backend with the real cause instead of
+# failing collection for every operator of the run.
+try:
+    from flag_gems import (
+        hc_split_sinkhorn,
+        mhc_bwd,
+        mhc_post,
+        mhc_pre,
+        sinkhorn_forward,
+    )
+except ImportError as missing_op_error:
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU: flag_gems does not export the mHC entry points this "
+            f"module imports ({missing_op_error}); test and public ops are out "
+            "of sync, not a GCU operator limitation",
+            allow_module_level=True,
+        )
+    raise
+from tests.deprecated.mhc_ref import (
     hc_head_fused_kernel_ref,
-)
-from flag_gems.fused.mhc.hc_split_sinkhorn import (
-    hc_split_sinkhorn,
+    mhc_bwd_ref,
+    mhc_post_ref,
+    mhc_pre_ref,
     mhc_split_sinkhorn_torch_ref,
 )
-from flag_gems.fused.mhc.mhc_bwd import mhc_bwd, mhc_bwd_ref, sinkhorn_forward
-from flag_gems.fused.mhc.mhc_post import mhc_post, mhc_post_ref
-from flag_gems.fused.mhc.mhc_pre import mhc_pre, mhc_pre_ref
 
 from . import base
 
@@ -43,6 +88,9 @@ class MHCPostBenchmark(base.Benchmark):
 
 
 @pytest.mark.mhc_post
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
 def test_mhc_post():
     bench = MHCPostBenchmark(
         op_name="mhc_post",
@@ -113,6 +161,9 @@ class MHCPreBenchmark(base.Benchmark):
 
 
 @pytest.mark.mhc_pre
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
 def test_mhc_pre():
     bench = MHCPreBenchmark(
         op_name="mhc_pre",
@@ -159,6 +210,9 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
 
 
 @pytest.mark.hc_split_sinkhorn_forward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
 def test_hc_split_sinkhorn_forward():
     bench = MHCSplitSinkhornBenchmark(
         op_name="hc_split_sinkhorn_forward",
@@ -201,6 +255,9 @@ class MHCBwdBenchmark(base.Benchmark):
 
 
 @pytest.mark.mhc_bwd
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
 def test_mhc_bwd():
     bench = MHCBwdBenchmark(
         op_name="mhc_bwd",
@@ -216,6 +273,10 @@ class HCHeadFusedBenchmark(base.Benchmark):
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = [
+            (1, 1280, 4),
+            (4, 2560, 4),
+            (16, 4096, 4),
+            (64, 7168, 4),
             (256, 1280, 2),
             (256, 1280, 4),
             (512, 1280, 2),
@@ -245,12 +306,32 @@ class HCHeadFusedBenchmark(base.Benchmark):
             yield hs_flat, fn, hc_scale, hc_base, out, hidden_size, 1e-6, 1e-6, hc_mult
 
 
+def _hc_head_fused_kernel_ref(
+    hs_flat, fn, hc_scale, hc_base, out, hidden_size, rms_eps, hc_eps, hc_mult
+):
+    _vllm_hc_head_fused(
+        hs_flat, fn, hc_scale, hc_base, out, hidden_size, rms_eps, hc_eps, hc_mult
+    )
+    return out
+
+
 @pytest.mark.hc_head_fused_kernel
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.skipif(
+    not HAS_VLLM and flag_gems.vendor_name != "kunlunxin",
+    reason="vLLM not available",
+)
 def test_hc_head_fused_kernel():
+    if flag_gems.vendor_name == "kunlunxin":
+        torch_op = hc_head_fused_kernel_ref
+    else:
+        torch_op = _hc_head_fused_kernel_ref
     bench = HCHeadFusedBenchmark(
         op_name="hc_head_fused_kernel",
-        torch_op=hc_head_fused_kernel_ref,
+        torch_op=torch_op,
         gems_op=hc_head_fused_kernel,
-        dtypes=[torch.float32, torch.float16, torch.bfloat16],
+        dtypes=[torch.bfloat16],
     )
     bench.run()

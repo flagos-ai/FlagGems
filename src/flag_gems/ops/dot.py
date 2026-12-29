@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -55,12 +69,12 @@ def dot_kernel_2(mid_ptr, out_ptr, M, BLOCK_MID: tl.constexpr):
     tl.store(out_ptr, out_val)
 
 
-def dot(x, y):
-    logger.debug("Triton Dot Product")
+def _dot_impl(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Forward kernel without the autograd bridge.
 
-    assert x.shape == y.shape, "Input vectors must have the same shape"
-    assert x.dim() == 1, "Input must be 1D tensors"
-
+    ``DotFunction.forward`` calls this directly so the autograd wrapper does
+    not re-enter itself.
+    """
     N = x.shape[0]
 
     # Only when N is less than TRITON_MAX_TENSOR_NUMEL can it be processed with a single kernel,
@@ -93,3 +107,26 @@ def dot(x, y):
             out = out.to(x.dtype)
 
     return out
+
+
+def dot(x, y):
+    logger.debug("GEMS DOT")
+
+    assert x.shape == y.shape, "Input vectors must have the same shape"
+    assert x.dim() == 1, "Input must be 1D tensors"
+
+    # This Torch build has no standalone ``aten::dot_backward`` schema, so
+    # differentiable 1-D inputs are routed through the FlagGems
+    # ``autograd.Function`` bridge to reach the Triton backward kernel
+    # (the deg2rad_backward pattern merged in #9331). Non-differentiable
+    # calls keep their previous behaviour.
+    if (
+        isinstance(x, torch.Tensor)
+        and isinstance(y, torch.Tensor)
+        and (x.requires_grad or y.requires_grad)
+        and torch.is_grad_enabled()
+    ):
+        from flag_gems.ops.dot_backward import DotFunction
+
+        return DotFunction.apply(x, y)
+    return _dot_impl(x, y)

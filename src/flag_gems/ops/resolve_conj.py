@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -162,71 +176,37 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
     if not is_complex:
         return x.clone()
 
-    # Output maintains original structure (unchanged), still complex tensor
-    output = torch.empty_like(x)
+    # Output maintains original structure (unchanged), still complex tensor.
+    # The kernel writes through an interleaved float view, which needs the last
+    # axis stride to be 1, so allocate dense storage even for a strided input.
+    output = torch.empty_like(x, memory_format=torch.contiguous_format)
 
-    if x.dtype == torch.complex64:
-        # Input separate real/imaginary parts (avoid view(), get float32 tensor directly with .real/.imag)
-        x_real = x.real  # shape same as x, dtype=float32 (real part separate storage)
-        x_img = (
-            x.imag
-        )  # shape same as x, dtype=float32 (imaginary part separate storage)
+    if x.dtype in (torch.complex64, torch.complex128):
+        # Access real/imag parts by reinterpreting the underlying storage as
+        # the matching float dtype via view(). The caller passes a tensor whose
+        # lazy conjugate bit is already cleared (A.conj() is a bit toggle on a
+        # view), so .contiguous() here only makes the storage dense -- it does
+        # not need to resolve conjugation.
+        #
+        # The flat kernel indexes x_real/x_img as dense arrays, so slice the
+        # even/odd elements and make each slice contiguous; passing the
+        # stride-2 views directly would make the kernel read the interleaved
+        # lane next to each real value.
+        real_dtype = torch.float32 if x.dtype == torch.complex64 else torch.float64
+        x_contig = x.contiguous()
+        x_float = x_contig.view(real_dtype)  # [..., 2*N] interleaved layout
+        x_real = x_float[..., 0::2].contiguous()  # even indices = real parts
+        x_img = x_float[..., 1::2].contiguous()  # odd indices = imaginary parts
 
-        # Output still use view() to convert to float32 pointer (only for kernel storage, no change to output structure)
-        output_view = output.view(torch.float32)
-
-        # Get tensor shape and total number of elements
-        shape = x.shape
+        # Output still uses view() to convert to a float pointer (only for
+        # kernel storage, no change to the output structure).
+        output_view = output.view(real_dtype)
         n_elements_total = x.numel()
-
-        # Select kernel based on dimensions
-        if len(shape) == 2:
-            rows, cols = shape
-
-            # Use optimized kernel for large 2D tensors
-            if rows * cols > 1000000:
-                stride_row = x.stride(0)  # Row stride (complex element unit)
-                stride_col = x.stride(1)  # Column stride (complex element unit)
-
-                BLOCK_SIZE_COLS = 128
-                grid_rows = rows
-                grid_cols = triton.cdiv(cols, BLOCK_SIZE_COLS)
-                grid = (grid_rows, grid_cols)
-
-                # Launch kernel (pass separate real/imaginary pointers, output maintains interleaved pointer)
-                resolve_conj_kernel_2d_strided[grid](
-                    x_real,
-                    x_img,
-                    output_view,
-                    rows,
-                    cols,
-                    stride_row,
-                    stride_col,
-                    is_conj,
-                    BLOCK_SIZE_COLS,
-                )
-            else:
-                # Use 1D kernel for small 2D tensors
-                BLOCK_SIZE = 256
-                grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
-                resolve_conj_kernel_1d[grid](
-                    x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE
-                )
-        elif len(shape) == 3:
-            # Use 1D kernel for 3D tensors (flatten processing)
-            n_elements_total = x.numel()
-            BLOCK_SIZE = min(1024, n_elements_total)
-            grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
-            resolve_conj_kernel_1d[grid](
-                x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE
-            )
-        else:
-            # Use general 1D kernel for 1D or other dimensions
-            BLOCK_SIZE = 1024 if n_elements_total > 1000000 else 256
-            grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
-            resolve_conj_kernel_1d[grid](
-                x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE
-            )
+        BLOCK_SIZE = 1024 if n_elements_total > 1000000 else 256
+        grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
+        resolve_conj_kernel_1d[grid](
+            x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE
+        )
 
         # Output is still complex tensor, structure unchanged
         return output
@@ -241,9 +221,16 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
 def resolve_conj(A: torch.Tensor):
     logger.debug("GEMS RESOLVE_CONJ")
     if A.is_conj():
-        if len(A.shape) in (2, 3):
-            return resolve_conj_triton(A, is_conj=True)
-        else:
-            return torch.complex(A.real, A.imag.neg())
+        # Cannot delegate to torch.ops.aten.resolve_conj.default(): FlagGems
+        # registers at the aten dispatch level, so it would recurse.
+        #
+        # A.clone() is not safe either: FlagGems' clone resolves a complex
+        # input's conjugate bit by calling resolve_conj again, which recursed
+        # without bound (measured on the perf lane). Clear the lazy bit first
+        # with A.conj() -- a bit toggle on a view, not a copy -- and let the
+        # Triton kernel materialize the conjugated values into a fresh tensor.
+        if A.dtype in (torch.complex64, torch.complex128):
+            return resolve_conj_triton(A.conj(), True)
+        return A.clone()
     else:
         return A
