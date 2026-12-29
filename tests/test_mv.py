@@ -112,6 +112,8 @@ def test_mv_backward_empty_matrix_vector_gradient_is_zero():
 def test_mv_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile, supported_activities
 
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("CUDA kernel profiling is unavailable on Ascend")
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "torch.profiler does not populate GCU device_time_total on enflame backend"
