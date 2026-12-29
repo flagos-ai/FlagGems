@@ -18,9 +18,68 @@ import logging
 import torch
 import triton
 
+from flag_gems.ops.special_erfcx import (
+    _special_erfcx_backward_kernel,
+    _special_erfcx_double_backward,
+)
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
+from .resolve_neg import resolve_neg as _resolve_neg_native
+
 logger = logging.getLogger(__name__)
+
+_NUM_SIPS = 48
+
+
+def _special_erfcx_backward(grad, x, result):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        if n <= 4096:
+            block, num_warps, grid_cap = 1024, 4, _NUM_SIPS
+        elif n <= 65536:
+            block, num_warps, grid_cap = 4096, 4, _NUM_SIPS
+        else:
+            block, num_warps, grid_cap = 65536, 4, _NUM_SIPS // 2
+        grid = min(triton.cdiv(n, block), grid_cap)
+        with torch_device_fn.device(grad.device):
+            _special_erfcx_backward_kernel[(grid,)](
+                grad,
+                x,
+                result,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if x.is_contiguous() else x.stride(),
+                None if result.is_contiguous() else result.stride(),
+                block,
+                num_warps=num_warps,
+            )
+    return out
+
+
+class _SpecialErfcxResolveNeg(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        with torch.no_grad():
+            return _resolve_neg_native(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad
+
+
+def _resolve_neg(x):
+    # The native GCU aten::resolve_neg leaves the neg bit set and keeps the raw
+    # storage values, so read the resolved values through the backend kernel.
+    if not x.is_neg():
+        return x
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _SpecialErfcxResolveNeg.apply(x)
+    with torch.no_grad():
+        return _resolve_neg_native(x)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -30,7 +89,44 @@ def special_erfcx_func(x):
     return tl_extra_shim.erfcx(x)
 
 
+class _SpecialErfcxBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, x, result):
+        ctx.save_for_backward(grad, x, result)
+        return _special_erfcx_backward(grad, x, result)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, x, result = ctx.saved_tensors
+        gg = _resolve_neg(gg)
+        dg = _special_erfcx_backward(gg, x, result) if ctx.needs_input_grad[0] else None
+        dx, dy = _special_erfcx_double_backward(gg, grad, x, result)
+        return dg, dx, dy
+
+
+class _SpecialErfcxFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = special_erfcx_func(x)
+        ctx.save_for_backward(x, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, result = ctx.saved_tensors
+        grad = _resolve_neg(grad)
+        if torch.is_grad_enabled():
+            return _SpecialErfcxBackward.apply(grad, x, result)
+        return _special_erfcx_backward(grad, x, result)
+
+
 def special_erfcx(x):
     logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ERFCX")
+    x = _resolve_neg(x)
     assert x.dtype == torch.float32, "special_erfcx only supports float32"
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _SpecialErfcxFunction.apply(x)
     return special_erfcx_func(x)
+
+
+special_erfcx.attaches_autograd = True
