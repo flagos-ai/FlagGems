@@ -27,7 +27,9 @@ def _check_replay(call, a, b, reference):
             b.normal_()
             output.fill_(float("nan"))
             graph.replay()
-            expected = reference(a.float(), b.float())
+            expected = reference(
+                utils.to_reference(a, upcast=True), utils.to_reference(b, upcast=True)
+            )
             utils.gems_assert_close(output, expected, a.dtype, reduce_dim=a.shape[1])
     torch.cuda.current_stream().wait_stream(stream)
 
