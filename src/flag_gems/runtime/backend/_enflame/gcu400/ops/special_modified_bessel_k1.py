@@ -56,9 +56,10 @@ SMALL_TILE_LEVELS = ((8192, 512), (16384, 1024), (32768, 2048))
 
 @triton.jit
 def _k1_compute(x):
-    """Elementwise K1 for an fp32 vector; NaN for x <= 0."""
-    is_non_positive = x <= 0.0
-    x_safe = tl.where(is_non_positive, 0.1, x)
+    """Elementwise K1 for an fp32 vector; +inf at x == 0 and NaN for x < 0."""
+    is_negative = x < 0.0
+    is_zero = x == 0.0
+    x_safe = tl.where(x <= 0.0, 0.1, x)
 
     # ln(x/2) + gamma, via log2 so the backend can use its native log unit
     ln_term = (tl.math.log2(x_safe) - 1.0) * _LN2 + _GAMMA
@@ -101,9 +102,10 @@ def _k1_compute(x):
         tl.where(x_safe >= 1.5, asymp_result, blended),
     )
 
-    # x <= 0 -> NaN without a fp64 constant (IXRTC ERROR_UNSUPPORTED_CAST)
+    # x == 0 is a pole (+inf); x < 0 -> NaN without a fp64 constant
     zero = x - x
-    return tl.where(is_non_positive, zero / zero, result)
+    result = tl.where(is_zero, 1.0 / zero, result)
+    return tl.where(is_negative, zero / zero, result)
 
 
 @triton.jit
@@ -149,31 +151,41 @@ def _launch(x: torch.Tensor, out: torch.Tensor):
 
 
 def special_modified_bessel_k1(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_K1")
-    assert A.dtype in (
-        torch.float32,
-        torch.float64,
-    ), "special_modified_bessel_k1 only supports float32 and float64"
-    out = torch.empty_like(A, memory_format=torch.contiguous_format)
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_MODIFIED_BESSEL_K1")
+    if A.dtype.is_floating_point:
+        assert A.dtype in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ), "special_modified_bessel_k1 only supports float16, bfloat16, float32 and float64"
+        out_dtype = A.dtype
+    else:
+        # ATen promotes integral inputs to the default float dtype (float32);
+        # the kernel loads lanes as fp32, so the promoted result is float32.
+        out_dtype = torch.float32
+    out = torch.empty_like(A, dtype=out_dtype, memory_format=torch.contiguous_format)
     _launch(A if A.is_contiguous() else A.contiguous(), out)
     return out
 
 
 def special_modified_bessel_k1_out(A, out):
-    logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_K1_OUT")
-    assert A.dtype in (
-        torch.float32,
-        torch.float64,
-    ), "special_modified_bessel_k1_out only supports float32 and float64"
-    if out.dtype != A.dtype:
-        raise TypeError("out dtype must match input dtype")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_MODIFIED_BESSEL_K1_OUT")
+    # The kernel promotes integral inputs to float32, so a floating-point out
+    # buffer is valid -- but an integral out buffer would truncate the result,
+    # matching native "result type Float can't be cast to the desired output
+    # type Int".
+    if not out.dtype.is_floating_point:
+        raise RuntimeError(
+            f"result type Float can't be cast to the desired output type {out.dtype}"
+        )
     if out.device != A.device:
         raise TypeError("out device must match input device")
     src = A if A.is_contiguous() else A.contiguous()
     if out.is_contiguous():
         _launch(src, out)
     else:
-        tmp = torch.empty_like(src, memory_format=torch.contiguous_format)
+        tmp = torch.empty_like(out, memory_format=torch.contiguous_format)
         _launch(src, tmp)
         out.copy_(tmp)
     return out

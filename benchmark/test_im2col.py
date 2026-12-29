@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from itertools import product
+
 import pytest
 import torch
 
@@ -32,6 +34,21 @@ class Im2colBenchmark(base.Benchmark):
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = IM2COL_SHAPES_4D
+
+    def get_case_iter(self, dtype):
+        names = ("kernel_size", "dilation", "padding", "stride")
+        for ordinal, (shape, config) in enumerate(product(self.shapes, IM2COL_CONFIGS)):
+            plan = base.BenchmarkCasePlan(
+                shape={"input": list(shape)},
+                params=dict(zip(names, config)),
+                builder_args=(shape, config),
+            )
+            yield self._case_from_plan(dtype, ordinal, plan)
+
+    def build_inputs(self, case):
+        shape, config = case.builder_args[0].builder_args
+        x = torch.randn(shape, dtype=case.dtype, device=self.device)
+        return (x, *config)
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:

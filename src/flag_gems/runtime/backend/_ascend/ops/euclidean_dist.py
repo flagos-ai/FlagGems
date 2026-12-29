@@ -24,9 +24,13 @@ registers and reused across the BM x1 rows; each x1 row is reused across
 CHUNK columns.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -118,6 +122,7 @@ def _next_pow2(n):
 
 
 def euclidean_dist(x1, x2):
+    logger.debug("GEMS_ASCEND EUCLIDEAN_DIST")
     N, D = x1.shape
     M, D2 = x2.shape
 

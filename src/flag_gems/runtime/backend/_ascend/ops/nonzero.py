@@ -23,12 +23,12 @@ a *contiguous* one:
 1. ``_nonzero_count_kernel``  -- count the non-zeros of every tile.
 2. ``_nonzero_scan_kernel``   -- exclusive prefix sum of those counts, i.e. the
    output row base of every tile (the total lands in ``bases[num_tiles]``).
-3. ``_nonzero_write_kernel``  -- compact each tile in-block (one ``vsort`` on
+3. ``_nonzero_write2d_kernel``  -- compact each tile in-block (one ``vsort`` on
    unique keys gathers the non-zeros into the tile's first ``cnt`` slots) and
-   write ``cnt`` coordinate pairs with a single affine store.
+   write each coordinate column with a contiguous affine store.
 
 Keeping the tile's compaction in-block preserves torch's row-major ordering
-without any atomics or host round-trip.
+without atomics. A single count readback sizes the final output exactly.
 
 Two Ascend codegen pitfalls are worked around here:
 
@@ -117,19 +117,12 @@ def _nonzero_write2d_kernel(
     n_elements,
     num_tiles,
     LOG2_N: tl.constexpr,
-    SPLIT: tl.constexpr,
     TILE: tl.constexpr,
 ):
-    """2-D fast path (row length is a power of two).
-
-    ``SPLIT`` writes the two coordinates into two contiguous vectors (that is
-    what ``nonzero_numpy`` returns), otherwise they are interleaved into one
-    contiguous ``(N, 2)`` buffer like ``torch.nonzero``.
-    """
+    """Write two contiguous coordinate columns for a power-of-two row length."""
     pid = ext.program_id(0)
     n_prog = ext.num_programs(0)
     i = tl.arange(0, TILE)
-    flat_off = tl.arange(0, 2 * TILE)
     N: tl.constexpr = 1 << LOG2_N
     tasks = tl.cdiv(num_tiles - pid, n_prog)
     for k in range(tasks):
@@ -144,12 +137,8 @@ def _nonzero_write2d_kernel(
         # zeros sort behind every non-zero.
         key = tl.where(flags, i, TILE + i).to(tl.float32)
         idx = start + _al.sort(key, dim=-1).to(tl.int32)
-        if SPLIT:
-            tl.store(out0 + base + i, (idx >> LOG2_N).to(tl.int64), mask=i < cnt)
-            tl.store(out1 + base + i, (idx & (N - 1)).to(tl.int64), mask=i < cnt)
-        else:
-            pair = tl.interleave(idx >> LOG2_N, idx & (N - 1)).to(tl.int64)
-            tl.store(out0 + base * 2 + flat_off, pair, mask=flat_off < cnt * 2)
+        tl.store(out0 + base + i, (idx >> LOG2_N).to(tl.int64), mask=i < cnt)
+        tl.store(out1 + base + i, (idx & (N - 1)).to(tl.int64), mask=i < cnt)
 
 
 @libentry()
@@ -159,6 +148,7 @@ def _nonzero_write_generic_kernel(
     bases,
     shape,
     out,
+    total,
     n_elements,
     num_tiles,
     ndim: tl.constexpr,
@@ -176,7 +166,7 @@ def _nonzero_write_generic_kernel(
         flags = vals != 0
         base = tl.load(bases + tile)
         rank = tl.cumsum(flags.to(tl.int32), 0) - 1
-        g = base + rank
+        g = base + tl.maximum(rank, 0)
         idx_flat = offs
         if ndim == 1:
             tl.store(out + g, offs.to(tl.int64), mask=flags)
@@ -185,7 +175,8 @@ def _nonzero_write_generic_kernel(
                 dim_size = tl.load(shape + dim)
                 remainder = idx_flat % dim_size
                 idx_flat //= dim_size
-                tl.store(out + g * ndim + dim, remainder.to(tl.int64), mask=flags)
+                column = out + dim * tl.cast(total, tl.int64)
+                tl.store(column + g, remainder.to(tl.int64), mask=flags)
 
 
 def _is_pow2(value):
@@ -197,17 +188,33 @@ def _scan_block(num_tiles):
     return max(64, min(_SCAN_BLOCK, triton.next_power_of_2(num_tiles)))
 
 
-def _nonzero_impl(inp, *, as_tuple=False, split=False):
-    logger.debug("GEMS NONZERO")
-
-    inp = inp.contiguous()
+def _nonzero_impl(inp, *, as_tuple=False):
+    if as_tuple and inp.ndim == 0:
+        inp = inp.reshape(1)
     ndim = inp.ndim
     n_elements = inp.numel()
     device = inp.device
 
     if n_elements == 0:
-        out = torch.empty((0, ndim), dtype=torch.int64, device=device)
-        return tuple(out.unbind(dim=1)) if as_tuple else out
+        out = torch.empty_strided((0, ndim), (1, 0), dtype=torch.int64, device=device)
+        return out.unbind(1) if as_tuple else out
+    if n_elements >= 2**31:
+        # Tile counts and exclusive bases in this fast path are int32.
+        from flag_gems.ops.nonzero import nonzero as common_nonzero
+
+        return common_nonzero(inp, as_tuple=as_tuple)
+
+    # Logical sign and conjugation do not affect the zero predicate.
+    if inp.is_neg():
+        inp = inp._neg_view()
+    if inp.is_complex():
+        from flag_gems.ops.logical_or import logical_or_func
+
+        parts = torch.view_as_real(inp.conj() if inp.is_conj() else inp)
+        inp = torch.empty(inp.shape, dtype=torch.bool, device=device)
+        logical_or_func(parts.select(-1, 0), parts.select(-1, 1), out0=inp)
+    else:
+        inp = inp.contiguous()
 
     num_tiles = triton.cdiv(n_elements, _TILE)
     counts = torch.empty(num_tiles, dtype=torch.int32, device=device)
@@ -215,17 +222,7 @@ def _nonzero_impl(inp, *, as_tuple=False, split=False):
     bases = torch.empty(num_tiles + 1, dtype=torch.int32, device=device)
 
     grid = (min(num_tiles, _MAX_GRID_X),)
-    # ``split`` only makes sense for rank-2 inputs with a power-of-two row
-    # length; it is what ``nonzero_numpy`` wants (two contiguous vectors).
     fast2d = ndim == 2 and _is_pow2(inp.shape[1])
-    split = split and fast2d
-
-    if split:
-        out0 = torch.empty(n_elements, dtype=torch.int64, device=device)
-        out1 = torch.empty(n_elements, dtype=torch.int64, device=device)
-    else:
-        out0 = torch.empty((n_elements, ndim), dtype=torch.int64, device=device)
-        out1 = out0
 
     with torch_device_fn.device(device):
         _nonzero_count_kernel.run(
@@ -247,28 +244,33 @@ def _nonzero_impl(inp, *, as_tuple=False, split=False):
             grid=(1,),
             warmup=False,
         )
-        if fast2d:
+        # Both APIs expose the same column-major storage, including (0, D).
+        total = int(bases[num_tiles].item())
+        out = torch.empty_strided(
+            (total, ndim), (1, total), dtype=torch.int64, device=device
+        )
+        if total and fast2d:
             _nonzero_write2d_kernel.run(
                 inp,
                 bases,
                 starts,
-                out0,
-                out1,
+                out.select(1, 0),
+                out.select(1, 1),
                 n_elements,
                 num_tiles,
                 LOG2_N=inp.shape[1].bit_length() - 1,
-                SPLIT=split,
                 TILE=_TILE,
                 grid=grid,
                 warmup=False,
             )
-        else:
+        elif total and ndim:
             shape = torch.tensor(inp.shape, dtype=torch.int32, device=device)
             _nonzero_write_generic_kernel.run(
                 inp,
                 bases,
                 shape,
-                out0,
+                out,
+                total,
                 n_elements,
                 num_tiles,
                 ndim=ndim,
@@ -277,16 +279,9 @@ def _nonzero_impl(inp, *, as_tuple=False, split=False):
                 warmup=False,
             )
 
-    # Single host synchronisation for the whole launch chain.
-    total = int(bases[num_tiles].item())
-
-    if split:
-        return out0[:total], out1[:total]
-    out = out0[:total]
-    if as_tuple:
-        return tuple(out.unbind(dim=1))
-    return out
+    return out.unbind(1) if as_tuple else out
 
 
 def nonzero(inp, *, as_tuple=False):
+    logger.debug("GEMS_ASCEND NONZERO")
     return _nonzero_impl(inp, as_tuple=as_tuple)

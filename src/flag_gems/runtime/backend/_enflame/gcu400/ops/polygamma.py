@@ -37,6 +37,9 @@ else:
 # Small-N fast path: below this, use a fixed config to avoid autotune cost.
 _SMALL_N_THRESHOLD = 65536
 _SMALL_BLOCK = 512
+# GCU launcher rejects grid.x above the hardware limit; larger tensors are
+# handled by a fixed grid with an in-kernel grid-stride loop.
+_MAX_GRID_X = 65535
 
 
 # ---------------------------------------------------------------------------
@@ -124,19 +127,23 @@ def _trigamma_body(x_f32):
 @triton.jit
 def digamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
+    num_programs = tl.num_programs(0)
+    for block in tl.range(pid, tl.cdiv(n_elements, BLOCK), num_programs):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
 
 
 @triton.jit
 def digamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
+    num_programs = tl.num_programs(0)
+    for block in tl.range(pid, tl.cdiv(n_elements, BLOCK), num_programs):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
 
 
 @triton.autotune(
@@ -153,23 +160,29 @@ def digamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
 @triton.jit
 def trigamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+    num_programs = tl.num_programs(0)
+    for block in tl.range(pid, tl.cdiv(n_elements, BLOCK), num_programs):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
 @triton.jit
 def trigamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+    num_programs = tl.num_programs(0)
+    for block in tl.range(pid, tl.cdiv(n_elements, BLOCK), num_programs):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
 def _launch_raw(k_fixed, k_auto, A, out):
     ne = A.numel()
+    if ne == 0:
+        return out
     # In-place (out aliases A) MUST NOT use the autotuned kernel: autotune
     # benchmarks each config by re-running the kernel many times on the same
     # buffer, so an in-place kernel would apply the transform repeatedly and
@@ -294,12 +307,194 @@ def _polygamma_zeta_args(n):
 
 
 # ---------------------------------------------------------------------------
+# Autograd backward: polygamma(n, x) differentiates to polygamma(n + 1, x).
+# ---------------------------------------------------------------------------
+
+_CODE = {}
+
+
+@triton.jit
+def linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    remaining = index.to(tl.int64)
+    result = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        coordinate = remaining % shape[axis]
+        result = result + coordinate * strides[axis]
+        remaining = remaining // shape[axis]
+    return result
+
+
+@triton.jit
+def _polygamma_value(g, x, order: tl.constexpr, scale: tl.constexpr):
+    # Repeated reciprocal powers accumulate order-dependent float32 error; use
+    # float64 for double inputs and large orders, then round to the input dtype.
+    dtype: tl.constexpr = (
+        tl.float64 if x.dtype == tl.float64 or order > 16 else tl.float32
+    )
+    q = x.to(dtype)
+    s = order
+    total = tl.full(x.shape, 0, dtype)
+    for i in range(16):
+        inverse = 1.0 / (q + i)
+        power = inverse
+        for j in range(order - 1):
+            power *= inverse
+        total += power
+    w = q + 16.0
+    inverse = 1.0 / w
+    b = inverse
+    for j in range(order - 1):
+        b *= inverse
+    total += b * w / (s - 1.0) + 0.5 * b
+    a = s
+    b = b / w
+    total += a * b / 12.0
+    a = a * (s + 1.0) * (s + 2.0)
+    b = b / (w * w)
+    total -= a * b / 720.0
+    a = a * (s + 3.0) * (s + 4.0)
+    b = b / (w * w)
+    total += a * b / 30240.0
+    a = a * (s + 5.0) * (s + 6.0)
+    b = b / (w * w)
+    total -= a * b / 1209600.0
+    derivative = (scale * total).to(x.dtype)
+    return (g.to(dtype) * derivative.to(dtype)).to(x.dtype)
+
+
+@triton.jit
+def _polygamma_kernel(
+    G,
+    X,
+    O,
+    N: tl.constexpr,
+    SH: tl.constexpr,
+    XS: tl.constexpr,
+    GS: tl.constexpr,
+    XC: tl.constexpr,
+    GC: tl.constexpr,
+    ORDER: tl.constexpr,
+    SCALE: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    for block in tl.range(pid, (N + B - 1) // B, num_programs):
+        i = block * B + tl.arange(0, B)
+        xo = i if XC else linear_offset(i, SH, XS)
+        go = i if GC else linear_offset(i, SH, GS)
+        x = tl.load(X + xo, i < N, other=1)
+        g = tl.load(G + go, i < N, other=0)
+        value = _polygamma_value(g, x, ORDER, SCALE)
+        tl.store(O + i, value, i < N)
+
+
+def _make_strided_polygamma_plan(x, n):
+    shape, dtype, device, count = (tuple(x.shape), x.dtype, x.device, x.numel())
+    scale = (-1.0 if n % 2 else 1.0) * math.factorial(n + 1)
+    grid = min((count + 255) // 256, _MAX_GRID_X)
+
+    def backward(grad, saved):
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if count:
+            xc, gc = (saved.is_contiguous(), grad.is_contiguous())
+            xs = () if xc else tuple(saved.stride())
+            gs = () if gc else tuple(grad.stride())
+            constants = (count, shape, xs, gs, xc, gc, n + 2, scale, 256)
+            key = (
+                device,
+                dtype,
+                grad.dtype,
+                constants,
+                saved.data_ptr() & 15,
+                grad.data_ptr() & 15,
+            )
+            with torch_device_fn.device(device):
+                launch = _CODE.get(key)
+                if launch is None:
+                    compiled = _polygamma_kernel[grid,](
+                        grad, saved, out, *constants, enable_fp_fusion=False
+                    )
+                    _CODE[key] = compiled[grid, 1, 1]
+                else:
+                    launch(grad, saved, out, *constants)
+        return out
+
+    return backward
+
+
+def make_polygamma_plan(x, n):
+    shape, dtype, device, count = tuple(x.shape), x.dtype, x.device, x.numel()
+    scale = (-1.0 if n % 2 else 1.0) * math.factorial(n + 1)
+    grid = (min((count + 255) // 256, _MAX_GRID_X), 1, 1)
+    constants = (count, shape, (), (), True, True, n + 2, scale, 256)
+    common_key = (device, dtype, dtype, constants, 0, 0)
+    common = _CODE.get(common_key)
+    strided = _make_strided_polygamma_plan(x, n)
+
+    def backward(grad, saved):
+        nonlocal common
+        if not saved.is_contiguous() or not grad.is_contiguous() or grad.dtype != dtype:
+            return strided(grad, saved)
+        if count and torch_device_fn.current_device() != device.index:
+            with torch_device_fn.device(device):
+                return backward(grad, saved)
+        out = torch.empty_like(saved, memory_format=torch.contiguous_format)
+        if count:
+            sa, ga = saved.data_ptr() & 15, grad.data_ptr() & 15
+            aligned = sa == 0 and ga == 0
+            launch = (
+                common
+                if aligned
+                else _CODE.get((device, dtype, dtype, constants, sa, ga))
+            )
+            args = (grad, saved, out, *constants)
+            if launch is None:
+                compiled = _polygamma_kernel[grid](*args, enable_fp_fusion=False)
+                launch = compiled[grid]
+                _CODE[(device, dtype, dtype, constants, sa, ga)] = launch
+            else:
+                launch(*args)
+            if aligned:
+                common = launch
+        return out
+
+    # Plans retain metadata and executables only; each call consumes the current
+    # saved tensors and gradient, allocates a fresh result and uses the current
+    # stream.
+    return backward
+
+
+class _PolygammaFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, n, value, inplace):
+        if n < 0:
+            raise RuntimeError("polygamma(n, x) does not support negative n.")
+        ctx.poly_plan = make_polygamma_plan(value, n)
+        ctx.save_for_backward(value)
+        return _polygamma_raw(n, value)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (value,) = ctx.saved_tensors
+        return (None, ctx.poly_plan(grad, value), None)
+
+
+# ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
 
 
 def polygamma(n, A):
-    logger.debug("GEMS_ENFLAME POLYGAMMA")
+    logger.debug("GEMS_ENFLAME_GCU400 POLYGAMMA")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _PolygammaFunction.apply(n, A, False)
+    return _polygamma_raw(n, A)
+
+
+def _polygamma_raw(n, A):
+    logger.debug("GEMS_ENFLAME_GCU400 POLYGAMMA")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
@@ -319,7 +514,7 @@ def polygamma(n, A):
 
 
 def polygamma_(A, n):
-    logger.debug("GEMS_ENFLAME POLYGAMMA_")
+    logger.debug("GEMS_ENFLAME_GCU400 POLYGAMMA_")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
@@ -337,7 +532,7 @@ def polygamma_(A, n):
 
 
 def polygamma_out(n, A, out):
-    logger.debug("GEMS_ENFLAME POLYGAMMA_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 POLYGAMMA_OUT")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:

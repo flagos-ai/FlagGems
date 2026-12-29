@@ -586,7 +586,7 @@ def _run_scalar(x, s):
 
 
 def greater_(self, other):
-    logger.debug("GEMS_ILUVATAR GREATER_INPLACE")
+    logger.debug("GEMS_ILUVATAR GREATER_")
     if isinstance(other, torch.Tensor):
         return _run_tensor(self, other)
     return _run_scalar(self, other)

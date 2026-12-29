@@ -20,31 +20,6 @@ import torch
 
 import flag_gems
 
-# The backward helpers moved out of ``flag_gems.ops.max`` in this source tree,
-# which makes the whole module uncollectable and turns the run's exit code into
-# 1. Skip the module on the enflame backend with the real cause instead of
-# failing collection for every operator of the run.
-#
-# enflame carries its own ``max_backward``/``evenly_distribute_backward`` in the
-# GCU400 backend package (GCU grid limits and the int64 argmax need a
-# specialised launch), and those reach the package top level through the backend
-# operator registry, so prefer them over the generic kernels.
-if flag_gems.vendor_name == "enflame" and hasattr(flag_gems, "max_backward"):
-    from flag_gems import evenly_distribute_backward, max_backward
-else:
-    try:
-        from flag_gems.ops.max import evenly_distribute_backward, max_backward
-    except ImportError as missing_op_error:
-        if flag_gems.vendor_name == "enflame":
-            pytest.skip(
-                "enflame GCU: flag_gems.ops.max does not export "
-                f"evenly_distribute_backward/max_backward ({missing_op_error}); "
-                "the test and the public ops are out of sync, not a GCU "
-                "limitation",
-                allow_module_level=True,
-            )
-        raise
-
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
@@ -89,6 +64,57 @@ def test_max(shape, dtype):
     res_out = flag_gems.max(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.max
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_propagates_nan(dtype):
+    inp = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
+    inp[1] = float("nan")
+
+    ref_out = utils.ref_max_nan(inp)
+    res_out = flag_gems.max(inp)
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+
+@pytest.mark.max
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_propagates_nan_multicluster(dtype):
+    # More than 131072 elements on Kunlunxin takes the 12-cluster partial +
+    # combine NaN payload path instead of the single-cluster kernel.
+    inp = torch.zeros((1 << 20) | 1, dtype=dtype, device=flag_gems.device)
+    inp[(1 << 20) - 1] = float("nan")
+
+    ref_out = utils.ref_max_nan(inp)
+    res_out = flag_gems.max(inp)
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+
+@pytest.mark.max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="exercises the Kunlunxin raw payload M <= _RAW_MAX_ELEMS guard",
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_propagates_nan_raw_elem_guard(dtype, monkeypatch):
+    # Shrink the payload element guard so the > guard fallback branch runs
+    # without allocating a >2**31-element tensor.
+    module = sys.modules[flag_gems.max.__module__]
+    monkeypatch.setattr(module, "_RAW_MAX_ELEMS", 1024)
+
+    inp = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
+    inp[1] = float("nan")
+    ref_out = utils.ref_max_nan(inp)
+    res_out = flag_gems.max(inp)
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+    plain = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
+    plain[123] = 2.5
+    res_plain = flag_gems.max(plain)
+    ref_plain = torch.max(plain.cpu())
+    utils.gems_assert_equal(res_plain, ref_plain)
 
 
 @pytest.mark.max
@@ -157,6 +183,15 @@ def test_max_uncontiguous(shape, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.ALL_INT_DTYPES)
 def test_max_dim(shape, dim, keepdim, dtype):
     _skip_if_device_ref_int(dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not cfg.TO_CPU
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        pytest.skip(
+            "enflame GCU: topsaten max.dim has no int64-index path for "
+            f"{dtype}; the device reference aborts the process"
+        )
     if dtype in FLOAT_DTYPES:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     else:
@@ -181,6 +216,15 @@ def test_max_dim(shape, dim, keepdim, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.ALL_INT_DTYPES)
 def test_max_dim_big_shape(shape, dim, keepdim, dtype):
     _skip_if_device_ref_int(dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not cfg.TO_CPU
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        pytest.skip(
+            "enflame GCU: topsaten max.dim has no int64-index path for "
+            f"{dtype}; the device reference aborts the process"
+        )
     if dtype in FLOAT_DTYPES:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     else:
@@ -195,6 +239,40 @@ def test_max_dim_big_shape(shape, dim, keepdim, dtype):
 
     utils.gems_assert_equal(res_out_index, ref_out_index)
     utils.gems_assert_equal(res_out_value, ref_out_value)
+
+
+@pytest.mark.max_dim
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        # M % BM == 0 with a non-power-of-two N (BN pads 100 to 128): the
+        # column load must be masked instead of reading past each row.
+        ((128, 100), 1),
+        # N > 4096 exceeds the single-tile BN cap and must not truncate the
+        # reduction to the first 4096 columns.
+        ((8, 4100), 1),
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_dim_unaligned_columns(shape, dim, dtype, monkeypatch):
+    if flag_gems.vendor_name == "kunlunxin":
+        # Force the pure-Triton max_dim kernel/fallback so the column masking
+        # and >4096-column fallback are actually exercised (the raw payload
+        # handles these shapes in production).
+        module = sys.modules[flag_gems.max_dim.__module__]
+        monkeypatch.setattr(module, "_TLE_OK", False)
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    # Put the row maximum in the last column so an out-of-bounds row-end read
+    # or the BN=4096 column truncation cannot mask a wrong result.
+    inp[:, -1] = 7.0
+
+    ref_inp = inp.cpu()
+    ref_value, ref_index = torch.max(ref_inp, dim=dim)
+    res_value, res_index = flag_gems.max_dim(inp, dim=dim)
+
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(res_value, ref_value)
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +313,7 @@ def test_max_backward_full_reduction(shape, dtype):
     )[0]
 
     res_out = flag_gems.max(inp)
-    res_grad = evenly_distribute_backward(out_grad, inp, res_out)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, res_out)
 
     assert res_grad.shape == inp.shape
     assert res_grad.dtype == inp.dtype
@@ -258,7 +336,7 @@ def test_max_backward_full_reduction_ties(dtype):
     )[0]
 
     res_out = flag_gems.max(inp)
-    res_grad = evenly_distribute_backward(out_grad, inp, res_out)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, res_out)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert torch.count_nonzero(res_grad) == 3
@@ -283,10 +361,84 @@ def test_max_backward_dim(shape, dim, keepdim, dtype):
         ref_values, ref_leaf, utils.to_reference(out_grad, True)
     )[0]
 
-    res_grad = max_backward(out_grad, inp, res_values, res_indices, dim)
+    res_grad = flag_gems.max_backward(out_grad, inp, res_values, res_indices, dim)
 
     assert res_grad.shape == inp.shape
     assert res_grad.dtype == inp.dtype
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+# Non-contiguous inputs exercise the scatter path with a contiguous output slab:
+# the flat offsets (rows * reduction + idx / outer * reduction * inner + ...)
+# only match a contiguous allocation, not ``zeros_like(self)``'s preserved
+# strides.  Cases cover the innermost reduction (with and without the
+# aligned-tile scatter kernel) and interior dimensions, plus the generic
+# fallback when ``inner`` does not divide the vendor tile.
+NONCONTIG_BACKWARD_CASES = [
+    ((256, 4096), (1, 0), 1),
+    ((256, 4096), (1, 0), -1),
+    ((256, 4096), (1, 0), 0),
+    ((64, 200, 256), (1, 0, 2), 1),
+    ((64, 200, 256), (1, 0, 2), -2),
+    ((64, 200, 192), (1, 0, 2), 1),
+]
+
+
+@pytest.mark.max_backward
+@pytest.mark.parametrize("shape, perm, dim", NONCONTIG_BACKWARD_CASES)
+@pytest.mark.parametrize("keepdim", [True, False])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_backward_dim_noncontiguous(shape, perm, dim, keepdim, dtype):
+    """Backward must write a contiguous gradient slab for non-contiguous ``self``."""
+    base = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = base.permute(*perm)
+    assert not inp.is_contiguous()
+
+    res_values, res_indices = flag_gems.max_dim(inp, dim=dim, keepdim=keepdim)
+    out_grad = torch.randn(res_values.shape, dtype=dtype, device=flag_gems.device)
+
+    ref_base = base.detach().cpu().to(torch.float64).requires_grad_(True)
+    ref_leaf = ref_base.permute(*perm)
+    ref_values, _ = torch.max(ref_leaf, dim=dim, keepdim=keepdim)
+    ref_root_grad = torch.autograd.grad(
+        ref_values, ref_base, out_grad.detach().cpu().to(torch.float64)
+    )[0]
+    ref_grad = ref_root_grad.permute(*perm)
+
+    res_grad = flag_gems.max_backward(out_grad, inp, res_values, res_indices, dim)
+
+    assert res_grad.shape == inp.shape
+    assert res_grad.dtype == inp.dtype
+    assert res_grad.is_contiguous()
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.max_backward
+@pytest.mark.parametrize("shape, perm, dim", NONCONTIG_BACKWARD_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend max/max_dim vendor override is forward-only",
+)
+def test_max_backward_dim_noncontiguous_autograd(shape, perm, dim, dtype):
+    """``MaxDimFunction`` saves the original non-contiguous input too."""
+    base = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    leaf = base.permute(*perm)
+    assert not leaf.is_contiguous()
+
+    res_values = flag_gems.max_dim(leaf, dim=dim).values.to(dtype=base.dtype)
+    out_grad = torch.randn(res_values.shape, dtype=dtype, device=flag_gems.device)
+    (res_grad,) = torch.autograd.grad(res_values, base, out_grad)
+
+    ref_base = base.detach().cpu().to(torch.float64).requires_grad_(True)
+    ref_leaf = ref_base.permute(*perm)
+    ref_values, _ = torch.max(ref_leaf, dim=dim)
+    ref_grad = torch.autograd.grad(
+        ref_values, ref_base, out_grad.detach().cpu().to(torch.float64)
+    )[0]
+
+    assert res_grad.shape == base.shape
+    assert res_grad.dtype == base.dtype
     utils.gems_assert_close(res_grad, ref_grad, dtype)
 
 
@@ -318,7 +470,7 @@ def test_max_backward_dim_ties(keepdim, dtype):
         ref_values, ref_leaf, utils.to_reference(out_grad, True)
     )[0]
 
-    res_grad = max_backward(out_grad, inp, res_values, res_indices, 1)
+    res_grad = flag_gems.max_backward(out_grad, inp, res_values, res_indices, 1)
 
     utils.gems_assert_equal(res_indices, ref_indices)
     utils.gems_assert_close(res_grad, ref_grad, dtype)
@@ -352,17 +504,15 @@ def test_max_backward_dim_nan(dtype):
     inp = torch.randn((64, 128), dtype=dtype, device=flag_gems.device)
     inp[3, 17] = float("nan")
     inp[40, 0] = float("nan")
-    values, indices = torch.max(inp, dim=1)
+    ref_values, ref_indices = utils.ref_max_dim_nan(inp, dim=1)
+    values = ref_values.to(device=inp.device, dtype=inp.dtype)
+    indices = ref_indices.to(device=inp.device)
 
     out_grad = torch.randn(values.shape, dtype=dtype, device=flag_gems.device)
-    ref_leaf = _reference_leaf(inp)
-    ref_values, ref_indices = torch.max(ref_leaf, dim=1)
-    ref_grad = torch.autograd.grad(
-        ref_values, ref_leaf, utils.to_reference(out_grad, True)
-    )[0]
+    ref_grad = utils.ref_max_backward_nan(out_grad, inp, dim=1)
 
     utils.gems_assert_equal(indices, ref_indices)
-    res_grad = max_backward(out_grad, inp, values, indices, 1)
+    res_grad = flag_gems.max_backward(out_grad, inp, values, indices, 1)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert res_grad[3, 17] == out_grad[3]
@@ -376,26 +526,30 @@ def test_max_backward_full_reduction_nan(dtype):
     inp = torch.randn((256, 128), dtype=dtype, device=flag_gems.device)
     inp[7, 9] = float("nan")
     inp[100, 3] = float("nan")
-    ref_leaf = _reference_leaf(inp)
 
     out_grad = torch.randn((), dtype=dtype, device=flag_gems.device)
-    ref_grad = torch.autograd.grad(
-        torch.max(ref_leaf), ref_leaf, utils.to_reference(out_grad, True)
-    )[0]
+    ref_grad = utils.ref_max_backward_nan(out_grad, inp)
 
-    result = torch.max(inp)
+    if flag_gems.vendor_name == "kunlunxin":
+        result = flag_gems.max(inp)
+    else:
+        result = torch.max(inp)
     assert torch.isnan(result)
-    res_grad = evenly_distribute_backward(out_grad, inp, result)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, result)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert torch.count_nonzero(res_grad) == 2
     utils.gems_assert_close(
-        res_grad[7, 9], utils.to_reference(out_grad, True) / 2, dtype
+        res_grad[7, 9], out_grad.detach().cpu().to(torch.float64) / 2, dtype
     )
 
 
 @pytest.mark.max_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend max/max_dim vendor override is forward-only",
+)
 def test_max_backward_autograd_dispatch(dtype):
     """The FlagGems autograd entries must run the FlagGems Triton backward.
 

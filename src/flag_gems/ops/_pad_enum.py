@@ -45,7 +45,7 @@ def _pad_enum_kernel(
     mask = offs < numel_out
     o = offs  # output linear index
 
-    in_offset = tl.zeros((BLOCK,), dtype=tl.int32)
+    in_offset = tl.zeros((BLOCK,), dtype=tl.int64)
     oob = tl.zeros((BLOCK,), dtype=tl.int1)
 
     for d in tl.static_range(NDIM):

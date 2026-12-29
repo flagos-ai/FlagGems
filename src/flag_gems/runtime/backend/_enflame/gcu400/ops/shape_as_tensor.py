@@ -84,7 +84,7 @@ def shape_as_tensor(self: torch.Tensor) -> torch.Tensor:
     ``self.shape``, which is TensorImpl metadata.
     """
     if _DEBUG_ENABLED:
-        logger.debug("GEMS_ENFLAME _SHAPE_AS_TENSOR")
+        logger.debug("GEMS_ENFLAME_GCU400 SHAPE_AS_TENSOR")
     # Native resolves the result device to CPU unconditionally (see above).
     # Use "memoized template + clone" instead of rebuilding each time: torch.tensor(...) kwargs parsing
     # and factory dispatch take ~70% of this op (measured 7.6us -> 2.4us, 3.2x);

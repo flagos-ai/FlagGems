@@ -44,6 +44,41 @@ def _device_index(device) -> int:
     return torch_device_fn.current_device()
 
 
+def _ascend_missing_flash_kernel(op):
+    return flag_gems.vendor_name == "ascend" and not (
+        torch._C._dispatch_has_kernel_for_dispatch_key(f"aten::_{op}", "PrivateUse1")
+    )
+
+
+@pytest.fixture
+def flash_backward_baseline(monkeypatch):
+    if flag_gems.vendor_name == "enflame":
+        monkeypatch.setattr(base.Config, "skip_native", True)
+        monkeypatch.setattr(
+            base.Config,
+            "native_baseline_skip_reason",
+            "torch_gcu has no PrivateUse1 kernel for "
+            "aten::_flash_attention_backward, so only the Triton candidate "
+            "is benchmarked",
+        )
+        return
+    for op in ("flash_attention_forward", "flash_attention_backward"):
+        if _ascend_missing_flash_kernel(op):
+            monkeypatch.setattr(base.Config, "skip_native", True)
+            monkeypatch.setattr(
+                base.Config,
+                "native_baseline_skip_reason",
+                f"No Ascend kernel for aten::_{op}",
+            )
+            break
+
+
+def _flash_backward_saved_forward(*args, **kwargs):
+    if _ascend_missing_flash_kernel("flash_attention_forward"):
+        return flag_gems.flash_attention_forward(*args, **kwargs)
+    return torch.ops.aten._flash_attention_forward.default(*args, **kwargs)
+
+
 def flash_attn_forward_native(
     Q,
     K,
@@ -97,7 +132,13 @@ def sdp_flash_attn_forward_native(
 
     scale = softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(D))
 
-    output, lse, rng_state, _, _ = torch.ops.aten._flash_attention_forward(
+    # GCU aten _flash_attention_forward returns rng_state=None, so use the
+    # FlagGems forward to build the saved backward state on enflame.
+    if flag_gems.vendor_name == "enflame":
+        forward = flag_gems.flash_attention_forward
+    else:
+        forward = torch.ops.aten._flash_attention_forward
+    output, lse, rng_state, _, _ = forward(
         Q_fa,
         K_fa,
         V_fa,
@@ -360,12 +401,8 @@ def flash_attention_backward_input_fn(config, dtype, device):
     if flag_gems.vendor_name == "mthreads":
         Q, K, V, dOut = (t.transpose(1, 2).contiguous() for t in (Q, K, V, dOut))
 
-    out, lse, rng_state, unused = flash_attn_forward_native(
-        Q,
-        K,
-        V,
-        is_causal=is_causal,
-        softmax_scale=scale,
+    out, lse, rng_state, unused, _ = _flash_backward_saved_forward(
+        Q, K, V, None, None, q_seq_len, kv_seq_len, 0.0, is_causal, False, scale=scale
     )
     yield (
         dOut,
@@ -422,14 +459,7 @@ def _flash_attn_bwd_gems(
     )
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="CANN 8.5/9.1.1 torch_npu has no native ATen flash backward baseline",
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
+@pytest.mark.usefixtures("flash_backward_baseline")
 @pytest.mark.flash_attention_backward
 @pytest.mark.parametrize("causal", (False, True), ids=("noncausal", "causal"))
 @pytest.mark.parametrize("head_size", _SAFE_HEAD_SIZES, ids=lambda dim: f"d{dim}")
@@ -509,7 +539,7 @@ def flash_attention_backward_native_family_input_fn(config, dtype, device):
         kwargs["window_size_left"] = left
     if right is not None:
         kwargs["window_size_right"] = right
-    out, lse, rng_state, unused, _ = torch.ops.aten._flash_attention_forward.default(
+    out, lse, rng_state, unused, _ = _flash_backward_saved_forward(
         Q,
         K,
         V,
@@ -560,14 +590,7 @@ def _flash_family_param(family, index, case):
 
 
 @pytest.mark.flash_attention_backward
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="CANN 8.5/9.1.1 torch_npu has no native ATen flash backward baseline",
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
+@pytest.mark.usefixtures("flash_backward_baseline")
 @pytest.mark.parametrize(
     "family,case_index",
     [
@@ -577,6 +600,8 @@ def _flash_family_param(family, index, case):
     ],
 )
 def test_perf_flash_attention_backward_native_families(family, case_index):
+    if flag_gems.vendor_name == "ascend" and family.endswith("dropout"):
+        pytest.skip("Ascend flash backward has no saved dropout RNG mapping")
     if (
         flag_gems.vendor_name == "hygon"
         and "dtk2604" in version("torch")
@@ -716,7 +741,8 @@ def _sdp_flash_attn_bwd_aten(
     scale=None,
 ):
     inputs = (dOut_bshd, Q_bshd, K_bshd, V_bshd, out_bshd)
-    if _NATIVE_SDPA_BHSD:
+    if _NATIVE_SDPA_BHSD or flag_gems.vendor_name == "enflame":
+        # GCU aten SDPA flash backward expects the canonical BHSD layout.
         inputs = tuple(tensor.transpose(1, 2) for tensor in inputs)
     return torch.ops.aten._scaled_dot_product_flash_attention_backward(
         *inputs,
@@ -770,10 +796,6 @@ def _sdp_flash_attn_bwd_gems(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.scaled_dot_product_flash_attention_backward
 @pytest.mark.parametrize("is_causal", [False, True])
 def test_perf_scaled_dot_product_flash_attention_backward(is_causal):
@@ -1399,10 +1421,6 @@ def _sdp_eff_attn_bwd_gems(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.scaled_dot_product_efficient_attention_backward
 def test_perf_scaled_dot_product_efficient_attention_backward():
     bench = SdpEfficientAttentionBackwardBenchmark(

@@ -35,10 +35,14 @@ and no host-to-device copy is needed.  Everything else falls back to one launch
 per collapsed stride foreach_log10_.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
+
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- #
@@ -679,6 +683,7 @@ def _flush_batch(batch):
 # entry point
 # --------------------------------------------------------------------------- #
 def foreach_log10_(self=None, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_LOG10_")
     tensors = self
     if tensors is None:
         tensors = args[0] if args else kwargs.get("self")

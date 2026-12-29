@@ -614,9 +614,18 @@ def run(self, A, upper):
     out = torch.empty(bshape + (N, K), dtype=self.dtype, device=self.device)
 
     def _bs(t, tb, pad_len):
-        tst = t.stride()
-        tbst = tst[: len(tb)] if tb else ()
-        return (0,) * pad_len + tuple(tbst)
+        # A batch dimension of size 1 is broadcast across the output batch:
+        # its effective stride must be 0, otherwise every batch index reads
+        # the tensor's own stride (out-of-bounds / garbage) instead of
+        # repeating the single slice.
+        if tb:
+            tbst = tuple(
+                0 if sz == 1 else st
+                for sz, st in zip(t.shape[:-2], t.stride()[: len(tb)])
+            )
+        else:
+            tbst = ()
+        return (0,) * pad_len + tbst
 
     pad = len(bshape) - len(self_batch)
     SB = _bs(self_v, self_batch, pad)
@@ -1014,6 +1023,3 @@ def _install_fp64_mm_compat():
     torch.linalg.cholesky = _wrap_linalg_cholesky
     torch.cholesky = _wrap_cholesky
     torch._kg_fp64_mm_installed = True
-
-
-_install_fp64_mm_compat()

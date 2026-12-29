@@ -95,7 +95,11 @@ def test_dgeglu(shape, dtype):
         tuple(grad_output_shape), dtype=dtype, device=flag_gems.device
     )
 
-    if flag_gems.vendor_name == "kunlunxin":
+    if flag_gems.vendor_name == "enflame":
+        # GCU has no fp64: torch silently promotes Double to Float on the
+        # device, so the fp64 reference must be built on CPU to stay exact.
+        ref_out = _reference_dgeglu(grad_output.cpu(), input_tensor.cpu())
+    elif flag_gems.vendor_name == "kunlunxin":
         ref_out = _reference_dgeglu(
             utils.to_reference(grad_output, True),
             utils.to_reference(input_tensor, True),

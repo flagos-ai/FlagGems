@@ -27,6 +27,13 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _reference_on_cpu(tensors):
+    """Kunlunxin's native nll_loss kernels reject zero-length inputs on device."""
+    return flag_gems.vendor_name == "kunlunxin" and any(
+        isinstance(x, torch.Tensor) and x.numel() == 0 for x in tensors
+    )
+
+
 @dataclass
 class Case:
     args: tuple
@@ -110,7 +117,12 @@ def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
     reduction = 1 if benchmark else variant % 3
     forward = "nll_loss2d_forward" if "2d" in op else "nll_loss_forward"
     args = (value, target, weight, reduction, -100)
-    out, total = getattr(torch.ops.aten, forward)(*args)
+    if _reference_on_cpu(args):
+        cpu_args = tuple(x.cpu() if isinstance(x, torch.Tensor) else x for x in args)
+        out, total = getattr(torch.ops.aten, forward)(*cpu_args)
+        total = total.to(device)
+    else:
+        out, total = getattr(torch.ops.aten, forward)(*args)
     grad = tensor(tuple(out.shape))
     args = (grad, value, target, weight, reduction, -100, total)
     return case(args, getattr(torch.ops.aten, name), grad_inputs=())
@@ -220,6 +232,8 @@ def assert_tree(actual, expected, reduce_dim=1):
 
 def reference_inputs(op, case, differentiable):
     refs = clone_inputs(case, differentiable, reference=True)
+    if _reference_on_cpu(refs):
+        refs = tuple(x.cpu() if isinstance(x, torch.Tensor) else x for x in refs)
     return refs
 
 
@@ -353,6 +367,16 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("nll_loss_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if flag_gems.vendor_name == "enflame" and variant == 2:
+        pytest.skip(
+            "enflame GCU: native aten nll_loss_forward SIP-asserts "
+            "(nllloss_general.tops: invalid target) on all-ignore targets"
+        )
+    if flag_gems.vendor_name == "enflame" and shape[0] == 0:
+        pytest.skip(
+            "enflame GCU: native aten nll_loss_forward/backward aborts "
+            "(fatal SIP assert) on an empty (N==0) batch"
+        )
     check_case("nll_loss_backward", dtype, shape, strided, variant)
 
 
@@ -376,6 +400,9 @@ def test_saved_hooks_and_fresh_data(hooks):
 
 @pytest.mark.nllloss
 @pytest.mark.nll_loss_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend", reason="This test inspects the CUDA stream"
+)
 def test_nondefault_stream():
     check_stream("nll_loss_backward")
 

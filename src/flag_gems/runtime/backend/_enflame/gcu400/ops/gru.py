@@ -1240,7 +1240,7 @@ def gru(
     bidirectional=False,
     batch_first=False,
 ):
-    logger.debug("GEMS_ENFLAME GRU")
+    logger.debug("GEMS_ENFLAME_GCU400 GRU")
     _validate_args(input, hx, params, has_biases, num_layers, dropout, bidirectional)
 
     if batch_first:
@@ -1297,7 +1297,7 @@ def gru_data(
     train=False,
     bidirectional=False,
 ):
-    logger.debug("GEMS_ENFLAME GRU_DATA")
+    logger.debug("GEMS_ENFLAME_GCU400 GRU_DATA")
     if data.dim() != 2:
         raise RuntimeError("gru.data: packed data must have 2 dimensions")
     if batch_sizes.dim() != 1:
@@ -1471,6 +1471,9 @@ def _gru_ref_guard(call):
             )
 
     guarded._flaggems_gcu_gru_ref_guard = True
+    tags = getattr(call, "tags", None)
+    if tags is not None:
+        guarded.tags = tags
     return guarded
 
 
