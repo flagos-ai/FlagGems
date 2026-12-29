@@ -73,6 +73,7 @@ from flag_gems.ops._ctc_loss import _ctc_loss, _ctc_loss_out
 from flag_gems.ops._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from flag_gems.ops._cummax_helper import _cummax_helper
 from flag_gems.ops._cummin_helper import _cummin_helper
+from flag_gems.ops._cummin_helper import _cummin_helper as cummin_helper
 from flag_gems.ops._dimI import _dimI
 from flag_gems.ops._dirichlet_grad import _dirichlet_grad
 from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
@@ -422,8 +423,9 @@ from flag_gems.ops._sobol_engine_initialize_state_ import (
 from flag_gems.ops._sobol_engine_scramble_ import _sobol_engine_scramble_
 from flag_gems.ops._sparse_addmm import _sparse_addmm, _sparse_addmm_out
 from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
+from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax
+from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax as sparse_log_softmax
 from flag_gems.ops._sparse_log_softmax import (
-    _sparse_log_softmax,
     _sparse_log_softmax_int,
     _sparse_log_softmax_out,
     sparse_log_softmax_backward,
@@ -2793,6 +2795,7 @@ __all__ = [
     "cummax",
     "cummaxmin_backward",
     "cummin",
+    "cummin_helper",
     "cumprod",
     "cumprod_",
     "cumprod_backward",
@@ -3753,6 +3756,7 @@ __all__ = [
     "sparse_csr_tensor",
     "sparse_csr_tensor_unsafe",
     "sparse_dim",
+    "sparse_log_softmax",
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
