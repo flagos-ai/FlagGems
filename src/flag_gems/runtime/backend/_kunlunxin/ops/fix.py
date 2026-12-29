@@ -94,13 +94,20 @@ def _pick_block(n_elements: int, dtype: torch.dtype):
 
 
 def _launch_fix_kernel(x: torch.Tensor, out: torch.Tensor):
-    # The kernel indexes both tensors linearly, so they must be contiguous;
-    # matching shapes/devices are guaranteed by the XPU dispatch and by the
-    # callers (which allocate `out` with empty_like).
-    if not (x.is_contiguous() and out.is_contiguous()):
-        raise RuntimeError("fix only supports contiguous tensors")
+    assert (
+        x.numel() == out.numel()
+    ), "Input and output must have the same number of elements"
 
     n_elements = x.numel()
+    if n_elements == 0:
+        return
+
+    # The kernel indexes both tensors linearly.  Keep the contiguous fast
+    # path allocation-free; sliced or transposed operands are materialized
+    # first (and a non-contiguous `out` is written back through its layout).
+    x_contig = x if x.is_contiguous() else x.contiguous()
+    out_contig = out if out.is_contiguous() else out.contiguous()
+
     block_size, num_warps = _pick_block(n_elements, x.dtype)
     # Constant-tuple grid: a lambda grid object is part of the xpubin compile
     # cache key and forces a full recompile on every launch.
@@ -111,12 +118,25 @@ def _launch_fix_kernel(x: torch.Tensor, out: torch.Tensor):
     # For non-floating types, it's effectively a no-op (copy).
     if x.is_floating_point():
         _fix_trunc_kernel[grid](
-            x, out, n_elements, BLOCK_SIZE=block_size, EVEN=even, num_warps=num_warps
+            x_contig,
+            out_contig,
+            n_elements,
+            BLOCK_SIZE=block_size,
+            EVEN=even,
+            num_warps=num_warps,
         )
     else:
         _copy_kernel[grid](
-            x, out, n_elements, BLOCK_SIZE=block_size, EVEN=even, num_warps=num_warps
+            x_contig,
+            out_contig,
+            n_elements,
+            BLOCK_SIZE=block_size,
+            EVEN=even,
+            num_warps=num_warps,
         )
+
+    if out_contig is not out:
+        out.copy_(out_contig)
 
 
 def fix(self: torch.Tensor):
@@ -129,11 +149,11 @@ def fix(self: torch.Tensor):
     if self.is_complex():
         # Complex: fix/trunc each component separately.  ATen has no complex
         # fix (torch.fix on a complex tensor raises NotImplementedError), so
-        # view the buffer as a flat real tensor and reuse the float kernel.
+        # view the buffer as a real tensor and reuse the float kernel.  The
+        # real view keeps the (..., 2) layout so a strided complex tensor is
+        # handled by the kernel's own contiguous/write-back path.
         out = torch.empty_like(self)
-        _launch_fix_kernel(
-            torch.view_as_real(self).view(-1), torch.view_as_real(out).view(-1)
-        )
+        _launch_fix_kernel(torch.view_as_real(self), torch.view_as_real(out))
         return out
 
     out = torch.empty_like(self)
@@ -148,9 +168,7 @@ def fix_out(self: torch.Tensor, out: torch.Tensor):
     """
     if self.is_complex():
         # Same real-view handling as fix(); write through the caller's 'out'.
-        _launch_fix_kernel(
-            torch.view_as_real(self).view(-1), torch.view_as_real(out).view(-1)
-        )
+        _launch_fix_kernel(torch.view_as_real(self), torch.view_as_real(out))
         return out
 
     _launch_fix_kernel(self, out)
