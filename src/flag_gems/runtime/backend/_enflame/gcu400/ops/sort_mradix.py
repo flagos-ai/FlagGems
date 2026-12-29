@@ -665,7 +665,7 @@ if HAS_TLE_RAW:
         span = -(-span // vec_elems) * vec_elems
         return n_align, triton.next_power_of_2(n_align), span
 
-    @triton.jit(do_not_specialize=["N", "N_ALIGN", "n_seg"])
+    @triton.jit(do_not_specialize=["N", "N_ALIGN", "n_seg", "DESC"])
     def _sort_l2_radix(
         in_ptr,
         out_val_ptr,
@@ -673,7 +673,7 @@ if HAS_TLE_RAW:
         N,
         N_ALIGN,
         n_seg,
-        DESC: tl.constexpr,
+        DESC,
         BLOCK_N: tl.constexpr,  # power-of-two buffer extent, >= N_ALIGN
         SPAN: tl.constexpr,  # lanes per SIP slice, a multiple of 128
         LPS: tl.constexpr,  # key vectors per SIP in count/scatter (see _l2_lps)
@@ -701,6 +701,7 @@ if HAS_TLE_RAW:
         """
         KEY_DTYPE: tl.constexpr = tl.uint32
         IDX_DTYPE: tl.constexpr = tl.int32
+        desc_mask = DESC.to(tl.uint32) * tl.full((1,), 0xFFFFFFFF, tl.uint32)
         SIPS: tl.constexpr = L2_SIPS_CONST
         # The cluster histogram mailbox: one whole 512 B vector per SIP, so a SIP's
         # 32 counts (`1 << RADIX_BITS` of them) sit at `sip * VEC_LEN` and the
@@ -801,8 +802,7 @@ if HAS_TLE_RAW:
                 skey = _to_key(tl.load(in_ptr + base + head + slane), CANON_FLOAT).to(
                     KEY_DTYPE
                 )
-                if DESC:
-                    skey = skey ^ tl.full((1,), 0xFFFFFFFF, KEY_DTYPE)
+                skey = skey ^ desc_mask
                 tl.store(tle.gpu.local_ptr(vbuf.slot(0), (head + slane,)), skey)
             for t in range(nt_full, S1_NT):
                 slane = t * S1_TILE + tl.arange(0, S1_TILE)
@@ -810,8 +810,7 @@ if HAS_TLE_RAW:
                 swrite = slane < nwrite
                 sraw = tl.load(in_ptr + base + head + slane, mask=svalid, other=0)
                 skey = _to_key(sraw, CANON_FLOAT).to(KEY_DTYPE)
-                if DESC:
-                    skey = skey ^ tl.full((1,), 0xFFFFFFFF, KEY_DTYPE)
+                skey = skey ^ desc_mask
                 skey = tl.where(svalid, skey, tl.full((1,), 0xFFFFFFFF, KEY_DTYPE))
                 tl.store(
                     tle.gpu.local_ptr(vbuf.slot(0), (head + slane,)), skey, mask=swrite
@@ -938,9 +937,7 @@ if HAS_TLE_RAW:
                 slane = t * S1_TILE + tl.arange(0, S1_TILE)
                 if EXPORT_VALUE:
                     okey = tl.load(tle.gpu.local_ptr(vbuf.slot(cur), (head + slane,)))
-                    ukey = okey
-                    if DESC:
-                        ukey = ukey ^ tl.full((1,), 0xFFFFFFFF, KEY_DTYPE)
+                    ukey = okey ^ desc_mask
                     tl.store(
                         out_val_ptr + base + head + slane,
                         _from_key(ukey.to(_kty), x_ty),
@@ -956,9 +953,7 @@ if HAS_TLE_RAW:
                         mask=svalid,
                         other=0,
                     )
-                    ukey = okey
-                    if DESC:
-                        ukey = ukey ^ tl.full((1,), 0xFFFFFFFF, KEY_DTYPE)
+                    ukey = okey ^ desc_mask
                     oval = _from_key(ukey.to(_kty), x_ty)
                     tl.store(out_val_ptr + base + head + slane, oval, mask=svalid)
                 oidx = tl.load(
@@ -973,7 +968,7 @@ if HAS_TLE_RAW:
     # The five-step kernel
     # ---------------------------------------------------------------------------
 
-    @triton.jit(do_not_specialize=["N", "N_ALIGN", "n_seg"])
+    @triton.jit(do_not_specialize=["N", "N_ALIGN", "n_seg", "DESC"])
     def _sort_l1_radix(
         in_ptr,
         out_val_ptr,
@@ -982,9 +977,8 @@ if HAS_TLE_RAW:
         N_ALIGN,
         n_seg,
         BLOCK_N: tl.constexpr,  # padded row width, >= N and >= VLEN
-        DESC: tl.constexpr,
+        DESC,
         EXPORT_VALUE: tl.constexpr,
-        PAD_VALUE: tl.constexpr,
         TRIM: tl.constexpr,  # the pad covers whole 128-lane rows (see S2a)
         RADIX_BITS: tl.constexpr,
         NW: tl.constexpr,  # == the launch num_warps; sizes the prefix copy
@@ -1014,6 +1008,7 @@ if HAS_TLE_RAW:
         NPASS: tl.constexpr = (nbits + RADIX_BITS - 1) // RADIX_BITS
         kty = tl.dtype(f"uint{nbits}")
         full: tl.constexpr = (1 << nbits) - 1  # type: ignore[assignment, operator]
+        desc_mask = DESC.to(tl.uint32) * tl.full((1,), full, tl.uint32)
 
         tl.static_assert(BLOCK_N % VLEN == 0)
 
@@ -1041,10 +1036,9 @@ if HAS_TLE_RAW:
             # cvtToUint).  The padded tail is pinned to the all-ones key: it is
             # never a visible element, sorts behind every real element, and its bin
             # base therefore always sits above the real lanes.
-            raw = tl.load(in_ptr + base + lane, mask=valid, other=PAD_VALUE)
+            raw = tl.load(in_ptr + base + lane, mask=valid, other=0)
             skey = _to_key(raw, CANON_FLOAT).to(KEY_DTYPE)
-            if DESC:
-                skey = skey ^ tl.full((1,), full, KEY_DTYPE)
+            skey = skey ^ desc_mask
             skey = tl.where(valid, skey, tl.full((1,), full, KEY_DTYPE))
 
             tl.store(tle.gpu.local_ptr(vbuf.slot(0), (lane,)), skey)
@@ -1152,8 +1146,7 @@ if HAS_TLE_RAW:
             cur = NPASS % 2
             if EXPORT_VALUE:
                 key = tl.load(tle.gpu.local_ptr(vbuf.slot(cur), (lane,)))
-                if DESC:
-                    key = key ^ tl.full((1,), full, KEY_DTYPE)
+                key = key ^ desc_mask
                 val = _from_key(key.to(kty), x_ty)
                 tl.store(out_val_ptr + base + lane, val, mask=valid)
 
@@ -1164,7 +1157,7 @@ if HAS_TLE_RAW:
     # Level 1 non-power-of-two rows (physical arenas + tiled S1/S3)
     # ---------------------------------------------------------------------------
 
-    @triton.jit(do_not_specialize=["N", "n_seg"])
+    @triton.jit(do_not_specialize=["N", "n_seg", "DESC"])
     def _sort_l1_nonpow2(
         in_ptr,
         out_val_ptr,
@@ -1172,9 +1165,8 @@ if HAS_TLE_RAW:
         N,
         n_seg,
         NA: tl.constexpr,  # row extent in lanes: ceil(N/128)*128
-        DESC: tl.constexpr,
+        DESC,
         EXPORT_VALUE: tl.constexpr,
-        PAD_VALUE: tl.constexpr,
         RADIX_BITS: tl.constexpr,
         NW: tl.constexpr,
         CANON_FLOAT: tl.constexpr = False,
@@ -1207,6 +1199,7 @@ if HAS_TLE_RAW:
         NPASS: tl.constexpr = (nbits + RADIX_BITS - 1) // RADIX_BITS
         kty = tl.dtype(f"uint{nbits}")
         full: tl.constexpr = (1 << nbits) - 1  # type: ignore[assignment, operator]
+        desc_mask = DESC.to(tl.uint32) * tl.full((1,), full, tl.uint32)
 
         kv = tle.gpu.alloc(
             [NA], dtype=KEY_DTYPE, scope=tle.gpu.smem, nv_mma_shared_layout=False
@@ -1240,10 +1233,9 @@ if HAS_TLE_RAW:
                 o = t * S13 + i13
                 live = o < N
                 inb = o < NA
-                raw = tl.load(in_ptr + base + o, mask=live, other=PAD_VALUE)
+                raw = tl.load(in_ptr + base + o, mask=live, other=0)
                 skey = _to_key(raw, CANON_FLOAT).to(KEY_DTYPE)
-                if DESC:
-                    skey = skey ^ tl.full((1,), full, KEY_DTYPE)
+                skey = skey ^ desc_mask
                 skey = tl.where(live, skey, tl.full((1,), full, KEY_DTYPE))
                 tl.store(tle.gpu.local_ptr(kv, (o,)), skey, mask=inb)
 
@@ -1337,8 +1329,7 @@ if HAS_TLE_RAW:
                 live = o < N
                 if EXPORT_VALUE:
                     key = tl.load(tle.gpu.local_ptr(vfin, (o,)), mask=live, other=0)
-                    if DESC:
-                        key = key ^ tl.full((1,), full, KEY_DTYPE)
+                    key = key ^ desc_mask
                     val = _from_key(key.to(kty), x_ty)
                     tl.store(out_val_ptr + base + o, val, mask=live)
                 idx = tl.load(tle.gpu.local_ptr(ifin, (o,)), mask=live, other=0)
@@ -1530,7 +1521,7 @@ if HAS_TLE_RAW:
                     n,
                     l2_n_align,
                     n_seg,
-                    DESC=descending,
+                    DESC=int(descending),
                     BLOCK_N=l2_block_n,
                     SPAN=l2_span,
                     LPS=_l2_lps(l2_n_align),
@@ -1549,9 +1540,8 @@ if HAS_TLE_RAW:
                 n_align,
                 n_seg,
                 BLOCK_N=block_n,
-                DESC=descending,
+                DESC=int(descending),
                 EXPORT_VALUE=True,
-                PAD_VALUE=pad_value_for(orig_dtype, descending),
                 TRIM=trim,
                 RADIX_BITS=RADIX_BITS,
                 NW=NUM_WARPS,
@@ -1566,9 +1556,8 @@ if HAS_TLE_RAW:
                 n,
                 n_seg,
                 NA=n_align,
-                DESC=descending,
+                DESC=int(descending),
                 EXPORT_VALUE=True,
-                PAD_VALUE=pad_value_for(orig_dtype, descending),
                 RADIX_BITS=RADIX_BITS,
                 NW=NUM_WARPS,
                 num_warps=NUM_WARPS,
