@@ -97,6 +97,7 @@ def _euclidean_dist_backward_dist_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    EXPLICIT_DOT: tl.constexpr,
 ):
     """Padded-mm distance for all batch items in one launch.
     ATen _euclidean_dist concatenates x1_ = [-2*x1 | sq1 | 1] and
@@ -133,7 +134,11 @@ def _euclidean_dist_backward_dist_kernel(
             mask=mask_n[:, None] & mask_d[None, :],
             other=0.0,
         ).to(tl.float32)
-        acc += tl.dot(-2.0 * a, tl.trans(b), input_precision="ieee")
+        if EXPLICIT_DOT:
+            prod = (-2.0 * a[:, None, :]) * b[None, :, :]
+            acc += tl.sum(prod, axis=2)
+        else:
+            acc += tl.dot(-2.0 * a, tl.trans(b), input_precision="ieee")
         acc += tl.sum(a * a, 1)[:, None]
         acc += tl.sum(b * b, 1)[None, :]
     dist = tl.sqrt_rn(tl.maximum(acc, 0.0))
@@ -316,8 +321,10 @@ def euclidean_dist_backward(grad, x1, x2):
         # Always the padded-mm path: native _euclidean_dist uses the mm
         # expansion, so a direct-difference branch diverges numerically
         # (e.g. [[10000, 10000]] vs [[10000, 10001]] is 0 natively, 1 directly).
+        is_npu = x1.device.type == "npu"
+        dist_tile = 16 if is_npu else 32
         _euclidean_dist_backward_dist_kernel[
-            (B, triton.cdiv(N, 32), triton.cdiv(M, 32))
+            (B, triton.cdiv(N, dist_tile), triton.cdiv(M, dist_tile))
         ](
             dist,
             x1_2,
@@ -328,9 +335,10 @@ def euclidean_dist_backward(grad, x1, x2):
             N * D,
             M * D,
             N * M,
-            BM=32,
-            BN=32,
-            BK=32,
+            BM=dist_tile,
+            BN=dist_tile,
+            BK=dist_tile,
+            EXPLICIT_DOT=is_npu,
             num_warps=4,
         )
 
