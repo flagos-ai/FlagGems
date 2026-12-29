@@ -39,6 +39,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _integer_fmod_reference_input(inp):
+    # XDNN has no native int8/uint8 fmod. Keep the exact integer dtype on
+    # CPU for the reference only, including scalar and broadcast operands.
+    if flag_gems.vendor_name == "kunlunxin" and inp.dtype in BYTE_DTYPES:
+        return inp.cpu()
+    return to_reference(inp)
+
+
 def _scalar_fmod_reference(inp, scalar, *, inplace=False):
     ref = to_reference(inp)
     if (
@@ -83,8 +91,8 @@ def test_fmod_tensor_byte(shape, dtype):
     # remainder. Positive divisors keep CPU and CUDA references identical.
     inp1 = randint_in_range(shape, dtype, low=1, high=100).to(flag_gems.device)
     inp2 = randint_in_range(shape, dtype, low=1, high=7).to(flag_gems.device)
-    ref_inp1 = to_reference(inp1)
-    ref_inp2 = to_reference(inp2)
+    ref_inp1 = _integer_fmod_reference_input(inp1)
+    ref_inp2 = _integer_fmod_reference_input(inp2)
 
     ref_out = torch.fmod(ref_inp1, ref_inp2)
     res_out = flag_gems.fmod_tensor(inp1, inp2)
@@ -140,7 +148,7 @@ def test_fmod_scalar_inplace(shape, scalar, dtype):
 def test_fmod_scalar_byte(shape, dtype):
     # fmod with an integral scalar keeps the input dtype.
     inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
-    ref_inp1 = to_reference(inp1)
+    ref_inp1 = _integer_fmod_reference_input(inp1)
 
     ref_out = torch.fmod(ref_inp1, 3)
     res_out = flag_gems.fmod_scalar(inp1, 3)
@@ -154,17 +162,8 @@ def test_fmod_scalar_byte(shape, dtype):
 @pytest.mark.parametrize("dtype", BYTE_DTYPES)
 def test_fmod_scalar_inplace_byte(shape, dtype):
     inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
-    ref_inp1 = to_reference(inp1.clone())
-
-    if flag_gems.vendor_name == "kunlunxin":
-        # KLX XDNN has no int8/uint8 fmod kernel, so the native in-place
-        # reference is unavailable on device (XDNN_UNIMPLEMENTED). Compute the
-        # same-interface reference on CPU; the candidate still runs on device
-        # and every assertion below is unchanged.
-        ref_inp1 = ref_inp1.cpu()
-        torch.fmod(ref_inp1, 3, out=ref_inp1)
-    else:
-        torch.fmod(ref_inp1, 3, out=ref_inp1)
+    ref_inp1 = _integer_fmod_reference_input(inp1.clone())
+    torch.fmod(ref_inp1, 3, out=ref_inp1)
     res_out = flag_gems.fmod_scalar_(inp1, 3)
 
     assert res_out.dtype == ref_inp1.dtype
@@ -488,8 +487,8 @@ def test_fmod_tensor_int_range(shape, dtype, value_range):
     _, low, high = value_range
     inp = utils.make_range_input(shape, dtype, value_range)
     other = utils.randint_in_range(shape, dtype, low=1, high=7).to(flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
-    ref_other = utils.to_reference(other)
+    ref_inp = _integer_fmod_reference_input(inp.clone())
+    ref_other = _integer_fmod_reference_input(other)
 
     ref_out = torch.fmod(ref_inp, ref_other)
     res_out = flag_gems.fmod_tensor(inp, other)
@@ -544,8 +543,8 @@ def test_fmod_tensor_int_broadcast(dtype):
     inp = utils.randint_in_range(shape_a, dtype).to(flag_gems.device)
     other = utils.randint_in_range((60,), dtype, low=1, high=7).to(flag_gems.device)
     other = other.expand(shape_a)
-    ref_inp = utils.to_reference(inp.clone())
-    ref_other = utils.to_reference(other)
+    ref_inp = _integer_fmod_reference_input(inp.clone())
+    ref_other = _integer_fmod_reference_input(other)
 
     ref_out = torch.fmod(ref_inp, ref_other)
     res_out = flag_gems.fmod_tensor(inp, other)
