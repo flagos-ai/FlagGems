@@ -514,3 +514,13 @@ def test_repeat_interleave_wide_slices(n, dtype):
             assert result.shape == expected.shape and result.is_contiguous()
             utils.gems_assert_equal(result.cpu(), expected)
             utils.gems_assert_equal(device_counts.cpu(), counts[:, 1])
+
+
+@pytest.mark.repeat_interleave_tensor
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_short_strided_repeats_without_output_size(dtype):
+    host = torch.tensor([0, 91, 3, 92, 0, 93, 2, 94], dtype=dtype)
+    counts = host.to(flag_gems.device)[::2]
+    expected = torch.repeat_interleave(host[::2])
+    actual = flag_gems.repeat_interleave_tensor(counts)
+    utils.gems_assert_equal(actual.cpu(), expected)

@@ -361,11 +361,9 @@ def _prefix(repeats, output_size):
     repeats = _checked_counts(repeats, output_size)
     kunlun = device.vendor_name == "kunlunxin"
     gcu300 = device.name == "gcu" and not device.support_int64
-    if not (kunlun or gcu300) and 0 < repeats.numel() <= 256:
-        # The Ascend short scan cannot lower a fused int32 load, cast
-        # and int64 cumsum. Materialize the same wide terms before launch.
-        if device.name == "npu" and repeats.dtype == torch.int32:
-            repeats = contiguous_cast(repeats, dtype=torch.int64)
+    # On Ascend the fused int64 scan can fault for short repeats. Use
+    # the existing dense scan and separate validation kernels below.
+    if not (kunlun or gcu300 or device.name == "npu") and 0 < repeats.numel() <= 256:
         prefix = torch.empty(repeats.numel(), device=repeats.device, dtype=torch.int64)
         total = -1 if output_size is None else output_size
         with torch_device_fn.device(repeats.device):
