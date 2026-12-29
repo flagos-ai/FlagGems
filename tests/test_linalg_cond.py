@@ -244,3 +244,34 @@ def test_linalg_cond_edge_cases(caplog):
                 )
     if flag_gems.vendor_name == "ascend":
         assert "GEMS_ASCEND LINALG_COND" in caplog.text
+
+
+@pytest.mark.linalg_cond
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="regression for NVIDIA issue #13042"
+)
+def test_linalg_cond_scale_invariant_svd():
+    """SVD condition numbers must stay invariant under extreme matrix scaling."""
+    device = flag_gems.device
+    eye = torch.eye(4, dtype=torch.float32, device=device)
+    ones = torch.ones((), dtype=torch.float32, device=device)
+    for scale in (1e20, 1e-22):
+        for p in (None, 2, -2):
+            res = flag_gems.linalg_cond(eye * scale, p=p)
+            torch.testing.assert_close(res, ones, rtol=1e-5, atol=0.0)
+
+    torch.manual_seed(940101)
+    q1, _ = torch.linalg.qr(torch.randn(8, 8, dtype=torch.float64))
+    q2, _ = torch.linalg.qr(torch.randn(8, 8, dtype=torch.float64))
+    s = torch.tensor([1.0, 0.5, 0.2, 0.1, 0.05, 0.01, 1e-3, 1e-5], dtype=torch.float64)
+    rotated = (q1 @ torch.diag(s) @ q2.T).to(torch.float32).to(device).contiguous()
+    ref = torch.linalg.cond(rotated.double()).float()
+    res = flag_gems.linalg_cond(rotated)
+    torch.testing.assert_close(res, ref, rtol=1e-2, atol=0.0)
+
+    diag = torch.diag(
+        torch.tensor([2.0**54, 2.0**-54], dtype=torch.float32, device=device)
+    )
+    ref = torch.linalg.cond(diag.cpu().double()).float().to(device)
+    res = flag_gems.linalg_cond(diag)
+    torch.testing.assert_close(res, ref, rtol=1e-5, atol=0.0)
