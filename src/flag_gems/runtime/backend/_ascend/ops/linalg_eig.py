@@ -47,7 +47,9 @@ correctly:
 
 Matrices up to ``_MAX_N`` (float32, real) are supported; larger sizes raise
 ``NotImplementedError`` because the statically unrolled kernels scale with the
-tile size.
+tile size.  Only the forward pass is implemented: the generic
+``linalg_eig_backward`` kernel does not compile on the Ascend backend, so an
+input that requires gradients raises ``NotImplementedError``.
 """
 
 import logging
@@ -414,9 +416,14 @@ def _eigvec_kernel(H, Q, LR, LI, BLK, VR, VI, N, BLOCK: tl.constexpr):
 def linalg_eig(A):
     logger.debug("GEMS_ASCEND LINALG_EIG")
 
-    # First-order autograd entry (same contract as the generic implementation).
+    # Autograd is not supported on Ascend: the generic linalg_eig_backward
+    # kernel fails to compile on the Ascend backend (BiShengHIR pipeline), so
+    # reject training inputs explicitly instead of failing inside backward.
     if torch.is_grad_enabled() and A.requires_grad and A.is_floating_point():
-        return _EigBackward.apply(A)
+        raise NotImplementedError(
+            "FlagGems linalg_eig backward is not supported on Ascend; "
+            "call linalg_eig under torch.no_grad() or with a detached input"
+        )
 
     if A.dim() < 2 or A.shape[-1] != A.shape[-2]:
         raise ValueError("linalg.eig expects batches of square matrices")
@@ -476,25 +483,3 @@ def linalg_eig(A):
         torch.cat([vr.unsqueeze(-1), vi.unsqueeze(-1)], dim=-1)
     ).reshape(*batch_shape, n, n)
     return eigvals, eigvecs
-
-
-class _EigBackward(torch.autograd.Function):
-    """Autograd entry mirroring the generic first-order eig backward."""
-
-    @staticmethod
-    def forward(ctx, A):
-        eigenvalues, eigenvectors = linalg_eig(A)
-        ctx.save_for_backward(eigenvalues, eigenvectors)
-        ctx.set_materialize_grads(False)
-        return eigenvalues, eigenvectors
-
-    @staticmethod
-    def backward(ctx, grad_w, grad_v):
-        from flag_gems.ops.linalg_eig import linalg_eig_backward
-
-        w, v = ctx.saved_tensors
-        if grad_v is not None and grad_v.numel() == 0:
-            grad_v = None
-        if grad_w is None and grad_v is None:
-            return None
-        return linalg_eig_backward(grad_w, grad_v, w, v)

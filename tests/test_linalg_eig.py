@@ -139,3 +139,25 @@ def test_linalg_eig_batched(batch, n, dtype):
         a_c, res_v, res_w = a_c.cpu(), res_v.cpu(), res_w.cpu()
     recon = a_c @ res_v - res_v @ torch.diag_embed(res_w)
     assert torch.linalg.norm(recon).item() < 1e-2 * (batch * n) ** 0.5
+
+
+@pytest.mark.linalg_eig
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-only backward limitation",
+)
+@pytest.mark.parametrize("shape", [(2, 2), (5, 5)])
+def test_linalg_eig_requires_grad_unsupported_on_ascend(shape):
+    """Only the forward pass is supported on Ascend.
+
+    The generic ``linalg_eig_backward`` kernel does not compile on the Ascend
+    backend, so the vendor override rejects ``requires_grad`` inputs up front
+    instead of failing inside backward.  A detached/no_grad call still runs.
+    """
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    inp.requires_grad_(True)
+    with pytest.raises(NotImplementedError, match="linalg_eig backward"):
+        flag_gems.linalg_eig(inp)
+    with torch.no_grad():
+        res_w, res_v = flag_gems.linalg_eig(inp)
+    assert res_w.shape == shape[:-1] and res_v.shape == shape
