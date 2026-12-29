@@ -73,6 +73,7 @@ from flag_gems.ops._ctc_loss import _ctc_loss, _ctc_loss_out
 from flag_gems.ops._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from flag_gems.ops._cummax_helper import _cummax_helper
 from flag_gems.ops._cummin_helper import _cummin_helper
+from flag_gems.ops._cummin_helper import _cummin_helper as cummin_helper
 from flag_gems.ops._dimI import _dimI
 from flag_gems.ops._dirichlet_grad import _dirichlet_grad
 from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
@@ -95,6 +96,9 @@ from flag_gems.ops._fake_quantize_learnable_per_channel_affine_backward import (
 )
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
     _fake_quantize_learnable_per_tensor_affine,
+)
+from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
+    _fake_quantize_learnable_per_tensor_affine as fake_quantize_learnable_per_tensor_affine,
 )
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
     _fake_quantize_learnable_per_tensor_affine_backward,
@@ -419,8 +423,9 @@ from flag_gems.ops._sobol_engine_initialize_state_ import (
 from flag_gems.ops._sobol_engine_scramble_ import _sobol_engine_scramble_
 from flag_gems.ops._sparse_addmm import _sparse_addmm, _sparse_addmm_out
 from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
+from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax
+from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax as sparse_log_softmax
 from flag_gems.ops._sparse_log_softmax import (
-    _sparse_log_softmax,
     _sparse_log_softmax_int,
     _sparse_log_softmax_out,
     sparse_log_softmax_backward,
@@ -588,7 +593,13 @@ from flag_gems.ops.add import add, add_, add_backward
 from flag_gems.ops.addbmm import addbmm, addbmm_, addbmm_backward
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_backward, addcdiv_out
 from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
-from flag_gems.ops.addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
+from flag_gems.ops.addmm import (
+    addmm,
+    addmm_backward,
+    addmm_dtype,
+    addmm_dtype_out,
+    addmm_out,
+)
 from flag_gems.ops.addmm_ import addmm_
 from flag_gems.ops.addmv import addmv, addmv_backward, addmv_out
 from flag_gems.ops.addmv_ import addmv_
@@ -1615,7 +1626,7 @@ from flag_gems.ops.rnn_relu_cell import rnn_relu_cell
 from flag_gems.ops.rnn_tanh import rnn_tanh, rnn_tanh_data
 from flag_gems.ops.rnn_tanh_cell import rnn_tanh_cell
 from flag_gems.ops.roll import roll, roll_backward
-from flag_gems.ops.rot90 import rot90
+from flag_gems.ops.rot90 import rot90, rot90_backward
 from flag_gems.ops.round import round, round_, round_backward, round_out
 from flag_gems.ops.row_indices_copy import row_indices_copy, row_indices_copy_out
 from flag_gems.ops.row_stack import row_stack, row_stack_out
@@ -2500,6 +2511,7 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_backward",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
@@ -2783,6 +2795,7 @@ __all__ = [
     "cummax",
     "cummaxmin_backward",
     "cummin",
+    "cummin_helper",
     "cumprod",
     "cumprod_",
     "cumprod_backward",
@@ -2874,6 +2887,7 @@ __all__ = [
     "exponential_",
     "eye",
     "eye_m",
+    "fake_quantize_learnable_per_tensor_affine",
     "fake_quantize_per_channel_affine",
     "fake_quantize_per_channel_affine_cachemask",
     "fake_quantize_per_channel_affine_cachemask_backward",
@@ -3592,6 +3606,7 @@ __all__ = [
     "roll",
     "roll_backward",
     "rot90",
+    "rot90_backward",
     "round",
     "round_",
     "round_backward",
@@ -3741,6 +3756,7 @@ __all__ = [
     "sparse_csr_tensor",
     "sparse_csr_tensor_unsafe",
     "sparse_dim",
+    "sparse_log_softmax",
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
