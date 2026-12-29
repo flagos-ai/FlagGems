@@ -24,7 +24,9 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.gemm_contract import matrix_contract
 
+from . import mm_tiles
 from .bmm.gemm import use_tuned_path
+from .mv import launch_default_mv
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +246,15 @@ def _launch_mm(a, b, c):
     )
     with torch_device_fn.device(a.device):
         tuned = use_tuned_path(_tuned_mm.fn, a_ptr=a, b_ptr=b, c_ptr=c)
+        if not tuned and mm_tiles.supports_tiles(a, b, c):
+            if N == 1:
+                if launch_default_mv(a, b[:, 0], c[:, 0]):
+                    return c
+            elif M == 1:
+                if launch_default_mv(b.t(), a[0], c[0]):
+                    return c
+            elif mm_tiles.launch_mm(a, b, c):
+                return c
         kernel = _tuned_mm if tuned else mm_kernel
         options = {} if tuned else {**_MM_DEFAULT.all_kwargs(), "num_ldmatrixes": 0}
         kernel[grid](
@@ -265,6 +276,7 @@ def _launch_mm(a, b, c):
     return c
 
 
+@matrix_contract(2, out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_HYGON MM_OUT")
     # handle non-contiguous inputs if necessary
