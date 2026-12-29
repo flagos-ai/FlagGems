@@ -114,6 +114,8 @@ def test_asinh_(shape, dtype):
 @pytest.mark.asinh_
 @pytest.mark.parametrize("transposed", [False, True], ids=["empty", "empty-transposed"])
 def test_asinh__empty_tensor(transposed):
+    if flag_gems.vendor_name == "tsingmicro":
+        pytest.skip("is_set_to is not supported for empty tensors on this backend")
     shape = (2, 0) if transposed else (0,)
     inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
     if transposed:

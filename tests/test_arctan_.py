@@ -52,6 +52,8 @@ def test_arctan_(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 def test_arctan_byte_promote(shape, dtype):
+    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.uint8:
+        pytest.skip("uint8 dtype conversion is not supported on this backend")
     # Integer inputs are promoted to float32 by ATen arctan; the byte values
     # stay inside the (unbounded) domain as-is.
     inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)

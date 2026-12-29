@@ -17,6 +17,11 @@ import logging
 import torch
 import triton
 
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -46,7 +51,48 @@ def add_func_scalar_tensor(x, y, alpha, inplace):
     return x + y * alpha
 
 
+class _AddFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, other, alpha):
+        ctx.self_dtype = input.dtype
+        ctx.other_dtype = other.dtype
+        ctx.alpha = alpha
+        return _add_core(input, other, alpha=alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_self = grad_other = None
+        if ctx.needs_input_grad[0]:
+            grad_self = (
+                grad_output.to(ctx.self_dtype)
+                if grad_output.dtype != ctx.self_dtype
+                else grad_output
+            )
+        if ctx.needs_input_grad[1]:
+            scaled = grad_output * ctx.alpha
+            grad_other = (
+                scaled.to(ctx.other_dtype)
+                if scaled.dtype != ctx.other_dtype
+                else scaled
+            )
+        return grad_self, grad_other, None
+
+
 def add(A, B, *, alpha=1):
+    logger.debug("GEMS_TSINGMICRO_TX81 ADD")
+    validate_alpha(A, B, alpha)
+    A, B = normalize_binary_devices(A, B)
+    if (
+        torch.is_grad_enabled()
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.requires_grad or B.requires_grad)
+    ):
+        return _AddFunction.apply(A, B, alpha)
+    return _add_core(A, B, alpha=alpha)
+
+
+def _add_core(A, B, *, alpha=1):
     logger.debug("GEMS_TSINGMICRO_TX81 ADD")
     A_is_complex = (isinstance(A, torch.Tensor) and A.is_complex()) or isinstance(
         A, complex
@@ -100,6 +146,8 @@ def add(A, B, *, alpha=1):
 
 def add_(A, B, *, alpha=1):
     logger.debug("GEMS_TSINGMICRO_TX81 ADD_")
+    validate_alpha(A, B, alpha, inplace=True)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if B.device != A.device:
             B = B.to(A.device)

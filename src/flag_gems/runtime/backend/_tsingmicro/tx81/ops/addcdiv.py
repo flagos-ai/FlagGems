@@ -31,9 +31,82 @@ def addcdiv_kernel(x, t1, t2, value):
     return x + value * (t1 / t2)
 
 
+def _reduce_to_shape(grad, shape):
+    """Sum-reduce a broadcasted gradient back to the input's shape.
+
+    Accumulate in fp32 and cast back, matching how ATen reduces low-precision
+    gradients; summing directly in bf16 loses too much precision.
+    """
+    if grad.shape == shape:
+        return grad
+    orig_dtype = grad.dtype
+    acc = grad.to(torch.float32)
+    while acc.ndim > len(shape):
+        acc = acc.sum(dim=0)
+    for i, size in enumerate(shape):
+        if size == 1 and acc.shape[i] != 1:
+            acc = acc.sum(dim=i, keepdim=True)
+    return acc.reshape(shape).to(orig_dtype)
+
+
+def _addcdiv_backward(grad_output, tensor1, tensor2, value):
+    """Compute all three addcdiv gradients with plain torch ops.
+
+    The fused upstream backward kernel produces an unreadable output on txda
+    when its inputs are broadcast, so replicate the math directly instead.
+    """
+    compute_dtype = (
+        torch.float64 if grad_output.dtype == torch.float64 else torch.float32
+    )
+    grad = grad_output.to(compute_dtype)
+    t1 = tensor1.to(compute_dtype)
+    t2 = tensor2.to(compute_dtype)
+    # Match ATen's per-step materialization in the tensor dtype.
+    scaled = (value * t1).to(tensor1.dtype).to(compute_dtype)
+    squared = (t2 * t2).to(tensor2.dtype).to(compute_dtype)
+    grad_self = grad_output
+    grad_tensor1 = grad * (value / t2).to(tensor2.dtype).to(compute_dtype)
+    # ATen materializes the quotient in the tensor dtype before multiplying by
+    # the (unrounded) upstream gradient.
+    quotient = (scaled / squared).to(tensor1.dtype)
+    grad_tensor2 = -(grad_output * quotient)
+    return (
+        grad_self,
+        grad_tensor1.to(grad_output.dtype),
+        grad_tensor2.to(grad_output.dtype),
+    )
+
+
+class _AddcdivFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, tensor1, tensor2, value):
+        ctx.save_for_backward(tensor1, tensor2)
+        ctx.value = value
+        ctx.shapes = (inp.shape, tensor1.shape, tensor2.shape)
+        out = torch.empty_like(inp)
+        return addcdiv_kernel(inp, tensor1, tensor2, value, out0=out)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        tensor1, tensor2 = ctx.saved_tensors
+        grad_self, grad_tensor1, grad_tensor2 = _addcdiv_backward(
+            grad_output, tensor1, tensor2, ctx.value
+        )
+        grad_self = _reduce_to_shape(grad_self, ctx.shapes[0])
+        grad_tensor1 = _reduce_to_shape(grad_tensor1, ctx.shapes[1])
+        grad_tensor2 = _reduce_to_shape(grad_tensor2, ctx.shapes[2])
+        return grad_self, grad_tensor1, grad_tensor2, None
+
+
 def addcdiv(inp, tensor1, tensor2, value=1.0):
     """Functional entry; CUDA may dispatch here without hitting ``addcdiv.out``."""
     logger.debug("GEMS_TSINGMICRO_TX81 ADDCDIV")
+    if torch.is_grad_enabled() and (
+        (isinstance(inp, torch.Tensor) and inp.requires_grad)
+        or (isinstance(tensor1, torch.Tensor) and tensor1.requires_grad)
+        or (isinstance(tensor2, torch.Tensor) and tensor2.requires_grad)
+    ):
+        return _AddcdivFunction.apply(inp, tensor1, tensor2, value)
     out = torch.empty_like(inp)
     return addcdiv_kernel(inp, tensor1, tensor2, value, out0=out)
 
