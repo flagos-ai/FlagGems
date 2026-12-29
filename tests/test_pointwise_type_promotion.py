@@ -115,9 +115,6 @@ def test_type_promotion_complex_to_long(shape, float_type):
     gems_assert_equal(res_out1, ref_out1)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "hygon", reason="Issue #2839: RuntimeError"
-)
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("float_dtype", FLOAT_DTYPES)
 def test_type_promotion_bool_to_long(shape, float_dtype):
@@ -140,3 +137,13 @@ def test_type_promotion_bool_to_long(shape, float_dtype):
     logging.debug(ref_out.dtype)
     logging.debug(res_out.dtype)
     gems_assert_close(res_out, ref_out, float_dtype, equal_nan=True)
+
+
+@pytest.mark.pow
+@pytest.mark.pow_tensor_tensor
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon pow regression")
+def test_pow_int64_bool_exponent():
+    base = torch.tensor([-3, 3, 2**53 + 1, 0], device=flag_gems.device)
+    exponent = torch.tensor([True, True, True, False], device=flag_gems.device)
+    actual = flag_gems.pow_tensor_tensor(base, exponent)
+    torch.testing.assert_close(actual, torch.pow(base, exponent), rtol=0, atol=0)
