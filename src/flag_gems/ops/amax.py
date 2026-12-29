@@ -24,6 +24,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.device_info import get_sm_count
 from flag_gems.utils.limits import get_dtype_min
 
 logger = logging.getLogger(__name__)
@@ -238,7 +239,7 @@ def amax_kernel(
     min_value = get_dtype_min(dtype)
 
     # Map the program id to the row of inp it should compute.
-    pid = ext.program_id(0)
+    pid = ext.program_id(0).to(tl.int64)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     inp = inp + rows * N
     out = out + rows
@@ -249,11 +250,64 @@ def amax_kernel(
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
         a = tl.load(inp + cols, mask, other=min_value)
         _all = tl.maximum(_all, a)
     all = tl.max(_all, axis=1)[:, None]
     tl.store(out, all, row_mask)
+
+
+@libentry()
+@triton.jit
+def _amax_split_stage1_kernel(
+    inp,
+    mid,
+    N,
+    chunk_size,
+    num_splits,
+    BLOCK_N: tl.constexpr,
+):
+    dtype = inp.type.element_ty
+    min_value = get_dtype_min(dtype)
+    acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
+
+    row = ext.program_id(0).to(tl.int64)
+    split = ext.program_id(1).to(tl.int64)
+    start = split * chunk_size
+    end = tl.minimum(start + chunk_size, N)
+    row_ptr = inp + row * N
+
+    acc = tl.full([BLOCK_N], value=min_value, dtype=acc_type)
+    offs = tl.arange(0, BLOCK_N)
+    n_elems = (end - start).to(tl.int32)
+    for off in range(0, n_elems, BLOCK_N):
+        cols = start + off + offs
+        mask = cols < end
+        a = tl.load(row_ptr + cols, mask=mask, other=min_value)
+        acc = tl.maximum(acc, a)
+    partial = tl.max(acc, axis=0)
+    tl.store(mid + row * num_splits + split, partial)
+
+
+@libentry()
+@triton.jit
+def _amax_split_stage2_kernel(
+    mid,
+    out,
+    num_splits,
+    BLOCK_SPLITS: tl.constexpr,
+):
+    dtype = mid.type.element_ty
+    min_value = get_dtype_min(dtype)
+    acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
+
+    row = ext.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_SPLITS)
+    mask = offs < num_splits
+    vals = tl.load(mid + row * num_splits + offs, mask=mask, other=min_value).to(
+        acc_type
+    )
+    tl.store(out + row, tl.max(vals, axis=0))
 
 
 def _amax_impl(inp, dim=None, keepdim=False):
@@ -299,9 +353,37 @@ def _amax_impl(inp, dim=None, keepdim=False):
 
         out = torch.empty(shape, dtype=dtype, device=inp.device)
 
-        grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
+        sm_count = get_sm_count()
+        min_chunk = 4096 if M < 2 * sm_count else 32768
+        num_splits = (
+            min(triton.cdiv(4 * sm_count, M), min(256, N // min_chunk))
+            if (M > 0 and N >= 16384)
+            else 1
+        )
         with torch_device_fn.device(inp.device):
-            amax_kernel[grid](inp, out, M, N)
+            if num_splits >= 2:
+                chunk_size = triton.cdiv(N, num_splits)
+                num_splits = triton.cdiv(N, chunk_size)
+                mid = torch.empty((M, num_splits), dtype=dtype, device=inp.device)
+                _amax_split_stage1_kernel[(M, num_splits)](
+                    inp,
+                    mid,
+                    N,
+                    chunk_size,
+                    num_splits,
+                    BLOCK_N=4096,
+                    num_warps=8,
+                )
+                _amax_split_stage2_kernel[(M,)](
+                    mid,
+                    out,
+                    num_splits,
+                    BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+                    num_warps=1 if num_splits <= 32 else 2,
+                )
+            else:
+                grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
+                amax_kernel[grid](inp, out, M, N)
         if not keepdim:
             out = out.squeeze(dim=dim)
         return out
