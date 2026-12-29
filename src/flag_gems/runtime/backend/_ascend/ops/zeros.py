@@ -19,7 +19,6 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device, torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.shape_utils import volume
 
 device_ = device
@@ -43,9 +42,9 @@ def zeros_kernel(
     # Keep the launch within coreDim's limit and the live tile within the UB.
     # Cast before multiplying so tensors larger than INT32_MAX remain valid.
     for block_id in range(
-        ext.program_id(0),
+        tl.program_id(0).to(tl.int64),
         tl.cdiv(tl.cast(n_elements, tl.int64), BLOCK_SIZE),
-        ext.num_programs(0),
+        tl.num_programs(0).to(tl.int64),
     ):
         for sub_block_start_idx in range(0, BLOCK_SIZE, BLOCK_SIZE_SUB):
             index = (
@@ -75,7 +74,9 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     N = volume(size)
     grid_fn = lambda meta: _zeros_grid(N, meta["BLOCK_SIZE"])
     with torch_device_fn.device(device):
-        zeros_kernel[grid_fn](out, N, BLOCK_SIZE=20480, BLOCK_SIZE_SUB=1024)
+        zeros_kernel[grid_fn](
+            out, N, BLOCK_SIZE=20480, BLOCK_SIZE_SUB=1024, SHAPE=(), STRIDES=()
+        )
     return out
 
 
