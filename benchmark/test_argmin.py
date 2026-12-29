@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -24,3 +26,26 @@ def test_argmin():
         op_name="argmin", torch_op=torch.argmin, dtypes=consts.FLOAT_DTYPES
     )
     bench.run()
+
+
+class MetaxArgminBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1, 128000), (8, 128001), (16, 131072), (32, 262144)]
+
+
+@pytest.mark.argmin
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 argmin last-dimension reduction",
+)
+def test_metax_argmin_rows():
+    def inputs(shape, dtype, device):
+        yield torch.randn(shape, dtype=dtype, device=device), -1
+
+    MetaxArgminBenchmark(
+        op_name="argmin",
+        input_fn=inputs,
+        torch_op=torch.argmin,
+        gems_op=flag_gems.argmin,
+        dtypes=[torch.float32, torch.float16, torch.bfloat16],
+    ).run()

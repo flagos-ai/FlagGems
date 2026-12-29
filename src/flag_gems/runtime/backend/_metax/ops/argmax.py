@@ -48,7 +48,7 @@ def _is_c588(device):
 def _ordered_fp32_key(value):
     bits = value.to(tl.uint32, bitcast=True)
     magnitude = bits & 0x7FFFFFFF
-    # torch.argmax considers both zeros equal and returns the first NaN.
+    # Both argmax and argmin consider both zeros equal and return the first NaN.
     bits = tl.where(magnitude == 0, 0, bits)
     ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
     return tl.where(magnitude > 0x7F800000, 0xFFFFFFFF, ordered).to(tl.uint32)
@@ -63,11 +63,14 @@ def _wide_argmax_tiles(
     tiles,
     rows,
     BLOCK: tl.constexpr,
+    MINIMUM: tl.constexpr,
 ):
     tile = tl.program_id(0)
     row = tl.program_id(1)
     col = tile * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(input_ptr + row * width + col, col < width, other=0).to(tl.float32)
+    if MINIMUM:
+        value = -value
     key = tl.where(col < width, _ordered_fp32_key(value), 0)
     largest, first = tl.max(
         key, 0, return_indices=True, return_indices_tie_break_left=True
@@ -97,7 +100,7 @@ def _wide_argmax_finish(
     tl.store(output_ptr + row, index.to(tl.int64))
 
 
-def _wide_argmax(inp, keepdim):
+def _wide_argmax(inp, keepdim, *, minimum=False):
     block = 2048
     width = inp.shape[-1]
     rows = inp.numel() // width
@@ -107,7 +110,7 @@ def _wide_argmax(inp, keepdim):
     out = torch.empty(shape, dtype=torch.int64, device=inp.device)
     with torch_device_fn.device(inp.device):
         _wide_argmax_tiles[(tiles, rows)](
-            inp, scratch, width, tiles, rows, block, num_warps=4
+            inp, scratch, width, tiles, rows, block, minimum, num_warps=4
         )
         _wide_argmax_finish[(rows,)](
             scratch, out, tiles, rows, triton.next_power_of_2(tiles), num_warps=4
