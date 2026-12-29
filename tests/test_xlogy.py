@@ -228,23 +228,25 @@ def _make_xlogy_range_input(shape, dtype, lo, hi):
 
 
 def _xlogy_reference(x, y):
-    """Reference for fp32 tensor-tensor ``xlogy``.
+    """Reference for fp32 ``xlogy`` under device-reference mode.
 
     Kunlunxin device ``torch.xlogy`` uses the approximate XPU log (identical to
-    Triton ``tl.log``), whose relative error reaches ~1.5e-4 near ``y == 1``.
-    The FlagGems kernel computes an accurate log matching the fp64/CPU
-    reference (and ``--ref cpu``), so compare against that fp64 reference here
-    instead of the low-precision device eager result.  Other backends and
-    dtypes keep the original on-device reference.
+    Triton ``tl.log``), whose relative error reaches ~1.5e-4 near ``y == 1``,
+    while the FlagGems kernels compute an accurate/fp64-matching result (and
+    ``--ref cpu`` uses the fp64 CPU reference).  Evaluate the fp32 reference in
+    fp64 on CPU for kunlunxin instead of the low-precision device eager result.
+    Other backends and dtypes keep the original reference.
     """
+    tensors = [t for t in (x, y) if isinstance(t, torch.Tensor)]
     if (
         flag_gems.vendor_name == "kunlunxin"
         and not utils.TO_CPU
-        and x.dtype == torch.float32
-        and y.dtype == torch.float32
+        and tensors
+        and all(t.dtype == torch.float32 for t in tensors)
     ):
-        ref = torch.xlogy(x.cpu().double(), y.cpu().double())
-        return ref.to(x.dtype).to(x.device)
+        ref_x = x.cpu().double() if isinstance(x, torch.Tensor) else x
+        ref_y = y.cpu().double() if isinstance(y, torch.Tensor) else y
+        return torch.xlogy(ref_x, ref_y).to(torch.float32).to(tensors[0].device)
     return torch.xlogy(x, y)
 
 
@@ -514,7 +516,7 @@ def test_xlogy_scalar_tensor_params(shape, val, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_y = utils.to_reference(y, True)
-    ref_out = torch.xlogy(val, ref_y)
+    ref_out = _xlogy_reference(val, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(val, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
