@@ -31,6 +31,7 @@ from ._convolution_mode import _convolution_mode  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from ._cummax_helper import _cummax_helper
+from ._cummin_helper import _cummin_helper
 from ._dirichlet_grad import _dirichlet_grad, _dirichlet_grad_into  # noqa: F401
 from ._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
 from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
@@ -881,7 +882,7 @@ from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
 from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
-from .max import max, max_dim
+from .max import evenly_distribute_backward, max, max_backward, max_dim
 from .max_pool1d_with_indices import max_pool1d, max_pool1d_with_indices  # noqa: F401
 from .max_pool2d_with_indices import (
     max_pool2d_backward,
@@ -1053,6 +1054,7 @@ from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .rnn_relu import rnn_relu
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
+from .rnn_tanh import rnn_tanh
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .roll import roll
 from .rot90 import rot90
@@ -1475,6 +1477,7 @@ __all__ = [
     "_ctc_loss_backward_out",
     "_ctc_loss_out",
     "_cummax_helper",
+    "_cummin_helper",
     "_dyn_quant_pack_4bit_weight",
     "_embedding_bag",
     "_embedding_bag_dense_backward",
@@ -1943,6 +1946,7 @@ __all__ = [
     "erfc",
     "erfc_",
     "erfinv",
+    "evenly_distribute_backward",
     "exp",
     "exp2",
     "exp2_",
@@ -2242,6 +2246,7 @@ __all__ = [
     "matrix_power",
     "matrix_power_out",
     "max",
+    "max_backward",
     "max_dim",
     "max_pool1d",
     "max_pool1d_with_indices",
@@ -2427,6 +2432,7 @@ __all__ = [
     "rms_norm",
     "rnn_relu",
     "rnn_relu_cell",
+    "rnn_tanh",
     "rnn_tanh_cell",
     "roll",
     "rot90",
