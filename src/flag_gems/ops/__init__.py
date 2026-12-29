@@ -73,6 +73,7 @@ from flag_gems.ops._ctc_loss import _ctc_loss, _ctc_loss_out
 from flag_gems.ops._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from flag_gems.ops._cummax_helper import _cummax_helper
 from flag_gems.ops._cummin_helper import _cummin_helper
+from flag_gems.ops._cummin_helper import _cummin_helper as cummin_helper
 from flag_gems.ops._dimI import _dimI
 from flag_gems.ops._dirichlet_grad import _dirichlet_grad
 from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
@@ -95,6 +96,9 @@ from flag_gems.ops._fake_quantize_learnable_per_channel_affine_backward import (
 )
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
     _fake_quantize_learnable_per_tensor_affine,
+)
+from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
+    _fake_quantize_learnable_per_tensor_affine as fake_quantize_learnable_per_tensor_affine,
 )
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
     _fake_quantize_learnable_per_tensor_affine_backward,
@@ -419,8 +423,9 @@ from flag_gems.ops._sobol_engine_initialize_state_ import (
 from flag_gems.ops._sobol_engine_scramble_ import _sobol_engine_scramble_
 from flag_gems.ops._sparse_addmm import _sparse_addmm, _sparse_addmm_out
 from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
+from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax
+from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax as sparse_log_softmax
 from flag_gems.ops._sparse_log_softmax import (
-    _sparse_log_softmax,
     _sparse_log_softmax_int,
     _sparse_log_softmax_out,
     sparse_log_softmax_backward,
@@ -489,6 +494,9 @@ from flag_gems.ops._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
 from flag_gems.ops._thnn_fused_lstm_cell_backward import _thnn_fused_lstm_cell_backward
 from flag_gems.ops._thnn_fused_lstm_cell_backward_impl import (
     _thnn_fused_lstm_cell_backward_impl,
+)
+from flag_gems.ops._thnn_fused_lstm_cell_backward_impl import (
+    _thnn_fused_lstm_cell_backward_impl as thnn_fused_lstm_cell_backward_impl,
 )
 from flag_gems.ops._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from flag_gems.ops._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
@@ -585,7 +593,13 @@ from flag_gems.ops.add import add, add_, add_backward
 from flag_gems.ops.addbmm import addbmm, addbmm_, addbmm_backward
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_backward, addcdiv_out
 from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
-from flag_gems.ops.addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
+from flag_gems.ops.addmm import (
+    addmm,
+    addmm_backward,
+    addmm_dtype,
+    addmm_dtype_out,
+    addmm_out,
+)
 from flag_gems.ops.addmm_ import addmm_
 from flag_gems.ops.addmv import addmv, addmv_backward, addmv_out
 from flag_gems.ops.addmv_ import addmv_
@@ -660,6 +674,7 @@ from flag_gems.ops.batch_norm_gather_stats import batch_norm_gather_stats
 from flag_gems.ops.batch_norm_gather_stats_with_counts import (
     batch_norm_gather_stats_with_counts,
 )
+from flag_gems.ops.batch_norm_no_update_backward import batch_norm_no_update_backward
 from flag_gems.ops.batch_norm_stats import batch_norm_stats
 from flag_gems.ops.batch_norm_update_stats import batch_norm_update_stats
 from flag_gems.ops.bernoulli import bernoulli
@@ -886,13 +901,12 @@ from flag_gems.ops.dim import dim
 from flag_gems.ops.dim_arange import _dim_arange as dim_arange
 from flag_gems.ops.dimV import _dimV as dimV
 from flag_gems.ops.dist import dist
-from flag_gems.ops.div import (
-    div_mode,
-    div_mode_,
-    floor_divide,
-    floor_divide_,
-    true_divide_out,
-)
+from flag_gems.ops.div import div_mode, div_mode_
+from flag_gems.ops.div import floor_divide
+from flag_gems.ops.div import floor_divide as floor_divide_tensor
+from flag_gems.ops.div import floor_divide_
+from flag_gems.ops.div import floor_divide_ as floor_divide_tensor_
+from flag_gems.ops.div import true_divide_out
 from flag_gems.ops.div_backward import DivFunction  # noqa: F401
 from flag_gems.ops.div_backward import div_backward
 from flag_gems.ops.divide import divide
@@ -1612,7 +1626,7 @@ from flag_gems.ops.rnn_relu_cell import rnn_relu_cell
 from flag_gems.ops.rnn_tanh import rnn_tanh, rnn_tanh_data
 from flag_gems.ops.rnn_tanh_cell import rnn_tanh_cell
 from flag_gems.ops.roll import roll, roll_backward
-from flag_gems.ops.rot90 import rot90
+from flag_gems.ops.rot90 import rot90, rot90_backward
 from flag_gems.ops.round import round, round_, round_backward, round_out
 from flag_gems.ops.row_indices_copy import row_indices_copy, row_indices_copy_out
 from flag_gems.ops.row_stack import row_stack, row_stack_out
@@ -2023,6 +2037,27 @@ from flag_gems.ops.zero import zero, zero_out
 from flag_gems.ops.zero_backward import zero_backward
 from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
+
+# Keep the operator IDs and the ATen overload names bound to the same kernels.
+foreach_acos = _foreach_acos
+foreach_add_tensor = _foreach_add_Tensor
+foreach_add_tensor_ = _foreach_add__Tensor
+foreach_addcdiv_tensor = _foreach_addcdiv_Tensor
+foreach_addcmul_tensor = _foreach_addcmul_Tensor
+foreach_addcmul_tensor_ = _foreach_addcmul__Tensor
+foreach_asin = _foreach_asin
+foreach_ceil_ = _foreach_ceil_
+foreach_erfc = _foreach_erfc
+foreach_erfc_ = _foreach_erfc_
+foreach_lgamma = _foreach_lgamma
+foreach_lgamma_ = _foreach_lgamma_
+foreach_log_ = _foreach_log_
+foreach_sign = _foreach_sign
+foreach_zero = _foreach_zero
+foreach_zero_ = _foreach_zero_
+fused_adamw_ = _fused_adamw_
+fused_adamw__tensor_lr = _fused_adamw__tensor_lr
+fused_sgd_ = _fused_sgd_
 
 __all__ = [
     "__iand___scalar",
@@ -2476,6 +2511,7 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_backward",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
@@ -2574,6 +2610,7 @@ __all__ = [
     "batch_norm_gather_stats",
     "batch_norm_gather_stats_with_counts",
     "batch_norm_impl_index",
+    "batch_norm_no_update_backward",
     "batch_norm_stats",
     "batch_norm_update_stats",
     "bernoulli",
@@ -2758,6 +2795,7 @@ __all__ = [
     "cummax",
     "cummaxmin_backward",
     "cummin",
+    "cummin_helper",
     "cumprod",
     "cumprod_",
     "cumprod_backward",
@@ -2849,6 +2887,7 @@ __all__ = [
     "exponential_",
     "eye",
     "eye_m",
+    "fake_quantize_learnable_per_tensor_affine",
     "fake_quantize_per_channel_affine",
     "fake_quantize_per_channel_affine_cachemask",
     "fake_quantize_per_channel_affine_cachemask_backward",
@@ -2895,6 +2934,8 @@ __all__ = [
     "floor_",
     "floor_divide",
     "floor_divide_",
+    "floor_divide_tensor",
+    "floor_divide_tensor_",
     "floor_out",
     "fmax",
     "fmax_out",
@@ -2906,8 +2947,24 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_acos",
+    "foreach_add_tensor",
+    "foreach_add_tensor_",
+    "foreach_addcdiv_tensor",
+    "foreach_addcmul_tensor",
+    "foreach_addcmul_tensor_",
+    "foreach_asin",
+    "foreach_ceil_",
+    "foreach_erfc",
+    "foreach_erfc_",
+    "foreach_lgamma",
+    "foreach_lgamma_",
+    "foreach_log_",
     "foreach_maximum_backward",
     "foreach_norm_backward",
+    "foreach_sign",
+    "foreach_zero",
+    "foreach_zero_",
     "ForeachMaximumFunction",
     "frac",
     "frac_",
@@ -2919,8 +2976,11 @@ __all__ = [
     "frobenius_norm",
     "full",
     "full_like",
+    "fused_adamw_",
+    "fused_adamw__tensor_lr",
     "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
+    "fused_sgd_",
     "FusedDropoutFunction",
     "gather",
     "gather_backward",
@@ -3546,6 +3606,7 @@ __all__ = [
     "roll",
     "roll_backward",
     "rot90",
+    "rot90_backward",
     "round",
     "round_",
     "round_backward",
@@ -3695,6 +3756,7 @@ __all__ = [
     "sparse_csr_tensor",
     "sparse_csr_tensor_unsafe",
     "sparse_dim",
+    "sparse_log_softmax",
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
@@ -3848,6 +3910,7 @@ __all__ = [
     "tensordot",
     "tensordot_out",
     "thnn_conv2d",
+    "thnn_fused_lstm_cell_backward_impl",
     "threshold",
     "threshold_",
     "threshold_backward",

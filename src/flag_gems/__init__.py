@@ -41,6 +41,7 @@ from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
+from flag_gems.runtime.functionalization import foreach_copy_functionalize
 from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
 
@@ -109,6 +110,16 @@ if vendor_name in ("ascend", "metax"):
         gt_scalar_ = _with_gt_autograd(gt_scalar_, scalar=True)
     if vendor_name == "metax" and gt_tensor_ is not _ops.gt_tensor_:
         gt_tensor_ = _with_gt_autograd(gt_tensor_, scalar=False)
+
+# Preserve the shared Scalar contract for a lone NaN while retaining backend
+# overrides for ordinary clamp and the separate Tensor/min/max overloads.
+if clamp is not _ops.clamp or clamp_ is not _ops.clamp_:
+    from flag_gems.ops.clamp import _with_clamp_scalar_nan
+
+    if clamp is not _ops.clamp:
+        clamp = _with_clamp_scalar_nan(clamp, _ops.clamp)
+    if clamp_ is not _ops.clamp_:
+        clamp_ = _with_clamp_scalar_nan(clamp_, _ops.clamp_)
 
 registrar = GeneralOpRegistrar
 current_work_registrar = None
@@ -451,7 +462,12 @@ _FULL_CONFIG = (
     ("_foreach_clamp_min_.Scalar", _foreach_clamp_min__Scalar),
     ("_foreach_clamp_min_.ScalarList", _foreach_clamp_min__ScalarList),
     ("_foreach_copy", _foreach_copy),
-    ("_foreach_copy_", _foreach_copy_),
+    (
+        "_foreach_copy_",
+        _foreach_copy_,
+        None,
+        [("Functionalize", foreach_copy_functionalize)],
+    ),
     ("_foreach_cos", _foreach_cos),
     ("_foreach_cos_", _foreach_cos_),
     ("_foreach_cosh", _foreach_cosh),
@@ -1291,7 +1307,16 @@ _FULL_CONFIG = (
     ),
     ("addcmul.out", addcmul_out),
     ("addcmul_", addcmul_),
-    ("addmm", addmm),
+    (
+        "addmm",
+        addmm,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if addmm is _ops.addmm
+            else ()
+        ),
+    ),
     ("addmm.dtype", addmm_dtype),
     ("addmm.dtype_out", addmm_dtype_out),
     ("addmm.out", addmm_out),
@@ -1583,7 +1608,7 @@ _FULL_CONFIG = (
         None,
         (f"Autograd{backend_info.dispatch_key}",),
     ),
-    ("cholesky", cholesky),
+    ("cholesky", cholesky, lambda: torch_has_aten_overload("cholesky", "default")),
     (
         "cholesky_inverse",
         cholesky_inverse,
@@ -2517,7 +2542,12 @@ _FULL_CONFIG = (
     ("logaddexp.out", logaddexp_out),
     ("logaddexp2", logaddexp2),
     ("logaddexp2.out", logaddexp2_out),
-    ("logcumsumexp", logcumsumexp),
+    (
+        "logcumsumexp",
+        logcumsumexp,
+        None,
+        ("AutogradCUDA",) if vendor_name == "metax" else (),
+    ),
     ("logcumsumexp.out", logcumsumexp_out),
     ("logdet", logdet),
     ("logical_and", logical_and),
@@ -3041,7 +3071,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("repeat_interleave.self_int", repeat_interleave_self_int),
-    ("repeat_interleave.self_Tensor", repeat_interleave_self_tensor),
+    (
+        "repeat_interleave.self_Tensor",
+        repeat_interleave_self_tensor,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("repeat_interleave.Tensor", repeat_interleave_tensor),
     ("replication_pad1d", replication_pad1d),
     ("replication_pad1d.out", replication_pad1d_out),
@@ -3083,7 +3118,16 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("rot90", rot90),
+    (
+        "rot90",
+        rot90,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rot90 is _ops.rot90
+            else ()
+        ),
+    ),
     (
         "round",
         round,
@@ -3141,7 +3185,9 @@ _FULL_CONFIG = (
         None,
         (
             (AUTOGRAD_BACKEND_DISPATCH_KEY,)
-            if scatter is _ops.scatter or vendor_name == "ascend"
+            if scatter is _ops.scatter
+            or vendor_name == "ascend"
+            or scatter.__module__.endswith("gcu300.ops.scatter")
             else ()
         ),
     ),
@@ -3154,6 +3200,7 @@ _FULL_CONFIG = (
         (
             (f"Autograd{backend_info.dispatch_key}",)
             if scatter_add.__module__ == "flag_gems.ops.scatter_add"
+            or scatter_add.__module__.endswith("gcu300.ops.scatter_add")
             else ()
         ),
     ),
@@ -3314,10 +3361,20 @@ _FULL_CONFIG = (
     ("special_chebyshev_polynomial_w", special_chebyshev_polynomial_w),
     ("special_chebyshev_polynomial_w.out", special_chebyshev_polynomial_w_out),
     ("special_digamma", special_digamma),
-    ("special_entr", special_entr),
+    (
+        "special_entr",
+        _ops.special_entr,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_erf", special_erf),
     ("special_erfc", special_erfc),
-    ("special_erfcx", special_erfcx),
+    (
+        "special_erfcx",
+        _ops.special_erfcx,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_erfinv", special_erfinv),
     ("special_erfinv.out", special_erfinv_out),
     ("special_erfinv_", special_erfinv_),
@@ -3334,9 +3391,19 @@ _FULL_CONFIG = (
     ("special_hermite_polynomial_he", special_hermite_polynomial_he),
     ("special_i0", special_i0),
     ("special_i0.out", special_i0_out),
-    ("special_i0e", special_i0e),
+    (
+        "special_i0e",
+        _ops.special_i0e,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i0e.out", special_i0e_out),
-    ("special_i1", special_i1),
+    (
+        "special_i1",
+        _ops.special_i1,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i1.out", special_i1_out),
     ("special_i1e", special_i1e),
     ("special_i1e.out", special_i1e_out),
@@ -3355,7 +3422,12 @@ _FULL_CONFIG = (
     ("special_legendre_polynomial_p", special_legendre_polynomial_p),
     ("special_log1p", special_log1p),
     ("special_log1p.out", special_log1p_out),
-    ("special_log_ndtr", special_log_ndtr),
+    (
+        "special_log_ndtr",
+        _ops.special_log_ndtr,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_log_softmax", special_log_softmax),
     ("special_logit", special_logit),
     ("special_logit.out", special_logit_out),
@@ -3370,7 +3442,12 @@ _FULL_CONFIG = (
     ("special_modified_bessel_k1.out", special_modified_bessel_k1_out),
     ("special_multigammaln", special_multigammaln),
     ("special_ndtr", special_ndtr),
-    ("special_ndtri", special_ndtri),
+    (
+        "special_ndtri",
+        _ops.special_ndtri,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_psi", special_psi),
     ("special_psi.out", special_psi_out),
     ("special_round", special_round),
@@ -3683,15 +3760,15 @@ _FULL_CONFIG = (
     ("var", var),
     ("var.correction", var_correction),
     ("var.dim", var_dim),
-    # Only the generic wrapper builds a VarMeanFunction node. Forward-only
-    # backend overrides need ATen's autograd formula.
+    # Providers that attach VarMeanFunction own the precision-preserving
+    # backward. Forward-only overrides retain ATen's autograd formula.
     (
         "var_mean.correction",
         var_mean,
         None,
         (
             ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
-            if var_mean is _ops.var_mean
+            if getattr(var_mean, "attaches_autograd", False)
             else ()
         ),
     ),
@@ -4041,6 +4118,7 @@ __all__ = [
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
+    "sparse_log_softmax_backward_data",
     "sparse_sparse_matmul_backward",
     "standard_gamma_backward",
     "use_gems",
