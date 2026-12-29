@@ -102,6 +102,19 @@ def test_copy_inplace_same_dtype(shape, dtype):
 
 
 @pytest.mark.copy_
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin host copy")
+@pytest.mark.parametrize("size", [0, 100])
+def test_copy_host_round_trip(size):
+    src = torch.arange(size, dtype=torch.float32, device="cpu")
+    dst = torch.empty_like(src, device=flag_gems.device)
+    back = torch.empty_like(src)
+    with flag_gems.use_gems(include=["copy_"]):
+        assert dst.copy_(src) is dst
+        assert back.copy_(dst) is back
+    assert torch.equal(back, src)
+
+
+@pytest.mark.copy_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
