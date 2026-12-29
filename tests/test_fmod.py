@@ -40,9 +40,9 @@ pytestmark = pytest.mark.skipif(
 
 
 def _integer_fmod_reference_input(inp):
-    # XDNN has no native int8/uint8 fmod. Keep the exact integer dtype on
-    # CPU for the reference only, including scalar and broadcast operands.
-    if flag_gems.vendor_name == "kunlunxin" and inp.dtype in BYTE_DTYPES:
+    # XDNN's integer fmod support varies by dtype. Compute all integer
+    # references on CPU without casting, so even int64 inputs stay exact.
+    if flag_gems.vendor_name == "kunlunxin":
         return inp.cpu()
     return to_reference(inp)
 
