@@ -258,17 +258,17 @@ def inplace_then_inplace(op, reference):
     utils.gems_assert_close(dx, ref_dx, torch.float32)
 
 
-def generic_entry_point(op):
+def generic_entry_point(op, module):
     """A marker for a test of the signature of an entry point.
 
-    The signature under test is that of the generic operator. A vendor backend rebinds the name to
-    its copy under `flag_gems.runtime.backend`, which has a signature of its own: the Ascend `relu6`
-    and `selu` take `x` only.
+    The signature under test is that of the generic operator, the function of the module
+    ``flag_gems.ops.<module>``. A vendor backend rebinds the name to its copy, which has a signature of
+    its own: the Ascend `relu6` and `selu` take `x` only. The copy is told by its module, which is not
+    that of the generic operator: where a backend loads its package is its own affair.
     """
-    module = getattr(op, "__module__", None) or ""
     return pytest.mark.skipif(
-        module.startswith("flag_gems.runtime.backend"),
-        reason=f"{getattr(op, '__name__', op)} is the copy of a vendor backend here",
+        getattr(op, "__module__", None) != f"flag_gems.ops.{module}",
+        reason=f"{getattr(op, '__name__', op)} is not the generic operator here",
     )
 
 

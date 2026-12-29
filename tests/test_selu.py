@@ -115,21 +115,21 @@ def test_selu__cpu_input_gradient():
 
 
 @pytest.mark.selu
-@cases.generic_entry_point(flag_gems.selu)
+@cases.generic_entry_point(flag_gems.selu, "selu")
 def test_selu_keyword_argument():
     # The entry point takes the tensor under the keyword of its kernel.
     cases.keyword_argument(flag_gems.selu, torch.nn.functional.selu, "input")
 
 
 @pytest.mark.selu_
-@cases.generic_entry_point(flag_gems.selu_)
+@cases.generic_entry_point(flag_gems.selu_, "selu_")
 def test_selu__keyword_argument():
     # The entry point takes the tensor under the keyword of its kernel.
     cases.inplace_keyword_argument(flag_gems.selu_, _selu_, "input")
 
 
 @pytest.mark.selu
-@cases.generic_entry_point(flag_gems.selu)
+@cases.generic_entry_point(flag_gems.selu, "selu")
 def test_selu_non_tensor_argument():
     # An argument that is not a tensor gets the TypeError of the kernel, as in ATen.
     with pytest.raises(TypeError):

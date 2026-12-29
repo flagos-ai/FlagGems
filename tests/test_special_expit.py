@@ -60,7 +60,7 @@ def test_special_expit_cpu_input_gradient():
 
 
 @pytest.mark.special_expit
-@cases.generic_entry_point(flag_gems.special_expit)
+@cases.generic_entry_point(flag_gems.special_expit, "special_expit")
 def test_special_expit_keyword_argument():
     # The entry point takes the tensor under the keyword of its kernel.
     cases.keyword_argument(flag_gems.special_expit, torch.special.expit, "A")
