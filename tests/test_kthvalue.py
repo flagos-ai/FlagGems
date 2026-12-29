@@ -34,6 +34,12 @@ def _unique_along_dim(shape, dim, dtype, device):
     return noise.argsort(dim=dim).to(dtype)
 
 
+def _error_reference(inp):
+    # CANN reports invalid k as an aclnnKthvalue error, not ATen's diagnostic.
+    # Only the exception oracle runs on CPU; FlagGems still sees the device input.
+    return inp.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(inp)
+
+
 @pytest.mark.kthvalue
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("k", KTHVALUE_K_VALUES)
@@ -44,16 +50,17 @@ def _unique_along_dim(shape, dim, dtype, device):
 def test_kthvalue(shape, k, dim, keepdim, dtype):
     """Test kthvalue accuracy with float32"""
     inp = _unique_along_dim(shape, dim, dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
 
     dim_size = shape[dim]
     if k < 1 or k > dim_size:
+        ref_inp = _error_reference(inp)
         with pytest.raises(RuntimeError, match="selected number k out of range"):
             torch.kthvalue(ref_inp, k, dim=dim, keepdim=keepdim)
         with pytest.raises(RuntimeError, match="selected number k out of range"):
             flag_gems.kthvalue(inp, k, dim=dim, keepdim=keepdim)
         return
 
+    ref_inp = utils.to_reference(inp)
     ref_values, ref_indices = torch.kthvalue(ref_inp, k, dim=dim, keepdim=keepdim)
     res_values, res_indices = flag_gems.kthvalue(inp, k, dim=dim, keepdim=keepdim)
 
@@ -75,16 +82,17 @@ def test_kthvalue(shape, k, dim, keepdim, dtype):
 def test_kthvalue_default_dim(shape, k, dtype):
     """Test kthvalue with default dim (last dimension)"""
     inp = _unique_along_dim(shape, -1, dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
 
     dim_size = shape[-1]
     if k < 1 or k > dim_size:
+        ref_inp = _error_reference(inp)
         with pytest.raises(RuntimeError, match="selected number k out of range"):
             torch.kthvalue(ref_inp, k)
         with pytest.raises(RuntimeError, match="selected number k out of range"):
             flag_gems.kthvalue(inp, k)
         return
 
+    ref_inp = utils.to_reference(inp)
     ref_values, ref_indices = torch.kthvalue(ref_inp, k)
     res_values, res_indices = flag_gems.kthvalue(inp, k)
 
@@ -109,7 +117,7 @@ def test_kthvalue_default_dim(shape, k, dtype):
 )
 def test_kthvalue_invalid_dim(shape, dim):
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _error_reference(inp)
 
     with pytest.raises(IndexError, match="Dimension out of range"):
         torch.kthvalue(ref_inp, 1, dim=dim)
@@ -118,14 +126,14 @@ def test_kthvalue_invalid_dim(shape, dim):
 
 
 @pytest.mark.kthvalue
-def test_kthvalue_large_row_count():
-    # One row past Ascend's coreDim limit. Alternate the selected index so
-    # reusing the first row for the final partial launch is observable.
-    rows = 65536
+@pytest.mark.parametrize("rows, k", [(65536, 2), (65537, 1)])
+def test_kthvalue_large_row_count(rows, k):
+    # More rows than Ascend's coreDim limit, with alternating indices and
+    # distinct values so a dropped or repeated tail is observable.
     inp = torch.arange(3 * rows, dtype=torch.float32).reshape(3, rows)
     inp[0, 1::2] += 3 * rows
-    expected, expected_idx = torch.kthvalue(inp, 2, dim=0)
-    values, indices = flag_gems.kthvalue(inp.to(flag_gems.device), 2, dim=0)
+    expected, expected_idx = torch.kthvalue(inp, k, dim=0)
+    values, indices = flag_gems.kthvalue(inp.to(flag_gems.device), k, dim=0)
     utils.gems_assert_equal(values.cpu(), expected)
     utils.gems_assert_equal(indices.cpu(), expected_idx)
 
@@ -133,7 +141,7 @@ def test_kthvalue_large_row_count():
 @pytest.mark.kthvalue
 def test_kthvalue_empty_tensor():
     inp = torch.randn(3, 0, dtype=torch.float32, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _error_reference(inp)
 
     with pytest.raises(IndexError, match="Expected reduction dim"):
         torch.kthvalue(ref_inp, 1, dim=1)

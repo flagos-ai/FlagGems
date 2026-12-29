@@ -694,7 +694,6 @@ def _get_topk_radix_tle_config(x_dtype, topk_elem_cnt, k, k_pad):
     return block_n_radix, radix_bits, num_warps
 
 
-_SINGLE_STAGE_ROW_LIMIT = 65535 if runtime_device.vendor_name == "ascend" else None
 _dispatch_topk_single_stage_kernel = (
     _topk_single_stage_kernel_runtime
     if runtime_device.vendor_name == "thead"
@@ -791,28 +790,16 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
 
         BLOCK_SIZE = triton.next_power_of_2(topk_elem_cnt)
 
-        def launch(rows, inp, values, indices):
-            _dispatch_topk_single_stage_kernel[(rows,)](
-                values, indices, inp, k, topk_elem_cnt, BLOCK_SIZE, descending
-            )
-
         with torch_device_fn.device(x.device):
-            # Ascend maps one program per row to coreDim, including when
-            # kthvalue calls this generic kernel on a transposed reduction.
-            if _SINGLE_STAGE_ROW_LIMIT and batch_size > _SINGLE_STAGE_ROW_LIMIT:
-                inputs = x.view(batch_size, topk_elem_cnt)
-                values = y_vals.view(batch_size, k)
-                indices = y_idx.view(batch_size, k)
-                for start in range(0, batch_size, _SINGLE_STAGE_ROW_LIMIT):
-                    end = min(start + _SINGLE_STAGE_ROW_LIMIT, batch_size)
-                    launch(
-                        end - start,
-                        inputs[start:end],
-                        values[start:end],
-                        indices[start:end],
-                    )
-            else:
-                launch(batch_size, x, y_vals, y_idx)
+            _dispatch_topk_single_stage_kernel[(batch_size,)](
+                y_vals,
+                y_idx,
+                x,
+                k,
+                topk_elem_cnt,
+                BLOCK_SIZE,
+                descending,
+            )
         return (y_vals, y_idx)
 
     # Note(Zhengzekang): Maybe we should add a heuristic search in selecting a proper chunk size.
