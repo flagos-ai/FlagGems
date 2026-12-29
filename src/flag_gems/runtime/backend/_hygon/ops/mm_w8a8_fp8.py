@@ -24,7 +24,6 @@ persistent tuning IDs. The assembly ABI is shared by _build_asm_constraints
 and _asm_gemm. Scales are applied after the K reduction."""
 
 import hashlib
-import inspect
 import json
 import os
 import re
@@ -48,6 +47,7 @@ from triton.language.extra.hip import libdevice as hcu_libdevice
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._hygon import _fp8_host
 from flag_gems.runtime.flagtune import _flagtune_state_key
 from flag_gems.utils.libentry import (
     LibTuner,
@@ -57,10 +57,9 @@ from flag_gems.utils.libentry import (
     libentry,
 )
 
-from . import _fp8_host
-
 _FLOATS = (torch.float16, torch.bfloat16, torch.float32)
 _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+_OUTPUT_DTYPES = _FLOATS + _FP8
 
 
 # ---- Family IDs and fixed schedule contracts ----
@@ -3245,7 +3244,7 @@ def _asm_launch(a, b, sa, sb, c, plan, writeback_flags, record=None):
     )
     kernel = _asm_gemm[grid](a, b, sa, sb, c, *args, **kwargs)
     if record is not None:
-        record.launch = (_asm_gemm, grid, args, kwargs, kernel)
+        record.launch = (_asm_gemm, grid, args, kwargs)
     return kernel
 
 
@@ -3253,26 +3252,28 @@ def _asm_launch(a, b, sa, sb, c, plan, writeback_flags, record=None):
 
 
 def _validate(a, b, scale_a, scale_b):
-    if not all(isinstance(x, torch.Tensor) for x in (a, b, scale_a, scale_b)):
-        raise TypeError("A, B and scales must be tensors")
+    if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+        raise TypeError("mm_w8a8_fp8 requires FP8 inputs")
     if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
-        raise ValueError("expected A[M,K] and B[K,N]")
+        raise ValueError("mm_w8a8_fp8 expects compatible two-dimensional inputs")
     if a.dtype not in _FP8 or b.dtype not in _FP8:
-        raise TypeError("A and B must be prequantized FP8")
-    if a.device.type != "cuda" or any(
-        x.device != a.device for x in (b, scale_a, scale_b)
+        raise TypeError("mm_w8a8_fp8 requires FP8 inputs")
+    if not a.is_cuda or b.device != a.device:
+        raise ValueError("inputs must be on the same Hygon device")
+    for scale, size, axis, name in (
+        (scale_a, a.shape[0], 0, "scale_a"),
+        (scale_b, b.shape[1], 1, "scale_b"),
     ):
-        raise ValueError("inputs and scales must be on the same Hygon device")
-    m, k = a.shape
-    n = b.shape[1]
-    for scale, size, name in ((scale_a, m, "A"), (scale_b, n, "B")):
-        if scale.numel() != 1 and scale.numel() != size:
-            raise ValueError(
-                f"expected scalar or per-{name} scale, got {tuple(scale.shape)}"
-            )
-        if scale.dtype != torch.float32:
-            raise ValueError("scales must be FP32 tensors")
-    return m, n, k
+        if not isinstance(scale, torch.Tensor) or scale.dtype != torch.float32:
+            raise TypeError(f"{name} must be a float32 tensor")
+        if scale.device != a.device:
+            raise ValueError(f"{name} must be on the same device as the inputs")
+        if scale.numel() == 1 and scale.ndim <= 2:
+            continue
+        shape = (size, 1) if axis == 0 else (1, size)
+        if scale.shape not in ((size,), shape):
+            raise ValueError(f"{name} must be a scalar, ({size},), or {shape}")
+    return a.shape[0], b.shape[1], a.shape[1]
 
 
 _KEYS = ["M", "N", "K", "SA_SCALAR", "SB_SCALAR", "DEVICE"]
@@ -3426,9 +3427,9 @@ def _pipeline(
         # dimensions and layout. Never capture tensors or workspace.
         scalars = (M, N, K, *strides, *C.stride())
         options = {**params, **scales, **kernel_options}
-        kernel = _mm_w8a8_fp8_kernel[grid](A, B, SA, SB, C, *scalars, **options)
+        _mm_w8a8_fp8_kernel[grid](A, B, SA, SB, C, *scalars, **options)
         if _record is not None and FAMILY == _Algorithm.DEFAULT:
-            _record.launch = (_mm_w8a8_fp8_kernel, grid, scalars, options, kernel)
+            _record.launch = (_mm_w8a8_fp8_kernel, grid, scalars, options)
     else:
         _splitk_kernel[(tiles * SPLIT_K,)](
             A, B, partial, M, N, K, *strides, SPLIT_K=SPLIT_K, **params
@@ -3972,7 +3973,6 @@ def _get_tuner(families=(), buffered=False):
 # counts across seven projections without evicting the recurring tail tiles.
 _PLAN_LIMIT = 128
 _LAUNCHES = OrderedDict()
-_host_check = None
 
 
 def _wide_enabled():
@@ -4039,8 +4039,6 @@ class _LaunchPlan:
     options: dict
     device_name: str
     entry: object = None
-    kernel: object = None
-    native: object = None
 
     def valid(self):
         t = self.tuner
@@ -4077,45 +4075,19 @@ class _LaunchPlan:
             self.device_name,
         )
         t._last_benchmark_meta = {}
-        # Only a pre-submit rejection may fall through to LibEntry.
-        if (
-            self.native is not None
-            and not _fp8_host.hooks_active()
-            and self.native(a, b, out, sa, sb)
-        ):
-            return
-        self._bind_and_submit((a, b, sa, sb, out))
-
-    def _bind_and_submit(self, tensors):
         if self.entry is None:
             self.entry = libentry(cache_binding=True)(self.jit)
-        kernel, _ = self.entry.run(
-            *tensors, *self.static_args, grid=self.grid, warmup=False, **self.options
+        self.entry.run(
+            a,
+            b,
+            sa,
+            sb,
+            out,
+            *self.static_args,
+            grid=self.grid,
+            warmup=False,
+            **self.options,
         )
-        if self.kernel is None:
-            self.bind(kernel, tensors[0].device.index)
-
-    def bind(self, kernel, device):
-        # The JIT already launched this kernel. Only bind for future calls.
-        # A temporary launch hook must not permanently disable the adapter.
-        if kernel is None or _fp8_host.hooks_active():
-            return
-        self.kernel = kernel
-        if getattr(kernel.metadata, "tle_node_buffer_bindings", ""):
-            return
-        remaining = self.jit.params[5 + len(self.static_args) :]
-        if not all(
-            p.is_constexpr
-            and (p.name in self.options or p.default is not inspect.Parameter.empty)
-            for p in remaining
-        ):
-            return
-        grid = (self.grid + (1, 1))[:3]
-        scalars = self.static_args[:1] if self.jit is _asm_gemm else self.static_args
-        bound = _fp8_host.bind(kernel, grid, device, scalars)
-        if bound is not None:
-            global _host_check
-            self.native, _host_check = bound
 
 
 def _remember_launch(key, tuner, device):
@@ -4124,7 +4096,7 @@ def _remember_launch(key, tuner, device):
     config = tuner.best_config
     if recorded is None or config.kwargs.get("SPLIT_K") != 1:
         return
-    jit, grid, static_args, opts, kernel = recorded
+    jit, grid, static_args, opts = recorded
     family = config.kwargs.get("FAMILY", _Algorithm.DEFAULT)
     if jit is _mm_w8a8_fp8_kernel:
         if family != _Algorithm.DEFAULT:
@@ -4153,7 +4125,6 @@ def _remember_launch(key, tuner, device):
         str(device),
     )
     if plan.valid():
-        plan.bind(kernel, device.index)
         _LAUNCHES[key] = plan
         if len(_LAUNCHES) > _PLAN_LIMIT:
             _LAUNCHES.popitem(last=False)
@@ -4180,19 +4151,16 @@ def _shape_groups(m, n, k):
     )
 
 
-def _run(a, b, scale_a, scale_b, out, m, n, k, *, eligible=None):
+def _run(a, b, scale_a, scale_b, out, m, n, k):
     if m == 0 or n == 0:
         return out
-    if eligible is None:
-        sa, sb = scale_a.reshape(-1), scale_b.reshape(-1)
-        eligible = _asm_eligible(a, b, sa, sb, out)
-        if not all(
-            type(x) in (torch.Tensor, torch.nn.Parameter) for x in (a, b, out, sa, sb)
-        ):
-            with torch_device_fn.device(a.device):
-                return _dispatch(a, b, sa, sb, out, m, n, k, eligible, cacheable=False)
-    else:
-        sa, sb = scale_a, scale_b
+    if k == 0:
+        return out.zero_()
+    sa, sb = scale_a.reshape(-1), scale_b.reshape(-1)
+    eligible = _asm_eligible(a, b, sa, sb, out)
+    if not all(type(x) in _PLAIN_TENSORS for x in (a, b, out, sa, sb)):
+        with torch_device_fn.device(a.device):
+            return _dispatch(a, b, sa, sb, out, m, n, k, eligible, cacheable=False)
     if a.device.index == torch.cuda.current_device():
         return _dispatch(a, b, sa, sb, out, m, n, k, eligible)
     with torch_device_fn.device(a.device):
@@ -4247,7 +4215,6 @@ def _dispatch(a, b, sa, sb, out, m, n, k, eligible, cacheable=True):
 
 # ---- Optional preloaded inference path ----
 
-_aot_launch = None
 _PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
 
 
@@ -4260,84 +4227,145 @@ def _instrumented():
     )
 
 
-def _try_aot(a, b, sa, sb, out):
-    # The native entry validates the current mode, device, tensors and stream.
-    # A False result guarantees that no part of the plan has been submitted.
-    if _instrumented() or not all(
-        type(x) in _PLAIN_TENSORS for x in (a, b, sa, sb, out)
-    ):
-        return False
-    return _aot_launch(a, b, sa, sb, out)
+def _native_inputs(a, b, sa, sb):
+    return (
+        type(a) in _PLAIN_TENSORS
+        and type(b) in _PLAIN_TENSORS
+        and type(sa) in _PLAIN_TENSORS
+        and type(sb) in _PLAIN_TENSORS
+        and not _instrumented()
+    )
+
+
+def _fallback(a, b, sa, sb, out):
+    # Called only after C++ validation and before any device submission.
+    _run(a, b, sa, sb, out, a.shape[0], b.shape[1], a.shape[1])
+
+
+_fp8_host.register_fallback(_fallback)
 
 
 # ---- Public API ----
 
 
-def prepare_aot():
-    """Bind the embedded gfx938 kernels on the current worker before capture.
+def prepare_jit():
+    """Prepare the built-in gfx938 inference policy on the current worker.
 
-    Return the number of bound kernels, or zero for an installation without
-    AOT. An enabled build requires heuristic inference and one HCU per worker.
-    Driver failures propagate before the new dispatcher is published.
+    Call after selecting the device and before graph capture. Returns the
+    unique signature count, or zero without the HCU JIT extension. Cold
+    caches require a working compiler. Publish only after complete success.
     """
-    global _aot_launch
     ext = _fp8_host._extension()
-    if not hasattr(ext, "prepare_aot"):
+    if not hasattr(ext, "prepare_jit"):
         return 0
     if _instrumented():
-        raise RuntimeError("Cannot prepare HCU FP8 AOT while instrumentation is active")
+        raise RuntimeError("Cannot prepare HCU FP8 while instrumentation is active")
+    from flag_gems import config
+
     with _LOCK:
-        count = ext.prepare_aot(torch.cuda.current_device())
-        _aot_launch = ext.try_aot
+        count = ext.prepare_jit(torch.cuda.current_device())
+        _fp8_host.operators = config.c_operators
         return count
 
 
-def mm_w8a8_fp8(a, b, scale_a, scale_b, out_dtype=torch.bfloat16):
-    """Compute (A @ B) * scale_a * scale_b from prequantized FP8 inputs.
-
-    A is [M,K] and B is [K,N] in any stride order that keeps one of them
-    contiguous along K. Scales are FP32 and may be scalar or per-token ([M])
-    / per-channel ([N]). Quantization is the caller's responsibility.
-    """
-    m, n, k = _validate(a, b, scale_a, scale_b)
-    if out_dtype not in _FLOATS:
-        raise TypeError("unsupported output dtype")
-    out = torch.empty((m, n), device=a.device, dtype=out_dtype)
-    if _aot_launch is not None and _try_aot(a, b, scale_a, scale_b, out):
-        return out
-    return _run(a, b, scale_a, scale_b, out, m, n, k)
+def prepare_aot():
+    """Compatibility entry point for workers that previously loaded embedded kernels."""
+    return prepare_jit()
 
 
-def mm_w8a8_fp8_out(a, b, scale_a, scale_b, *, out):
-    """``torch._scaled_mm.out``-compatible variant with a caller-owned output."""
-    if _aot_launch is not None and _try_aot(a, b, scale_a, scale_b, out):
-        return out
-    # The stricter launch-cache tensor contract subsumes the general validation.
-    # Only flatten contiguous scales here. The generic path handles strided
-    # scales and retains the public API's errors for malformed inputs.
-    if (
-        all(
-            type(x) in (torch.Tensor, torch.nn.Parameter)
-            for x in (a, b, scale_a, scale_b, out)
+def _options(bias, scale_result, out_dtype, use_fast_accum):
+    # Older HCU callers passed out_dtype as the fifth positional argument.
+    if isinstance(bias, torch.dtype) and out_dtype is None:
+        out_dtype, bias = bias, None
+    if bias is not None or scale_result is not None:
+        raise NotImplementedError(
+            "Hygon mm_w8a8_fp8 does not support bias or scale_result"
         )
-        and a.ndim == b.ndim == 2
-        and a.is_cuda
-        and scale_a.is_contiguous()
-        and scale_b.is_contiguous()
+    if not isinstance(use_fast_accum, bool):
+        raise TypeError("use_fast_accum must be a bool")
+    if out_dtype is not None and out_dtype not in _OUTPUT_DTYPES:
+        raise TypeError("unsupported output dtype")
+    return out_dtype
+
+
+def mm_w8a8_fp8(
+    input,
+    mat2,
+    scale_a,
+    scale_b,
+    bias=None,
+    scale_result=None,
+    out_dtype=None,
+    use_fast_accum=False,
+    *,
+    out=None,
+):
+    """Multiply prequantized FP8 matrices with FP32 accumulation and scales.
+
+    HCU defaults to BF16 when no output is supplied. A scale is scalar,
+    [M] or [M,1]. B scale is scalar, [N] or [1,N]. Both accumulation
+    settings retain FP32. Bias and result scaling are unsupported.
+    """
+    if out is not None:
+        return mm_w8a8_fp8_out(
+            input,
+            mat2,
+            scale_a,
+            scale_b,
+            bias,
+            scale_result,
+            out_dtype,
+            use_fast_accum,
+            out=out,
+        )
+    dtype = _options(bias, scale_result, out_dtype, use_fast_accum)
+    ops = _fp8_host.operators
+    if ops is not None and _native_inputs(input, mat2, scale_a, scale_b):
+        return ops.mm_w8a8_fp8(
+            input,
+            mat2,
+            scale_a,
+            scale_b,
+            out_dtype=dtype,
+            use_fast_accum=use_fast_accum,
+        )
+    m, n, k = _validate(input, mat2, scale_a, scale_b)
+    result = torch.empty((m, n), device=input.device, dtype=dtype or torch.bfloat16)
+    return _run(input, mat2, scale_a, scale_b, result, m, n, k)
+
+
+def mm_w8a8_fp8_out(
+    input,
+    mat2,
+    scale_a,
+    scale_b,
+    bias=None,
+    scale_result=None,
+    out_dtype=None,
+    use_fast_accum=False,
+    *,
+    out,
+):
+    """Write into a contiguous [M,N] tensor, resizing an empty out in place."""
+    dtype = _options(bias, scale_result, out_dtype, use_fast_accum)
+    if not isinstance(out, torch.Tensor) or out.dtype not in _OUTPUT_DTYPES:
+        raise TypeError("unsupported output dtype")
+    if dtype is not None and dtype != out.dtype:
+        raise ValueError("out_dtype must match out.dtype")
+    ops = _fp8_host.operators
+    if (
+        ops is not None
+        and type(out) in _PLAIN_TENSORS
+        and _native_inputs(input, mat2, scale_a, scale_b)
     ):
-        sa = scale_a if scale_a.ndim == 1 else scale_a.view(-1)
-        sb = scale_b if scale_b.ndim == 1 else scale_b.view(-1)
-        if _host_check is None:
-            eligible = _asm_eligible(a, b, sa, sb, out)
-        else:
-            eligible = _host_check(a, b, sa, sb, out) and _is_gfx938(a.device)
-        if eligible:
-            return _run(
-                a, b, sa, sb, out, a.shape[0], b.shape[1], a.shape[1], eligible=True
-            )
-    m, n, k = _validate(a, b, scale_a, scale_b)
-    if not isinstance(out, torch.Tensor) or out.dtype not in _FLOATS:
-        raise TypeError("out must be an FP16/BF16/FP32 tensor")
-    if out.shape != (m, n) or out.device != a.device or not out.is_contiguous():
-        raise ValueError("out must be contiguous [M,N] on the input device")
-    return _run(a, b, scale_a, scale_b, out, m, n, k)
+        return ops.mm_w8a8_fp8_out(
+            input, mat2, scale_a, scale_b, out=out, use_fast_accum=use_fast_accum
+        )
+    m, n, k = _validate(input, mat2, scale_a, scale_b)
+    if out.device != input.device or not out.is_contiguous():
+        raise ValueError("out must be contiguous on the input device")
+    if out.shape != (m, n):
+        if out.numel():
+            raise ValueError("out must have shape [M,N] or be empty")
+        out.resize_(m, n)
+    return _run(input, mat2, scale_a, scale_b, out, m, n, k)

@@ -115,8 +115,8 @@ def load(root):
             next_power_of_2=lambda x: 1 << (x - 1).bit_length(),
             knobs=SimpleNamespace(hcu=SimpleNamespace(use_async_copy=False)),
         ),
-        # Fixed image contract. The C++ entry checks actual tensors at runtime.
-        # Only sync buffering is required. Compilation verifies the wave options.
+        # Fixed inference contract. The C++ entry checks actual tensors at runtime.
+        # Only sync buffering is required. The launcher forwards the wave options.
         _asm_eligible=lambda *args: True,
         _wide_enabled=lambda: True,
         _supports_buffer_mode=lambda: False,

@@ -16,9 +16,9 @@
 
 #include <ATen/core/Tensor.h>
 
-namespace flag_gems::hygon_fp8::aot {
+namespace flag_gems::hygon_fp8::jit {
 
-// Bind once on the worker's device, before graph capture. Returns the number of kernels.
+// Prepare all supported signatures before graph capture. Returns their unique count.
 int prepare(int device);
 
 // False permits the existing dispatcher to run. Submission errors always propagate.
@@ -28,4 +28,4 @@ bool try_run(const at::Tensor& a,
              const at::Tensor& sb,
              const at::Tensor& out);
 
-}  // namespace flag_gems::hygon_fp8::aot
+}  // namespace flag_gems::hygon_fp8::jit

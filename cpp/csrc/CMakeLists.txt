@@ -13,8 +13,8 @@
 # limitations under the License.
 
 pybind11_add_module(c_operators cstub.cpp)
-if(ENABLE_HYGON_FP8_AOT)
-  target_compile_definitions(c_operators PRIVATE FLAGGEMS_HYGON_FP8_AOT)
+if(FLAGGEMS_BACKEND STREQUAL HCU)
+  target_link_libraries(c_operators PRIVATE TritonJIT::triton_jit)
 endif()
 target_link_libraries(c_operators PUBLIC Torch::Torch_Python PRIVATE operators)
 set_target_properties(c_operators PROPERTIES

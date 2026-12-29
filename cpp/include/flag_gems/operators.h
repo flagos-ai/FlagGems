@@ -17,6 +17,27 @@
 #include "torch/torch.h"
 
 namespace flag_gems {
+#ifdef FLAGGEMS_USE_HCU
+// Dense prequantized FP8 GEMM. The out variant returns the caller's tensor.
+at::Tensor mm_w8a8_fp8(const at::Tensor &input,
+                       const at::Tensor &mat2,
+                       const at::Tensor &scale_a,
+                       const at::Tensor &scale_b,
+                       const std::optional<at::Tensor> &bias = std::nullopt,
+                       const std::optional<at::Tensor> &scale_result = std::nullopt,
+                       std::optional<at::ScalarType> out_dtype = std::nullopt,
+                       bool use_fast_accum = false);
+at::Tensor &mm_w8a8_fp8_out(const at::Tensor &input,
+                            const at::Tensor &mat2,
+                            const at::Tensor &scale_a,
+                            const at::Tensor &scale_b,
+                            const std::optional<at::Tensor> &bias,
+                            const std::optional<at::Tensor> &scale_result,
+                            std::optional<at::ScalarType> out_dtype,
+                            bool use_fast_accum,
+                            at::Tensor &out);
+#endif
+
 at::Tensor &exponential_(at::Tensor &self,
                          double lambd = 1.0,
                          c10::optional<at::Generator> gen = c10::nullopt);

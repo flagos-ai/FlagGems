@@ -906,31 +906,6 @@ def test_mm_w8a8_fp8_hygon_dynamic_m_program():
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
-def test_mm_w8a8_fp8_hygon_dynamic_m_abi():
-    host = importlib.import_module("flag_gems.runtime.backend._hygon.ops._fp8_host")
-    signature = dict(
-        A="*fp8e4nv",
-        B="*fp8e4nv",
-        SA="*fp32",
-        SB="*fp32",
-        C="*bf16",
-        M="i32",
-        ASM="constexpr",
-    )
-    src = SimpleNamespace(signature=signature, constants={}, attrs={})
-    assert host._scalar_args(src, (241,)) == [241]
-    for args in ((), (0,), (-1,), (True,), (2**31,), (241, 5120)):
-        assert host._scalar_args(src, args) is None
-    for extra in (dict(M="i64"), dict(M="constexpr"), dict(K="i32")):
-        src.signature = {**signature, **extra}
-        assert host._scalar_args(src, (241,)) is None
-    src.signature = signature
-    src.attrs = {(5,): [("tt.divisibility", 16)]}
-    assert host._scalar_args(src, (241,)) is None
-
-
-@pytest.mark.mm_w8a8
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
 def test_mm_w8a8_fp8_hygon_dynamic_m_kernel():
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
     plan = op._Plan(op._Algorithm.WS_WIDE, 128, 256)
@@ -949,7 +924,7 @@ def test_mm_w8a8_fp8_hygon_dynamic_m_kernel():
         storage.fill_(-7)
         kernel = op._asm_launch(*args, plan, False)
         hashes.add(kernel.hash)
-        assert op._fp8_host._scalar_args(kernel.src, (m,)) == [m]
+        assert kernel.src.signature["M"] == "i32"
         ref = _scaled_fp8_reference(*args[:4]).to(storage.dtype)
         torch.testing.assert_close(args[-1], ref, rtol=0.01, atol=0.01)
         assert (storage[m:] == -7).all()
@@ -1256,6 +1231,8 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
     ],
 )
 def test_mm_w8a8_fp8_hygon_extended_assembly_graph(monkeypatch, shape, block_m, family):
+    # This test forces the tuner cache. Heuristic inference ignores that cache.
+    monkeypatch.delenv("FLAGGEMS_HYGON_FP8_DISPATCH", raising=False)
     op = importlib.import_module(flag_gems.mm_w8a8_fp8_out.__module__)
     family = op._Plan(op._Algorithm[family[0]], *family[1:])
     m, n, k = shape
@@ -1804,7 +1781,6 @@ def test_mm_w8a8_fp8_hygon_derived_plans(monkeypatch):
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
-@pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize(
     "family_name,m,n,k",
     [
@@ -1813,17 +1789,17 @@ def test_mm_w8a8_fp8_hygon_derived_plans(monkeypatch):
         ("DIRECT_LDS", 504, 1792, 5120),
     ],
 )
-def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, fallback, family_name, m, n, k):
+def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, family_name, m, n, k):
+    # This test forces the tuner cache. Heuristic inference ignores that cache.
+    monkeypatch.delenv("FLAGGEMS_HYGON_FP8_DISPATCH", raising=False)
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
-    if fallback:
-        monkeypatch.setattr(op._fp8_host, "bind", lambda *args: None)
     monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
     monkeypatch.setenv("USE_FLAGTUNE", "0")
     default_sk1 = family_name == "DEFAULT"
     a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
     b = torch.randn((n, k), device=a.device).to(a.dtype).T
     sa = torch.ones((m, 1), device=a.device)
-    sb = torch.ones((n, 1), device=a.device)
+    sb = torch.ones((1, n), device=a.device)
     out = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
     args = (a, b, sa.view(-1), sb.view(-1), out)
     if not op._asm_eligible(*args) or op._launch_key(*args, m, n, k) is None:
@@ -1878,23 +1854,7 @@ def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, fallback, family_name, m, n
                     atol=0.01,
                 )
                 sa.mul_(0.5)
-            assert plan.kernel is not None
-            if fallback or op._fp8_host._extension() is None:
-                assert plan.native is None
-            else:
-                assert plan.native is not None
-                assert op._host_check is not None
-                # A rejected submission must execute through LibEntry once.
-                with monkeypatch.context() as rejected:
-                    rejected.setattr(plan, "native", lambda *args: False)
-                    result.fill_(float("nan"))
-                    op.mm_w8a8_fp8_out(updated, b, sa, sb, out=result)
-                    torch.testing.assert_close(
-                        result,
-                        _scaled_fp8_reference(updated, b, sa, sb).to(result.dtype),
-                        rtol=0.01,
-                        atol=0.01,
-                    )
+            assert plan.entry is not None
             assert not any(torch.is_tensor(x) for x in plan.static_args)
         torch.cuda.current_stream().wait_stream(stream)
     with monkeypatch.context() as strict:
@@ -1991,33 +1951,8 @@ def test_mm_w8a8_fp8_hygon_split_k_launch_cache(
         return entry_run(self, *args, **kwargs)
 
     monkeypatch.setattr(LibEntry, "run", record_entry)
-    if op._fp8_host._extension() is not None:
-        native = plan.native
-        assert native is not None
-
-        def submit(*args):
-            accepted = native(*args)
-            calls.append(accepted)
-            return accepted
-
-        monkeypatch.setattr(plan, "native", submit)
-        run()
-        assert calls == [True]
-        calls.clear()
-        monkeypatch.setattr(plan, "native", lambda *args: False)
     run()
     assert calls == ["entry"]
-
-    if op._fp8_host._extension() is not None and m == 1:
-        # A temporary profiler on first dispatch must not poison the plan.
-        op._LAUNCHES.clear()
-        with monkeypatch.context() as tracing:
-            tracing.setattr(op._fp8_host, "hooks_active", lambda: True)
-            run()
-            (plan,) = op._LAUNCHES.values()
-            assert plan.native is None
-        run()
-        assert plan.native is not None
 
 
 @pytest.mark.mm_w8a8
@@ -2596,45 +2531,127 @@ def test_mm_w8a8_fp8_hygon_fill_missing_buckets(tmp_path, monkeypatch):
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
-def test_mm_w8a8_fp8_hygon_optional_aot(monkeypatch):
+def test_mm_w8a8_fp8_hygon_optional_jit(monkeypatch):
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
-    monkeypatch.setattr(op, "_aot_launch", None)
+    monkeypatch.setattr(op._fp8_host, "operators", None)
     monkeypatch.setattr(op._fp8_host, "_extension", lambda: SimpleNamespace())
-    assert op.prepare_aot() == 0
-    assert op._aot_launch is None
+    assert op.prepare_jit() == op.prepare_aot() == 0
+    assert op._fp8_host.operators is None
 
-    def fail(*args):
-        raise RuntimeError("AOT failure")
+    def fail(*args, **kwargs):
+        raise RuntimeError("preload failure")
 
     monkeypatch.setattr(op, "_instrumented", lambda: False)
     monkeypatch.setattr(
-        op._fp8_host, "_extension", lambda: SimpleNamespace(prepare_aot=fail)
+        op._fp8_host, "_extension", lambda: SimpleNamespace(prepare_jit=fail)
     )
-    with pytest.raises(RuntimeError, match="AOT failure"):
-        op.prepare_aot()
-    assert op._aot_launch is None
-    monkeypatch.setattr(op, "_aot_launch", fail)
+    with pytest.raises(RuntimeError, match="preload failure"):
+        op.prepare_jit()
+    assert op._fp8_host.operators is None
+    monkeypatch.setattr(
+        op._fp8_host, "operators", SimpleNamespace(mm_w8a8_fp8_out=fail)
+    )
     dummy = torch.empty(1)
-    with pytest.raises(RuntimeError, match="AOT failure"):
+    with pytest.raises(RuntimeError, match="preload failure"):
         op.mm_w8a8_fp8_out(dummy, dummy, dummy, dummy, out=dummy)
 
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
-def test_mm_w8a8_fp8_hygon_aot_graph(monkeypatch):
+@pytest.mark.parametrize("entry", ["python", "pybind", "dispatcher"])
+def test_mm_w8a8_fp8_hygon_public_contract(entry, monkeypatch):
+    from flag_gems import config
+
+    if entry != "python" and not hasattr(config.c_operators, "mm_w8a8_fp8_out"):
+        pytest.skip("requires HCU C++ extension")
+    api = {
+        "python": flag_gems,
+        "pybind": config.c_operators,
+        "dispatcher": torch.ops.flag_gems,
+    }[entry]
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
+    m, n, k = 32, 16, 64
+    a = torch.randn(m, k, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn(n, k, device="cuda").to(a.dtype).T
+    sa, sb = _external_scales(a, b, rowwise=True)
+    kwargs = dict(input=a, mat2=b, scale_a=sa[:, None], scale_b=sb[None, :])
+    ref = _scaled_fp8_reference(a, b, sa, sb)
+    result = api.mm_w8a8_fp8(**kwargs)
+    torch.testing.assert_close(result, ref.bfloat16(), rtol=0.01, atol=0.01)
+    out = torch.empty(0, device=a.device, dtype=torch.float32)
+    assert api.mm_w8a8_fp8_out(**kwargs, out_dtype=out.dtype, out=out) is out
+    torch.testing.assert_close(out, ref, rtol=5e-4, atol=0.003)
+    if entry == "python":
+        assert api.mm_w8a8_fp8(**kwargs, out=out) is out
+        assert api.mm_w8a8_fp8(a, b, sa, sb, torch.float16).dtype == torch.float16
+    elif entry == "dispatcher":
+        assert "Tensor(a!) out) -> Tensor(a!)" in str(
+            api.mm_w8a8_fp8_out.default._schema
+        )
+    for dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        fp8 = api.mm_w8a8_fp8(a, b, sa, sb, out_dtype=dtype)
+        torch.testing.assert_close(
+            fp8.float(), ref.to(dtype).float(), rtol=0.001, atol=0.002
+        )
+    for key in ("bias", "scale_result"):
+        with pytest.raises(
+            (NotImplementedError, RuntimeError), match="bias or scale_result"
+        ):
+            api.mm_w8a8_fp8(**kwargs, **{key: sa})
+    with pytest.raises(
+        (ValueError, RuntimeError), match="out_dtype must match out.dtype"
+    ):
+        api.mm_w8a8_fp8_out(**kwargs, out_dtype=torch.float16, out=out)
+    with pytest.raises((ValueError, RuntimeError), match="scale_a must be a scalar"):
+        api.mm_w8a8_fp8_out(a, b, sa[None, :], sb, out=out)
+    with pytest.raises((ValueError, RuntimeError), match="scale_b must be a scalar"):
+        api.mm_w8a8_fp8_out(a, b, sa, sb[:, None], out=out)
+    with pytest.raises((ValueError, RuntimeError), match="out must have shape"):
+        api.mm_w8a8_fp8_out(**kwargs, out=out[:1])
+    torch.testing.assert_close(out, ref, rtol=5e-4, atol=0.003)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_jit_graph(monkeypatch):
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
-    if not hasattr(op._fp8_host._extension(), "prepare_aot"):
-        pytest.skip("requires ENABLE_HYGON_FP8_AOT")
+    if not hasattr(op._fp8_host._extension(), "prepare_jit"):
+        pytest.skip("requires HCU JIT extension")
     if not op._is_gfx938(torch.device(flag_gems.device)):
         pytest.skip("requires gfx938")
     monkeypatch.setenv("USE_FLAGTUNE", "0")
     monkeypatch.setenv("FLAGGEMS_HYGON_FP8_DISPATCH", "heuristic")
     monkeypatch.setenv("FLAGGEMS_HYGON_FP8_WS_WIDE", "1")
     monkeypatch.delenv("FLAGGEMS_HYGON_FP8_PROFILE", raising=False)
-    monkeypatch.setattr(op, "_aot_launch", None)
-    monkeypatch.setattr(op, "_run", lambda *args, **kw: pytest.fail("AOT fallback"))
+    monkeypatch.setattr(op._fp8_host, "operators", None)
+    monkeypatch.setattr(
+        op, "_run", lambda *args, **kw: pytest.fail("unexpected fallback")
+    )
+    count = op.prepare_jit()
+    assert count > 0
+    frozen = op._fp8_host._extension()._Freeze()
     monkeypatch.setattr(op.triton, "compile", lambda *args, **kw: pytest.fail("JIT"))
-    assert op.prepare_aot() == op.prepare_aot() == 141
+    assert op.prepare_jit() == op.prepare_aot() == count
+
+    # A miss during capture alone would not detect a cold launch *before*
+    # capture. Freeze first and require native acceptance for every row count.
+    _, projections = op._gfx938_rules()
+    assert len(projections) == 7
+    for n, k in projections:
+        a = torch.zeros((1024, k), device="cuda", dtype=torch.float8_e4m3fn)
+        b = torch.zeros((n, k), device="cuda", dtype=a.dtype).T
+        sa = torch.ones(1024, device="cuda")
+        sb = torch.ones(n, device="cuda")
+        out = torch.empty((1024, n), device="cuda", dtype=torch.bfloat16)
+        for m in range(1, 1025):
+            assert op._fp8_host._extension().try_jit(a[:m], b, sa[:m], sb, out[:m]), (
+                m,
+                n,
+                k,
+            )
+        assert not out.count_nonzero()
+    torch.cuda.synchronize()
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         for m, n, k in (
@@ -2660,8 +2677,17 @@ def test_mm_w8a8_fp8_hygon_aot_graph(monkeypatch):
             out.fill_(float("nan"))
             graph.replay()
             torch.testing.assert_close(out, ref, atol=0.01, rtol=0.01)
-        assert not op._try_aot(a, b, sa, sb, out.float())
-        assert not op._try_aot(a, b, sa[1:], sb, out)
+        for api in (flag_gems, op._fp8_host.operators, torch.ops.flag_gems):
+            empty = torch.empty(0, device=a.device, dtype=out.dtype)
+            assert api.mm_w8a8_fp8_out(a, b, sa, sb, out=empty) is empty
+            torch.testing.assert_close(empty, ref, atol=0.01, rtol=0.01)
+            with pytest.raises(ValueError, match="scale_a must be a scalar"):
+                api.mm_w8a8_fp8_out(a, b, sa.T, sb, out=out)
+            with pytest.raises(ValueError, match="scale_b must be a scalar"):
+                api.mm_w8a8_fp8_out(a, b, sa, sb.T, out=out)
+        assert not op._fp8_host._extension().try_jit(a, b, sa, sb, out.float())
+        assert not op._fp8_host._extension().try_jit(a, b, sa[1:], sb, out)
         monkeypatch.setenv("FLAGGEMS_HYGON_FP8_PROFILE", "override.json")
-        assert not op._try_aot(a, b, sa, sb, out)
+        assert not op._fp8_host._extension().try_jit(a, b, sa, sb, out)
     stream.synchronize()
+    del frozen

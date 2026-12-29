@@ -16,14 +16,10 @@
 #include <gtest/gtest.h>
 
 #include "flag_gems/hygon_fp8_host.h"
+#include "flag_gems/hygon_fp8_jit.h"
+#include "flag_gems/operators.h"
 
 namespace flag_gems::hygon_fp8 {
-
-TEST(HygonFp8Host, RejectsInvalidBindings) {
-  EXPECT_THROW(Launch(0, 1, 1, 1, 256, 0, 0, 0, true, {}), c10::Error);
-  EXPECT_THROW(Launch(1, 1, 1, 1, 256, 0, 0, 0, true, std::vector<int32_t>(10)), c10::Error);
-  EXPECT_THROW(Launch(1, 1, 1, 1, 256, 0, 0, 0, false, {1}), c10::Error);
-}
 
 TEST(HygonFp8Host, RejectsHostPointersBeforeSubmission) {
   auto a = at::empty({16, 32}, at::kFloat8_e4m3fn);
@@ -31,11 +27,13 @@ TEST(HygonFp8Host, RejectsHostPointersBeforeSubmission) {
   auto c = at::empty({16, 64}, at::kBFloat16);
   auto sa = at::empty({16}, at::kFloat);
   auto sb = at::empty({64}, at::kFloat);
+  EXPECT_THROW(flag_gems::mm_w8a8_fp8(a, b, sa, sb), c10::ValueError);
+  EXPECT_THROW(flag_gems::mm_w8a8_fp8_out(a, b, sa, sb, {}, {}, at::kFloat, false, c), c10::ValueError);
+  EXPECT_THROW(flag_gems::mm_w8a8_fp8(sa, sb, sa, sb), c10::ValueError);
+  EXPECT_THROW(flag_gems::mm_w8a8_fp8(c, b, sa, sb), c10::ValueError);
+  EXPECT_THROW(flag_gems::mm_w8a8_fp8(a.to(at::kFloat), b, sa, sb), c10::TypeError);
   EXPECT_FALSE(eligible(a, b, sa, sb, c));
-  for (bool tiled : {false, true}) {
-    Launch launch(1, 1, 1, 1, 256, 0, 0, 0, tiled, {});
-    EXPECT_FALSE(launch(a, b, c, sa, sb));
-  }
+  EXPECT_FALSE(jit::try_run(a, b, sa, sb, c));
 }
 
 }  // namespace flag_gems::hygon_fp8

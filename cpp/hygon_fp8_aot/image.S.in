@@ -1,9 +1,0 @@
-.section .rodata,"a",@progbits
-.balign 4096
-.globl fg_fp8_image
-.hidden fg_fp8_image
-.type fg_fp8_image, @object
-fg_fp8_image:
-.incbin "@image@"
-.size fg_fp8_image, .-fg_fp8_image
-.section .note.GNU-stack,"",@progbits
