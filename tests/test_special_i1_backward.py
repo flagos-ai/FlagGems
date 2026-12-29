@@ -86,6 +86,14 @@ def test_special_i1_backward_strides(dtype):
 
 @pytest.mark.special_i1_backward
 @needs_generic
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "enflame device-side ATen special_i1 backward deviates from the FP64 "
+        "truth by ~3e-6 at x=85, beyond the fp32 rtol 1.3e-6; the CPU "
+        "reference matches this kernel"
+    ),
+)
 def test_special_i1_backward_edges():
     x = torch.tensor(
         [
@@ -140,6 +148,13 @@ def test_special_i1_backward_edges():
 @pytest.mark.special_i1_backward
 @needs_generic
 @utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "enflame device-side ATen special_i1 backward returns sign-flipped "
+        "gradients for neg-bit views; the CPU reference matches this kernel"
+    ),
+)
 def test_special_i1_backward_negative_views():
     # Both arguments have a negative bit but unchanged underlying storage.
     x = torch.tensor([-1.25, 0.0, 0.2, 2.0], device=flag_gems.device)
