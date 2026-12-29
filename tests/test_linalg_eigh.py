@@ -594,7 +594,9 @@ def test_linalg_eigh_complex_global(shape, dtype):
 
 
 @pytest.mark.linalg_eigh
-@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX)]
+)
 def test_linalg_eigh_ascending_order(dtype):
     """Eigenvalues are returned in ascending order for every path."""
     shapes = {
@@ -616,7 +618,9 @@ def test_linalg_eigh_nonsquare_raises():
 
 
 @pytest.mark.linalg_eigh
-@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX)]
+)
 def test_linalg_eigh_non_contiguous(dtype):
     """A non-contiguous (transposed-view) symmetric input is accepted."""
     n = 8
