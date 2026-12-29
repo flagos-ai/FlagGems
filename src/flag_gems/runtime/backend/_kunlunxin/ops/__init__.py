@@ -1264,6 +1264,7 @@ from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .unique_dim_consecutive import unique_dim_consecutive
 from .unsafe_index import unsafe_index, unsafe_index_backward
+from .unsafe_index_put import unsafe_index_put, unsafe_index_put_backward
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d  # noqa: F401
@@ -2664,6 +2665,8 @@ __all__ = [
     "unique_dim_consecutive",
     "unsafe_index",
     "unsafe_index_backward",
+    "unsafe_index_put",
+    "unsafe_index_put_backward",
     "upsample_bilinear2d",
     "upsample_linear1d",
     "upsample_linear1d_backward",
@@ -3072,3 +3075,26 @@ def _patch_linalg_eigvalsh_ops_module():
 
 
 _patch_linalg_eigvalsh_ops_module()
+
+
+# --- Route flag_gems.ops.unsafe_index_put to the vendor kernels ----------------
+# Some tests and benchmark helpers call ``flag_gems.ops.unsafe_index_put``
+# directly; SpecOpRegistrar only swaps the top-level ``flag_gems`` name, so
+# point the ops package attribute at the same vendor wrapper.
+_unsafe_index_put_ops_patched = False
+
+
+def _patch_unsafe_index_put_ops_module():
+    global _unsafe_index_put_ops_patched
+    if _unsafe_index_put_ops_patched:
+        return
+    _unsafe_index_put_ops_patched = True
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        flag_gems.ops.unsafe_index_put = unsafe_index_put
+        flag_gems.ops.unsafe_index_put_backward = unsafe_index_put_backward
+
+
+_patch_unsafe_index_put_ops_module()
