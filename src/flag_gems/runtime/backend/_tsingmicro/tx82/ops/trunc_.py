@@ -28,8 +28,15 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def trunc_func(x):
-    x_fp32 = x.to(tl.float32)
-    return tl_extra_shim.trunc(x_fp32).to(x.dtype)
+    if x.dtype == tl.float64:
+        # float32 cannot hold every float64, so this type is truncated as it is.
+        return tl_extra_shim.trunc(x)
+    elif x.dtype.is_floating():
+        x_fp32 = x.to(tl.float32)
+        return tl_extra_shim.trunc(x_fp32).to(x.dtype)
+    else:
+        # An integer is its own truncation, and float32 cannot hold all of them.
+        return x
 
 
 def trunc(A):

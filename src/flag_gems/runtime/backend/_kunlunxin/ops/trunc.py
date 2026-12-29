@@ -78,6 +78,9 @@ def trunc_masked_kernel(x_ptr, y_ptr, numel, BLOCK: tl.constexpr):
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=config_)
 @triton.jit
 def trunc_func(x):
+    if not x.dtype.is_floating():
+        # An integer is its own truncation, and float32 cannot hold all of them.
+        return x
     return _trunc_fp32(x.to(tl.float32)).to(x.dtype)
 
 
