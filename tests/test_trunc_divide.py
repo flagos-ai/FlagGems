@@ -216,3 +216,21 @@ def test_trunc_div_scalar_tensor_int(shape, dtype):
     res_out = flag_gems.div_mode(scalar, inp2, rounding_mode="trunc")
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.div_mode
+@pytest.mark.trunc_divide
+@pytest.mark.parametrize("reverse", [False, True])
+def test_trunc_div_mixed_tensor_broadcast(reverse):
+    # A single-element integer tensor is still a tensor for dispatch.
+    # Its value must not be rounded to fp16 before truncation.
+    a = torch.tensor([65504.0, -65504.0, 32752.0], dtype=torch.float16)
+    b = torch.tensor([65505], dtype=torch.int64)
+    if reverse:
+        a, b = b, a
+    expected = torch.div(a, b, rounding_mode="trunc")
+    actual = flag_gems.div_mode(
+        a.to(flag_gems.device), b.to(flag_gems.device), rounding_mode="trunc"
+    )
+    assert actual.dtype == expected.dtype
+    utils.gems_assert_equal(actual, expected)

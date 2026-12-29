@@ -20,6 +20,7 @@ import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.ops.div import _trunc_divide_scalars as trunc_div_scalars
+from flag_gems.ops.div import trunc_divide as _generic_trunc_divide
 from flag_gems.utils import tl_extra_shim
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -666,22 +667,23 @@ def trunc_div_int_func_scalar_tensor(x, y):
 
 def trunc_divide(A, B):
     logger.debug("GEMS_KUNLUNXIN TRUNC_DIVIDE")
-    # Integer types: use dedicated int kernels (Triton // is C-style truncation)
-    if isinstance(A, torch.Tensor) and not A.is_floating_point():
-        if isinstance(B, torch.Tensor):
-            return trunc_div_int_func(A, B)
-        else:
-            return trunc_div_int_func_tensor_scalar(A, B)
-    if isinstance(B, torch.Tensor) and not B.is_floating_point():
-        return trunc_div_int_func_scalar_tensor(A, B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        # Promote mixed operands before truncation. In particular, rounding
+        # int64(65505) to fp16 first would turn 65504 / 65505 into one.
+        if A.dtype != B.dtype:
+            return _generic_trunc_divide(A, B)
+        if not A.is_floating_point():
+            return trunc_div_int_func(A, B)
         return trunc_div_func(A, B)
-    elif isinstance(A, torch.Tensor):
+    if isinstance(A, torch.Tensor):
+        if not A.is_floating_point():
+            return trunc_div_int_func_tensor_scalar(A, B)
         return trunc_div_func_tensor_scalar(A, B)
-    elif isinstance(B, torch.Tensor):
+    if isinstance(B, torch.Tensor):
+        if not B.is_floating_point():
+            return trunc_div_int_func_scalar_tensor(A, B)
         return trunc_div_func_scalar_tensor(A, B)
-    else:
-        return trunc_div_scalars(A, B)
+    return trunc_div_scalars(A, B)
 
 
 def trunc_divide_(A, B):
