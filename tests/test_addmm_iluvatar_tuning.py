@@ -195,12 +195,10 @@ def test_addmm_iluvatar_tuning_shape(M, N, K, dtype):
         "128x128x128_candidates:",
         len(claimed_target_candidates),
     )
-    # The controlled BI-V150 run selects 128x128x64 for M=96, N=K=4096:
-    # top_k=15 selects 64x256x64, while top_k=64 selects this faster tile.
-    # The originally claimed 128x128x128 is timed but is not the winner.
-    # Keep an explicit expected winner so a silent change in shortlist
-    # behavior is caught.
-    assert _tile(best) == (128, 128, 64), (
+    # With the corrected masked-load/layout path, top_k=64 selects the
+    # 128x128x128 tile for this shape. Keep an explicit expected winner so a
+    # silent change in shortlist behavior is caught.
+    assert _tile(best) == (128, 128, 128), (
         "unexpected top_k=64 winner; update the performance evidence and "
         "PR description before changing this assertion"
     )
