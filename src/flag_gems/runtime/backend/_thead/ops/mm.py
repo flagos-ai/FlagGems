@@ -2177,18 +2177,6 @@ def _run_ppu_mm(
     M, K = a.shape
     _, N = b.shape
     b_transposed = _b_transposed_layout(b)
-    if (
-        b_transposed
-        and _PPU_DESCRIPTOR_MAX_N < N <= 2 * _PPU_DESCRIPTOR_MAX_N
-        and _PPU_ULTRA_WIDE_DIRECT_M_MAX < M <= 128
-        and K == 2 * _GEMV_REDUCTION_TILE
-        and a.dtype == out.dtype
-    ):
-        from .wide_nt_gemm import has_aligned_operands, run_wide_nt_gemm
-
-        if has_aligned_operands(a, b):
-            with _ppu_device_context(a):
-                return run_wide_nt_gemm(a, b, out, bias=bias, alpha=alpha, beta=beta)
     fuse_addmm = bias is not None
     expanded_bias = bias.broadcast_to((M, N)) if fuse_addmm else out
 
@@ -2765,20 +2753,6 @@ def _select_ppu_gemm_route(
     return route
 
 
-def prefers_packed_gemm(m, n, k, b_transposed):
-    pitch_alignment = 16  # AIU requires 32-byte rows for 16-bit inputs.
-    # Bound the extra copies to low output parallelism with enough reduction
-    # work to repay packing. Dense, aligned operands already use AIU.
-    return (
-        32 <= m <= 128
-        and 128 <= n <= 512
-        and 1536 <= k <= 4096
-        and (
-            k % pitch_alignment != 0 or (not b_transposed and n % pitch_alignment != 0)
-        )
-    )
-
-
 def _dispatch_ppu_gemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -2798,13 +2772,6 @@ def _dispatch_ppu_gemm(
         return _run_ppu_gemv_mm(a, b, out, bias=bias, alpha=alpha, beta=beta)
     b_transposed = _b_transposed_layout(b)
     aiu_load_mask = _aiu_load_mask(a, b) if b_transposed else 0
-    if out.dtype == a.dtype and prefers_packed_gemm(M, N, K, b_transposed):
-        from .packed_gemm import run_packed_gemm
-
-        with _ppu_device_context(a):
-            return run_packed_gemm(
-                a, b, out, bias=bias, alpha=alpha, beta=beta, b_transposed=b_transposed
-            )
     if (
         output_dtype == torch.float32
         and a.dtype == torch.float16

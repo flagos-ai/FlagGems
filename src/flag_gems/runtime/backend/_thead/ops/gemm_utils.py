@@ -957,11 +957,3 @@ if HAS_PPU_TLE:
 
 else:
     _ppu_gemm_tile = None
-
-
-def _needs_wide_bias_offsets(bias):
-    """Check element offsets relative to the start of a broadcast bias view."""
-    return (
-        sum((size - 1) * stride for size, stride in zip(bias.shape, bias.stride()))
-        >= 2**31
-    )
