@@ -33,5 +33,5 @@ def isnan_func(x):
 
 
 def isnan(A):
-    logger.debug("GEMS_ENFLAME ISNAN")
+    logger.debug("GEMS_ENFLAME_GCU300 ISNAN")
     return isnan_func(A)

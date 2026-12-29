@@ -53,7 +53,7 @@ def xlogy_func_scalar_tensor(x, y):
 
 
 def xlogy(self, other):
-    logger.debug("GEMS_TSINGMICRO XLOGY")
+    logger.debug("GEMS_TSINGMICRO_TX81 XLOGY")
     return xlogy_func(self, other)
 
 

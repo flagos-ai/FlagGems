@@ -15,10 +15,12 @@ if VENDOR == "nvidia":
 else:
     _TEST_DTYPES = [torch.float32]
 
-# pivot=False is only supported on CUDA
+# pivot=False is only supported on CUDA.  On kunlunxin the torch build reports
+# device type "cuda", so gate on the vendor as well (matching
+# test_linalg_lu_factor.py and benchmark/test_linalg_lu.py).
 if utils.TO_CPU:
     _PIVOT_VALUES = [True]
-elif DEVICE == "cuda":
+elif DEVICE == "cuda" and VENDOR != "kunlunxin":
     _PIVOT_VALUES = [True, False]
 else:
     _PIVOT_VALUES = [True]

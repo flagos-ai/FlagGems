@@ -71,6 +71,7 @@ _NUM_WARPS = 4
 
 
 def special_bessel_j0(A):
+    logger.debug("GEMS_METAX SPECIAL_BESSEL_J0")
     out = torch.empty_like(A)
     n = A.numel()
     if n == 0:

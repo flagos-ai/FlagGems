@@ -26,9 +26,13 @@ Semantics reproduced from ATen's ``aten::_foreach_tan_``:
     storage raises.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # flagtree / triton 3.x
     import triton.language.extra.libdevice as _ld
@@ -411,6 +415,7 @@ def _launch_strided(t, n, complex_):
 
 def foreach_tan_(self):
     # ---- ATen-compatible argument validation (before any mutation) ----
+    logger.debug("GEMS_METAX FOREACH_TAN_")
     if not isinstance(self, (list, tuple)):
         raise TypeError(
             "_foreach_tan_(): argument 'self' (position 1) must be tuple of "

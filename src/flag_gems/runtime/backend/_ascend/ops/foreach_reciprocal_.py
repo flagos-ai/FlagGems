@@ -51,9 +51,13 @@ No tensor data is copied, staged or materialised by the host, and empty tensors
 launch nothing.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 8192
 _MAX_RANK = 4
@@ -392,6 +396,7 @@ def _reject(dtype):
 
 
 def foreach_reciprocal_(self):
+    logger.debug("GEMS_ASCEND FOREACH_RECIPROCAL_")
     if not isinstance(self, (list, tuple)):
         if isinstance(self, torch.Tensor):
             raise TypeError(

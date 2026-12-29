@@ -1045,7 +1045,7 @@ def _embedding_bag_backward(
             per_sample_weights,
             padding_idx,
         )
-    logger.debug("GEMS_ENFLAME _EMBEDDING_BAG_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _EMBEDDING_BAG_BACKWARD")
     return _embedding_bag_backward_impl(
         grad,
         indices,

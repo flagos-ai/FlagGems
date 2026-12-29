@@ -129,9 +129,14 @@ def _launch_upsample_nearest_exact1d_kernel(input, out, output_size=None, scale=
     sN_in, sC_in, sW_in = input.stride()
     sN_out, sC_out, sW_out = out.stride()
 
-    BLOCK_W = 256
     NC_total = N * C
-    grid_y = min(NC_total, 255)
+    # One program covers a whole output row when the row fits in 1024 lanes:
+    # with BLOCK_W=256 / grid_y=255 the [16,32,512]->[1024] core shape ran
+    # 1020 programs of 1KB each (21 waves of 48 CTAs) and lost 6x to the native
+    # op.  48 y-programs (one per SIP) with a full row per iteration keep the
+    # launch to a single wave for every core shape.
+    BLOCK_W = min(1024, max(64, triton.next_power_of_2(OW)))
+    grid_y = min(NC_total, 48)
     grid = (triton.cdiv(OW, BLOCK_W), grid_y)
 
     use_scales = scale is not None and output_size is None
@@ -226,7 +231,7 @@ def _prepare_out_tensor(in_t, out_w, scale_w, dtype=None, device=None):
 
 
 def _upsample_nearest_exact1d(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME UPSAMPLE_NEAREST_EXACT1D")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_NEAREST_EXACT1D")
     in_t, _, out_w, scale_w = _extract_io_and_params(args, kwargs, expect_out=False)
     out_t = _prepare_out_tensor(in_t, out_w, scale_w)
     if out_t.numel() == 0:
@@ -237,7 +242,7 @@ def _upsample_nearest_exact1d(*args, **kwargs):
 
 
 def _upsample_nearest_exact1d_out(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME UPSAMPLE_NEAREST_EXACT1D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_NEAREST_EXACT1D_OUT")
     in_t, out_t, out_w, scale_w = _extract_io_and_params(args, kwargs, expect_out=True)
     if out_t.ndim != 3:
         raise ValueError(
@@ -257,7 +262,7 @@ def _upsample_nearest_exact1d_out(*args, **kwargs):
 
 
 def _upsample_nearest_exact1d_vec(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME UPSAMPLE_NEAREST_EXACT1D_VEC")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_NEAREST_EXACT1D_VEC")
     # Treat vec the same as base variant, allowing list-like output_size/scales
     in_t, _, out_w, scale_w = _extract_io_and_params(args, kwargs, expect_out=False)
     out_t = _prepare_out_tensor(in_t, out_w, scale_w)
