@@ -21,6 +21,7 @@ from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
 vendor_name = flag_gems.vendor_name
+IS_KUNLUNXIN = vendor_name == "kunlunxin"
 
 pytestmark = pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
@@ -221,32 +222,59 @@ def _reference_output(inp, weight, padding, stride, dilation, groups, dtype):
     ndim = inp.ndim - 2
     ref_inp = utils.to_reference(inp, True)
     ref_weight = utils.to_reference(weight, True)
-    try:
-        out = _CONV_REF_FN[ndim](
-            ref_inp,
-            ref_weight,
-            bias=None,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-        )
-    except RuntimeError:
-        # MUDNN rejects some grouped convolutions on musa (e.g. groups=2 with
-        # a 3x3 kernel, failing in mudnnGetConvolutionForwardWorkspaceSize).
-        # Compute those references on CPU rather than failing the operator test
-        # over a vendor gap. --ref cpu already takes this path for every case.
-        if vendor_name != "mthreads" or ref_inp.device.type == "cpu":
-            raise
-        out = _CONV_REF_FN[ndim](
-            ref_inp.to("cpu"),
-            ref_weight.to("cpu"),
-            bias=None,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-        ).to(ref_inp.device)
+    if IS_KUNLUNXIN:
+        # Kunlunxin's on-device conv3d reference rejects some configurations
+        # (e.g. a 1x1x1 kernel with padding, failing with
+        # CUDNN_STATUS_EXECUTION_FAILED). Retry those references on the CPU so
+        # the operator test is not failed by a vendor reference gap; --ref cpu
+        # already takes this path for every case.
+        try:
+            out = _CONV_REF_FN[ndim](
+                ref_inp,
+                ref_weight,
+                bias=None,
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                groups=groups,
+            )
+        except RuntimeError:
+            out = _CONV_REF_FN[ndim](
+                ref_inp.to("cpu"),
+                ref_weight.to("cpu"),
+                bias=None,
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                groups=groups,
+            ).to(ref_inp.device)
+    else:
+        try:
+            out = _CONV_REF_FN[ndim](
+                ref_inp,
+                ref_weight,
+                bias=None,
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                groups=groups,
+            )
+        except RuntimeError:
+            # MUDNN rejects some grouped convolutions on musa (e.g. groups=2 with
+            # a 3x3 kernel, failing in mudnnGetConvolutionForwardWorkspaceSize).
+            # Compute those references on CPU rather than failing the operator test
+            # over a vendor gap. --ref cpu already takes this path for every case.
+            if vendor_name != "mthreads" or ref_inp.device.type == "cpu":
+                raise
+            out = _CONV_REF_FN[ndim](
+                ref_inp.to("cpu"),
+                ref_weight.to("cpu"),
+                bias=None,
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                groups=groups,
+            ).to(ref_inp.device)
     return out.to(dtype)
 
 
