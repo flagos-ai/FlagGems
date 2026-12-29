@@ -196,8 +196,8 @@ def is_flat_addressable(t: torch.Tensor) -> bool:
     This is ``is_non_overlapping_and_dense``: the storage span equals ``numel``,
     which is precisely what flat indexing assumes.  A transposed but dense
     tensor qualifies -- its elements are visited in memory order, and the
-    output allocated by ``empty_like`` carries the same stride, so the flat
-    mapping stays element-wise correct.
+    output must carry the same stride so the flat mapping stays element-wise
+    correct.
 
     Computed here instead of calling ``torch.ops.aten`` to avoid a dispatcher
     round trip on the hot path; verified to agree with the ATen predicate on
@@ -221,6 +221,23 @@ def is_flat_addressable(t: torch.Tensor) -> bool:
             return False
         expected *= size
     return True
+
+
+def _empty_unary_out(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Allocate a foreach-unary output covering ``t``'s dense storage slots.
+
+    ``torch.empty_like`` reproduces a dense non-contiguous tensor's stride on
+    CUDA/CPU, but Ascend's ``torch_npu`` returns a base-format (contiguous)
+    tensor instead.  The flat kernel walks ``t``'s storage order, so a
+    contiguous result would place the values in the wrong logical positions
+    for transposed/permuted inputs.  Request the strides explicitly for those
+    dense views; contiguous and staged inputs keep the cheaper ``empty_like``.
+    """
+    if t.is_contiguous():
+        if dtype == t.dtype:
+            return torch.empty_like(t)
+        return torch.empty_like(t, dtype=dtype)
+    return torch.empty_strided(t.shape, t.stride(), dtype=dtype, device=t.device)
 
 
 def has_internal_overlap(t: torch.Tensor) -> bool:
@@ -1999,21 +2016,23 @@ def foreach_unary(
         # False just falls through to the full predicate, so the boolean is
         # unchanged.  ``_IS_CONTIGUOUS`` is the module-level unbound descriptor
         # defined with the grouping helpers below.
-        if uniform and (
-            all(map(_IS_CONTIGUOUS, tensors)) or all(map(is_flat_addressable, tensors))
-        ):
+        all_contiguous = uniform and all(map(_IS_CONTIGUOUS, tensors))
+        if uniform and (all_contiguous or all(map(is_flat_addressable, tensors))):
             if inplace:
                 # Flat implies non-overlapping and dense, so the overlap probe
                 # cannot change the answer and no staging copy is needed.
                 _launch_group(tensors, tensors, kernel_fn, dtype, device, False)
                 return tensors
-            if out_dtype == dtype:
-                # One-argument form: it skips the keyword's dispatch work and
-                # allocates the identical tensor whenever the output dtype is
-                # the input's, which is the float case.
-                dsts = list(map(torch.empty_like, tensors))
+            if all_contiguous:
+                if out_dtype == dtype:
+                    # One-argument form: it skips the keyword's dispatch work
+                    # and allocates the identical tensor whenever the output
+                    # dtype is the input's, which is the float case.
+                    dsts = list(map(torch.empty_like, tensors))
+                else:
+                    dsts = [torch.empty_like(t, dtype=out_dtype) for t in tensors]
             else:
-                dsts = [torch.empty_like(t, dtype=out_dtype) for t in tensors]
+                dsts = [_empty_unary_out(t, out_dtype) for t in tensors]
             _launch_group(tensors, dsts, kernel_fn, dtype, device, False)
             return dsts
 
@@ -2058,20 +2077,14 @@ def foreach_unary(
             src = t if flat else t.contiguous()
             if src is not t:
                 _STATS.staged_inputs += 1
-            # empty_like reproduces PyTorch's foreach output stride policy: it
-            # keeps a dense tensor's stride (so transposed inputs give
-            # transposed outputs) and normalizes everything else to contiguous.
+            # The output keeps a dense tensor's stride (transposed inputs give
+            # transposed outputs) so the flat kernel's storage-order store maps
+            # back to the right logical positions on every backend.
             # One allocation per tensor, not one packed buffer plus unbind, is
             # also what keeps aliasing observable-equivalent to ATen: no two
             # outputs of a call share a storage (checked on two 4x4,
             # mixed-shape, transposed, zero-dim and one-element lists).
-            if out_dtype == src.dtype:
-                # The one-argument form is measurably cheaper (it skips the
-                # keyword's dispatch work) and allocates the identical tensor
-                # when the output dtype is the input's -- the float case.
-                dst = torch.empty_like(src)
-            else:
-                dst = torch.empty_like(src, dtype=out_dtype)
+            dst = _empty_unary_out(src, out_dtype)
             results.append(dst)
             dsts.append(dst)
         srcs.append(src)
@@ -2153,16 +2166,9 @@ def _foreach_unary_grouped(
             src = t if flat else t.contiguous()
             if src is not t:
                 _STATS.staged_inputs += 1
-            # empty_like reproduces PyTorch's foreach output stride policy: it
-            # keeps a dense tensor's stride (so transposed inputs give
-            # transposed outputs) and normalizes everything else to contiguous.
-            if out_dtype == src.dtype:
-                # The one-argument form is measurably cheaper (it skips the
-                # keyword's dispatch work) and allocates the identical tensor
-                # when the output dtype is the input's -- the float case.
-                dst = torch.empty_like(src)
-            else:
-                dst = torch.empty_like(src, dtype=out_dtype)
+            # Keep a dense tensor's stride (transposed inputs give transposed
+            # outputs) so flat storage-order stores stay element-wise correct.
+            dst = _empty_unary_out(src, out_dtype)
             results[i] = dst
 
         bucket = buckets.get(key)
