@@ -831,16 +831,27 @@ def test_underlying_linalg_eigh_no_vectors_complex_global(shape, dtype):
 # ---------------------------------------------------------------------------
 
 
-def _skip_if_klx_fp64(dtype):
-    """Skip fp64-only dtype checks on devices without an fp64 datapath.
+def _skip_if_unsupported_fp64(dtype):
+    """Skip fp64-only dtype checks on devices without a working fp64 datapath.
 
     Kunlunxin reports support_fp64=False and narrows float64 device tensors to
-    float32, so forward eigenvalue dtype assertions cannot hold; the fp32
-    cases exercise the same arithmetic. Other backends are unaffected.
+    float32, so forward eigenvalue dtype assertions cannot hold. Ascend also
+    reports support_fp64=False and its BiShengHIR backend rejects fp64
+    arithmetic in the generic linalg_eigh Triton kernels (hivm.hir.vadd has no
+    fp64 form), so an fp64 case fails compilation before any comparison. The
+    fp32 cases exercise the same arithmetic on both backends; other backends
+    are unaffected.
     """
-    if IS_KUNLUNXIN and not utils.fp64_is_supported and dtype == torch.float64:
+    if dtype != torch.float64 or utils.fp64_is_supported:
+        return
+    if IS_KUNLUNXIN:
         pytest.skip(
             "kunlunxin has no fp64 datapath; fp64 device tensors narrow to fp32"
+        )
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip(
+            "ascend has no fp64 Triton datapath; generic linalg_eigh fp64 kernels "
+            "fail BiShengHIR compilation (hivm.hir.vadd rejects fp64)"
         )
 
 
@@ -953,7 +964,7 @@ def test_linalg_eigh_backward_gradients(shape, dtype):
         pytest.skip(
             "pre-existing Ascend linalg_eigh backward gradient drift on 48x48 (rel ~0.0064 > 0.005)"
         )
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     _skip_if_cpu_reference(
         "test_linalg_eigh_backward_gradients needs the device reference branch"
     )
@@ -997,7 +1008,7 @@ def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
     from the forward's accuracy, so this is a tight check: it must agree to
     rounding, not merely to the forward-limited tolerance above.
     """
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
         # This backend has no fp64 datapath: an fp64 forward/backward runs in
         # fp32 and is widened back, so the 1e-10 absolute tolerance below
@@ -1024,7 +1035,7 @@ def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_tiled_path_matches_fused(dtype):
     """The large-n padded path agrees with the fused single-program path."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
 
     if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
         # This test drives the shared backward launch directly, and an fp64
@@ -1067,7 +1078,7 @@ def test_linalg_eigh_backward_closed_form(dtype):
     This pins the arithmetic (gap scaling, skew projection, diagonal insertion)
     independently of which eigenvector branch the forward happened to return.
     """
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     n = 12
     inp = _make_eigh_input((n, n), dtype)
     inp = inp.clone().requires_grad_()
@@ -1094,7 +1105,7 @@ def test_linalg_eigh_backward_closed_form(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_eigenvalue_only(dtype):
     """A pure eigenvalue loss reproduces native autograd exactly."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     _skip_if_cpu_reference(
         "test_linalg_eigh_backward_eigenvalue_only needs the device reference branch"
     )
@@ -1125,7 +1136,7 @@ def test_linalg_eigh_backward_eigenvalue_only(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_batched(dtype):
     """Batched inputs get an independent per-matrix gradient."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     _skip_if_cpu_reference(
         "test_linalg_eigh_backward_batched needs the device reference branch"
     )
@@ -1154,7 +1165,7 @@ def test_linalg_eigh_backward_batched(dtype):
 @pytest.mark.parametrize("uplo", ["L", "U"])
 def test_linalg_eigh_backward_uplo(dtype, uplo):
     """UPLO chooses the forward triangle and leaves the backward Hermitian."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     _skip_if_cpu_reference(
         "test_linalg_eigh_backward_uplo needs the device reference branch"
     )
@@ -1198,7 +1209,7 @@ def test_linalg_eigh_backward_uplo(dtype, uplo):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_uses_autograd_function(dtype):
     """The Gems forward must build the custom node and route to the kernel."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     inp = _make_eigh_input((8, 8), dtype).requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     assert w.requires_grad and v.requires_grad
@@ -1229,7 +1240,7 @@ def test_linalg_eigh_backward_uses_autograd_function(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_requires_grad_mode(dtype):
     """No autograd node without grad mode or without requires_grad."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     inp = _make_eigh_input((6, 6), dtype)
     w, v = flag_gems.linalg_eigh(inp)
     assert w.grad_fn is None and v.grad_fn is None
@@ -1261,6 +1272,7 @@ def test_linalg_eigh_backward_complex_not_implemented():
         inp = ref_inp.detach().to(flag_gems.device).requires_grad_(True)
     else:
         inp = _make_eigh_input((4, 4), torch.complex64)
+        ref_inp = utils.to_reference(inp).requires_grad_()
         inp = inp.clone().requires_grad_()
         ref_w, ref_v = torch.linalg.eigh(ref_inp)
         torch.manual_seed(6)
@@ -1294,7 +1306,7 @@ def test_linalg_eigh_backward_compute_v_false():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_trivial(shape, dtype):
     """Empty and single-element inputs follow the forward's own contract."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     inp = _make_eigh_input(shape, dtype).requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     (grad,) = torch.autograd.grad(
@@ -1312,7 +1324,7 @@ def test_linalg_eigh_backward_trivial(shape, dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_non_contiguous_grad(dtype):
     """A transposed (non-contiguous) upstream gradient is accepted."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     n = 7
     inp = _make_eigh_input((n, n), dtype)
     target, coef = _loss_data((n, n), dtype, inp.device, 7)
@@ -1333,7 +1345,7 @@ def test_linalg_eigh_backward_non_contiguous_grad(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_expanded_grad(dtype):
     """An expanded upstream eigenvalue gradient contributes once per element."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
         # fp64 runs as fp32 on this backend, so the 1e-12 absolute tolerance
         # (true double rounding) is unreachable; the fp32 case still covers
@@ -1358,7 +1370,7 @@ def test_linalg_eigh_backward_expanded_grad(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_repeated_eigenvalues_non_finite(dtype):
     """Repeated eigenvalues make 1/(w[j]-w[i]) unbounded, as in native ATen."""
-    _skip_if_klx_fp64(dtype)
+    _skip_if_unsupported_fp64(dtype)
     eye = torch.eye(4, dtype=dtype, device=flag_gems.device).requires_grad_()
     w, v = flag_gems.linalg_eigh(eye)
     grad_w = torch.ones_like(w)
