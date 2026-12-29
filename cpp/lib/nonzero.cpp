@@ -27,7 +27,10 @@ at::Tensor nonzero(const at::Tensor &inp) {
 
   at::Tensor inp_ctg = inp.contiguous();
   int64_t n_elements = inp_ctg.numel();
-  at::Tensor inp_view = inp.view(n_elements);
+  if (n_elements == 0) {
+    return at::empty({0, inp_ndim}, inp.options().dtype(torch::kInt64));
+  }
+  at::Tensor inp_view = inp_ctg.view(n_elements);
 
   at::Tensor shape =
       torch::tensor(inp_ctg.sizes(), at::TensorOptions().dtype(torch::kInt32).device(inp_ctg.device()));

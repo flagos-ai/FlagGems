@@ -91,7 +91,7 @@ TEST(reduction_op_test, sum_dim_multi) {
 TEST(reduction_op_test, nonzero) {
   const torch::Device device = flag_gems::test::default_device();
   torch::Tensor a = torch::randn({32, 1024}, device);
-  a = a > 0.5;
+  a = (a > 0.5).transpose(0, 1);
 
   torch::Tensor out_torch = at::nonzero(a);
   torch::Tensor out_triton = flag_gems::nonzero(a);
