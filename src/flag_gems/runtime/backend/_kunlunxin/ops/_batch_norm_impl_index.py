@@ -87,25 +87,3 @@ def batch_norm_impl_index(
         _write_back_running_stat(running_var, staged_running_var)
     reserve = torch.empty((0,), dtype=torch.uint8, device=input.device)
     return output, save_mean, save_var, reserve, 0
-
-
-def _install():
-    """Route the ``flag_gems.ops`` entry points to this backend.
-
-    ``SpecOpRegistrar`` republishes the public alias, but direct imports from
-    the generic submodule (e.g. ``flag_gems.ops._batch_norm_impl_index``) are
-    not rewritten. Patch the generic submodule and both package aliases at
-    import time.
-    """
-    import sys
-
-    submodule = sys.modules.get("flag_gems.ops._batch_norm_impl_index")
-    if submodule is not None:
-        submodule.batch_norm_impl_index = batch_norm_impl_index
-    package = sys.modules.get("flag_gems.ops")
-    if package is not None:
-        package._batch_norm_impl_index = batch_norm_impl_index
-        package.batch_norm_impl_index = batch_norm_impl_index
-
-
-_install()
