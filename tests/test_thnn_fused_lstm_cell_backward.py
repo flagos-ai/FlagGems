@@ -451,10 +451,11 @@ def test_thnn_fused_lstm_cell_backward_flat_workspace(
         reference = list(generic._thnn_fused_lstm_cell_backward(*args))
         reference[3] = reference[0].sum(0)
         reference[4] = reference[3]
+        reference = tuple(utils.to_reference(t) for t in reference)
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     assert result[0].shape == workspace_shape
     assert result[1].shape == workspace_shape
-    _assert_outputs(result, tuple(reference), torch.float32, batch_size)
+    _assert_outputs(result, reference, torch.float32, batch_size)
 
 
 @pytest.mark.thnn_fused_lstm_cell_backward
@@ -535,9 +536,10 @@ def test_thnn_fused_lstm_cell_backward_special_values():
     _assert_outputs(result, reference, torch.float32, 1)
 
     for actual, expected in zip(result, reference):
+        actual_cmp = utils.to_cpu(actual, expected)
         valid = ~torch.isnan(expected)
         utils.gems_assert_equal(
-            torch.signbit(actual)[valid], torch.signbit(expected)[valid]
+            torch.signbit(actual_cmp)[valid], torch.signbit(expected)[valid]
         )
 
 

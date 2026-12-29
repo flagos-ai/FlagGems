@@ -162,7 +162,7 @@ def _backward_impl_ref(grad_hy, grad_cy, cx, cy, workspace, has_bias):
     )
 
 
-def _assert_impl_outputs(res_out, ref_out, dtype, batch_size):
+def _assert_impl_outputs(res_out, ref_out, dtype, batch_size, *, has_bias=True):
     assert len(res_out) == len(ref_out) == 3
     atol = {
         torch.float16: 1.5e-3,
@@ -170,7 +170,8 @@ def _assert_impl_outputs(res_out, ref_out, dtype, batch_size):
         torch.float32: 1e-5,
         torch.float64: 1e-10,
     }[dtype]
-    for i, (ref, res) in enumerate(zip(ref_out, res_out)):
+    num_outputs = 3 if has_bias else 2
+    for i, (ref, res) in enumerate(zip(ref_out[:num_outputs], res_out[:num_outputs])):
         if ref is None:
             assert res is None, f"Expected None at output[{i}], got {type(res)}"
             continue
@@ -185,6 +186,9 @@ def _assert_impl_outputs(res_out, ref_out, dtype, batch_size):
         utils.gems_assert_close(
             res, ref, dtype, reduce_dim=max(batch_size, 1), atol=atol
         )
+    if not has_bias:
+        res_bias = res_out[2]
+        assert res_bias is None, f"Expected None at output[2], got {type(res_bias)}"
 
 
 def _run_case(shape, dtype, has_bias):
@@ -302,7 +306,7 @@ def test_thnn_fused_lstm_cell_backward_impl_optional_and_strided(
     res_out = flag_gems._thnn_fused_lstm_cell_backward_impl(
         grad_hy, grad_cy, cx, cy, workspace, has_bias
     )
-    _assert_impl_outputs(res_out, ref_out, dtype, batch_size)
+    _assert_impl_outputs(res_out, ref_out, dtype, batch_size, has_bias=has_bias)
 
 
 @pytest.mark.thnn_fused_lstm_cell_backward_impl
@@ -336,6 +340,8 @@ def test_nn_lstm_backward_optional_grads_cpu_parity(
     """End-to-end nn.LSTM forward/backward parity vs independent CPU reference."""
     if flag_gems.vendor_name == "cambricon" and dtype == torch.bfloat16:
         pytest.skip("Issue #5254: Not supported")
+    if flag_gems.vendor_name == "ascend" and dtype == torch.bfloat16:
+        pytest.skip("Ascend native nn.LSTM does not support bfloat16")
     torch.manual_seed(123)
     dev = flag_gems.device
 
