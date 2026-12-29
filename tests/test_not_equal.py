@@ -325,9 +325,12 @@ def test_not_equal_scalar_kernel_per_input(monkeypatch, layout, expected):
     if layout == "transpose":
         inp = torch.randint(0, 3, (8, 5), device=flag_gems.device).t()
     elif layout == "rank_nine":
-        inp = torch.randint(
-            0, 3, (2, 2, 1, 1, 2, 1, 2, 1, 2), device=flag_gems.device
-        ).transpose(0, 1)
+        # The random kernels of torch_npu take eight dimensions at the most.
+        inp = (
+            torch.randint(0, 3, (2, 2, 1, 1, 2, 1, 2, 1, 2))
+            .to(flag_gems.device)
+            .transpose(0, 1)
+        )
     else:
         inp = torch.randint(0, 3, (8, 5), device=flag_gems.device)
     flat, strided, dense = [], [], []
@@ -361,7 +364,7 @@ def test_not_equal_scalar_rank_above_eight(contiguous):
         pytest.skip("the backend serves the scalar entry with a kernel of its own")
     # The strided kernel takes eight dimensions. A contiguous input needs none
     # of them, and any other is read from a dense buffer.
-    inp = torch.randint(0, 3, (2, 2, 1, 1, 2, 1, 2, 1, 2), device=flag_gems.device)
+    inp = torch.randint(0, 3, (2, 2, 1, 1, 2, 1, 2, 1, 2)).to(flag_gems.device)
     if not contiguous:
         inp = inp.transpose(0, 1)
     expected = inp.cpu() != 1
