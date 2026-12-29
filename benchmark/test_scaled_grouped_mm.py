@@ -19,15 +19,9 @@ import flag_gems
 
 from . import base, consts
 
-# These skips describe the currently validated runtime stacks, not every device
-# from these vendors. Revisit them when native support is added to those stacks.
+_PROBE_NATIVE = {"ascend", "hygon", "iluvatar", "metax", "thead"}
 _NATIVE_UNSUPPORTED = {
-    "ascend": "CANN 9.0 has no native aten::_scaled_grouped_mm PrivateUse1 kernel",
-    "hygon": "current DTK native grouped MM rejects the tested architecture",
-    "metax": "MACA 3.8.1 reports grouped mm is not supported on your system",
-    "thead": "current CI native grouped MM rejects the tested architecture",
     "tsingmicro": "current TXDA native grouped MM falls back to unsupported CPU",
-    "iluvatar": "BI-V150/CoreX 4.4 does not support native grouped MM",
     "sunrise": "current CI reports native torch._scaled_grouped_mm unavailable",
     "enflame": "current CI reports native torch._scaled_grouped_mm unavailable",
 }
@@ -38,7 +32,9 @@ class ScaledGroupedMMBenchmark(base.Benchmark):
 
     def __init__(self):
         super().__init__(
-            "scaled_grouped_mm", torch._scaled_grouped_mm, dtypes=[torch.float8_e4m3fn]
+            "scaled_grouped_mm",
+            getattr(torch, "_scaled_grouped_mm", None),
+            dtypes=[torch.float8_e4m3fn],
         )
         self.set_gems(flag_gems.scaled_grouped_mm)
 
@@ -87,6 +83,112 @@ class ScaledGroupedMMBenchmark(base.Benchmark):
                 "out_dtype": out_dtype,
                 "use_fast_accum": False,
             }
+
+    def _native_reason(self, inputs):
+        if self.torch_op is None:
+            return "torch._scaled_grouped_mm is unavailable"
+
+        a, b, scale_a, scale_b, kwargs = inputs
+        try:
+            result = self.torch_op(a, b, scale_a, scale_b, **kwargs)
+        except (RuntimeError, ValueError) as exc:
+            message = str(exc).split("\n", 1)[0]
+            if not (
+                message == "grouped mm is not supported on your system"
+                or (
+                    flag_gems.vendor_name == "ascend"
+                    and message
+                    == "This interface is supported only on the Ascend950 platform and after."
+                )
+                or message.startswith(
+                    "torch._scaled_grouped_mm is only supported on CUDA devices"
+                )
+                or message.startswith(
+                    "Could not run 'aten::_scaled_grouped_mm' with arguments from"
+                )
+            ):
+                raise
+            base.torch_device_fn.synchronize()
+            return message.split(". This could be because", 1)[0]
+
+        base.torch_device_fn.synchronize()
+        if result.device != a.device:
+            return f"native output on {result.device}, expected {a.device}"
+        key = torch._C._dispatch_key_for_device(a.device.type)
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(
+            "aten::_scaled_grouped_mm", key
+        ):
+            return f"no native aten::_scaled_grouped_mm kernel for {key}"
+
+        # Keep the same grouped FP32 reference and FP8 error budget as accuracy.
+        from tests.test_scaled_grouped_mm import _reference
+
+        expected = _reference(
+            a,
+            b.transpose(1, 2).cpu().transpose(1, 2),
+            scale_a,
+            scale_b,
+            kwargs["offs"],
+            kwargs["bias"],
+            kwargs["out_dtype"],
+        )
+        try:
+            torch.testing.assert_close(result.cpu(), expected, atol=0.25, rtol=0.5)
+        except AssertionError as exc:
+            return f"native result disagrees with reference: {str(exc)[:200]}"
+        return None
+
+    def _measure_row(self, inputs, dtype, reasons):
+        reason = self._native_reason(inputs)
+        if not reason:
+            metric = self._measure_input(inputs, dtype=dtype)
+            # The base class logs timing exceptions and otherwise continues.
+            if metric.latency_base is None:
+                pytest.fail("Native timing failed after a successful probe")
+            return metric
+
+        reasons.append(f"M={inputs[0].shape[0]}: {reason}")
+        config = base.Config
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(config, "skip_native", True)
+            # With no symbol and no matching external row, the base class
+            # would discard the Gems timing. Preserve the exact miss reason.
+            if self.torch_op is None and config.base_data is not None:
+                shape = self.record_shapes(*inputs[:-1], **inputs[-1])
+                record, miss = consts.lookup_base_record_ex(
+                    config.base_data, self.op_name, dtype, shape
+                )
+                if record is None:
+                    patch.setattr(config, "base_data", None)
+                    metric = self._measure_input(inputs, dtype=dtype)
+                    metric.base_miss_reason = miss
+                    return metric
+            return self._measure_input(inputs, dtype=dtype)
+
+    def _run_legacy(self):
+        config = base.Config
+        if (
+            flag_gems.vendor_name not in _PROBE_NATIVE
+            or config.skip_native
+            or "latency_base" not in self.to_bench_metrics
+            or config.ref_as_candidate
+        ):
+            return super()._run_legacy()
+
+        results = []
+        for dtype in self.to_bench_dtypes:
+            reasons = []
+            metrics = [
+                self._measure_row(inputs, dtype, reasons)
+                for inputs in self.get_input_iter(dtype)
+            ]
+            with pytest.MonkeyPatch.context() as patch:
+                if reasons:
+                    patch.setattr(
+                        config, "native_baseline_skip_reason", "; ".join(reasons)
+                    )
+                results.append(self._emit_result(dtype, metrics))
+        return results
 
     def get_tflops(self, op, *args, **kwargs):
         mat_b = args[1]
