@@ -55,7 +55,7 @@ _FLOAT32 = torch.float32
 
 @triton.jit
 def _plain_max_kernel(ptr, out_ptr, n, BLOCK: tl.constexpr):
-    """Running max over a non-negative index buffer, folded onto ``out_ptr[0]``.
+    """Running max over a non-negative index buffer, folded onto ``out_ptr``.
 
     Only used by the size-inference overload. ``other=-1`` is the identity for
     the maximum of a non-negative index range, so fully masked programs write
@@ -65,16 +65,25 @@ def _plain_max_kernel(ptr, out_ptr, n, BLOCK: tl.constexpr):
     a grid-stride one: each program covers every ``num_pid * BLOCK``-th chunk
     rather than only its own. Without it the columns past ``_MAX_BLOCK * BLOCK``
     were never read and the inferred size came out too small.
+
+    The running maximum is kept as a block vector and reduced once at the end,
+    and each program writes its own partial to ``out_ptr[pid]``; the launcher
+    reduces them on the host. Reducing to a scalar inside the loop and folding
+    the programs with an atomic made the KLX Triton compiler exceed its
+    per-core local-memory budget at ``BLOCK=1024`` ("Failed to tune buffer
+    size"), so the vector form is used instead.
     """
     pid = tl.program_id(0)
     num_pid = tl.num_programs(0)
-    best = tl.full((), -1, dtype=tl.int64)
+    acc = tl.full([BLOCK], -1, tl.int64)
+    base = tl.arange(0, BLOCK)
     for start in range(pid * BLOCK, n, num_pid * BLOCK):
-        offs = start + tl.arange(0, BLOCK)
+        offs = start + base
         mask = offs < n
-        x = tl.load(ptr + offs, mask=mask, other=-1).to(tl.int64)
-        best = tl.maximum(best, tl.max(x, axis=0))
-    tl.atomic_max(out_ptr, best)
+        vals = tl.load(ptr + offs, mask=mask, other=-1).to(tl.int64)
+        acc = tl.maximum(acc, vals)
+    best = tl.max(acc, axis=0)
+    tl.store(out_ptr + pid, best)
 
 
 def _infer_size(crow_indices, col_indices, values):
@@ -96,10 +105,12 @@ def _infer_size(crow_indices, col_indices, values):
 
     batch = tuple(values.shape[:-1])
     flat = col_indices.reshape(-1)
-    acc = torch.full((1,), -1, dtype=torch.int64, device=flat.device)
     grid = (min(triton.cdiv(n, _BLOCK_ELEMS), _MAX_BLOCK),)
+    # One partial per program; the host-side max below folds them. Keeping the
+    # buffer sized to the grid avoids a cross-program atomic.
+    acc = torch.full((grid[0],), -1, dtype=torch.int64, device=flat.device)
     _plain_max_kernel[grid](flat, acc, n, BLOCK=_BLOCK_ELEMS)
-    cols = int(acc.item()) + 1
+    cols = int(acc.max().item()) + 1
     del acc
     return list(batch) + [rows, cols]
 

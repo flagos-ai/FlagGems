@@ -48,6 +48,8 @@ else:
         [(4, 5, 6), (4, 5, 6)],
         [(4, 5, 6), (4, 5, 7)],
         [(16, 16, 33), (16, 16, 33), (16, 16, 33)],
+        # > 4 inputs exercise the per-input copy loop in the interleave path
+        [(4, 5), (4, 5), (4, 5), (4, 5), (4, 5)],
         [(8, 8, 16, 16), (8, 8, 16, 16)],
         [(13, 3, 64, 5, 2), (13, 3, 96, 5, 2), (13, 3, 32, 5, 2)],
     ]
@@ -77,7 +79,9 @@ DSTACK_MIXED_SHAPES = [
 ]
 
 DSTACK_COMPLEX_DTYPES = (
-    [torch.complex64, torch.complex128] if utils.complex_is_supported else []
+    [torch.complex64, torch.complex128]
+    if utils.complex_is_supported and utils.fp64_is_supported
+    else ([torch.complex64] if utils.complex_is_supported else [])
 )
 
 
@@ -269,3 +273,40 @@ def test_dstack_rejects_non_tensor():
 
     with pytest.raises(TypeError):
         flag_gems.dstack(inp)
+
+
+@pytest.mark.dstack
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        [(), ()],
+        [(3,), (3,)],
+        [(4, 5), (4, 5)],
+        [(4, 5, 6), (4, 5, 7)],
+        [(2, 2, 3, 4), (2, 2, 3, 4)],
+    ],
+)
+def test_dstack_backward(shapes):
+    """Autograd must reach every input; the old path silently returned None."""
+    inp = [
+        torch.randn(
+            shape, dtype=torch.float32, device=flag_gems.device
+        ).requires_grad_()
+        for shape in shapes
+    ]
+    ref_inp = [utils.to_reference(x.detach(), False).requires_grad_() for x in inp]
+
+    ref_out = torch.dstack(ref_inp)
+    res_out = flag_gems.dstack(inp)
+    assert res_out.requires_grad
+    # Per-element gradients catch a backward that reshapes the depth slice
+    # incorrectly; a uniform sum would hide that behind an all-ones grad.
+    grad_out = torch.randn_like(res_out)
+    # Move the same values to the reference device: the default lane keeps the
+    # reference on device, while --ref=cpu moves it to CPU.
+    ref_out.backward(grad_out.to(device=ref_out.device, dtype=ref_out.dtype))
+    res_out.backward(grad_out)
+
+    for got, ref in zip(inp, ref_inp):
+        assert got.grad is not None
+        utils.gems_assert_equal(got.grad, ref.grad)

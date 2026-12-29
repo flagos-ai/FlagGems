@@ -120,6 +120,30 @@ def test_cudnn_batch_norm_layout(shape, layout, dtype, training):
     _check(args, flag_gems.cudnn_batch_norm(*args, training, 0.1, 1e-5), ref, training)
 
 
+@pytest.mark.cudnn_batch_norm
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="requires FP64")
+@pytest.mark.parametrize("layout", ["contiguous", "channels_last"])
+@pytest.mark.parametrize("dtype", [torch.float64])
+def test_cudnn_batch_norm_fp64_inference_variance(layout, dtype):
+    args = _inputs((2, 6, 3, 5), dtype, layout)
+    x, w, b, rm, rv = args
+    x.fill_(1)
+    x[:, 2].fill_(1e150)
+    w.fill_(1)
+    b.zero_()
+    rm.zero_()
+    rv.copy_(
+        torch.tensor(
+            [0.0, 0.71, 1e300, float("inf"), float("nan"), -1.0],
+            dtype=dtype,
+            device=flag_gems.device,
+        )
+    )
+    ref = _reference(args, False, 0.2, 1e-5)
+    result = flag_gems.cudnn_batch_norm(*args, False, 0.2, 1e-5)
+    _check(args, result, ref, False)
+
+
 @pytest.mark.cudnn_batch_norm_out
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("training", [True, False])
@@ -153,6 +177,28 @@ def test_cudnn_batch_norm_out(dtype, training, shape, layout):
     assert all(a is b for a, b in zip(outputs[:3], result[:3]))
     assert result[3] is not outputs[3]
     _check(args, result, ref, training)
+
+
+@pytest.mark.cudnn_batch_norm
+@pytest.mark.parametrize("shape", [(2, 4, 64), (3, 4, 17)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_cudnn_batch_norm_constant_running_var(shape, dtype):
+    args = list(_inputs(shape, dtype))
+    args[0].fill_(13)
+    args[3].fill_(7)
+    args[4].fill_(3)
+    ref = _reference(args, True, 1.0, 1e-5)
+    result = flag_gems.cudnn_batch_norm(*args, True, 1.0, 1e-5)
+    _check(args, result, ref, True)
+    # A constant channel has zero variance; inverting a rounded inverse std
+    # must not turn it into a negative running variance.
+    assert bool((args[4] >= 0).all())
+    torch.testing.assert_close(
+        args[4].cpu().double(),
+        torch.zeros_like(args[4]).cpu().double(),
+        atol=1e-6,
+        rtol=0,
+    )
 
 
 @pytest.mark.cudnn_batch_norm
@@ -209,7 +255,22 @@ def test_cudnn_batch_norm_invalid(bad):
 
 @pytest.mark.cudnn_batch_norm
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize(
+    "registered",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name == "enflame",
+                reason=(
+                    "torch aten not support due to: enflame backend does not "
+                    "support registering a python kernel on aten::cudnn_batch_norm"
+                ),
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("training", [True, False])
 @pytest.mark.parametrize("shape", [(3, 7, 17), (3, 7, 2051)])
 def test_cudnn_batch_norm_autograd_after_registration(
@@ -311,6 +372,13 @@ def test_cudnn_batch_norm_out_invalid(bad):
 
 
 @pytest.mark.cudnn_batch_norm_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "torch aten not support due to: enflame backend does not support "
+        "registering a python kernel on aten::cudnn_batch_norm"
+    ),
+)
 def test_cudnn_batch_norm_out_registered():
     args = _inputs((2, 3, 17), torch.float32)
     ref = _reference(args, True, 0.1, 1e-5)

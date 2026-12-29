@@ -1,8 +1,15 @@
+import contextlib
 import logging
+import os
 
 import torch
 import triton
 import triton.language as tl
+
+try:
+    from triton.compiler.errors import MLIRCompilationError
+except Exception:
+    MLIRCompilationError = None
 
 import flag_gems
 from flag_gems.ops.dropout import dropout as _dropout
@@ -23,6 +30,9 @@ _MIN_TIMELOOP_BLOCK_B = 8
 
 _HSPLIT_BLOCK_B_MAX = 64
 
+# Set when the h-split timeloop kernel fails to build on this toolchain.
+_HSPLIT_DISABLED = False
+
 _IGEMM_BLOCK_B = 32
 _IGEMM_BLOCK_N = 128
 _IGEMM_BLOCK_K = 32
@@ -33,6 +43,23 @@ _IGEMM_MM_MIN_MACS = 5e8
 _TRANSPOSE_BLOCK = 32
 
 _PACK_BLOCK = 256
+
+
+# The 910B compiler reads TRITON_ALL_BLOCKS_PARALLEL at compile time and the
+# launcher reads it again at load time; keep the two in sync. The per-kernel
+# option also puts the regime in the cache key, so a blockified artifact can
+# never be picked up by a plain launch (or vice versa).
+@contextlib.contextmanager
+def _blockified():
+    previous = os.environ.get("TRITON_ALL_BLOCKS_PARALLEL")
+    os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
+        else:
+            os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = previous
 
 
 @libentry()
@@ -161,6 +188,24 @@ def _block_size(value: int, maximum: int) -> int:
     return min(max(_ceil_power_of_2(value), 16), maximum)
 
 
+def _timeloop_block_hk(hidden_size: int, block_b: int):
+    """(BLOCK_H, BLOCK_K) for the generic timeloop kernel.
+
+    The recurrent dot wants a wide N tile, and 512 is the widest that still fits
+    the unified buffer when the batch tile is small. A larger batch tile already
+    spends the buffer on the BLOCK_B x BLOCK_H accumulators, so it stays at 256;
+    BLOCK_K drops to 64 for the 512 tile for the same reason.
+    """
+    if hidden_size % 512 == 0 and block_b <= 4:
+        return 512, 64
+    if hidden_size % 256 == 0:
+        return 256, 128
+    if hidden_size % 128 == 0:
+        return 128, 128
+    block_h = _block_size(hidden_size, _BLOCK_H_MAX)
+    return block_h, block_h
+
+
 def _validate_weight(tensor: torch.Tensor, rows: int, cols: int):
     if tensor.numel() != rows * cols:
         raise RuntimeError(
@@ -211,7 +256,7 @@ def _transpose_weight(weight: torch.Tensor, rows: int, cols: int) -> torch.Tenso
         triton.cdiv(rows, _TRANSPOSE_BLOCK),
         triton.cdiv(cols, _TRANSPOSE_BLOCK),
     )
-    with torch_device_fn.device(weight.device):
+    with torch_device_fn.device(weight.device), _blockified():
         _transpose_weight_kernel[grid](
             weight,
             transposed,
@@ -219,6 +264,7 @@ def _transpose_weight(weight: torch.Tensor, rows: int, cols: int) -> torch.Tenso
             cols,
             BLOCK_R=_TRANSPOSE_BLOCK,
             BLOCK_C=_TRANSPOSE_BLOCK,
+            enable_auto_blockify=True,
         )
     _transposed_weight_cache[key] = (weight, transposed)
     return transposed
@@ -955,9 +1001,10 @@ def _cube_core_num(device) -> int:
     return cores
 
 
-def _timeloop_block_b(batch_size: int, device) -> int:
-    # Multi-wave bug: an in-kernel time loop returns wrong results when the grid exceeds
-    # the AI core count (bit-exact <= 20 on 910B4, garbage >= 21 for seq_len >= 2).
+def _hsplit_block_b(batch_size: int, device) -> int:
+    # The h-split kernel sizes its own grid (batch blocks x hidden tiles) and keeps
+    # the historical floor, so a change to the generic timeloop's block does not
+    # silently re-tile it.
     cores = triton.cdiv(batch_size, _cube_core_num(device))
     # Taking the _BLOCK_B floor for a smaller batch would pad every program AND make
     # batch_size % block_b != 0, turning DIVISIBLE off. A power-of-two batch that fills a
@@ -970,6 +1017,22 @@ def _timeloop_block_b(batch_size: int, device) -> int:
     return max(_BLOCK_B, cores)
 
 
+def _timeloop_block_b(batch_size: int, device) -> int:
+    # Multi-wave bug: an in-kernel time loop returns wrong results when the grid exceeds
+    # the AI core count (bit-exact <= 20 on 910B4, garbage >= 21 for seq_len >= 2), so
+    # the floor keeps the grid in one wave. More programs means more of the hidden loop
+    # runs in parallel, so take the smallest block at or above that floor that divides
+    # the batch: DIVISIBLE stays on (mask-free loads) and every program does the same
+    # work. batch=64 -> 4 (grid 16) instead of 16 (grid 4); batch=16 -> 1 (grid 16)
+    # instead of 16 (grid 1).
+    hw_cores = _cube_core_num(device)
+    floor = max(1, triton.cdiv(batch_size, hw_cores))
+    for block_b in range(floor, batch_size + 1):
+        if batch_size % block_b == 0:
+            return block_b
+    return floor
+
+
 def _hsplit_tiles(batch_size: int, hidden_size: int, device):
     if sync_block_all is None:
         return None
@@ -980,7 +1043,7 @@ def _hsplit_tiles(batch_size: int, hidden_size: int, device):
     if n_n < 2:
         return None
     cores = _cube_core_num(device)
-    floor = _timeloop_block_b(batch_size, device)
+    floor = _hsplit_block_b(batch_size, device)
     for block_b in sorted({b for b in (floor, 32, 64) if b <= _HSPLIT_BLOCK_B_MAX}):
         n_b = batch_size // block_b
         if batch_size % block_b == 0 and n_b * n_n <= cores:
@@ -1041,7 +1104,7 @@ def _direction_prep(
 
     macs = seq_len * batch_size * input_size * 3 * hidden_size
     use_mm = macs >= _IGEMM_MM_MIN_MACS
-    with torch_device_fn.device(layer_input.device):
+    with torch_device_fn.device(layer_input.device), _blockified():
         if use_mm:
             m = seq_len * batch_size
             x_aug = torch.empty(
@@ -1072,6 +1135,7 @@ def _direction_prep(
                     ),
                     HAS_BIAS=has_biases,
                     BLOCK=_PACK_BLOCK,
+                    enable_auto_blockify=True,
                 )
                 # Strong refs keep the sources alive so no freed tensor can alias a key.
                 _w_aug_cache[w_aug_key] = (w_ih, b_ih, b_hh, w_aug)
@@ -1090,6 +1154,7 @@ def _direction_prep(
                     layer_input.stride(2),
                 ),
                 BLOCK=_PACK_BLOCK,
+                enable_auto_blockify=True,
             )
             # The out must be the 2D view: Ascend mm_out derives M/N from out.shape
             # and miscomputes for a 3D out tensor.
@@ -1125,6 +1190,7 @@ def _direction_prep(
                 COMPUTE_DTYPE=compute_dtype,
                 num_warps=_IGEMM_NUM_WARPS,
                 num_stages=_IGEMM_NUM_STAGES,
+                enable_auto_blockify=True,
             )
 
     return {
@@ -1177,10 +1243,11 @@ def _run_direction(
     b_hh_stride = prep["b_hh_stride"]
     compute_dtype = prep["compute_dtype"]
 
-    # BLOCK_H and BLOCK_K are the same width here (unlike the generic file), so one
-    # divisibility check covers both tiles - the mask-free kernels rely on that.
-    block_h = _block_size(hidden_size, _BLOCK_H_MAX)
+    # BLOCK_H and BLOCK_K are sized by _timeloop_block_hk; BLOCK_K divides hidden
+    # whenever BLOCK_H does, so the single divisibility check below still covers
+    # both tiles and the mask-free kernels stay valid.
     block_b = _timeloop_block_b(batch_size, layer_input.device)
+    block_h, block_k = _timeloop_block_hk(hidden_size, block_b)
     grid = (triton.cdiv(batch_size, block_b),)
     divisible = batch_size % block_b == 0 and hidden_size % block_h == 0
     hsplit = _hsplit_tiles(batch_size, hidden_size, layer_input.device)
@@ -1204,7 +1271,7 @@ def _run_direction(
         final_h.stride(1),
         final_h.stride(2),
     )
-    with torch_device_fn.device(layer_input.device):
+    with torch_device_fn.device(layer_input.device), _blockified():
         timeloop_args = (
             input_gates,
             hx,
@@ -1222,15 +1289,31 @@ def _run_direction(
             REVERSE=reverse,
             PACKED=batch_sizes is not None,
             BLOCK_H=block_h,
-            BLOCK_K=block_h,
+            BLOCK_K=block_k,
             COMPUTE_DTYPE=compute_dtype,
         )
-        if hsplit is not None:
+        use_hsplit = hsplit is not None and not _HSPLIT_DISABLED
+        if use_hsplit:
             hs_block_b, hs_grid = hsplit
-            _gru_timeloop_hsplit_kernel[hs_grid](
-                *timeloop_args, BLOCK_B=hs_block_b, **timeloop_kwargs
-            )
-        else:
+            try:
+                _gru_timeloop_hsplit_kernel[hs_grid](
+                    *timeloop_args,
+                    BLOCK_B=hs_block_b,
+                    enable_auto_blockify=True,
+                    **timeloop_kwargs,
+                )
+            except Exception as _exc:
+                # Some CANN/flagtree combinations cannot deserialize the MLIR
+                # bytecode the h-split kernel emits (bishengir: "expected
+                # hivm::PipeAttr"). Fall back to the generic timeloop kernel,
+                # which builds there, and stop trying h-split this process.
+                if MLIRCompilationError is None or not isinstance(
+                    _exc, MLIRCompilationError
+                ):
+                    raise
+                globals()["_HSPLIT_DISABLED"] = True
+                use_hsplit = False
+        if not use_hsplit:
             # batch_size is only read by this kernel: the h-split variant requires
             # divisible tiles, so its rows are always in-bounds.
             _gru_timeloop_kernel[grid](
@@ -1238,6 +1321,7 @@ def _run_direction(
                 batch_size,
                 BLOCK_B=block_b,
                 DIVISIBLE=divisible,
+                enable_auto_blockify=True,
                 **timeloop_kwargs,
             )
 
@@ -1413,13 +1497,14 @@ def gru_data(
     # kernel: torch.cumsum/sub dispatch crashes on the packed path under use_gems().
     offsets = torch.empty((num_steps,), dtype=torch.int32, device=data.device)
     bs32 = torch.empty((num_steps,), dtype=torch.int32, device=data.device)
-    with torch_device_fn.device(data.device):
+    with torch_device_fn.device(data.device), _blockified():
         _batch_offsets_kernel[(1,)](
             batch_sizes,
             offsets,
             bs32,
             num_steps,
             BLOCK=_ceil_power_of_2(num_steps),
+            enable_auto_blockify=True,
         )
 
     # Gather the packed input into a zero-padded tensor so the batched recurrence can
@@ -1427,7 +1512,7 @@ def gru_data(
     x_padded = torch.empty(
         (num_steps, batch, input_size), dtype=data.dtype, device=data.device
     )
-    with torch_device_fn.device(data.device):
+    with torch_device_fn.device(data.device), _blockified():
         _unpack_padded_kernel[(num_steps * batch,)](
             data,
             x_padded,
@@ -1440,6 +1525,7 @@ def gru_data(
             x_padded.stride(1),
             x_padded.stride(2),
             BLOCK_F=_PACK_BLOCK,
+            enable_auto_blockify=True,
         )
 
     # ATen's packed reverse flips the whole buffer, so on a wider one it consumes rows the
@@ -1453,7 +1539,7 @@ def gru_data(
             reverse_input = torch.empty(
                 (num_steps, batch, input_size), dtype=data.dtype, device=data.device
             )
-            with torch_device_fn.device(data.device):
+            with torch_device_fn.device(data.device), _blockified():
                 _gru_unpack_padded_shifted_kernel[(num_steps * batch,)](
                     data,
                     reverse_input,
@@ -1467,6 +1553,7 @@ def gru_data(
                     reverse_input.stride(1),
                     reverse_input.stride(2),
                     BLOCK_F=_PACK_BLOCK,
+                    enable_auto_blockify=True,
                 )
         layer_inputs = {(0, 1): reverse_input}
 
@@ -1500,7 +1587,7 @@ def gru_data(
     out_packed = torch.empty(
         (num_packed_rows, hidden_total), dtype=data.dtype, device=data.device
     )
-    with torch_device_fn.device(data.device):
+    with torch_device_fn.device(data.device), _blockified():
         _pack_output_kernel[(num_steps * batch,)](
             out_padded,
             out_packed,
@@ -1513,6 +1600,7 @@ def gru_data(
             out_padded.stride(2),
             out_packed.stride(0),
             BLOCK_F=_PACK_BLOCK,
+            enable_auto_blockify=True,
         )
 
     return out_packed, final_h
