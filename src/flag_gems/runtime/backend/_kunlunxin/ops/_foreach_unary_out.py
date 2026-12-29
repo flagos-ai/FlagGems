@@ -32,7 +32,7 @@ scalar kernel arguments (``_select_ptr``), exactly like ``_foreach_sigmoid``.
 Everything the fast path cannot express -- mixed dtypes or shapes, non-dense or
 overlapping views, sizes that are not a multiple of the block, more than
 ``MAX_DIRECT`` tensors, integral input where the op promotes -- falls back to
-the generic entry point unchanged.
+the backend unary table (``_foreach_unary``) unchanged.
 """
 
 import logging
@@ -42,9 +42,6 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._foreach_unary import _foreach_abs as _generic_foreach_abs
-from flag_gems.ops._foreach_unary import (
-    _foreach_reciprocal as _generic_foreach_reciprocal,
-)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.foreach import (
     check_tensor_list,
@@ -54,6 +51,7 @@ from flag_gems.utils.foreach import (
 )
 
 from ._foreach_direct import MAX_DIRECT, _pick_block, _select_ptr
+from ._foreach_unary import _foreach_reciprocal as _vendor_foreach_reciprocal
 
 logger = logging.getLogger(__name__)
 
@@ -191,4 +189,4 @@ def _foreach_reciprocal(self):
     outs = _try_fast(tensors, _OP_RECIPROCAL)
     if outs is not None:
         return outs
-    return _generic_foreach_reciprocal(tensors)
+    return _vendor_foreach_reciprocal(tensors)
