@@ -68,6 +68,17 @@ def _chunk_offsets(dim_size, chunks):
 def chunk_view(inp, chunks, dim=0):
     """The chunk views themselves: no autograd, no allocation."""
     nd = inp.dim()
+    if nd == 0:
+        raise RuntimeError("chunk expects at least a 1-dimensional tensor")
+    if chunks <= 0:
+        raise RuntimeError(
+            f"chunk expects `chunks` to be greater than 0, got: {chunks}"
+        )
+    if dim < -nd or dim >= nd:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], "
+            f"but got {dim})"
+        )
     dim = dim if dim >= 0 else dim + nd
     return [
         inp.narrow(dim, start, length)
