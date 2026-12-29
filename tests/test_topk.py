@@ -456,3 +456,44 @@ def test_gfx938_bf16_topk_graph(rows, width):
             assert torch.equal(ids.cpu(), expected)
             bits = host.view(torch.int16).gather(1, expected)
             assert torch.equal(values.view(torch.int16).cpu(), bits)
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon"
+    and flag_gems.topk.__module__ != "flag_gems.ops.topk",
+    reason="Requires the generic bitonic topk implementation",
+)
+@pytest.mark.parametrize(
+    "n,k,largest,prefix",
+    [
+        (17, 4, True, ()),
+        (17, 4, True, (10.0, 9.0, 8.0)),
+        (100, 100, True, (0.3, 2.0, 1.0)),
+        (17, 17, False, (2.0, -3.0, 1.0)),
+    ],
+)
+@pytest.mark.parametrize("runtime_width", [False, True])
+def test_topk_padding_indices(n, k, largest, prefix, runtime_width, monkeypatch):
+    topk_op = import_module("flag_gems.ops.topk")
+    kernel = (
+        topk_op._topk_single_stage_kernel_runtime
+        if runtime_width
+        else topk_op.topk_single_stage_kernel
+    )
+    monkeypatch.setattr(topk_op, "_dispatch_topk_single_stage_kernel", kernel)
+    fill = float("-inf") if largest else float("inf")
+    x_cpu = torch.full((1, n), fill, dtype=torch.float32, device="cpu")
+    x_cpu[0, : len(prefix)] = torch.tensor(prefix, dtype=x_cpu.dtype, device="cpu")
+    ref_values, _ = torch.topk(x_cpu, k, dim=-1, largest=largest, sorted=True)
+
+    values, indices = flag_gems.topk(
+        x_cpu.to(flag_gems.device), k, dim=-1, largest=largest, sorted=True
+    )
+    values, indices = values.cpu(), indices.cpu()
+    torch.testing.assert_close(values, ref_values, rtol=0, atol=0)
+    assert indices.shape == ref_values.shape and indices.dtype == torch.long
+    # Equal values can legally use different indices than the CPU result.
+    assert ((indices >= 0) & (indices < n)).all()
+    assert indices.unique().numel() == k
+    torch.testing.assert_close(x_cpu.gather(-1, indices), values, rtol=0, atol=0)
