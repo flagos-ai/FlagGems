@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import random
 import time
+from importlib import import_module
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -29,6 +32,52 @@ else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
 
 random.seed(time.time() // 100)
+
+
+@pytest.mark.count_nonzero
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend" or "910B2" not in torch.npu.get_device_name(),
+    reason="Ascend 910B2 count_nonzero last-dimension reduction",
+)
+@pytest.mark.parametrize("dtype", [torch.int32, torch.float32])
+@pytest.mark.parametrize(
+    "width,step,fast",
+    [
+        (511, 1, False),
+        (512, 1, True),
+        (1025, 1, True),
+        (4096, 1, True),
+        (8192, 1, True),
+        (8193, 1, False),
+        (4096, 2, False),
+    ],
+)
+def test_count_nonzero_ascend_rows(dtype, width, step, fast, caplog):
+    cpu = torch.randint(-1, 2, (2, 3, width * step)).to(dtype)
+    cpu[0, 0].zero_()
+    cpu[0, 1].fill_(1)
+    if dtype.is_floating_point:
+        cpu[1, 0, :4] = torch.tensor([0.0, -0.0, torch.nan, torch.inf], dtype=dtype)
+    x = cpu.to(flag_gems.device)[..., ::step]
+    expected = torch.count_nonzero(cpu[..., ::step], dim=-1)
+    op = flag_gems.count_nonzero
+    backend = import_module(op.__module__)
+    assert backend.__name__.endswith("_ascend.ops.count_nonzero")
+    with patch.object(backend, "_count_rows", wraps=backend._count_rows) as run:
+        with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
+            actual = op(x, dim=-1)
+    assert f"{utils.gems_log_prefix(op)} COUNT_NONZERO" in caplog.messages
+    assert run.call_count == int(fast)
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    if fast and width == 1025:
+        # A reused plan must read the new input. An offset must not reuse
+        # a kernel specialized for aligned pointers.
+        for offset in (0, 1):
+            data = torch.full((x.numel() + offset,), offset, dtype=dtype)
+            other = data.to(x.device)[offset:].view(x.shape)
+            result = flag_gems.count_nonzero(other, dim=2)
+            ref = torch.full_like(expected, offset * width)
+            torch.testing.assert_close(result.cpu(), ref, atol=0, rtol=0)
 
 
 @pytest.mark.count_nonzero

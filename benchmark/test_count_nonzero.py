@@ -17,7 +17,32 @@ import random
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
+
+
+class AscendCountNonzeroBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(64, 1024), (64, 2048), (512, 4096), (512, 8192)]
+
+
+@pytest.mark.count_nonzero
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend" or "910B2" not in torch.npu.get_device_name(),
+    reason="Ascend 910B2 count_nonzero last-dimension reduction",
+)
+def test_ascend_count_nonzero_rows():
+    def inputs(shape, dtype, device):
+        yield torch.randint(0, 2, shape, dtype=dtype, device=device), -1
+
+    AscendCountNonzeroBenchmark(
+        op_name="count_nonzero",
+        input_fn=inputs,
+        torch_op=torch.count_nonzero,
+        gems_op=flag_gems.count_nonzero,
+        dtypes=[torch.int32, torch.float32],
+    ).run()
 
 
 @pytest.mark.count_nonzero
