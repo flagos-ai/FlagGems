@@ -144,6 +144,9 @@ def test_conv2d(
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_conv2d_small_tiles_regression(shape, kernel, dtype):
+    if flag_gems.device == "txda" and dtype == torch.float32:
+        pytest.skip("Issue #3794: TX81 does not support full-precision FP32 dot")
+
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
     weight = torch.randn(
         kernel, dtype=dtype, device=flag_gems.device, requires_grad=True
