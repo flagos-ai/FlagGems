@@ -73,6 +73,10 @@ def ceil_out(A, out=None):
     logger.debug("GEMS_ASCEND CEIL_OUT")
     from flag_gems.ops.ceil import _ceil_tensor, _metadata_only
 
+    # tl.ceil of the kernels below needs a float; an integer is its own ceil.
+    if not A.dtype.is_floating_point:
+        return _ceil_tensor(A, out)
+
     # The DMA kernels use flat storage offsets for both tensors.
     if _metadata_only(A) or not A.is_contiguous():
         return _ceil_tensor(A, out)
