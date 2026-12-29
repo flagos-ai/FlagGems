@@ -20,7 +20,11 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.std_mean import _std_backward_kunlun_grouped, std_mean_correction
+from flag_gems.ops.std_mean import (
+    _has_names,
+    _std_backward_kunlun_grouped,
+    std_mean_correction,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.reduction_helpers import (
@@ -346,14 +350,16 @@ def _std_pair_stats_kernel(
 def _std_pair_axis(x, dims, dim, denominator):
     # The exact identity is structural (any axes/strides with reduction size
     # two). Keep existing empty-dim/DoF, named, lazy and other-dtype contracts.
+    # Check structure first; the shared names guard also supports vendor builds
+    # that do not expose the named-tensor API.
     if (
         x.dtype != torch.float32
-        or x.is_neg()
-        or any(name is not None for name in x.names)
         or (isinstance(dim, (tuple, list)) and not dim)
         or not math.isfinite(denominator)
         or not 2.0**-126 <= denominator <= (2.0 - 2.0**-23) * 2.0**127
         or math.prod(x.shape[d] for d in dims) != 2
+        or x.is_neg()
+        or _has_names(x)
     ):
         return -1
     return next(d for d in dims if x.shape[d] == 2)
