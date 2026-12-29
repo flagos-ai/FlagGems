@@ -13,31 +13,23 @@
 # limitations under the License.
 
 import logging
-import os
 
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.xpu.libdevice as xpu
+from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
-# The XPU backend has two f32->bf16 store lowerings (TritonXPUToLLVM
-# LoadStoreOpToLLVM.cpp): the default one packs every two 512-bit f32 vectors
-# through a per-lane vand/vadd rounding chain followed by two masked
-# SCATTER_MH ops, which costs ~+150us at n = 16.7M (a 1.35x slowdown of the
-# whole op vs the f32 store). TRITONXPU_BF16_FAST selects the vendor
-# vstore2_lm device call instead (a single hardware-rounded 16->bf16 pack +
-# store per two vectors, ~70us faster at 16.7M, bit-exact RNE on the same
-# outputs; used by the vendor's own sglang kernels, e.g.
-# third_party/xpu/test/sglang/qwen3_next/test_l2norm_fwd_kernel.py). The flag
-# is a compile-time choice read when a kernel is compiled, so it is set here
-# (before any kunlunxin kernel compiles at import time); a later assignment
-# in _launch would not apply if the kernel is JIT-cached. It only changes the
-# f32->bf16 store lowering (bit-exact) and leaves every other op untouched.
-os.environ.setdefault("TRITONXPU_BF16_FAST", "1")
+# bf16 outputs use the fast f32->bf16 store lowering (~70us faster at n=16.7M;
+# see flag_gems.runtime.backend._kunlunxin.utils.bf16_fast_store for what the
+# two lowerings are and how they differ).  It is scoped to the launch rather
+# than set globally at import time: a module-level setdefault here would change
+# the bf16 numerics of every other op in the process, and could not be undone by
+# a caller who never set it.  For fp16/fp32 inputs the scope is a no-op.
 
 # asin(x) = sign(x) * (pi/2 - 2*sqrt(t)*P(t)) with t = (1-|x|)/2 in [0, 0.5]
 # and P(t) = asin(sqrt(t))/sqrt(t).  P is analytic on t in [0, 0.5] (its only
@@ -62,6 +54,14 @@ os.environ.setdefault("TRITONXPU_BF16_FAST", "1")
 #     value makes the backend scalarize the store path through local memory
 #     and corrupts every 16-lane vector past the first one for bf16 inputs,
 #     whereas min/max produces bit-exact results on all dtypes).
+#   * This mask cannot see the sign of zero: the multiply that forms -x*S
+#     flushes -0.0*S to +0.0 (probed), and w(0) is the polynomial residual
+#     (~1e-5), so arcsin(+-0) would come out as +-1e-5.  asin must keep the
+#     sign of zero (asin(-0.0) = -0.0), so one compare + select overrides
+#     those lanes with the input itself: r = tl.where(x == 0.0, x, r).  It
+#     only fires on exact zeros; every other lane is unchanged.  Measured
+#     cost at n = 16.7M: +~15-45us depending on dtype (still well above the
+#     0.8x bar); exact +-0 output.
 #   * sqrt is computed as t*rsqrt(t+1e-30): xpu.rsqrt lowers to the inline
 #     SFU op (~0.67x the cost of the software-expanded tl.sqrt chain); the
 #     +1e-30 bias keeps s = 0 exactly at t = 0 (x = +-1), so
@@ -116,6 +116,10 @@ def arcsin_kernel(
     # sign via min/max (no select; see the header comment): m = (x < 0) ? 1 : 0
     m = tl.minimum(1.0, tl.maximum(0.0, -x * 8.50705917e37))
     r = w * (1.0 - 2.0 * m)
+    # The mask cannot see the sign bit of -0 (the -x*S multiply flushes it to
+    # +0) and w(0) is the polynomial residual, so restore exact +-0 with the
+    # input itself.  Fires only on x == 0; all other lanes are unchanged.
+    r = tl.where(x == 0.0, x, r)
     tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -139,6 +143,7 @@ def arcsin_kernel_unmasked(
     w = 1.5707964 - v
     m = tl.minimum(1.0, tl.maximum(0.0, -x * 8.50705917e37))
     r = w * (1.0 - 2.0 * m)
+    r = tl.where(x == 0.0, x, r)  # exact +-0 (see arcsin_kernel)
     tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty))
 
 
@@ -147,29 +152,30 @@ def _launch(x, out):
     if n_elements == 0:
         return
     block_size, num_warps, masked = _pick_block(n_elements)
-    if masked:
-        grid = (triton.cdiv(n_elements, block_size),)
-        arcsin_kernel[grid](
-            x,
-            out,
-            n_elements,
-            BLOCK_SIZE=block_size,
-            num_warps=num_warps,
-            unroll_num=UNROLL_NUM,
-            buffer_size_limit=BUFFER_SIZE_LIMIT,
-            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
-        )
-    else:
-        grid = (n_elements // block_size,)
-        arcsin_kernel_unmasked[grid](
-            x,
-            out,
-            BLOCK_SIZE=block_size,
-            num_warps=num_warps,
-            unroll_num=UNROLL_NUM,
-            buffer_size_limit=BUFFER_SIZE_LIMIT,
-            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
-        )
+    with bf16_fast_store(out.dtype):
+        if masked:
+            grid = (triton.cdiv(n_elements, block_size),)
+            arcsin_kernel[grid](
+                x,
+                out,
+                n_elements,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+                unroll_num=UNROLL_NUM,
+                buffer_size_limit=BUFFER_SIZE_LIMIT,
+                isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+            )
+        else:
+            grid = (n_elements // block_size,)
+            arcsin_kernel_unmasked[grid](
+                x,
+                out,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+                unroll_num=UNROLL_NUM,
+                buffer_size_limit=BUFFER_SIZE_LIMIT,
+                isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+            )
 
 
 def arcsin(x, *, out=None):
@@ -179,6 +185,12 @@ def arcsin(x, *, out=None):
         out = torch.empty_like(xc)
         _launch(xc, out)
         return out
+    # ATen rejects an integer or bool out buffer (the float result cannot be
+    # cast into it); mirror that instead of silently truncating in the store.
+    if not out.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{out.dtype}"
+        )
     oc = out.contiguous()
     _launch(xc, oc)
     if oc.data_ptr() != out.data_ptr():
@@ -196,5 +208,5 @@ def arcsin_(x):
 
 
 def arcsin_out(x, *, out=None):
-    logger.debug("GEMS_KUNLUNXIN ARCSIN OUT")
+    logger.debug("GEMS_KUNLUNXIN ARCSIN_OUT")
     return arcsin(x, out=out)

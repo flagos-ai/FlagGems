@@ -88,15 +88,23 @@ def count_nonzero_combin_kernel(
 
 
 def count_nonzero(x, dim=None):
-    logger.debug("GEMS COUNT NONZERO")
+    logger.debug("GEMS COUNT_NONZERO")
 
     if x.is_sparse:
         x = x.to_dense()
+
+    if dim is not None and x.ndim == 0:
+        assert dim in (-1, 0), "Invalid dim"
+        dim = None
 
     if dim is not None:
         assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
         dim = dim % x.ndim
         shape = x.shape
+        if x.numel() == 0:
+            out_shape = list(shape)
+            del out_shape[dim]
+            return torch.zeros(out_shape, dtype=torch.int64, device=x.device)
         BLOCK_SIZE = 2048
         numel = x.numel()
         x = dim_compress(x, dim)
@@ -127,6 +135,8 @@ def count_nonzero(x, dim=None):
     else:
         x = x.contiguous().flatten()
         numel = x.numel()
+        if numel == 0:
+            return torch.zeros((), dtype=torch.int64, device=x.device)
 
         out = torch.zeros(1, dtype=torch.int64, device=x.device)
 

@@ -20,6 +20,12 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+_skip_if_no_fp64 = pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin" and not flag_gems.runtime.device.support_fp64,
+    reason="unsupported-dtype guard is unconstructible without fp64",
+)
+
+
 SUPPORTED_CONV_TRANSPOSE2D_CASES = [
     pytest.param(
         (16, 32, 8, 8),
@@ -209,7 +215,10 @@ ADDITIONAL_CONV_TRANSPOSE2D_CASES = [
 
 
 def _skip_if_unsupported_test_device(dtype):
-    if torch.device(flag_gems.device).type != "cuda":
+    if (
+        flag_gems.vendor_name != "enflame"
+        and torch.device(flag_gems.device).type != "cuda"
+    ):
         pytest.skip("conv_transpose2d Triton kernels require CUDA")
     if dtype is torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("BF16 conv_transpose2d requires CUDA BF16 support")
@@ -228,6 +237,14 @@ def _assert_conv_transpose2d_matches(
     dtype,
 ):
     _skip_if_unsupported_test_device(dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and output_padding not in (0, (0, 0))
+    ):
+        pytest.skip(
+            "enflame device aten conv_transpose2d reference aborts on non-zero output_padding"
+        )
     if flag_gems.vendor_name == "hygon":
         monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
 
@@ -241,6 +258,11 @@ def _assert_conv_transpose2d_matches(
     if use_bias:
         bias = torch.randn((out_channels,), dtype=dtype, device=flag_gems.device)
         ref_bias = utils.to_reference(bias, True)
+
+    if flag_gems.vendor_name == "kunlunxin" and dilation not in (1, (1, 1)):
+        ref_inp = ref_inp.cpu().double()
+        ref_weight = ref_weight.cpu().double()
+        ref_bias = None if ref_bias is None else ref_bias.cpu().double()
 
     torch.backends.cudnn.allow_tf32 = False
     ref_out = torch.nn.functional.conv_transpose2d(
@@ -425,6 +447,7 @@ def test_conv_transpose2d_rejects_triplet_hyperparameters(argument):
         flag_gems.conv_transpose2d(inp, weight, **kwargs)
 
 
+@_skip_if_no_fp64
 @pytest.mark.conv_transpose2d
 def test_conv_transpose2d_unsupported_dtype_raise():
     _skip_if_unsupported_test_device(torch.float32)
@@ -460,6 +483,10 @@ def test_conv_transpose2d_noncontiguous_tensors_match_pytorch(
     monkeypatch, noncontiguous
 ):
     _skip_if_unsupported_test_device(torch.float32)
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten conv_transpose2d reference aborts on non-zero output_padding"
+        )
     if flag_gems.vendor_name == "hygon":
         monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
 

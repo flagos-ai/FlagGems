@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
 
 
@@ -29,6 +31,7 @@ def _scalar_input_fn(shape, dtype, device):
     yield inp1, 0.5
 
 
+@pytest.mark.rsub
 @pytest.mark.rsub_tensor
 def test_rsub_tensor():
     bench = base.GenericBenchmark(
@@ -40,6 +43,7 @@ def test_rsub_tensor():
     bench.run()
 
 
+@pytest.mark.rsub
 @pytest.mark.rsub_scalar
 def test_rsub_scalar():
     bench = base.GenericBenchmark(
@@ -47,5 +51,18 @@ def test_rsub_scalar():
         op_name="rsub_scalar",
         torch_op=torch.rsub,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.rsub_backward
+def test_rsub_backward():
+    bench = base.GenericBenchmark(
+        input_fn=_tensor_input_fn,
+        op_name="rsub_backward",
+        torch_op=torch.rsub,
+        gems_op=flag_gems.rsub_tensor,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()

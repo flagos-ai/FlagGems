@@ -36,6 +36,40 @@ def test_rms_norm():
     bench.run()
 
 
+class RmsNormPitchedBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "rows, width, pitch"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (64, 512, 576),
+            (256, 512, 576),
+            (2048, 512, 576),
+            (2048, 1024, 1152),
+        ]
+
+    def get_input_iter(self, dtype):
+        for rows, width, pitch in self.shapes:
+            x = torch.randn((rows, pitch), dtype=dtype, device=self.device)[:, :width]
+            weight = torch.randn(width, dtype=dtype, device=self.device)
+            yield x, (width,), weight
+
+
+@pytest.mark.rms_norm
+def test_rms_norm_pitched_rows():
+    # Baseline intentionally reproduces the old FlagGems path, including the
+    # compact copy. Using the same operator isolates the cost of that copy.
+    def compact_then_normalize(x, normalized_shape, weight):
+        return flag_gems.rms_norm(x.contiguous(), normalized_shape, weight)
+
+    bench = RmsNormPitchedBenchmark(
+        op_name="rms_norm",
+        torch_op=compact_then_normalize,
+        dtypes=[torch.bfloat16],
+    )
+    bench.set_gems(flag_gems.rms_norm)
+    bench.run()
+
+
 GROUP_SIZE = 128
 
 
@@ -96,14 +130,14 @@ class RmsNormInt8W8A16Benchmark(RmsNormW8A16Benchmark):
     quantize_weight = staticmethod(_quantize_int8_grouped)
 
 
-@pytest.mark.rms_norm_w8a16_int8
+@pytest.mark.rms_norm_w8a16
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend",
     reason="RMSNorm W8A16 INT8 is only available on Ascend",
 )
 def test_rms_norm_w8a16_int8():
     bench = RmsNormInt8W8A16Benchmark(
-        op_name="rms_norm_w8a16_int8",
+        op_name="rms_norm_w8a16",
         torch_op=_torch_rms_norm_w8a16,
         dtypes=[torch.bfloat16],
     )
