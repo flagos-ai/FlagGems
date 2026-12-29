@@ -23,7 +23,7 @@ import time
 import pytest
 import torch
 
-from flag_gems.ops.flash_attn_varlen import flash_attn_varlen_fun
+import flag_gems
 
 
 def _bench(fn, warmup=5, repeat=30):
@@ -71,14 +71,14 @@ def test_flash_attn_varlen_fun_reference_benchmark(
     name, q, k, v, cu_q, cu_k, scale, num_heads, max_q, max_k, causal
 ):
     torch.manual_seed(0)
-    out = flash_attn_varlen_fun(
+    out = flag_gems.flash_attn_varlen_fun(
         q, k, v, cu_q, cu_k, scale, num_heads, max_q, max_k, causal
     )
     assert out.shape == q.shape
     assert out.dtype == q.dtype
 
     ms = _bench(
-        lambda: flash_attn_varlen_fun(
+        lambda: flag_gems.flash_attn_varlen_fun(
             q, k, v, cu_q, cu_k, scale, num_heads, max_q, max_k, causal
         )
     )

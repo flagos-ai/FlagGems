@@ -3,6 +3,11 @@ import torch
 
 import flag_gems
 
+pytestmark = [
+    pytest.mark.flash_attn_varlen,
+    pytest.mark.flash_attn_varlen_spec,
+]
+
 
 def _manual_reference(q, k, v, cu_q, cu_k, scale, causal):
     expected = torch.empty_like(q)
