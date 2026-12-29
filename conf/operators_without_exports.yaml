@@ -237,7 +237,6 @@
 - sparse_addmm_out
 - sparse_compressed_tensor_backward
 - sparse_log_softmax
-- sparse_log_softmax_backward_data
 - sparse_mask_backward
 - sparse_mask_projection
 - sparse_mm
@@ -256,6 +255,10 @@
 - sparse_sparse_matmul
 - sparse_sum
 - sparse_sum_backward
+- special_entr_backward
+- special_erfcx_backward
+- special_i0e_backward
+- special_i1_backward
 - special_xlog1py_backward
 - special_zeta_backward
 - stack_backward
