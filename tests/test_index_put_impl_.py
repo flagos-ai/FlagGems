@@ -328,6 +328,23 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
     )
     utils.gems_assert_close(inp_m, ref_m, dtype)
 
+    # 2D mixed None + bool mask with 2-D values: x[:, mask] = positions, as in
+    # ``position_ids[..., i, mask] = llm_positions`` (Issue #7206).
+    positions = torch.randn((3, int(mask.sum().item())), dtype=dtype, device=device)
+    inp_m2 = torch.randn((3, 5), dtype=dtype, device=device)
+    ref_m2 = utils.to_reference(inp_m2, upcast=accumulate).clone()
+    torch.ops.aten._index_put_impl_.default(
+        ref_m2,
+        [None, utils.to_reference(mask)],
+        utils.to_reference(positions, upcast=accumulate),
+        accumulate,
+        False,
+    )
+    flag_gems._index_put_impl_(
+        inp_m2, [None, mask], positions, accumulate=accumulate, unsafe=False
+    )
+    utils.gems_assert_close(inp_m2, ref_m2, dtype)
+
 
 # #7205: empty selections must not launch a zero-sized grid, and negative
 # indices must wrap instead of being masked out. Both defects are in the
