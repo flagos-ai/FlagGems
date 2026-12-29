@@ -21,9 +21,9 @@ from . import accuracy_utils as utils
 
 
 def _reference(x, weight, eps=1e-5):
-    z = x.double()
+    z = x.cpu().double()
     rrms = torch.rsqrt(z.square().mean(-1, keepdim=True) + eps)
-    return (z * rrms * (1.0 + weight.double())).to(x.dtype)
+    return (z * rrms * (1.0 + weight.cpu().double())).to(x.dtype)
 
 
 @pytest.mark.gemma_rms_norm
