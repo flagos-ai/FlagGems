@@ -149,7 +149,7 @@ def index_copy(inp, dim, index, src):
 
 
 def index_copy_(inp, dim, index, src):
-    logger.debug("GEMS_HEAD INDEX_COPY_")
+    logger.debug("GEMS_THEAD INDEX_COPY_")
     dim %= inp.ndim
     inp_stride_dim = inp.stride(dim)
     src_shape_dim = src.size(dim)

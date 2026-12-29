@@ -1,10 +1,13 @@
 import logging
+import math
 
 import torch
 import triton
 from triton import language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import contiguous_cast
 from flag_gems.utils.shape_utils import c_contiguous_stride
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
@@ -72,6 +75,9 @@ def repeat_interleave_self_int_kernel(
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _uniform_input
+
+    inp, repeats = _uniform_input(inp, repeats, dim)
     logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_SELF_INT")
     if dim is None:
         inp = inp.flatten()
@@ -101,7 +107,7 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
 
     output = torch.empty(output_shape, dtype=inp.dtype, device=inp.device)
 
-    if repeats == 0:
+    if output.numel() == 0:
         return output
 
     if (not inp.is_contiguous()) and len(inp_shape) <= 6:
@@ -144,49 +150,129 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
     return output
 
 
+@triton.jit(
+    do_not_specialize=["count", "stride"],
+    do_not_specialize_on_alignment=["counts", "prefix"],
+)
+def _scan_counts(counts, prefix, count, stride, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    active = i < count
+    offset = tl.minimum(i, count - 1).to(tl.int64) * stride
+    value = tl.where(active, tl.load(counts + offset), 0).to(tl.int64)
+    if counts.dtype.element_ty == tl.int32:
+        # With at most 4096 counts a valid sum is below 2**43. Encode
+        # negative counts as that sentinel so a single scan validates
+        # and sums. Even 4096 sentinels fit in an int64 accumulator.
+        bad: tl.constexpr = 1 << 43
+        end = tl.cumsum(tl.where(value < 0, bad, value), 0)
+        checked = tl.where(end >= bad, -2, end)
+    else:
+        end = tl.cumsum(value, 0)
+        # Scan the validation bits in the same direction. Tail padding cannot
+        # affect a live lane. On XPU, a block-wide max over the comparison
+        # flags produced spurious errors on valid short inputs.
+        # At most 4096 overflow flags fit below the negative-count bit.
+        # The largest possible status, 4096 * 8193, fits in int32.
+        flags = (value < 0).to(tl.int32) * 8192 + (end < 0).to(tl.int32)
+        status = tl.cumsum(flags, 0)
+        checked = tl.where(status >= 8192, -2, tl.where(status > 0, -1, end))
+    tl.store(prefix + i, checked, active)
+
+
+def _run_scan(repeats, prefix, count, stride, block):
+    from triton.runtime import driver
+
+    # The grid is fixed and both pointer alignments are unspecialized.
+    # Keep the two runtime scalars in the signed int32 ABI on replay.
+    cache = getattr(driver.active, "flat_launchers", None) if stride < 2**31 else None
+    if cache is not None:
+        key = (repeats.device.index, repeats.dtype, block)
+        launch, stream = cache.acquire(_scan_counts, key)
+        if launch is not None:
+            launch(stream, repeats.data_ptr(), prefix.data_ptr(), count, stride)
+            return
+    compiled = _scan_counts[(1,)](
+        repeats,
+        prefix,
+        count,
+        stride,
+        BLOCK=block,
+        num_warps=8 if block > 2048 else 4,
+        buffer_size_limit=2048,
+    )
+    if cache is not None:
+        cache.bind(_scan_counts, key, compiled, (1,))
+
+
+def _xpu_prefix(repeats, output_size):
+    from flag_gems.ops.repeat_interleave import _checked_counts, _prefix
+
+    count = repeats.numel()
+    if not 0 < count <= 4096:
+        return _prefix(repeats, output_size)
+    repeats = _checked_counts(repeats, output_size)
+    prefix = torch.empty(count, dtype=torch.int64, device=repeats.device)
+    block = max(64, triton.next_power_of_2(count))
+    with torch_device_fn.device(repeats.device):
+        _run_scan(repeats, prefix, count, repeats.stride(0), block)
+    total = int(prefix[-1].item())
+    if total == -2:
+        raise RuntimeError("repeats must be non-negative")
+    if total < 0:
+        raise RuntimeError("repeat_interleave prefix overflow")
+    if output_size is not None and output_size != total:
+        raise RuntimeError("repeat_interleave output_size does not match repeats")
+    return prefix, total
+
+
 @triton.jit
-def repeat_interleave_tensor_kernel(
-    repeats_ptr, cumsum_ptr, out_ptr, size, BLOCK_SIZE: tl.constexpr
-):
-    pid = ext.program_id(0)
-    mask = pid < size
-    cumsum = tl.load(cumsum_ptr + pid, mask, other=0)
-    repeats = tl.load(repeats_ptr + pid, mask, other=0)
-    out_offset = cumsum - repeats
+def _repeat_span(prefix, row):
+    # XPU may ignore a false scalar load mask. Always load a valid element
+    # and explicitly zero the carry for the first row.
+    previous = tl.load(prefix + tl.maximum(row - 1, 0))
+    start = previous * (row > 0).to(tl.int64)
+    return start, tl.load(prefix + row) - start
 
-    tl.device_assert(repeats >= 0, "repeats can not be negative")
 
-    out_ptr += out_offset
-    for start_k in range(0, repeats, BLOCK_SIZE):
-        offsets_k = start_k + tl.arange(0, BLOCK_SIZE)
-        mask_k = offsets_k < repeats
-        tl.store(out_ptr + offsets_k, pid, mask=mask_k)
+@triton.jit
+def repeat_interleave_tensor_kernel(prefix, out, BLOCK: tl.constexpr):
+    row = ext.program_id(0)
+    start, length = _repeat_span(prefix, row)
+    for base in range(0, length, BLOCK):
+        cols = base + tl.arange(0, BLOCK)
+        tl.store(out + start + cols, row, cols < length)
+
+
+def _indices(prefix, total, dtype):
+    out = torch.empty(total, dtype=dtype, device=prefix.device)
+    if total:
+        from triton.runtime import driver
+
+        grid = (prefix.numel(),)
+        with torch_device_fn.device(prefix.device):
+            # The two buffers here are new aligned allocations. On XPU
+            # the grid is part of the compiled program.
+            cache = getattr(driver.active, "flat_launchers", None)
+            if cache is not None and prefix.numel() <= 4096:
+                key = (prefix.device.index, dtype, grid)
+                launch, stream = cache.acquire(repeat_interleave_tensor_kernel, key)
+                if launch is not None:
+                    launch(stream, prefix.data_ptr(), out.data_ptr())
+                    return out
+            compiled = repeat_interleave_tensor_kernel[grid](
+                prefix, out, BLOCK=64, num_warps=1
+            )
+            if cache is not None and prefix.numel() <= 4096:
+                cache.bind(repeat_interleave_tensor_kernel, key, compiled, grid)
+    return out
 
 
 def repeat_interleave_tensor(repeats, *, output_size=None):
+    from flag_gems.ops.repeat_interleave import _indices_input
+
     logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_TENSOR")
-
-    assert repeats.ndim == 1, "repeat_interleave only accept 1D vector as repeat"
-
-    cumsum = repeats.cumsum(axis=0)
-    result_size = cumsum[-1].item()
-
-    assert result_size >= 0, "repeats can not be negative"
-
-    out = torch.empty((result_size,), dtype=repeats.dtype, device=repeats.device)
-    size = repeats.size(0)
-
-    grid = (size,)
-    BLOCK_SIZE = 32
-    repeat_interleave_tensor_kernel[grid](
-        repeats,
-        cumsum,
-        out,
-        size,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=1,
-    )
-    return out
+    prefix, total = _indices_input(repeats, output_size, _xpu_prefix)
+    return _indices(prefix, total, repeats.dtype)
 
 
 @triton.jit
@@ -198,6 +284,7 @@ def repeat_interleave_self_tensor_kernel(
     D,
     rsum,
     inner,
+    DIRECT: tl.constexpr,
     BLOCK_I: tl.constexpr,
     NEED_MASK: tl.constexpr,
 ):
@@ -219,15 +306,17 @@ def repeat_interleave_self_tensor_kernel(
     j = ext.program_id(axis=0)  # index along the repeat dim (0..D-1)
     o = ext.program_id(axis=1)  # index along the flattened outer dims
     ck = ext.program_id(axis=2)  # chunk index over the inner dim
-    r = tl.load(repeats + j)
-    tl.device_assert(r >= 0, "repeats can not be negative")
-    start = tl.load(cumsum + j) - r
+    if DIRECT:
+        r = tl.load(repeats + j)
+        start = tl.load(cumsum + j) - r
+    else:
+        start, r = _repeat_span(cumsum, j)
     base_in = (o * D + j) * inner
     base_out = (o * rsum + start) * inner
     cols = ck * BLOCK_I + tl.arange(0, BLOCK_I)
     if NEED_MASK:
         m = cols < inner
-        v = tl.load(inp + base_in + cols, mask=m, other=0)
+        v = tl.load(inp + base_in + tl.minimum(cols, inner - 1))
         for rep in range(0, r):
             tl.store(out + base_out + rep * inner + cols, v, mask=m)
     else:
@@ -237,78 +326,49 @@ def repeat_interleave_self_tensor_kernel(
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_SELF_TENSOR")
-
-    if dim is None:
-        inp = inp.flatten()
-        dim = 0
-    else:
-        if (dim < -inp.ndim) or (dim >= inp.ndim):
-            raise IndexError(
-                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-                    -inp.ndim, inp.ndim - 1, dim
-                )
-            )
-
-    if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
-        return repeat_interleave_self_int(
-            inp, repeats.item(), dim=dim, output_size=output_size
-        )
-    elif repeats.ndim > 1:
-        raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
-
-    inp_shape = list(inp.shape)
-    if dim < 0:
-        dim = dim + len(inp_shape)
-
-    if repeats.size(0) != inp_shape[dim]:
-        raise RuntimeError(
-            "repeats must have the same size as input along dim, but got \
-                repeats.size(0) = {} and input.size({}) = {}".format(
-                repeats.size(0), dim, inp_shape[dim]
-            )
-        )
-
-    repeats = repeats.contiguous()
-    inp = inp.contiguous()
-    D = inp_shape[dim]
-    outer = 1
-    inner = 1
-    for s in inp_shape[:dim]:
-        outer *= s
-    for s in inp_shape[dim + 1 :]:
-        inner *= s
-
-    if inner == 1:
-        # Indexed dim is the innermost: genuine per-element gather. Fall back
-        # to the index-select path (materialized index + vendor index_select).
-        indices = repeat_interleave_tensor(repeats)
-        return torch.index_select(inp, dim, indices)
-
-    cumsum = repeats.cumsum(axis=0)
-    rsum = int(cumsum[-1].item())
-    out_shape = inp_shape[:dim] + [rsum] + inp_shape[dim + 1 :]
-    out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
-
-    # BLOCK_I: cap at 32768; floor at 64 (narrow vector stores below 64
-    # elements per instruction are unreliable in TritonXPU; the masked path
-    # covers inner < 64). The inner dim is split into `chunks` programs so a
-    # large `inner` does not collapse the grid to one program per row.
-    block_i = min(max(triton.next_power_of_2(inner), 64), 32768)
-    need_mask = inner % block_i != 0
-    chunks = triton.cdiv(inner, block_i)
-    grid = (D, outer, chunks)
-    repeat_interleave_self_tensor_kernel[grid](
-        inp,
-        out,
-        cumsum,
-        repeats,
-        D,
-        rsum,
-        inner,
-        BLOCK_I=block_i,
-        NEED_MASK=need_mask,
-        num_warps=8,
-        buffer_size_limit=8192,
+    from flag_gems.ops.repeat_interleave import (
+        _needs_gather,
+        _repeat_gather,
+        _tensor_input,
     )
+
+    from .index_select import index_select
+
+    logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_SELF_TENSOR")
+    if _needs_gather(inp):
+        return _repeat_gather(inp, repeats, dim, output_size, _xpu_prefix, _indices)
+    inp, dim, prefix, shape = _tensor_input(inp, repeats, dim, output_size, _xpu_prefix)
+    total = shape[dim]
+    if not total or not inp.numel():
+        return torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    inner = math.prod(shape[dim + 1 :])
+    outer = math.prod(shape[:dim])
+    count = inp.shape[dim]
+    with torch_device_fn.device(inp.device):
+        inp = contiguous_cast(inp)
+        if inner == 1:
+            return index_select(inp, dim, _indices(prefix, total, torch.int64))
+        block = min(max(triton.next_power_of_2(inner), 64), 32768)
+        grid = (count, outer, triton.cdiv(inner, block))
+        out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+        direct = (
+            repeats.device == inp.device
+            and repeats.numel() == count
+            and repeats.is_contiguous()
+            and not repeats.is_neg()
+        )
+        repeat_interleave_self_tensor_kernel[grid](
+            inp,
+            out,
+            prefix,
+            repeats if direct else prefix,
+            count,
+            total,
+            inner,
+            DIRECT=direct,
+            BLOCK_I=block,
+            NEED_MASK=inner % block != 0,
+            num_warps=8,
+            buffer_size_limit=8192,
+        )
     return out

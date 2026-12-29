@@ -48,6 +48,8 @@ pytestmark = [
     pytest.mark.underscore_indices,
 ]
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 def _make_coo(nnd, nnz, size, seed=0):
     """Build a coalesced sparse COO tensor with distinct, sorted coordinates."""
@@ -69,9 +71,16 @@ def _make_coo(nnd, nnz, size, seed=0):
     # The public accessor requires a coalesced input; construction alone does
     # not set the coalesced flag even when the coordinates are already unique
     # and sorted.
-    return torch.sparse_coo_tensor(
-        indices.to(flag_gems.device), values.to(flag_gems.device), size
-    ).coalesce()
+    if IS_KUNLUNXIN:
+        return (
+            torch.sparse_coo_tensor(indices, values, size)
+            .coalesce()
+            .to(flag_gems.device)
+        )
+    else:
+        return torch.sparse_coo_tensor(
+            indices.to(flag_gems.device), values.to(flag_gems.device), size
+        ).coalesce()
 
 
 # Sparse COO shapes as (sparse_dim, nnz, size): the accessor reads the
@@ -105,11 +114,22 @@ def test_indices(nnd, nnz, size):
 def test_indices_hybrid():
     # A hybrid COO tensor keeps its dense dimensions in values; the coordinate
     # table stays (sparse_dim, nnz).
-    res_inp = torch.sparse_coo_tensor(
-        torch.tensor([[1, 0], [0, 1]], device=flag_gems.device),
-        torch.randn(2, 3, 4, device=flag_gems.device),
-        (2, 2, 3, 4),
-    ).coalesce()
+    if IS_KUNLUNXIN:
+        res_inp = (
+            torch.sparse_coo_tensor(
+                torch.tensor([[1, 0], [0, 1]]),
+                torch.randn(2, 3, 4),
+                (2, 2, 3, 4),
+            )
+            .coalesce()
+            .to(flag_gems.device)
+        )
+    else:
+        res_inp = torch.sparse_coo_tensor(
+            torch.tensor([[1, 0], [0, 1]], device=flag_gems.device),
+            torch.randn(2, 3, 4, device=flag_gems.device),
+            (2, 2, 3, 4),
+        ).coalesce()
     res_out = flag_gems.indices(res_inp)
     ref_out = torch.ops.aten.indices(utils.to_reference(res_inp))
     assert res_out.shape == (2, 2)
@@ -302,3 +322,23 @@ def test__indices_dense_rejected():
     inp = torch.randn(2, 3, device=flag_gems.device)
     with pytest.raises(NotImplementedError):
         flag_gems._indices(inp)
+
+
+@pytest.mark.indices_backward
+def test_indices_backward_non_differentiable():
+    """``indices`` returns a zero-copy int64 alias, so it has no gradient.
+
+    The backward form is therefore undefined; this pins that the accessor
+    output matches the native accessor and is non-differentiable, rather than
+    fabricating a gradient for a coordinate buffer.
+    """
+    sparse = _make_coo(2, 8, (4, 5))
+    ref_sparse = utils.to_reference(sparse, False)
+
+    res = flag_gems.indices(sparse)
+    ref = torch.Tensor.indices(ref_sparse)
+
+    utils.gems_assert_equal(res, ref)
+    assert res.dtype == torch.int64
+    assert not res.requires_grad
+    assert res.grad_fn is None
