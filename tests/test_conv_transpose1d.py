@@ -213,6 +213,85 @@ def test_conv_transpose1d_unbatched(dtype):
 
 
 @pytest.mark.conv_transpose1d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="TLE descriptor staging is implemented by the Kunlunxin override",
+)
+@pytest.mark.parametrize(
+    "shape, kernel, groups",
+    [
+        # groups == 1 but c_k != icg: ROW_LINEAR=False plan
+        ((2, 4, 64), (4, 8, 3), 1),
+        # groups == 1 and c_k == icg: ROW_LINEAR=True plan
+        ((2, 16, 64), (16, 8, 3), 1),
+        # grouped: forces the ROW_LINEAR=False descriptor copy layout
+        ((2, 16, 64), (16, 4, 3), 2),
+    ],
+)
+@pytest.mark.parametrize("padding", PADDINGS)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_conv_transpose1d_tle_staging(shape, kernel, groups, padding, dtype):
+    # stride == 1 with input_width == 64 (power-of-two >= 64) selects the
+    # _ct1d_pad_x_tle_kernel descriptor staging path on Kunlunxin.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(kernel, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.nn.functional.conv_transpose1d(
+        to_reference(inp, True),
+        to_reference(weight, True),
+        bias=None,
+        stride=1,
+        padding=padding,
+        dilation=1,
+        groups=groups,
+    )
+    res_out = flag_gems.conv_transpose1d(
+        inp,
+        weight,
+        bias=None,
+        stride=1,
+        padding=padding,
+        dilation=1,
+        groups=groups,
+    )
+    in_channels_per_group = kernel[0] // groups
+    out_channels_per_group = kernel[1]
+    kernel_width = kernel[2]
+    assert res_out.device == inp.device
+    assert res_out.dtype == dtype
+    assert res_out.shape == ref_out.shape
+    gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
+        reduce_dim=kernel_width * max(in_channels_per_group, out_channels_per_group),
+    )
+
+
+@pytest.mark.conv_transpose1d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="staged-input cache is implemented by the Kunlunxin override",
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_conv_transpose1d_staging_cache_invalidates(dtype):
+    # In-place mutation bumps the input version and must force a restage.
+    inp = torch.randn((2, 4, 64), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn((4, 8, 3), dtype=dtype, device=flag_gems.device)
+    flag_gems.conv_transpose1d(inp, weight, stride=1, padding=1)
+    inp.add_(1.0)
+    res_out = flag_gems.conv_transpose1d(inp, weight, stride=1, padding=1)
+    ref_out = torch.nn.functional.conv_transpose1d(
+        to_reference(inp, True),
+        to_reference(weight, True),
+        bias=None,
+        stride=1,
+        padding=1,
+    )
+    assert res_out.shape == ref_out.shape
+    gems_assert_close(res_out, ref_out, dtype, reduce_dim=3 * 8)
+
+
+@pytest.mark.conv_transpose1d
 @pytest.mark.parametrize("shape, kernel", SHAPE_CONV_TRANSPOSE1D)
 @pytest.mark.parametrize("dilation", [2, 3] if not QUICK_MODE else [2])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)

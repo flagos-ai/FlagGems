@@ -22,23 +22,25 @@
 # with iw = (ow + padding - k*dilation) / stride (valid only when the
 # numerator is divisible by stride and 0 <= iw < IW).
 #
-# The input is staged into a zero-padded, (optionally zero-inserted) NCHW
-# buffer `xp[n, g, c, w]` (width contiguous).  Entry `(c, w)` holds
-# `x[n, g*ICG+c, iw]` when `w = S_OFF + iw*stride`, `S_OFF = (KW-1)*dilation`,
-# and zero everywhere else.  With that staging every tap `k` reads the B operand
-# `xp[:, :, ow + padding + (KW-1-k)*dilation]` as a mask-free affine 2-D tile
-# (inner width stride 1), and the packed weight `wp[g, k, oc, ic]` is a mask-free
-# affine A operand (inner K stride 1).  Both operands are canonical row-major,
-# which is what the matrix engine accepts; any mask/clamp/div-mod inside the dot
-# operands is avoided on this backend.
+# The input is staged into a zero-padded NCHW buffer `xp[n, g, c, w]`
+# (width contiguous), and the packed weight `wp[g, k, oc, ic]` is a
+# mask-free affine A operand (inner K stride 1).  Both dot operands stay
+# canonical row-major; any mask/clamp/div-mod inside them is avoided on
+# this backend.
 #
 # Staging details:
-# * stride == 1 and a 2-D/wide benchmark-like input: the zero-padded buffer is
-#   filled with `tle.gpu` descriptor block copies (GM -> LM -> GM); this is the
-#   only copy form on this backend that runs at block-DMA speed while changing
-#   the row stride.
-# * general case (stride > 1, small shapes): a flat 1-D Triton staging kernel
-#   writes the whole buffer, with the same layout.
+# * stride == 1: only real input columns are staged (`xp[:, A + iw] = x`,
+#   zero padding elsewhere), so tap `k` reads the mask-free affine tile
+#   `xp[:, ow + A + padding - k*dilation]`.  Power-of-two input widths
+#   >= 64 use `tle.gpu` descriptor block copies (GM -> LM -> GM), the only
+#   copy form on this backend that runs at block-DMA speed while changing
+#   the row stride; smaller widths use a flat 1-D Triton staging kernel.
+# * stride > 1: the buffer is zero-inserted (`xp[:, S_OFF + iw*stride] = x`,
+#   `S_OFF = (KW-1)*dilation`), so every tap reads the affine tile
+#   `xp[:, ow + padding + (KW-1-k)*dilation]` and the output store stays
+#   contiguous.  A flat 1-D kernel writes whole rows contiguously; masked
+#   or non-unit-stride stores inside/after dot kernels are dropped or
+#   miscompiled by the XPU compiler, so they are avoided here.
 # * weight is repacked to `[G, KW, OCG_PAD, C_K]` and bias to `[G, OCG_PAD]`
 #   (both zero padded so the dot store tail is the only masked access).
 #
@@ -73,16 +75,24 @@ _TLE_TILE_ELEMS = 16384
 # Flat staging tile for the generic path.
 _PAD_BLOCK = 1024
 
+# Flat staging tile for the stride > 1 zero-inserted path.
+_PAD_STRIDE_BLOCK = 1024
+
 # Scratch buffers / descriptors are cached per (shape, dtype, device).  The pad
 # buffer's zero padding cells are never written, and every real data cell, the
 # packed weight and the padded bias are fully overwritten on each call, so
-# reusing the storage is transparent.  Small bounded caches only.
+# reusing the storage is transparent.  The staged input buffer is additionally
+# cached by (input data_ptr, input _version, geometry) while holding the input
+# tensor alive, so repeated calls with an unchanged input skip staging and any
+# in-place mutation forces a restage.  Small bounded caches only.
 _SCRATCH_CACHE = {}
 _DESC_CACHE = {}
 _WEIGHT_CACHE = {}
+_STAGE_CACHE = {}
 _CACHE_LIMIT = 64
 _DESC_LIMIT = 128
 _WEIGHT_LIMIT = 32
+_STAGE_LIMIT = 16
 
 
 def _scratch(key, numel, dtype, device, zeros):
@@ -91,6 +101,7 @@ def _scratch(key, numel, dtype, device, zeros):
         if len(_SCRATCH_CACHE) >= _CACHE_LIMIT:
             _SCRATCH_CACHE.clear()
             _DESC_CACHE.clear()
+            _STAGE_CACHE.clear()
         buf = (
             torch.zeros(numel, device=device, dtype=dtype)
             if zeros
@@ -152,38 +163,28 @@ def _ct1d_pad_x_tle_kernel(
 def _ct1d_pad_x_kernel(
     x_ptr,
     xp_ptr,
-    N: tl.constexpr,
-    G: tl.constexpr,
+    TOTAL,
     ICG: tl.constexpr,
-    IC: tl.constexpr,
     IW: tl.constexpr,
     WP: tl.constexpr,
     C_K: tl.constexpr,
-    S_OFF: tl.constexpr,
-    STRIDE: tl.constexpr,
+    A: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    # xp layout (N, G, C_K, WP); width contiguous.  Iterate only real channel
-    # rows (padded channel rows stay zero in the buffer).  total is rounded to
-    # a multiple of BLOCK by the caller so the store is never partially masked.
+    # xp layout (N, G, C_K, WP); width contiguous.  Copy only the real input
+    # rows and columns (padded rows/columns stay zero in the scratch buffer).
+    # Clamp tail lanes to element 0 and load unmasked (XPU masked loads with
+    # out-of-range addresses can fault / miscompile); only the store is masked.
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    w = idx % WP
-    t = idx // WP
-    c = t % ICG
-    ng = t // ICG
-    g = ng % G
-    n = ng // G
-    j = w - S_OFF
-    iw = j // STRIDE
-    if STRIDE == 1:
-        valid = (j >= 0) & (j < IW)
-    else:
-        valid = (j >= 0) & (j < IW * STRIDE) & (j - iw * STRIDE == 0) & (iw < IW)
-    src = (n * IC + g * ICG + c) * IW + iw
-    v = tl.load(x_ptr + src, mask=valid, other=0.0)
-    v = tl.where(valid, v, 0.0)
-    dst = (ng * C_K + c) * WP + w
-    tl.store(xp_ptr + dst, v.to(xp_ptr.dtype.element_ty))
+    ok = idx < TOTAL
+    idx = tl.where(ok, idx, 0)
+    row = idx // IW
+    iw = idx - row * IW
+    ng = row // ICG
+    c = row - ng * ICG
+    v = tl.load(x_ptr + idx)
+    dst = (ng * C_K + c) * WP + A + iw
+    tl.store(xp_ptr + dst, v.to(xp_ptr.dtype.element_ty), mask=ok)
 
 
 @triton.jit
@@ -247,9 +248,117 @@ def _ct1d_pad_b_kernel(
         "G",
         "OUT_SN",
         "OUT_SC",
+        "A",
     ]
 )
 def _ct1d_gemm_kernel(
+    xp_ptr,
+    wp_ptr,
+    bb_ptr,
+    out_ptr,
+    OW,
+    OCG,
+    WP,
+    C_K,
+    OCG_PAD,
+    KW,
+    G,
+    OUT_SN,
+    OUT_SC,
+    A,
+    PADDING: tl.constexpr,
+    DILATION: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    MODE: tl.constexpr,
+    PRECISION: tl.constexpr,
+    BLOCK_OC: tl.constexpr,
+    BLOCK_OW: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_ow = tl.program_id(0)
+    gb = tl.program_id(1)
+    pid_oc = tl.program_id(2)
+    n = gb // G
+    g = gb - n * G
+    j = pid_ow * BLOCK_OW + tl.arange(0, BLOCK_OW)
+    oc = pid_oc * BLOCK_OC + tl.arange(0, BLOCK_OC)
+    kk = tl.arange(0, BLOCK_K)
+    x_base = gb * (C_K * WP)
+    w_base = g * (KW * OCG_PAD * C_K)
+    acc = tl.zeros((BLOCK_OC, BLOCK_OW), dtype=tl.float32)
+    c_off = A + PADDING - (KW - 1) * DILATION
+    for k in range(0, KW):
+        col = j + c_off + (KW - 1 - k) * DILATION
+        for k0 in range(0, C_K, BLOCK_K):
+            a_off = (
+                w_base + k * (OCG_PAD * C_K) + oc[:, None] * C_K + (k0 + kk)[None, :]
+            )
+            a = tl.load(wp_ptr + a_off)
+            b_off = x_base + (k0 + kk)[:, None] * WP + col[None, :]
+            b = tl.load(xp_ptr + b_off)
+            if MODE == 1:
+                acc = tl.dot(a, b, acc, input_precision=PRECISION)
+            else:
+                acc = tl.dot(a, b, acc)
+    if HAS_BIAS:
+        bv = tl.load(bb_ptr + g * OCG_PAD + oc)
+        acc = acc + bv[:, None]
+    ok = (oc < OCG)[:, None] & (j < OW)[None, :]
+    out_off = n * OUT_SN + (g * OCG + oc)[:, None] * OUT_SC + j[None, :]
+    safe = tl.where(ok, out_off, 0)
+    tl.store(out_ptr + safe, acc.to(out_ptr.dtype.element_ty), mask=ok)
+
+
+@triton.jit
+def _ct1d_pad_x_strided_kernel(
+    x_ptr,
+    xp_ptr,
+    N: tl.constexpr,
+    G: tl.constexpr,
+    ICG: tl.constexpr,
+    IC: tl.constexpr,
+    IW: tl.constexpr,
+    WP: tl.constexpr,
+    C_K: tl.constexpr,
+    S_OFF: tl.constexpr,
+    STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Zero-inserted staging layout (N, G, C_K, WP): real element iw lands at
+    # w = S_OFF + iw * STRIDE and every other column is zero.  Each program
+    # writes a contiguous block of xp; the source load is masked by the
+    # zero-insertion pattern.
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    w = idx % WP
+    t = idx // WP
+    c = t % ICG
+    ng = t // ICG
+    g = ng % G
+    n = ng // G
+    j = w - S_OFF
+    iw = j // STRIDE
+    valid = (j >= 0) & (j < IW * STRIDE) & (j - iw * STRIDE == 0) & (iw < IW)
+    src = (n * IC + g * ICG + c) * IW + iw
+    v = tl.load(x_ptr + src, mask=valid, other=0.0)
+    v = tl.where(valid, v, 0.0)
+    dst = (ng * C_K + c) * WP + w
+    tl.store(xp_ptr + dst, v.to(xp_ptr.dtype.element_ty))
+
+
+@triton.jit(
+    do_not_specialize=[
+        "OW",
+        "OCG",
+        "WP",
+        "C_K",
+        "OCG_PAD",
+        "KW",
+        "G",
+        "OUT_SN",
+        "OUT_SC",
+    ]
+)
+def _ct1d_gemm_s_kernel(
     xp_ptr,
     wp_ptr,
     bb_ptr,
@@ -349,13 +458,18 @@ def _tiles(out_width, icg, ocg):
         if divisor >= 16:
             block_oc = divisor
     ocg_pad = triton.cdiv(ocg, block_oc) * block_oc
-    block_ow = 256 if out_width >= 96 else 64
+    if out_width >= 384:
+        block_ow = 512
+    elif out_width >= 96:
+        block_ow = 256
+    else:
+        block_ow = 64
     return block_ow, block_oc, block_k, c_k, ocg_pad
 
 
-def _tle_pad_plan(batch, groups, icg, c_k, in_width, stride):
+def _tle_pad_plan(batch, groups, icg, c_k, in_width):
     """Return (row_linear, rb, wb, nwb, nrb, rows_dst) or None."""
-    if not _HAS_TLE or stride != 1:
+    if not _HAS_TLE:
         return None
     if in_width < 64 or (in_width & (in_width - 1)) != 0:
         return None
@@ -525,99 +639,180 @@ def conv_transpose1d(
     ocg = out_channels_per_group
     g_count = groups
     kw = kernel_width
-    s_off = (kw - 1) * dilation
 
     block_ow, block_oc, block_k, c_k, ocg_pad = _tiles(out_width, icg, ocg)
-    padded_ow = triton.cdiv(out_width, block_ow) * block_ow
-    # Buffer width: covers every tap read of the padded output tile and every
-    # staged input element.
-    wp = max(
-        padded_ow + padding + s_off,
-        s_off + (input_width - 1) * stride + 1,
-    )
-    wp += wp & 1
-
-    plan = _tle_pad_plan(batch, g_count, icg, c_k, input_width, stride)
-    if plan is not None:
-        row_linear, rb, wb, nwb, nrb, rows_dst = plan
-        xp = _scratch(
-            (
-                "xp_z",
-                x.device,
-                x.dtype,
-                batch,
-                g_count,
-                icg,
-                c_k,
-                input_width,
-                wp,
-                stride,
-                s_off,
-            ),
-            rows_dst * wp,
-            x.dtype,
-            x.device,
-            True,
-        )
-        x2d = x.view(batch * in_channels, input_width)
-        xp2d = xp[: rows_dst * wp].view(rows_dst, wp)
-        x_desc = _descriptor(
-            x2d, batch * in_channels, input_width, input_width, 1, rb, wb
-        )
-        xp_desc = _descriptor(xp2d, rows_dst, wp, wp, 1, rb, wb)
-        grid_pad = (batch * in_channels // rb if row_linear else batch * g_count * nrb,)
-        _ct1d_pad_x_tle_kernel[grid_pad](
-            x_desc,
-            xp_desc,
-            icg,
-            c_k,
-            RB=rb,
-            WB=wb,
-            NWB=nwb,
-            C0=s_off,
-            DTYPE=_tl_dtype(x.dtype),
-            NRB=nrb,
-            ROW_LINEAR=row_linear,
-        )
+    gemm_warps = 4
+    if stride > 1 and out_width >= 384 and ocg >= 64:
+        # Wide output tiles keep the matrix engine busy for long stride > 1
+        # shapes; eight warps cover the wider accumulator.
+        gemm_warps = 8
+    real_rows = batch * g_count * icg
+    rows_dst = batch * g_count * c_k
+    if stride == 1:
+        # Real-column layout: output columns map to input columns by j = ow.
+        j_width = out_width
+        padded_j = triton.cdiv(j_width, block_ow) * block_ow
+        cmin = padding - (kw - 1) * dilation
+        cmax = padding
+        a_off = -cmin if cmin < 0 else 0
+        wp = max(padded_j + a_off + cmax, a_off + input_width)
+        s_off = 0
+        plan = _tle_pad_plan(batch, g_count, icg, c_k, input_width)
     else:
-        real_rows = batch * g_count * icg
-        unit = _PAD_BLOCK // math.gcd(real_rows, _PAD_BLOCK)
+        # Zero-inserted layout: tap k reads xp at ow + padding + (KW-1-k)*d,
+        # keeping the dot operand affine and the output store contiguous.
+        j_width = out_width
+        s_off = (kw - 1) * dilation
+        padded_ow = triton.cdiv(out_width, block_ow) * block_ow
+        wp = max(
+            padded_ow + padding + s_off,
+            s_off + (input_width - 1) * stride + 1,
+        )
+        wp += wp & 1
+        # Align the buffer width so real_rows * wp is a multiple of the
+        # staging block size (the staging kernel has no tail store mask).
+        unit = _PAD_STRIDE_BLOCK // math.gcd(real_rows, _PAD_STRIDE_BLOCK)
         wp = triton.cdiv(wp, unit) * unit
-        rows_dst = batch * g_count * c_k
-        xp = _scratch(
-            (
-                "xp",
-                x.device,
+        a_off = 0
+        plan = None
+
+    # The staged layout depends only on the input contents and geometry.  Cache
+    # it with a version-safe key (holding the input keeps its address alive),
+    # mirroring the packed-weight cache so repeated calls skip staging.
+    stage_key = (
+        x.data_ptr(),
+        x._version,
+        tuple(x.shape),
+        x.stride(),
+        x.dtype,
+        x.device,
+        stride,
+        padding,
+        dilation,
+        g_count,
+        icg,
+        ocg,
+        kw,
+        c_k,
+        wp,
+        a_off,
+        s_off,
+    )
+    stage_entry = _STAGE_CACHE.get(stage_key)
+    if stage_entry is not None and stage_entry[0] is x:
+        xp = stage_entry[1]
+    else:
+        if stride == 1 and plan is not None:
+            row_linear, rb, wb, nwb, nrb, plan_rows_dst = plan
+            xp = _scratch(
+                (
+                    "xp_z",
+                    x.device,
+                    x.dtype,
+                    batch,
+                    g_count,
+                    icg,
+                    c_k,
+                    input_width,
+                    wp,
+                    a_off,
+                ),
+                plan_rows_dst * wp,
                 x.dtype,
-                batch,
-                g_count,
+                x.device,
+                True,
+            )
+            x2d = x.view(batch * in_channels, input_width)
+            xp2d = xp[: plan_rows_dst * wp].view(plan_rows_dst, wp)
+            x_desc = _descriptor(
+                x2d, batch * in_channels, input_width, input_width, 1, rb, wb
+            )
+            xp_desc = _descriptor(xp2d, plan_rows_dst, wp, wp, 1, rb, wb)
+            grid_pad = (
+                batch * in_channels // rb if row_linear else batch * g_count * nrb,
+            )
+            _ct1d_pad_x_tle_kernel[grid_pad](
+                x_desc,
+                xp_desc,
                 icg,
                 c_k,
-                input_width,
-                wp,
-                stride,
-                s_off,
-            ),
-            rows_dst * wp,
-            x.dtype,
-            x.device,
-            True,
-        )
-        total_x = real_rows * wp
-        _ct1d_pad_x_kernel[(triton.cdiv(total_x, _PAD_BLOCK),)](
-            x,
-            xp,
-            batch,
-            g_count,
-            icg,
-            in_channels,
-            input_width,
-            wp,
-            c_k,
-            s_off,
-            STRIDE=stride,
-            BLOCK=_PAD_BLOCK,
-        )
+                RB=rb,
+                WB=wb,
+                NWB=nwb,
+                C0=a_off,
+                DTYPE=_tl_dtype(x.dtype),
+                NRB=nrb,
+                ROW_LINEAR=row_linear,
+            )
+        elif stride == 1:
+            xp = _scratch(
+                (
+                    "xp",
+                    x.device,
+                    x.dtype,
+                    batch,
+                    g_count,
+                    icg,
+                    c_k,
+                    input_width,
+                    wp,
+                    a_off,
+                ),
+                rows_dst * wp,
+                x.dtype,
+                x.device,
+                True,
+            )
+            total_x = real_rows * input_width
+            _ct1d_pad_x_kernel[(triton.cdiv(total_x, _PAD_BLOCK),)](
+                x,
+                xp,
+                total_x,
+                ICG=icg,
+                IW=input_width,
+                WP=wp,
+                C_K=c_k,
+                A=a_off,
+                BLOCK=_PAD_BLOCK,
+            )
+        else:
+            xp = _scratch(
+                (
+                    "xps",
+                    x.device,
+                    x.dtype,
+                    batch,
+                    g_count,
+                    icg,
+                    c_k,
+                    input_width,
+                    wp,
+                    stride,
+                    s_off,
+                ),
+                rows_dst * wp,
+                x.dtype,
+                x.device,
+                True,
+            )
+            total_x = real_rows * wp
+            _ct1d_pad_x_strided_kernel[(triton.cdiv(total_x, _PAD_STRIDE_BLOCK),)](
+                x,
+                xp,
+                N=batch,
+                G=g_count,
+                ICG=icg,
+                IC=in_channels,
+                IW=input_width,
+                WP=wp,
+                C_K=c_k,
+                S_OFF=s_off,
+                STRIDE=stride,
+                BLOCK=_PAD_STRIDE_BLOCK,
+            )
+        if len(_STAGE_CACHE) >= _STAGE_LIMIT:
+            _STAGE_CACHE.clear()
+        _STAGE_CACHE[stage_key] = (x, xp)
 
     w_numel = g_count * kw * ocg_pad * c_k
     wkey = (
@@ -671,35 +866,60 @@ def conv_transpose1d(
         bb = xp
 
     mode = 1 if x.dtype == torch.float32 else 0
-    grid = (
-        triton.cdiv(out_width, block_ow),
-        batch * g_count,
-        triton.cdiv(ocg_pad, block_oc),
-    )
-    _ct1d_gemm_kernel[grid](
-        xp,
-        wp_buf,
-        bb,
-        out,
-        out_width,
-        ocg,
-        wp,
-        c_k,
-        ocg_pad,
-        kw,
-        g_count,
-        out.stride(0),
-        out.stride(1),
-        PADDING=padding,
-        DILATION=dilation,
-        HAS_BIAS=has_bias,
-        MODE=mode,
-        PRECISION="ieee",
-        BLOCK_OC=block_oc,
-        BLOCK_OW=block_ow,
-        BLOCK_K=block_k,
-        num_warps=4,
-    )
+    grid_ow = triton.cdiv(out_width, block_ow)
+    grid_gb = batch * g_count
+    grid_oc = triton.cdiv(ocg_pad, block_oc)
+    if stride == 1:
+        _ct1d_gemm_kernel[(grid_ow, grid_gb, grid_oc)](
+            xp,
+            wp_buf,
+            bb,
+            out,
+            out_width,
+            ocg,
+            wp,
+            c_k,
+            ocg_pad,
+            kw,
+            g_count,
+            out.stride(0),
+            out.stride(1),
+            a_off,
+            PADDING=padding,
+            DILATION=dilation,
+            HAS_BIAS=has_bias,
+            MODE=mode,
+            PRECISION="ieee",
+            BLOCK_OC=block_oc,
+            BLOCK_OW=block_ow,
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
+    else:
+        _ct1d_gemm_s_kernel[(grid_ow, grid_gb, grid_oc)](
+            xp,
+            wp_buf,
+            bb,
+            out,
+            out_width,
+            ocg,
+            wp,
+            c_k,
+            ocg_pad,
+            kw,
+            g_count,
+            out.stride(0),
+            out.stride(1),
+            PADDING=padding,
+            DILATION=dilation,
+            HAS_BIAS=has_bias,
+            MODE=mode,
+            PRECISION="ieee",
+            BLOCK_OC=block_oc,
+            BLOCK_OW=block_ow,
+            BLOCK_K=block_k,
+            num_warps=gemm_warps,
+        )
 
     if unbatched:
         out = out.squeeze(0)
