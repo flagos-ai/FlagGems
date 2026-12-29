@@ -956,27 +956,35 @@ def pytest_sessionfinish(session, exitstatus):
         if incomplete and session.exitstatus == pytest.ExitCode.OK:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
     if Config is not None and getattr(Config, "kernel_check", False):
-        # Per-operator check: every operator must have at least one record
-        # where invoked_kernel is True.  This prevents a kernel-launching
-        # operator in the same file from masking a no-kernel operator.
+        # Per-case check: every non-exempt case must have invoked_kernel True.
+        # An operator whose float32 case launches a kernel must NOT mask a
+        # dtype-level fallback (e.g. trace int32 routed through the CPU shim
+        # while trace float32 stays on device).  The old operator-level any()
+        # aggregation hid exactly that class of regression, so flag each
+        # offending case explicitly instead.
         from collections import defaultdict
 
-        by_operator = defaultdict(list)
-        for record in Config.kernel_check_records:
-            by_operator[record.get("operator", "<unknown>")].append(record)
-
-        no_kernel_ops = sorted(
-            op
-            for op, records in by_operator.items()
-            if not any(r.get("invoked_kernel") for r in records)
-            and not any(r.get("status") == "exempt" for r in records)
-        )
-        if no_kernel_ops and session.exitstatus == pytest.ExitCode.OK:
+        failed_cases = [
+            r
+            for r in Config.kernel_check_records
+            if not r.get("invoked_kernel") and r.get("status") != "exempt"
+        ]
+        if failed_cases and session.exitstatus == pytest.ExitCode.OK:
             import sys
 
+            by_operator = defaultdict(list)
+            for r in failed_cases:
+                by_operator[r.get("operator", "<unknown>")].append(r)
+            lines = []
+            for op in sorted(by_operator):
+                for r in by_operator[op]:
+                    lines.append(
+                        f"  - {op} [{r.get('case_id')}] "
+                        f"(subject={r.get('subject', 'baseline')})"
+                    )
             print(
-                f"\n⚠️  kernel-check FAILED — operators with no device kernel: "
-                f"{', '.join(no_kernel_ops)}",
+                f"\n⚠️  kernel-check FAILED — {len(failed_cases)} case(s) with no "
+                f"device kernel:\n" + "\n".join(lines),
                 file=sys.stderr,
             )
             session.exitstatus = pytest.ExitCode.TESTS_FAILED

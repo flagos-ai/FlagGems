@@ -868,25 +868,77 @@ class Benchmark:
         return executed
 
     @staticmethod
+    def _is_kernel_event(event):
+        """Return True when *event* is a device *kernel*, not a data transfer.
+
+        ``x.cpu()`` / ``.to(device)`` produce device-side Memcpy/Memset events
+        (``device_type != CPU`` with ``self_device_time_total > 0``) that an
+        earlier check mistakenly counted as "a kernel was launched".  That let a
+        host round-trip baseline (e.g. the trace CPU shim) pass ``--kernel-check``
+        even though it ran no kernel at all.  Exclude any event whose key
+        identifies it as a Memcpy/Memset so only genuine kernel launches count.
+        """
+        key = (getattr(event, "key", "") or "").lower()
+        if "memcpy" in key or "memset" in key:
+            return False
+        # ``device_type.name`` is stable across torch versions (e.g. PrivateUse1
+        # on GCU, CUDA on NVIDIA); fall back to the autograd enum when absent.
+        dtype = getattr(event, "device_type", None)
+        name = getattr(dtype, "name", str(dtype)).upper()
+        if "CPU" in name:
+            return False
+        return True
+
+    @staticmethod
     def _profile_invokes_kernel(fn):
         """Profile *fn* once and return whether any device kernel was launched.
 
         Runs *fn* under ``torch.profiler.profile`` and checks for at least one
-        non-CPU event with recorded device time.  This is the single source of
-        truth for kernel-launch detection, used by both the inline baseline
-        guard (``_verify_base_invokes_kernel``) and the standalone
-        ``--kernel-check`` mode.
+        non-CPU *kernel* event with recorded device time.  Data-transfer events
+        (Memcpy/Memset) are ignored -- they are not kernels, and counting them
+        made host round-trip baselines look like real device executions.  This
+        is the single source of truth for kernel-launch detection, used by both
+        the inline baseline guard (``_verify_base_invokes_kernel``) and the
+        standalone ``--kernel-check`` mode.
         """
-        from torch.autograd import DeviceType
-
         with torch.profiler.profile() as prof:
             fn()
             torch_device_fn.synchronize()
 
         return any(
-            event.device_type != DeviceType.CPU and event.self_device_time_total > 0
+            Benchmark._is_kernel_event(event) and event.self_device_time_total > 0
             for event in prof.key_averages()
         )
+
+    def _baseline_ran_on_device(self, args, kwargs, dtype=None):
+        """Return True if the *timed* baseline actually launched a device kernel.
+
+        torch_gcu installs a catch-all CPU fallback: an aten op with no GCU
+        kernel silently runs on the host via a DtoH/HtoD round trip
+        (``aten_cpu_fallback.cpp``).  Timing such a call yields a host
+        latency masquerading as a device baseline, which inflates speedup by
+        orders of magnitude.  This helper profiles the baseline once per dtype
+        and reports whether a real device kernel ran.
+
+        Cached per dtype because the fallback decision is dtype-dependent:
+        e.g. an op may have a real kernel for fp32 but fall back to CPU for
+        int64.  Exceptions are treated as "on device" so a profiling hiccup
+        never skips a legitimate case.
+        """
+        key = str(dtype)
+        cache = getattr(self, "_base_device_verdict", None)
+        if cache is None:
+            cache = {}
+            self._base_device_verdict = cache
+        if key in cache:
+            return cache[key]
+        try:
+            fn, _ = self._benchmark_callable(self.torch_op, *args, **kwargs)
+            ran = self._profile_invokes_kernel(fn)
+        except Exception:
+            ran = True
+        cache[key] = ran
+        return ran
 
     def _verify_base_invokes_kernel(self, op, args, kwargs):
         """Confirm the native baseline actually launches a device kernel.
@@ -1114,6 +1166,19 @@ class Benchmark:
                         f"\033[33mBASELINE FAILED\033[0m: Operator={self.op_name} "
                         f"dtype={dtype} err=<<<{e}>>>"
                     )
+                else:
+                    # A baseline that never launched a device kernel ran
+                    # through torch_gcu's implicit CPU fallback (a Memcpy
+                    # round trip), so latency_base measures host execution.
+                    # Do NOT disable the fallback -- real callers depend on it.
+                    # Instead mark this case unmeasurable: it is reported as
+                    # SKIPPED and excluded from speedup averages.
+                    if not self._baseline_ran_on_device(args, kwargs, dtype):
+                        metric.unsupported_reason = (
+                            "baseline ran on CPU (torch_gcu implicit fallback, "
+                            "no device kernel launched); speedup not comparable"
+                        )
+                        metric.latency_base = None
             if "latency" in self.to_bench_metrics:
                 op, dispatch, overridden = self._candidate_call()
                 registry = Config.override_registry
@@ -1143,7 +1208,7 @@ class Benchmark:
             metric.latency_base = self._usable_latency(
                 metric.latency_base, "latency_base", dtype
             )
-            if "speedup" in self.to_bench_metrics:
+            if "speedup" in self.to_bench_metrics and metric.unsupported_reason is None:
                 if metric.latency_base is not None and metric.latency is not None:
                     metric.speedup = (metric.latency_base + self.EPS) / (
                         metric.latency + self.EPS
