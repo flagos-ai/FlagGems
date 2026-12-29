@@ -19,6 +19,7 @@ import warnings
 
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -130,11 +131,6 @@ def test_reshape_as(source_shape, target_shape, dtype):
 
 
 @pytest.mark.reshape_as
-@pytest.mark.xfail(
-    flag_gems.vendor_name == "ascend",
-    raises=pytest.RaisesExc(AssertionError, match="Tensor-likes are not equal"),
-    reason="Ascend can return incorrect values when copying permuted inputs",
-)
 @pytest.mark.parametrize("source_shape, target_shape", RESHAPE_AS_SHAPE_PAIRS)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_reshape_as_non_contiguous(source_shape, target_shape, dtype):
@@ -152,6 +148,30 @@ def test_reshape_as_non_contiguous(source_shape, target_shape, dtype):
     res_out = flag_gems.reshape_as(inp, other)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+if IS_KUNLUNXIN and triton.runtime.driver.active.get_current_target().arch == 3:
+
+    @pytest.mark.reshape_as
+    def test_reshape_as_batched_transpose(monkeypatch, caplog):
+        # Source strides (1, 32, 512) put the contiguous axis outside the row
+        # slot. Flattening must promote it to transpose 16 batches of 32 x 8.
+        base = torch.arange(8 * 16 * 32, dtype=torch.float32, device="cpu")
+        base = base.view(8, 16, 32)
+        inp = base.to(flag_gems.device).transpose(0, 2)
+        other = torch.empty(base.numel(), dtype=base.dtype, device=inp.device)
+
+        # Cached plans bypass both the promotion logic and its debug record.
+        tle_copy = importlib.import_module("_kunlunxin.utils.tle_copy")
+        monkeypatch.setattr(tle_copy, "_TRANS_PLAN_CACHE", {})
+        with caplog.at_level("DEBUG", logger=tle_copy.__name__):
+            out = flag_gems.reshape_as(inp, other)
+
+        utils.gems_assert_equal(out, base.transpose(0, 2).reshape(-1))
+        assert any(
+            msg.startswith("GEMS_KUNLUNXIN TLE_COPY dsa transpose rows=32 cols=8 ")
+            for msg in caplog.messages
+        )
 
 
 @pytest.mark.reshape_as
@@ -188,22 +208,6 @@ def test_reshape_as_view_strided(shape, layout, target, dtype):
     )
 
 
-def _assert_copy_values(actual, expected, layout):
-    # Only the forward value comparison is affected, not storage or gradients.
-    try:
-        utils.gems_assert_equal(actual, expected)
-    except AssertionError as exc:
-        if (
-            flag_gems.vendor_name == "ascend"
-            and layout == "transposed"
-            and actual.dtype.is_floating_point
-            and str(exc).startswith("Tensor-likes are not equal!")
-            and "Mismatched elements:" in str(exc)
-        ):
-            pytest.xfail("Ascend can miscopy a transposed floating-point input")
-        raise
-
-
 @pytest.mark.reshape_as
 @pytest.mark.parametrize("shape,layout,target", RESHAPE_AS_COPY_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -218,12 +222,12 @@ def test_reshape_as_materialized_copy(shape, layout, target, dtype):
     ref_out = ref_inp.reshape_as(other)
     res_out = flag_gems.reshape_as(inp, other)
 
+    utils.gems_assert_equal(res_out, ref_out)
     assert res_out.data_ptr() != inp.data_ptr()
     # A same-device reference can alias res_out, so save an independent copy.
     snapshot = utils.to_reference(res_out).clone()
     inp.fill_(7.0)
     utils.gems_assert_equal(res_out, snapshot)
-    _assert_copy_values(res_out, ref_out, layout)
 
 
 @pytest.mark.reshape_as
@@ -261,13 +265,13 @@ def test_reshape_as_backward(shape, layout, dtype):
 
     ref_out = ref_inp.reshape_as(other)
     res_out = flag_gems.reshape_as(inp, other)
+    utils.gems_assert_equal(res_out, ref_out)
 
     # Reference runs on the reference device, so its upstream must live there.
     ref_upstream = utils.to_reference(upstream)
     res_grad = torch.autograd.grad(res_out, inp, grad_outputs=upstream)[0]
     ref_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_upstream)[0]
     utils.gems_assert_equal(res_grad, ref_grad)
-    _assert_copy_values(res_out, ref_out, layout)
 
 
 @pytest.mark.reshape_as
@@ -369,13 +373,13 @@ def test_reshape_as_dispatch(tmp_path):
     ref_copy_inp = utils.to_reference(copy_inp)
     ref_other = utils.to_reference(other)
     utils.gems_assert_equal(view_out, ref_view.reshape_as(ref_other))
+    utils.gems_assert_equal(copy_out, ref_copy_inp.reshape_as(ref_other))
     assert view_out.data_ptr() == view_inp.data_ptr()
     assert copy_out.data_ptr() != copy_inp.data_ptr()
     utils.gems_assert_equal(grad_inp.grad, torch.ones_like(ref_copy_inp))
     assert not [
         w for w in caught if "autograd kernel was not registered" in str(w.message)
     ]
-    _assert_copy_values(copy_out, ref_copy_inp.reshape_as(ref_other), "transposed")
 
 
 # Layouts that reduce to a single transposed (M, N) pair, optionally with a
@@ -410,7 +414,7 @@ def test_reshape_as_tile_kernel(base_shape, layout, target, dtype):
     out = flag_gems.reshape_as(
         inp, torch.empty(target, dtype=dtype, device=flag_gems.device)
     )
-    _assert_copy_values(out, ref_inp.reshape(target), layout)
+    utils.gems_assert_equal(out, ref_inp.reshape(target))
 
 
 @pytest.mark.reshape_as
