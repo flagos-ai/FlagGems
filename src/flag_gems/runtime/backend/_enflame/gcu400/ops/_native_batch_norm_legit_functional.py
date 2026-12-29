@@ -92,6 +92,8 @@ def _batch_norm_forward_kernel(
     num_samples = batch_dim * spatial_dim
     m_num_steps = tl.cdiv(batch_dim, BLOCK_M)
     n_num_steps = tl.cdiv(spatial_dim, BLOCK_N)
+    last_spatial_offset = (n_num_steps - 1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_tail = (last_spatial_offset >= spatial_dim)[None, :]
 
     if is_train:
         mean = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -115,8 +117,12 @@ def _batch_norm_forward_kernel(
                     tl.float32
                 )
 
+                # A lane of the spatial tail is skipped in the last spatial tile of
+                # every batch tile, so it has seen one sample less per batch tile.
+                delta = curr_input - mean
                 step = m_step * n_num_steps + n_step + 1
-                new_mean = tl.where(mask, mean + (curr_input - mean) / step, mean)
+                step = tl.where(in_tail, step - m_step, step)
+                new_mean = tl.where(mask, mean + delta / step, mean)
                 new_var = tl.where(
                     mask,
                     var + (curr_input - new_mean) * (curr_input - mean),
@@ -231,6 +237,8 @@ def _bn_split_partial_stats_kernel(
     n_base = split_pid * chunk
     m_num_steps = tl.cdiv(batch_dim, BLOCK_M)
     n_num_steps = tl.cdiv(chunk, BLOCK_N)
+    last_spatial_offset = n_base + (n_num_steps - 1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_tail = (last_spatial_offset >= spatial_dim)[None, :]
 
     mean = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     var = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -252,8 +260,12 @@ def _bn_split_partial_stats_kernel(
             curr_input = tl.load(curr_input_pointer, mask=mask, other=0.0).to(
                 tl.float32
             )
+            # A lane of the spatial tail is skipped in the last spatial tile of
+            # every batch tile, so it has seen one sample less per batch tile.
+            delta = curr_input - mean
             step = m_step * n_num_steps + n_step + 1
-            new_mean = tl.where(mask, mean + (curr_input - mean) / step, mean)
+            step = tl.where(in_tail, step - m_step, step)
+            new_mean = tl.where(mask, mean + delta / step, mean)
             new_var = tl.where(
                 mask,
                 var + (curr_input - new_mean) * (curr_input - mean),

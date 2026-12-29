@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
@@ -53,8 +54,10 @@ def batch_norm_backward_elemt_kernel(
     n_inner,
     spatial_size,
     chan_stride,
+    num_counts,
     HAS_WEIGHT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_COUNT: tl.constexpr,
 ):
     """
     Per-channel batch norm backward element-wise gradient kernel.
@@ -80,8 +83,13 @@ def batch_norm_backward_elemt_kernel(
     c = tl.program_id(0)
     pid_block = tl.program_id(1)
 
-    # Load count once and compute inv_count on device (cudagraph-safe)
-    inv_count = 1.0 / tl.load(count_ptr).to(tl.float32)
+    # count holds one entry per rank (SyncBatchNorm); the denominator is their sum.
+    # It is summed on device, so no host synchronization is needed.
+    count_offsets = tl.arange(0, BLOCK_COUNT)
+    counts = tl.load(
+        count_ptr + count_offsets, mask=count_offsets < num_counts, other=0
+    ).to(tl.float32)
+    inv_count = 1.0 / tl.sum(counts, axis=0)
 
     # Load per-channel statistics once (scalar per program)
     mean = tl.load(mean_ptr + c).to(tl.float32)
@@ -139,7 +147,7 @@ def batch_norm_backward_elemt(
         weight: Weight per channel (C,) or None
         sum_dy: Sum of grad_out per channel (C,)
         sum_dy_xmu: Sum of grad_out * (input - mean) per channel (C,)
-        count: Number of elements per channel (scalar tensor)
+        count: Number of elements per rank behind sum_dy and sum_dy_xmu
 
     Returns:
         grad_input: Gradient w.r.t. input (N, C, *)
@@ -153,6 +161,8 @@ def batch_norm_backward_elemt(
     invstd = invstd.contiguous()
     sum_dy = sum_dy.contiguous()
     sum_dy_xmu = sum_dy_xmu.contiguous()
+    # The kernel reads the counts of the ranks with unit strides.
+    count = contiguous(count)
 
     # Get dimensions
     C = input.shape[1]
@@ -193,7 +203,9 @@ def batch_norm_backward_elemt(
             n_inner,
             spatial_size,
             chan_stride,
+            count.numel(),
             HAS_WEIGHT=has_weight,
+            BLOCK_COUNT=triton.next_power_of_2(max(count.numel(), 1)),
         )
 
     return grad_input

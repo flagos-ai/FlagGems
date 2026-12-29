@@ -3149,6 +3149,10 @@ __all__ = [
     "narrow_copy",
     "narrow_copy_backward",
     "native_batch_norm",
+    "native_batch_norm_legit",
+    "native_batch_norm_legit_no_stats",
+    "native_batch_norm_legit_no_stats_out",
+    "native_batch_norm_legit_out",
     "native_channel_shuffle",
     "native_dropout_backward",
     "native_group_norm",
@@ -4052,3 +4056,10 @@ _flag_gems_vb_module = importlib.import_module("flag_gems.ops.values_backward")
 
 _flag_gems_vb_module.values_backward = values_backward
 del _flag_gems_vb_module
+
+# ``flag_gems.ops`` exports these as aliases bound to the generic kernels;
+# bind this backend's overrides to the same names.
+native_batch_norm_legit = _native_batch_norm_legit
+native_batch_norm_legit_no_stats = _native_batch_norm_legit_no_stats
+native_batch_norm_legit_no_stats_out = _native_batch_norm_legit_no_stats_out
+native_batch_norm_legit_out = _native_batch_norm_legit_out

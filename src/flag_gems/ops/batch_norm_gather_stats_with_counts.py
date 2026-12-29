@@ -66,8 +66,10 @@ def batch_norm_gather_stats_with_counts_kernel(
     total_count = tl.sum(counts_vals, axis=0)
     inv_total = 1.0 / total_count
 
-    # Compute per-segment variance: var_i = 1/(invstd_i^2) - eps
-    var_vals = 1.0 / (invstd_vals * invstd_vals) - eps
+    # Compute per-segment variance: var_i = 1/(invstd_i^2) - eps.
+    # BLOCK_SEGMENTS is a power of two: a padded lane has count 0 but invstd 0, and
+    # 0 * inf would be NaN.
+    var_vals = tl.where(mask, 1.0 / (invstd_vals * invstd_vals) - eps, 0.0)
 
     # Weighted global mean = sum(count_i * mean_i) / total_count
     global_mean = tl.sum(counts_vals * mean_vals, axis=0) * inv_total
@@ -93,7 +95,10 @@ def batch_norm_gather_stats_with_counts_kernel(
         tl.store(running_mean_ptr + c, new_rm)
 
         old_rv = tl.load(running_var_ptr + c).to(tl.float32)
-        new_rv = (1.0 - momentum) * old_rv + momentum * global_var
+        # invstd keeps the population variance; the running variance is unbiased.
+        new_rv = (1.0 - momentum) * old_rv + momentum * global_var * total_count / (
+            total_count - 1
+        )
         tl.store(running_var_ptr + c, new_rv)
 
 

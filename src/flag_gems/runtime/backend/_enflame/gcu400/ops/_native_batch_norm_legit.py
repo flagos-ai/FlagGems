@@ -95,6 +95,8 @@ def _nbn_fused_kernel(
     element_count = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
     num_steps_m = tl.cdiv(batch_dim, BLOCK_M)
     num_steps_n = tl.cdiv(spatial_dim, BLOCK_N)
+    last_spatial_offset = (num_steps_n - 1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_tail = (last_spatial_offset >= spatial_dim)[None, :]
     num_elements = batch_dim * spatial_dim
 
     if IS_TRAIN:
@@ -114,7 +116,10 @@ def _nbn_fused_kernel(
                 input_tile = tl.load(input_tile_pointer, mask=element_mask).to(
                     tl.float32
                 )
+                # A lane of the spatial tail is skipped in the last spatial tile of
+                # every batch tile, so it has seen one sample less per batch tile.
                 step_index = m_step * num_steps_n + n_step + 1
+                step_index = tl.where(in_tail, step_index - m_step, step_index)
                 if WELFORD_MODE == 0:
                     updated_mean = tl.where(
                         element_mask,

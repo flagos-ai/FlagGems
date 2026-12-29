@@ -60,6 +60,18 @@ def test_native_batch_norm(shape, dtype, affine, caplog):
     ref_bias = utils.to_reference(bias, True)
     ref_running_mean = utils.to_reference(running_mean, True)
     ref_running_var = utils.to_reference(running_var, True)
+
+    if flag_gems.vendor_name in ("ascend", "kunlunxin") and not utils.TO_CPU:
+        # torch_npu saves the batch variance where ATen saves the inverse
+        # standard deviation, and the XPU op updates the running variance
+        # with the biased estimate, so evaluate the reference on CPU in
+        # fp64 there, as the --ref cpu lane does.
+        ref_inp = inp.cpu().to(torch.float64)
+        ref_weight = weight.cpu().to(torch.float64) if affine else None
+        ref_bias = bias.cpu().to(torch.float64) if affine else None
+        ref_running_mean = running_mean.cpu().to(torch.float64)
+        ref_running_var = running_var.cpu().to(torch.float64)
+
     ref_result = torch.ops.aten.native_batch_norm.default(
         ref_inp,
         ref_weight,
@@ -244,10 +256,21 @@ def test_native_batch_norm_no_running_stats(shape, dtype, affine):
     )
     bias = torch.randn_like(weight) if affine else None
 
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    ref_bias = utils.to_reference(bias, True)
+    if flag_gems.vendor_name == "ascend" and not utils.TO_CPU:
+        # torch_npu saves the batch variance where ATen saves the inverse
+        # standard deviation, so evaluate the reference on CPU in fp64 on
+        # Ascend, as the --ref cpu lane does.
+        ref_inp = inp.cpu().to(torch.float64)
+        ref_weight = weight.cpu().to(torch.float64) if affine else None
+        ref_bias = bias.cpu().to(torch.float64) if affine else None
+
     ref_result = torch.ops.aten.native_batch_norm.default(
-        utils.to_reference(inp, True),
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
+        ref_inp,
+        ref_weight,
+        ref_bias,
         None,
         None,
         True,
@@ -270,6 +293,59 @@ def test_native_batch_norm_no_running_stats(shape, dtype, affine):
         utils.gems_assert_close(actual, expected, dtype)
 
     utils.gems_assert_equal(inp, original)
+
+
+# A partial last spatial tile followed by more batch tiles: every Welford lane that
+# the tail masks has then seen fewer samples than the tile index.
+TAIL_SHAPES = [(2049, 1, 9), (4096, 2, 2, 2, 3), (128, 3, 9, 9), (100, 64, 7, 7)]
+
+
+@pytest.mark.native_batch_norm
+@pytest.mark.parametrize("shape", TAIL_SHAPES)
+def test_native_batch_norm_spatial_tail(shape):
+    C = shape[1]
+    inp = torch.randn(size=shape, dtype=torch.float32, device=flag_gems.device)
+    weight = torch.randn(size=(C,), dtype=torch.float32, device=flag_gems.device)
+    bias = torch.randn(size=(C,), dtype=torch.float32, device=flag_gems.device)
+    running_mean = torch.zeros(size=(C,), dtype=torch.float32, device=flag_gems.device)
+    running_var = torch.ones(size=(C,), dtype=torch.float32, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    ref_bias = utils.to_reference(bias, True)
+    ref_running_mean = utils.to_reference(running_mean, True)
+    ref_running_var = utils.to_reference(running_var, True)
+
+    if flag_gems.vendor_name in ("ascend", "kunlunxin") and not utils.TO_CPU:
+        # torch_npu saves the batch variance where ATen saves the inverse
+        # standard deviation, and the XPU op updates the running variance
+        # with the biased estimate, so evaluate the reference on CPU in
+        # fp64 there, as the --ref cpu lane does.
+        ref_inp = inp.cpu().to(torch.float64)
+        ref_weight = weight.cpu().to(torch.float64)
+        ref_bias = bias.cpu().to(torch.float64)
+        ref_running_mean = running_mean.cpu().to(torch.float64)
+        ref_running_var = running_var.cpu().to(torch.float64)
+
+    ref_result = torch.ops.aten.native_batch_norm.default(
+        ref_inp,
+        ref_weight,
+        ref_bias,
+        ref_running_mean,
+        ref_running_var,
+        True,
+        0.1,
+        1e-5,
+    )
+    result = flag_gems.native_batch_norm(
+        inp, weight, bias, running_mean, running_var, True, 0.1, 1e-5
+    )
+
+    dtype = torch.float32
+    for actual, expected in zip(result, ref_result):
+        utils.gems_assert_close(actual, expected, dtype)
+    utils.gems_assert_close(running_mean, ref_running_mean, dtype)
+    utils.gems_assert_close(running_var, ref_running_var, dtype)
 
 
 @pytest.mark.native_batch_norm
