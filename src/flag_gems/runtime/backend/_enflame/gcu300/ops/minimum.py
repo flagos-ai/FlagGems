@@ -43,7 +43,7 @@ def minimum_kernel(X, Y):
 
 
 def minimum(X, Y):
-    logger.debug("GEMS_ENFLAME MINIMUM")
+    logger.debug("GEMS_ENFLAME_GCU300 MINIMUM")
     if _is_float64_scalar(X, Y):
         dev = X.device
         return torch.minimum(X.cpu(), Y.cpu()).to(dev)

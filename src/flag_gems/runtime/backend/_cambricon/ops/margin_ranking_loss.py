@@ -326,4 +326,5 @@ class MarginRankingLossOp(torch.autograd.Function):
 
 
 def margin_ranking_loss(x1, x2, target, margin=0.0, reduction="mean"):
+    logger.debug("GEMS_CAMBRICON MARGIN_RANKING_LOSS")
     return MarginRankingLossOp.apply(x1, x2, target, margin, reduction)

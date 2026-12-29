@@ -21,20 +21,15 @@ vendor_info = VendorDescriptor(
     triton_extra_name="xpu",
     fp64_enabled=False,
     fp8_enabled=False,
+    preserve_zerotensor_device_index=True,
 )
 
 CUSTOMIZED_UNUSED_OPS = (
-    "atan2_out",
     "cumsum",
     "grid_sampler_3d_backward",
     "randperm",
-    "searchsorted",
-    "searchsorted_out",
-    "searchsorted_scalar",
-    "searchsorted_scalar_out",
     "topk",
     "unique",
-    "slice",
     "conv_transpose1d",
     "mkldnn_rnn_layer",
     "_linalg_eigvals",

@@ -37,8 +37,13 @@ logger = logging.getLogger(__name__)
 #     10000x65536 for fp16).
 #   - per-call NEED_MASK dispatch so fully-divisible shapes skip the masked
 #     memory path entirely.
-_SMALL_NUMEL = 1 << 20
-_SMALL_NUMEL_BF16 = 1 << 18
+# The hand-written masked/unmasked kernel only wins for tiny tensors: measured
+# on P800 (fp16/fp32/bf16, 4096..64M elements) the tuned pointwise_dynamic path
+# is 1.6-3.8x faster from 64Ki elements up (e.g. 1024x1024 fp16 21.8us -> 12.2us,
+# 1024x65536 fp16 1044us -> 272us). Keep the small kernel for <=16Ki elements
+# and route everything else to pointwise_dynamic.
+_SMALL_NUMEL = 1 << 14
+_SMALL_NUMEL_BF16 = 1 << 14
 _SMALL_MAX_BLOCK = 8192
 _SMALL_WARPS = 4
 
@@ -79,19 +84,30 @@ def _mse_loss_backward_small_kernel(
     SCALE,
     BLOCK_SIZE: tl.constexpr,
     NEED_MASK: tl.constexpr,
+    GRAD_SCALAR: tl.constexpr,
 ):
     offsets = ext.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if NEED_MASK:
         mask = offsets < n_elements
         self_value = tl.load(self + offsets, mask=mask, other=0.0).to(tl.float32)
         target_value = tl.load(target + offsets, mask=mask, other=0.0).to(tl.float32)
-        grad_value = tl.load(grad_output + offsets, mask=mask, other=0.0).to(tl.float32)
+        if GRAD_SCALAR:
+            # reduction=mean/sum passes a 0-dim grad_output; broadcasting it is
+            # required (loading grad_output+offsets reads adjacent storage).
+            grad_value = tl.load(grad_output).to(tl.float32)
+        else:
+            grad_value = tl.load(grad_output + offsets, mask=mask, other=0.0).to(
+                tl.float32
+            )
         result = grad_value * SCALE * (self_value - target_value)
         tl.store(output + offsets, result.to(output.dtype.element_ty), mask=mask)
     else:
         self_value = tl.load(self + offsets).to(tl.float32)
         target_value = tl.load(target + offsets).to(tl.float32)
-        grad_value = tl.load(grad_output + offsets).to(tl.float32)
+        if GRAD_SCALAR:
+            grad_value = tl.load(grad_output).to(tl.float32)
+        else:
+            grad_value = tl.load(grad_output + offsets).to(tl.float32)
         result = grad_value * SCALE * (self_value - target_value)
         tl.store(output + offsets, result.to(output.dtype.element_ty))
 
@@ -108,6 +124,7 @@ def mse_loss_backward(grad_output, self, target, reduction=1):
 
     # Reduction.MEAN(=1) divides by numel; none(=0)/sum(=2) do not.
     scale = 2.0 / n_elements if reduction == 1 else 2.0
+    grad_scalar = grad_contiguous.numel() == 1
     plain_max_numel = (
         _SMALL_NUMEL_BF16 if self_contiguous.dtype == torch.bfloat16 else _SMALL_NUMEL
     )
@@ -129,6 +146,7 @@ def mse_loss_backward(grad_output, self, target, reduction=1):
                 SCALE=scale,
                 BLOCK_SIZE=block_size,
                 NEED_MASK=need_mask,
+                GRAD_SCALAR=grad_scalar,
                 num_warps=_SMALL_WARPS,
             )
         else:

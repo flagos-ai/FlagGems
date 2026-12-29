@@ -69,6 +69,9 @@ def log_kernel(
         log_val = log_m + k.to(tl.float32) * 0.6931471805599453
         nan_or_inf = tl.where(zero_mask, -float("inf"), float("nan"))
         y = tl.where(pos_mask, log_val, nan_or_inf)
+        # +inf has exponent 0xFF; the polynomial on its mantissa yields a
+        # finite value instead of inf, so pin the infinite endpoint.
+        y = tl.where(x_fp32 == float("inf"), float("inf"), y)
     else:
         y = tl_extra_shim.log(x_fp32)
     tl.store(out_ptr + offsets, y * SCALE, mask=mask)
