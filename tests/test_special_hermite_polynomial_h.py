@@ -83,6 +83,12 @@ def test_special_hermite_polynomial_h_scalar(shape, dtype):
 
 @pytest.mark.special_hermite_polynomial_h
 @pytest.mark.parametrize("dtype", _FLOAT_DTYPES)
+# The tensor-degree kernel crashes the Ascend (CANN/BiShengHIR) MLIR compiler;
+# triaged in tools/ascend-daily-op-blacklist.txt.
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="test_special_hermite_polynomial_h_out_of_range fails on NPU",
+)
 def test_special_hermite_polynomial_h_out_of_range(dtype):
     # Verify that n >= 10 or n < 0 raises ValueError
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
