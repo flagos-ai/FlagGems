@@ -27,7 +27,9 @@ else:
 
 
 @pytest.mark.fused_add_rms_norm
-@pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
+@pytest.mark.parametrize(
+    "shape", [*utils.REDUCTION_SHAPES, (16, 17), (16, 33), (16, 64), (16, 128)]
+)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fused_add_rms_norm(shape, dtype):
     N = shape[1]
@@ -62,3 +64,22 @@ def test_fused_add_rms_norm(shape, dtype):
 
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(res_new_residual, ref_new_residual, dtype)
+
+
+@pytest.mark.fused_add_rms_norm
+@pytest.mark.parametrize("width, block, warps", [(17, 32, 1), (33, 64, 2), (64, 64, 2)])
+def test_fused_add_rms_norm_nvidia_launch(monkeypatch, width, block, warps):
+    from contextlib import nullcontext
+    from importlib import import_module
+    from unittest.mock import MagicMock
+
+    op = import_module("flag_gems.fused.fused_add_rms_norm")
+    monkeypatch.setattr(op, "device", MagicMock(vendor_name="nvidia"))
+    monkeypatch.setattr(op, "torch_device_fn", MagicMock(device=nullcontext))
+    kernel = MagicMock()
+    monkeypatch.setattr(op, "fused_add_rms_norm_kernel", kernel)
+    x = torch.empty(16, width)
+    op.fused_add_rms_norm(x, torch.empty_like(x), [width], torch.empty(width))
+    launch = kernel.__getitem__.return_value.call_args
+    assert launch.args[-1] == block
+    assert launch.kwargs["num_warps"] == warps
