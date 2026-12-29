@@ -14,10 +14,9 @@
 
 import importlib
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 
@@ -180,9 +179,7 @@ def test_addmm_iluvatar_tuning_shape(M, N, K, dtype):
     claimed_target_candidates = [
         config for config in timings if _tile(config) == (128, 128, 128)
     ]
-    assert claimed_target_candidates, (
-        "128x128x128 is absent from the tuned shortlist"
-    )
+    assert claimed_target_candidates, "128x128x128 is absent from the tuned shortlist"
     print(
         "tuned_tuner_id:",
         id(event["self"]),

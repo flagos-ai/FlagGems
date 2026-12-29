@@ -16,10 +16,9 @@ import importlib
 import os
 import time
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 
 class _MemoryBenchmarkCache:
@@ -201,9 +200,7 @@ def test_addmm_iluvatar_tuning_benchmark(M):
     target = [
         config
         for config in timings
-        if tuple(
-            config.kwargs[k] for k in ("BLOCK_M", "BLOCK_N", "BLOCK_K")
-        )
+        if tuple(config.kwargs[k] for k in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
         == (128, 128, 128)
     ]
     print(
