@@ -14,372 +14,675 @@
 
 """XPU override for ``torch.linalg.eigh`` / ``aten::_linalg_eigh``.
 
-The generic round-robin Jacobi kernels refine the vector row mask with a
+The generic round-robin Jacobi kernels combine the vector row mask with a
 scalar validity predicate (``(rows < N) & valid``).  On this XPU Triton
-backend a mask built from a vector comparison and a scalar predicate is
-miscompiled: the masked stores ignore the predicate for replicated / tail
-lanes and write past the end of the WORK and V buffers (corrupting the
-adjacent CS buffer), and small masks store duplicated lanes.  Together with
-the generic ``tl.load(..., mask=...)`` issuing tail addresses on XPU, every
-matrix order except N == 64 produced wrong eigenpairs.
+backend that scalar refinement of the mask is miscompiled: masked stores
+ignore the predicate for replicated / tail lanes and write past the end of
+the WORK and V buffers (corrupting the adjacent CS buffer), and small masks
+store duplicated lanes.  Generic ``tl.load(..., mask=...)`` also issues tail
+addresses on XPU.
 
-The override keeps the generic driver, the 2x2 / trivial paths, the complex
-real-embedding kernels and the autograd backward, and replaces the real
-Jacobi kernels so that:
+This override implements a one-sided Jacobi eigensolver that keeps every
+reduction on a directly loaded 1-D vector of a power-of-two padded length:
 
-* masks only ever compare a vector against ``N``;
-* loads clamp their index and stay unmasked;
-* for odd ``N`` the dummy round-robin pair is mapped to the one real index
-  that is idle in that step, applying the identity rotation to an untouched
-  row/column instead of racing against a live one.
+* ``n == 2``: closed-form 2x2 kernel (UPLO-aware, one launch).
+* ``n in {4, 8}``: generated register-resident cyclic one-sided Jacobi kernel
+  (one program per batch element, one launch).
+* otherwise: blocked one-sided Jacobi over a power-of-two padded matrix.  For
+  ``pad <= 64`` each round runs block pairs in parallel (B=4 blocks, round
+  robin schedule, one launch per round); for ``pad == 128`` a single program
+  per matrix walks the flattened pair list (compiles quickly, no 128-lane
+  unrolled block code).  Eigenvalues are recovered from ``W . V`` and sorted
+  with a rank kernel; complex inputs are embedded in a real symmetric matrix
+  and mapped back by a pick kernel.
 """
 
+import linecache
 import logging
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.linalg_eigh import (
-    _complex_eigh_pick_kernel,
-    _complex_to_real_embedding_kernel,
-    _eig_2x2_kernel,
-    _eigh_backward_launch,
-    _symmetrise_by_uplo,
-)
+from flag_gems.ops.linalg_eigh import _eigh_backward_launch
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Small closed-form 2x2 kernel
+# ---------------------------------------------------------------------------
 
-@libentry()
+
 @triton.jit
-def _jacobi_eigh_global_init_kernel(
-    A,
-    WORK,
-    V,
-    N: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    COMPUTE_V: tl.constexpr,
-):
-    """Copy A into the working buffer and initialise V to the identity."""
-    batch = tl.program_id(0)
-    r = tl.arange(0, BLOCK_N)
-    c = tl.arange(0, BLOCK_N)
-    rr = r[:, None]
-    cc = c[None, :]
-    mask = (rr < N) & (cc < N)
-    a_base = A + batch * N * N
-    w_base = WORK + batch * N * N
-    v_base = V + batch * N * N
-    rr_safe = tl.minimum(rr, N - 1)
-    cc_safe = tl.minimum(cc, N - 1)
-    val = tl.load(a_base + rr_safe * N + cc_safe)
-    tl.store(w_base + rr * N + cc, val, mask=mask)
-    if COMPUTE_V:
-        ident = tl.where(rr == cc, 1.0, 0.0)
-        tl.store(v_base + rr * N + cc, ident, mask=mask)
-
-
-@libentry()
-@triton.jit
-def _jacobi_eigh_global_cs_kernel(
-    WORK,
-    CS,
-    N,
-    STEP,
-    ROUND: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """Read the rotation parameters (c, s) for one round-robin pair."""
-    batch = tl.program_id(0)
-    pair = tl.program_id(1)
-    ring = ROUND - 1
-    pos_p = pair
-    pos_q = ROUND - 1 - pair
-    p = tl.where(pos_p == 0, 0, ((pos_p + ring - STEP - 1) % ring) + 1)
-    q = tl.where(pos_q == 0, 0, ((pos_q + ring - STEP - 1) % ring) + 1)
-    valid = (p < N) & (q < N)
-    swap = p > q
-    p2 = tl.where(swap, q, p)
-    q2 = tl.where(swap, p, q)
-    idle = tl.where(p < N, p, q)
-    p2 = tl.where(valid, p2, idle)
-    q2 = tl.where(valid, q2, idle)
-
-    w_base = WORK + batch * N * N
-    diag_p = tl.load(w_base + p2 * N + p2)
-    diag_q = tl.load(w_base + q2 * N + q2)
-    off = tl.load(w_base + p2 * N + q2)
-    abs_off = tl.abs(off)
-    eps = 1.0e-20
-    threshold = 1.0e-7 * tl.sqrt(tl.abs(diag_p * diag_q) + eps)
-    active = (abs_off > threshold) & valid
-
-    safe_off = tl.where(active, off, 1.0)
-    tau = (diag_q - diag_p) / (2.0 * safe_off)
+def _eigh_2x2_uplo_kernel(A, W, V, UPPER: tl.constexpr):
+    pid = tl.program_id(0)
+    base = pid * 4
+    a = tl.load(A + base + 0).to(tl.float32)
+    b = tl.load(A + base + 3).to(tl.float32)
+    if UPPER:
+        d = tl.load(A + base + 1).to(tl.float32)
+    else:
+        d = tl.load(A + base + 2).to(tl.float32)
+    tau = (b - a) / (2.0 * d)
     sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)
-    t = sign_tau / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
-    crot = tl.rsqrt(1.0 + t * t)
-    srot = t * crot
-    crot = tl.where(active, crot, 1.0)
-    srot = tl.where(active, srot, 0.0)
-
-    cs_base = CS + batch * (ROUND // 2) * 2
-    tl.store(cs_base + pair * 2 + 0, crot)
-    tl.store(cs_base + pair * 2 + 1, srot)
-
-
-@libentry()
-@triton.jit
-def _jacobi_eigh_global_col_kernel(
-    WORK,
-    V,
-    CS,
-    N,
-    STEP,
-    ROUND: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    COMPUTE_V: tl.constexpr,
-):
-    """Apply the right rotation A := A J and accumulate V := V J."""
-    batch = tl.program_id(0)
-    pair = tl.program_id(1)
-    rows = tl.arange(0, BLOCK_N)
-    ring = ROUND - 1
-    pos_p = pair
-    pos_q = ROUND - 1 - pair
-    p = tl.where(pos_p == 0, 0, ((pos_p + ring - STEP - 1) % ring) + 1)
-    q = tl.where(pos_q == 0, 0, ((pos_q + ring - STEP - 1) % ring) + 1)
-    valid = (p < N) & (q < N)
-    swap = p > q
-    p2 = tl.where(swap, q, p)
-    q2 = tl.where(swap, p, q)
-    idle = tl.where(p < N, p, q)
-    p2 = tl.where(valid, p2, idle)
-    q2 = tl.where(valid, q2, idle)
-
-    cs_base = CS + batch * (ROUND // 2) * 2
-    crot = tl.load(cs_base + pair * 2 + 0)
-    srot = tl.load(cs_base + pair * 2 + 1)
-
-    row_mask = rows < N
-    row_safe = tl.minimum(rows, N - 1)
-    w_base = WORK + batch * N * N
-    v_base = V + batch * N * N
-    col_p = tl.load(w_base + row_safe * N + p2)
-    col_q = tl.load(w_base + row_safe * N + q2)
-    new_col_p = crot * col_p - srot * col_q
-    new_col_q = srot * col_p + crot * col_q
-    tl.store(w_base + rows * N + p2, new_col_p, mask=row_mask)
-    tl.store(w_base + rows * N + q2, new_col_q, mask=row_mask)
-
-    if COMPUTE_V:
-        vp = tl.load(v_base + row_safe * N + p2)
-        vq = tl.load(v_base + row_safe * N + q2)
-        tl.store(v_base + rows * N + p2, crot * vp - srot * vq, mask=row_mask)
-        tl.store(v_base + rows * N + q2, srot * vp + crot * vq, mask=row_mask)
+    t = sign_tau / (tl.abs(tau) + tl.sqrt(tau * tau + 1.0))
+    c = 1.0 / tl.sqrt(1.0 + t * t)
+    s = t * c
+    has_d = tl.abs(d) > 0.0
+    c = tl.where(has_d, c, 1.0)
+    s = tl.where(has_d, s, 0.0)
+    ev0 = c * c * a - 2.0 * c * s * d + s * s * b
+    ev1 = s * s * a + 2.0 * c * s * d + c * c * b
+    swap = ev0 > ev1
+    w_min = tl.where(swap, ev1, ev0)
+    w_max = tl.where(swap, ev0, ev1)
+    v00 = tl.where(swap, s, c)
+    v10 = tl.where(swap, c, -s)
+    v01 = tl.where(swap, c, s)
+    v11 = tl.where(swap, -s, c)
+    tl.store(W + pid * 2 + 0, w_min)
+    tl.store(W + pid * 2 + 1, w_max)
+    tl.store(V + pid * 4 + 0, v00)
+    tl.store(V + pid * 4 + 1, v01)
+    tl.store(V + pid * 4 + 2, v10)
+    tl.store(V + pid * 4 + 3, v11)
 
 
-@libentry()
-@triton.jit
-def _jacobi_eigh_global_row_kernel(
-    WORK,
-    CS,
-    N,
-    STEP,
-    ROUND: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """Apply the left rotation A := J^T A to complete one similarity step."""
-    batch = tl.program_id(0)
-    pair = tl.program_id(1)
-    cols = tl.arange(0, BLOCK_N)
-    ring = ROUND - 1
-    pos_p = pair
-    pos_q = ROUND - 1 - pair
-    p = tl.where(pos_p == 0, 0, ((pos_p + ring - STEP - 1) % ring) + 1)
-    q = tl.where(pos_q == 0, 0, ((pos_q + ring - STEP - 1) % ring) + 1)
-    valid = (p < N) & (q < N)
-    swap = p > q
-    p2 = tl.where(swap, q, p)
-    q2 = tl.where(swap, p, q)
-    idle = tl.where(p < N, p, q)
-    p2 = tl.where(valid, p2, idle)
-    q2 = tl.where(valid, q2, idle)
+# ---------------------------------------------------------------------------
+# Generated register-resident one-sided Jacobi (n in {4, 8})
+# ---------------------------------------------------------------------------
 
-    cs_base = CS + batch * (ROUND // 2) * 2
-    crot = tl.load(cs_base + pair * 2 + 0)
-    srot = tl.load(cs_base + pair * 2 + 1)
-
-    col_mask = cols < N
-    col_safe = tl.minimum(cols, N - 1)
-    w_base = WORK + batch * N * N
-    row_p = tl.load(w_base + p2 * N + col_safe)
-    row_q = tl.load(w_base + q2 * N + col_safe)
-    new_row_p = crot * row_p - srot * row_q
-    new_row_q = srot * row_p + crot * row_q
-    tl.store(w_base + p2 * N + cols, new_row_p, mask=col_mask)
-    tl.store(w_base + q2 * N + cols, new_row_q, mask=col_mask)
+_REG_SWEEPS = {4: 5, 8: 5}
+_EIGH_REG_KERNELS = {}
 
 
-@libentry()
-@triton.jit
-def _jacobi_eigh_extract_diag_kernel(
-    WORK,
-    W,
-    N,
-    BLOCK_N: tl.constexpr,
-):
-    """Copy the diagonal of the converged working matrix into the eigenvalues."""
-    batch = tl.program_id(0)
-    rows = tl.arange(0, BLOCK_N)
-    mask = rows < N
-    rows_safe = tl.minimum(rows, N - 1)
-    val = tl.load(WORK + batch * N * N + rows_safe * N + rows_safe)
-    tl.store(W + batch * N + rows, val, mask=mask)
-
-
-@libentry()
-@triton.jit
-def _jacobi_eigh_sort_kernel(
-    W_IN,
-    V_IN,
-    W_OUT,
-    V_OUT,
-    N: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """Sort eigenvalues ascending and permute eigenvector columns to match."""
-    batch = tl.program_id(0)
-    col = tl.program_id(1)
-    rows = tl.arange(0, BLOCK_N)
-    row_mask = rows < N
-    rows_safe = tl.minimum(rows, N - 1)
-
-    eval_col = tl.load(W_IN + batch * N + col)
-    rank = tl.full((), 0, dtype=tl.int32)
-    for other in tl.static_range(0, BLOCK_N):
-        other_safe = tl.minimum(other, N - 1)
-        val = tl.load(W_IN + batch * N + other_safe)
-        eval_other = tl.where(other < N, val, 1.0e38)
-        rank += (
-            (eval_other < eval_col) | ((eval_other == eval_col) & (other < col))
-        ).to(tl.int32)
-
-    vec = tl.load(V_IN + batch * N * N + rows_safe * N + col)
-    tl.store(W_OUT + batch * N + rank, eval_col)
-    tl.store(V_OUT + batch * N * N + rows * N + rank, vec, mask=row_mask)
-
-
-def _jacobi_eigh_real(A, n, compute_v=True):
-    """Real symmetric eigendecomposition via the round-robin Jacobi path."""
-    batch = A.shape[0]
-    block_n = triton.next_power_of_2(n)
-    sweeps = 14 if n <= 17 else 12
-
-    W = torch.empty((batch, n), dtype=torch.float32, device=A.device)
-    if compute_v:
-        V = torch.empty((batch, n, n), dtype=torch.float32, device=A.device)
-    else:
-        V = torch.empty((1,), dtype=torch.float32, device=A.device)
-
-    round_n = n if n % 2 == 0 else n + 1
-    half = round_n // 2
-    work = torch.empty((batch, n, n), dtype=torch.float32, device=A.device)
-    cs = torch.empty((batch, half, 2), dtype=torch.float32, device=A.device)
-    with torch_device_fn.device(A.device):
-        _jacobi_eigh_global_init_kernel[(batch,)](
-            A, work, V, N=n, BLOCK_N=block_n, COMPUTE_V=compute_v, num_warps=4
-        )
-        for _ in range(sweeps):
-            for step in range(round_n - 1):
-                _jacobi_eigh_global_cs_kernel[(batch, half)](
-                    work,
-                    cs,
-                    n,
-                    step,
-                    ROUND=round_n,
-                    BLOCK_N=block_n,
-                    num_warps=4,
-                )
-                _jacobi_eigh_global_col_kernel[(batch, half)](
-                    work,
-                    V,
-                    cs,
-                    n,
-                    step,
-                    ROUND=round_n,
-                    BLOCK_N=block_n,
-                    COMPUTE_V=compute_v,
-                    num_warps=4,
-                )
-                _jacobi_eigh_global_row_kernel[(batch, half)](
-                    work,
-                    cs,
-                    n,
-                    step,
-                    ROUND=round_n,
-                    BLOCK_N=block_n,
-                    num_warps=4,
-                )
-        _jacobi_eigh_extract_diag_kernel[(batch,)](
-            work, W, n, BLOCK_N=block_n, num_warps=4
-        )
-    Ws = W
-
-    W_sorted = torch.empty_like(Ws)
-    if compute_v:
-        V_sorted = torch.empty_like(V)
-        with torch_device_fn.device(A.device):
-            _jacobi_eigh_sort_kernel[(batch, n)](
-                Ws, V, W_sorted, V_sorted, N=n, BLOCK_N=block_n, num_warps=1
+def _eigh_reg_source(n, sweeps, upper):
+    lines = []
+    e = lines.append
+    e("import triton")
+    e("import triton.language as tl")
+    e("")
+    e("@triton.jit")
+    e("def _eigh_reg_kernel(A_ptr, W_out, V_out, N: tl.constexpr, PAD: tl.constexpr):")
+    e("    pid = tl.program_id(0)")
+    e("    base = pid * N * N")
+    e("    rs = tl.arange(0, PAD)")
+    e("    vs = tl.arange(0, PAD)")
+    for j in range(n):
+        e(f"    col{j} = tl.load(A_ptr + base + rs * N + {j})")
+        e(f"    row{j} = tl.load(A_ptr + base + {j} * N + rs)")
+        cond = f"(rs <= {j})" if upper else f"(rs >= {j})"
+        e(f"    w{j} = tl.where({cond}, col{j}, row{j})")
+        e(f"    v{j} = tl.where(vs == {j}, 1.0, 0.0)")
+    e(f"    for _sweep in tl.range(0, {sweeps}):")
+    for p in range(n):
+        for q in range(p + 1, n):
+            e(f"        _a = tl.sum(v{p} * w{p})")
+            e(f"        _b = tl.sum(v{q} * w{q})")
+            e(f"        _d = tl.sum(v{p} * w{q})")
+            e("        scale = tl.maximum(tl.abs(_a), tl.abs(_b)) + 1.0e-30")
+            e("        rot = tl.abs(_d) > 1.0e-10 * scale")
+            e("        tau = (_b - _a) / (2.0 * _d + 1.0e-30)")
+            e("        sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)")
+            e("        t = sign_tau / (tl.abs(tau) + tl.sqrt(tau * tau + 1.0))")
+            e("        c = 1.0 / tl.sqrt(1.0 + t * t)")
+            e("        s = t * c")
+            e("        c = tl.where(rot, c, 1.0)")
+            e("        s = tl.where(rot, s, 0.0)")
+            for pref in ("w", "v"):
+                e(f"        _p = {pref}{p}")
+                e(f"        _q = {pref}{q}")
+                e(f"        {pref}{p} = c * _p - s * _q")
+                e(f"        {pref}{q} = s * _p + c * _q")
+    for j in range(n):
+        e(f"    lam{j} = tl.sum(w{j} * v{j})")
+    for j in range(n):
+        e(f"    rank{j} = tl.full((), 0, dtype=tl.int32)")
+        for k in range(n):
+            if k == j:
+                continue
+            e(
+                f"    rank{j} += ((lam{k} < lam{j}) | "
+                f"((lam{k} == lam{j}) & ({k} < {j}))).to(tl.int32)"
             )
-        return W_sorted, V_sorted
-    else:
-        W_sorted, _ = Ws.sort(dim=-1)
-        V_dummy = torch.empty((0,), dtype=torch.float32, device=A.device)
-        return W_sorted, V_dummy
-
-
-def _jacobi_eigh_complex(A, n, compute_v=True):
-    """Complex Hermitian eigendecomposition via real embedding."""
-    batch = A.shape[0]
-    a_ri = torch.view_as_real(A.contiguous()).reshape(batch, n, n, 2)
-    real_n = 2 * n
-    R = torch.empty((batch, real_n, real_n), dtype=torch.float32, device=A.device)
-    block_embed = triton.next_power_of_2(4 * n * n)
-    with torch_device_fn.device(A.device):
-        _complex_to_real_embedding_kernel[(batch,)](
-            a_ri, R, M=n, N=n, BLOCK_SIZE=block_embed, num_warps=1
+    e("    wvec = tl.zeros([PAD], dtype=tl.float32)")
+    for j in range(n):
+        e(f"    wvec = tl.where(vs == rank{j}, lam{j}, wvec)")
+    e("    tl.store(W_out + pid * N + vs, wvec, mask=vs < N)")
+    for j in range(n):
+        e(
+            f"    tl.store(V_out + pid * N * N + rank{j} * N + vs, "
+            f"v{j}, mask=vs < N)"
         )
+    return "\n".join(lines) + "\n"
 
-    W_real, V_real = _jacobi_eigh_real(R, real_n, compute_v=compute_v)
 
-    w_idx = torch.arange(0, n, device=A.device) * 2
-    W = W_real[..., w_idx]
+def _get_reg_kernel(n, upper):
+    sweeps = _REG_SWEEPS[n]
+    key = (n, sweeps, upper)
+    kern = _EIGH_REG_KERNELS.get(key)
+    if kern is None:
+        src = _eigh_reg_source(n, sweeps, upper)
+        name = f"<eigh_reg_{n}_{sweeps}_{int(upper)}>"
+        linecache.cache[name] = (len(src), None, src.splitlines(True), name)
+        ns = {}
+        exec(compile(src, name, "exec"), ns)
+        kern = ns["_eigh_reg_kernel"]
+        _EIGH_REG_KERNELS[key] = kern
+    return kern
 
+
+# ---------------------------------------------------------------------------
+# Blocked one-sided Jacobi kernels (pad <= 64, B = 4 blocks)
+# ---------------------------------------------------------------------------
+
+_BLK_B = 4
+_EIGH_BLK_KERNELS = {}
+
+
+def _emit_rotation(e, p, q, b, v_off=0):
+    e(f"    _a = tl.sum(v{p} * w{p})")
+    e(f"    _b = tl.sum(v{q} * w{q})")
+    e(f"    _d = tl.sum(v{p} * w{q})")
+    e("    scale = tl.maximum(tl.abs(_a), tl.abs(_b)) + 1.0e-30")
+    e("    rot = tl.abs(_d) > 1.0e-10 * scale")
+    e("    tau = (_b - _a) / (2.0 * _d + 1.0e-30)")
+    e("    sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)")
+    e("    t = sign_tau / (tl.abs(tau) + tl.sqrt(tau * tau + 1.0))")
+    e("    c = 1.0 / tl.sqrt(1.0 + t * t)")
+    e("    s = t * c")
+    e("    c = tl.where(rot, c, 1.0)")
+    e("    s = tl.where(rot, s, 0.0)")
+    for pref in ("w", "v"):
+        e(f"    _p = {pref}{p}")
+        e(f"    _q = {pref}{q}")
+        e(f"    {pref}{p} = c * _p - s * _q")
+        e(f"    {pref}{q} = s * _p + c * _q")
+
+
+def _eigh_blk_cross_source(pad, b):
+    lines = []
+    e = lines.append
+    e("import triton")
+    e("import triton.language as tl")
+    e("")
+    e("@triton.jit")
+    e(
+        "def _eigh_cross_kernel(W_T, V_T, ROUND, LIMIT, "
+        "PAD: tl.constexpr, NBLOCKS: tl.constexpr):"
+    )
+    e("    batch = tl.program_id(0)")
+    e("    pair = tl.program_id(1)")
+    e("    ring = NBLOCKS - 1")
+    e("    pblk = tl.where(pair == 0, 0, ((ROUND + pair) % ring) + 1)")
+    e(
+        "    qblk = tl.where(pair == 0, (ROUND % ring) + 1, "
+        "((ROUND + ring - pair) % ring) + 1)"
+    )
+    e("    cols = tl.arange(0, PAD)")
+    e("    smask = cols < LIMIT")
+    e("    base = batch * PAD * PAD")
+    e(f"    pbase = base + pblk * {b} * PAD")
+    e(f"    qbase = base + qblk * {b} * PAD")
+    for t in range(b):
+        e(f"    w{t} = tl.load(W_T + pbase + {t} * PAD + cols)")
+        e(f"    v{t} = tl.load(V_T + pbase + {t} * PAD + cols)")
+    for t in range(b):
+        e(f"    w{b + t} = tl.load(W_T + qbase + {t} * PAD + cols)")
+        e(f"    v{b + t} = tl.load(V_T + qbase + {t} * PAD + cols)")
+    for p in range(b):
+        for q in range(b):
+            _emit_rotation(e, p, b + q, b)
+    for t in range(b):
+        e(f"    tl.store(W_T + pbase + {t} * PAD + cols, w{t}, mask=smask)")
+        e(f"    tl.store(V_T + pbase + {t} * PAD + cols, v{t}, mask=smask)")
+    for t in range(b):
+        e(f"    tl.store(W_T + qbase + {t} * PAD + cols, w{b + t}, mask=smask)")
+        e(f"    tl.store(V_T + qbase + {t} * PAD + cols, v{b + t}, mask=smask)")
+    return "\n".join(lines) + "\n"
+
+
+def _eigh_blk_intra_source(pad, b):
+    lines = []
+    e = lines.append
+    e("import triton")
+    e("import triton.language as tl")
+    e("")
+    e("@triton.jit")
+    e("def _eigh_intra_kernel(W_T, V_T, LIMIT, PAD: tl.constexpr):")
+    e("    batch = tl.program_id(0)")
+    e("    blk = tl.program_id(1)")
+    e("    cols = tl.arange(0, PAD)")
+    e("    smask = cols < LIMIT")
+    e(f"    base = batch * PAD * PAD + blk * {b} * PAD")
+    for t in range(b):
+        e(f"    w{t} = tl.load(W_T + base + {t} * PAD + cols)")
+        e(f"    v{t} = tl.load(V_T + base + {t} * PAD + cols)")
+    for p in range(b):
+        for q in range(p + 1, b):
+            _emit_rotation(e, p, q, b)
+    for t in range(b):
+        e(f"    tl.store(W_T + base + {t} * PAD + cols, w{t}, mask=smask)")
+        e(f"    tl.store(V_T + base + {t} * PAD + cols, v{t}, mask=smask)")
+    return "\n".join(lines) + "\n"
+
+
+def _get_blk_kernels(pad, b):
+    key = (pad, b)
+    kerns = _EIGH_BLK_KERNELS.get(key)
+    if kerns is None:
+        kerns = {}
+        for tag, src, fn_name in (
+            ("cross", _eigh_blk_cross_source(pad, b), "_eigh_cross_kernel"),
+            ("intra", _eigh_blk_intra_source(pad, b), "_eigh_intra_kernel"),
+        ):
+            name = f"<eigh_blk_{tag}_{pad}_{b}>"
+            linecache.cache[name] = (len(src), None, src.splitlines(True), name)
+            ns = {}
+            exec(compile(src, name, "exec"), ns)
+            kerns[tag] = ns[fn_name]
+        _EIGH_BLK_KERNELS[key] = kerns
+    return kerns
+
+
+# ---------------------------------------------------------------------------
+# Flat one-sided Jacobi kernel (pad == 128, one program per matrix)
+# ---------------------------------------------------------------------------
+
+
+@libentry()
+@triton.jit
+def _eigh_flat_kernel(
+    W_T,
+    V_T,
+    N_ACT,
+    PAIRS,
+    LIMIT,
+    PAD: tl.constexpr,
+    SWEEPS: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    cols = tl.arange(0, PAD)
+    smask = cols < LIMIT
+    w_base = W_T + batch * PAD * PAD
+    v_base = V_T + batch * PAD * PAD
+    two_n_m1 = 2 * N_ACT - 1
+    for k in tl.range(0, SWEEPS * PAIRS):
+        r = k % PAIRS
+        disc = two_n_m1 * two_n_m1 - 8 * r
+        p = ((two_n_m1 - tl.sqrt(disc.to(tl.float32))) * 0.5).to(tl.int32)
+        start_p = (p * (2 * N_ACT - p - 1)) // 2
+        q = p + 1 + (r - start_p)
+        wp = tl.load(w_base + p * PAD + cols)
+        wq = tl.load(w_base + q * PAD + cols)
+        vp = tl.load(v_base + p * PAD + cols)
+        vq = tl.load(v_base + q * PAD + cols)
+        _a = tl.sum(vp * wp)
+        _b = tl.sum(vq * wq)
+        _d = tl.sum(vp * wq)
+        scale = tl.maximum(tl.abs(_a), tl.abs(_b)) + 1.0e-30
+        rot = tl.abs(_d) > 1.0e-10 * scale
+        tau = (_b - _a) / (2.0 * _d + 1.0e-30)
+        sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)
+        t = sign_tau / (tl.abs(tau) + tl.sqrt(tau * tau + 1.0))
+        c = 1.0 / tl.sqrt(1.0 + t * t)
+        s = t * c
+        c = tl.where(rot, c, 1.0)
+        s = tl.where(rot, s, 0.0)
+        tl.store(w_base + p * PAD + cols, c * wp - s * wq, mask=smask)
+        tl.store(w_base + q * PAD + cols, s * wp + c * wq, mask=smask)
+        tl.store(v_base + p * PAD + cols, c * vp - s * vq, mask=smask)
+        tl.store(v_base + q * PAD + cols, s * vp + c * vq, mask=smask)
+
+
+# ---------------------------------------------------------------------------
+# Initialisation, eigenvalue extraction, sorting, complex pick
+# ---------------------------------------------------------------------------
+
+
+@libentry()
+@triton.jit
+def _eigh_init_real_kernel(
+    A,
+    W_T,
+    V_T,
+    N,
+    LIMIT,
+    UPPER: tl.constexpr,
+    PAD: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    j = tl.program_id(1)
+    cols = tl.arange(0, PAD)
+    mask_lim = cols < LIMIT
+    r = tl.minimum(cols, N - 1)
+    js = tl.minimum(j, N - 1)
+    base = batch * N * N
+    col_ij = tl.load(A + base + r * N + js)
+    row_ji = tl.load(A + base + js * N + r)
+    if UPPER:
+        sym = tl.where(cols <= js, col_ij, row_ji)
+    else:
+        sym = tl.where(cols >= js, col_ij, row_ji)
+    sym = tl.where(cols < N, sym, 0.0)
+    padw = tl.where(cols == j, 1.0e12, 0.0)
+    w = tl.where(j < N, sym, padw)
+    tl.store(W_T + batch * PAD * PAD + j * PAD + cols, w, mask=mask_lim)
+    ident = tl.where(cols == j, 1.0, 0.0)
+    tl.store(V_T + batch * PAD * PAD + j * PAD + cols, ident, mask=mask_lim)
+
+
+@libentry()
+@triton.jit
+def _eigh_init_complex_kernel(
+    A_RI,
+    W_T,
+    V_T,
+    N,
+    LIMIT,
+    UPPER: tl.constexpr,
+    PAD: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    j = tl.program_id(1)
+    cols = tl.arange(0, PAD)
+    mask_lim = cols < LIMIT
+    real_n = 2 * N
+    row_blk = cols >= N
+    col_blk = j >= N
+    r = tl.where(row_blk, cols - N, cols)
+    c = tl.where(col_blk, j - N, j)
+    r_safe = tl.minimum(r, N - 1)
+    c_safe = tl.minimum(tl.maximum(c, 0), N - 1)
+    if UPPER:
+        upper_tri = r <= c
+    else:
+        upper_tri = r >= c
+    sr = tl.where(upper_tri, r_safe, c_safe)
+    sc = tl.where(upper_tri, c_safe, r_safe)
+    base_idx = ((batch * N + sr) * N + sc) * 2
+    re = tl.load(A_RI + base_idx)
+    im = tl.load(A_RI + base_idx + 1)
+    im = tl.where(upper_tri, im, -im)
+    val_c0 = tl.where(row_blk, im, re)
+    val_c1 = tl.where(row_blk, re, -im)
+    rval = tl.where(col_blk, val_c1, val_c0)
+    rval = tl.where(cols < real_n, rval, 0.0)
+    padw = tl.where(cols == j, 1.0e12, 0.0)
+    w = tl.where(j < real_n, rval, padw)
+    tl.store(W_T + batch * PAD * PAD + j * PAD + cols, w, mask=mask_lim)
+    ident = tl.where(cols == j, 1.0, 0.0)
+    tl.store(V_T + batch * PAD * PAD + j * PAD + cols, ident, mask=mask_lim)
+
+
+@libentry()
+@triton.jit
+def _eigh_eigenvalues_kernel(
+    W_T,
+    V_T,
+    LAM,
+    LIMIT,
+    PAD: tl.constexpr,
+    RATIO: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    j = tl.program_id(1)
+    cols = tl.arange(0, PAD)
+    base = batch * PAD * PAD + j * PAD
+    w = tl.load(W_T + base + cols)
+    v = tl.load(V_T + base + cols)
+    if RATIO:
+        # Real path: ||Av||^2 / (w*v) cancels column-norm drift of V.
+        denom = tl.sum(w * v)
+        safe = tl.where(tl.abs(denom) > 1.0e-30, denom, 1.0)
+        lam = tl.where(tl.abs(denom) > 1.0e-30, tl.sum(w * w) / safe, denom)
+    else:
+        lam = tl.sum(w * v)
+    tl.store(LAM + batch * PAD + j, lam)
+
+
+@libentry()
+@triton.jit
+def _eigh_sort_kernel(
+    W_OUT,
+    V_T,
+    E_OUT,
+    LAM,
+    N_ACT,
+    PAD: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    j = tl.program_id(1)
+    cols = tl.arange(0, PAD)
+    lam_vec = tl.load(LAM + batch * PAD + cols)
+    lam_j = tl.load(LAM + batch * PAD + j)
+    cond = (cols < N_ACT) & ((lam_vec < lam_j) | ((lam_vec == lam_j) & (cols < j)))
+    rank = tl.sum(cond.to(tl.float32)).to(tl.int32)
+    tl.store(W_OUT + batch * N_ACT + rank, lam_j)
+    v = tl.load(V_T + batch * PAD * PAD + j * PAD + cols)
+    m = cols < N_ACT
+    tl.store(E_OUT + batch * N_ACT * N_ACT + rank * N_ACT + cols, v, mask=m)
+
+
+@libentry()
+@triton.jit
+def _eigh_complex_pick_kernel(
+    W_REAL,
+    E_OUT,
+    W_OUT,
+    V_REAL,
+    N,
+    N_ACT,
+    PAD_C: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    k = tl.program_id(1)
+    rows = tl.arange(0, PAD_C)
+    rs = tl.minimum(rows, N - 1)
+    src_col = 2 * k
+    row_base = E_OUT + batch * N_ACT * N_ACT + src_col * N_ACT
+    x = tl.load(row_base + rs)
+    y = tl.load(row_base + N + rs)
+    out_base = V_REAL + batch * N * PAD_C * 2 + k * (PAD_C * 2) + rows[:, None] * 2
+    tl.store(out_base, x[:, None])
+    tl.store(out_base + 1, y[:, None])
+    lam = tl.load(W_REAL + batch * N_ACT + src_col)
+    tl.store(W_OUT + batch * N + k, lam)
+
+
+# ---------------------------------------------------------------------------
+# Host-side drivers
+# ---------------------------------------------------------------------------
+
+
+def _pad_for(n):
+    if n <= 32:
+        return 32
+    if n <= 64:
+        return 64
+    return 128
+
+
+def _launch_jacobi_padded(W_T, V_T, n_act, pad, batch, sweeps):
+    b = _BLK_B if pad <= 64 else 2
+    nblocks = pad // b
+    kerns = _get_blk_kernels(pad, b)
+    cross, intra = kerns["cross"], kerns["intra"]
+    with torch_device_fn.device(W_T.device):
+        for _ in range(sweeps):
+            intra[(batch, nblocks)](W_T, V_T, pad, PAD=pad, num_warps=4)
+            for r in range(nblocks - 1):
+                cross[(batch, nblocks // 2)](
+                    W_T,
+                    V_T,
+                    r,
+                    pad,
+                    PAD=pad,
+                    NBLOCKS=nblocks,
+                    num_warps=4,
+                )
+
+
+def _eigh_real_padded(A_flat, n, UPLO, compute_v):
+    batch = A_flat.shape[0]
+    pad = _pad_for(n)
+    upper = UPLO == "U"
+    W_T = torch.empty((batch, pad, pad), dtype=torch.float32, device=A_flat.device)
+    V_T = torch.empty_like(W_T)
+    with torch_device_fn.device(A_flat.device):
+        _eigh_init_real_kernel[(batch, pad)](
+            A_flat,
+            W_T,
+            V_T,
+            n,
+            pad,
+            UPPER=upper,
+            PAD=pad,
+            num_warps=4,
+        )
+    sweeps = 7 if pad <= 64 else 9
+    _launch_jacobi_padded(W_T, V_T, n, pad, batch, sweeps)
+    LAM = torch.empty((batch, pad), dtype=torch.float32, device=A_flat.device)
+    W_out = torch.empty((batch, n), dtype=torch.float32, device=A_flat.device)
+    E_out = torch.empty((batch, n, n), dtype=torch.float32, device=A_flat.device)
+    with torch_device_fn.device(A_flat.device):
+        _eigh_eigenvalues_kernel[(batch, pad)](
+            W_T, V_T, LAM, pad, PAD=pad, RATIO=True, num_warps=4
+        )
+        _eigh_sort_kernel[(batch, n)](W_out, V_T, E_out, LAM, n, PAD=pad, num_warps=4)
+    return W_out, E_out
+
+
+def _eigh_real_impl(A_flat, n, UPLO, compute_v):
+    batch = A_flat.shape[0]
+    if n in _REG_SWEEPS:
+        upper = UPLO == "U"
+        kern = _get_reg_kernel(n, upper)
+        W = torch.empty((batch, n), dtype=torch.float32, device=A_flat.device)
+        V = torch.empty((batch, n, n), dtype=torch.float32, device=A_flat.device)
+        with torch_device_fn.device(A_flat.device):
+            kern[(batch,)](
+                A_flat,
+                W,
+                V,
+                N=n,
+                PAD=n,
+                num_warps=4,
+            )
+        return W, V
+    return _eigh_real_padded(A_flat, n, UPLO, compute_v)
+
+
+def _eigh_complex_impl(A_flat, n, UPLO, compute_v):
+    batch = A_flat.shape[0]
+    upper = UPLO == "U"
+    a_ri = A_flat.contiguous().view(torch.float32).reshape(batch, n, n, 2)
+    real_n = 2 * n
+    if real_n in _REG_SWEEPS:
+        pad = real_n
+        W_T = torch.empty((batch, pad, pad), dtype=torch.float32, device=A_flat.device)
+        V_T = torch.empty_like(W_T)
+        with torch_device_fn.device(A_flat.device):
+            _eigh_init_complex_kernel[(batch, pad)](
+                a_ri,
+                W_T,
+                V_T,
+                n,
+                pad,
+                UPPER=upper,
+                PAD=pad,
+                num_warps=4,
+            )
+        kern = _get_reg_kernel(real_n, False)
+        W_real = torch.empty((batch, real_n), dtype=torch.float32, device=A_flat.device)
+        V_real = torch.empty(
+            (batch, real_n, real_n), dtype=torch.float32, device=A_flat.device
+        )
+        with torch_device_fn.device(A_flat.device):
+            kern[(batch,)](
+                W_T,
+                W_real,
+                V_real,
+                N=real_n,
+                PAD=real_n,
+                num_warps=4,
+            )
+        if not compute_v:
+            return W_real[..., ::2].contiguous(), None
+        W_c = torch.empty((batch, n), dtype=torch.float32, device=A_flat.device)
+        pad_c = triton.next_power_of_2(n)
+        v_buf = torch.empty(
+            (batch, n, pad_c * 2), dtype=torch.float32, device=A_flat.device
+        )
+        with torch_device_fn.device(A_flat.device):
+            _eigh_complex_pick_kernel[(batch, n)](
+                W_real,
+                V_real,
+                W_c,
+                v_buf,
+                n,
+                real_n,
+                PAD_C=pad_c,
+                num_warps=1,
+            )
+        v_c = v_buf.view(torch.complex64)[..., :n].transpose(-2, -1)
+        return W_c, v_c
+
+    pad = _pad_for(real_n)
+    W_T = torch.empty((batch, pad, pad), dtype=torch.float32, device=A_flat.device)
+    V_T = torch.empty_like(W_T)
+    with torch_device_fn.device(A_flat.device):
+        _eigh_init_complex_kernel[(batch, pad)](
+            a_ri,
+            W_T,
+            V_T,
+            n,
+            pad,
+            UPPER=upper,
+            PAD=pad,
+            num_warps=4,
+        )
+    sweeps = 7 if pad <= 64 else 9
+    _launch_jacobi_padded(W_T, V_T, real_n, pad, batch, sweeps)
+    LAM = torch.empty((batch, pad), dtype=torch.float32, device=A_flat.device)
+    W_real = torch.empty((batch, real_n), dtype=torch.float32, device=A_flat.device)
+    E_out = torch.empty(
+        (batch, real_n, real_n), dtype=torch.float32, device=A_flat.device
+    )
+    with torch_device_fn.device(A_flat.device):
+        _eigh_eigenvalues_kernel[(batch, pad)](
+            W_T, V_T, LAM, pad, PAD=pad, RATIO=False, num_warps=4
+        )
+        _eigh_sort_kernel[(batch, real_n)](
+            W_real, V_T, E_out, LAM, real_n, PAD=pad, num_warps=4
+        )
     if not compute_v:
-        V_dummy = torch.empty((0,), dtype=A.dtype, device=A.device)
-        return W, V_dummy
-
-    V_f32 = torch.empty((batch, n, n), dtype=torch.complex64, device=A.device)
-    v_ri = torch.view_as_real(V_f32.contiguous()).reshape(batch, n, n, 2)
-    block_n = triton.next_power_of_2(n)
-    with torch_device_fn.device(A.device):
-        _complex_eigh_pick_kernel[(batch,)](
+        return W_real[..., ::2].contiguous(), None
+    W_c = torch.empty((batch, n), dtype=torch.float32, device=A_flat.device)
+    pad_c = triton.next_power_of_2(n)
+    v_buf = torch.empty(
+        (batch, n, pad_c * 2), dtype=torch.float32, device=A_flat.device
+    )
+    with torch_device_fn.device(A_flat.device):
+        _eigh_complex_pick_kernel[(batch, n)](
             W_real,
-            V_real,
-            W,
-            v_ri,
-            N=n,
-            REAL_N=real_n,
-            BLOCK_N=block_n,
+            E_out,
+            W_c,
+            v_buf,
+            n,
+            real_n,
+            PAD_C=pad_c,
             num_warps=1,
         )
-    V = V_f32.to(A.dtype)
-    return W, V
+    v_c = v_buf.view(torch.complex64)[..., :n].transpose(-2, -1)
+    return W_c, v_c
+
+
+# ---------------------------------------------------------------------------
+# Autograd entry and public API
+# ---------------------------------------------------------------------------
 
 
 class _EighBackward(torch.autograd.Function):
@@ -462,49 +765,50 @@ def linalg_eigh(A, UPLO="L", compute_v=True):
         eigenvectors = eye.expand(eye_shape).contiguous().to(out_dtype)
         return eigenvalues, eigenvectors
 
-    A_sym = _symmetrise_by_uplo(A, UPLO)
+    if not is_complex and out_dtype in (torch.float16, torch.bfloat16, torch.float64):
+        A_work = A.to(torch.float32)
+    elif is_complex and out_dtype != torch.complex64:
+        A_work = A.to(torch.complex64)
+    else:
+        A_work = A
+    if not A_work.is_contiguous():
+        A_work = A_work.contiguous()
 
-    if not is_complex and out_dtype in (torch.float16, torch.bfloat16):
-        A_sym = A_sym.to(torch.float32)
-
-    if n == 2 and not is_complex:
-        A_flat = A_sym.reshape(-1, 2, 2)
-        eigenvalues = torch.zeros(
-            A_flat.shape[0], 2, dtype=A_flat.dtype, device=A_flat.device
-        )
-        eigenvectors = torch.zeros_like(A_flat)
-        grid = (A_flat.shape[0],)
-        with torch_device_fn.device(A_sym.device):
-            _eig_2x2_kernel[grid](
-                A_flat,
-                eigenvalues,
-                eigenvectors,
-                A_flat.shape[0],
-                A_flat.stride(0),
-                eigenvalues.stride(0),
-                eigenvectors.stride(0),
+    if not is_complex and n == 2:
+        A_flat = A_work.reshape(-1, 2, 2)
+        batch = A_flat.shape[0]
+        W = torch.empty((batch, 2), dtype=torch.float32, device=A.device)
+        V = torch.empty((batch, 2, 2), dtype=torch.float32, device=A.device)
+        with torch_device_fn.device(A.device):
+            _eigh_2x2_uplo_kernel[(batch,)](
+                A_flat, W, V, UPPER=(UPLO == "U"), num_warps=1
             )
-
-        eigenvalues = eigenvalues.reshape(*batch_shape, 2)
+        eigenvalues = W.reshape(*batch_shape, 2)
         if not compute_v:
             return eigenvalues.to(out_dtype), empty_v()
-
-        eigenvectors = eigenvectors.reshape(*batch_shape, 2, 2)
-    else:
-        A_flat = A_sym.reshape(-1, n, n)
-        if is_complex:
-            W, V = _jacobi_eigh_complex(A_flat, n, compute_v=compute_v)
-        else:
-            W, V = _jacobi_eigh_real(A_flat, n, compute_v=compute_v)
+        eigenvectors = V.reshape(*batch_shape, 2, 2)
+    elif not is_complex:
+        A_flat = A_work.reshape(-1, n, n)
+        W, V_cols = _eigh_real_impl(A_flat, n, UPLO, compute_v)
         eigenvalues = W.reshape(*batch_shape, n)
         if compute_v:
-            eigenvectors = V.reshape(*batch_shape, n, n)
+            eigenvectors = V_cols.transpose(-2, -1).reshape(*batch_shape, n, n)
+        else:
+            eigenvectors = empty_v()
+    else:
+        A_flat = A_work.reshape(-1, n, n)
+        W, V_cols = _eigh_complex_impl(A_flat, n, UPLO, compute_v)
+        eigenvalues = W.reshape(*batch_shape, n)
+        if compute_v:
+            eigenvectors = V_cols.reshape(*batch_shape, n, n)
         else:
             eigenvectors = empty_v()
 
     if is_complex:
         w_dtype = torch.float32 if out_dtype == torch.complex64 else torch.float64
         eigenvalues = eigenvalues.to(w_dtype)
+        if compute_v:
+            eigenvectors = eigenvectors.to(out_dtype)
     else:
         eigenvalues = eigenvalues.to(out_dtype)
         if compute_v:

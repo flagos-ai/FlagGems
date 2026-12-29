@@ -798,6 +798,10 @@ from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_eigh import _linalg_eigh, linalg_eigh  # noqa: F401
+from .linalg_eigh_backward import (  # noqa: F401
+    _eigh_backward_launch,
+    linalg_eigh_backward,
+)
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv import linalg_inv
 from .linalg_inv_ex import linalg_inv_ex
@@ -2146,6 +2150,7 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eigh_backward",
     "linalg_householder_product",
     "linalg_inv",
     "linalg_inv_ex",
@@ -2990,6 +2995,63 @@ def _patch_remainder_ops_module():
 
 
 _patch_remainder_ops_module()
+
+
+# --- Route linalg_eigh backward to the vendor kernels -------------------------
+# ``linalg_eigh`` builds its autograd node in the vendor module, whose
+# ``_EighBackward.backward`` resolves ``_eigh_backward_launch`` through that
+# module's globals.  The generic ``flag_gems.ops.linalg_eigh`` module has the
+# same global and the master tests monkeypatch it to count launches.  Point the
+# generic global at the vendor implementation and the vendor global at a
+# trampoline through the generic module so the patch stays observable.
+_linalg_eigh_backward_ops_patched = False
+
+
+def _linalg_eigh_backward_via_ops_module(*args, **kwargs):
+    import importlib
+
+    try:
+        _ops_module = importlib.import_module("flag_gems.ops.linalg_eigh")
+    except ImportError:
+        _ops_module = None
+    fn = getattr(_ops_module, "_eigh_backward_launch", None)
+    if fn is None or fn is _linalg_eigh_backward_via_ops_module:
+        fn = _eigh_backward_launch
+    return fn(*args, **kwargs)
+
+
+def _patch_linalg_eigh_backward_ops_module():
+    global _linalg_eigh_backward_ops_patched
+    if _linalg_eigh_backward_ops_patched:
+        return
+    _linalg_eigh_backward_ops_patched = True
+
+    import importlib
+
+    try:
+        _generic_eigh = importlib.import_module("flag_gems.ops.linalg_eigh")
+    except ImportError:
+        _generic_eigh = None
+    if _generic_eigh is not None:
+        _generic_eigh._eigh_backward_launch = _eigh_backward_launch
+        _generic_eigh.linalg_eigh_backward = linalg_eigh_backward
+
+    try:
+        _vendor_eigh = importlib.import_module(f"{__name__}.linalg_eigh")
+    except ImportError:
+        _vendor_eigh = None
+    if _vendor_eigh is not None:
+        _vendor_eigh._eigh_backward_launch = _linalg_eigh_backward_via_ops_module
+
+    try:
+        import flag_gems
+    except ImportError:
+        return
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "linalg_eigh_backward", linalg_eigh_backward)
+
+
+_patch_linalg_eigh_backward_ops_module()
 
 
 # --- Route aten::upsample_bilinear2d_backward.grad_input to Gems ----------------
