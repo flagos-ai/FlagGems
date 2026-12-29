@@ -195,3 +195,68 @@ def test_std_backward_cpu_scope():
     finally:
         lib._destroy()
     assert torch.std(inp, dim=1).requires_grad
+
+
+@pytest.mark.std_backward
+@pytest.mark.parametrize(
+    "layout", ["inner", "outer", "multi_dim", "global", "broadcast"]
+)
+@pytest.mark.parametrize("correction", [0, 0.25, 1, 1.5])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_std_backward_two_value_centered(layout, correction, keepdim):
+    # Adjacent representable values expose rounding of the saved float32
+    # mean, including the non-contiguous size-two reduction that is flaky
+    # under random data. The independent FP64 reference uses the input's
+    # actual represented FP32 values, not its pre-quantized originals.
+    anchors = torch.tensor([1.0, 128.0, -8.0, 2.0**20, 3.0, -2.0])
+    next_values = torch.nextafter(anchors, torch.full_like(anchors, float("inf")))
+    next_values[4] = anchors[4]
+    next_values[5] = -anchors[5]
+    pairs = torch.stack((anchors, next_values), dim=-1)
+    if layout == "inner":
+        source, dim = pairs.reshape(2, 3, 2).transpose(0, 1), -1
+    elif layout == "outer":
+        source, dim = pairs.T, 0
+    elif layout == "multi_dim":
+        source, dim = pairs.reshape(1, 6, 2), (0, 2)
+    elif layout == "global":
+        source, dim = pairs[3].reshape(1, 2, 1), None
+    else:
+        source, dim = pairs[:, :1].expand(6, 2), -1
+
+    ref_inp = source.detach().double().requires_grad_()
+    inp = source.to(flag_gems.device).detach().requires_grad_()
+    reference = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std"])
+        actual = torch.std(inp, dim=dim, correction=correction, keepdim=keepdim)
+        with torch.no_grad():
+            inference = torch.std(inp, dim=dim, correction=correction, keepdim=keepdim)
+    finally:
+        lib._destroy()
+
+    assert type(actual.grad_fn).__name__ == "_StdBackward"
+    assert actual.shape == inference.shape == reference.shape
+    assert actual.dtype == inference.dtype == torch.float32
+    assert actual.device == inference.device == inp.device
+    for result in (actual, inference):
+        utils.gems_assert_close(
+            result.detach().cpu(),
+            reference.detach().float(),
+            torch.float32,
+            rtol=2e-4,
+            atol=2e-5,
+            equal_nan=True,
+        )
+    weight = torch.linspace(-1.25, 0.75, reference.numel()).reshape(reference.shape)
+    (expected_grad,) = torch.autograd.grad(reference, ref_inp, weight.double())
+    (actual_grad,) = torch.autograd.grad(actual, inp, weight.to(inp.device))
+    utils.gems_assert_close(
+        actual_grad.cpu(),
+        expected_grad.float(),
+        torch.float32,
+        rtol=2e-4,
+        atol=2e-5,
+        equal_nan=True,
+    )

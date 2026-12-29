@@ -306,6 +306,103 @@ def _std_dim_kernel_non_inner(
 
 
 @triton.jit
+def _std_pair_stats_kernel(
+    X,
+    Out,
+    Mean,
+    size,
+    scale,
+    KEEP_SHAPE: tl.constexpr,
+    INNER_SIZE: tl.constexpr,
+    X_STRIDE: tl.constexpr,
+    PAIR_AXIS: tl.constexpr,
+    STORE_MEAN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # For a real two-value group, std = abs(a - b) / sqrt(2 * dof).
+    # Neither the moment nor its VJP needs a rounded FP32 group mean.
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < size
+    x_offset = tl.full((BLOCK,), 0, tl.int64)
+    for i in tl.static_range(len(KEEP_SHAPE)):
+        coordinate = (offsets // INNER_SIZE[i]) % KEEP_SHAPE[i]
+        x_offset += coordinate * X_STRIDE[i]
+    a = tl.load(X + x_offset, mask=mask, other=0).to(tl.float32)
+    b = tl.load(X + x_offset + X_STRIDE[PAIR_AXIS], mask=mask, other=0).to(tl.float32)
+    difference = a - b
+    # Halve first only when subtraction overflows for finite opposite signs.
+    half_difference = a * 0.5 - b * 0.5
+    std = tl.where(
+        tl.abs(difference) < float("inf"),
+        tl.abs(difference) * scale,
+        tl.abs(half_difference) * (2.0 * scale),
+    )
+    finite = (tl.abs(a) < float("inf")) & (tl.abs(b) < float("inf"))
+    tl.store(Out + offsets, tl.where(finite, std, float("nan")), mask=mask)
+    if STORE_MEAN:
+        tl.store(Mean + offsets, a * 0.5 + b * 0.5, mask=mask)
+
+
+def _std_pair_axis(x, dims, dim, denominator):
+    # The exact identity is structural (any axes/strides with reduction size
+    # two). Keep existing empty-dim/DoF, named, lazy and other-dtype contracts.
+    if (
+        x.dtype != torch.float32
+        or x.is_neg()
+        or any(name is not None for name in x.names)
+        or (isinstance(dim, (tuple, list)) and not dim)
+        or not math.isfinite(denominator)
+        or not 2.0**-126 <= denominator <= (2.0 - 2.0**-23) * 2.0**127
+        or math.prod(x.shape[d] for d in dims) != 2
+    ):
+        return -1
+    return next(d for d in dims if x.shape[d] == 2)
+
+
+def _std_pair_supported(x, dim, correction):
+    """Shared eligibility gate for vendor std wrappers."""
+    if x.dtype != torch.float32 or x.ndim == 0:
+        return False
+    if dim is not None and not isinstance(dim, (int, tuple, list)):
+        return False
+    if isinstance(dim, (tuple, list)) and any(not isinstance(d, int) for d in dim):
+        return False
+    dims = normalize_dims(x, dim)
+    dof = math.prod(x.shape[d] for d in dims) - (
+        1.0 if correction is None else float(correction)
+    )
+    return _std_pair_axis(x, dims, dim, dof) >= 0
+
+
+def _std_pair_stats(x, dims, keepdim, pair_axis, scale, store_mean):
+    keep_shape = tuple(1 if d in dims else n for d, n in enumerate(x.shape))
+    output_shape = (
+        keep_shape
+        if keepdim
+        else tuple(n for d, n in enumerate(x.shape) if d not in dims)
+    )
+    std = torch.empty(output_shape, device=x.device, dtype=x.dtype)
+    mean = torch.empty_like(std) if store_mean else std
+    if std.numel():
+        inner_size = tuple(math.prod(keep_shape[i + 1 :]) for i in range(x.ndim))
+        with torch_device_fn.device(x.device):
+            _std_pair_stats_kernel[(triton.cdiv(std.numel(), 256),)](
+                x,
+                std,
+                mean,
+                std.numel(),
+                scale,
+                KEEP_SHAPE=keep_shape,
+                INNER_SIZE=inner_size,
+                X_STRIDE=tuple(x.stride()),
+                PAIR_AXIS=pair_axis,
+                STORE_MEAN=store_mean,
+                BLOCK=256,
+            )
+    return std, mean
+
+
+@triton.jit
 def _std_backward_kernel(
     x,
     mean,
@@ -315,6 +412,7 @@ def _std_backward_kernel(
     out,
     denominator,
     count,
+    pair_scale,
     SHAPE: tl.constexpr,
     size,
     INNER_SIZE: tl.constexpr,
@@ -328,9 +426,13 @@ def _std_backward_kernel(
     NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
     PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
     GLOBAL_COMPLEX_NAN: tl.constexpr,
+    PAIR_AXIS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if PAIR_AXIS >= 0:
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    else:
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < size
     x_offset = tl.full((BLOCK,), 0, tl.int64)
     mean_offset = tl.full((BLOCK,), 0, tl.int64)
@@ -378,6 +480,29 @@ def _std_backward_kernel(
                     * delta
                     / (denominator * std_value.to(compute_dtype))
                 )
+                if PAIR_AXIS >= 0:
+                    coordinate = (offsets // INNER_SIZE[PAIR_AXIS]) % 2
+                    other = tl.load(
+                        x + x_offset + (1 - 2 * coordinate) * X_STRIDE[PAIR_AXIS],
+                        mask=mask,
+                        other=0,
+                    ).to(compute_dtype)
+                    current = x_value.to(compute_dtype)
+                    valid_pair = (
+                        (tl.abs(current) < float("inf"))
+                        & (tl.abs(other) < float("inf"))
+                        & (std_value > 0)
+                        & (std_value < float("inf"))
+                    )
+                    # Use the exact pair VJP for finite unequal inputs.
+                    # Preserve the existing zero/nonfinite saved-state branch.
+                    direction = tl.where(current > other, 1.0, -1.0)
+                    pair_part = (
+                        grad_std_value.to(compute_dtype) * direction * pair_scale
+                    )
+                    std_part = tl.where(
+                        valid_pair & (current != other), pair_part, std_part
+                    )
                 std_part = tl.where(std_value == 0, 0.0, std_part)
         result += std_part
     tl.store(out + offsets, result, mask=mask)
@@ -394,6 +519,8 @@ def _std_backward_impl(
     count,
     native_empty_dim_correction_one=False,
     global_complex_nan=False,
+    pair_axis=-1,
+    pair_scale=0.0,
 ):
     mean = mean.reshape(keep_shape)
     std = std.reshape(keep_shape)
@@ -425,6 +552,7 @@ def _std_backward_impl(
         and count > 1
         and grad.numel() > count
         and not native_empty_dim_correction_one
+        and pair_axis < 0
     ):
         return _std_backward_kunlun_grouped(
             x, mean, std, grad_std, grad_mean, grad, keep_shape, denominator, count
@@ -440,6 +568,7 @@ def _std_backward_impl(
             grad,
             denominator,
             count,
+            pair_scale,
             SHAPE=shape,
             size=grad.numel(),
             INNER_SIZE=inner_size,
@@ -459,6 +588,7 @@ def _std_backward_impl(
             NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
             PROPAGATE_EMPTY_DIM_NAN=native_empty_dim_correction_one and not is_complex,
             GLOBAL_COMPLEX_NAN=global_complex_nan,
+            PAIR_AXIS=pair_axis,
             BLOCK=256,
         )
     if is_complex:
@@ -477,6 +607,8 @@ def std_backward(
     *,
     native_empty_dim_correction_one=False,
     global_complex_nan=False,
+    pair_axis=-1,
+    pair_scale=0.0,
 ):
     """Compute the std VJP using tensors and reduction state saved in forward."""
     logger.debug("GEMS STD_BACKWARD")
@@ -491,6 +623,8 @@ def std_backward(
         count,
         native_empty_dim_correction_one=native_empty_dim_correction_one,
         global_complex_nan=global_complex_nan,
+        pair_axis=pair_axis,
+        pair_scale=pair_scale,
     )
 
 
@@ -515,7 +649,16 @@ class _Std(torch.autograd.Function):
             x.is_complex() and (dim is None or x.ndim == 0) and ctx.denominator == 0
         )
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
-        std, mean = std_mean_correction(x, dims, correction=correction, keepdim=keepdim)
+        ctx.pair_axis = _std_pair_axis(x, dims, dim, ctx.denominator)
+        ctx.pair_scale = math.sqrt(0.5 / ctx.denominator) if ctx.pair_axis >= 0 else 0.0
+        if ctx.pair_axis >= 0:
+            std, mean = _std_pair_stats(
+                x, dims, keepdim, ctx.pair_axis, ctx.pair_scale, True
+            )
+        else:
+            std, mean = std_mean_correction(
+                x, dims, correction=correction, keepdim=keepdim
+            )
         ctx.save_for_backward(x, mean, std)
         return std
 
@@ -532,6 +675,8 @@ class _Std(torch.autograd.Function):
             ctx.count,
             native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
             global_complex_nan=ctx.global_complex_nan,
+            pair_axis=ctx.pair_axis,
+            pair_scale=ctx.pair_scale,
         )
         return grad, None, None, None
 
@@ -565,11 +710,18 @@ def std(x, dim=None, *, correction=None, keepdim=False):
 
 
 def _std_impl(x, dim=None, *, correction=None, keepdim=False):
-    if x.is_complex() or (x.ndim == 0 and dim is not None):
+    if x.ndim == 0 and dim is not None:
         return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
 
     effective_correction = 1.0 if correction is None else float(correction)
     dims = normalize_dims(x, dim)
+    extent = math.prod(x.shape[d] for d in dims)
+    denominator = extent - effective_correction
+    pair_axis = _std_pair_axis(x, dims, dim, denominator)
+    if pair_axis >= 0:
+        return _std_pair_stats(
+            x, dims, keepdim, pair_axis, math.sqrt(0.5 / denominator), False
+        )[0]
     shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
     final_shape = (
         shape if keepdim else [s for d, s in enumerate(shape) if d not in dims]
