@@ -55,6 +55,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 logger = logging.getLogger(__name__)
 
 # Preferred tile size by element size.  Per stage the UB holds the input tile,
@@ -205,6 +207,10 @@ def less_equal_scalar(A, B):
     out = torch.empty_like(x, dtype=torch.bool)
     if n == 0:
         return out
+    # ATen treats a Python scalar as a wrapped number: convert an integral
+    # scalar to the tensor dtype before comparing (uint8 <= -3 compares
+    # against 253), matching the generic entry point and Ascend not_equal.
+    B = wrap_scalar_to_dtype(B, x.dtype)
     scalar = float(B)
     # Exact native-dtype compare where the threshold can be verified;
     # fp32 widening otherwise.

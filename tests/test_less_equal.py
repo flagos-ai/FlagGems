@@ -77,11 +77,11 @@ _ASCEND_EXTREME_SCALARS = (
 def _ascend_known_scalar_wrap_mismatch(scalar, dtype):
     """Identify integral scalar combinations that need a CPU reference.
 
-    Ascend's native torch.less_equal compares integral scalars against their
-    raw value, while ATen wraps them into the tensor dtype first (e.g.
-    int32_max against int8 is -1, and -3 against uint8 is 253). Out-of-window
-    scalars and int32 extremes therefore diverge on device; compute those
-    references on CPU, where ATen follows its wrapped-number semantics.
+    ATen treats an integral scalar as a wrapped number and converts it to the
+    tensor dtype before comparing (e.g. int32_max against int8 is -1, and -3
+    against uint8 is 253). Ascend device references abort on int32 extremes,
+    and out-of-window integral scalars are validated against CPU ATen's
+    wrapped-number semantics instead of the device oracle.
     """
     if flag_gems.vendor_name != "ascend":
         return False
