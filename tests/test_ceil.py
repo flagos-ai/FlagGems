@@ -12,12 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from importlib import import_module
+
 import pytest
 import torch
 
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+def _skip_behind_a_backend_kernel():
+    """The tests of the generic implementation would report a kernel of a backend instead."""
+    if flag_gems.ceil is not import_module("flag_gems.ops.ceil").ceil:
+        pytest.skip("the backend serves ceil with a kernel of its own")
 
 
 @pytest.mark.ceil
@@ -123,6 +131,8 @@ def test_ceil_out_integer_input():
 def ceil_registration(monkeypatch):
     from torch._subclasses.fake_tensor import FakeTensor
 
+    _skip_behind_a_backend_kernel()
+
     def forbid_pointer(self):
         raise AssertionError("ceil tracing must not access FakeTensor.data_ptr()")
 
@@ -210,10 +220,9 @@ def test_ceil_fake_backward_never_launches(ceil_registration, monkeypatch, direc
 @pytest.mark.ceil_out
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_ceil_real_tensors_keep_triton(monkeypatch, dtype):
-    from importlib import import_module
-
     import torch._refs
 
+    _skip_behind_a_backend_kernel()
     module = import_module("flag_gems.ops.ceil")
     x = torch.randn((5, 7), device=flag_gems.device, dtype=dtype).t()
     expected = torch.ceil(x)
