@@ -547,6 +547,17 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("native_layer_norm_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and shape == (0, 5)
+        and variant != 1
+    ):
+        pytest.skip(
+            "enflame device aten native_layer_norm_backward returns garbage "
+            "grad_weight/grad_bias for empty input with affine tensors; "
+            "CPU reference matches the kernel"
+        )
     check_case("native_layer_norm_backward", dtype, shape, strided, variant)
 
 
@@ -714,9 +725,10 @@ def test_strided_layer_norm_gradients(layout):
         w = w._neg_view()
     b = torch.zeros_like(w)
     mask = (True, True, True)
-    klx_negative = flag_gems.vendor_name == "kunlunxin" and layout.startswith(
-        "negative"
-    )
+    klx_negative = flag_gems.vendor_name in (
+        "enflame",
+        "kunlunxin",
+    ) and layout.startswith("negative")
     if klx_negative:
         # Keep the native device reference at the original precision, using
         # explicit logical values. Only the reference operands are materialized.

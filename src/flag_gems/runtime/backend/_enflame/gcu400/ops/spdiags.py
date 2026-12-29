@@ -65,7 +65,21 @@ def _offsets_meta(offsets):
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "col_off",
+        "chunk_base",
+        "diag_base",
+        "off0",
+        "off1",
+        "off2",
+        "off3",
+        "base0",
+        "base1",
+        "base2",
+        "base3",
+    ]
+)
 def spdiags_kernel(
     diagonals_ptr,
     offsets_ptr,
