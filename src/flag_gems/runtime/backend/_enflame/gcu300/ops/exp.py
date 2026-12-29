@@ -17,7 +17,7 @@ import logging
 import triton
 import triton.language as tl
 
-from flag_gems.ops.exp import _needs_exp_out_staging, _prepare_exp_out
+from flag_gems.ops.exp import _exp_out_resized
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -42,10 +42,6 @@ def exp_(A):
 
 def exp_out(A, out):
     logger.debug("GEMS_ENFLAME_GCU300 EXP_OUT")
-    resized = _prepare_exp_out(A, out)
-    if out.numel() == 0:
-        return out
-    if _needs_exp_out_staging(A, out, resized):
-        out.copy_(exp_func(A))
-        return out
+    if out.shape != A.shape:
+        return _exp_out_resized(A, out, exp_func)
     return exp_func(A, out0=out)

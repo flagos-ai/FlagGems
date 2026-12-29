@@ -26,9 +26,7 @@ from flag_gems.utils.triton_lang_helper import tl_extra_shim
 logger = logging.getLogger(__name__)
 
 
-def _prepare_exp_out(A, out):
-    if out.shape == A.shape:
-        return False
+def _exp_out_resized(A, out, kernel_fn):
     if out.numel() != 0:
         if has_internal_overlapping(out) == MemOverlap.Yes:
             raise RuntimeError(
@@ -41,19 +39,16 @@ def _prepare_exp_out(A, out):
             stacklevel=3,
         )
     out.resize_(A.shape)
-    return True
-
-
-def _needs_exp_out_staging(A, out, resized):
-    return (
-        resized
-        and torch._C._overlaps(A, out)
-        and (
-            A.dtype != out.dtype
-            or A.stride() != out.stride()
-            or A.storage_offset() != out.storage_offset()
-        )
-    )
+    if out.numel() == 0:
+        return out
+    if torch._C._overlaps(A, out) and (
+        A.dtype != out.dtype
+        or A.stride() != out.stride()
+        or A.storage_offset() != out.storage_offset()
+    ):
+        out.copy_(kernel_fn(A))
+        return out
+    return kernel_fn(A, out0=out)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
@@ -79,10 +74,6 @@ def exp_(A):
 # exp.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
 def exp_out(A, out):
     logger.debug("GEMS EXP_OUT")
-    resized = _prepare_exp_out(A, out)
-    if out.numel() == 0:
-        return out
-    if _needs_exp_out_staging(A, out, resized):
-        out.copy_(exp_func(A))
-        return out
+    if out.shape != A.shape:
+        return _exp_out_resized(A, out, exp_func)
     return exp_func(A, out0=out)
