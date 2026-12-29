@@ -31,6 +31,7 @@ from ._convolution_mode import _convolution_mode  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from ._cummax_helper import _cummax_helper
+from ._cummin_helper import _cummin_helper
 from ._dirichlet_grad import _dirichlet_grad, _dirichlet_grad_into  # noqa: F401
 from ._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
 from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
@@ -372,6 +373,7 @@ from .arcsin import arcsin, arcsin_, arcsin_out
 from .arcsinh import arcsinh, arcsinh_, arcsinh_out  # noqa: F401
 from .arctan import arctan, arctan_
 from .arctan2 import arctan2, arctan2_
+from .arctanh import arctanh, arctanh_, arctanh_out  # noqa: F401
 from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort, argsort_stable  # noqa: F401
@@ -635,6 +637,7 @@ from .fill import (
 )
 from .fix import fix, fix_out  # noqa: F401
 from .fix_ import fix_  # noqa: F401
+from .flatten_dense_tensors import flatten_dense_tensors
 from .flip import flip
 from .fliplr import fliplr
 from .flipud import flipud  # noqa: F401
@@ -719,6 +722,7 @@ from .hardshrink_backward import (  # noqa: F401
 from .hardsigmoid import hardsigmoid, hardsigmoid_, hardsigmoid_out
 from .hardsigmoid_backward import hardsigmoid_backward  # noqa: F401
 from .hardswish_ import hardswish_  # noqa: F401
+from .hardtanh import hardtanh, hardtanh_out  # noqa: F401
 from .hardtanh_backward import hardtanh_backward  # noqa: F401
 from .hash_tensor import hash_tensor
 from .heaviside_ import heaviside_  # noqa: F401
@@ -755,6 +759,9 @@ from .index_reduce_functional import (
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy, indices_copy_out  # noqa: F401
+from .infinitely_differentiable_gelu_backward import (
+    infinitely_differentiable_gelu_backward,
+)
 from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .int_repr import int_repr
 from .inverse import inverse
@@ -1020,7 +1027,7 @@ from .reflection_pad2d_backward import reflection_pad2d_backward
 from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F401
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .relu import relu, relu_
-from .relu6 import relu6  # noqa: F401
+from .relu6 import relu6, relu6_  # noqa: F401
 from .renorm import renorm, renorm_
 from .repeat import repeat
 from .repeat_interleave import (
@@ -1104,6 +1111,7 @@ from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_ou
 from .softplus import softplus, softplus_backward, softplus_backward_out
 from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
+from .sparse_broadcast_to import sparse_broadcast_to  # noqa: F401
 from .sparse_broadcast_to_copy import sparse_broadcast_to_copy  # noqa: F401
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
@@ -1465,6 +1473,7 @@ __all__ = [
     "_ctc_loss_backward_out",
     "_ctc_loss_out",
     "_cummax_helper",
+    "_cummin_helper",
     "_dyn_quant_pack_4bit_weight",
     "_embedding_bag",
     "_embedding_bag_dense_backward",
@@ -1969,6 +1978,7 @@ __all__ = [
     "fix_",
     "flash_attention_forward",
     "flash_attn_varlen_func",
+    "flatten_dense_tensors",
     "flip",
     "fliplr",
     "flipud",
@@ -2076,6 +2086,7 @@ __all__ = [
     "index_select_backward",
     "indices_copy",
     "indices_copy_out",
+    "infinitely_differentiable_gelu_backward",
     "inplace_fused_experts",
     "int_repr",
     "inverse",
@@ -2495,6 +2506,7 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_broadcast_to",
     "sparse_broadcast_to_copy",
     "sparse_coo_tensor",
     "sparse_coo_tensor_with_dims_and_tensors",
