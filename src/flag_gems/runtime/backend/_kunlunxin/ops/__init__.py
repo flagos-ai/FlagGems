@@ -2954,6 +2954,44 @@ def _patch_cumsum_backward_ops_module():
 _patch_cumsum_backward_ops_module()
 
 
+# --- Route flag_gems.ops.remainder.* to the vendor kernels ----------------------
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.remainder`` /
+# ``flag_gems.remainder_``, while ``tests/test_remainder_nonfinite.py`` resolves
+# ``flag_gems.ops.remainder`` through ``importlib.import_module`` and calls the
+# module's ``remainder`` / ``remainder_`` / ``rem_tt`` / ``rem_ts`` / ``rem_st``
+# directly.  Without this patch those direct entries run the generic Triton
+# kernel, whose XPU float lowering loses the signed zero of fmod, flushes
+# subnormal dividends and returns NaN for finite/infinite divisors.  The vendor
+# kernels implement the full ATen contract (see ``_remainder_kunlunxin`` in
+# ``div.py``).  Same process-global, idempotent pattern as the cumsum_backward
+# patch above.
+_remainder_ops_patched = False
+
+
+def _patch_remainder_ops_module():
+    global _remainder_ops_patched
+    if _remainder_ops_patched:
+        return
+    _remainder_ops_patched = True
+
+    import importlib
+
+    try:
+        _remainder_module = importlib.import_module("flag_gems.ops.remainder")
+    except ImportError:
+        return
+    from .div import rem_st, rem_ts, rem_tt
+
+    _remainder_module.rem_tt = rem_tt
+    _remainder_module.rem_ts = rem_ts
+    _remainder_module.rem_st = rem_st
+    _remainder_module.remainder = remainder
+    _remainder_module.remainder_ = remainder_
+
+
+_patch_remainder_ops_module()
+
+
 # --- Route aten::upsample_bilinear2d_backward.grad_input to Gems ----------------
 # The native XPU kernel rejects a mismatched ``grad_input`` dtype with a
 # torch_xmlir ``ValueError: Check failed, expected dtype Float but got dtype
