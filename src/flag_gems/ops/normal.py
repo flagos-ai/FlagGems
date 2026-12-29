@@ -100,9 +100,7 @@ def normal_distribution(shape, device, *, generator=None, out=None):
     block = 512
     max_grid = 65535
     if triton.cdiv(N, block * UNROLL) > max_grid:
-        block = max(
-            512, triton.next_power_of_2(triton.cdiv(N, max_grid * UNROLL))
-        )
+        block = max(512, triton.next_power_of_2(triton.cdiv(N, max_grid * UNROLL)))
     grid = (triton.cdiv(N, block * UNROLL),)
     with torch_device_fn.device(device):
         randn_kernel[grid](out, N, philox_seed, philox_offset, BLOCK=block)
