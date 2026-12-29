@@ -534,12 +534,12 @@ def _complex_to_real_embedding_kernel(
 ):
     """Embed a complex Hermitian A (n x n) into a real symmetric R (2n x 2n).
 
-    R = [[ Re(A), -Im(A) ], [ Im(A), Re(A) ) ]]. R is real symmetric with the
+    R = [[ Re(A), -Im(A) ], [ Im(A), Re(A) ]]. R is real symmetric with the
     same eigenvalues as A (each with doubled multiplicity); its real
     eigenvectors [x; y] recover the complex eigenvector x + i*y.
     """
     batch = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     total = 4 * M * N
     mask = offsets < total
     row = offsets // (2 * N)
@@ -759,9 +759,12 @@ def _jacobi_eigh_complex(A, n, compute_v=True):
     a_ri = torch.view_as_real(A.contiguous()).reshape(batch, n, n, 2)
     real_n = 2 * n
     R = torch.empty((batch, real_n, real_n), dtype=torch.float32, device=A.device)
-    block_embed = triton.next_power_of_2(4 * n * n)
+    embed_elements = real_n * real_n
+    # Bound the working tile independently of matrix size to fit Ascend UB.
+    block_embed = min(1024, triton.next_power_of_2(embed_elements))
+    embed_grid = (batch, triton.cdiv(embed_elements, block_embed))
     with torch_device_fn.device(A.device):
-        _complex_to_real_embedding_kernel[(batch,)](
+        _complex_to_real_embedding_kernel[embed_grid](
             a_ri, R, M=n, N=n, BLOCK_SIZE=block_embed, num_warps=1
         )
 
