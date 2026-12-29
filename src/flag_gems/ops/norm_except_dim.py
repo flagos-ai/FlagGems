@@ -37,16 +37,17 @@ def _acc_inner_kernel(
     # d == 0 -> pre == 1. Output index i reduces the contiguous block
     # [i * inner, i * inner + inner). Grid (D, nchunks); each program reduces
     # one chunk of the inner block and atomically accumulates into out[i].
+    acc_dtype = tl.float64 if v_ptr.dtype.element_ty == tl.float64 else tl.float32
     i = tl.program_id(0)
     c = tl.program_id(1)
     start = c * chunk
     end = tl.minimum(start + chunk, inner)
     base = i * inner
-    acc = tl.zeros([BLOCK], tl.float32)
+    acc = tl.zeros([BLOCK], acc_dtype)
     for q0 in range(start, end, BLOCK):
         q = q0 + tl.arange(0, BLOCK)
         mask = q < end
-        x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(acc_dtype)
         if IS_P2:
             acc += x * x
         else:
@@ -69,15 +70,16 @@ def _acc_outer_kernel(
 ):
     # d == last -> inner == 1. View (pre, D); reduce over pre for each column.
     # Grid (cdiv(D, BC), nrowchunks). Coalesced column loads, chunked over rows.
+    acc_dtype = tl.float64 if v_ptr.dtype.element_ty == tl.float64 else tl.float32
     cb = tl.program_id(0)
     rc = tl.program_id(1)
     cols = cb * BC + tl.arange(0, BC)
     cmask = cols < D
     rstart = rc * rchunk
     rend = tl.minimum(rstart + rchunk, pre)
-    acc = tl.zeros([BC], tl.float32)
+    acc = tl.zeros([BC], acc_dtype)
     for p in range(rstart, rend):
-        x = tl.load(v_ptr + p * D + cols, mask=cmask, other=0.0).to(tl.float32)
+        x = tl.load(v_ptr + p * D + cols, mask=cmask, other=0.0).to(acc_dtype)
         if IS_P2:
             acc += x * x
         else:
@@ -98,13 +100,14 @@ def _fused_inner_kernel(
 ):
     # d == 0, single pass: one program per output index reduces the full
     # contiguous block and finalizes the norm inline (no atomics).
+    acc_dtype = tl.float64 if v_ptr.dtype.element_ty == tl.float64 else tl.float32
     i = tl.program_id(0)
     base = i * inner
-    acc = tl.zeros([BLOCK], tl.float32)
+    acc = tl.zeros([BLOCK], acc_dtype)
     for q0 in range(0, inner, BLOCK):
         q = q0 + tl.arange(0, BLOCK)
         mask = q < inner
-        x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(acc_dtype)
         if IS_P2:
             acc += x * x
         else:
@@ -130,12 +133,13 @@ def _fused_outer_kernel(
 ):
     # d == last, single pass: one program per column block reduces all rows
     # and finalizes the norm inline (no atomics).
+    acc_dtype = tl.float64 if v_ptr.dtype.element_ty == tl.float64 else tl.float32
     cb = tl.program_id(0)
     cols = cb * BC + tl.arange(0, BC)
     cmask = cols < D
-    acc = tl.zeros([BC], tl.float32)
+    acc = tl.zeros([BC], acc_dtype)
     for p in range(pre):
-        x = tl.load(v_ptr + p * D + cols, mask=cmask, other=0.0).to(tl.float32)
+        x = tl.load(v_ptr + p * D + cols, mask=cmask, other=0.0).to(acc_dtype)
         if IS_P2:
             acc += x * x
         else:
@@ -160,14 +164,15 @@ def _acc_generic_kernel(
     BLOCK: tl.constexpr,
 ):
     # middle kept dim: element at p * D * inner + i * inner + q.
+    acc_dtype = tl.float64 if v_ptr.dtype.element_ty == tl.float64 else tl.float32
     i = tl.program_id(0)
-    acc = tl.zeros([BLOCK], tl.float32)
+    acc = tl.zeros([BLOCK], acc_dtype)
     for p in range(pre):
         base = p * D * inner + i * inner
         for q0 in range(0, inner, BLOCK):
             q = q0 + tl.arange(0, BLOCK)
             mask = q < inner
-            x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(acc_dtype)
             if IS_P2:
                 acc += x * x
             else:
@@ -227,12 +232,7 @@ def norm_except_dim(v, pow=2, dim=0):
         acc = torch.zeros(out_shape, device=v.device, dtype=v.dtype)
         return acc.reshape(()) if full_norm else acc
 
-    if v.dtype == torch.float64:
-        if full_norm:
-            return torch.linalg.vector_norm(v, ord=pval)
-        reduce_dims = tuple(i for i in range(ndim) if i != d)
-        return torch.linalg.vector_norm(v, ord=pval, dim=reduce_dims, keepdim=True)
-
+    acc_torch_dtype = torch.float64 if v.dtype == torch.float64 else torch.float32
     split = False
     if d == 0:
         # pre == 1, contiguous inner blocks.
@@ -255,7 +255,7 @@ def norm_except_dim(v, pow=2, dim=0):
         else:
             split = True
             chunk = (inner + nchunks - 1) // nchunks
-            acc = torch.zeros(out_shape, device=v.device, dtype=torch.float32)
+            acc = torch.zeros(out_shape, device=v.device, dtype=acc_torch_dtype)
             _acc_inner_kernel[(D, nchunks)](v, acc, D, inner, chunk, pval, is_p2, BLOCK)
     elif d == ndim - 1:
         # BC 256: column-block width for coalesced loads. Thresholds pre>=256
@@ -276,7 +276,7 @@ def norm_except_dim(v, pow=2, dim=0):
         else:
             split = True
             rchunk = (pre + nrowchunks - 1) // nrowchunks
-            acc = torch.zeros(out_shape, device=v.device, dtype=torch.float32)
+            acc = torch.zeros(out_shape, device=v.device, dtype=acc_torch_dtype)
             _acc_outer_kernel[(colblocks, nrowchunks)](
                 v, acc, pre, D, rchunk, pval, is_p2, BC
             )
@@ -284,7 +284,7 @@ def norm_except_dim(v, pow=2, dim=0):
         # 1024: reduction tile width for the generic middle-dim path.
         BLOCK = 1024
         split = True
-        acc = torch.zeros(out_shape, device=v.device, dtype=torch.float32)
+        acc = torch.zeros(out_shape, device=v.device, dtype=acc_torch_dtype)
         _acc_generic_kernel[(D,)](v, acc, pre, D, inner, pval, is_p2, BLOCK)
 
     if split:
@@ -292,6 +292,6 @@ def norm_except_dim(v, pow=2, dim=0):
         BLOCKF = 256
         _finalize_kernel[((D + BLOCKF - 1) // BLOCKF,)](acc, D, pval, is_p2, BLOCKF)
 
-    out = acc if v.dtype == torch.float32 else acc.to(v.dtype)
+    out = acc if v.dtype == acc_torch_dtype else acc.to(v.dtype)
     # dim == -1 collapses to a 0-dim scalar (matches aten's whole-tensor norm).
     return out.reshape(()) if full_norm else out
