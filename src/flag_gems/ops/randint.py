@@ -47,7 +47,8 @@ def randint_kernel(
     z = c0 * 0
     r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, z, z)
 
-    high_val = high.to(tl.uint64)
+    # tl.cast, not .to: a high of 1 reaches the kernel as a constant, which has no .to.
+    high_val = tl.cast(high, tl.uint64)
     r0_mod = (r0 % high_val).to(out_ptr.dtype.element_ty)
     r1_mod = (r1 % high_val).to(out_ptr.dtype.element_ty)
     r2_mod = (r2 % high_val).to(out_ptr.dtype.element_ty)
