@@ -433,6 +433,7 @@ def _std_backward_kernel(
     PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
     GLOBAL_COMPLEX_NAN: tl.constexpr,
     PAIR_AXIS: tl.constexpr,
+    ENFLAME_PAIR: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     if PAIR_AXIS >= 0:
@@ -481,11 +482,28 @@ def _std_backward_kernel(
                 # ATen promotes a real NaN to complex for a global reduction.
                 std_part = tl.where(offsets % 2 == 0, float("nan"), 0.0)
             else:
-                std_part = (
-                    grad_std_value.to(compute_dtype)
-                    * delta
-                    / (denominator * std_value.to(compute_dtype))
-                )
+                if ENFLAME_PAIR:
+                    # A std saved by _std_pair_stats is either zero, NaN,
+                    # positive finite (both inputs finite and unequal), or Inf.
+                    # In the last case the original quotient is numerator/Inf:
+                    # finite numerator gives a signed zero, otherwise NaN.
+                    # Keep the bit-level sign and avoid the redundant vector
+                    # divide in the Enflame pair path that failed ISA linking.
+                    numerator = grad_std_value.to(compute_dtype) * delta
+                    bits = numerator.to(tl.uint32, bitcast=True)
+                    signed_zero = (bits & 0x80000000).to(tl.float32, bitcast=True)
+                    finite = (bits & 0x7F800000) != 0x7F800000
+                    std_part = tl.where(
+                        (std_value == float("inf")) & finite,
+                        signed_zero,
+                        float("nan"),
+                    )
+                else:
+                    std_part = (
+                        grad_std_value.to(compute_dtype)
+                        * delta
+                        / (denominator * std_value.to(compute_dtype))
+                    )
                 if PAIR_AXIS >= 0:
                     coordinate = (offsets // INNER_SIZE[PAIR_AXIS]) % 2
                     other = tl.load(
@@ -494,12 +512,16 @@ def _std_backward_kernel(
                         other=0,
                     ).to(compute_dtype)
                     current = x_value.to(compute_dtype)
-                    valid_pair = (
-                        (tl.abs(current) < float("inf"))
-                        & (tl.abs(other) < float("inf"))
-                        & (std_value > 0)
-                        & (std_value < float("inf"))
-                    )
+                    if ENFLAME_PAIR:
+                        # Positive finite saved std proves both inputs finite.
+                        valid_pair = (std_value > 0) & (std_value < float("inf"))
+                    else:
+                        valid_pair = (
+                            (tl.abs(current) < float("inf"))
+                            & (tl.abs(other) < float("inf"))
+                            & (std_value > 0)
+                            & (std_value < float("inf"))
+                        )
                     # Use the exact pair VJP for finite unequal inputs.
                     # Preserve the existing zero/nonfinite saved-state branch.
                     direction = tl.where(current > other, 1.0, -1.0)
@@ -595,6 +617,7 @@ def _std_backward_impl(
             PROPAGATE_EMPTY_DIM_NAN=native_empty_dim_correction_one and not is_complex,
             GLOBAL_COMPLEX_NAN=global_complex_nan,
             PAIR_AXIS=pair_axis,
+            ENFLAME_PAIR=runtime.device.vendor_name == "enflame" and pair_axis >= 0,
             BLOCK=256,
         )
     if is_complex:
