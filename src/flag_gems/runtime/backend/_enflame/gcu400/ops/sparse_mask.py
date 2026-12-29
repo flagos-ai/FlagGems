@@ -55,6 +55,12 @@ _BLOCK_I = 1024
 _BLOCK_D = 128
 _NUM_WARPS = 4
 
+# The lookup kernels build 2-D [BLOCK_I, BLOCK_D] tiles, which exceed the GCU
+# DSM budget at the 1-D gather block size.
+_SPARSE_BLOCK_I = 64
+_SPARSE_BLOCK_D = 64
+_MAX_GRID_X = 65535
+
 # The kernels take a fixed number of scalar axis arguments; a higher-rank
 # tensor than this is rejected by the shape checks before any launch.
 _MAX_DIM = 8
@@ -211,6 +217,7 @@ def _scatter_add_kernel(  # noqa: PLR0913 - one scalar per supported axis index
     Q: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    UNIQUE: tl.constexpr,
 ):
     """Scatter-add the incoming sparse gradient back onto the dense ``self``."""
     pid = tl.program_id(0)
@@ -225,7 +232,10 @@ def _scatter_add_kernel(  # noqa: PLR0913 - one scalar per supported axis index
 
     if Q == 0:
         g = tl.load(grad_ptr + offs_i, mask=mask_i, other=0)
-        tl.atomic_add(out_ptr + base, g, mask=mask_i)
+        if UNIQUE:
+            tl.store(out_ptr + base, g, mask=mask_i)
+        else:
+            tl.atomic_add(out_ptr + base, g, mask=mask_i)
     else:
         row = offs_i * D
         for od in range(0, D, BLOCK_D):
@@ -240,7 +250,10 @@ def _scatter_add_kernel(  # noqa: PLR0913 - one scalar per supported axis index
                 rem = rem // sz
             mask2 = mask_i[:, None] & mask_d[None, :]
             g = tl.load(grad_ptr + row[:, None] + offs_d[None, :], mask=mask2, other=0)
-            tl.atomic_add(out_ptr + base[:, None] + lin[None, :], g, mask=mask2)
+            if UNIQUE:
+                tl.store(out_ptr + base[:, None] + lin[None, :], g, mask=mask2)
+            else:
+                tl.atomic_add(out_ptr + base[:, None] + lin[None, :], g, mask=mask2)
 
 
 def _axis_args(strides):
@@ -249,11 +262,301 @@ def _axis_args(strides):
     return values + [0] * (_MAX_DIM - len(values))
 
 
+@triton.jit
+def _sparse_key_kernel(
+    idx_ptr,
+    key_ptr,
+    nnz,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
+    P: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Row-major linear key over the sparse dims for every stored entry."""
+    nprog = tl.num_programs(0)
+    for tile in tl.range(tl.program_id(0), tl.cdiv(nnz, BLOCK), nprog):
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        m = offs < nnz
+        key = tl.zeros([BLOCK], dtype=tl.int64)
+        for k in tl.static_range(P):
+            sk = _pick(k, s0, s1, s2, s3, s4, s5, s6, s7)
+            c = tl.load(idx_ptr + k * nnz + offs, mask=m, other=0).to(tl.int64)
+            key += c * sk
+        tl.store(key_ptr + offs, key, mask=m)
+
+
+@triton.jit
+def _bsearch(needle, table, size, STEPS):
+    """Leftmost index of the sorted ``table`` whose value is >= ``needle``."""
+    lo = tl.zeros_like(needle)
+    hi = tl.zeros_like(needle) + size
+    for _ in range(STEPS):
+        mid = (lo + hi) >> 1
+        v = tl.load(table + mid, mask=mid < size, other=tl.full([], 2**62, tl.int64))
+        lt = v < needle
+        lo = tl.where(lt & (lo < hi), mid + 1, lo)
+        hi = tl.where(lt & (lo < hi), hi, tl.where(lo < hi, mid, hi))
+    return lo
+
+
+@triton.jit
+def _sparse_lookup_gather_kernel(
+    sorted_keys_ptr,
+    self_vals_ptr,
+    mask_idx_ptr,
+    out_ptr,
+    hit_ptr,
+    nnz_s,
+    nnz_m,
+    D,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
+    P: tl.constexpr,
+    STEPS,
+    BLOCK_I: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Gather self's value rows into the mask positions via key lookup.
+
+    For each mask entry, its row-major sparse key is binary-searched in the
+    sorted keys of the (Triton-coalesced, hence unique and sorted) self tensor;
+    a hit copies self's dense value row into the mask's value row and records
+    the matched self entry in ``hit_ptr`` (used by the backward), a miss
+    stores zeros and records -1.
+    """
+    nprog = tl.num_programs(0)
+    for tile in tl.range(tl.program_id(0), tl.cdiv(nnz_m, BLOCK_I), nprog):
+        offs_i = tile * BLOCK_I + tl.arange(0, BLOCK_I)
+        mask_i = offs_i < nnz_m
+
+        key = tl.zeros([BLOCK_I], dtype=tl.int64)
+        for k in tl.static_range(P):
+            sk = _pick(k, s0, s1, s2, s3, s4, s5, s6, s7)
+            ck = tl.load(mask_idx_ptr + k * nnz_m + offs_i, mask=mask_i, other=0).to(
+                tl.int64
+            )
+            key += ck * sk
+
+        lo = _bsearch(key, sorted_keys_ptr, nnz_s, STEPS)
+        hit = mask_i & (lo < nnz_s)
+        key_at = tl.load(sorted_keys_ptr + lo, mask=hit, other=-1)
+        hit = hit & (key_at == key)
+        j = lo.to(tl.int64)
+        tl.store(hit_ptr + offs_i, tl.where(hit, j, -1), mask=mask_i)
+
+        for od in range(0, D, BLOCK_D):
+            offs_d = od + tl.arange(0, BLOCK_D)
+            mask_d = offs_d < D
+            m2 = hit[:, None] & mask_d[None, :]
+            src = j[:, None] * D + offs_d[None, :].to(tl.int64)
+            v = tl.load(self_vals_ptr + src, mask=m2, other=0.0)
+            tl.store(out_ptr + offs_i[:, None] * D + offs_d[None, :], v, mask=m2)
+
+
+@triton.jit
+def _sparse_lookup_scatter_kernel(
+    hit_ptr,
+    grad_values_ptr,
+    grad_c_ptr,
+    nnz_m,
+    D,
+    BLOCK_I: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    FLAT: tl.constexpr,
+    UNIQUE: tl.constexpr,
+):
+    """Sum the incoming value gradient per coalesced stored position."""
+    nprog = tl.num_programs(0)
+    for tile in tl.range(tl.program_id(0), tl.cdiv(nnz_m, BLOCK_I), nprog):
+        offs_i = tile * BLOCK_I + tl.arange(0, BLOCK_I)
+        mask_i = offs_i < nnz_m
+        j = tl.load(hit_ptr + offs_i, mask=mask_i, other=-1)
+        hit = mask_i & (j >= 0)
+        if FLAT:
+            g = tl.load(grad_values_ptr + offs_i, mask=hit, other=0.0)
+            if UNIQUE:
+                tl.store(grad_c_ptr + j, g, mask=hit)
+            else:
+                tl.atomic_add(grad_c_ptr + j, g, mask=hit)
+        else:
+            for od in range(0, D, BLOCK_D):
+                offs_d = od + tl.arange(0, BLOCK_D)
+                mask_d = offs_d < D
+                m2 = hit[:, None] & mask_d[None, :]
+                g = tl.load(
+                    grad_values_ptr + offs_i[:, None] * D + offs_d[None, :],
+                    mask=m2,
+                    other=0.0,
+                )
+                if UNIQUE:
+                    tl.store(grad_c_ptr + j[:, None] * D + offs_d[None, :], g, mask=m2)
+                else:
+                    tl.atomic_add(
+                        grad_c_ptr + j[:, None] * D + offs_d[None, :], g, mask=m2
+                    )
+
+
+class _SparseMaskGatherSparse(torch.autograd.Function):
+    """Sparse-COO ``self`` gather: looks up every mask coordinate in self's
+    (Triton-coalesced, hence sorted and unique) stored entries.
+
+    The backward scatters the incoming value gradient back onto the stored
+    positions of ``self`` (rows without a matching mask entry receive zero).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        self,
+        indices,
+        sizes,
+        sparse_dim,
+        dense_sizes,
+        unique,
+    ):
+        nnz_m = int(indices.shape[1]) if indices.dim() == 2 else 0
+        self_idx, self_vals = self._indices(), self._values()
+        self_size = tuple(self.shape)
+        block = 1
+        for size in dense_sizes:
+            block *= int(size)
+        device = self_vals.device
+        values = torch.zeros(
+            (nnz_m,) + tuple(dense_sizes),
+            dtype=self_vals.dtype,
+            device=device,
+        )
+        hit = torch.full((nnz_m,), -1, dtype=torch.int64, device=device)
+        ctx.self_idx = self_idx
+        ctx.grad_indices = self_idx[:, :0]
+        ctx.self_size = self_size
+        ctx.sparse_dim = sparse_dim
+        ctx.unique = unique
+        if nnz_m == 0:
+            ctx.save_for_backward(
+                indices, hit, torch.empty(0, dtype=torch.int64, device=device)
+            )
+            return values
+
+        if self.is_coalesced():
+            idx_c = self_idx.contiguous()
+            vals_c = self_vals.contiguous()
+            nnz_c = int(vals_c.shape[0])
+        else:
+            from ._sparse_log_softmax import triton_coalesce
+
+            coo = torch.sparse_coo_tensor(
+                self_idx,
+                self_vals,
+                self_size,
+                dtype=self_vals.dtype,
+                device=device,
+            )
+            idx_c, vals_c, nnz_c = triton_coalesce(coo)
+            vals_c = vals_c.contiguous()
+            idx_c = idx_c.contiguous()
+        ctx.grad_indices = idx_c
+
+        strides = [1] * sparse_dim
+        run = 1
+        for k in range(sparse_dim - 1, -1, -1):
+            strides[k] = run
+            run *= int(sizes[k])
+
+        # Sorted keys of the coalesced entries; order matches idx_c.
+        keys = torch.empty(nnz_c, dtype=torch.int64, device=device)
+        key_grid = (min(triton.cdiv(nnz_c, _SPARSE_BLOCK_I), _MAX_GRID_X),)
+        _sparse_key_kernel[key_grid](
+            idx_c.reshape(-1),
+            keys,
+            nnz_c,
+            *_axis_args(strides),
+            P=sparse_dim,
+            BLOCK=_SPARSE_BLOCK_I,
+            num_warps=_NUM_WARPS,
+        )
+
+        # lower_bound needs ceil(log2(nnz_c + 1)) iterations.
+        STEPS = max(1, (max(nnz_c, 1) - 1).bit_length() + 1)
+
+        ctx.save_for_backward(indices, hit, keys)
+        grid = (min(triton.cdiv(nnz_m, _SPARSE_BLOCK_I), _MAX_GRID_X),)
+        _sparse_lookup_gather_kernel[grid](
+            keys,
+            vals_c,
+            indices.contiguous(),
+            values,
+            hit,
+            nnz_c,
+            nnz_m,
+            block,
+            *_axis_args(strides),
+            P=sparse_dim,
+            STEPS=STEPS,
+            BLOCK_I=_SPARSE_BLOCK_I,
+            BLOCK_D=_SPARSE_BLOCK_D,
+            num_warps=_NUM_WARPS,
+        )
+        return values
+
+    @staticmethod
+    def backward(ctx, grad_values):
+        indices, hit, keys = ctx.saved_tensors
+        nnz_m = int(indices.shape[1]) if indices.dim() == 2 else 0
+        nnz_s = int(ctx.self_idx.shape[1]) if ctx.self_idx.dim() == 2 else 0
+        nnz_c = int(keys.shape[0])
+        dense_sizes = tuple(int(d) for d in grad_values.shape[1:])
+        block = 1
+        for d in dense_sizes:
+            block *= d
+        device = ctx.grad_indices.device
+        grad_values = grad_values.to(device).contiguous()
+        grad_c = torch.zeros(
+            (nnz_c,) + dense_sizes, dtype=grad_values.dtype, device=device
+        )
+        if nnz_m > 0 and nnz_s > 0 and nnz_c > 0:
+            _sparse_lookup_scatter_kernel[
+                (min(triton.cdiv(nnz_m, _SPARSE_BLOCK_I), _MAX_GRID_X),)
+            ](
+                hit,
+                grad_values,
+                grad_c,
+                nnz_m,
+                block,
+                BLOCK_I=_SPARSE_BLOCK_I,
+                BLOCK_D=_SPARSE_BLOCK_D,
+                FLAT=block == 1,
+                UNIQUE=ctx.unique,
+                num_warps=_NUM_WARPS,
+            )
+        grad_self = torch.sparse_coo_tensor(
+            ctx.grad_indices,
+            grad_c,
+            ctx.self_size,
+            is_coalesced=True,
+        )
+        return grad_self, None, None, None, None, None
+
+
 class _SparseMaskGather(torch.autograd.Function):
     """Device gather whose backward scatters the sparse gradient back."""
 
     @staticmethod
-    def forward(ctx, dense_self, indices, sizes, sparse_dim, dense_dim, dense_sizes):
+    def forward(
+        ctx, dense_self, indices, sizes, sparse_dim, dense_dim, dense_sizes, unique
+    ):
         nnz = int(indices.shape[1]) if indices.dim() == 2 else 0
         block = 1
         for size in dense_sizes:
@@ -268,6 +571,7 @@ class _SparseMaskGather(torch.autograd.Function):
         ctx.dense_dim = dense_dim
         ctx.dtype = dense_self.dtype
         ctx.device = dense_self.device
+        ctx.unique = unique
         ctx.save_for_backward(indices)
         if nnz > 0:
             sparse_strides = [dense_self.stride(k) for k in range(sparse_dim)]
@@ -323,9 +627,81 @@ class _SparseMaskGather(torch.autograd.Function):
                 Q=dense_dim,
                 BLOCK_I=_BLOCK_I,
                 BLOCK_D=_BLOCK_D,
+                UNIQUE=ctx.unique,
                 num_warps=_NUM_WARPS,
             )
-        return grad_self, None, None, None, None, None
+        return grad_self, None, None, None, None, None, None
+
+
+def _gather_values_from_dense(grad_dense, indices, sizes, sparse_dim, dense_sizes):
+    """Gather the value gradient at the mask coordinates from a dense gradient."""
+    nnz = int(indices.shape[1]) if indices.dim() == 2 else 0
+    dense_dim = len(sizes) - sparse_dim
+    block = 1
+    for size in dense_sizes:
+        block *= int(size)
+    out = torch.empty(
+        (nnz,) + tuple(dense_sizes), dtype=grad_dense.dtype, device=grad_dense.device
+    )
+    if nnz > 0:
+        if grad_dense.device != indices.device:
+            indices = indices.to(grad_dense.device)
+        sparse_strides = [grad_dense.stride(k) for k in range(sparse_dim)]
+        dense_strides = [grad_dense.stride(sparse_dim + k) for k in range(dense_dim)]
+        grid = (triton.cdiv(nnz, _BLOCK_I),)
+        _gather_kernel[grid](
+            grad_dense,
+            indices,
+            out,
+            nnz,
+            block,
+            *_axis_args(sparse_strides),
+            *_axis_args(dense_strides),
+            *_axis_args(dense_sizes),
+            P=sparse_dim,
+            Q=dense_dim,
+            BLOCK_I=_BLOCK_I,
+            BLOCK_D=_BLOCK_D,
+            num_warps=_NUM_WARPS,
+        )
+    return out
+
+
+class _SparseMaskResult(torch.autograd.Function):
+    """Attach the gather's backward directly to the sparse COO result.
+
+    Building the result with ``torch.sparse_coo_tensor`` would wrap it in
+    ATen's constructor autograd node, whose backward recomputes
+    ``grad.sparse_mask(result)`` through the native sparse-by-sparse path.
+    Here the incoming gradient is mapped straight onto the value gradient:
+    identical mask coordinates (the autograd path through ``to_dense``) need
+    no projection, and any other gradient is gathered from its dense form.
+    """
+
+    @staticmethod
+    def forward(ctx, values, indices, sizes, is_coalesced, sparse_dim, dense_sizes):
+        ctx.save_for_backward(indices)
+        ctx.sizes = sizes
+        ctx.sparse_dim = sparse_dim
+        ctx.dense_sizes = dense_sizes
+        return torch.sparse_coo_tensor(
+            indices, values, sizes, is_coalesced=bool(is_coalesced)
+        )
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (indices,) = ctx.saved_tensors
+        if grad_out.layout == torch.sparse_coo:
+            grad_idx = grad_out._indices()
+            if grad_idx.shape == indices.shape and torch.equal(  # allow-torch-compute
+                grad_idx, indices
+            ):
+                return grad_out._values(), None, None, None, None, None
+            grad_out = grad_out.to_dense()
+        grad_values = _gather_values_from_dense(
+            grad_out, indices, ctx.sizes, ctx.sparse_dim, ctx.dense_sizes
+        )
+        return grad_values, None, None, None, None, None
 
 
 def _dense_self(self):
@@ -340,7 +716,7 @@ def _dense_self(self):
 
 def sparse_mask(self, mask, out=None):
 
-    logger.debug("GEMS_ENFLAMESPARSE_MASK")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_MASK")
     if not isinstance(self, torch.Tensor) or not isinstance(mask, torch.Tensor):
         raise TypeError("sparse_mask expects two tensors")
 
@@ -355,8 +731,12 @@ def sparse_mask(self, mask, out=None):
             f"{list(self.shape)} but mask has size {list(mask.shape)}"
         )
 
-    dense_self = _dense_self(self)
-    device = dense_self.device
+    if self.layout == torch.sparse_coo:
+        device = self.device
+        dense_self = None
+    else:
+        dense_self = _dense_self(self)
+        device = dense_self.device
 
     indices = mask._indices()
     if indices.dim() != 2:
@@ -371,14 +751,31 @@ def sparse_mask(self, mask, out=None):
     dense_dim = int(mask.dense_dim())
     sizes = tuple(mask.shape)
     dense_sizes = tuple(int(s) for s in sizes[sparse_dim:])
+    is_coalesced = bool(mask.is_coalesced())
 
-    values = _SparseMaskGather.apply(
-        dense_self, indices, sizes, sparse_dim, dense_dim, dense_sizes
-    )
+    if self.layout == torch.sparse_coo:
+        values = _SparseMaskGatherSparse.apply(
+            self, indices, sizes, sparse_dim, dense_sizes, is_coalesced
+        )
+    else:
+        values = _SparseMaskGather.apply(
+            dense_self,
+            indices,
+            sizes,
+            sparse_dim,
+            dense_dim,
+            dense_sizes,
+            is_coalesced,
+        )
 
-    result = torch.sparse_coo_tensor(
-        indices, values, sizes, is_coalesced=bool(mask.is_coalesced())
-    )
+    if torch.is_grad_enabled() and values.requires_grad:
+        result = _SparseMaskResult.apply(
+            values, indices, sizes, is_coalesced, sparse_dim, dense_sizes
+        )
+    else:
+        result = torch.sparse_coo_tensor(
+            indices, values, sizes, is_coalesced=is_coalesced
+        )
 
     if out is None:
         return result

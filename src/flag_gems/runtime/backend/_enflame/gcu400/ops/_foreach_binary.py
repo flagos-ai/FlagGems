@@ -37,6 +37,7 @@ observing the functional kernel's debug record.
 """
 
 import logging
+import math
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import torch
@@ -45,15 +46,19 @@ import triton.language as tl
 from triton import knobs
 from triton.runtime import driver as _triton_driver
 
+from flag_gems.ops.foreach_clamp_max_scalar_list_ import _clamp_max_scalar_fn
 from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils.foreach_clamp import clamp_max_inplace
 
 from ..utils.foreach import (
     _FAST_MATH,
     _STATS,
+    _check_same_length,
     _device_meta,
     _promote_dtypes,
     _promote_with_scalar,
     _resolve_scalars,
+    check_tensor_list,
     foreach_binary_list,
     foreach_binary_scalar,
     foreach_ternary,
@@ -244,11 +249,94 @@ def _rpow_fn(a, b):
     # ``exponent == 0`` pin carry over unchanged.
     if b.dtype.is_floating():
         if bf >= 1.1754943508222875e-38:
-            r = tl.where((bf == 1.0) | (af == 0.0), 1.0, tl.exp2(tl.log2(bf) * af))
-        else:
+            b_abs_one = (bf.to(tl.int32, bitcast=True) & 0x7FFFFFFF) == 0x3F800000
+            r = tl.where(b_abs_one | (af == 0.0), 1.0, tl.exp2(tl.log2(bf) * af))
+            if b.dtype == tl.float32 or b.dtype == tl.float16 or b.dtype == tl.bfloat16:
+                r = r.to(b.dtype)
+        elif b.dtype == tl.float64:
             r = _pow(bf, af)
+        else:
+            # GCU's power primitive does not implement the C99 zero/non-finite
+            # and negative-base contracts (e.g. pow(+0.0, -3.0) returns -inf),
+            # so the slow path folds in the C99 special-value policy.  Bit
+            # pattern checks keep scalar base comparisons in the int domain:
+            # LLVM folds an fp16 upcast compared against a constant back into
+            # an f16 compare that the GCU backend cannot select.
+            inf = float("inf")
+            xb = bf.to(tl.int32, bitcast=True)
+            yb = af.to(tl.int32, bitcast=True)
+            xabs = xb & 0x7FFFFFFF
+            yabs = yb & 0x7FFFFFFF
+            y_inf = yabs == 0x7F800000
+            y_int = af == tl.floor(af)
+            yh2 = af * 0.5
+            y_odd = y_int & (tl.floor(yh2) != yh2)
+            x_nan = xabs > 0x7F800000
+            y_nan = yabs > 0x7F800000
+            x_neg = (xb < 0) & (xabs != 0)
+            special = (
+                (xabs == 0)
+                | (xabs == 0x7F800000)
+                | y_inf
+                | x_nan
+                | y_nan
+                | (x_neg & ~y_int)
+            )
+            y_pos_inf = yb == 0x7F800000
+            x_abs_one = xabs == 0x3F800000
+            x_eq_one = x_abs_one & (xb > 0)
+            x_signed_neg = xb < 0
+            y_neg = (yb < 0) & (yabs != 0)
+            y_zero = yabs == 0
+            r_yinf = tl.where(
+                x_abs_one,
+                1.0,
+                tl.where(
+                    xabs < 0x3F800000,
+                    tl.where(y_pos_inf, 0.0, inf),
+                    tl.where(y_pos_inf, inf, 0.0),
+                ),
+            )
+            r_zero = tl.where(y_neg, inf, 0.0)
+            r_other = tl.where(y_neg, 0.0, inf)
+            ps = tl.where(y_inf, r_yinf, tl.where(xabs == 0, r_zero, r_other))
+            ps = tl.where(x_signed_neg & y_odd & ~y_inf, -ps, ps)
+            ps = tl.where(
+                x_neg & ~(y_int | y_inf) & (xabs < 0x7F800000), float("nan"), ps
+            )
+            ps = tl.where(x_nan | y_nan, float("nan"), ps)
+            ps = tl.where(y_zero | x_eq_one, 1.0, ps)
+            r = _pow(bf, af)
+            r = tl.where(special, ps, r)
+            r = tl.where(
+                x_abs_one & x_signed_neg & y_int & ~y_inf,
+                tl.where(y_odd, -1.0, 1.0),
+                r,
+            )
+            identity = x_eq_one | y_zero | (x_abs_one & x_signed_neg & y_inf)
+            r = tl.where(identity, 1.0, r)
+            # The GCU select/negation path canonicalizes -0 to +0; restore the
+            # sign bit for a negative base with a finite odd integer exponent.
+            if b.dtype == tl.float16 or b.dtype == tl.bfloat16:
+                raw_dtype: tl.constexpr = tl.int16
+                sign_mask: tl.constexpr = -32768
+            else:
+                raw_dtype: tl.constexpr = tl.int32
+                sign_mask: tl.constexpr = -2147483648
+            raw = r.to(b.dtype).to(raw_dtype, bitcast=True)
+            negative = b.to(raw_dtype, bitcast=True) < 0
+            zero = (raw == 0) | (raw == sign_mask)
+            r = (
+                tl.where(zero & negative & y_odd, sign_mask, raw)
+                .to(raw_dtype)
+                .to(b.dtype, bitcast=True)
+            )
     else:
-        r = _pow(bf, af)
+        r = tl.where(
+            (bf.to(tl.int32, bitcast=True) == 0x3F800000) | (af == 0.0),
+            1.0,
+            _pow(bf, af),
+        )
     return r
 
 
@@ -339,6 +427,7 @@ _B_PAIRED = 0  # element-wise from a paired second list
 _B_VALUE = 1  # one Python number for every tensor (constexpr slot)
 _B_PER_TENSOR = 2  # one number per tensor, from a cached device array
 _B_BROADCAST = 3  # single-element tensor operand, read once per program
+_B_NEG_ZERO = 4  # constexpr -0.0, kept apart from +0.0 in the compile key
 
 # Read-only device buffers cached by content: the kernels re-read the tensor
 # data every call, so reusing a scalar table only skips its H2D upload.
@@ -351,7 +440,8 @@ _BINARY_FLAT_LAUNCH_CACHE: Dict[Any, Any] = {}
 
 def _cached_scalar_buffer(values, dtype, device):
     """A device scalar table (read-only), cached by ``(device, values, dtype)``."""
-    key = (str(device), tuple(values), dtype)
+    zero_signs = tuple(math.copysign(1.0, v) for v in values if v == 0.0)
+    key = (str(device), tuple(values), zero_signs, dtype)
     cached = _SCALAR_CACHE.get(key)
     if cached is not None:
         return cached
@@ -466,6 +556,8 @@ def _foreach_binary_flat_kernel(
     n_elements = tl.load(meta_ptr + 3 * NT + tensor_id)
     if B_MODE == 2:  # _B_PER_TENSOR: one scalar per tensor
         b_scalar = tl.load(scalar_ptr + tensor_id)
+    elif B_MODE == 4:  # _B_NEG_ZERO: -0.0 literal keeps its sign
+        b_scalar = tl.full((), -0.0, OUT_DT)
     else:
         b_scalar = tl.full((), B_SCALAR, OUT_DT)
 
@@ -1019,9 +1111,14 @@ def _flat_binary_scalar(
     meta = _device_meta(in_ptrs + [0] * nt + out_ptrs + numels, device)
 
     if common is not None:
-        b_mode = _B_VALUE
-        scalar_arg = meta
-        b_value = float(common)
+        if common == 0.0 and math.copysign(1.0, common) < 0.0:
+            b_mode = _B_NEG_ZERO
+            scalar_arg = meta
+            b_value = 0.0
+        else:
+            b_mode = _B_VALUE
+            scalar_arg = meta
+            b_value = float(common)
     else:
         b_mode = _B_PER_TENSOR
         scalar_arg = _cached_scalar_buffer([float(v) for v in values], dtype, device)
@@ -1669,7 +1766,7 @@ for _inplace in (False, True):
 
 
 def _foreach_copy(self, src, non_blocking=False):
-    logger.debug("GEMS_ENFLAME _FOREACH_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_COPY")
     del non_blocking
     _log("copy", "copy", False)
     res = run_copy(self, src, False)
@@ -1694,7 +1791,7 @@ def _foreach_copy(self, src, non_blocking=False):
 
 
 def _foreach_copy_(self, src, non_blocking=False):
-    logger.debug("GEMS_ENFLAME _FOREACH_COPY_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_COPY_")
     del non_blocking
     _log("copy", "copy", True)
     res = run_copy(self, src, True)
@@ -1724,7 +1821,7 @@ def _foreach_pow_ScalarAndTensor(self, exponent):
     The argument order is reversed relative to every other overload in this
     family, which is why it cannot share the generated wrappers.
     """
-    logger.debug("GEMS_ENFLAME _FOREACH_POW_SCALARANDTENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_POW_SCALARANDTENSOR")
     _log("pow", "ScalarAndTensor", False)
     op = BINARY_OPS["pow"]
     for t in exponent:
@@ -1733,14 +1830,23 @@ def _foreach_pow_ScalarAndTensor(self, exponent):
         if t.dtype == torch.bool:
             raise NotImplementedError(_POW_BOOL_ERROR)
 
-    res = _flat_binary_scalar(
-        exponent,
-        self,
-        _rpow_fn,
-        inplace=False,
-        allowed_dtypes=op.allowed,
-        out_dtype_fn=_float_result,
+    # The flat launch specializes the scalar as a constexpr, where Triton
+    # treats -0.0 and +0.0 as the same cache key; keep negative zero on the
+    # device-buffer executor so the sign bit survives.
+    base = self.item() if isinstance(self, torch.Tensor) and self.numel() == 1 else self
+    neg_zero = (
+        isinstance(base, float) and base == 0.0 and math.copysign(1.0, base) < 0.0
     )
+    res = _FLAT_FALLBACK
+    if not neg_zero:
+        res = _flat_binary_scalar(
+            exponent,
+            self,
+            _rpow_fn,
+            inplace=False,
+            allowed_dtypes=op.allowed,
+            out_dtype_fn=_float_result,
+        )
     if res is _FLAT_FALLBACK:
         res = foreach_binary_scalar(
             exponent,
@@ -1752,6 +1858,37 @@ def _foreach_pow_ScalarAndTensor(self, exponent):
             out_dtype_fn=_float_result,
         )
     return res
+
+
+def _write_clamp_max_scalar_list(tensors, bounds):
+    # A staged copy_ must not add a second version increment for a non-contiguous view.
+    with torch._C._AutoDispatchBelowADInplaceOrView():
+        foreach_binary_scalar(
+            tensors, bounds, _clamp_max_scalar_fn, inplace=True, allowed_dtypes=NO_BOOL
+        )
+
+
+def _launch_clamp_max_scalar_list(tensors, bounds):
+    # Aliased views must be written in order; independent storages stay batched.
+    if len({t.untyped_storage() for t in tensors}) == len(tensors):
+        _write_clamp_max_scalar_list(tensors, bounds)
+        return
+    for i, (tensor, bound) in enumerate(zip(tensors, bounds)):
+        try:
+            _write_clamp_max_scalar_list([tensor], [bound])
+        except RuntimeError:
+            # A late conversion error leaves the earlier writes visible.
+            torch.autograd.graph.increment_version(tensors[:i])
+            raise
+
+
+def _foreach_clamp_max__ScalarList(self, scalar):
+    """In-place ``self[i] = minimum(self[i], scalar[i])``."""
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_CLAMP_MAX__SCALARLIST")
+    tensors = check_tensor_list(self)
+    bounds = scalar if isinstance(scalar, (list, tuple)) else [scalar] * len(tensors)
+    _check_same_length(tensors, bounds, "scalar list")
+    return clamp_max_inplace(tensors, bounds, _launch_clamp_max_scalar_list)
 
 
 def _clear_loop_vars() -> None:

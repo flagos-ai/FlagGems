@@ -255,7 +255,7 @@ def _launch_plan(groups, reduce_size, reduce_is_contiguous):
 
 
 def weight_norm_differentiable_backward(grad_w, saved_v, saved_g, saved_norms, dim):
-    logger.debug("GEMS_ENFLAME _WEIGHT_NORM_DIFFERENTIABLE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _WEIGHT_NORM_DIFFERENTIABLE_BACKWARD")
 
     for name, tensor in (
         ("grad_w", grad_w),

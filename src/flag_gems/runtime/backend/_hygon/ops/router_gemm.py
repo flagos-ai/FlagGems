@@ -20,6 +20,7 @@ The host dispatch selects GEMV, shared-row GEMV, two-stage Split-K, or GEMM.
 FlagTune searches a bounded candidate set within the selected kernel family.
 """
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -31,23 +32,42 @@ from flag_gems.ops.mm_streamk import swizzle_tile
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.libentry import _supports_flagtune_cost_model
+
+from .bmm.gemm import launch_tuned_gemm, use_tuned_path
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["router_gemm"]
 
 
-_TUNE_OPTIONS = dict(policy="flagtune", flagtune_op_name="router_gemm", warmup=2, rep=8)
+def _router_dtypes(args):
+    return args["X"].dtype, args["W"].dtype, torch.float32
+
+
+_TUNE_OPTIONS = dict(
+    policy="flagtune",
+    flagtune_op_name="router_gemm",
+    flagtune_op_id="flaggems/router_gemm",
+    warmup=2,
+    rep=8,
+)
 
 
 def _benchmark_split_reduction(args, exception):
     if exception is None:
         # Tuning may benchmark a caller-allocated workspace on a side stream.
-        args["P"].record_stream(torch_device_fn.current_stream())
+        if args["P"].device.type != "meta":
+            args["P"].record_stream(torch_device_fn.current_stream())
         _launch_split_reduction(args["P"], args["OUT"], args["SK"])
 
 
 _SPLIT_CONFIG = "router_gemm_hygon_split"
 _SPLIT_TUNE_OPTIONS = dict(
-    _TUNE_OPTIONS, use_cuda_graph=True, post_hook=_benchmark_split_reduction
+    _TUNE_OPTIONS,
+    flagtune_dtype_resolver=_router_dtypes,
+    use_cuda_graph=True,
+    post_hook=_benchmark_split_reduction,
 )
 
 
@@ -95,6 +115,7 @@ def _prune_aligned_configs(configs, named_args, **kwargs):
 @libtuner(
     configs=runtime.get_tuned_config("router_gemm_hygon_matrix"),
     flagtune_expand_op_name="router_gemm_hygon_matrix",
+    flagtune_variant="hygon_matrix",
     key=[
         "M",
         "N",
@@ -255,18 +276,23 @@ def _tuned_router_vector(
     _router_vector_tile(X, W, OUT, M, N, K, BM, BN, BK, XM, XK, WN, WK, M_FASTEST, wide)
 
 
-def _vector_entry(config_name, key):
+def _vector_entry(config_name, variant, key):
     tuner = libtuner(
-        configs=runtime.get_tuned_config(config_name), key=key, warmup=2, rep=8
+        configs=runtime.get_tuned_config(config_name),
+        key=key,
+        flagtune_expand_op_name=config_name,
+        flagtune_variant=variant,
+        disable_aabs=True,
+        **_TUNE_OPTIONS,
     )
     return libentry()(tuner(_tuned_router_vector))
 
 
 router_gemm_vector_kernel = _vector_entry(
-    "router_gemm_hygon_vector", ["M", "N", "K", "XM", "XK", "WN", "WK"]
+    "router_gemm_hygon_vector", "hygon_vector", ["M", "N", "K", "XM", "XK", "WN", "WK"]
 )
 router_gemm_shared_vector_kernel = _vector_entry(
-    "router_gemm_hygon_shared_vector", ["M", "N", "K"]
+    "router_gemm_hygon_shared_vector", "hygon_shared_vector", ["M", "N", "K"]
 )
 
 
@@ -375,11 +401,30 @@ def _generic_partial_kernel(
     _partial_kernel(X, W, P, M, N, K, BM, BN, BK, SK, OUT)
 
 
-def _split_entry(kernel, config_name, prune):
+@triton.jit(do_not_specialize=["P", "OUT"])
+def _aligned_partial_kernel(
+    X,
+    W,
+    P,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SK: tl.constexpr,
+    OUT,
+    GROUP_M: tl.constexpr = 1,
+):
+    _partial_kernel(X, W, P, M, N, K, BM, BN, BK, SK, OUT, GROUP_M)
+
+
+def _split_entry(kernel, config_name, variant, prune):
     tuner = libtuner(
         configs=runtime.get_tuned_config(config_name),
         key=["M", "N", "K"],
         flagtune_expand_op_name=config_name,
+        flagtune_variant=variant,
         prune_configs_by={"early_config_prune": prune},
         **_SPLIT_TUNE_OPTIONS,
     )
@@ -387,13 +432,16 @@ def _split_entry(kernel, config_name, prune):
 
 
 router_gemm_partial_kernel = _split_entry(
-    _partial_kernel, _SPLIT_CONFIG, _prune_empty_splits
+    _partial_kernel, _SPLIT_CONFIG, "hygon_split", _prune_empty_splits
 )
 router_gemm_partial_generic_kernel = _split_entry(
-    _generic_partial_kernel, _SPLIT_CONFIG, _prune_empty_splits
+    _generic_partial_kernel, _SPLIT_CONFIG, "hygon_split_generic", _prune_empty_splits
 )
 _bf16_split_kernel = _split_entry(
-    _partial_kernel, "router_gemm_hygon_aligned_split", _prune_aligned_configs
+    _aligned_partial_kernel,
+    "router_gemm_hygon_aligned_split",
+    "hygon_aligned_split",
+    _prune_aligned_configs,
 )
 
 
@@ -446,7 +494,9 @@ def _split_launcher(kernel, device, dtype, m, n, k, *options):
     splits_by_mode = {}
 
     def launch(x, weight, out):
-        mode = runtime.resolve_tuning_mode("router_gemm")
+        mode = runtime.resolve_tuning_mode(
+            "router_gemm", supports_cost_model=_supports_flagtune_cost_model(kernel.fn)
+        )
         first_splits = splits_by_mode.get(mode, 0)
         partials = torch.empty((first_splits, m, n), device=device, dtype=torch.float32)
 
@@ -501,8 +551,9 @@ def _narrow_router_matrix(
 _NARROW_MATRIX_TUNER = libentry()(
     libtuner(
         configs=runtime.get_tuned_config("router_gemm_hygon_narrow_matrix"),
-        key=["M", "N", "K", "INPUT_TYPE", "SK", "GROUP"],
+        key=["M", "N", "K", "INPUT_TYPE", "SK", "GROUP", "TRANSPOSED_W"],
         flagtune_expand_op_name="router_gemm_hygon_narrow_matrix",
+        flagtune_variant="hygon_narrow_matrix",
         prune_configs_by={"early_config_prune": _prune_empty_splits},
         disable_aabs=True,
         **_TUNE_OPTIONS,
@@ -564,7 +615,7 @@ def _launch_narrow_router(x, weight, out, m, n, k, transposed):
     selection = _narrow_matrix_config(m, n, k, transposed)
     if selection is None:
         return False
-    config, tunable = selection
+    config, _ = selection
     bm, bn, bk, splits, group, warps, stages, instr, pack = config
     splits = _active_splits(k, bk, splits)
     x_ptr, w_ptr = x.data_ptr(), weight.data_ptr()
@@ -579,15 +630,25 @@ def _launch_narrow_router(x, weight, out, m, n, k, transposed):
     # Storage is contiguous, bounded and aligned. Passing the live addresses
     # avoids HCU tensor specialization on both launches.
     args = (x_ptr, w_ptr, partials.data_ptr(), m, n, k, input_type)
-    if (
-        tunable
-        and runtime.resolve_tuning_mode("router_gemm") is runtime.TuningMode.EXPANDED
-    ):
+    # Preserve the local Cost Model coverage for packed and narrow inputs.
+    tensors = dict(X=x, W=weight, P=partials)
+    if use_tuned_path(_NARROW_MATRIX_TUNER.fn, **tensors):
         # Preserve the split count selected for the end-to-end path. The
         # producer-only tuner does not measure the cost of a different reduce.
         grid = lambda a: (_ceil_div(m, a["BM"]) * _ceil_div(n, a["BN"]), splits)
-        _NARROW_MATRIX_TUNER[grid](
-            *args, SK=splits, GROUP=group, matrix_instr_nonkdim=instr, kpack=pack
+        launch_tuned_gemm(
+            _NARROW_MATRIX_TUNER,
+            grid,
+            tensors,
+            m,
+            n,
+            k,
+            input_type,
+            SK=splits,
+            GROUP=group,
+            TRANSPOSED_W=transposed,
+            matrix_instr_nonkdim=instr,
+            kpack=pack,
         )
     else:
         grid = (_ceil_div(m, bm) * _ceil_div(n, bn), splits)
@@ -606,7 +667,7 @@ def _launch_narrow_router(x, weight, out, m, n, k, transposed):
         )
     if splits > 1:
         _router_reduce[(_ceil_div(m * n, 256),)](
-            partials.data_ptr(), out.data_ptr(), m * n, splits
+            partials.data_ptr(), out.data_ptr(), m * n, splits, splits * m * n >= 2**31
         )
     return True
 
@@ -681,6 +742,7 @@ def _router_fast(x, weight):
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """FP16/BF16/FP32 router projection, with FP32 accumulation and output."""
+    logger.debug("GEMS_HYGON ROUTER_GEMM")
     if x.ndim != 2 or weight.ndim != 2:
         raise ValueError("router_gemm expects two rank-2 tensors")
     if x.shape[1] != weight.shape[1]:

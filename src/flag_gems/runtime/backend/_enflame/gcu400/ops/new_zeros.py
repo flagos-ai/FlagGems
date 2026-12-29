@@ -27,9 +27,31 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.new_zeros import _zero_bytes, _zero_strided
+from flag_gems.ops.clone import _is_fake_or_meta
+from flag_gems.ops.new_zeros import _zero_bytes
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _zero_strided(
+    p,
+    N,
+    NDIM: tl.constexpr,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Zero the ``N`` logical elements of an arbitrary strided view of ``p``."""
+    k = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = k < N
+    off = tl.zeros([BLOCK], tl.int64)
+    rem = k
+    for i in tl.static_range(NDIM):
+        s = SHAPE[i]
+        off += (rem % s) * STRIDES[i]
+        rem = rem // s
+    tl.store(p + off, tl.zeros([BLOCK], p.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -210,6 +232,8 @@ def _fill_any(t):
 
 
 def _zero_buffer(buf):
+    if _is_fake_or_meta(buf):
+        return
     if buf.layout == torch.sparse_csr or buf.layout == torch.sparse_csc:
         aux = (
             buf.crow_indices() if buf.layout == torch.sparse_csr else buf.ccol_indices()
@@ -221,10 +245,36 @@ def _zero_buffer(buf):
     _fill_any(buf)
 
 
+def _prepare_out(out, size):
+    if out.layout == torch.sparse_coo:
+        out.sparse_resize_(size, len(size), 0)
+        out.sparse_resize_and_clear_(size, len(size), 0)
+        return False
+    if out.layout in (torch.sparse_csr, torch.sparse_csc):
+        if out._nnz():
+            raise RuntimeError(
+                "torch.copy_: only sparse compressed tensors with the same "
+                "number of specified elements are supported."
+            )
+    elif out.layout != torch.strided:
+        raise RuntimeError(f"new_zeros.out does not support layout {out.layout}")
+    if tuple(out.shape) != size:
+        out.resize_(size)
+    return True
+
+
+def _new_zeros_out_impl(out, size, fill=_zero_buffer):
+    if _prepare_out(out, _as_size(size)):
+        fill(out)
+    return out
+
+
 def new_zeros(
     self, size, *, dtype=None, layout=None, device=None, pin_memory=None, out=None
 ):
-    logger.debug("GEMS_GCU400 NEW_ZEROS")
+    logger.debug("GEMS_ENFLAME_GCU400 NEW_ZEROS")
+    if out is not None:
+        return _new_zeros_out_impl(out, size)
     size_t = _as_size(size)
 
     if dtype is None:
@@ -239,13 +289,7 @@ def new_zeros(
         except Exception:  # noqa: BLE001 - sparse/meta sources have no pin state
             pin_memory = False
 
-    if out is None:
-        buf = _empty(size_t, dtype, layout, device, pin_memory)
-    else:
-        buf = out
-        if tuple(buf.shape) != size_t:
-            buf = buf.resize_(size_t)
-
+    buf = _empty(size_t, dtype, layout, device, pin_memory)
     _zero_buffer(buf)
     return buf
 
@@ -254,7 +298,7 @@ def new_zeros_out(
     self, size, *, dtype=None, layout=None, device=None, pin_memory=None, out=None
 ):
     """``aten::new_zeros.out``: zero the caller's buffer and return its alias."""
-    logger.debug("GEMS_GCU400 NEW_ZEROS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 NEW_ZEROS_OUT")
     return new_zeros(
         self,
         size,

@@ -350,24 +350,24 @@ def _fill_sparse_out(out, result):
 
 
 def _sparse_sum(self):
-    logger.debug("GEMS_ENFLAME _SPARSE_SUM")
+    logger.debug("GEMS_ENFLAME_GCU400 _SPARSE_SUM")
     _check_coo(self, "_sparse_sum")
     return _reduce_values(self.coalesce()._values(), None)
 
 
 def _sparse_sum_dtype(self, *, dtype):
-    logger.debug("GEMS_ENFLAME _SPARSE_SUM.DTYPE")
+    logger.debug("GEMS_ENFLAME_GCU400 _SPARSE_SUM.DTYPE")
     _check_coo(self, "_sparse_sum.dtype")
     return _reduce_values(self.coalesce()._values(), dtype)
 
 
 def _sparse_sum_dim(self, dim):
-    logger.debug("GEMS_ENFLAME _SPARSE_SUM.DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 _SPARSE_SUM.DIM")
     return _project(self, dim, None, "_sparse_sum.dim")
 
 
 def _sparse_sum_dim_dtype(self, dim, *, dtype):
-    logger.debug("GEMS_ENFLAME _SPARSE_SUM.DIM_DTYPE")
+    logger.debug("GEMS_ENFLAME_GCU400 _SPARSE_SUM.DIM_DTYPE")
     # A float64 request accumulates in float32 and widens the result.
     compute_dtype = torch.float32 if dtype == torch.float64 else dtype
     return _project(
@@ -376,7 +376,7 @@ def _sparse_sum_dim_dtype(self, dim, *, dtype):
 
 
 def _sparse_sum_dim_out(self, dim, *, out):
-    logger.debug("GEMS_ENFLAME _SPARSE_SUM.DIM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _SPARSE_SUM.DIM_OUT")
     result = _project(self, dim, None, "_sparse_sum.dim_out")
     if out.dtype != result.dtype:
         raise RuntimeError(

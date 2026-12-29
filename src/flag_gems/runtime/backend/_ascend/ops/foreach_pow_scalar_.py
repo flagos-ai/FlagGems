@@ -19,9 +19,13 @@ Each tensor in the input list is raised to the given scalar exponent IN PLACE
 (no output allocation, storage and data_ptr preserved, returns None).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_K = 16
 
@@ -252,6 +256,7 @@ def _strided_launch(t, exp, mode, upcast):
 
 
 def foreach_pow_scalar_(self, exponent):
+    logger.debug("GEMS_ASCEND FOREACH_POW_SCALAR_")
     ts = self
     if not ts:
         return None

@@ -67,45 +67,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          sparse-checkout: .github/backends.json
+          sparse-checkout: |
+            .github/backends.json
+            .github/actions/resolve-nvidia-a100
           sparse-checkout-cone-mode: false
       - id: resolve
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        env:
-          SHARD_INDEX: ${{ inputs.shard_index }}
-          RUN_ID: ${{ github.run_id }}
+        uses: ./.github/actions/resolve-nvidia-a100
         with:
-          script: |
-            const fs = require('fs');
-            const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
-            const b = backends.find(x => x.backend === 'nvidia-a100');
-            if (!b?.container) core.setFailed('nvidia-a100 container entry missing in .github/backends.json');
-            // GitHub cannot express "label A or label B" in runs-on, so pick one
-            // label here, in proportion to each label's runner count.
-            // Sharded runs (daily) spread their shards deterministically;
-            // unsharded runs (PR CI) are spread by run id.
-            const pool = b.container.runs_on_pool?.length
-              ? b.container.runs_on_pool
-              : [{ label: b.container.runs_on_default, runners: 1 }];
-            const shard = parseInt(process.env.SHARD_INDEX, 10);
-            let pick = 0;
-            if (Number.isNaN(shard)) {
-              const total = pool.reduce((n, p) => n + p.runners, 0);
-              let slot = Number(BigInt(process.env.RUN_ID) % BigInt(total));
-              while (slot >= pool[pick].runners) slot -= pool[pick++].runners;
-            } else {
-              const assigned = pool.map(() => 0);
-              for (let k = 0; k <= shard; k++) {
-                pick = 0;
-                pool.forEach((p, j) => {
-                  if ((assigned[j] + 1) / p.runners < (assigned[pick] + 1) / pool[pick].runners) pick = j;
-                });
-                assigned[pick]++;
-              }
-            }
-            core.setOutput('runs_on', pool[pick].label);
-            core.setOutput('container_image', b.container.image);
-            core.setOutput('container_options', b.container.options);
+          shard_index: ${{ inputs.shard_index }}
 
   test:
     needs: resolve

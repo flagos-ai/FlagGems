@@ -378,7 +378,7 @@ def apply_rotary_pos_emb(
     rotary_interleaved: bool = False,
     inplace: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME APPLY_ROTARY_POS_EMB")
+    logger.debug("GEMS_ENFLAME_GCU400 APPLY_ROTARY_POS_EMB")
     assert k.shape[-1] == q.shape[-1]
     assert cos.shape[-1] == sin.shape[-1]
     assert cos.shape[-1] * 2 == q.shape[-1]

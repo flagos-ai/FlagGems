@@ -68,13 +68,30 @@ _INT32_SAFE_LIMIT = 0x7FFFFFFF
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def lt_func(x, y):
-    return x.to(tl.float32) < y
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        return x.to(tl.float64) < y.to(tl.float64)
+    elif x.dtype.is_floating():
+        if y.dtype.is_floating():
+            return x.to(tl.float32) < y.to(tl.float32)
+        return x < y.to(x.dtype)
+    elif y.dtype.is_floating():
+        return x.to(y.dtype) < y
+    elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
+        return x.to(tl.uint64) < y.to(tl.uint64)
+    else:
+        return x.to(tl.int64) < y.to(tl.int64)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def lt_func_scalar(x, y):
-    return x.to(tl.float32) < y
+    if x.dtype.is_fp16() or x.dtype.is_bf16():
+        y = y.to(x.dtype)
+    if y.dtype.is_floating() or x.dtype.is_floating():
+        if x.dtype.is_fp64() or y.dtype.is_fp64():
+            return x.to(tl.float64) < y.to(tl.float64)
+        return x.to(tl.float32) < y.to(tl.float32)
+    return x.to(tl.int64) < y.to(tl.int64)
 
 
 @triton.jit(do_not_specialize=["N"])
@@ -160,7 +177,7 @@ def _lt_cmp_run(A, B, out):
 
 
 def lt(A, B):
-    logger.debug("GEMS_ENFLAME LT")
+    logger.debug("GEMS_ENFLAME_GCU400 LT")
     if (
         A.numel() >= _SMALL_N
         and A.device == B.device
@@ -173,11 +190,15 @@ def lt(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         if _lt_cmp_run(A, B, out):
             return out
+    if isinstance(B, torch.Tensor) and A.dtype != B.dtype:
+        from flag_gems.ops.lt import lt as _common_lt
+
+        return _common_lt(A, B)
     return lt_func(A, B)
 
 
 def lt_scalar(A, B):
-    logger.debug("GEMS_ENFLAME LT_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 LT_SCALAR")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n > 0:

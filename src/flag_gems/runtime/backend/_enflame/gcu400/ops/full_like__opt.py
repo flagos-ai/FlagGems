@@ -24,7 +24,7 @@ Safety boundaries (all delegate to production `full_like`, semantics unchanged):
 - non-GCU device or explicit device other than gcu;
 - dtype outside fp16/fp32/bf16 (int/bool/float64 etc.);
 - fill_value is a Tensor (0-d tensor takes codegen's tensor branch);
-- layout / pin_memory / memory_format is not None.
+- layout / pin_memory / memory_format is not None, or x is non-contiguous.
 Overflow checks for float16/fp32/bfloat16 are inlined with cached finfo, avoiding codegen's
 Python-layer overhead while preserving production check_dtype semantics.
 """
@@ -73,7 +73,7 @@ def full_like(
     pin_memory=None,
     memory_format=None,
 ):
-    logger.debug("GEMS_ENFLAME FULL_LIKE")
+    logger.debug("GEMS_ENFLAME_GCU400 FULL_LIKE")
     dt = x.dtype if dtype is None else dtype
     dev = x.device if device is None else torch.device(device)
     if (
@@ -83,6 +83,7 @@ def full_like(
         or layout is not None
         or pin_memory is not None
         or memory_format is not None
+        or not x.is_contiguous()
     ):
         return _public(
             x,

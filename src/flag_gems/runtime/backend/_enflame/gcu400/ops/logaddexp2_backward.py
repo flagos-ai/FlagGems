@@ -190,7 +190,7 @@ def logaddexp2_backward(grad_output, self, other):
         raise NotImplementedError(
             "FlagGems logaddexp2 backward does not support complex tensors"
         )
-    logger.debug("GEMS_ENFLAME LOGADDEXP2_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGADDEXP2_BACKWARD")
     if _can_use_backward_fast_path(grad_output, self, other):
         return _launch_backward_fast_path(grad_output, self, other, True, True)
     grad_self, grad_other = logaddexp2_backward_func(grad_output, self, other)

@@ -93,44 +93,49 @@ def _geqrf_transpose_kernel(
 
 @libentry()
 @triton.jit
-def _geqrf_panel_factor_kernel(
+def _geqrf_column_kernel(
     w_ptr,
     tau_ptr,
     m,
     k,
     j0,
-    jend,
+    c,
     sWb,
     BLOCK_M: tl.constexpr,
 ):
-    # Factor panel columns j0..jend-1 of the column-major buffer W in one
-    # program per batch element: column c first absorbs reflectors j0..c-1,
-    # then is factorized (dlarfg) and packed in place.
+    # Factor one column c of the column-major buffer W in one program per batch
+    # element: the column first absorbs the panel reflectors j0..c-1, then is
+    # factorized (dlarfg) and packed in place.
+    #
+    # One column per launch: the previous version looped over a whole panel in
+    # a single program, so column c loaded reflectors that the same program had
+    # just stored. On Hygon that store->load pattern inside one kernel produced
+    # fp32-scale errors in the fp64 path (reconstruction error up to 1.4 for a
+    # (300,100) matrix; the same source as a plain @triton.jit copy compiled
+    # correctly). Kernel launches order the writes instead, and the
+    # reconstruction is back to ~4e-13.
     b = tl.program_id(0)
     base = b * sWb
     rows = tl.arange(0, BLOCK_M)
     rmask = rows < m
-    for c in range(j0, jend):
-        col = tl.load(w_ptr + base + c * m + rows, mask=rmask, other=0.0)
-        for r in range(j0, c):
-            ref = tl.load(
-                w_ptr + base + r * m + rows, mask=(rows > r) & rmask, other=0.0
-            )
-            v = tl.where(rows == r, 1.0, ref)
-            tau_r = tl.load(tau_ptr + b * k + r)
-            dot = tl.sum(v * col)
-            col = col - tau_r * dot * v
-        alpha = tl.sum(tl.where(rows == c, col, 0.0))
-        x2 = tl.sum(tl.where(rows > c, col * col, 0.0))
-        normx = tl.sqrt(alpha * alpha + x2)
-        safe = x2 > 0.0
-        sgn = tl.where(alpha >= 0.0, 1.0, -1.0)
-        beta = tl.where(safe, -sgn * normx, alpha)
-        vb0 = tl.where(safe, alpha - beta, 1.0)
-        tau_c = tl.where(safe, (beta - alpha) / beta, 0.0)
-        out = tl.where(rows == c, beta, tl.where(rows > c, col / vb0, col))
-        tl.store(w_ptr + base + c * m + rows, out, mask=rmask)
-        tl.store(tau_ptr + b * k + c, tau_c)
+    col = tl.load(w_ptr + base + c * m + rows, mask=rmask, other=0.0)
+    for r in range(j0, c):
+        ref = tl.load(w_ptr + base + r * m + rows, mask=(rows > r) & rmask, other=0.0)
+        v = tl.where(rows == r, 1.0, ref)
+        tau_r = tl.load(tau_ptr + b * k + r)
+        dot = tl.sum(v * col)
+        col = col - tau_r * dot * v
+    alpha = tl.sum(tl.where(rows == c, col, 0.0))
+    x2 = tl.sum(tl.where(rows > c, col * col, 0.0))
+    normx = tl.sqrt(alpha * alpha + x2)
+    safe = x2 > 0.0
+    sgn = tl.where(alpha >= 0.0, 1.0, -1.0)
+    beta = tl.where(safe, -sgn * normx, alpha)
+    vb0 = tl.where(safe, alpha - beta, 1.0)
+    tau_c = tl.where(safe, (beta - alpha) / beta, 0.0)
+    out = tl.where(rows == c, beta, tl.where(rows > c, col / vb0, col))
+    tl.store(w_ptr + base + c * m + rows, out, mask=rmask)
+    tl.store(tau_ptr + b * k + c, tau_c)
 
 
 @libentry()
@@ -212,17 +217,8 @@ def _geqrf_small_kernel(
     tl.store(a_ptr + b * sAb + rows * sAm + cols * sAn, A2, mask=lmask)
 
 
-def geqrf(A):
-    """Packed Householder QR factorisation (LAPACK GEQRF).
-
-    Args:
-        A: (..., m, n) float32/float64 tensor.
-
-    Returns:
-        (a, tau): ``a`` is (..., m, n) with R in the upper triangle and the
-        Householder vectors packed below the diagonal of the first
-        k = min(m, n) columns; ``tau`` is (..., k).
-    """
+def _geqrf_forward(A):
+    """Packed Householder QR factorisation core (LAPACK GEQRF)."""
     logger.debug("GEMS GEQRF")
     if A.dim() < 2:
         raise RuntimeError("geqrf: input must have at least 2 dimensions")
@@ -232,6 +228,7 @@ def geqrf(A):
             f"got dtype={A.dtype}"
         )
 
+    A = _geqrf_contiguous(A)
     shape = A.shape
     m, n = shape[-2], shape[-1]
     k = m if m < n else n
@@ -240,7 +237,7 @@ def geqrf(A):
         B *= d
     tau = torch.empty((*shape[:-2], k), dtype=A.dtype, device=A.device)
     if B == 0 or k == 0:
-        return torch.empty_like(A), tau
+        return torch.empty_like(A), tau, None
     sAb = A.stride(-3) if A.dim() > 2 else m * n
     sAm = A.stride(-2)
     sAn = A.stride(-1)
@@ -254,7 +251,7 @@ def geqrf(A):
         _geqrf_small_kernel[(B,)](
             A, a, tau, m, n, k, sAb, sAm, sAn, BM, BN, num_warps=nw
         )
-        return a, tau
+        return a, tau, None
 
     # Large path: factorize in a column-major working buffer W so every
     # column access is contiguous; blocked panel factorization + panel
@@ -270,7 +267,10 @@ def geqrf(A):
     j = 0
     while j < k:
         jend = j + _PANEL_NB if j + _PANEL_NB < k else k
-        _geqrf_panel_factor_kernel[(B,)](w, tau, m, k, j, jend, sWb, BM, num_warps=nw)
+        for c in range(j, jend):
+            _geqrf_column_kernel[(B,)](
+                w, tau, m, k, j, c, sWb, BLOCK_M=BM, num_warps=nw
+            )
         if jend < n:
             ntrail = n - jend
             _geqrf_panel_apply_kernel[(B * ntrail,)](
@@ -280,5 +280,200 @@ def geqrf(A):
     if A.dim() == 2:
         a = w[0].transpose(-1, -2)
     else:
-        a = w.transpose(-1, -2)
+        a = w.reshape((*shape[:-2], n, m)).transpose(-1, -2)
+    return a, tau, A
+
+
+@libentry()
+@triton.jit
+def _geqrf_copy_kernel(
+    X,
+    Y,
+    NUMEL: tl.constexpr,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    rem = idx
+    offset = tl.full((BLOCK,), 0, tl.int64)
+    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+        offset += (rem % SHAPE[axis]) * STRIDES[axis]
+        rem = rem // SHAPE[axis]
+    tl.store(Y + idx, tl.load(X + offset, idx < NUMEL, other=0), idx < NUMEL)
+
+
+def _geqrf_contiguous(X):
+    if X.is_contiguous():
+        return X
+    Y = torch.empty(X.shape, dtype=X.dtype, device=X.device)
+    if X.numel():
+        _geqrf_copy_kernel[(triton.cdiv(X.numel(), 256),)](
+            X, Y, X.numel(), tuple(X.shape), tuple(X.stride()), 256
+        )
+    return Y
+
+
+@libentry()
+@triton.jit
+def _geqrf_reverse_columns(
+    W,
+    T,
+    G,
+    V,
+    S,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    J: tl.constexpr,
+    BM: tl.constexpr,
+):
+    b = tl.program_id(0)
+    c = J + 1 + tl.program_id(1)
+    r = tl.arange(0, BM)
+    mask = (r >= J) & (r < M)
+    packed = tl.load(W + b * M * N + r * N + J, r < M, other=0)
+    v = tl.where(r == J, 1.0, tl.where(r > J, packed, 0.0))
+    tau = tl.load(T + b * K + J)
+    y = tl.load(W + b * M * N + r * N + c, mask, other=0)
+    g = tl.load(G + b * M * N + r * N + c, mask, other=0)
+    # H is its own inverse: recover the input column without forward replay.
+    x = y - tau * v * tl.sum(v * y, 0)
+    s = tl.sum(v * x, 0)
+    vg = tl.sum(v * g, 0)
+    tl.store(V + b * M * N + r * N + c, -tau * (g * s + x * vg), mask)
+    tl.store(S + b * N + c, -vg * s)
+    tl.store(W + b * M * N + r * N + c, x, mask)
+    tl.store(G + b * M * N + r * N + c, g - tau * v * vg, mask)
+
+
+@libentry()
+@triton.jit
+def _geqrf_reduce_v(
+    V, GV, M: tl.constexpr, N: tl.constexpr, J: tl.constexpr, BN: tl.constexpr
+):
+    b = tl.program_id(0)
+    r = J + 1 + tl.program_id(1)
+    c = tl.arange(0, BN)
+    values = tl.load(V + b * M * N + r * N + c, (c > J) & (c < N), other=0)
+    tl.store(GV + b * M + r, tl.sum(values, 0))
+
+
+@libentry()
+@triton.jit
+def _geqrf_reverse_vector(
+    W,
+    T,
+    G,
+    GT,
+    GV,
+    S,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    J: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    b = tl.program_id(0)
+    r = tl.arange(0, BM)
+    c = tl.arange(0, BN)
+    tail = (r > J) & (r < M)
+    p = tl.load(W + b * M * N + r * N + J, r < M, other=0)
+    beta = tl.sum(tl.where(r == J, p, 0), 0)
+    tau = tl.load(T + b * K + J)
+    safe = tau != 0
+    denom = tl.where(safe, -beta * tau, 1.0)
+    alpha = beta * (1.0 - tau)
+    x = tl.where(r == J, alpha, tl.where(tail, p * denom, 0.0))
+    gp = tl.load(G + b * M * N + r * N + J, r < M, other=0)
+    gv = tl.load(GV + b * M + r, tail & (J + 1 < N), other=0)
+    dr = tl.where(tail, gp + gv, 0.0)
+    gd = tl.where(safe, -tl.sum(dr * p, 0) / denom, 0.0)
+    st = tl.load(S + b * N + c, (c > J) & (c < N), other=0)
+    gtau = tl.load(GT + b * K + J) + tl.sum(st, 0)
+    gb = tl.sum(tl.where(r == J, gp, 0), 0) - gd
+    beta_safe = tl.where(safe, beta, 1.0)
+    gb += tl.where(safe, gtau * alpha / (beta_safe * beta_safe), 0.0)
+    ga = gd - tl.where(safe, gtau / beta_safe, 0.0)
+    # d beta / d x = x / beta for the fixed-sign Householder branch.
+    gx = tl.where(tail, dr / denom + tl.where(safe, gb * x / beta_safe, 0.0), 0.0)
+    ga += tl.where(safe, gb * alpha / beta_safe, gb)
+    gx = tl.where(r == J, ga, gx)
+    tl.store(G + b * M * N + r * N + J, gx, (r >= J) & (r < M))
+    tl.store(W + b * M * N + r * N + J, x, (r >= J) & (r < M))
+
+
+def geqrf_backward(grad_a, grad_tau, a, tau):
+    """First-order real packed-QR adjoint, an extension absent from native ATen.
+
+    Invert one Householder step at a time in Triton and propagate its adjoint.
+    Workspace is O(batch*m*n); no Python tensor arithmetic or device-to-host
+    scalar decisions are used. The tau=0 branch follows the forward convention.
+    """
+    m, n = a.shape[-2:]
+    k = min(m, n)
+    batches = tau.numel() // k if k else 0
+    g = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    if not a.numel():
+        return g
+    # Private copies: reverse steps modify both the packed state and its adjoint.
+    w = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    _geqrf_copy_kernel[(triton.cdiv(a.numel(), 256),)](
+        a, w, a.numel(), tuple(a.shape), tuple(a.stride()), 256
+    )
+    if grad_a is None:
+        g = torch.zeros(a.shape, dtype=a.dtype, device=a.device)
+    else:
+        _geqrf_copy_kernel[(triton.cdiv(a.numel(), 256),)](
+            grad_a, g, a.numel(), tuple(grad_a.shape), tuple(grad_a.stride()), 256
+        )
+    gt = (
+        torch.zeros(tau.shape, dtype=tau.dtype, device=tau.device)
+        if grad_tau is None
+        else _geqrf_contiguous(grad_tau)
+    )
+    tau = _geqrf_contiguous(tau)
+    v = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    gv = torch.empty((batches, m), dtype=a.dtype, device=a.device)
+    s = torch.empty((batches, n), dtype=a.dtype, device=a.device)
+    bm, bn = triton.next_power_of_2(m), triton.next_power_of_2(n)
+    for j in range(k - 1, -1, -1):
+        if j + 1 < n:
+            _geqrf_reverse_columns[(batches, n - j - 1)](
+                w, tau, g, v, s, m, n, k, j, bm
+            )
+            if j + 1 < m:
+                _geqrf_reduce_v[(batches, m - j - 1)](v, gv, m, n, j, bn)
+        _geqrf_reverse_vector[(batches,)](w, tau, g, gt, gv, s, m, n, k, j, bm, bn)
+    return g
+
+
+class _Geqrf(torch.autograd.Function):
+    """First-order differentiable packed QR; native geqrf has no derivative."""
+
+    @staticmethod
+    def forward(ctx, A):
+        a, tau, _ = _geqrf_forward(A)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(a, tau)
+        return a, tau
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_a, grad_tau):
+        a, tau = ctx.saved_tensors
+        return geqrf_backward(grad_a, grad_tau, a, tau)
+
+
+def geqrf(A):
+    """Real packed Householder QR with a first-order autograd extension.
+
+    Native PyTorch geqrf does not implement a derivative. FlagGems differentiates
+    the packed reflector convention for float32/float64 away from branch changes.
+    """
+    logger.debug("GEMS GEQRF")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Geqrf.apply(A)
+    a, tau, _ = _geqrf_forward(A)
     return a, tau

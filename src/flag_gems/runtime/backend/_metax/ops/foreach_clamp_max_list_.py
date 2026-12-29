@@ -21,8 +21,12 @@ The call returns ``None`` and a length mismatch raises ``RuntimeError``
 before anything is written.
 """
 
+import logging
+
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _INT32_MAX = 2**31 - 1
 _MAX_SLOTS = 8
@@ -669,6 +673,7 @@ def _run_four(self, pairs):
 # Entry point
 # --------------------------------------------------------------------------- #
 def foreach_clamp_max_list_(self, other):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MAX_LIST_")
     count = len(self)
     if isinstance(other, (list, tuple)):
         if len(other) != count:

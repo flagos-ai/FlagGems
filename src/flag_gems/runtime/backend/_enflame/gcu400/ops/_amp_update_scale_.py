@@ -88,7 +88,7 @@ def _amp_update_scale_(
       ``growth_interval`` the tracker is reset to 0 and the scale is multiplied
       by ``scale_growth_factor`` if the result is finite.
     """
-    logger.debug("GEMS_ENFLAME _AMP_UPDATE_SCALE_")
+    logger.debug("GEMS_ENFLAME_GCU400 _AMP_UPDATE_SCALE_")
 
     if not self.is_floating_point():
         raise RuntimeError("current_scale must be a float tensor.")

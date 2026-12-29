@@ -37,6 +37,7 @@ def sym_size(A: torch.Tensor):
     Returns:
         list of integers representing the tensor shape
     """
+    logger.debug("GEMS_ENFLAME_GCU400 SYM_SIZE")
     return [*A.shape]
 
 

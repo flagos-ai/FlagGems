@@ -21,8 +21,11 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.normalization_helpers import rms_norm_parameters
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 from ..utils.config_utils import MAX_GRID_DIM
+from .resolve_neg import resolve_neg
 
 logger = logging.getLogger(__name__)
 
@@ -505,18 +508,26 @@ def rms_norm_grad_dw_kernel(
 class RmsNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, normalized_shape, weight, eps=1e-5):
-        logger.debug("GEMS_ENFLAME RMSNORM_FORWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 RMSNORM_FORWARD")
         dim = x.ndim - len(normalized_shape)
         M = math.prod(x.shape[:dim])
         N = math.prod(normalized_shape)
 
-        BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_BLOCK_SIZE)
-        single_block = triton.next_power_of_2(N) <= MAX_BLOCK_SIZE
         # Row-batch 2-D tile fast path: amortizes the per-row fixed cost of the per-row kernel.
         save_inv_rms = x.requires_grad or weight.requires_grad
-        x = x.contiguous()
-        weight = weight.contiguous()
+        x = resolve_neg(x).contiguous()
+        weight = resolve_neg(weight).contiguous()
         y = torch.empty_like(x)
+        if M == 0 or N == 0:
+            inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+            if N == 0:
+                fill_scalar_(inv_rms, float("nan"))
+            ctx.save_for_backward(x, inv_rms, weight)
+            ctx.normalized_shape = normalized_shape
+            ctx.eps = eps
+            return y
+        BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_BLOCK_SIZE)
+        single_block = triton.next_power_of_2(N) <= MAX_BLOCK_SIZE
         inv_rms = (
             torch.empty((M,), device=x.device, dtype=torch.float32)
             if save_inv_rms
@@ -612,7 +623,7 @@ class RmsNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        logger.debug("GEMS_ENFLAME RMSNORM_BACKWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 RMSNORM_BACKWARD")
         x, inv_rms, weight = ctx.saved_tensors
         normalized_shape = ctx.normalized_shape
         eps = ctx.eps
@@ -622,9 +633,12 @@ class RmsNorm(torch.autograd.Function):
         N = math.prod(normalized_shape)
 
         BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_BLOCK_SIZE)
-        x = x.contiguous()
-        weight = weight.contiguous()
+        x = resolve_neg(x).contiguous()
+        dy = resolve_neg(dy).contiguous()
+        weight = resolve_neg(weight).contiguous()
         dx = torch.empty_like(x)
+        if M == 0 or N == 0:
+            return dx, None, fill_scalar_(torch.empty_like(weight), 0), None
 
         grid_m = M
         BLOCK_SIZE_M = 1
@@ -668,6 +682,9 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
-    logger.debug("GEMS_ENFLAME RMS_NORM")
+def rms_norm(x, normalized_shape, weight=None, eps=None):
+    logger.debug("GEMS_ENFLAME_GCU400 RMS_NORM")
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     return RmsNorm.apply(x, normalized_shape, weight, eps)
