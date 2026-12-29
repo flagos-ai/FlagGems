@@ -379,7 +379,7 @@ def _foreach_mul_Tensor(self, other):
     logger.debug("GEMS_MTHREADS _FOREACH_MUL_TENSOR")
     _seq = self if isinstance(self, (list, tuple)) else [self]
     if any(not isinstance(t, torch.Tensor) or t.device.type != "musa" for t in _seq):
-        return default__foreach_mul_Tensor(self)
+        return default__foreach_mul_Tensor(self, other)
     tensors = self
     if isinstance(other, torch.Tensor):
         if other.dim() == 0:

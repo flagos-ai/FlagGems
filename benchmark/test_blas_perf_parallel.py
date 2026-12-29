@@ -47,11 +47,11 @@ from .consts import (
     model_shapes,
 )
 from .gemm_shapes import blas_cases, gemm_layouts, input_metadata
-from .test_baddbmm import baddbmm_input_fn
-from .test_mm_w8a8_fp8 import (
+from .mm_w8a8_fp8_utils import (
     prepare_cuda_scaled_mm_inputs,
     record_cuda_scaled_mm_geometry,
 )
+from .test_baddbmm import baddbmm_input_fn
 from .test_mv import mv_input_fn
 
 try:
@@ -556,7 +556,9 @@ class ParallelBenchmarkMixin:
         args, kwargs = self.unpack_to_args_kwargs(input_item)
         metric.shape_detail = self.record_shapes(*args, **kwargs)
         metric.case_metadata = input_metadata(self.op_name, args)
-        if "latency_base" in self.to_bench_metrics:
+        if "latency_base" in self.to_bench_metrics and not (
+            flag_gems.vendor_name == "enflame" and Config.skip_native
+        ):
             metric.latency_base = self.get_latency(self.torch_op, *args, **kwargs)
         if "latency" in self.to_bench_metrics:
             if self.gems_op:
@@ -571,7 +573,10 @@ class ParallelBenchmarkMixin:
                 with dispatch:
                     metric.latency = self.get_latency(self.torch_op, *args, **kwargs)
         if "speedup" in self.to_bench_metrics:
-            metric.speedup = metric.latency_base / metric.latency
+            if flag_gems.vendor_name == "enflame" and Config.skip_native:
+                metric.speedup = None
+            else:
+                metric.speedup = metric.latency_base / metric.latency
         if "gbps" in self.to_bench_metrics:
             metric.gbps_base = self.get_gbps(args, latency=metric.latency_base)
             metric.gbps = self.get_gbps(args, latency=metric.latency)
@@ -942,6 +947,8 @@ class ParallelBenchmarkMixin:
         return [metric for _, _, metric in merged_metrics]
 
     def run(self):
+        if getattr(Config, "kernel_check", False):
+            return super().run()
         if Config.query:
             self.init_default_config()
             attri = OperationAttribute(

@@ -83,25 +83,93 @@ def test_feature_alpha_dropout_identity(p, train, dtype):
 
 
 @pytest.mark.feature_alpha_dropout
-def test_feature_alpha_dropout_p_one_special_values():
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_feature_alpha_dropout_p_one_special_values(dtype):
     input = torch.tensor(
         [[[float("nan"), float("inf"), -float("inf"), -0.0, 1.0, -1.0]]],
+        dtype=dtype,
         device=flag_gems.device,
     )
+    output = flag_gems.feature_alpha_dropout(input, 1.0, True)
+    _assert_p_one_result(output, input)
+
+
+def _assert_p_one_result(output, input):
     reference = torch.ops.aten.feature_alpha_dropout(
         utils.to_reference(input), 1.0, True
     )
-    output = flag_gems.feature_alpha_dropout(input, 1.0, True)
-
     utils.gems_assert_equal(output, reference, equal_nan=True)
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU ATen can turn -0.0 into +0.0 before the result reaches CPU.
+        reference = torch.ops.aten.feature_alpha_dropout(input.cpu(), 1.0, True)
     # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
     # sign is not part of the operator contract, but signed zero still is.
-    output_not_nan = ~torch.isnan(output)
-    reference_not_nan = ~torch.isnan(reference)
+    # Compare the sign bits on CPU: Ascend's torch.signbit reports negative
+    # zero as sign-bit False (measured: signbit(-0.0) == False on NPU), which
+    # would make the signed-zero check vacuous / platform-dependent.
+    output_cpu = output.cpu()
+    reference_cpu = reference.cpu()
+    output_not_nan = ~torch.isnan(output_cpu)
+    reference_not_nan = ~torch.isnan(reference_cpu)
     utils.gems_assert_equal(
-        torch.signbit(output)[output_not_nan],
-        torch.signbit(reference)[reference_not_nan],
+        torch.signbit(output_cpu)[output_not_nan],
+        torch.signbit(reference_cpu)[reference_not_nan],
     )
+
+
+_P_ONE_STRIDED_VIEWS = ("slice-step", "expand", "transpose", "permute-5d")
+
+
+def _p_one_strided_input(view, dtype):
+    """Non-contiguous ``p == 1.0`` input covering both output layouts.
+
+    ``slice-step``/``expand`` are not dense, so ``empty_like`` returns a
+    *contiguous* output whose strides differ from the input's; ``transpose``/
+    ``permute-5d`` are dense views, so the output keeps the input strides.
+    Both cases must be addressed through the input strides instead of being
+    materialised, and the special values exercise the signed-zero contract.
+    """
+    if view == "permute-5d":
+        base = torch.randn((2, 4, 4, 4, 4), dtype=dtype, device=flag_gems.device)
+    else:
+        base = torch.randn((4, 8, 8, 8), dtype=dtype, device=flag_gems.device)
+    flat = base.view(-1)
+    flat[0] = -0.0
+    flat[1] = 0.0
+    flat[2] = float("inf")
+    flat[3] = -float("inf")
+    flat[4] = float("nan")
+
+    if view == "slice-step":
+        return base[:, ::2]
+    if view == "expand":
+        return base[:1].expand(4, 8, 8, 8)
+    if view == "transpose":
+        return base.transpose(1, 2)
+    return base.permute(4, 2, 0, 3, 1)
+
+
+@pytest.mark.feature_alpha_dropout
+@pytest.mark.parametrize("view", _P_ONE_STRIDED_VIEWS)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_feature_alpha_dropout_p_one_strided(view, dtype):
+    input = _p_one_strided_input(view, dtype)
+    assert not input.is_contiguous()
+
+    output = flag_gems.feature_alpha_dropout(input, 1.0, True)
+
+    assert output.shape == input.shape
+    assert output.dtype == input.dtype
+    assert output.stride() == torch.empty_like(input).stride()
+    if view in ("slice-step", "expand"):
+        # ``empty_like`` of a non-dense view is contiguous, so in/out strides
+        # differ here (the OUT_STRIDES != IN_STRIDES case).
+        assert output.stride() != input.stride()
+    else:
+        # Dense view: the output keeps the input strides (IN_STRIDES ==
+        # OUT_STRIDES).
+        assert output.stride() == input.stride()
+    _assert_p_one_result(output, input)
 
 
 @pytest.mark.feature_alpha_dropout

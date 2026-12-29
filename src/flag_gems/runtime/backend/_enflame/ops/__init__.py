@@ -12,6 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .nll_loss_nd import nll_loss_nd_forward
+from .nll_loss_nd import nll_loss_nd_backward, nll_loss_nd_forward
 
-__all__ = ["nll_loss_nd_forward"]
+__all__ = ["nll_loss_nd_backward", "nll_loss_nd_forward"]

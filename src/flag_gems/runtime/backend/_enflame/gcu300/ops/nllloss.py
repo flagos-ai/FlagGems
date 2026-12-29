@@ -84,7 +84,7 @@ def nll_loss_backward_kernel(
     mask_n = offsets_n < N
 
     tgt = tl.load(tgt_ptr + offsets_n, mask=mask_n, other=0)
-    ignore_mask = (not (tgt == ignore_index)) & mask_n
+    ignore_mask = mask_n & (tgt != ignore_index) & (tgt >= 0) & (tgt < C)
 
     if wgt_ptr is None:
         wgt_tgt = ignore_mask.to(tl.float32)
@@ -103,7 +103,7 @@ def nll_loss_backward_kernel(
 
     inp_grad = tl.where(ignore_mask, -1 * out_grad * wgt_tgt / total_w, 0)
     inp_grad_ptrs = inp_grad_ptr + offsets_n * C + tgt
-    tl.store(inp_grad_ptrs, inp_grad, mask=mask_n)
+    tl.store(inp_grad_ptrs, inp_grad, mask=ignore_mask)
 
 
 @libentry()
@@ -175,7 +175,7 @@ def nll_loss2d_backward_kernel(
 
     tgt_ptrs = tgt_ptr + offset_n * D + offset_d
     tgt = tl.load(tgt_ptrs, mask=mask_block, other=0)
-    ignore_mask = (not (tgt == ignore_index)) & mask_block
+    ignore_mask = mask_block & (tgt != ignore_index) & (tgt >= 0) & (tgt < C)
 
     if wgt_ptr is None:
         wgt_tgt = ignore_mask.to(tl.float32)
@@ -194,7 +194,7 @@ def nll_loss2d_backward_kernel(
         total_w = 1
     inp_grad = tl.where(ignore_mask, -1 * out_grad * wgt_tgt / total_w, 0)
     inp_grad_ptrs = inp_grad_ptr + offset_n * C * D + tgt * D + offset_d
-    tl.store(inp_grad_ptrs, inp_grad, mask=mask_block)
+    tl.store(inp_grad_ptrs, inp_grad, mask=ignore_mask)
 
 
 @libentry()

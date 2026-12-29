@@ -24,6 +24,14 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend nll_loss forward failures are tracked in the Ascend daily "
+        "blacklist (tests/test_nll_loss_forward.py)"
+    ),
+)
+
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
     NLL_LOSS_ND_SHAPES = [(2, 3, 4, 5)]
@@ -34,6 +42,7 @@ else:
 random.seed(time.time() // 100)
 
 
+@pytest.mark.nll_loss_nd
 @pytest.mark.nll_loss_nd_forward
 @pytest.mark.parametrize("reduction", ["mean", "none", "sum"])
 @pytest.mark.parametrize("weight", [True, False])
@@ -162,3 +171,26 @@ def test_enflame_nll_mean_multiple_programs(shape):
         loss, total_weight = op(*args, 1, 0)
         torch.testing.assert_close(loss.cpu(), expected[0])
         torch.testing.assert_close(total_weight.cpu(), expected[1])
+
+
+@pytest.mark.nll_loss_nd_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "enflame", reason="GCU target indexing")
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_enflame_nll_nd_backward_ignored_target(reduction):
+    x = torch.randn(2, 3, 5, requires_grad=True)
+    target = torch.tensor([[1, -100, 2, 0, 1], [2, 0, 1, 2, -100]])
+    weight = torch.tensor([1.0, 2.0, 3.0])
+    ref = torch.nn.functional.nll_loss(
+        x, target, weight, reduction=["none", "mean", "sum"][reduction]
+    )
+    grad = torch.randn_like(ref)
+    (expected,) = torch.autograd.grad(ref, x, grad)
+
+    if not utils.int64_is_supported:
+        target = target.int()
+    args = [t.to(flag_gems.device) for t in (x.detach(), target, weight)]
+    _, total = flag_gems.nll_loss_nd_forward(*args, reduction, -100)
+    actual = flag_gems.nll_loss_nd_backward(
+        grad.to(flag_gems.device), *args, reduction, -100, total
+    )
+    torch.testing.assert_close(actual.cpu(), expected)

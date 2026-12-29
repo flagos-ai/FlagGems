@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sort import index_autograd
+
 from .topk import _get_finfo_val, _get_iinfo_val, argsort
 
 logger = logging.getLogger(__name__)
@@ -60,6 +62,12 @@ def sort_kernel(
 
 def sort(inp, dim=-1, descending=False):
     logger.debug("GEMS_ARM SORT")
+    return index_autograd(
+        "sort", _sort_forward_impl, [inp], {"dim": dim, "descending": descending}
+    )
+
+
+def _sort_forward_impl(inp, dim=-1, descending=False):
     sort_elem_cnt = inp.shape[dim]
     if sort_elem_cnt == 1:
         return inp, torch.zeros_like(inp, dtype=torch.int64)
