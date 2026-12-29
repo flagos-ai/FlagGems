@@ -166,43 +166,45 @@ if _HAS_WS:
     def _bmm_ws_produce(
         writer,
         finish,
-        A,
-        B,
+        A0,
+        A1,
+        B0,
+        B1,
         M: tl.constexpr,
         N: tl.constexpr,
         K: tl.constexpr,
-        BM: tl.constexpr,
-        BN: tl.constexpr,
+        BM0: tl.constexpr,
+        BM1: tl.constexpr,
+        BN0: tl.constexpr,
+        BN1: tl.constexpr,
         BK: tl.constexpr,
         NC: tl.constexpr,
+        SPLIT_M: tl.constexpr,
         GM: tl.constexpr,
         STAGES: tl.constexpr,
         UNROLL: tl.constexpr,
         PERSIST_A: tl.constexpr,
         PERSIST_B: tl.constexpr,
     ):
+        TM: tl.constexpr = (BM0 + BM1) if (NC == 2 and SPLIT_M) else BM0
+        TN: tl.constexpr = (BN0 + BN1) if (NC == 2 and not SPLIT_M) else BN0
         steps: tl.constexpr = tl.cdiv(K, BK)
-        batch, pm, pn = _batched_tile_index(tl.program_id(0), M, N, BM, BN * NC, GM)
+        batch, pm, pn = _batched_tile_index(tl.program_id(0), M, N, TM, TN, GM)
+        m0 = (batch * M + pm * TM).to(tl.int32)
+        n0 = (batch * N + pn * TN).to(tl.int32)
+        if NC == 2 and SPLIT_M:
+            m1 = tl.minimum(m0 + BM0, batch * M + M - 1).to(tl.int32)
+        if NC == 2 and not SPLIT_M:
+            n1 = tl.minimum(n0 + BN0, batch * N + N - 1).to(tl.int32)
         for block in tl.range(0, steps, num_stages=1, loop_unroll_factor=UNROLL):
             slot = writer.acquire(block)
-            _copy_fp8_tile(
-                A, slot.a, (BM, BK), (batch * M + pm * BM, block * BK), PERSIST_A
-            )
-            _copy_fp8_tile(
-                B,
-                slot.b0,
-                (BN, BK),
-                (batch * N + pn * BN * NC, block * BK),
-                PERSIST_B,
-            )
+            _copy_fp8_tile(A0, slot.a0, (BM0, BK), (m0, block * BK), PERSIST_A)
+            _copy_fp8_tile(B0, slot.b0, (BN0, BK), (n0, block * BK), PERSIST_B)
             if NC == 2:
-                _copy_fp8_tile(
-                    B,
-                    slot.b1,
-                    (BN, BK),
-                    (batch * N + pn * BN * NC + BN, block * BK),
-                    PERSIST_B,
-                )
+                if SPLIT_M:
+                    _copy_fp8_tile(A1, slot.t, (BM1, BK), (m1, block * BK), PERSIST_A)
+                else:
+                    _copy_fp8_tile(B1, slot.t, (BN1, BK), (n1, block * BK), PERSIST_B)
             writer.commit(block)
         # Keep producer-owned pipeline resources live through the final consumer release.
         writer.acquire(steps + STAGES - 1)
@@ -224,29 +226,51 @@ if _HAS_WS:
         SAR: tl.constexpr,
         SBB: tl.constexpr,
         SBC: tl.constexpr,
-        BM: tl.constexpr,
-        BN: tl.constexpr,
+        BM0: tl.constexpr,
+        BM1: tl.constexpr,
+        BN0: tl.constexpr,
+        BN1: tl.constexpr,
         BK: tl.constexpr,
         NC: tl.constexpr,
+        SPLIT_M: tl.constexpr,
         GM: tl.constexpr,
         UNROLL: tl.constexpr,
         ROLE: tl.constexpr,
         TRANSPOSED: tl.constexpr,
         WIDE_OUT: tl.constexpr,
+        EVICT_C: tl.constexpr,
     ):
+        TM: tl.constexpr = (BM0 + BM1) if (NC == 2 and SPLIT_M) else BM0
+        TN: tl.constexpr = (BN0 + BN1) if (NC == 2 and not SPLIT_M) else BN0
+        CM: tl.constexpr = (BM0 if ROLE == 0 else BM1) if (NC == 2 and SPLIT_M) else BM0
+        CN: tl.constexpr = (
+            (BN0 if ROLE == 0 else BN1) if (NC == 2 and not SPLIT_M) else BN0
+        )
+        OFF_M: tl.constexpr = (0 if ROLE == 0 else BM0) if (NC == 2 and SPLIT_M) else 0
+        OFF_N: tl.constexpr = (
+            (0 if ROLE == 0 else BN0) if (NC == 2 and not SPLIT_M) else 0
+        )
         steps: tl.constexpr = tl.cdiv(K, BK)
-        batch, pm, pn = _batched_tile_index(tl.program_id(0), M, N, BM, BN * NC, GM)
-        acc = tl.zeros((BM, BN), tl.float32)
+        batch, pm, pn = _batched_tile_index(tl.program_id(0), M, N, TM, TN, GM)
+        acc = tl.zeros((CM, CN), tl.float32)
         for block in tl.range(0, steps, num_stages=1, loop_unroll_factor=UNROLL):
             ready = reader.wait(block)
-            bb = ready.slot.b0 if ROLE == 0 else ready.slot.b1
-            acc = tle.gpu.wgmma(ready.slot.a, bb, acc, trans_b=True)
+            if NC == 2 and SPLIT_M:
+                aa = ready.slot.a0 if ROLE == 0 else ready.slot.t
+                bb = ready.slot.b0
+            elif NC == 2:
+                aa = ready.slot.a0
+                bb = ready.slot.b0 if ROLE == 0 else ready.slot.t
+            else:
+                aa = ready.slot.a0
+                bb = ready.slot.b0
+            acc = tle.gpu.wgmma(aa, bb, acc, trans_b=True)
             acc = tle.gpu.wgmma_wait(0, acc)
             tle.gpu.barrier_arrive(reader_sync, phaseIdx=block & 1)
             tle.gpu.barrier_wait(reader_sync, phaseIdx=block & 1)
             reader.release(block)
-        rm = pm * BM + tl.arange(0, BM)
-        rn = pn * BN * NC + ROLE * BN + tl.arange(0, BN)
+        rm = pm * TM + OFF_M + tl.arange(0, CM)
+        rn = pn * TN + OFF_N + tl.arange(0, CN)
         if WIDE_OUT:
             b64 = batch.to(tl.int64)
             sa = tl.load(SA + b64 * SAB + rm.to(tl.int64) * SAR, rm < M, 0.0)
@@ -264,18 +288,27 @@ if _HAS_WS:
                 dst = C + batch * M * N + rn[None, :] * M + rm[:, None]
             else:
                 dst = C + batch * M * N + rm[:, None] * N + rn[None, :]
-        if M % BM == 0 and N % (BN * NC) == 0:
-            tl.store(dst, val)
+        if M % TM == 0 and N % TN == 0:
+            if EVICT_C:
+                tl.store(dst, val, eviction_policy="evict_first")
+            else:
+                tl.store(dst, val)
         else:
-            tl.store(dst, val, (rm[:, None] < M) & (rn[None, :] < N))
+            mask = (rm[:, None] < M) & (rn[None, :] < N)
+            if EVICT_C:
+                tl.store(dst, val, mask, eviction_policy="evict_first")
+            else:
+                tl.store(dst, val, mask)
         tle.gpu.barrier_arrive(finish, phaseIdx=0)
         tle.gpu.barrier_wait(finish, phaseIdx=0)
 
     @libentry()
     @triton.jit
     def _bmm_ws_kernel(
-        A,
-        B,
+        A0,
+        A1,
+        B0,
+        B1,
         C,
         SA,
         SB,
@@ -286,11 +319,15 @@ if _HAS_WS:
         SAR: tl.constexpr,
         SBB: tl.constexpr,
         SBC: tl.constexpr,
-        BM: tl.constexpr,
-        BN: tl.constexpr,
+        BM0: tl.constexpr,
+        BM1: tl.constexpr,
+        BN0: tl.constexpr,
+        BN1: tl.constexpr,
         BK: tl.constexpr,
         NC: tl.constexpr,
-        CW: tl.constexpr,
+        SPLIT_M: tl.constexpr,
+        CW0: tl.constexpr,
+        CW1: tl.constexpr,
         PW: tl.constexpr,
         STAGES: tl.constexpr,
         GM: tl.constexpr,
@@ -299,47 +336,52 @@ if _HAS_WS:
         PERSIST_B: tl.constexpr,
         TRANSPOSED: tl.constexpr,
         WIDE_OUT: tl.constexpr,
+        EVICT_C: tl.constexpr,
     ):
-        aa = tle.gpu.alloc(
-            (STAGES, BM, BK), A.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
+        a0 = tle.gpu.alloc(
+            (STAGES, BM0, BK), A0.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
         )
         b0 = tle.gpu.alloc(
-            (STAGES, BN, BK), B.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
+            (STAGES, BN0, BK), B0.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
         )
         if NC == 2:
-            b1 = tle.gpu.alloc(
-                (STAGES, BN, BK), B.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
-            )
+            if SPLIT_M:
+                t = tle.gpu.alloc(
+                    (STAGES, BM1, BK),
+                    A1.dtype,
+                    scope=tle.gpu.smem,
+                    nv_mma_shared_layout=True,
+                )
+            else:
+                t = tle.gpu.alloc(
+                    (STAGES, BN1, BK),
+                    B1.dtype,
+                    scope=tle.gpu.smem,
+                    nv_mma_shared_layout=True,
+                )
             pipe = tle.pipe(
                 capacity=STAGES,
                 scope="cta",
                 name="ab",
                 readers=("r0", "r1"),
-                a=aa,
+                a0=a0,
                 b0=b0,
-                b1=b1,
+                t=t,
             )
-        else:
-            pipe = tle.pipe(
-                capacity=STAGES,
-                scope="cta",
-                name="ab",
-                readers=("r0",),
-                a=aa,
-                b0=b0,
+            finish = tle.gpu.alloc_barriers(
+                1, arrive_count=CW0 + CW1 + PW, init=tle.gpu.PENDING
             )
-        finish = tle.gpu.alloc_barriers(
-            1, arrive_count=NC * CW + PW, init=tle.gpu.PENDING
-        )
-        reader_sync = tle.gpu.alloc_barriers(NC, arrive_count=CW, init=tle.gpu.PENDING)
-        if NC == 1:
+            r0_sync = tle.gpu.alloc_barriers(1, arrive_count=CW0, init=tle.gpu.PENDING)
+            r1_sync = tle.gpu.alloc_barriers(1, arrive_count=CW1, init=tle.gpu.PENDING)
+            f0: tl.constexpr = ("a0", "b0")
+            f1: tl.constexpr = ("t", "b0") if SPLIT_M else ("a0", "t")
             tle.gpu.warp_specialize(
                 [
                     (
                         _bmm_ws_consume,
                         (
-                            pipe.reader("r0", fields=("a", "b0")),
-                            reader_sync[0],
+                            pipe.reader("r0", fields=f0),
+                            r0_sync[0],
                             finish[0],
                             C,
                             SA,
@@ -351,15 +393,50 @@ if _HAS_WS:
                             SAR,
                             SBB,
                             SBC,
-                            BM,
-                            BN,
+                            BM0,
+                            BM1,
+                            BN0,
+                            BN1,
                             BK,
                             NC,
+                            SPLIT_M,
                             GM,
                             UNROLL,
                             0,
                             TRANSPOSED,
                             WIDE_OUT,
+                            EVICT_C,
+                        ),
+                    ),
+                    (
+                        _bmm_ws_consume,
+                        (
+                            pipe.reader("r1", fields=f1),
+                            r1_sync[0],
+                            finish[0],
+                            C,
+                            SA,
+                            SB,
+                            M,
+                            N,
+                            K,
+                            SAB,
+                            SAR,
+                            SBB,
+                            SBC,
+                            BM0,
+                            BM1,
+                            BN0,
+                            BN1,
+                            BK,
+                            NC,
+                            SPLIT_M,
+                            GM,
+                            UNROLL,
+                            1,
+                            TRANSPOSED,
+                            WIDE_OUT,
+                            EVICT_C,
                         ),
                     ),
                     (
@@ -367,15 +444,96 @@ if _HAS_WS:
                         (
                             pipe.writer(),
                             finish[0],
-                            A,
-                            B,
+                            A0,
+                            A1,
+                            B0,
+                            B1,
                             M,
                             N,
                             K,
-                            BM,
-                            BN,
+                            BM0,
+                            BM1,
+                            BN0,
+                            BN1,
                             BK,
                             NC,
+                            SPLIT_M,
+                            GM,
+                            STAGES,
+                            UNROLL,
+                            PERSIST_A,
+                            PERSIST_B,
+                        ),
+                    ),
+                ],
+                worker_num_warps=[CW1, PW],
+                worker_num_regs=[128, 24],
+            )
+        else:
+            pipe = tle.pipe(
+                capacity=STAGES,
+                scope="cta",
+                name="ab",
+                readers=("r0",),
+                a0=a0,
+                b0=b0,
+            )
+            finish = tle.gpu.alloc_barriers(
+                1, arrive_count=CW0 + PW, init=tle.gpu.PENDING
+            )
+            r0_sync = tle.gpu.alloc_barriers(1, arrive_count=CW0, init=tle.gpu.PENDING)
+            tle.gpu.warp_specialize(
+                [
+                    (
+                        _bmm_ws_consume,
+                        (
+                            pipe.reader("r0", fields=("a0", "b0")),
+                            r0_sync[0],
+                            finish[0],
+                            C,
+                            SA,
+                            SB,
+                            M,
+                            N,
+                            K,
+                            SAB,
+                            SAR,
+                            SBB,
+                            SBC,
+                            BM0,
+                            BM1,
+                            BN0,
+                            BN1,
+                            BK,
+                            NC,
+                            SPLIT_M,
+                            GM,
+                            UNROLL,
+                            0,
+                            TRANSPOSED,
+                            WIDE_OUT,
+                            EVICT_C,
+                        ),
+                    ),
+                    (
+                        _bmm_ws_produce,
+                        (
+                            pipe.writer(),
+                            finish[0],
+                            A0,
+                            A1,
+                            B0,
+                            B1,
+                            M,
+                            N,
+                            K,
+                            BM0,
+                            BM1,
+                            BN0,
+                            BN1,
+                            BK,
+                            NC,
+                            SPLIT_M,
                             GM,
                             STAGES,
                             UNROLL,
@@ -386,88 +544,6 @@ if _HAS_WS:
                 ],
                 worker_num_warps=[PW],
                 worker_num_regs=[24],
-            )
-        else:
-            tle.gpu.warp_specialize(
-                [
-                    (
-                        _bmm_ws_consume,
-                        (
-                            pipe.reader("r0", fields=("a", "b0")),
-                            reader_sync[0],
-                            finish[0],
-                            C,
-                            SA,
-                            SB,
-                            M,
-                            N,
-                            K,
-                            SAB,
-                            SAR,
-                            SBB,
-                            SBC,
-                            BM,
-                            BN,
-                            BK,
-                            NC,
-                            GM,
-                            UNROLL,
-                            0,
-                            TRANSPOSED,
-                            WIDE_OUT,
-                        ),
-                    ),
-                    (
-                        _bmm_ws_consume,
-                        (
-                            pipe.reader("r1", fields=("a", "b1")),
-                            reader_sync[1],
-                            finish[0],
-                            C,
-                            SA,
-                            SB,
-                            M,
-                            N,
-                            K,
-                            SAB,
-                            SAR,
-                            SBB,
-                            SBC,
-                            BM,
-                            BN,
-                            BK,
-                            NC,
-                            GM,
-                            UNROLL,
-                            1,
-                            TRANSPOSED,
-                            WIDE_OUT,
-                        ),
-                    ),
-                    (
-                        _bmm_ws_produce,
-                        (
-                            pipe.writer(),
-                            finish[0],
-                            A,
-                            B,
-                            M,
-                            N,
-                            K,
-                            BM,
-                            BN,
-                            BK,
-                            NC,
-                            GM,
-                            STAGES,
-                            UNROLL,
-                            PERSIST_A,
-                            PERSIST_B,
-                        ),
-                    ),
-                ],
-                worker_num_warps=[CW, PW],
-                worker_num_regs=[128, 24],
             )
 
     @libentry()
@@ -769,7 +845,7 @@ def _supports_packed_tme(a, b, out):
 def _select_ws_config(batch, m, n, k, num_sms, has_multicast):
     """Select a pure-TLE WS SQMMA tile from (B, M, N, K, num_sms) with no shape table.
 
-    Returns (bm, bn, bk, nc, cw, stages, gm, unroll, transposed) or None.
+    Returns (bm0, bm1, bn0, bn1, bk, nc, split_m, cw0, cw1, stages, gm, unroll, transposed) or None.
     """
     if k < 256 or n < 64:
         return None
@@ -779,9 +855,9 @@ def _select_ws_config(batch, m, n, k, num_sms, has_multicast):
         steps = triton.cdiv(k, bk)
         stages = min(3, max(2, steps)) if steps > 1 else 1
         if m <= 16:
-            return (32, 32, bk, 1, 4, stages, 1, 1, True)
+            return (32, 32, 32, 32, bk, 1, False, 4, 4, stages, 1, 1, True)
         if m <= 32:
-            return (32, 32, bk, 1, 4, stages, 1, 1, False)
+            return (32, 32, 32, 32, bk, 1, False, 4, 4, stages, 1, 1, False)
         if m <= 64:
             trans = n >= 2 * m
             em, en = (n, m) if trans else (m, n)
@@ -793,8 +869,8 @@ def _select_ws_config(batch, m, n, k, num_sms, has_multicast):
             # Avoid the MP31 64x64x128 3-stage repeated-launch barrier fault.
             if bm == 64 and bk == 128 and stages == 3:
                 stages = 2
-            return (bm, 32, bk, 1, 4, stages, 1, 1, trans)
-        return (64, 32, bk, 1, 4, stages, 1, 1, n >= 2 * m)
+            return (bm, bm, 32, 32, bk, 1, False, 4, 4, stages, 1, 1, trans)
+        return (64, 64, 32, 32, bk, 1, False, 4, 4, stages, 1, 1, n >= 2 * m)
 
     # Medium occupancy-limited regime: fit a single SM wave without spilling into wave 2.
     tiles_128x256 = batch * triton.cdiv(m, 128) * triton.cdiv(n, 256)
@@ -805,7 +881,7 @@ def _select_ws_config(batch, m, n, k, num_sms, has_multicast):
             stages = min(3, max(2, steps)) if steps > 1 else 1
             if bk == 128 and stages == 3:
                 stages = 2
-            return (64, 64, bk, 1, 4, stages, 2, 1, n >= 2 * m)
+            return (64, 64, 64, 64, bk, 1, False, 4, 4, stages, 2, 1, n >= 2 * m)
         if (
             m <= 224
             and has_multicast
@@ -813,69 +889,139 @@ def _select_ws_config(batch, m, n, k, num_sms, has_multicast):
             and k >= 512
             and batch * triton.cdiv(m, 32) * triton.cdiv(n, 128) <= num_sms
         ):
-            return (32, 64, 512, 2, 4, 2, 2, 1, False)
+            return (32, 32, 64, 64, 512, 2, False, 4, 4, 2, 2, 1, False)
         bk = min(256, max(128, _prev_power_of_2(k)))
         steps = triton.cdiv(k, bk)
         stages = min(3, max(2, steps)) if steps > 1 else 1
         if batch * triton.cdiv(m, 64) * triton.cdiv(n, 128) <= num_sms:
             if has_multicast and n % 128 == 0 and bk >= 256:
-                return (64, 64, bk, 2, 4, stages, 2, 1, False)
-            return (64, 128, bk, 1, 8, stages, 2, 1, False)
-        # Wide-N matrices (e.g. 512x4096) use the large multi-consumer path below.
-        if not (m >= 256 and n >= 2048 and has_multicast and n % 256 == 0):
+                return (64, 64, 64, 64, bk, 2, False, 4, 4, stages, 2, 1, False)
+            return (64, 64, 128, 128, bk, 1, False, 8, 8, stages, 2, 1, False)
+        # Wide-N matrices (e.g. 512x4096) use the large multi-consumer wave selector below.
+        if not (m >= 256 and n >= 2048 and has_multicast):
             steps_128 = triton.cdiv(k, 128)
             stages_128 = min(4, max(2, steps_128)) if steps_128 > 1 else 1
             unroll = 4 if (steps_128 >= 4 and steps_128 % 4 == 0) else 1
-            return (128, 128, 128, 1, 8, stages_128, 4, unroll, False)
+            return (128, 128, 128, 128, 128, 1, False, 8, 8, stages_128, 4, unroll, False)
 
-    # Large compute-bound regime: dual-consumer NC=2 WS shares A across two B halves.
-    # MUSA TME requires consumer 1's starting row to remain strictly in-bounds (N % 256 == 0).
-    if has_multicast and m >= 128 and n % 256 == 0:
-        tiles_256 = batch * triton.cdiv(m, 256) * triton.cdiv(n, 256)
-        eff_256 = tiles_256 / (triton.cdiv(tiles_256, num_sms) * num_sms)
-        eff_128 = tiles_128x256 / (triton.cdiv(tiles_128x256, num_sms) * num_sms)
-        better_128_wave = eff_128 > eff_256 + 0.10 and (
-            eff_256 < 0.65 or (m >= 2048 and n >= 4096)
-        )
-        if m >= 256 and not better_128_wave:
-            bk, stages = 64, 4
+    # Large compute-bound regime: dual-consumer NC=2 WS with symmetric and asymmetric tiles.
+    # Score candidate tiles by predicted SM-wave runtime:
+    #   waves(B, M, N, num_sms) * per_wave_cost * (1 + 0.25 * padding_overhead).
+    # Producer clamps secondary consumer starts to remain strictly in-bounds for arbitrary M, N.
+    if has_multicast and m >= 128 and n >= 192:
+        # (bm0, bm1, bn0, bn1, bk, split_m, cw0, cw1, max_stages, allow_unroll, wave_cost)
+        candidates = []
+        if m >= 256 and n > 192:
+            candidates.append((256, 256, 128, 128, 64, False, 8, 8, 4, True, 1.00))
+        if m > 128 and n >= 256:
+            candidates.append((128, 64, 256, 256, 128, True, 8, 8, 3, False, 0.81))
+        if m >= 256 and n > 128:
+            candidates.append((256, 256, 128, 64, 128, False, 8, 8, 3, True, 0.86))
+            candidates.append((256, 256, 128, 32, 128, False, 8, 4, 3, True, 0.82))
+        if n > 192:
+            candidates.append((128, 128, 128, 128, 128, False, 8, 8, 4, True, 0.64))
+
+        best = None
+        best_score = float("inf")
+        for (
+            bm0,
+            bm1,
+            bn0,
+            bn1,
+            bk,
+            split_m,
+            cw0,
+            cw1,
+            max_st,
+            allow_ur,
+            w_cost,
+        ) in candidates:
             steps = triton.cdiv(k, bk)
-            unroll = 4 if (steps >= 4 and steps % 4 == 0) else 1
-            gm = 1 if (triton.cdiv(n, 256) <= 4 or triton.cdiv(m, 256) < 4) else 4
-            return (256, 128, bk, 2, 8, stages, gm, unroll, False)
-        steps = triton.cdiv(k, 128)
-        if steps >= 2:
-            # Wide-N square-like shapes benefit from a 3-stage pipe with lower SMEM pressure.
-            stages = 3 if (m >= 2048 and n >= 4096) else min(4, steps)
-            unroll = 4 if (stages == 4 and steps >= 4 and steps % 4 == 0) else 1
-            gm = 4 if triton.cdiv(m, 128) >= 4 else 1
-            return (128, 128, 128, 2, 8, stages, gm, unroll, False)
+            if steps < 2:
+                continue
+            tm = (bm0 + bm1) if split_m else bm0
+            tn = bn0 if split_m else (bn0 + bn1)
+            grid_m = triton.cdiv(m, tm)
+            grid_n = triton.cdiv(n, tn)
+            tiles = batch * grid_m * grid_n
+            waves = triton.cdiv(tiles, num_sms)
+            pad_ratio = (grid_m * tm * grid_n * tn) / (m * n)
+            score = waves * w_cost * (1.0 + 0.25 * (pad_ratio - 1.0))
+            if score < best_score:
+                best_score = score
+                stages = min(max_st, steps)
+                unroll = 4 if (allow_ur and steps >= 4 and steps % 4 == 0) else 1
+                if grid_n <= 4 and tm >= 192:
+                    gm = 1
+                elif grid_m * grid_n >= 1024:
+                    gm = 2
+                else:
+                    gm = 4
+                best = (
+                    bm0,
+                    bm1,
+                    bn0,
+                    bn1,
+                    bk,
+                    2,
+                    split_m,
+                    cw0,
+                    cw1,
+                    stages,
+                    gm,
+                    unroll,
+                    False,
+                )
+        return best
     return None
 
 
 def _launch_ws_bmm(a, b, sa, sb, out, cfg):
     batch, m, k = a.shape
     n = b.shape[2]
-    bm, bn, bk, nc, cw, stages, gm, unroll, transposed = cfg
+    bm0, bm1, bn0, bn1, bk, nc, split_m, cw0, cw1, stages, gm, unroll, transposed = cfg
     if transposed:
         em, en = n, m
-        aa = TensorDescriptor(b, [batch * n, k], [k, 1], [bm, bk])
-        bb = TensorDescriptor(a, [batch * m, k], [k, 1], [bn, bk])
+        a0 = TensorDescriptor(b, [batch * n, k], [k, 1], [bm0, bk])
+        a1 = (
+            TensorDescriptor(b, [batch * n, k], [k, 1], [bm1, bk])
+            if (nc == 2 and split_m and bm1 != bm0)
+            else a0
+        )
+        b0 = TensorDescriptor(a, [batch * m, k], [k, 1], [bn0, bk])
+        b1 = (
+            TensorDescriptor(a, [batch * m, k], [k, 1], [bn1, bk])
+            if (nc == 2 and not split_m and bn1 != bn0)
+            else b0
+        )
         s0, s1 = sb, sa
         s0b, s0r, s1b, s1c = sb.stride(0), sb.stride(2), sa.stride(0), sa.stride(1)
     else:
         em, en = m, n
-        aa = TensorDescriptor(a, [batch * m, k], [k, 1], [bm, bk])
-        bb = TensorDescriptor(b, [batch * n, k], [k, 1], [bn, bk])
+        a0 = TensorDescriptor(a, [batch * m, k], [k, 1], [bm0, bk])
+        a1 = (
+            TensorDescriptor(a, [batch * m, k], [k, 1], [bm1, bk])
+            if (nc == 2 and split_m and bm1 != bm0)
+            else a0
+        )
+        b0 = TensorDescriptor(b, [batch * n, k], [k, 1], [bn0, bk])
+        b1 = (
+            TensorDescriptor(b, [batch * n, k], [k, 1], [bn1, bk])
+            if (nc == 2 and not split_m and bn1 != bn0)
+            else b0
+        )
         s0, s1 = sa, sb
         s0b, s0r, s1b, s1c = sa.stride(0), sa.stride(1), sb.stride(0), sb.stride(2)
 
-    grid = (batch * triton.cdiv(em, bm) * triton.cdiv(en, bn * nc),)
+    tm = (bm0 + bm1) if (nc == 2 and split_m) else bm0
+    tn = (bn0 + bn1) if (nc == 2 and not split_m) else bn0
+    grid = (batch * triton.cdiv(em, tm) * triton.cdiv(en, tn),)
     wide_out = (
         batch * m * n >= 2**31
         or (batch - 1) * s0b + (em - 1) * s0r >= 2**31
         or (batch - 1) * s1b + (en - 1) * s1c >= 2**31
     )
+    evict_c = nc == 2 and batch * m * n >= 1024 * 1024
 
     # Aspect-aware outer L2 persistence: keep the smaller, reused operand resident.
     if em > 2 * en:
@@ -885,15 +1031,17 @@ def _launch_ws_bmm(a, b, sa, sb, out, cfg):
     else:
         persist_a, persist_b = True, False
 
-    options = {"num_warps": cw, "num_stages": 1, "enable_backend_opt": True}
+    options = {"num_warps": cw0, "num_stages": 1, "enable_backend_opt": True}
     if _HAS_WS_SCHEDULER_CONTROL:
         options["disable_max_ilp_scheduler"] = True
     _launch_bmm(
         _bmm_ws_kernel,
         grid,
         (
-            aa,
-            bb,
+            a0,
+            a1,
+            b0,
+            b1,
             out,
             s0,
             s1,
@@ -904,11 +1052,15 @@ def _launch_ws_bmm(a, b, sa, sb, out, cfg):
             s0r,
             s1b,
             s1c,
-            bm,
-            bn,
+            bm0,
+            bm1,
+            bn0,
+            bn1,
             bk,
             nc,
-            cw,
+            split_m,
+            cw0,
+            cw1,
             4,
             stages,
             gm,
@@ -917,9 +1069,10 @@ def _launch_ws_bmm(a, b, sa, sb, out, cfg):
             persist_b,
             transposed,
             wide_out,
+            evict_c,
         ),
         options,
-        tensors=5,
+        tensors=7,
     )
     return out
 
