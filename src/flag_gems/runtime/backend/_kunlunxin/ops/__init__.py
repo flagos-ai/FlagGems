@@ -31,6 +31,7 @@ from ._convolution_mode import _convolution_mode  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from ._cummax_helper import _cummax_helper
+from ._cummin_helper import _cummin_helper
 from ._dirichlet_grad import _dirichlet_grad, _dirichlet_grad_into  # noqa: F401
 from ._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
 from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
@@ -387,6 +388,7 @@ from .arcsin import arcsin, arcsin_, arcsin_out
 from .arcsinh import arcsinh, arcsinh_, arcsinh_out  # noqa: F401
 from .arctan import arctan, arctan_
 from .arctan2 import arctan2, arctan2_
+from .arctanh import arctanh, arctanh_, arctanh_out  # noqa: F401
 from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort, argsort_stable  # noqa: F401
@@ -735,6 +737,7 @@ from .hardshrink_backward import (  # noqa: F401
 from .hardsigmoid import hardsigmoid, hardsigmoid_, hardsigmoid_out
 from .hardsigmoid_backward import hardsigmoid_backward  # noqa: F401
 from .hardswish_ import hardswish_  # noqa: F401
+from .hardtanh import hardtanh, hardtanh_out  # noqa: F401
 from .hardtanh_backward import hardtanh_backward  # noqa: F401
 from .hash_tensor import hash_tensor
 from .heaviside_ import heaviside_  # noqa: F401
@@ -771,6 +774,9 @@ from .index_reduce_functional import (
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy, indices_copy_out  # noqa: F401
+from .infinitely_differentiable_gelu_backward import (
+    infinitely_differentiable_gelu_backward,
+)
 from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .int_repr import int_repr
 from .inverse import inverse
@@ -891,7 +897,7 @@ from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
 from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
-from .max import max, max_dim
+from .max import evenly_distribute_backward, max, max_backward, max_dim
 from .max_pool1d_with_indices import max_pool1d, max_pool1d_with_indices  # noqa: F401
 from .max_pool2d_with_indices import (
     max_pool2d_backward,
@@ -1036,7 +1042,7 @@ from .reflection_pad2d_backward import reflection_pad2d_backward
 from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F401
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .relu import relu, relu_
-from .relu6 import relu6  # noqa: F401
+from .relu6 import relu6, relu6_  # noqa: F401
 from .renorm import renorm, renorm_
 from .repeat import repeat
 from .repeat_interleave import (
@@ -1060,6 +1066,7 @@ from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .rnn_relu import rnn_relu
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
+from .rnn_tanh import rnn_tanh
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .roll import roll
 from .rot90 import rot90
@@ -1482,6 +1489,7 @@ __all__ = [
     "_ctc_loss_backward_out",
     "_ctc_loss_out",
     "_cummax_helper",
+    "_cummin_helper",
     "_dyn_quant_pack_4bit_weight",
     "_embedding_bag",
     "_embedding_bag_dense_backward",
@@ -1952,6 +1960,7 @@ __all__ = [
     "erfc",
     "erfc_",
     "erfinv",
+    "evenly_distribute_backward",
     "exp",
     "exp2",
     "exp2_",
@@ -2096,6 +2105,7 @@ __all__ = [
     "index_select_backward",
     "indices_copy",
     "indices_copy_out",
+    "infinitely_differentiable_gelu_backward",
     "inplace_fused_experts",
     "int_repr",
     "inverse",
@@ -2250,6 +2260,7 @@ __all__ = [
     "matrix_power",
     "matrix_power_out",
     "max",
+    "max_backward",
     "max_dim",
     "max_pool1d",
     "max_pool1d_with_indices",
@@ -2434,6 +2445,7 @@ __all__ = [
     "rms_norm",
     "rnn_relu",
     "rnn_relu_cell",
+    "rnn_tanh",
     "rnn_tanh_cell",
     "roll",
     "rot90",
