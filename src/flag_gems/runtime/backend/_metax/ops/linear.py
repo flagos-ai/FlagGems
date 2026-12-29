@@ -12,16 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import copy
 import logging
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
-from triton.knobs import autotuning as _autotuning_knobs
+
+try:
+    from triton.knobs import autotuning as _autotuning_knobs
+except ImportError:  # older triton / flagtree builds without knobs
+    _autotuning_knobs = None
 
 from flag_gems import runtime
+from flag_gems.ops.linear import _bias_row_stride, _bias_stride, _prepare_linear_bias
+from flag_gems.ops.linear import linear as default_linear
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +80,11 @@ def linear_kernel(
     stride_wk,
     stride_om,
     stride_on,
+    stride_bm,
     stride_bn,
     # Bias is present or not
     BIAS: tl.constexpr,
+    ROW_BIAS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -82,7 +93,7 @@ def linear_kernel(
     Linear kernel: y = x @ W^T + b
     - input: (M, K) where M is batch size (flattened), K is in_features
     - weight: (N, K) where N is out_features
-    - bias: (N,) optional
+    - bias: optional vector or broadcast view of shape (M, N)
     - output: (M, N)
     """
     pid_m = tl.program_id(0)
@@ -131,13 +142,100 @@ def linear_kernel(
 
     # Add bias if present
     if BIAS:
-        bias_ptrs = bias_ptr + offs_n * stride_bn
-        bias = tl.load(bias_ptrs, mask=mask_n, other=0.0)
+        if ROW_BIAS:
+            bias_ptrs = (
+                bias_ptr + offs_m[:, None] * stride_bm + offs_n[None, :] * stride_bn
+            )
+            bias = tl.load(bias_ptrs, mask=output_mask, other=0.0)
+        else:
+            bias_ptrs = bias_ptr + offs_n * stride_bn
+            bias = tl.load(bias_ptrs, mask=mask_n, other=0.0)
         accumulator = accumulator + bias
 
     # Store result
     output = accumulator.to(output_ptr.dtype.element_ty)
     tl.store(output_ptrs, output, mask=output_mask)
+
+
+@lru_cache(maxsize=1)
+def _small_fp32_entry():
+    """Use an independent tuner without modifying the default candidate list."""
+    configs = copy.deepcopy(
+        runtime.get_tuned_config("linear")
+        + runtime.get_tuned_config("linear_small_fp32")
+    )
+    return libentry()(
+        libtuner(
+            configs=configs,
+            key=["M", "N", "K"],
+            strategy=["align32", "align32", "align32"],
+            warmup=5,
+            rep=10,
+        )(linear_kernel.jit_function)
+    )
+
+
+def _use_small_fp32_entry(input, weight, bias, rows):
+    # This is a measured shape/dtype region, not a model-name selection.
+    return (
+        0 < rows <= 1024
+        and input.device.type == "cuda"
+        and input.device == weight.device
+        and input.dtype == weight.dtype == torch.float32
+        and (
+            bias is None or (bias.device == input.device and bias.dtype == input.dtype)
+        )
+        and input.is_contiguous()
+        and weight.is_contiguous()
+        and tuple(weight.shape)
+        in {(3072, 1024), (1024, 1024), (4096, 1024), (1024, 4096)}
+        and not (
+            torch.is_grad_enabled()
+            and (
+                input.requires_grad
+                or weight.requires_grad
+                or (bias is not None and bias.requires_grad)
+            )
+        )
+    )
+
+
+@lru_cache(maxsize=1)
+def _small_bf16_entry():
+    """Tune BF16 small-M Linear against a short list of narrow-N tiles only."""
+    configs = copy.deepcopy(runtime.get_tuned_config("linear_small_bf16"))
+    return libentry()(
+        libtuner(
+            configs=configs,
+            key=["M", "N", "K"],
+            strategy=["align32", "align32", "align32"],
+            warmup=5,
+            rep=10,
+        )(linear_kernel.jit_function)
+    )
+
+
+def _use_small_bf16_entry(input, weight, bias, rows):
+    # Measured BF16 decode region; the default pool has no BLOCK_SIZE_N < 64.
+    return (
+        0 < rows <= 16
+        and input.device.type == "cuda"
+        and input.device == weight.device
+        and input.dtype == weight.dtype == torch.bfloat16
+        and (
+            bias is None or (bias.device == input.device and bias.dtype == input.dtype)
+        )
+        and input.is_contiguous()
+        and weight.is_contiguous()
+        and not (
+            torch.is_grad_enabled()
+            and (
+                input.requires_grad
+                or weight.requires_grad
+                or (bias is not None and bias.requires_grad)
+            )
+        )
+    )
 
 
 def linear(input, weight, bias=None):
@@ -148,13 +246,31 @@ def linear(input, weight, bias=None):
         input: Input tensor of shape (*, in_features) where * means any number of
                additional dimensions, including none.
         weight: Weight tensor of shape (out_features, in_features)
-        bias: Bias tensor of shape (out_features), optional
+        bias: Optional bias broadcastable to the output
 
     Returns:
         Output tensor of shape (*, out_features)
     """
     logger.debug("GEMS_METAX LINEAR")
 
+    if input.ndim < 1 or weight.ndim != 2:
+        raise RuntimeError("linear expects an input of rank >= 1 and a matrix weight")
+    if input.dtype != weight.dtype or input.device != weight.device:
+        raise RuntimeError(
+            "linear input and weight must have the same dtype and device"
+        )
+    if bias is not None and (bias.device != input.device or bias.dtype != input.dtype):
+        raise RuntimeError("linear bias must have the input dtype and device")
+    if weight.shape[1] != input.shape[-1]:
+        raise RuntimeError(
+            f"weight {tuple(weight.shape)} is not an (N, {input.shape[-1]}) matrix"
+        )
+    if not input.numel() or not weight.numel():
+        return default_linear(input, weight, bias)
+
+    # Bias broadcasting depends on the original input rank and layout.
+    bias = _prepare_linear_bias(bias, input, weight.shape[0])
+    row_stride = _bias_row_stride(bias)
     if input.dim() == 1:
         # Single 1D input: treat as (1, in_features)
         input = input.unsqueeze(0)
@@ -171,8 +287,21 @@ def linear(input, weight, bias=None):
     N = weight.shape[0]  # out_features
 
     # Flatten input: (*, K) -> (M, K)
-    input_flat = input.view(M, K)
+    input_flat = (contiguous_cast(input) if input.ndim > 2 else input).view(M, K)
 
+    entry = (
+        _small_fp32_entry()
+        if not single_1d and _use_small_fp32_entry(input, weight, bias, M)
+        else (
+            _small_bf16_entry()
+            if not single_1d and _use_small_bf16_entry(input, weight, bias, M)
+            else linear_kernel
+        )
+    )
+    # Accept ordinary Parameter subclasses through the same public ATen API.
+    # Keep the original Parameter and its loader metadata on the owning layer.
+    if isinstance(weight, torch.nn.Parameter):
+        weight = weight.as_subclass(torch.Tensor)
     # Ensure weight is contiguous and properly shaped
     weight = weight.contiguous()
 
@@ -186,7 +315,7 @@ def linear(input, weight, bias=None):
     )
 
     with torch_device_fn.device(input.device), _disable_aabs_for_small_dims(M, N, K):
-        linear_kernel[grid](
+        entry[grid](
             input_flat,
             weight,
             bias if bias is not None else weight,  # Pass dummy ptr if no bias
@@ -200,8 +329,10 @@ def linear(input, weight, bias=None):
             weight.stride(1),
             output.stride(0),
             output.stride(1),
-            bias.stride(0) if bias is not None else 0,
+            row_stride,
+            _bias_stride(bias),
             BIAS=bias is not None,
+            ROW_BIAS=row_stride != 0,
         )
 
     # Reshape output: (M, N) -> (*, N)
