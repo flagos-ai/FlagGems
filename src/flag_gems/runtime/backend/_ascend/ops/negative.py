@@ -44,13 +44,13 @@ def _neg_kernel(
 
 def negative(x):
     logger.debug("GEMS_ASCEND NEGATIVE")
-    # The kernel walks one row, and view(-1) below needs one: a tensor of other
-    # strides, an upstream gradient of the backward included, is read through a
-    # contiguous copy, as the copies of the other backends read it.
+    # The kernel walks one row, and view(-1) below needs one. A tensor of other strides, an
+    # upstream gradient of the backward included, takes the FlagGems kernel of the operator,
+    # which is what the other backends run for every input.
     if not x.is_contiguous():
-        from flag_gems.ops.contiguous import contiguous
+        from flag_gems.ops.negative import negative as generic_negative
 
-        x = contiguous(x)
+        return generic_negative(x)
     out = torch.empty_like(x)
     numel = x.numel()
     if numel == 0:
