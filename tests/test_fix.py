@@ -50,9 +50,10 @@ def test_fix_byte(shape, dtype):
 @pytest.mark.fix
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
 def test_fix_float64_keeps_every_bit():
-    # float32 has neither the resolution nor the range of float64.
+    # float32 has neither the resolution nor the range of float64: the first
+    # value lies closer to a whole number than its resolution.
     inp = torch.tensor(
-        [2.0**53 + 2.0, -(2.0**53 + 2.0), 1e300, -1e300, -0.5, 1 + 2.0**-30],
+        [-1 + 2.0**-30, -0.5, 2.0**53 + 2.0, -(2.0**53 + 2.0), 1e300, -1e300],
         dtype=torch.float64,
         device=flag_gems.device,
     )
