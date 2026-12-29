@@ -100,6 +100,19 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
 
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_M"]),)
     with torch_device_fn.device(x1.device):
-        cosine_similarity_kernel[grid](x1, x2, out, N, D, eps)
+        if (
+            runtime.device.vendor_name == "nvidia"
+            and 0 < N <= 128
+            and 16384 <= D <= 2**24
+            and x1.dtype == x2.dtype
+            and x1.dtype != torch.float64
+        ):
+            from flag_gems.runtime.backend._nvidia.cosine_similarity import (
+                cosine_similarity_wide,
+            )
+
+            cosine_similarity_wide(x1, x2, out, N, D, eps)
+        else:
+            cosine_similarity_kernel[grid](x1, x2, out, N, D, eps)
 
     return out.reshape(out_shape)

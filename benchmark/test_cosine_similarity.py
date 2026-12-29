@@ -34,7 +34,7 @@ class CosineSimilarityBenchmark(base.GenericBenchmark2DOnly):
         # Keep the parent's large-N 2-D shapes, then add the small-N-large-D
         # regime: one program per row => few rows => SM underutilization.
         shapes = super().set_more_shapes()
-        shapes += [(1, 65536), (8, 65536), (64, 65536), (1, 10000000)]
+        shapes += [(1, 65536), (8, 65536), (64, 65536), (32, 131073), (1, 10000000)]
         return shapes
 
 

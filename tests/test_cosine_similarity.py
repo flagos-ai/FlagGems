@@ -123,3 +123,21 @@ def test_cosine_similarity_fp64(shape, dim):
     res_out = flag_gems.cosine_similarity(x1, x2, dim=dim, eps=1e-8)
 
     utils.gems_assert_close(res_out, ref_out, torch.float64, reduce_dim=shape[dim])
+
+
+@pytest.mark.cosine_similarity
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows, width", [(1, 16384), (7, 65537), (128, 16385)])
+def test_cosine_similarity_wide(rows, width, dtype):
+    # One strided operand, one broadcast row, and a partial final tile.
+    a = torch.randn((width, rows), device=flag_gems.device, dtype=dtype)
+    b = torch.randn((width, 1), device=a.device, dtype=dtype)
+    if rows > 1:
+        a[:, 0] = 0
+        a[:, 1] *= 1e-4
+    eps = 0.1
+    ref = torch.cosine_similarity(
+        utils.to_reference(a, True), utils.to_reference(b, True), dim=0, eps=eps
+    )
+    out = flag_gems.cosine_similarity(a, b, dim=0, eps=eps)
+    utils.gems_assert_close(out, ref.to(dtype), dtype)
