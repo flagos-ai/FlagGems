@@ -43,7 +43,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils import tl_extra_shim
+
 from ..utils.foreach import foreach_binary_list, foreach_binary_scalar, foreach_ternary
+
+# The same device function ``ops/pow.py`` uses; ``tl.math.pow`` does not exist
+# in this Triton version.
+_pow = tl_extra_shim.pow
 
 # Shares the generic operator's logger name; only the GEMS prefix differs.
 logger = logging.getLogger(f"flag_gems.ops.{__name__.rsplit('.', 1)[-1]}")
@@ -102,62 +108,14 @@ def _minimum_fn(a, b):
 
 
 @triton.jit
-def _pow_c99_blend(bits, new_bits, cond):
-    mask = -(cond.to(tl.int32))
-    return (bits & ~mask) | (new_bits & mask)
-
-
-@triton.jit
-def _pow_c99(x, y):
-    """C99/ATen ``pow`` for fp32 blocks, including all special values.
-
-    ``x`` is the base and ``y`` the exponent.  The ordinary magnitude uses the
-    core ``tl.exp2``/``tl.log2`` SFU pair; the sign, the negative-base domain,
-    and the zero/one/inf/nan identities are applied with integer bit masks so
-    the result is exact for arbitrary inputs without the slow ``powf`` extern
-    or float-compare selects (which this backend lowers poorly or rejects in
-    the hand-written foreach kernels).
-    """
-    xi = x.to(tl.int32, bitcast=True)
-    yi = y.to(tl.int32, bitcast=True)
-    xa_bits = xi & 0x7FFFFFFF
-    ya_bits = yi & 0x7FFFFFFF
-    mag = tl.exp2(tl.log2(xa_bits.to(tl.float32, bitcast=True)) * y)
-    rb = mag.to(tl.int32, bitcast=True)
-    x_zero = xa_bits == 0
-    x_inf = xa_bits == 0x7F800000
-    x_nan = xa_bits > 0x7F800000
-    x_one = xi == 1065353216  # +1.0
-    x_neg = xi < 0
-    x_neg_one = xi == -1082130432  # -1.0
-    y_zero = ya_bits == 0
-    y_inf = ya_bits == 0x7F800000
-    y_nan = ya_bits > 0x7F800000
-    yf = tl.floor(y)
-    y_int = (yf.to(tl.int32, bitcast=True) == yi) & ~y_inf & ~y_nan
-    half = y * 0.5
-    y_even = tl.floor(half).to(tl.int32, bitcast=True) == half.to(
-        tl.int32, bitcast=True
-    )
-    y_odd = y_int & ~y_even
-    flip = x_neg & y_odd
-    rb = rb ^ (-2147483648 & (-(flip.to(tl.int32))))
-    neg_nan = x_neg & ~y_int & ~y_inf & ~x_zero & ~x_inf & ~x_nan
-    nan_cond = neg_nan | (x_nan & ~y_zero) | (y_nan & ~x_one)
-    rb = _pow_c99_blend(rb, 0x7FC00000, nan_cond)
-    ident = x_one | y_zero | (x_neg_one & y_inf)
-    rb = _pow_c99_blend(rb, 1065353216, ident)
-    return rb.to(tl.float32, bitcast=True)
-
-
-@triton.jit
 def _pow_fn(a, b):
     # The shim's ``pow`` needs floating point operands; integral foreach pow is
     # promoted by the executor before the call, so the cast here only affects
     # the intermediate and not the stored dtype.  A bool base takes the same
     # path: ATen computes ``bool ** float`` in floating point (``False ** -1``
-    # is ``inf``), which ``_pow_c99`` gives once the operand is promoted.
-    return _pow_c99(a.to(tl.float32), b.to(tl.float32))
+    # is ``inf``), which the plain power already gives once the operand is
+    # promoted.
+    return _pow(a.to(tl.float32), b.to(tl.float32))
 
 
 @triton.jit
@@ -637,10 +595,7 @@ def _foreach_pow_ScalarAndTensor(self, exponent):
 
     @triton.jit
     def _rpow(a, b):
-        af = a.to(tl.float32)
-        b_bits = b.to(tl.float32).to(tl.int32, bitcast=True)
-        x_bits = (af.to(tl.int32, bitcast=True) & 0) | b_bits
-        return _pow_c99(x_bits.to(tl.float32, bitcast=True), af)
+        return _pow(b.to(tl.float32), a.to(tl.float32))
 
     return foreach_binary_scalar(
         exponent,

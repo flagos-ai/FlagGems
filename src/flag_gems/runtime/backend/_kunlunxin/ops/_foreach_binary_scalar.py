@@ -36,7 +36,6 @@ here; ``.List`` / ``.Tensor`` keep the generic multi-tensor executor.
 """
 
 import logging
-import math
 from typing import Any, List, Optional, Sequence
 
 import torch
@@ -59,7 +58,6 @@ from flag_gems.utils.foreach import (
 )
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
-from ._foreach_binary import _pow_c99
 
 logger = logging.getLogger(__name__)
 
@@ -113,9 +111,15 @@ def _fpow(a, s):
     if a.dtype == tl.float64:
         return tl.exp2(tl.log2(a) * s)
     a32 = a.to(tl.float32)
-    s_bits = s.to(tl.float32).to(tl.int32, bitcast=True)
-    y = ((a32.to(tl.int32, bitcast=True) & 0) | s_bits).to(tl.float32, bitcast=True)
-    return _pow_c99(a32, y)
+    r = tl.exp2(tl.log2(a32) * s.to(tl.float32))
+    # ``exp2(log2(a) * s)`` is NaN when the product is ``0 * inf`` (``a == 1``
+    # with an infinite ``s``); ATen's ``pow`` returns 1 (``pow(1, x) == 1`` for
+    # every x).  The base is tested through its int bit pattern: the XPU
+    # backend rejects a 16-wide f32 ``setcc`` and a ``splat``-ed scalar compare
+    # inside ``arith.select`` (UnrollControl), while the i64 compare + select
+    # pattern the other kernels here use compiles.  The ``s == 0`` identity
+    # (``pow(x, 0) == 1``) is handled on the host, where the scalar is visible.
+    return tl.where(a32.to(tl.int32, bitcast=True).to(tl.int64) != 0x3F800000, r, 1.0)
 
 
 @triton.jit
@@ -136,25 +140,7 @@ def _fpow_rev(a, s):
     # pow.ScalarAndTensor: ``a`` is the exponent list element, ``s`` the base.
     if a.dtype == tl.float64:
         return tl.exp2(tl.log2(s) * a)
-    a32 = a.to(tl.float32)
-    if a.dtype == tl.bfloat16:
-        # Break the bf16-load-convert fusion that the backend miscompiles for
-        # 2048+ element tiles (lanes past the first 16 of a tile are wrong).
-        a32 = a32.to(tl.int32, bitcast=True).to(tl.float32, bitcast=True)
-    return tl.exp2(tl.log2(s.to(tl.float32)) * a32)
-
-
-@triton.jit
-def _fpow_rev_c99(a, s):
-    # C99-correct ``pow.ScalarAndTensor`` (used for any base where the plain
-    # ``exp2(log2(s) * a)`` chain is not exact: zero, one, infinity, nan, or a
-    # negative base).
-    if a.dtype == tl.float64:
-        return _fpow_rev(a, s)
-    a32 = a.to(tl.float32)
-    s_bits = s.to(tl.float32).to(tl.int32, bitcast=True)
-    x = ((a32.to(tl.int32, bitcast=True) & 0) | s_bits).to(tl.float32, bitcast=True)
-    return _pow_c99(x, a32)
+    return tl.exp2(tl.log2(s.to(tl.float32)) * a.to(tl.float32))
 
 
 # ---------------------------------------------------------------------------
@@ -1207,13 +1193,5 @@ def _foreach_pow_ScalarAndTensor(self, exponent):
         srcs.append(src)
         dsts.append(dst)
         vals.append(float(self))
-    base = float(self)
-    fast_rev = (
-        math.isfinite(base)
-        and base > 0.0
-        and base != 1.0
-        and base >= 1.1754943508222875e-38
-        and base <= 3.4028234663852886e38
-    )
-    _launch(srcs, dsts, vals, _fpow_rev if fast_rev else _fpow_rev_c99)
+    _launch(srcs, dsts, vals, _fpow_rev)
     return dsts
