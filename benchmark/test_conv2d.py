@@ -67,10 +67,7 @@ def _input_fn(shape, dtype, device):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
-def test_conv2d(monkeypatch):
-    if flag_gems.vendor_name == "hygon":
-        monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
-
+def test_conv2d():
     torch.backends.cudnn.allow_tf32 = False
     bench = Conv2DBenchmark(
         input_fn=_input_fn,
@@ -106,10 +103,7 @@ class Conv2DPaddingBenchmark(base.GenericBenchmark):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
-def test_conv2d_padding(monkeypatch):
-    if flag_gems.vendor_name == "hygon":
-        monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
-
+def test_conv2d_padding():
     torch.backends.cudnn.allow_tf32 = False
     bench = Conv2DPaddingBenchmark(
         input_fn=_input_fn,
