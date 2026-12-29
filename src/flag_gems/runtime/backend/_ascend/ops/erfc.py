@@ -33,8 +33,7 @@ def _erfc_kernel(x_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr):
     tl.store(out_ptr + offs, res.to(x.dtype), mask=mask)
 
 
-def erfc(x):
-    logger.debug("GEMS_ASCEND ERFC")
+def _erfc_forward(x):
     xc = x.contiguous()
     out = torch.empty_like(xc)
     numel = xc.numel()
@@ -44,3 +43,26 @@ def erfc(x):
     grid = (triton.cdiv(numel, BLOCK_SIZE),)
     _erfc_kernel[grid](xc, out, numel, BLOCK_SIZE=BLOCK_SIZE)
     return out
+
+
+class ErfcFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _erfc_forward(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None
+        (x,) = ctx.saved_tensors
+        from flag_gems.ops.erfc_backward import erfc_backward
+
+        return erfc_backward(grad_output, x)
+
+
+def erfc(x):
+    logger.debug("GEMS_ASCEND ERFC")
+    if torch.is_grad_enabled() and x.requires_grad and not x.is_complex():
+        return ErfcFunction.apply(x)
+    return _erfc_forward(x)
