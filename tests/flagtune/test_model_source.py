@@ -89,8 +89,17 @@ class ModelSourceTests(unittest.TestCase):
     def test_manifest_schema_and_wheel_data(self):
         manifest = json.loads(MANIFEST.read_text())
         self.assertEqual(manifest["schema_version"], 1)
-        self.assertEqual(len(manifest["packages"]), 5)
+        for platform in (
+            "huawei-ascend910-9382",
+            "hygon-bw",
+            "metax-c550",
+            "mthreads-s5000",
+            "nvidia-h20",
+            "thead-zw810e",
+        ):
+            self.assertIn(platform, manifest["packages"])
         for platform, package in manifest["packages"].items():
+            self.assertTrue(package["versions"], platform)
             for version, item in package["versions"].items():
                 self.assertRegex(item["sha256"], r"^[0-9a-f]{64}$")
                 self.assertTrue(item["url"].startswith("https://"))

@@ -46,11 +46,6 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-try:  # torch_npu must be loaded for torch.npu / the triton ascend driver
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover - always present on the target
-    pass
-
 # Per-tile bytes: one vectorized tile plus its negated value has to stay well
 # inside the ~192 KB UB of a vector core, with room for auto multi-buffering.
 TILE_BYTES = 32 * 1024
@@ -156,7 +151,8 @@ def _neg_strided_kernel(
 
 
 def _block_elems(itemsize, n):
-    blk = TILE_BYTES // itemsize
+    # Byte negation widens intermediates and overflows UB at 32K elements.
+    blk = 8192 if itemsize == 1 else TILE_BYTES // itemsize
     if blk < 1:
         blk = 1
     if n < blk:
