@@ -24,6 +24,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.device_info import get_sm_count
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +222,7 @@ def min_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
 def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
@@ -279,6 +280,157 @@ def l0_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
     mid = tl.load(Mid, mask=mask, other=0.0).to(acc_dtype)
     out = tl.sum(mid)
     tl.store(Out, out)
+
+
+@libentry()
+@triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
+@triton.jit
+def l1_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    X = X + pid * N
+    Out = Out + pid
+    row_mask = pid < M
+
+    inp_dtype = X.type.element_ty
+    if inp_dtype == tl.float64:
+        acc_dtype = tl.float64
+    else:
+        acc_dtype = tl.float32
+    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
+    for off in range(0, N, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        col_mask = cols < N
+        mask = row_mask & col_mask
+
+        a = tl.load(X + cols, mask, other=0.0).to(acc_dtype)
+        _sum += tl.abs(a)
+    sum = tl.sum(_sum, axis=1)
+    out = sum[:, None]
+    tl.store(Out, out, row_mask)
+
+
+@libentry()
+@triton.jit
+def abs_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
+    pid = ext.program_id(0).to(tl.int64)
+    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    X = X + offset
+    Mid = Mid + pid
+    mask = offset < M
+
+    inp_dtype = X.type.element_ty
+    if inp_dtype == tl.float64:
+        acc_dtype = tl.float64
+    else:
+        acc_dtype = tl.float32
+    x = tl.load(X, mask=mask, other=0.0).to(acc_dtype)
+    mid = tl.sum(tl.abs(x))
+    tl.store(Mid, mid)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["ord"])
+def _vector_norm_split_stage1_kernel(
+    X,
+    Mid,
+    N,
+    chunk_size,
+    num_splits,
+    ord,
+    ORD_KIND: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = ext.program_id(0).to(tl.int64)
+    split = ext.program_id(1).to(tl.int64)
+    start = split * chunk_size
+    end = tl.minimum(start + chunk_size, N)
+    row_ptr = X + row * N
+
+    inp_dtype = X.type.element_ty
+    if inp_dtype == tl.float64:
+        acc_dtype = tl.float64
+    else:
+        acc_dtype = tl.float32
+
+    if ORD_KIND == 2:
+        acc = tl.full([BLOCK_N], value=float("inf"), dtype=acc_dtype)
+    else:
+        acc = tl.zeros([BLOCK_N], dtype=acc_dtype)
+
+    if ORD_KIND == 5:
+        ord_f = ord.to(acc_dtype)
+
+    offs = tl.arange(0, BLOCK_N)
+    n_elems = (end - start).to(tl.int32)
+    for off in range(0, n_elems, BLOCK_N):
+        cols = start + off + offs
+        mask = cols < end
+        if ORD_KIND == 2:
+            a = tl.load(row_ptr + cols, mask=mask, other=float("inf")).to(acc_dtype)
+            acc = tl.minimum(tl.abs(a), acc)
+        else:
+            a = tl.load(row_ptr + cols, mask=mask, other=0.0).to(acc_dtype)
+            if ORD_KIND == 4:
+                acc += a * a
+            elif ORD_KIND == 3:
+                acc += tl.abs(a)
+            elif ORD_KIND == 1:
+                acc = tl.maximum(tl.abs(a), acc)
+            elif ORD_KIND == 0:
+                acc += (a != 0).to(acc_dtype)
+            else:
+                acc += tl.where(mask, tl_extra_shim.pow(tl.abs(a), ord_f), 0.0)
+
+    if ORD_KIND == 1:
+        partial = tl.max(acc, axis=0)
+    elif ORD_KIND == 2:
+        partial = tl.min(acc, axis=0)
+    else:
+        partial = tl.sum(acc, axis=0)
+    tl.store(Mid + row * num_splits + split, partial)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["ord"])
+def _vector_norm_split_stage2_kernel(
+    Mid,
+    Out,
+    num_splits,
+    ord,
+    ORD_KIND: tl.constexpr,
+    BLOCK_SPLITS: tl.constexpr,
+):
+    row = ext.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_SPLITS)
+    mask = offs < num_splits
+    inp_dtype = Mid.type.element_ty
+    if inp_dtype == tl.float64:
+        acc_dtype = tl.float64
+    else:
+        acc_dtype = tl.float32
+
+    if ORD_KIND == 2:
+        vals = tl.load(Mid + row * num_splits + offs, mask=mask, other=float("inf")).to(
+            acc_dtype
+        )
+        out = tl.min(vals, axis=0)
+    elif ORD_KIND == 1:
+        vals = tl.load(Mid + row * num_splits + offs, mask=mask, other=0.0).to(
+            acc_dtype
+        )
+        out = tl.max(vals, axis=0)
+    else:
+        vals = tl.load(Mid + row * num_splits + offs, mask=mask, other=0.0).to(
+            acc_dtype
+        )
+        total = tl.sum(vals, axis=0)
+        if ORD_KIND == 4:
+            out = tl.sqrt(total)
+        elif ORD_KIND == 5:
+            out = tl_extra_shim.pow(total, (1 / ord).to(acc_dtype))
+        else:
+            out = total
+    tl.store(Out + row, out)
 
 
 @libentry()
@@ -577,6 +729,9 @@ def _vector_norm_impl(x, ord, dim, keepdim, dtype):
             elif ord == 0:
                 l0_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
                 l0_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
+            elif ord == 1:
+                abs_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
+                l0_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
             else:
                 l1_norm_kernel_1[(MID_SIZE,)](x, mid, ord, M, BLOCK_SIZE)
                 l1_norm_kernel_2[(1,)](mid, out, ord, MID_SIZE, BLOCK_MID)
@@ -590,17 +745,58 @@ def _vector_norm_impl(x, ord, dim, keepdim, dtype):
             M = x.numel() // N
             rows = M
             out = torch.empty(shape, dtype=dtype, device=x.device)
-            grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
-            if ord == 2:
-                l2_norm_kernel[grid](x, out, M, N)
-            elif ord == float("inf"):
-                max_norm_kernel[grid](x, out, M, N)
-            elif ord == -float("inf"):
-                min_norm_kernel[grid](x, out, M, N)
-            elif ord == 0:
-                l0_norm_kernel[grid](x, out, M, N)
+            sm_count = get_sm_count()
+            min_chunk = 4096 if M < 2 * sm_count else 32768
+            num_splits = (
+                min(triton.cdiv(4 * sm_count, M), min(256, N // min_chunk))
+                if (M > 0 and N >= 16384)
+                else 1
+            )
+            if num_splits >= 2:
+                chunk_size = triton.cdiv(N, num_splits)
+                num_splits = triton.cdiv(N, chunk_size)
+                acc_dtype = (
+                    torch.float64
+                    if (x.dtype == torch.float64 or dtype == torch.float64)
+                    else torch.float32
+                )
+                mid = torch.empty((M, num_splits), dtype=acc_dtype, device=x.device)
+                kind = _vnorm_ord_kind(ord)
+                ord_val = float(ord) if kind == 5 else 0.0
+                _vector_norm_split_stage1_kernel[(M, num_splits)](
+                    x,
+                    mid,
+                    N,
+                    chunk_size,
+                    num_splits,
+                    ord_val,
+                    ORD_KIND=kind,
+                    BLOCK_N=4096,
+                    num_warps=8,
+                )
+                _vector_norm_split_stage2_kernel[(M,)](
+                    mid,
+                    out,
+                    num_splits,
+                    ord_val,
+                    ORD_KIND=kind,
+                    BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+                    num_warps=1 if num_splits <= 32 else 2,
+                )
             else:
-                v_norm_kernel[grid](x, out, M, N, ord)
+                grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
+                if ord == 2:
+                    l2_norm_kernel[grid](x, out, M, N)
+                elif ord == float("inf"):
+                    max_norm_kernel[grid](x, out, M, N)
+                elif ord == -float("inf"):
+                    min_norm_kernel[grid](x, out, M, N)
+                elif ord == 0:
+                    l0_norm_kernel[grid](x, out, M, N)
+                elif ord == 1:
+                    l1_norm_kernel[grid](x, out, M, N)
+                else:
+                    v_norm_kernel[grid](x, out, M, N, ord)
     norm = out
     if not keepdim:
         out = out.squeeze(dim=dim)
