@@ -90,6 +90,11 @@ _generic_cholesky_solve = cholesky_solve
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
+# Publish the stride-aware Ascend entry through both package exports.
+# The backend still imports its fallback from the original scatter_add module.
+if vendor_name == "ascend":
+    _ops.scatter_add = scatter_add
+
 # Generic and NVIDIA Hopper sqrt already handle autograd. Only wrap the
 # forward-only implementations supplied by other backends.
 if sqrt is not _ops.sqrt and vendor_name != "nvidia":
