@@ -13,15 +13,21 @@ logger = logging.getLogger(__name__)
     is_tensor=[True, True, True, False], promotion_methods=[(0, 1, 2, "DEFAULT")]
 )
 @triton.jit
-def bce_backward_kernel_no_weight(grad_output, self, target, reduction):
+def bce_backward_kernel_no_weight(grad_output, self, target, scale):
     # BCE backward formula: grad = grad_output * (self - target) / (self * (1 - self))
-    # Compute in fp32 to avoid fp16 precision loss in division
+    # Compute in fp32 to avoid fp16 precision loss in division.  The mean
+    # reduction's 1/n factor is folded in here (as fp32 scale) instead of a
+    # separate tensor / int division: on some devices that scalar division
+    # casts the large int divisor (e.g. 2**20) to fp16 (inf), zeroing the
+    # result instead of scaling it.
     p = self.to(tl.float32)
     y = target.to(tl.float32)
     denom = p * (1.0 - p)
-    # Clamp denominator to avoid division by zero near p=0 or p=1
-    denom = tl.where(denom < 1e-6, 1e-6, denom)
-    grad = grad_output * ((p - y) / denom)
+    # ATen clamps the denominator at EPSILON=1e-12 (see
+    # aten::binary_cross_entropy_backward); the numerator keeps the raw
+    # probability so boundary values match (e.g. p=1, target=0 -> ~1e12).
+    denom = tl.maximum(denom, 1e-12)
+    grad = grad_output.to(tl.float32) * ((p - y) / denom) * scale
     return grad
 
 
@@ -30,30 +36,29 @@ def bce_backward_kernel_no_weight(grad_output, self, target, reduction):
     promotion_methods=[(0, 1, 2, 3, "DEFAULT")],
 )
 @triton.jit
-def bce_backward_kernel_weight(grad_output, self, target, weight, reduction):
+def bce_backward_kernel_weight(grad_output, self, target, weight, scale):
     # BCE backward formula with weight:
     # grad = grad_output * weight * (self - target) / (self * (1 - self))
     p = self.to(tl.float32)
     y = target.to(tl.float32)
     denom = p * (1.0 - p)
-    denom = tl.where(denom < 1e-6, 1e-6, denom)
-    grad = grad_output * weight * ((p - y) / denom)
+    denom = tl.maximum(denom, 1e-12)
+    grad = (
+        grad_output.to(tl.float32) * weight.to(tl.float32) * ((p - y) / denom) * scale
+    )
     return grad
 
 
 def binary_cross_entropy_backward(grad_output, self, target, weight=None, reduction=1):
     logger.debug("GEMS BINARY_CROSS_ENTROPY_BACKWARD")
     n = self.numel()
+    # reduction: 0='none' or 2='sum' -> scale 1; 1='mean' -> 1/n folded into
+    # the kernel in fp32.
+    scale = (1.0 / float(n)) if reduction == 1 and n > 0 else 1.0
 
     if weight is not None:
-        grad = bce_backward_kernel_weight(grad_output, self, target, weight, reduction)
+        grad = bce_backward_kernel_weight(grad_output, self, target, weight, scale)
     else:
-        grad = bce_backward_kernel_no_weight(grad_output, self, target, reduction)
-
-    # Handle reduction
-    # reduction: 0='none', 1='mean', 2='sum'
-    if reduction == 1:  # mean
-        grad = grad / n
-    # reduction == 0 (none) or reduction == 2 (sum): no change needed
+        grad = bce_backward_kernel_no_weight(grad_output, self, target, scale)
 
     return grad

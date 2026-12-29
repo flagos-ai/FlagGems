@@ -4,6 +4,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .accuracy_utils import _SKIP_FP64
 
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
@@ -89,7 +90,7 @@ def test_trapezoid_x_dim(dim, dtype):
 
 
 @pytest.mark.trapezoid
-@pytest.mark.parametrize("dtype", [torch.float64])
+@pytest.mark.parametrize("dtype", [pytest.param(torch.float64, marks=_SKIP_FP64)])
 def test_trapezoid_x_fp64(dtype):
     # Test FP64 precision is preserved for trapezoid_x
     if not utils.fp64_is_supported:
@@ -243,7 +244,10 @@ def test_trapezoid_x_mixed_dtype():
 
 
 @pytest.mark.trapezoid
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize(
+    "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+)
+@utils._SKIP_COMPLEX
 def test_trapezoid_x_complex(dtype):
     # Complex inputs follow ATen's contract: same-rank broadcastable shapes,
     # forward in the complex dtype, and Wirtinger-convention backward
@@ -275,10 +279,11 @@ def test_trapezoid_x_complex(dtype):
 
 
 @pytest.mark.trapezoid
+@utils._SKIP_COMPLEX
 def test_trapezoid_x_complex_mixed():
     # Real y + complex x promotes to the complex dtype (ATen result_type).
     y = torch.randn(3, 5, device=flag_gems.device)
-    x = torch.randn(5, dtype=torch.complex64, device=flag_gems.device)
+    x = utils.randn(5, dtype=torch.complex64, device=flag_gems.device)
     ref_y = utils.to_reference(y)
     ref_x = utils.to_reference(x)
 
@@ -459,10 +464,10 @@ def test_trapezoid_x_registered_complex(dtype):
     # Mixed real y + complex x promotes to the complex dtype.
     _registered_case(
         torch.randn(3, 5, dtype=torch.float32, device=flag_gems.device),
-        torch.randn(5, dtype=torch.complex64, device=flag_gems.device),
+        utils.randn(5, dtype=torch.complex64, device=flag_gems.device),
     )
     # Empty integration dim with mismatched x: ATen returns zeros.
     _registered_case(
-        torch.randn(10, 0, dtype=torch.complex64, device=flag_gems.device),
-        torch.randn(5, dtype=torch.complex64, device=flag_gems.device),
+        utils.randn(10, 0, dtype=torch.complex64, device=flag_gems.device),
+        utils.randn(5, dtype=torch.complex64, device=flag_gems.device),
     )

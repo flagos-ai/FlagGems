@@ -830,7 +830,7 @@ def _unique2(
     return_inverse: bool = False,
     return_counts: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME _UNIQUE2")
+    logger.debug("GEMS_ENFLAME_GCU300 _UNIQUE2")
     # aten::_unique2 always returns three tensors; an empty input yields empty
     # int64 outputs. Short-circuit before the flat kernels (whose tile size is
     # derived from numel) can be launched for a zero-element input.
