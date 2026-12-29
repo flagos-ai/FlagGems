@@ -21,6 +21,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from .mul import mul_broadcast_func
+
 logger = logging.getLogger(__name__)
 
 
@@ -196,6 +198,11 @@ def _pad(vals, pad_val, n):
 
 def multiply(A, B):
     logger.debug("GEMS_ASCEND MULTIPLY")
+    if not isinstance(A, torch.Tensor) or not isinstance(B, torch.Tensor):
+        # multiply.Scalar passes a Python scalar for `other`; reuse the
+        # Ascend mul implementation, which handles scalar promotion and
+        # launch paths (including int8/uint8 wraparound).
+        return mul_broadcast_func(A, B)
     out_dtype = torch.promote_types(A.dtype, B.dtype)
     bshape = torch.broadcast_shapes(A.shape, B.shape)
     out = torch.empty(bshape, dtype=out_dtype, device=A.device)
