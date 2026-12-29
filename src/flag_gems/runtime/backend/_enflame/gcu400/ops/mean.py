@@ -33,6 +33,7 @@ from flag_gems.ops.mean import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.complex_reduction import complex_reduction
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,8 @@ def mean(inp, *, dtype=None):
                 "FlagGems mean backward does not support complex tensors"
             )
         return _MeanFunction.apply(inp, dtype)
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="mean")
     if not inp.is_contiguous():
         inp = inp.contiguous()
     M = inp.numel()
@@ -459,6 +462,8 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
                 "FlagGems mean backward does not support complex tensors"
             )
         return _MeanDimFunction.apply(x, dim, keepdim, dtype)
+    if x.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(x, dim, keepdim, dtype=dtype, operation="mean")
     if not x.is_contiguous():
         x = x.contiguous()
     dtype = _mean_dtype(x, dtype)
@@ -467,7 +472,7 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
         return _empty_mean_dim_output(x, dim, keepdim, dtype)
     if dim is None:
         out = mean(x, dtype=dtype)
-        if not keepdim:
+        if keepdim:
             out = out.reshape([1] * x.ndim)
         return out
 
@@ -524,7 +529,7 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
             shape[i] = 1
         M = x.numel() // N
         if M == 1:
-            out = mean(x)
+            out = mean(x, dtype=dtype)
             for i in range(0, x.ndim):
                 out = out.unsqueeze(0)
             if not keepdim:
