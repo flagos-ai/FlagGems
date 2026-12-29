@@ -33,9 +33,9 @@ def _torch_topk_softmax(
     num_tokens = gating_output.size(0)
     k = topk_weights.size(-1)
     probs = torch.softmax(gating_output.float(), dim=-1)
-    idx = torch.argsort(
-        gating_output.float(), dim=-1, descending=True, stable=True
-    )[:, :k]
+    idx = torch.argsort(gating_output.float(), dim=-1, descending=True, stable=True)[
+        :, :k
+    ]
     vals = probs.gather(-1, idx)
     if renormalize:
         vals = vals / vals.sum(dim=-1, keepdim=True)
