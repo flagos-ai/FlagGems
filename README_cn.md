@@ -1,6 +1,47 @@
-[<img width="2182" height="602" alt="github+banner-20260130" src=".github/assets/banner-20260130.png" />](https://flagos.io/)
+<!--
+ Copyright 2026 FlagOS Contributors
 
-[中文版|[English](./README.md)]
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+ -->
+
+[<img width="2182" height="602" alt="github+banner-20260130" src="https://github.com/flagos-ai/FlagGems/blob/master/.github/assets/banner-20260130.png" />](https://flagos.io/)
+
+中文版 | [English](https://github.com/flagos-ai/FlagGems/blob/master/READMEREADME.md)
+
+<div align="right">
+  <a href="https://www.linkedin.com/company/flagos-community" target="_blank">
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Linkedin.png" alt="LinkIn" width="32" height="32" />
+  </a>
+
+  <a href="https://www.youtube.com/@FlagOS_Official" target="_blank">
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/youtube.png" alt="YouTube" width="32" height="32" />
+  </a>
+
+  <a href="https://x.com/FlagOS_Official" target="_blank">
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/x.png" alt="X" width="32" height="32" />
+  </a>
+
+  <a href="https://www.facebook.com/FlagOSCommunity" target="_blank">
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Facebook.png" alt="Facebook" width="32" height="32" />
+  </a>
+
+  <a href="https://discord.com/invite/ubqGuFMTNE" target="_blank">
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/discord.png" alt="Discord" width="32" height="32" />
+  </a>
+</div>
+
+遇到 FlagGems 使用问题，或想参与开发？[加入 FlagOS 社区 Slack](https://github.com/flagos-ai/community/blob/main/README_CN.md#slack)，在 **#community** 用中文或英文交流。
+
 
 ## 介绍
 
@@ -30,13 +71,16 @@ FlagGems 通过对 PyTorch 的后端 ATen 算子进行覆盖重写，实现算�
 - 代码库已集成十余种后端
 - C++ Triton 函数派发 (开发中)
 
-更多特性细节可参阅 [./docs/features.md] 文档。
+更多特性细节可参阅[特性介绍](https://flagos-ai.github.io/FlagGems/zh-cn/overview/features/) 文档。
 
 ## 快速入门
 
-- 参考文档[开始使用](./docs/getting-started.md)快速安装使用 FlagGems。
-- 参考文档[使用方法](./docs/usage_cn.md)了解详细用法。
-- 参考文档[用法指南](./docs/how_to_use_flaggems.md)了解使用注意事项及高级选项。
+- 参考文档[开始使用](https://flagos-ai.github.io/FlagGems/zh-cn/getting-started/)快速安装使用 FlagGems。
+- 参考文档[使用方法](https://flagos-ai.github.io/FlagGems/zh-cn/usage/)了解详细用法。
+
+## 算子性能测试结果
+
+各硬件平台的算子性能数据见仓库根目录的[`FlagGems-performance.md`](./FlagGems-performance.md)（英文）。
 
 ## 供测试的模型
 
@@ -47,7 +91,8 @@ FlagGems 通过对 PyTorch 的后端 ATen 算子进行覆盖重写，实现算�
 ## 贡献代码
 
 <!--TODO(Qiming): Sync this with English version.-->
-- 欢迎大家参与 FlagGems 的算子开发并贡献代码，详情请参考[CONTRIBUTING.md](./CONTRIBUTING_cn.md)。
+- 欢迎大家参与 FlagGems 的算子开发并贡献代码，
+  详情请参考[参与项目](https://flagos-ai.github.io/FlagGems/zh-cn/contribution/overview/)。
 - 欢迎提交问题报告（Issue）或者特性请求（Feature Request）
 - 关于项目的疑问或建议，可发送邮件至<a href="mailto:contact@flagos.io">contact@flagos.io</a>。
 - 我们为 FlagGems 创建了微信群。扫描二维码即可加入群聊！第一时间了解我们的动态和信息和新版本发布，
@@ -71,4 +116,4 @@ FlagGems 通过对 PyTorch 的后端 ATen 算子进行覆盖重写，实现算�
 
 ## 许可证
 
-本项目采用 [Apache License (version 2.0)](./LICENSE) 授权许可。
+本项目采用 [Apache License (version 2.0)](https://github.com/flagos-ai/FlagGems/blob/master/LICENSE) 授权许可。

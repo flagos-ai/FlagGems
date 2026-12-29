@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 import math
 
@@ -8,7 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
-from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +44,7 @@ def weight_norm_kernel_last(
     BLOCK_COL_SIZE: tl.constexpr,
 ):
     tx = tl.arange(0, BLOCK_COL_SIZE)[:, None]
-    bx = tle.program_id(axis=0) * BLOCK_COL_SIZE
+    bx = ext.program_id(axis=0) * BLOCK_COL_SIZE
     col_offset = bx + tx
     col_mask = col_offset < N
 
@@ -72,7 +86,7 @@ def weight_norm_kernel_first(
     BLOCK_COL_SIZE: tl.constexpr,
 ):
     ty = tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-    by = tle.program_id(axis=0) * BLOCK_ROW_SIZE
+    by = ext.program_id(axis=0) * BLOCK_ROW_SIZE
     row_offset = by + ty
     row_mask = row_offset < M
 
@@ -116,13 +130,14 @@ def weight_norm_bwd_kernel_last(
     BLOCK_COL_SIZE: tl.constexpr,
 ):
     tx = tl.arange(0, BLOCK_COL_SIZE)[:, None]
-    bx = tle.program_id(axis=0) * BLOCK_COL_SIZE
+    bx = ext.program_id(axis=0) * BLOCK_COL_SIZE
     col_offset = tx + bx
     col_mask = col_offset < N
 
     g_value = tl.load(g + col_offset, mask=col_mask).to(tl.float32)
     norm_value = tl.load(norm + col_offset, mask=col_mask).to(tl.float32)
-    norm_1 = 1 / (norm_value + eps)
+    # norm_value is already sqrt(sum(v^2) + eps) from forward, guaranteed > 0
+    norm_1 = 1 / norm_value
     norm_3 = tl_extra_shim.pow(norm_1, 3)
 
     ty = tl.arange(0, BLOCK_ROW_SIZE)[None, :]
@@ -144,7 +159,7 @@ def weight_norm_bwd_kernel_last(
         v_grad_value = g_value * (w_value * norm_1 - v_value * norm_3 * vw_sum)
         tl.store(v_grad + row_offset * N + col_offset, v_grad_value, mask=mask)
 
-    g_grad_value = vw_sum / (norm_value + eps)
+    g_grad_value = vw_sum * norm_1
     tl.store(g_grad + col_offset, g_grad_value, mask=col_mask)
 
 
@@ -167,13 +182,14 @@ def weight_norm_bwd_kernel_first(
     BLOCK_COL_SIZE: tl.constexpr,
 ):
     ty = tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-    by = tle.program_id(axis=0) * BLOCK_ROW_SIZE
+    by = ext.program_id(axis=0) * BLOCK_ROW_SIZE
     row_offset = by + ty
     row_mask = row_offset < M
 
     g_value = tl.load(g + row_offset, mask=row_mask).to(tl.float32)
     norm_value = tl.load(norm + row_offset, mask=row_mask).to(tl.float32)
-    norm_1 = 1 / (norm_value + eps)
+    # norm_value is already sqrt(sum(v^2) + eps) from forward, guaranteed > 0
+    norm_1 = 1 / norm_value
     norm_3 = tl_extra_shim.pow(norm_1, 3)
 
     tx = tl.arange(0, BLOCK_COL_SIZE)[None, :]
@@ -195,16 +211,16 @@ def weight_norm_bwd_kernel_first(
         v_grad_value = g_value * (w_value * norm_1 - v_value * norm_3 * vw_sum)
         tl.store(v_grad + row_offset * N + col_offset, v_grad_value, mask=mask)
 
-    g_grad_value = vw_sum / (norm_value + eps)
+    g_grad_value = vw_sum * norm_1
     tl.store(g_grad + row_offset, g_grad_value, mask=row_mask)
 
 
 def weight_norm_interface(v, g, dim=0):
-    logger.debug("GEMS WEIGHT NORM INTERFACE FORWARD")
+    logger.debug("GEMS WEIGHT_NORM_INTERFACE_FORWARD")
     v = v.contiguous()
     g = g.contiguous()
     output = torch.empty_like(v)
-    norm = torch.empty_like(g)
+    norm = torch.empty_like(g, dtype=torch.float32)
     if dim == 0:
         M = v.shape[0]
         N = math.prod(v.shape[1:])
@@ -225,7 +241,7 @@ def weight_norm_interface(v, g, dim=0):
 
 
 def weight_norm_interface_backward(w_grad, saved_v, saved_g, saved_norms, dim):
-    logger.debug("GEMS WEIGHT NORM INTERFACE BACKWARD")
+    logger.debug("GEMS WEIGHT_NORM_INTERFACE_BACKWARD")
     w_grad = w_grad.contiguous()
     saved_v = saved_v.contiguous()
     saved_g = saved_g.contiguous()

@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 from typing import List, Tuple, Union
 
@@ -15,10 +29,6 @@ def stack_copy_func_kernel_4(
     in_ptr_b,
     in_ptr_c,
     in_ptr_d,
-    dim_size_in_a,
-    dim_size_in_b,
-    dim_size_in_c,
-    dim_size_in_d,
     dim_size_out,
     dim_prod_post,
     dim_offset_a,
@@ -36,34 +46,35 @@ def stack_copy_func_kernel_4(
 
     if pid_y == 0:
         in_ptr = in_ptr_a
-        dim_size_in = dim_size_in_a
         dim_offset = dim_offset_a
         total_elements = total_elements_a
     elif pid_y == 1:
         in_ptr = in_ptr_b
-        dim_size_in = dim_size_in_b
         dim_offset = dim_offset_b
         total_elements = total_elements_b
     elif pid_y == 2:
         in_ptr = in_ptr_c
-        dim_size_in = dim_size_in_c
         dim_offset = dim_offset_c
         total_elements = total_elements_c
     else:
         in_ptr = in_ptr_d
-        dim_size_in = dim_size_in_d
         dim_offset = dim_offset_d
         total_elements = total_elements_d
 
-    block_start = pid_x * BLOCK_X
-    offsets = tl.arange(0, BLOCK_X)
-    mask = block_start + offsets < total_elements
-
+    block_start = pid_x.to(tl.int64) * BLOCK_X
+    offsets = tl.arange(0, BLOCK_X).to(tl.int64)
     idx = block_start + offsets
+    scalar_zero = offsets * 0
 
-    pre_idx = idx // (dim_size_in * dim_prod_post)
-    post_idx = idx % dim_prod_post
+    dim_size_out = dim_size_out + scalar_zero
+    dim_prod_post = dim_prod_post + scalar_zero
+    dim_offset = dim_offset + scalar_zero
+    total_elements = total_elements + scalar_zero
+
+    mask = idx < total_elements
+
     pre_idx = idx // dim_prod_post
+    post_idx = idx % dim_prod_post
 
     out_idx = (
         pre_idx * dim_size_out * dim_prod_post + dim_offset * dim_prod_post + post_idx
@@ -73,10 +84,40 @@ def stack_copy_func_kernel_4(
     tl.store(out_ptr + out_idx, data, mask=mask)
 
 
+class _Stack(torch.autograd.Function):
+    """stack backward: the gradient of each input tensor is the upstream gradient
+    narrowed along the stacked dim, matching ATen."""
+
+    @staticmethod
+    def forward(ctx, dim, *tensors):
+        ctx.dim = dim
+        ctx.num_tensors = len(tensors)
+        return _stack_impl(list(tensors), dim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grads = [
+            grad_output.select(ctx.dim, i) if ctx.needs_input_grad[i + 1] else None
+            for i in range(ctx.num_tensors)
+        ]
+        # one leading None for the non-tensor dim argument
+        return (None,) + tuple(grads)
+
+
 def stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS STACK")
+    if torch.is_grad_enabled() and any(
+        torch.is_tensor(t) and t.requires_grad for t in tensors
+    ):
+        return _Stack.apply(dim, *tensors)
+    return _stack_impl(tensors, dim)
+
+
+def _stack_impl(
+    tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
+) -> torch.Tensor:
 
     if len(tensors) == 0:
         raise RuntimeError("stack expected a non-empty TensorList")
@@ -126,10 +167,10 @@ def stack(
             if j < num_tensors_in_batch:
                 tensor = tensors_in_batch[j].contiguous()
                 total_elements = tensor.numel()
-                args.extend([tensor, 1, i + j, total_elements])
+                args.extend([tensor, i + j, total_elements])
                 total_elements_list.append(total_elements)
             else:
-                args.extend([tensors_in_batch[0], 0, 0, 0])
+                args.extend([tensors_in_batch[0], 0, 0])
                 total_elements_list.append(0)
 
         dim_size_out = len(tensors)
@@ -140,19 +181,15 @@ def stack(
 
         (
             tensor_a,
-            dim_size_in_a,
             dim_offset_a,
             total_elements_a,
             tensor_b,
-            dim_size_in_b,
             dim_offset_b,
             total_elements_b,
             tensor_c,
-            dim_size_in_c,
             dim_offset_c,
             total_elements_c,
             tensor_d,
-            dim_size_in_d,
             dim_offset_d,
             total_elements_d,
         ) = args
@@ -163,10 +200,6 @@ def stack(
             tensor_b,
             tensor_c,
             tensor_d,
-            dim_size_in_a,
-            dim_size_in_b,
-            dim_size_in_c,
-            dim_size_in_d,
             dim_size_out,
             dim_prod_post,
             dim_offset_a,

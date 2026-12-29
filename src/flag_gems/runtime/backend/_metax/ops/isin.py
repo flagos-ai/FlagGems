@@ -1,3 +1,18 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import logging
 import math
 
 import torch
@@ -8,9 +23,11 @@ from flag_gems.ops.all import reduce_all
 from flag_gems.ops.any import reduce_any
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils import triton_lang_extension as ext
 
 from .unique import _unique2
+
+logger = logging.getLogger(__name__)
 
 
 def launch_arg(BLOCK_M, BLOCK_N, N, num_warps):
@@ -65,8 +82,8 @@ def isin_by_comparation_kernel(
     tiles_per_cta: int,
     invert: tl.constexpr,
 ):
-    pid = tle.program_id(0)
-    ctas_num = tle.num_programs(0)
+    pid = ext.program_id(0)
+    ctas_num = ext.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -171,8 +188,8 @@ def isin_by_search_kernel(
     tiles_per_cta: int,
     invert: tl.constexpr,
 ):
-    pid = tle.program_id(0)
-    ctas_num = tle.num_programs(0)
+    pid = ext.program_id(0)
+    ctas_num = ext.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -217,11 +234,11 @@ def isin_by_search(
     elif M <= 4194304:  # 2 ** 22 = 1024 * 4096
         _, BLOCK_M, num_warps = launch_arg(None, 1024, M, 8)
     elif M <= 8388608:  # 2 ** 23 = 1024 * 8192
-        _, BLOCK_M, num_warps = launch_arg(None, 2048, M, 16)
+        _, BLOCK_M, num_warps = launch_arg(None, 2048, M, 8)
     elif M <= 268435456:  # 2 ** 28 = 1024 * 262144
-        _, BLOCK_M, num_warps = launch_arg(None, 4096, M, 16)
+        _, BLOCK_M, num_warps = launch_arg(None, 4096, M, 8)
     else:
-        _, BLOCK_M, num_warps = launch_arg(None, 2048, M, 16)
+        _, BLOCK_M, num_warps = launch_arg(None, 2048, M, 8)
     log_n = int(math.log2(N)) + 1
     ctas_num = min(65536, triton.cdiv(M, BLOCK_M))
     tiles_per_cta = triton.cdiv(M, BLOCK_M * ctas_num)
@@ -252,6 +269,7 @@ def isin(
     assume_unique: bool = False,
     invert: bool = False,
 ) -> torch.Tensor:
+    logger.debug("GEMS_METAX ISIN")
     if not torch.is_tensor(in0):
         assert torch.is_tensor(in1)
         in0 = torch.tensor(in0, device=in1.device)

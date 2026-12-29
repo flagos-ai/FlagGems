@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -6,15 +20,15 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import dim_compress, libentry
-from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils import triton_lang_extension as ext
 
-logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
+logger = logging.getLogger(__name__)
 
 
 @libentry()
 @triton.jit
 def count_nonzero_kernel_1(x_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr):
-    pid = tle.program_id(0)
+    pid = ext.program_id(0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < numel
@@ -28,36 +42,37 @@ def count_nonzero_kernel_1(x_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr):
 @triton.autotune(configs=runtime.get_tuned_config("count_nonzero"), key=["numel"])
 @triton.jit
 def count_nonzero_kernel(x_ptr, out_ptr, N, numel, BLOCK_SIZE: tl.constexpr):
-    n_workers = tle.num_programs(0)
-    pid = tle.program_id(0)
+    n_workers = ext.num_programs(0)
+    pid = ext.program_id(0)
 
     n_tasks = tl.cdiv(numel, N)
     tasks_per_worker = tl.cdiv(n_tasks, n_workers)
 
     for task_index in range(tasks_per_worker):
         task_id = pid + task_index * n_workers
+        task_valid = task_id < n_tasks
         nonzero_count = tl.full((), value=0, dtype=out_ptr.dtype.element_ty)
         for start_n in range(0, N, BLOCK_SIZE):
             cols_offsets = start_n + tl.arange(0, BLOCK_SIZE)
             offset = task_id * N + cols_offsets
-            mask = offset < numel and cols_offsets < N
+            mask = task_valid & (offset < numel) & (cols_offsets < N)
             x = tl.load(x_ptr + offset, mask=mask, other=0)
             is_nonzero = (x != 0).to(tl.int64)
             nonzero_count += tl.sum(is_nonzero)
 
-        tl.store(out_ptr + task_id, nonzero_count)
+        tl.store(out_ptr + task_id, nonzero_count, mask=task_valid)
 
 
 @libentry()
 @triton.autotune(configs=runtime.get_tuned_config("count_nonzero"), key=["numel"])
 @triton.jit
 def count_nonzero_combin_kernel_1(x_ptr, out_ptr, N, numel, BLOCK_SIZE: tl.constexpr):
-    pid_x = tle.program_id(0)
+    pid_x = ext.program_id(0)
     nonzero_count = tl.full((), value=0, dtype=out_ptr.dtype.element_ty)
     for start_n in range(0, N, BLOCK_SIZE):
         cols_offsets = start_n + tl.arange(0, BLOCK_SIZE)
         offset = pid_x * N + cols_offsets
-        mask = offset < numel and cols_offsets < N
+        mask = (offset < numel) & (cols_offsets < N)
         x = tl.load(x_ptr + offset, mask=mask, other=0)
         nonzero_count += tl.sum(x)
     tl.store(out_ptr + pid_x, nonzero_count)
@@ -68,11 +83,11 @@ def count_nonzero_combin_kernel_1(x_ptr, out_ptr, N, numel, BLOCK_SIZE: tl.const
 def count_nonzero_combin_kernel(
     x_ptr, combin_ptr, N, combin_N, numel, BLOCK_SIZE: tl.constexpr
 ):
-    pid_x = tle.program_id(0)
-    pid_y = tle.program_id(1)
+    pid_x = ext.program_id(0)
+    pid_y = ext.program_id(1)
     cols_offsets = pid_y * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     offset = pid_x * N + cols_offsets
-    mask = offset < numel and cols_offsets < N
+    mask = (offset < numel) & (cols_offsets < N)
     x = tl.load(x_ptr + offset, mask=mask, other=0)
     is_nonzero = (x != 0).to(tl.int64)
     nonzero_count = tl.sum(is_nonzero)
@@ -80,12 +95,21 @@ def count_nonzero_combin_kernel(
 
 
 def count_nonzero(x, dim=None):
-    logger.debug("GEMS_ASCEND COUNT NONZERO")
+    logger.debug("GEMS_ASCEND COUNT_NONZERO")
+    if dim is not None and x.ndim == 0:
+        assert dim in (-1, 0), "Invalid dim"
+        dim = None
+
     if dim is not None:
         assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
+        dim = dim % x.ndim
         shape = x.shape
-        BLOCK_SIZE = 8192
         numel = x.numel()
+        if numel == 0:
+            out_shape = list(shape)
+            del out_shape[dim]
+            return torch.zeros(out_shape, dtype=torch.int64, device=x.device)
+        BLOCK_SIZE = 8192
         x = dim_compress(x, dim)
         x = x.contiguous().flatten()
         combin_shape = list(shape)
@@ -119,6 +143,8 @@ def count_nonzero(x, dim=None):
     else:
         x = x.contiguous().flatten()
         numel = x.numel()
+        if numel == 0:
+            return torch.zeros((), dtype=torch.int64, device=x.device)
 
         out = torch.zeros(1, dtype=torch.int32, device=x.device)
 

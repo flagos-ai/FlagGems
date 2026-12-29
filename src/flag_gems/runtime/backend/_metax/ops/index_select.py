@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -6,9 +20,9 @@ import triton.language as tl
 
 import flag_gems.runtime as runtime
 from flag_gems.utils import dim_compress, libentry
-from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils import triton_lang_extension as ext
 
-logger = logging.getLogger("flag_gems." + __name__)
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -17,8 +31,8 @@ logger = logging.getLogger("flag_gems." + __name__)
 def index_select_kernel(
     inp, out, M, N, index, index_len, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
 ):
-    pid_x = tle.program_id(axis=0)
-    pid_y = tle.program_id(axis=1)
+    pid_x = ext.program_id(axis=0)
+    pid_y = ext.program_id(axis=1)
     rows_offsets = pid_x * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     rows_mask = rows_offsets < M
     cols_offsets = pid_y * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -36,7 +50,7 @@ def index_select_kernel(
 @libentry()
 @triton.jit
 def index_select_2d_opt_kernel(inp, out, M, N, index, BLOCK_SIZE: tl.constexpr):
-    pid = tle.program_id(axis=0)
+    pid = ext.program_id(axis=0)
 
     row_index = tl.load(index + pid)
     row_offset = row_index * M
@@ -57,7 +71,7 @@ def dim_transpose(inp):
 
 
 def index_select(inp, dim, index):
-    logger.debug("METAX GEMS INDEX SELECT")
+    logger.debug("GEMS_METAX INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
     assert ((i >= 0 and i < inp.size(dim)) for i in index), "Index out of range"
@@ -65,6 +79,10 @@ def index_select(inp, dim, index):
     if index.ndim == 0:
         index = index.unsqueeze(0)
     dim = dim % inp.ndim
+    # Both kernels below read the index tensor with flat offsets, so a strided
+    # view (e.g. a sliced index) has to be materialised first; otherwise it
+    # selects the wrong rows instead of following index.stride(0).
+    index = index.contiguous()
     index_len = index.numel()
     inp_shape = list(inp.shape)
     N = inp_shape[dim]

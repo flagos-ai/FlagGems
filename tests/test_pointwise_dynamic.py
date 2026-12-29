@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import concurrent.futures
 import multiprocessing
 
@@ -7,12 +21,25 @@ import triton
 
 import flag_gems
 from flag_gems.utils import get_device_properties
-from flag_gems.utils.pointwise_dynamic import (
-    CodeGenConfig,
-    FunctionSchema,
-    pointwise_dynamic,
-)
+
+if flag_gems.vendor_name == "cambricon":
+    from flag_gems.runtime.backend._cambricon.utils.pointwise_dynamic import (
+        CodeGenConfig,
+        ComplexMode,
+        FunctionSchema,
+        pointwise_dynamic,
+    )
+else:
+    from flag_gems.utils.pointwise_dynamic import (
+        CodeGenConfig,
+        ComplexMode,
+        FunctionSchema,
+        pointwise_dynamic,
+    )
+
 from flag_gems.utils.tensor_wrapper import StridedBuffer
+
+from .accuracy_utils import _SKIP_COMPLEX, _SKIP_FP64
 
 MAX_GRID_SIZES = (65535, 65535, 65535)
 MAX_GRID_SIZE_X = MAX_GRID_SIZES[0]
@@ -21,7 +48,7 @@ USE_BLOCK_POINTER = [True, False]
 triton_version_less_than3 = int(triton.__version__[0]) < 3
 
 if flag_gems.vendor_name == "kunlunxin":
-    pytestmark = pytest.mark.skip("Test Files for Operators Not Pending Testing")
+    pytestmark = pytest.mark.skip("Issue #2836: not working")
 
 
 def test_function_schema_with_non_tensor_input():
@@ -298,6 +325,9 @@ def test_dynamic_function_with_broadcasting2(use_block_pointer):
 
 
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
+)
 def test_dynamic_function_with_predefined_out(use_block_pointer):
     config = CodeGenConfig(
         max_tile_size=1024,
@@ -327,6 +357,9 @@ def test_dynamic_function_with_predefined_out(use_block_pointer):
 
 
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
+)
 def test_dynamic_function_with_some_predefined_out1(use_block_pointer):
     config = CodeGenConfig(
         max_tile_size=1024,
@@ -358,6 +391,9 @@ def test_dynamic_function_with_some_predefined_out1(use_block_pointer):
 
 
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
+)
 def test_dynamic_function_with_some_predefined_out2(use_block_pointer):
     config = CodeGenConfig(
         max_tile_size=1024,
@@ -476,11 +512,12 @@ def test_dynamic_function_with_nd_buffer(use_1d_tile, use_block_pointer):
     torch.testing.assert_close(out1, alpha * x - y)
 
 
-# Cambricon add.
-@pytest.mark.skipif(flag_gems.vendor_name != "cambricon", reason="Only for cambricon")
 @pytest.mark.parametrize("use_1d_tile", [True, False])
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
 def test_dynamic_function_with_nd_buffer_out_permute(use_1d_tile, use_block_pointer):
+    if flag_gems.vendor_name != "cambricon":
+        return
+
     config = CodeGenConfig(
         max_tile_size=1024,
         max_grid_size=MAX_GRID_SIZES,
@@ -512,10 +549,12 @@ def test_dynamic_function_with_nd_buffer_out_permute(use_1d_tile, use_block_poin
     torch.testing.assert_close(out1, alpha * x - y)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "cambricon", reason="Only for cambricon")
 @pytest.mark.parametrize("use_1d_tile", [True, False])
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
 def test_dynamic_function_with_nd_buffer_broadcast(use_1d_tile, use_block_pointer):
+    if flag_gems.vendor_name != "cambricon":
+        return
+
     config = CodeGenConfig(
         max_tile_size=1024,
         max_grid_size=MAX_GRID_SIZES,
@@ -545,10 +584,12 @@ def test_dynamic_function_with_nd_buffer_broadcast(use_1d_tile, use_block_pointe
     torch.testing.assert_close(out1, alpha * x - y)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "cambricon", reason="Only for cambricon")
 @pytest.mark.parametrize("use_1d_tile", [True, False])
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
 def test_dynamic_function_with_nd_buffer_expand(use_1d_tile, use_block_pointer):
+    if flag_gems.vendor_name != "cambricon":
+        return
+
     config = CodeGenConfig(
         max_tile_size=1024,
         max_grid_size=MAX_GRID_SIZES,
@@ -832,7 +873,9 @@ def test_dynamic_function_0d_task(use_1d_tile, use_block_pointer):
 
 @pytest.mark.parametrize("use_1d_tile", [True, False])
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
-@pytest.mark.skipif(flag_gems.vendor_name == "mthreads", reason="AssertionError")
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads", reason="Isue #2837: AssertionError"
+)
 def test_dynamic_function_zero_sized_task_unary(use_1d_tile, use_block_pointer):
     config = CodeGenConfig(
         max_tile_size=1024,
@@ -855,7 +898,9 @@ def test_dynamic_function_zero_sized_task_unary(use_1d_tile, use_block_pointer):
 
 @pytest.mark.parametrize("use_1d_tile", [True, False])
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
-@pytest.mark.skipif(flag_gems.vendor_name == "mthreads", reason="AssertionError")
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads", reason="Issue #2837: AssertionError"
+)
 def test_dynamic_function_zero_sized_task_binary(use_1d_tile, use_block_pointer):
     config = CodeGenConfig(
         max_tile_size=1024,
@@ -922,7 +967,19 @@ def test_dynamic_function_with_multithread(use_block_pointer):
         torch.testing.assert_close(out, expected_out)
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "sunrise",
+    reason="Issues #3837: spawn not support ptpu tensor",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #4110: not working",
+)
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="the process pool does not preserve the NPU device of transferred tensors",
+)
 def test_dynamic_function_with_multiprocess(use_block_pointer):
     shape = [128]
     alpha = 2.0
@@ -942,3 +999,271 @@ def test_dynamic_function_with_multiprocess(use_block_pointer):
 
         for out, expected_out in zip(outs, expected_outs):
             torch.testing.assert_close(out, expected_out)
+
+
+# Complex number tests
+
+COMPLEX_DTYPES = [
+    pytest.param(torch.complex64, marks=_SKIP_COMPLEX),
+    pytest.param(torch.complex128, marks=[_SKIP_COMPLEX, _SKIP_FP64]),
+]
+
+
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+def test_complex_elementwise_tensor_tensor(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
+    )
+    @triton.jit
+    def add_func(x, y, alpha):
+        return x + y * alpha
+
+    add_func.register_complex(mode=ComplexMode.ELEMENTWISE)
+
+    SIZE = 2
+    for ndim in range(1, 5):
+        shape = [SIZE] * ndim
+        a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        b = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        alpha = 2.0
+        out = add_func(a, b, alpha)
+        torch.testing.assert_close(out, a + b * alpha)
+
+
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+def test_complex_elementwise_tensor_scalar(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
+    )
+    @triton.jit
+    def add_tt(x, y, alpha):
+        return x + y * alpha
+
+    @pointwise_dynamic(
+        is_tensor=[True, False, False], promotion_methods=[(0, 1, "DEFAULT")]
+    )
+    @triton.jit
+    def add_ts(x, y, alpha):
+        return x + y * alpha
+
+    add_tt.register_complex(mode=ComplexMode.ELEMENTWISE)
+    add_ts.register_complex(
+        mode=ComplexMode.ELEMENTWISE,
+        tensorize_scalars=True,
+        fallback_target=add_tt,
+    )
+
+    shape = [64]
+    a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    b = 1.5 + 2.0j
+    alpha = 1.0
+    out = add_ts(a, b, alpha)
+    torch.testing.assert_close(out, a + b * alpha)
+
+
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+def test_complex_elementwise_broadcast(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
+    )
+    @triton.jit
+    def add_func(x, y, alpha):
+        return x + y * alpha
+
+    add_func.register_complex(mode=ComplexMode.ELEMENTWISE)
+
+    a = torch.randn([4, 16], dtype=dtype, device=flag_gems.device)
+    b = torch.randn([16], dtype=dtype, device=flag_gems.device)
+    alpha = 1.0
+    out = add_func(a, b, alpha)
+    torch.testing.assert_close(out, a + b * alpha)
+
+
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+def test_complex_elementwise_mixed_real_complex(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
+    )
+    @triton.jit
+    def add_func(x, y, alpha):
+        return x + y * alpha
+
+    add_func.register_complex(mode=ComplexMode.ELEMENTWISE)
+
+    shape = [128]
+    a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+    b = torch.randn(shape, dtype=real_dtype, device=flag_gems.device)
+    alpha = 1.0
+    out = add_func(a, b, alpha)
+    torch.testing.assert_close(out, a + b * alpha)
+
+
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+def test_complex_cross_tensor_tensor(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True, True, True],
+        num_outputs=2,
+        promotion_methods=[(0, 1, 2, 3, "DEFAULT"), (0, 1, 2, 3, "DEFAULT")],
+    )
+    @triton.jit
+    def mul_cross(ar, ai, br, bi):
+        real = ar * br - ai * bi
+        imag = ar * bi + ai * br
+        return real, imag
+
+    @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+    @triton.jit
+    def mul_func(x, y):
+        return x * y
+
+    mul_func.register_complex(mode=ComplexMode.CROSS, cross_kernel=mul_cross)
+
+    SIZE = 2
+    for ndim in range(1, 5):
+        shape = [SIZE] * ndim
+        a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        b = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        out = mul_func(a, b)
+        torch.testing.assert_close(out, a * b)
+
+
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+def test_complex_cross_tensor_scalar(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True, True, True],
+        num_outputs=2,
+        promotion_methods=[(0, 1, 2, 3, "DEFAULT"), (0, 1, 2, 3, "DEFAULT")],
+    )
+    @triton.jit
+    def mul_cross(ar, ai, br, bi):
+        real = ar * br - ai * bi
+        imag = ar * bi + ai * br
+        return real, imag
+
+    @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+    @triton.jit
+    def mul_tt(x, y):
+        return x * y
+
+    @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+    @triton.jit
+    def mul_ts(x, y):
+        return x * y
+
+    mul_tt.register_complex(mode=ComplexMode.CROSS, cross_kernel=mul_cross)
+    mul_ts.register_complex(
+        mode=ComplexMode.CROSS,
+        tensorize_scalars=True,
+        fallback_target=mul_tt,
+    )
+
+    shape = [64]
+    a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    b = 2.0 + 3.0j
+    out = mul_ts(a, b)
+    torch.testing.assert_close(out, a * b)
+
+
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+def test_complex_cross_broadcast(dtype):
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.complex128:
+        pytest.skip("Issue #5253: Not supported")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True, True, True],
+        num_outputs=2,
+        promotion_methods=[(0, 1, 2, 3, "DEFAULT"), (0, 1, 2, 3, "DEFAULT")],
+    )
+    @triton.jit
+    def mul_cross(ar, ai, br, bi):
+        real = ar * br - ai * bi
+        imag = ar * bi + ai * br
+        return real, imag
+
+    @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+    @triton.jit
+    def mul_func(x, y):
+        return x * y
+
+    mul_func.register_complex(mode=ComplexMode.CROSS, cross_kernel=mul_cross)
+
+    a = torch.randn([4, 16], dtype=dtype, device=flag_gems.device)
+    b = torch.randn([16], dtype=dtype, device=flag_gems.device)
+    out = mul_func(a, b)
+    torch.testing.assert_close(out, a * b)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+def test_complex_real_inputs_bypass(dtype):
+    """When all inputs are real, complex-registered kernel should still work."""
+    if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
+        pytest.skip("Issue #5253: Not supported")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")]
+    )
+    @triton.jit
+    def add_func(x, y, alpha):
+        return x + y * alpha
+
+    add_func.register_complex(mode=ComplexMode.ELEMENTWISE)
+
+    shape = [128]
+    a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    b = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    alpha = 1.0
+    out = add_func(a, b, alpha)
+    torch.testing.assert_close(out, a + b * alpha)

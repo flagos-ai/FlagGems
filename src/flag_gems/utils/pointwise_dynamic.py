@@ -1,11 +1,30 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import importlib
 import os
-from typing import Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from enum import Enum, auto
+from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 import triton
+from triton import language as tl
 from triton.runtime.jit import JITFunction
 
+from flag_gems.runtime import device as runtime_device
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig, get_codegen_config
@@ -27,6 +46,8 @@ from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_pro
 # ------------------ Operation Description ---------------------------
 def _type_name(type) -> str:
     "Render typename as string, work for both (bool, int, float, str) and torch.dtype object"
+    if type is tl.constexpr:
+        return "tl.constexpr"
     if type in (bool, int, float, str):
         return type.__name__
     if isinstance(type, torch.dtype):
@@ -57,9 +78,53 @@ def _cs(strings: Iterable[str]) -> str:
     return ", ".join(strings)
 
 
+def _balanced_grid_partition(num_tiles: int, max_grid_size: int) -> Tuple[int, int]:
+    if num_tiles <= 0:
+        raise ValueError("num_tiles must be positive")
+    if max_grid_size <= 0:
+        raise ValueError("max_grid_size must be positive")
+    initial_ctas = min(max_grid_size, num_tiles)
+    tiles_per_cta = (num_tiles + initial_ctas - 1) // initial_ctas
+    num_ctas = (num_tiles + tiles_per_cta - 1) // tiles_per_cta
+    return num_ctas, tiles_per_cta
+
+
 def _broadcast_vec(i, ndim):
     axes = [":" if j == i else "None" for j in range(ndim)]
     return f"[{_cs(axes)}]"
+
+
+def _effective_prefer_1d_tile(config: CodeGenConfig, ndim: int) -> bool:
+    """Whether the given rank should use the 1d-tile codegen.
+
+    On Ascend the 1d-tile kernel reconstructs the multi-index from the flat
+    thread id with per-element integer division/modulo against runtime shape
+    dims.  When the task space is multi-dimensional *and* any operand is
+    broadcast or strided (stride != 1), the Ascend compiler lowers those
+    divisions into a scalar loop per element, making the kernel ~100x slower
+    than the equivalent ND-tile kernel (e.g. a 4D broadcast add takes 29ms vs
+    0.3ms).  Keep the 1d-tile path for rank-1 (where no division is needed)
+    and otherwise fall back to the ND-tile codegen for rank > 1 on Ascend.
+    """
+    if not config.prefer_1d_tile:
+        return False
+    if ndim <= 1:
+        return True
+    return runtime_device.vendor_name != "ascend"
+
+
+def _tensor_inputs_all_complex(schema: "FunctionSchema") -> bool:
+    saw_typed_tensor = False
+    for i in range(schema.num_inputs()):
+        if not schema.is_tensor(i):
+            continue
+        input_dtype = schema.input_type(i)
+        if input_dtype is None:
+            return False
+        saw_typed_tensor = True
+        if input_dtype not in (torch.complex64, torch.complex128):
+            return False
+    return saw_typed_tensor
 
 
 class FunctionSchema:
@@ -239,18 +304,20 @@ class KernelGenerator:
         self.fn_module = scalar_fn.__module__
 
     def gen_import_function(self, code: IndentedBuffer):
-        code.writeline(f'"""Quoted source of {self.fn_name}:')
+        code.writeline("@triton.jit")
         code.writemultiline(self.fn.src)
-        code.writeline('"""')
         code.newline()
 
     def gen_decorators(self, code):
         code.writeline("@libentry()")
-        num_non_tensor_args = self.fx.num_non_tensor_args()
-        if num_non_tensor_args > 0:
-            # we do not specialize non tensor args since they are passed into the inlined function
-            # which means that their values may not deserve specialization
-            non_specialize_arg_names = [f"val{i}" for i in range(num_non_tensor_args)]
+        non_specialize_arg_names = [
+            f"val{self.fx.input_index(i)}"
+            for i in range(self.fx.num_inputs())
+            if not self.fx.is_tensor(i) and self.fx.input_type(i) is not tl.constexpr
+        ]
+        if non_specialize_arg_names:
+            # Numeric scalar values remain runtime parameters. Finite semantic
+            # dtype/branch flags may explicitly request a constexpr schema type.
             code.writeline(f"@triton.jit(do_not_specialize={non_specialize_arg_names})")
         else:
             code.writeline("@triton.jit")
@@ -300,7 +367,9 @@ class KernelGenerator:
             if ndim > 0:
                 # strides for inputs
                 for i in range(schema.num_input_tensors()):
-                    stride_args = _cs(f"in{i}_stride{j}: int" for j in range(ndim))
+                    stride_args = _cs(
+                        f"in{i}_stride{j}: tl.constexpr" for j in range(ndim)
+                    )
                     code.writeline(f"{stride_args}, # strides for in{i}")
                     if with_block_pointer:
                         stride_order_args = _cs(
@@ -310,7 +379,9 @@ class KernelGenerator:
 
                 # strides for outputs
                 for i in range(schema.num_output_tensors()):
-                    stride_args = _cs(f"out{i}_stride{j}: int" for j in range(ndim))
+                    stride_args = _cs(
+                        f"out{i}_stride{j}: tl.constexpr" for j in range(ndim)
+                    )
                     code.writeline(f"{stride_args}, # strides for out{i}")
                     if with_block_pointer:
                         stride_order_args = _cs(
@@ -371,12 +442,16 @@ class KernelGenerator:
             if ndim > 0:
                 # strides for inputs
                 for i in range(schema.num_input_tensors()):
-                    stride_args = _cs(f"in{i}_stride{j}: int" for j in range(ndim))
+                    stride_args = _cs(
+                        f"in{i}_stride{j}: tl.constexpr" for j in range(ndim)
+                    )
                     code.writeline(f"{stride_args}, # strides for in{i}")
 
                 # strides for outputs
                 for i in range(schema.num_output_tensors()):
-                    stride_args = _cs(f"out{i}_stride{j}: int" for j in range(ndim))
+                    stride_args = _cs(
+                        f"out{i}_stride{j}: tl.constexpr" for j in range(ndim)
+                    )
                     code.writeline(f"{stride_args}, # strides for out{i}")
 
                 # task space, used to reconstruct multi index
@@ -465,7 +540,14 @@ class KernelGenerator:
         code.writeline("# loads")
         for i in range(schema.num_input_tensors()):
             strides = _tuple_content(tuple(f"in{i}_stride{j}" for j in range(ndim)))
-            order = _tuple_content(tuple(f"in{i}_stride_order{j}" for j in range(ndim)))
+            import flag_gems
+
+            if flag_gems.vendor_name == "spacemit":
+                order = _tuple_content(tuple(f"{ndim - j - 1}" for j in range(ndim)))
+            else:
+                order = _tuple_content(
+                    tuple(f"in{i}_stride_order{j}" for j in range(ndim))
+                )
             code.writeline(
                 f"in{i}_bptr = tl.make_block_ptr("
                 f"in{i}_ptr, ({shape}), ({strides}), ({offsets}), ({tile_sizes}), order=({order}))"
@@ -504,12 +586,13 @@ class KernelGenerator:
                 f"out{i}_bptr = tl.make_block_ptr("
                 f"out{i}_ptr, ({shape}), ({strides}), ({offsets}), ({tile_sizes}), order=({order}))"
             )
+            # Triton 3.8 block pointers have an aggregate type without element_ty.
             code.writeline(
-                f"tl.store(out{i}_bptr, out{i}.to(out{i}_bptr.type.element_ty), boundary_check=({order}))"
+                f"tl.store(out{i}_bptr, out{i}.to(out{i}_bptr.dtype.element_ty), boundary_check=({order}))"
             )
 
     def gen_body_gsl_with_bptr(self, code):
-        code.writeline("num_ctas = tle.num_programs(0)")
+        code.writeline("num_ctas = tl.num_programs(0).to(tl.int64)")
         code.writeline("for j in range(0, tiles_per_cta):")
         with code.indent():
             code.writeline("tile_id = pid + j * num_ctas")
@@ -585,7 +668,7 @@ class KernelGenerator:
             )
 
     def gen_body_gsl_without_bptr(self, code):
-        code.writeline("num_ctas = tle.num_programs(0)")
+        code.writeline("num_ctas = tl.num_programs(0).to(tl.int64)")
         code.writeline("for j in range(0, tiles_per_cta):")
         with code.indent():
             code.writeline("tile_id = pid + j * num_ctas")
@@ -604,7 +687,7 @@ class KernelGenerator:
             return code
 
         with code.indent():
-            code.writeline("pid = tle.program_id(0)")
+            code.writeline("pid = tl.program_id(0).to(tl.int64)")
             self.gen_num_tiles(code)
             # monolitic kernel: one_tile_per_cta, it may requires a very large grid to compute
             code.writeline("if one_tile_per_cta: # monolitic kernel style")
@@ -630,7 +713,7 @@ class KernelGenerator:
             return code
 
         with code.indent():
-            code.writeline("pid = tle.program_id(0)")
+            code.writeline("pid = tl.program_id(0).to(tl.int64)")
             self.gen_num_tiles(code)
             # monolitic kernel: one_tile_per_cta, it may requires a very large grid to compute
             code.writeline("if one_tile_per_cta: # monolitic kernel style")
@@ -704,7 +787,7 @@ class KernelGenerator:
             )
 
     def gen_body_gsl_1d_tile(self, code):
-        code.writeline("num_ctas = tle.num_programs(0)")
+        code.writeline("num_ctas = tl.num_programs(0).to(tl.int64)")
         code.writeline("for j in range(0, tiles_per_cta):")
         with code.indent():
             code.writeline("tile_id = pid + j * num_ctas")
@@ -723,7 +806,7 @@ class KernelGenerator:
             return code
 
         with code.indent():
-            code.writeline("pid = tle.program_id(0)")
+            code.writeline("pid = tl.program_id(0).to(tl.int64)")
             # code.writeline("num_ctas = te.num_programs(0)")
             # monolitic kernel: one_tile_per_cta, it may requires a very large grid to compute
             code.writeline("if one_tile_per_cta: # monolitic kernel style")
@@ -810,6 +893,18 @@ class WrapperGenerator:
         check: str = " == ".join(params)
         code.writeline(f"assert {check}, 'operand shapes mismatch'")
 
+    def _fill_scalar_fixed_tiles(self):
+        # Hopper+ fill_scalar tuning. Other vendors report unrelated "major"
+        # numbers from get_device_capability (e.g. ROCm gfx1201 -> 12).
+        import flag_gems
+
+        major, _ = get_device_capability()
+        return (
+            self.name.find("fill_scalar") != -1
+            and flag_gems.vendor_name == "nvidia"
+            and major >= 9
+        )
+
     def gen_task_partition(self, code: IndentedBuffer):
         code.writeline("# task partitioning")
         ndim = self.ndim
@@ -823,9 +918,12 @@ class WrapperGenerator:
             with code.indent():
                 self.gen_return(code)
             max_tile_size = self.config.max_tile_size
-            major, _ = get_device_capability()
-            if self.name.find("fill_scalar") != -1 and major >= 9:
-                code.writeline("tile_sizes = tuple([64])")
+            if _tensor_inputs_all_complex(self.fx):
+                max_tile_size = max_tile_size // 2
+            fill_fixed = self._fill_scalar_fixed_tiles()
+            if fill_fixed:
+                # One tile entry per dim: a 64-wide innermost tile, 1 elsewhere.
+                code.writeline(f"tile_sizes = tuple([1] * {ndim - 1} + [64])")
             else:
                 code.writeline(
                     f"tile_sizes = heuristics_for_tile_size({max_tile_size}, *shape)"
@@ -835,13 +933,18 @@ class WrapperGenerator:
                 "num_tiles = math.prod(triton.cdiv(size, tile_size) for size, tile_size in zip(shape, tile_sizes))"
             )
 
-            if self.name.find("fill_scalar") != -1 and major >= 9:
-                code.writeline("num_ctas = num_tiles")
+            max_grid_size0 = self.config.max_grid_size[0]
+            if self.config.balance_grid:
+                code.writeline(
+                    f"num_ctas, tiles_per_cta = _balanced_grid_partition(num_tiles, {max_grid_size0})"
+                )
             else:
-                max_grid_size0 = self.config.max_grid_size[0]
-                code.writeline(f"num_ctas = min({max_grid_size0}, num_tiles)")
+                if fill_fixed:
+                    code.writeline("num_ctas = num_tiles")
+                else:
+                    code.writeline(f"num_ctas = min({max_grid_size0}, num_tiles)")
 
-            code.writeline("tiles_per_cta = triton.cdiv(num_tiles, num_ctas)")
+                code.writeline("tiles_per_cta = triton.cdiv(num_tiles, num_ctas)")
             code.writeline("num_warps = heuristics_for_num_warps(tile_size)")
             code.writeline("one_tile_per_cta = tiles_per_cta==1")
         code.writeline("grid = (num_ctas, 1, 1)")
@@ -859,10 +962,11 @@ class WrapperGenerator:
             with code.indent():
                 self.gen_return(code)
             max_tile_size = self.config.max_tile_size
-
-            major, _ = get_device_capability()
-            if self.name.find("fill_scalar") != -1 and major >= 9:
-                code.writeline("tile_sizes = tuple([64])")
+            if _tensor_inputs_all_complex(self.fx):
+                max_tile_size = max_tile_size // 2
+            fill_fixed = self._fill_scalar_fixed_tiles()
+            if fill_fixed:
+                code.writeline("tile_sizes = tuple([1024])")
             else:
                 code.writeline(
                     f"tile_sizes = heuristics_for_tile_size({max_tile_size}, num_tasks)"
@@ -871,13 +975,18 @@ class WrapperGenerator:
             code.writeline("tile_size = tile_sizes[0]")
             code.writeline("num_tiles = triton.cdiv(num_tasks, tile_size)")
 
-            if self.name.find("fill_scalar") != -1 and major >= 9:
-                code.writeline("num_ctas = num_tiles")
+            max_grid_size0 = self.config.max_grid_size[0]
+            if self.config.balance_grid:
+                code.writeline(
+                    f"num_ctas, tiles_per_cta = _balanced_grid_partition(num_tiles, {max_grid_size0})"
+                )
             else:
-                max_grid_size0 = self.config.max_grid_size[0]
-                code.writeline(f"num_ctas = min({max_grid_size0}, num_tiles)")
+                if fill_fixed:
+                    code.writeline("num_ctas = num_tiles")
+                else:
+                    code.writeline(f"num_ctas = min({max_grid_size0}, num_tiles)")
 
-            code.writeline("tiles_per_cta = triton.cdiv(num_tiles, num_ctas)")
+                code.writeline("tiles_per_cta = triton.cdiv(num_tiles, num_ctas)")
             code.writeline("num_warps = heuristics_for_num_warps(tile_size)")
             code.writeline("one_tile_per_cta = tiles_per_cta==1")
         code.writeline("grid = (num_ctas, 1, 1)")
@@ -1042,6 +1151,7 @@ class ModuleGenerator:
         config: CodeGenConfig,
     ):
         self.config = config
+        self.scalar_fn = scalar_fn
         self.wrapper_gen = WrapperGenerator(
             function_schema, jit_fn_name, ndim, wrapper_name, config
         )
@@ -1050,7 +1160,92 @@ class ModuleGenerator:
         )
 
     @staticmethod
-    def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
+    def _collect_jit_deps(scalar_fn):
+        """Collect extra imports and local @triton.jit helper sources.
+
+        Parses the source module where scalar_fn is defined using AST.
+        Returns a tuple of:
+          - extra_imports: dict of module_path -> set of names
+          - local_sources: list of source strings for local @triton.jit
+            functions (those NOT decorated with @pointwise_dynamic)
+        """
+        import ast
+        import inspect
+
+        py_fn = getattr(scalar_fn, "fn", scalar_fn)
+        module_name = getattr(py_fn, "__module__", None)
+        if not module_name:
+            return {}, []
+        try:
+            mod = importlib.import_module(module_name)
+            source_file = inspect.getfile(mod)
+        except (ImportError, TypeError, OSError):
+            return {}, []
+        try:
+            with open(source_file) as f:
+                module_source = f.read()
+            source_lines = module_source.splitlines(keepends=True)
+            tree = ast.parse(module_source)
+        except (OSError, SyntaxError):
+            return {}, []
+
+        # Collect non-standard import-from lines
+        ALREADY_IMPORTED = {
+            "math",
+            "typing",
+            "torch",
+            "triton",
+            "triton.language",
+            "flag_gems.utils.shape_utils",
+            "flag_gems.utils.tensor_wrapper",
+            "flag_gems.utils.libentry",
+            "flag_gems.utils",
+            "flag_gems.runtime",
+            "flag_gems.utils.pointwise_dynamic",
+        }
+        extra_imports = {}
+        for node in ast.iter_child_nodes(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                module_path = node.module
+                if node.level:
+                    module_path = importlib.util.resolve_name(
+                        "." * node.level + module_path, mod.__package__
+                    )
+                if module_path in ALREADY_IMPORTED:
+                    continue
+                names = {alias.name for alias in node.names}
+                extra_imports.setdefault(module_path, set()).update(names)
+
+        # Collect local @triton.jit functions (without @pointwise_dynamic)
+        def _has_decorator(func_node, name):
+            for dec in func_node.decorator_list:
+                src = "".join(source_lines[dec.lineno - 1 : dec.end_lineno])
+                if name in src:
+                    return True
+            return False
+
+        def _extract_source(func_node):
+            start = func_node.lineno - 1
+            if func_node.decorator_list:
+                start = func_node.decorator_list[0].lineno - 1
+            end = func_node.end_lineno
+            return "".join(source_lines[start:end])
+
+        local_sources = []
+        for node in ast.iter_child_nodes(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            if not _has_decorator(node, "triton.jit") and not _has_decorator(
+                node, "jit"
+            ):
+                continue
+            if _has_decorator(node, "pointwise_dynamic"):
+                continue
+            local_sources.append(_extract_source(node))
+
+        return extra_imports, local_sources
+
+    def generate_imports(self, code: IndentedBuffer) -> IndentedBuffer:
         code.writeline("import math")
         code.writeline("from typing import Union")
         code.writeline("import torch")
@@ -1064,22 +1259,102 @@ class ModuleGenerator:
         code.writeline(")")
         code.writeline("from flag_gems.utils.tensor_wrapper import StridedBuffer")
         code.writeline("from flag_gems.utils.libentry import libentry")
-        code.writeline("from flag_gems.utils import triton_lang_extension as tle")
         code.writeline("from flag_gems.runtime import torch_device_fn")
+        if self.config.balance_grid:
+            code.writeline(
+                "from flag_gems.utils.pointwise_dynamic import _balanced_grid_partition"
+            )
+
+        # Generate extra imports and local JIT deps of the scalar function
+        jit_dep_imports, local_jit_sources = self._collect_jit_deps(self.scalar_fn)
+        for module_path, names in sorted(jit_dep_imports.items()):
+            sorted_names = ", ".join(sorted(names))
+            code.writeline(f"from {module_path} import {sorted_names}")
+
         code.newline()
         code.newline()
+
+        # Emit local @triton.jit helper functions
+        for source in local_jit_sources:
+            for line in source.splitlines():
+                code.writeline(line)
+            code.newline()
+
         return code
 
     def codegen(self, code: IndentedBuffer):
-        # the only runtime determined factor is the rank of the task space
         code = self.generate_imports(code)
-        if self.config.prefer_1d_tile:
+        ndim = self.kernel_gen.ndim
+        if _effective_prefer_1d_tile(self.config, ndim):
             code = self.wrapper_gen.codegen_1d_tile(code)
             code = self.kernel_gen.codegen_1d_tile(code)
         else:
             code = self.wrapper_gen.codegen_nd_tile(code)
             code = self.kernel_gen.codegen_nd_tile(code)
         return code
+
+
+@dataclass
+class KernelInfo:
+    """Information about a generated kernel for C++ integration."""
+
+    file_path: str
+    kernel_name: str
+    wrapper_name: str
+    ndim: int
+
+
+@dataclass(frozen=True)
+class PointwiseKernelMaterialization:
+    """Immutable handle to one generated pointwise kernel family.
+
+    ``PointwiseDynamicFunction.instantiate`` historically returned only the
+    generated Python launcher.  PT2 integration also needs the generated
+    tensor-level kernel, but reconstructing it from ``wrapper.__globals__``
+    would make compiler integration depend on a code-generation detail.  This
+    record is the supported bridge: materialization remains Python control
+    plane work, while the saved ``jit_function`` can be passed to
+    ``torch.library.wrap_triton`` after the Dynamo boundary.
+
+    The record snapshots every code-generation/launch-policy field that can
+    affect the generated ABI.  It deliberately contains no Tensor, data
+    pointer, output allocation, shape value, or launch grid.
+    """
+
+    cache_key: str
+    ndim: int
+    wrapper: Callable
+    entry: Any
+    jit_function: JITFunction
+    kernel_info: KernelInfo
+    runtime_chain: Tuple[str, ...]
+    max_tile_size: int
+    max_grid_size: Tuple[int, int, int]
+    max_num_warps_per_cta: int
+    prefer_block_pointer: bool
+    prefer_1d_tile: bool
+
+
+class ComplexMode(Enum):
+    NONE = auto()
+    ELEMENTWISE = auto()  # add/sub: view_as_real → same kernel → view_as_complex
+    CROSS = auto()  # mul/div: split ar/ai/br/bi → cross_kernel
+
+
+@dataclass
+class ComplexStrategy:
+    mode: ComplexMode = ComplexMode.NONE
+    cross_kernel: object = None
+    tensorize_scalars: bool = False
+    fallback_target: object = None
+
+
+_REAL_TO_COMPLEX = {
+    torch.float16: torch.complex32,
+    torch.bfloat16: torch.complex32,
+    torch.float32: torch.complex64,
+    torch.float64: torch.complex128,
+}
 
 
 class PointwiseDynamicFunction:
@@ -1100,19 +1375,289 @@ class PointwiseDynamicFunction:
 
         # instantiated & cached overloads
         self.overloads: Mapping[str, Callable] = {}
+        # cached kernel info for C++ integration
+        self._kernel_info_cache: Mapping[str, KernelInfo] = {}
+        # compiler-facing generated kernel handles.  These are populated by
+        # the same instantiate() call as ``overloads``; PT2 never codegens a
+        # second mathematical kernel.
+        self._materialization_cache: Mapping[str, PointwiseKernelMaterialization] = {}
+
+        # complex dispatch support
+        self.complex_strategy = ComplexStrategy()
+        self._operand_indices = self._infer_operand_indices()
+
+        # Graph capture output buffer pool.
+        # During a warmup run (non-capture), allocated outputs are recorded here
+        # keyed by (shape, dtype, device_str).  During a subsequent graph capture
+        # the same buffers are reused so that no dynamic allocation is needed.
+        self._capture_output_pool: dict = {}
+
+    # -------------------- operand index inference --------------------
+
+    def _infer_operand_indices(self):
+        """Infer operand indices from schema._promotion_methods, done once at init."""
+        indices = set()
+        for pm in self.fx._promotion_methods:
+            for idx in pm[:-1]:
+                indices.add(idx)
+        return frozenset(indices)
+
+    # -------------------- register_complex --------------------
+
+    def register_complex(
+        self, mode, cross_kernel=None, tensorize_scalars=False, fallback_target=None
+    ):
+        """Register complex number support for this kernel.
+
+        Args:
+            mode: ComplexMode.ELEMENTWISE (add/sub) or ComplexMode.CROSS (mul/div).
+            cross_kernel: A PointwiseDynamicFunction for cross-term ops (mul/div).
+            tensorize_scalars: If True, scalar operands are converted to tensors
+                before delegating to fallback_target.
+            fallback_target: A PointwiseDynamicFunction (tensor-tensor version)
+                to delegate to after tensorizing scalar operands.
+        """
+        self.complex_strategy = ComplexStrategy(
+            mode=mode,
+            cross_kernel=cross_kernel,
+            tensorize_scalars=tensorize_scalars,
+            fallback_target=fallback_target,
+        )
+        return self
+
+    # -------------------- call entry --------------------
 
     def __call__(self, *args, **kwargs):
-        # inputs must be passed by position, outputs must be passed by keyword
+        if self._should_use_complex_path(args):
+            return self._call_complex_dispatch(*args, **kwargs)
+        return self._call_real_impl(*args, **kwargs)
+
+    def _call_real_impl(self, *args, **kwargs):
+        """Single entry point for real kernel invocation."""
         ndim, args, kwargs = self.prepare_args(*args, **kwargs)
         overload = self.instantiate(ndim)
         out = overload(*args, **kwargs)
-        # NOTE: overload keeps the type of outputs:
-        # if a pre-defiend output is a Tensor or StridedBuffer, the corresponding
-        # output is also a Tensor StridedBuffer, respectively
-        # since prepare_args Wraps all the arguments, the outputs are all StridedBuffer
-        # but if manually instantiated overload is directly called, take care of
-        # that manually
+        # Record allocated outputs so that a subsequent graph-capture run can
+        # reuse the same buffers instead of calling empty_like / empty.
+        if not self._is_capturing():
+            results = out if isinstance(out, (tuple, list)) else (out,)
+            for t in results:
+                if isinstance(t, torch.Tensor):
+                    self._record_output_buffer(t)
         return self._unwrap(out)
+
+    # -------------------- graph capture helpers --------------------
+
+    @staticmethod
+    def _is_capturing() -> bool:
+        """Return True when the current stream is inside CUDA/MUSA graph capture."""
+        try:
+            # Use backend-agnostic torch_device_fn (torch.cuda / torch.musa / ...)
+            return torch_device_fn.is_current_stream_capturing()
+        except (RuntimeError, AttributeError):
+            return False
+
+    def _alloc_output(
+        self,
+        shape,
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        like_tensor=None,
+    ) -> torch.Tensor:
+        """Allocate an output tensor, reusing a cached buffer during graph capture.
+
+        Normal mode: behaves exactly like ``torch.empty_like`` / ``torch.empty``.
+        Capture mode: looks up ``_capture_output_pool`` for a previously recorded
+        buffer with the same (shape, dtype, device) key.  If none is found the
+        call falls back to a regular allocation which will raise on backends that
+        forbid it (providing a clear error message).
+
+        After every *non-capture* invocation the caller should pass the newly
+        allocated tensor to :meth:`_record_output_buffer` so that the next
+        capture run can reuse it.
+        """
+        buf_key = (tuple(shape), dtype, str(device))
+
+        if self._is_capturing():
+            pool = self._capture_output_pool.get(buf_key)
+            if pool:
+                return pool[0]  # reuse the warmup-phase buffer
+            # No cached buffer – fall through to normal alloc which will
+            # either succeed (CUDA) or raise a clear error (MUSA / others).
+
+        if like_tensor is not None:
+            return torch.empty_like(like_tensor, dtype=dtype)
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    def _record_output_buffer(self, tensor: torch.Tensor) -> None:
+        """Cache *tensor* so that a later graph-capture run can reuse it."""
+        if self._is_capturing():
+            return  # do not overwrite pool during capture
+        buf_key = (tuple(tensor.shape), tensor.dtype, str(tensor.device))
+        # Keep only the latest buffer per key to bound memory usage.
+        self._capture_output_pool[buf_key] = [tensor]
+
+    # -------------------- complex helpers --------------------
+
+    @staticmethod
+    def _is_complex_arg(a):
+        return (isinstance(a, torch.Tensor) and a.is_complex()) or isinstance(
+            a, complex
+        )
+
+    def _should_use_complex_path(self, args):
+        if self.complex_strategy.mode == ComplexMode.NONE:
+            return False
+        return any(
+            self._is_complex_arg(args[i])
+            for i in self._operand_indices
+            if i < len(args)
+        )
+
+    def _split_args(self, args):
+        """Split args into operands and others by original position index."""
+        operands = {}
+        others = {}
+        for i, a in enumerate(args):
+            if i in self._operand_indices:
+                operands[i] = a
+            else:
+                others[i] = a
+        return operands, others
+
+    def _merge_args(self, operands, others):
+        """Rebuild args tuple from operands and others by original position index."""
+        total = len(operands) + len(others)
+        merged = [None] * total
+        for i, v in operands.items():
+            merged[i] = v
+        for i, v in others.items():
+            merged[i] = v
+        return tuple(merged)
+
+    def _classify_complex_inputs(self, operands):
+        """Classify operands as 'all_complex', 'mixed', or 'real'."""
+        complex_count = sum(1 for v in operands.values() if self._is_complex_arg(v))
+        if complex_count == len(operands):
+            return "all_complex"
+        elif complex_count > 0:
+            return "mixed"
+        return "real"
+
+    def _infer_device(self, operands):
+        for v in operands.values():
+            if isinstance(v, torch.Tensor):
+                return v.device
+        return None
+
+    def _infer_complex_dtype(self, operands):
+        return torch.result_type(*operands.values())
+
+    def _tensorize_scalar_operands(self, operands, dtype, device):
+        """Convert scalar operands to tensors."""
+        result = {}
+        for i, v in operands.items():
+            if not isinstance(v, torch.Tensor):
+                if isinstance(v, complex):
+                    result[i] = torch.tensor(v, dtype=dtype, device=device)
+                elif isinstance(v, float):
+                    result[i] = torch.tensor(v, dtype=torch.float32, device=device)
+                elif isinstance(v, (int, bool)):
+                    result[i] = torch.tensor(v, dtype=torch.int64, device=device)
+                else:
+                    result[i] = v
+            else:
+                result[i] = v
+        return result
+
+    def _to_complex_tensor(self, a, target_dtype, device):
+        """Convert a scalar or real tensor to a complex tensor."""
+        if isinstance(a, torch.Tensor):
+            if a.is_complex():
+                return a
+            if a.is_floating_point():
+                cdtype = _REAL_TO_COMPLEX.get(a.dtype, torch.complex64)
+            else:
+                a = a.to(torch.float32)
+                cdtype = torch.complex64
+            return torch.complex(a, torch.zeros_like(a)).to(cdtype)
+        elif isinstance(a, complex):
+            return torch.tensor(a, dtype=target_dtype, device=device)
+        elif isinstance(a, (int, float)):
+            return torch.tensor(complex(a, 0), dtype=target_dtype, device=device)
+        return a
+
+    # -------------------- complex dispatch --------------------
+
+    def _call_complex_dispatch(self, *args, **kwargs):
+        """Unified complex dispatch entry point."""
+        strategy = self.complex_strategy
+        operands, others = self._split_args(args)
+
+        device = self._infer_device(operands)
+        result_dtype = self._infer_complex_dtype(operands)
+
+        # tensorize scalar operands and delegate to fallback_target
+        if strategy.tensorize_scalars and strategy.fallback_target is not None:
+            operands = self._tensorize_scalar_operands(operands, result_dtype, device)
+            new_args = self._merge_args(operands, others)
+            return strategy.fallback_target(*new_args, **kwargs)
+
+        # convert all operands to complex tensors
+        for i in list(operands.keys()):
+            operands[i] = self._to_complex_tensor(operands[i], result_dtype, device)
+
+        # broadcast complex tensor operands
+        complex_tensors = [operands[i] for i in sorted(operands.keys())]
+        complex_tensors = torch.broadcast_tensors(*complex_tensors)
+        for idx, key in enumerate(sorted(operands.keys())):
+            operands[key] = complex_tensors[idx]
+
+        classification = self._classify_complex_inputs(operands)
+
+        if strategy.mode == ComplexMode.CROSS and classification == "all_complex":
+            return self._call_complex_cross(operands, result_dtype)
+        elif classification in ("all_complex", "mixed"):
+            return self._call_complex_elementwise(
+                operands, others, result_dtype, kwargs
+            )
+        else:
+            new_args = self._merge_args(operands, others)
+            return self._call_real_impl(*new_args, **kwargs)
+
+    def _call_complex_elementwise(self, operands, others, result_dtype, kwargs):
+        """Elementwise: view_as_real -> call real kernel -> view_as_complex."""
+        real_tensors = {i: torch.view_as_real(t) for i, t in operands.items()}
+
+        # promote to common real dtype
+        dtypes = [t.dtype for t in real_tensors.values()]
+        common_dtype = dtypes[0]
+        for d in dtypes[1:]:
+            common_dtype = torch.promote_types(common_dtype, d)
+        real_tensors = {i: t.to(common_dtype) for i, t in real_tensors.items()}
+
+        new_args = self._merge_args(real_tensors, others)
+        out_real = self._call_real_impl(*new_args, **kwargs)
+        return torch.view_as_complex(out_real.contiguous()).to(result_dtype)
+
+    def _call_complex_cross(self, operands, result_dtype):
+        """Cross-term: split ar/ai/br/bi -> call cross_kernel -> stack -> view_as_complex."""
+        sorted_keys = sorted(operands.keys())
+        A, B = operands[sorted_keys[0]], operands[sorted_keys[1]]
+        Ar = torch.view_as_real(A)
+        Br = torch.view_as_real(B)
+        ar, ai = Ar[..., 0], Ar[..., 1]
+        br, bi = Br[..., 0], Br[..., 1]
+
+        common_dtype = torch.promote_types(ar.dtype, br.dtype)
+        ar, ai = ar.to(common_dtype), ai.to(common_dtype)
+        br, bi = br.to(common_dtype), bi.to(common_dtype)
+
+        real, imag = self.complex_strategy.cross_kernel(ar, ai, br, bi)
+
+        out = torch.stack((real, imag), dim=-1)
+        return torch.view_as_complex(out.contiguous()).to(result_dtype)
 
     @staticmethod
     def use_fast_path(tensors):
@@ -1124,7 +1669,7 @@ class PointwiseDynamicFunction:
             )
         )
 
-    def prepare_args(self, *args, **kwargs):
+    def prepare_args(self, *args, _skip_tensor_check=False, **kwargs):
         # output allocation(when needed)
         # task simplification & task-rank infernece & input-output reinterpretation
         schema = self.fx
@@ -1132,12 +1677,17 @@ class PointwiseDynamicFunction:
         out_tensors = []
         for i in range(schema.num_output_tensors()):
             k = f"out{i}"
-            if k in kwargs:
+            if k in kwargs and kwargs[k] is not None:
                 out_tensors.append(kwargs[k])
             else:
                 outputs_that_need_allocation.append(i)
+
+        # Clean kwargs: only keep valid outN keys, discard mismatched keys
+        # and None values that leaked through caller wrappers.
+        valid_out_keys = {f"out{i}" for i in range(schema.num_output_tensors())}
+        kwargs = {k: v for k, v in kwargs.items() if k in valid_out_keys}
         # input arguments must be passed by position
-        if schema._is_tensor is not None:
+        if not _skip_tensor_check and schema._is_tensor is not None:
             if not check_tensor_attributes(args, (schema._is_tensor)):
                 raise ValueError(
                     "Input arguments must be passed by position, and the corresponding dtype must be specified."
@@ -1156,11 +1706,20 @@ class PointwiseDynamicFunction:
         INT32_MAX = torch.iinfo(torch.int32).max
         if tensors[0].numel() > INT32_MAX:
             self.config.prefer_block_pointer = False
-        if self.use_fast_path(tensors):  # dimension collapse & use physical ordering
+        allocated_outputs = None
+        if self.use_fast_path(tensors):
             allocated_outputs = [
-                torch.empty_like(tensors[0], dtype=dtype)
+                self._alloc_output(
+                    tensors[0].shape,
+                    dtype,
+                    tensors[0].device,
+                    like_tensor=tensors[0],
+                )
                 for dtype in outputs_dtypes_for_allocation
             ]
+        if allocated_outputs is not None and self.use_fast_path(
+            tensors + allocated_outputs
+        ):
             task_shape = (tensors[0].numel(),)
             strides = (1,)
             ndim = 1
@@ -1201,19 +1760,25 @@ class PointwiseDynamicFunction:
                         )
 
             ndim = len(task_shape)
-            for item in tensors:
-                if item.shape == task_shape:
+            if allocated_outputs is None:
+                like_tensor = next(
+                    (item for item in tensors if item.shape == task_shape), None
+                )
+                if like_tensor is not None:
                     allocated_outputs = [
-                        torch.empty_like(item, dtype=dtype)
+                        self._alloc_output(
+                            task_shape,
+                            dtype,
+                            like_tensor.device,
+                            like_tensor=like_tensor,
+                        )
                         for dtype in outputs_dtypes_for_allocation
                     ]
-                    break
-            else:  # nobreak
-                device = tensors[0].device
-                allocated_outputs = [
-                    torch.empty(task_shape, dtype=dtype, device=device)
-                    for dtype in outputs_dtypes_for_allocation
-                ]
+                else:
+                    allocated_outputs = [
+                        self._alloc_output(task_shape, dtype, tensors[0].device)
+                        for dtype in outputs_dtypes_for_allocation
+                    ]
             args = tuple(
                 (
                     StridedBuffer(
@@ -1250,26 +1815,57 @@ class PointwiseDynamicFunction:
             return item.unwrap()
         return tuple(item.unwrap() for item in tensors)
 
+    def _compute_kernel_names(self, ndim: int) -> Tuple[str, str, str]:
+        """Compute kernel name, wrapper name, and file path for a given ndim.
+
+        This is the single source of truth for naming, used by both instantiate()
+        and get_kernel_info() to ensure consistency.
+
+        Returns:
+            Tuple of (kernel_name, wrapper_name, file_path)
+        """
+        scalar_fn_name = self._scalar_fn.__name__
+        kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
+        wrapper_name = f"{scalar_fn_name}_wrapper_rank_{ndim}"
+
+        use_1d_tile = _effective_prefer_1d_tile(self.config, ndim)
+        file_name = (
+            f"pointwise_dynamic_{self._scalar_fn_cache_key}_{kernel_name}_"
+            f"{'1d_tile_' if use_1d_tile else ''}"
+            f"{'bptr' if (not use_1d_tile and self.config.prefer_block_pointer) else ''}"
+            f"_t{self.config.max_tile_size}"
+            f"{'_balanced' if self.config.balance_grid else ''}"
+            ".py"
+        )
+        file_path = str(code_cache_dir() / file_name)
+
+        return kernel_name, wrapper_name, file_path
+
     def instantiate(self, ndim):
         # NOTE: manually instantiated overload does not have `prepare_args` as
         # preprocessing, so you have to manually allocate output and make sure that
         # the inputs & ouputs actually fits the manually instantiated overload
-        key = f"{ndim}_{self.config.prefer_block_pointer}"
+        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
         if key in self.overloads:
             return self.overloads[key]
 
         code = IndentedBuffer()
 
-        scalar_fn_name = self._scalar_fn.__name__
-        kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
-        wrapper_name = f"{scalar_fn_name}_wrapper_rank_{ndim}"
+        # Use helper to compute names (single source of truth)
+        kernel_name, wrapper_name, file_path = self._compute_kernel_names(ndim)
+
+        use_1d_tile = _effective_prefer_1d_tile(self.config, ndim)
         module_gen = ModuleGenerator(
             self.fx,
             self._scalar_fn,
             ndim,
             kernel_name,
             wrapper_name,
-            self.config,
+            (
+                self.config
+                if use_1d_tile == self.config.prefer_1d_tile
+                else replace(self.config, prefer_1d_tile=use_1d_tile)
+            ),
         )
         module_gen.codegen(code)
 
@@ -1280,14 +1876,6 @@ class PointwiseDynamicFunction:
         # created via exec string. We can help inspect to find the source by hacking linecache
         # library, but we find generating a module simpler, since we can generating 2 functions
         # the kernel and the wrapper, and the wrapper calls the kernel.
-        file_name = (
-            f"pointwise_dynamic_{self._scalar_fn_cache_key}_{kernel_name}_"
-            f"{'1d_tile_' if self.config.prefer_1d_tile else ''}"
-            f"{'bptr' if (not self.config.prefer_1d_tile and self.config.prefer_block_pointer) else ''}"
-            ".py"
-        )
-
-        file_path = code_cache_dir() / file_name
         write_atomic(file_path, code.getvalue())
 
         # load
@@ -1311,8 +1899,89 @@ class PointwiseDynamicFunction:
         m.__dict__[self._scalar_fn.__name__] = self._scalar_fn
 
         overload = getattr(m, wrapper_name)
+        entry = getattr(m, kernel_name)
         self.overloads[key] = overload
+
+        # Cache kernel info for C++ integration
+        kernel_info = KernelInfo(
+            file_path=file_path,
+            kernel_name=kernel_name,
+            wrapper_name=wrapper_name,
+            ndim=ndim,
+        )
+        self._kernel_info_cache[key] = kernel_info
+
+        # LibEntry intentionally exposes the innermost generated JITFunction.
+        # Preserve the whole wrapper chain in ``entry`` for eager execution and
+        # diagnostics; only the raw generated function crosses wrap_triton.
+        jit_function = getattr(entry, "jit_function", None)
+        if not isinstance(jit_function, JITFunction):
+            raise RuntimeError(
+                f"Generated pointwise entry {kernel_name!r} did not expose a "
+                "Triton JITFunction"
+            )
+        runtime_chain = []
+        runtime_fn = entry
+        seen = set()
+        while runtime_fn is not None and id(runtime_fn) not in seen:
+            seen.add(id(runtime_fn))
+            runtime_chain.append(type(runtime_fn).__name__)
+            if isinstance(runtime_fn, JITFunction):
+                break
+            runtime_fn = getattr(runtime_fn, "fn", None)
+
+        self._materialization_cache[key] = PointwiseKernelMaterialization(
+            cache_key=key,
+            ndim=ndim,
+            wrapper=overload,
+            entry=entry,
+            jit_function=jit_function,
+            kernel_info=kernel_info,
+            runtime_chain=tuple(runtime_chain),
+            max_tile_size=self.config.max_tile_size,
+            max_grid_size=tuple(self.config.max_grid_size),
+            max_num_warps_per_cta=self.config.max_num_warps_per_cta,
+            prefer_block_pointer=self.config.prefer_block_pointer,
+            prefer_1d_tile=use_1d_tile,
+        )
+
         return overload
+
+    def materialize(self, ndim: int) -> PointwiseKernelMaterialization:
+        """Generate once and return the compiler-facing structural handle.
+
+        This method is safe to call during backend registration or warmup.  It
+        must not be called from a Dynamo-traced function because it writes and
+        imports generated Python.  Runtime shape values are intentionally not
+        accepted, so different token counts reuse the same materialization.
+        """
+
+        key = f"{ndim}_{self.config.prefer_block_pointer}"
+        if key not in self._materialization_cache:
+            self.instantiate(ndim)
+        return self._materialization_cache[key]
+
+    def get_kernel_info(self, ndim: int) -> KernelInfo:
+        """Get kernel information for a given ndim.
+
+        This method is useful for C++ integration to get the file path and
+        kernel name without duplicating the naming logic.
+
+        If the kernel hasn't been instantiated yet, this will instantiate it first.
+
+        Args:
+            ndim: The rank of the task space
+
+        Returns:
+            KernelInfo with file_path, kernel_name, wrapper_name, and ndim
+        """
+        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
+
+        # Ensure the kernel is instantiated
+        if key not in self._kernel_info_cache:
+            self.instantiate(ndim)
+
+        return self._kernel_info_cache[key]
 
 
 def pointwise_dynamic(

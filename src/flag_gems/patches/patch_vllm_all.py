@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import os
 from typing import Optional, Tuple
 
@@ -5,7 +19,13 @@ import torch
 import torch.nn.functional as F
 
 import flag_gems
-from flag_gems.patches.patch_util import patch_module_method, patch_vllm_lib
+import flag_gems.runtime as runtime
+from flag_gems.deprecated import top_k_per_row_prefill
+from flag_gems.patches.patch_util import (
+    init_vllm_libraries,
+    patch_module_method,
+    patch_vllm_lib,
+)
 
 
 def custom_gems_rms_forward_cuda(self, x, residual=None):
@@ -80,7 +100,7 @@ def custom_gems_write_to_paged_cache(
     k_scale,
     v_scale,
 ):
-    from flag_gems.fused.reshape_and_cache import reshape_and_cache
+    from flag_gems.deprecated.reshape_and_cache import reshape_and_cache
 
     reshape_and_cache(
         key,
@@ -101,7 +121,7 @@ def custom_gems_flash_mla_forward(
     kv_c_and_k_pe_cache,
     attn_metadata,
 ) -> torch.Tensor:
-    from flag_gems.fused import flash_mla
+    from flag_gems.deprecated import flash_mla
 
     assert kv_c_and_k_pe_cache.numel() > 0
     assert attn_metadata.decode is not None
@@ -259,6 +279,30 @@ def custom_silu_and_mul(out: torch.Tensor, input: torch.Tensor):
     flag_gems.silu_and_mul_out(x, y, out)
 
 
+def custom_silu_and_mul_with_clamp(
+    out: torch.Tensor, input: torch.Tensor, limit: float
+):
+    d = input.size(-1) // 2
+    x, y = input.split(d, dim=-1)
+    flag_gems.silu_and_mul_with_clamp_out(x, y, out, limit)
+
+
+def custom_hc_head_fused_kernel(
+    hs_flat: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    out: torch.Tensor,
+    hidden_size: int,
+    rms_eps: float,
+    hc_eps: float,
+    hc_mult: int,
+):
+    return flag_gems.hc_head_fused_kernel(
+        hs_flat, fn, hc_scale, hc_base, out, hidden_size, rms_eps, hc_eps, hc_mult
+    )
+
+
 def custom_moe_align_block_size(
     topk_ids: torch.Tensor,
     num_experts: int,
@@ -287,7 +331,7 @@ def custom_moe_grouped_topk(
     bias: torch.Tensor,
     scoring_func: int = 0,
 ):
-    from flag_gems.fused import grouped_topk
+    from flag_gems.deprecated import grouped_topk
 
     return grouped_topk(
         scores=gating_output,
@@ -310,7 +354,7 @@ def custom_topk_softmax(
 
 
 def custom_moe_sum(input: torch.Tensor, output: torch.Tensor):
-    from flag_gems.fused import moe_sum
+    from flag_gems.deprecated import moe_sum
 
     moe_sum(input, output)
 
@@ -388,7 +432,7 @@ def custom_per_token_group_fp8_quant(
     fp8_max: float,
     scale_ue8m0: bool = False,
 ):
-    from flag_gems.ops import per_token_group_quant_fp8
+    from flag_gems.deprecated import per_token_group_quant_fp8
 
     column_major_scales = output_s.stride(0) < output_s.stride(1)
 
@@ -413,6 +457,14 @@ def custom_cutlass_scaled_mm(
     bias: torch.Tensor | None = None,
 ):
     return flag_gems.cutlass_scaled_mm(output, input, weight, scale_a, scale_b, bias)
+
+
+def custom_top_k_per_row_prefill(
+    logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+):
+    top_k_per_row_prefill(
+        logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+    )
 
 
 def custom_concat_and_cache_mla(
@@ -490,6 +542,9 @@ def custom_gems_flashattn_mla_forward_decode(
 
 # use gems flash attention in vit attention
 def patch_vllm_vit_to_attn(vitw):
+    if not hasattr(vitw, "vit_xformers_attn_wrapper"):
+        return
+
     _orig_vit = vitw.vit_xformers_attn_wrapper
 
     def _seqlens_to_cu_seqlens(seqlens: torch.Tensor) -> torch.Tensor:
@@ -552,6 +607,39 @@ def patch_vllm_vit_to_attn(vitw):
     vitw.vit_xformers_attn_wrapper = _wrapped_vit_xformers_attn_wrapper
 
 
+def custom_rms_norm_out(result, input, weight, epsilon):
+    from flag_gems.ops.rms_norm import rms_norm_out
+
+    rms_norm_out(result, input, list(weight.size()), weight, epsilon)
+
+
+# vLLM ops implementations registry: {lib_name: {op_name: impl_func}}
+_VLLM_OPS_IMPLS = {
+    "_C": {
+        "rms_norm": custom_rms_norm_out,
+        "silu_and_mul": custom_silu_and_mul,
+        "silu_and_mul_with_clamp": custom_silu_and_mul_with_clamp,
+        "hc_head_fused_kernel": custom_hc_head_fused_kernel,
+        "cutlass_scaled_mm": custom_cutlass_scaled_mm,
+        "per_token_group_fp8_quant": custom_per_token_group_fp8_quant,
+        "apply_repetition_penalties_": custom_apply_repetition_penalties,
+        "top_k_per_row_prefill": custom_top_k_per_row_prefill,
+    },
+    "_moe_C": {
+        "topk_softmax": custom_topk_softmax,
+        "moe_align_block_size": custom_moe_align_block_size,
+        "grouped_topk": custom_moe_grouped_topk,
+        "moe_sum": custom_moe_sum,
+    },
+    "_vllm_fa3_C": {
+        "get_scheduler_metadata": custom_get_scheduler_metadata,
+    },
+    "_C_cache_ops": {
+        "concat_and_cache_mla": custom_concat_and_cache_mla,
+    },
+}
+
+
 def apply_gems_patches_to_vllm(verbose=True):
     import vllm  # noqa: F401
     import vllm._custom_ops as ops  # noqa: F401
@@ -582,20 +670,48 @@ def apply_gems_patches_to_vllm(verbose=True):
     for cls, method_name, new_method in module_patches:
         patch_module_method(cls, method_name, new_method, verbose)
 
-    lib_patches = [
-        ("_C", "silu_and_mul", custom_silu_and_mul),
-        ("_C", "cutlass_scaled_mm", custom_cutlass_scaled_mm),
-        ("_moe_C", "moe_align_block_size", custom_moe_align_block_size),
-        ("_moe_C", "topk_softmax", custom_topk_softmax),
-        ("_moe_C", "moe_sum", custom_moe_sum),
-        ("_vllm_fa3_C", "get_scheduler_metadata", custom_get_scheduler_metadata),
-        ("_moe_C", "grouped_topk", custom_moe_grouped_topk),
-        ("_C", "per_token_group_fp8_quant", custom_per_token_group_fp8_quant),
-        ("_C", "apply_repetition_penalties_", custom_apply_repetition_penalties),
-        ("_C_cache_ops", "concat_and_cache_mla", custom_concat_and_cache_mla),
-    ]
-    for lib_name, fn_name, fn in lib_patches:
-        patch_vllm_lib(lib_name, fn_name, fn, dispatch_key, verbose)
+    init_vllm_libraries()
+    # Patch library ops using function objects directly
+    for lib_name, ops_dict in _VLLM_OPS_IMPLS.items():
+        for op_name, impl_func in ops_dict.items():
+            patch_vllm_lib(lib_name, op_name, impl_func, dispatch_key, verbose)
 
     if vitw is not None:
         patch_vllm_vit_to_attn(vitw)
+
+
+_flag_ops_registered = False
+
+
+def patch_empty_vllm() -> None:
+    """
+    Register all FlagGems operators to their corresponding torch.ops namespaces.
+
+    This function is idempotent - calling it multiple times will only register once.
+
+    Registers all operators from _VLLM_OPS_IMPLS to their respective libraries:
+    - _C: rms_norm, silu_and_mul, cutlass_scaled_mm, etc.
+    - _moe_C: topk_softmax, moe_align_block_size, grouped_topk, moe_sum
+    - _vllm_fa3_C: get_scheduler_metadata
+    - _C_cache_ops: concat_and_cache_mla
+
+    Usage:
+        import flag_gems
+        flag_gems.patch_empty_vllm()
+        torch.ops._C.rms_norm(...)
+        torch.ops._moe_C.topk_softmax(...)
+    """
+    global _flag_ops_registered
+    if _flag_ops_registered:
+        return
+    _flag_ops_registered = True
+
+    dispatch_key = runtime.device.dispatch_key
+
+    # Initialize libraries and register operators
+    init_vllm_libraries()
+
+    # Register implementations for all operators
+    for lib_name, ops_dict in _VLLM_OPS_IMPLS.items():
+        for op_name, impl_func in ops_dict.items():
+            patch_vllm_lib(lib_name, op_name, impl_func, dispatch_key, verbose=True)

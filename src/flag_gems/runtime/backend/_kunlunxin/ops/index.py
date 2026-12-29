@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import importlib
 import logging
 import os
@@ -37,11 +51,12 @@ def broadcast_indices(indices, target_shape):
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("import triton")
     code.writeline("import triton.language as tl")
+    code.writeline("import builtins")
     code.newline()
-    code.writeline("from flag_gems.utils import libentry, libtuner")
+    code.writeline("from flag_gems.utils import libentry")
     code.writeline("from flag_gems import runtime")
     code.writeline("from flag_gems.utils.shape_utils import volume")
-    code.writeline("from flag_gems.utils import triton_lang_extension as tle")
+    code.writeline("from flag_gems.utils import triton_lang_extension as ext")
 
     code.newline()
     code.newline()
@@ -51,15 +66,44 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
 def generate_index_kernel(
     inp_rank, indices_len, index_rank, kernel_name: str, code: IndentedBuffer
 ):
-    code.writeline("@libentry()")
-    code.writeline("@libtuner(")
+    code.newline()
+    code.newline()
+
+    code.writeline("def heur_block_m(args):")
     with code.indent():
-        code.writeline('configs=runtime.get_tuned_config("index"),')
-        code.writeline('key=["M", "N"],')
-        code.writeline('strategy=["align32", "align32"],')
-        code.writeline("warmup=5,")
-        code.writeline("rep=10,")
+        code.writeline(
+            'return builtins.max(1, triton.next_power_of_2(triton.cdiv(args["M"], 12)))'
+        )
+
+    code.newline()
+
+    code.writeline("def heur_block_n(args):")
+    with code.indent():
+        code.writeline(
+            'return builtins.max(1, builtins.min(triton.next_power_of_2(args["N"]), 4096))'
+        )
+
+    code.newline()
+    code.newline()
+    code.writeline("@libentry()")
+    code.writeline("@triton.heuristics(")
+    with code.indent():
+        code.writeline("values={")
+        with code.indent():
+            code.writeline('"BLOCK_SIZE0": heur_block_m,')
+            code.writeline('"BLOCK_SIZE1": heur_block_n,')
+        code.writeline("},")
     code.writeline(")")
+
+    # code.writeline("@libtuner(")
+    # with code.indent():
+    #     code.writeline('configs=runtime.get_tuned_config("index"),')
+    #     code.writeline('key=["M", "N"],')
+    #     code.writeline('strategy=["align32", "align32"],')
+    #     code.writeline("warmup=5,")
+    #     code.writeline("rep=10,")
+    # code.writeline(")")
+
     code.writeline("@triton.jit")
     code.writeline(f"def {kernel_name}(")
     with code.indent():
@@ -83,8 +127,8 @@ def generate_index_kernel(
     code.writeline("):")
 
     with code.indent():
-        code.writeline("pid0 = tle.program_id(axis=0)")
-        code.writeline("pid1 = tle.program_id(axis=1)")
+        code.writeline("pid0 = ext.program_id(axis=0)")
+        code.writeline("pid1 = ext.program_id(axis=1)")
         code.writeline(
             "offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)[:, None]"
         )
@@ -262,7 +306,7 @@ _index_func = IndexFunction()
 
 
 def index(inp, indices):
-    logger.debug("GEMS INDEX")
+    logger.debug("GEMS_KUNLUNXIN INDEX")
     original_indices = list(indices)  # Save original indices for later checks
     indices = list(indices)
 
@@ -270,9 +314,11 @@ def index(inp, indices):
         raise ValueError("at least one index must be provided")
 
     indices = [
-        index.to(inp.device)
-        if index is not None and index.device != inp.device
-        else index
+        (
+            index.to(inp.device)
+            if index is not None and index.device != inp.device
+            else index
+        )
         for index in indices
     ]
 

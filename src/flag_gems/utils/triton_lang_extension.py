@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """
 Triton device functions.
 
@@ -29,6 +43,13 @@ def num_programs(
     axis: int,
 ) -> tl.tensor:
     return tl.num_programs(axis).to(tl.int64)
+
+
+@triton.jit
+def column_offset(stride, column: tl.constexpr):
+    # An int32 stride can address a column beyond INT_MAX. Widen before
+    # multiplying, even when the row index is already 64 bit.
+    return tl.cast(stride, tl.int64) * column
 
 
 @triton.jit

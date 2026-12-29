@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import importlib
 import logging
 import os
@@ -8,14 +22,14 @@ import torch
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 
-logger = logging.getLogger("flag_gems." + __name__)
+logger = logging.getLogger(__name__)
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("import triton")
     code.writeline("import triton.language as tl")
     code.writeline("from flag_gems.utils import libentry, libtuner")
-    code.writeline("from flag_gems.utils import triton_lang_extension as tle")
+    code.writeline("from flag_gems.utils import triton_lang_extension as ext")
     code.writeline("from flag_gems import runtime")
     code.writeline("from flag_gems.runtime import torch_device_fn")
 
@@ -45,7 +59,7 @@ def generate_nonzero_kernel(
             code.writeline("prefix_sum,")
             code.writeline("out,")
             code.writeline("n_elements: tl.constexpr,")
-            code.writeline("ndim: tl.constexpr,")
+            code.writeline("count,")
 
             shape_args = ", ".join(f"dim{i}_size" for i in range(rank))
             code.writeline(f"{shape_args}, # shape for src")
@@ -56,14 +70,14 @@ def generate_nonzero_kernel(
 
         # Kernel Code
         with code.indent():
-            code.writeline("pid = tle.program_id(0)")
+            code.writeline("pid = ext.program_id(0)")
             code.writeline("offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)")
             code.writeline("mask = offset < n_elements")
             code.newline()
 
             code.writeline("inp_vals = tl.load(inp + offset, mask=mask)")
             code.writeline("out_offset = tl.load(prefix_sum + offset, mask=mask) - 1")
-            code.writeline("nonzero_mask = mask and inp_vals == True  # noqa")
+            code.writeline("nonzero_mask = mask & (inp_vals != 0)")
             code.writeline("idx_flat = offset")
             code.newline()
 
@@ -71,7 +85,7 @@ def generate_nonzero_kernel(
                 code.writeline(f"remainder = idx_flat % dim{i}_size")
                 code.writeline(f"idx_flat //= dim{i}_size")
                 code.writeline(
-                    f"tl.store(out + out_offset * ndim + {i}, remainder, mask=nonzero_mask)"
+                    f"tl.store(out + out_offset + ext.column_offset(count, {i}), remainder, mask=nonzero_mask)"
                 )
                 code.newline()
 
@@ -89,6 +103,7 @@ def parameter_for_wrapper() -> str:
     parameters.append("n_elements")
     parameters.append("inp_ndim")
     parameters.append("shape")
+    parameters.append("count")
 
     return ", ".join(parameters)
 
@@ -110,7 +125,7 @@ def generate_destination_passing_wrapper(
         kernel_launch: str = f"{kernel_name}[grid]("
         code.writeline(kernel_launch)
         with code.indent():
-            code.writeline("inp_bool, prefix_sum, out, n_elements, inp_ndim,  ")
+            code.writeline("inp_bool, prefix_sum, out, n_elements, count, ")
             if rank > 0:
                 s = ", ".join(f"shape[{i}]" for i in range(rank))
                 code.writeline(f"{s}")
@@ -127,8 +142,8 @@ def generate_code(
     kernel_name: str,
     code: IndentedBuffer,
 ) -> IndentedBuffer:
-    # inputs: [inp_bool, prefix_sum, out, n_elements, inp_ndim, shape]
-    shape = inputs[-1]
+    # inputs: [inp_bool, prefix_sum, out, n_elements, inp_ndim, shape, count]
+    shape = inputs[-2]
     rank = len(shape)
     code = generate_imports(code)
     code = generate_nonzero_kernel(rank, kernel_name, code)
@@ -173,38 +188,32 @@ class NonzeroFunction:
         return overload(*args, **kwargs)
 
     def arg_key(self, *args):
-        # args: [inp_bool, prefix_sum, out, n_elements, inp_ndim, shape]
-        return args[-2]
+        # args: [inp_bool, prefix_sum, out, n_elements, inp_ndim, shape, count]
+        return args[-3]
 
 
 _nonzero_func = NonzeroFunction()
 
 
 def nonzero(inp, *, as_tuple=False):
-    logger.debug("METAX GEMS NONZERO")
+    logger.debug("GEMS_METAX NONZERO")
 
-    assert len(inp.shape) > 0, "Invalid input shape, input dimension must > 0"
-    inp_ndim = inp.ndim
-    inp = inp.contiguous()
-    n_elements = inp.numel()
-    inp_view = inp.view(n_elements)
-
-    shape = inp.shape
-
-    inp_bool = inp_view
-    if inp_view.dtype != torch.bool:
-        inp_bool = inp_view != 0
-
-    prefix_sum = inp_bool.cumsum(axis=0)
-
-    num_nonzeros = n_elements
-    out = torch.empty(num_nonzeros, inp_ndim, dtype=torch.int64, device=inp.device)
-    _nonzero_func(inp_bool, prefix_sum, out, n_elements, inp_ndim, shape)
-
-    num_nonzeros = prefix_sum[n_elements - 1].item()
-    out = out[0:num_nonzeros]
-
-    if as_tuple:
-        return torch.unbind(out, dim=0)
+    # The tuple form treats a scalar as a one-element vector.
+    if as_tuple and inp.ndim == 0:
+        inp = inp.reshape(1)
+    rank, n = inp.ndim, inp.numel()
+    if n == 0:
+        out = torch.empty_strided(
+            (0, rank), (1, 0), dtype=torch.int64, device=inp.device
+        )
     else:
-        return out
+        flat = inp.contiguous().view(n)
+        selected = flat if flat.dtype == torch.bool else flat != 0
+        prefix_sum = selected.cumsum(dim=0, dtype=torch.int64)
+        count = int(prefix_sum[-1].item())
+        out = torch.empty_strided(
+            (count, rank), (1, count), dtype=torch.int64, device=inp.device
+        )
+        if count and rank:
+            _nonzero_func(selected, prefix_sum, out, n, rank, inp.shape, count)
+    return out.unbind(1) if as_tuple else out

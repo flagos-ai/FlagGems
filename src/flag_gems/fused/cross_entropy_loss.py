@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -8,7 +22,7 @@ from torch.nn import _reduction as _Reduction
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +45,8 @@ def celoss_indices_kernel(
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_d = tle.program_id(0)
-    pid_n = tle.program_id(1)
+    pid_d = ext.program_id(0)
+    pid_n = ext.program_id(1)
     offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
 
     tgt_ptrs = tgt_ptr + pid_n * D + offset_d
@@ -91,8 +105,8 @@ def celoss_probability_kernel(
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_d = tle.program_id(0)
-    pid_n = tle.program_id(1)
+    pid_d = ext.program_id(0)
+    pid_n = ext.program_id(1)
     offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
 
     tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
@@ -152,8 +166,8 @@ def celoss_indices_smooth_kernel(
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_d = tle.program_id(0)
-    pid_n = tle.program_id(1)
+    pid_d = ext.program_id(0)
+    pid_n = ext.program_id(1)
     offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
 
     tgt_ptrs = tgt_ptr + pid_n * D + offset_d
@@ -233,8 +247,8 @@ def celoss_indices_bwd(
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_d = tle.program_id(0)
-    pid_n = tle.program_id(1)
+    pid_d = ext.program_id(0)
+    pid_n = ext.program_id(1)
     offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
 
     tgt_ptrs = tgt_ptr + pid_n * D + offset_d
@@ -304,8 +318,8 @@ def celoss_probability_bwd(
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_d = tle.program_id(0)
-    pid_n = tle.program_id(1)
+    pid_d = ext.program_id(0)
+    pid_n = ext.program_id(1)
     offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
 
     out_grad_ptrs = out_grad_ptr + pid_n * D + offset_d
@@ -390,8 +404,8 @@ def celoss_indices_smooth_bwd(
     BLOCK_C: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_d = tle.program_id(0)
-    pid_n = tle.program_id(1)
+    pid_d = ext.program_id(0)
+    pid_n = ext.program_id(1)
     offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
 
     tgt_ptrs = tgt_ptr + pid_n * D + offset_d

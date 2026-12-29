@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
@@ -14,13 +28,12 @@ except ImportError:
     pass
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
-from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils import triton_lang_extension as ext
 
 from ..utils import MAX_GRID_SIZE_X
 from .topk import _get_finfo_val
 
 logger = logging.getLogger(__name__)
-logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 INTERPOLATION_METHOD = ["linear", "lower", "higher", "nearest", "midpoint"]
 MAX_BITONIC_M = 1024
@@ -152,8 +165,8 @@ def heur_block_n(args):
         return 1
 
 
-@libentry()
 @triton.heuristics(values={"BLOCK_Q": heur_block_q, "BLOCK_N": heur_block_n})
+@libentry()
 @triton.jit
 def quantile_kernel(
     inp,
@@ -166,8 +179,8 @@ def quantile_kernel(
     BLOCK_N: tl.constexpr,
     interpolation: tl.constexpr,
 ):
-    pid_Q = tle.program_id(0)
-    pid_N = tle.program_id(1)
+    pid_Q = ext.program_id(0)
+    pid_N = ext.program_id(1)
     ctype = inp.dtype.element_ty
 
     offsets_Q = pid_Q * BLOCK_Q + tl.arange(0, BLOCK_Q)
@@ -223,7 +236,7 @@ def quantile_bitonic_kernel(
     BLOCK_M: tl.constexpr,
     interpolation: tl.constexpr,
 ):
-    pid = tle.program_id(0)
+    pid = ext.program_id(0)
     grid_0 = tl.num_programs(0)
     ctype = inp.dtype.element_ty
 
@@ -273,7 +286,7 @@ def quantile_bitonic_kernel(
 def quantile(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
-    logger.debug("GEMS_CAMBRICON QUANTILE DIM")
+    logger.debug("GEMS_CAMBRICON QUANTILE")
     assert torch.is_floating_point(inp)
     assert dim is None or isinstance(dim, int)
     assert isinstance(q, (float, torch.Tensor))

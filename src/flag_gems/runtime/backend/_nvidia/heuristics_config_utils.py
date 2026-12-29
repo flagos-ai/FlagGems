@@ -1,3 +1,17 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import torch
 import triton
 
@@ -46,7 +60,8 @@ def argmax_heur_tile_n_non_inner(args):
     tile_k = args["TILE_K"]
 
     if n <= 128:
-        return n
+        # tl.arange needs a power of two. The kernel masks padded lanes.
+        return triton.next_power_of_2(n)
 
     target_tile = min(8192, n)
     tile_n = triton.next_power_of_2(target_tile)
@@ -315,6 +330,22 @@ def upsample_nearest2d_USE_INT32_IDX(args):
     return args["N"] * args["C"] * args["OH"] * args["OW"] <= (2**31 - 1)  # INT32 MAX
 
 
+def upsample_nearest3d_SAME_D(args):
+    return args["OD"] == args["ID"]
+
+
+def upsample_nearest3d_SAME_H(args):
+    return args["OH"] == args["IH"]
+
+
+def upsample_nearest3d_SAME_W(args):
+    return args["OW"] == args["IW"]
+
+
+def upsample_nearest3d_USE_INT32_IDX(args):
+    return args["N"] * args["C"] * args["OD"] * args["OH"] * args["OW"] <= (2**31 - 1)
+
+
 def batch_norm_heur_block_m(args):
     return min(2048, triton.next_power_of_2(args["batch_dim"]))
 
@@ -338,6 +369,7 @@ def vdot_heur_block_size(args):
 
 def mean_heur_tile_k(args):
     MAX_TILE_K = 512
+    MAX_GRID_Y = 65535
     NUM_SMS = torch.cuda.get_device_properties(
         torch.cuda.current_device()
     ).multi_processor_count
@@ -352,6 +384,10 @@ def mean_heur_tile_k(args):
             tile_k *= 2
         else:
             break
+    # Ensure grid Y dimension does not exceed CUDA limit
+    min_tile_k = triton.cdiv(args["K"], MAX_GRID_Y)
+    if min_tile_k > tile_k:
+        tile_k = triton.next_power_of_2(min_tile_k)
     return tile_k
 
 
@@ -370,6 +406,17 @@ def mean_heur_tile_n_non_inner(args):
 
 def mean_heur_one_tile_per_cta(args):
     return args["TILE_N"] >= args["N"]
+
+
+def post_layer_norm_residual_heur_tile_n(args):
+    return triton.next_power_of_2(args["N"])
+
+
+def post_layer_norm_residual_heur_tile_m(args):
+    tile_n = triton.next_power_of_2(args["N"])
+    if args["N"] <= 128:
+        return triton.cdiv(1024, tile_n)
+    return max(1, min(8, 4096 // tile_n))
 
 
 HEURISTICS_CONFIGS = {
@@ -410,6 +457,9 @@ HEURISTICS_CONFIGS = {
         "BLOCK_M": gather_heur_block_m,
         "BLOCK_N": gather_heur_block_n,
     },
+    "gather_block_quantized": {
+        "BLOCK_SIZE_N": gather_heur_block_n,
+    },
     "index_select": {
         "BLOCK_M": index_select_heur_block_m,
         "BLOCK_N": index_select_heur_block_n,
@@ -437,6 +487,10 @@ HEURISTICS_CONFIGS = {
         "ONE_TILE_PER_CTA": mean_heur_one_tile_per_cta,
         "num_warps": softmax_heur_num_warps_non_inner,
     },
+    "post_layer_norm_residual": {
+        "TILE_M": post_layer_norm_residual_heur_tile_m,
+        "TILE_N": post_layer_norm_residual_heur_tile_n,
+    },
     "softmax_inner": {
         "TILE_N": softmax_heur_tile_n_inner,
         "ONE_TILE_PER_CTA": softmax_heur_one_tile_per_cta,
@@ -462,6 +516,12 @@ HEURISTICS_CONFIGS = {
         "SAME_H": upsample_nearest2d_SAME_H,
         "SAME_W": upsample_nearest2d_SAME_W,
         "USE_INT32_IDX": upsample_nearest2d_USE_INT32_IDX,
+    },
+    "upsample_nearest3d": {
+        "SAME_D": upsample_nearest3d_SAME_D,
+        "SAME_H": upsample_nearest3d_SAME_H,
+        "SAME_W": upsample_nearest3d_SAME_W,
+        "USE_INT32_IDX": upsample_nearest3d_USE_INT32_IDX,
     },
     "var_mean": {
         "BLOCK_N": var_mean_heur_block_n,
@@ -495,7 +555,7 @@ HEURISTICS_CONFIGS = {
         "BLOCK_M": lambda args: 16,
         "BLOCK_N": lambda args: 64,
         "num_warps": lambda args: 4,
-        "num_stages": lambda args: 3,
+        "num_stages": lambda args: 2,
     },
     "elementwise_generic": {
         "BLOCK_SIZE": simple_elementwise_blocksize_heur,
