@@ -45,12 +45,14 @@ def _block_for(A, n):
     """Tile size per element width, floored by the tensor size.
 
     The largest tile that still fits the compiler's auto multi-buffer within
-    the ~192 KB unified buffer is ~16 KB per buffer: fp32 needs BLOCK=4096
-    (16 KB), while the 2-byte dtypes (fp16/bf16) can double to BLOCK=8192,
-    halving their per-tile scalar-prologue count. Flooring by the tensor size
-    keeps tiny shapes from over-processing a half-empty tile.
+    the ~192 KB unified buffer is ~16 KB per buffer, so BLOCK is derived from
+    the element width and capped at the historical 8192: the 2-byte dtypes
+    (fp16/bf16) keep BLOCK=8192, fp32/int32 halve to BLOCK=4096 (16 KB), and
+    the 8-byte dtypes (int64/fp64) must halve again to BLOCK=2048. Flooring
+    by the tensor size keeps tiny shapes from over-processing a half-empty
+    tile.
     """
-    max_block = 4096 if A.dtype == torch.float32 else 8192
+    max_block = min(16384 // A.element_size(), 8192)
     fit = max(triton.next_power_of_2(n), 1)
     return min(max_block, fit)
 
