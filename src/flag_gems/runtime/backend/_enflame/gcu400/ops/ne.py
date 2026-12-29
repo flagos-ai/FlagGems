@@ -54,8 +54,13 @@ logger = logging.getLogger(__name__)
 def ne_func(x, y):
     if x.dtype.is_fp64() or y.dtype.is_fp64():
         result = x.to(tl.float64) != y.to(tl.float64)
-    elif x.dtype.is_floating() or y.dtype.is_floating():
-        result = x.to(tl.float32) != y.to(tl.float32)
+    elif x.dtype.is_floating():
+        if y.dtype.is_floating():
+            result = x.to(tl.float32) != y.to(tl.float32)
+        else:
+            result = x != y.to(x.dtype)
+    elif y.dtype.is_floating():
+        result = x.to(y.dtype) != y
     else:
         result = x.to(tl.int64) != y.to(tl.int64)
     return tl.where(result, 1.0, 0.0)
@@ -160,6 +165,10 @@ def ne(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         if _ne_cmp_run(A, B, out):
             return out
+    if isinstance(B, torch.Tensor) and A.dtype != B.dtype:
+        from flag_gems.ops.ne import ne as _common_ne
+
+        return _common_ne(A, B)
     return ne_func(A, B)
 
 
