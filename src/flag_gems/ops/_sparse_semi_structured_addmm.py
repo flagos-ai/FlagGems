@@ -27,9 +27,22 @@ from flag_gems.utils import libentry, libtuner
 logger = logging.getLogger(__name__)
 
 
+# The 32x32x32 tuned tile exceeds MetaX C550's 4 KB/thread private-memory cap.
+if runtime.device.vendor_name == "metax":
+    SPARSE_ADDMM_CONFIGS = [
+        triton.Config(
+            {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 16},
+            num_stages=1,
+            num_warps=4,
+        ),
+    ]
+else:
+    SPARSE_ADDMM_CONFIGS = runtime.get_tuned_config("sparse_semi_structured_addmm")
+
+
 @libentry()
 @libtuner(
-    configs=runtime.get_tuned_config("sparse_semi_structured_addmm"),
+    configs=SPARSE_ADDMM_CONFIGS,
     key=["M", "N", "K4"],
 )
 @triton.jit

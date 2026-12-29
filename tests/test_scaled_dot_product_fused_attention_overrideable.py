@@ -29,10 +29,20 @@ def test_scaled_dot_product_fused_attention_overrideable(
         batch, num_head, seq_len, head_dim, dtype=dtype, device=device
     ).uniform_(-0.1, 0.1)
 
-    # Reference from torch scaled_dot_product_attention
-    ref_output = utils.to_reference(
-        torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+    use_musa_cpu_reference = (
+        flag_gems.vendor_name == "mthreads" and dtype == torch.bfloat16
     )
+    if use_musa_cpu_reference:
+        # MUSA native BF16 SDPA loses precision on some causal workloads.
+        ref_q, ref_k, ref_v = (x.cpu().float() for x in (q, k, v))
+    else:
+        # Compute the reference above the input dtype. Native BF16 SDPA loses
+        # precision on causal rows (also observed on the Nvidia triton-test
+        # lane), so the reference must not run in BF16 itself.
+        ref_q, ref_k, ref_v = (utils.to_reference(x, upcast=True) for x in (q, k, v))
+    ref_output = torch.nn.functional.scaled_dot_product_attention(
+        ref_q, ref_k, ref_v, is_causal=is_causal
+    ).to(dtype)
 
     # Get result from our implementation
     (
@@ -49,8 +59,14 @@ def test_scaled_dot_product_fused_attention_overrideable(
         q, k, v, is_causal=is_causal
     )
 
-    # Compare outputs
-    gems_assert_close(output, ref_output, dtype)
+    assert output.device == q.device
+    # The kernel casts the softmax probabilities to the value dtype before the
+    # PV dot (standard FlashAttention), as native does. Relative to an FP64
+    # reference that quantization bounds the absolute error by roughly
+    # eps(dtype) * max|V|, which exceeds the default 1e-4 atol for BF16.
+    atol = 1e-4 + torch.finfo(dtype).eps * v.float().abs().max().item()
+    actual = output.cpu() if use_musa_cpu_reference else output
+    gems_assert_close(actual, ref_output, dtype, atol=atol)
 
     # Verify return values shape and content
     assert cum_seq_q.shape == (batch, 2)

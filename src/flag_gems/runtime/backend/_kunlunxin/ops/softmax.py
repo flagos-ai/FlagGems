@@ -1061,17 +1061,18 @@ def softmax_backward_kernel_inner(
 
 
 _SB_MR_MAX_N = 4096
-# Exact (unmasked) kernel: ~16K elements per program amortizes the per-CTA
-# reduce cost. The clamped-index `_pad` kernel is very sensitive to its tile
+# Exact (unmasked) kernel: larger tiles (16K–64K elements per program)
+# amortize the per-CTA reduce cost and pair well with buffer_size_limit.
+# The clamped-index `_pad` kernel is very sensitive to its tile
 # (8K elements already collapses), so it keeps the original small schedule.
 _SB_N_TILE_M = [
     (16, 64),
     (64, 32),
     (256, 16),
-    (512, 32),
+    (512, 64),
     (1024, 16),
     (2048, 8),
-    (4096, 4),
+    (4096, 16),
 ]
 _SB_N_TILE_M_PAD = [(16, 64), (64, 32), (256, 16), (1024, 8), (2048, 4), (4096, 2)]
 _SB_WIDE = 8192
@@ -1350,6 +1351,7 @@ def _softmax_backward_launch_k1(output, grad_output, in_grad, M, N, input_dtype)
                 N=N,
                 TILE_M=TILE_M,
                 num_warps=8,
+                buffer_size_limit=2048,
             )
         else:
             softmax_backward_kernel_multirow_pad[grid](
@@ -1361,6 +1363,7 @@ def _softmax_backward_launch_k1(output, grad_output, in_grad, M, N, input_dtype)
                 W=triton.next_power_of_2(N),
                 TILE_M=TILE_M,
                 num_warps=8,
+                buffer_size_limit=2048,
             )
     else:
         if M == 1 and N >= 65536 and N % _SB_WIDE == 0 and in_grad.is_contiguous():
@@ -1449,13 +1452,13 @@ def softmax(self, dim, half_to_float=False):
 
     with torch_device_fn.device(self.device):
         if K > 1:
+            inp_t = torch.empty((M * K, N), dtype=self.dtype, device=self.device)
             inp_view = self.view(M, N, K).transpose(1, 2)
-            inp_reshaped = torch.empty((M * K, N), dtype=self.dtype, device=self.device)
-            if not tle_copy(inp_view, inp_reshaped):
-                torch.ops.aten._copy_from(inp_view, inp_reshaped, False)
+            if not tle_copy(inp_view, inp_t.view(M, K, N)):
+                torch.ops.aten._copy_from(inp_view, inp_t.view(M, K, N), False)  # allow-torch-compute  # fmt: skip
             out_reshaped = torch.empty((M * K, N), dtype=dtype, device=self.device)
 
-            _softmax_forward_launch(out_reshaped, inp_reshaped, M * K, N)
+            _softmax_forward_launch(out_reshaped, inp_t, M * K, N)
 
             out = out_reshaped.view(M, K, N).transpose(1, 2).reshape(self.shape)
         else:

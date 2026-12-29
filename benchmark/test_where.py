@@ -26,6 +26,7 @@ def _input_fn(shape, cur_dtype, device):
     yield condition, inp1, inp2
 
 
+@pytest.mark.where
 @pytest.mark.where_self
 def test_where_self():
     bench = base.GenericBenchmark(
@@ -46,6 +47,7 @@ def _input_fn_out(shape, cur_dtype, device):
     yield condition, inp1, inp2, {"out": out}
 
 
+@pytest.mark.where
 @pytest.mark.where_self_out
 def test_where_self_out():
     bench = base.GenericBenchmark(
