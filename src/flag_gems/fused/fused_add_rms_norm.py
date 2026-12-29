@@ -15,9 +15,11 @@
 import logging
 import math
 
+import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -138,7 +140,17 @@ def fused_add_rms_norm(x, residual, normalized_shape, weight, eps=1e-5):
     weight = weight.contiguous()
 
     with torch_device_fn.device(x.device):
-        if N <= 4096:
+        if (
+            runtime.device.vendor_name == "nvidia"
+            and M >= 2048
+            and 32 <= N <= 512
+            and x.dtype == residual.dtype == weight.dtype
+            and x.dtype in (torch.float16, torch.bfloat16)
+        ):
+            from flag_gems.runtime.backend._nvidia.add_rms_rows import add_rms_rows
+
+            add_rms_rows(x, residual, weight, x, M, N, eps, write_sum=True)
+        elif N <= 4096:
             BLOCK_SIZE = triton.next_power_of_2(N)
             fused_add_rms_norm_kernel[M,](
                 x, residual, weight, N, 1, N, 1, N, eps, BLOCK_SIZE

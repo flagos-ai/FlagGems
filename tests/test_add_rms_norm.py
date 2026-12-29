@@ -21,7 +21,7 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.add_rms_norm
-@pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
+@pytest.mark.parametrize("shape", [*utils.REDUCTION_SHAPES, (2049, 80), (8192, 128)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_rms_norm(shape, dtype):
     N = shape[1]

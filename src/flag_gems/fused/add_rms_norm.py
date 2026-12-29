@@ -199,7 +199,17 @@ def add_rms_norm(x1, x2, normalized_shape, weight, eps=1e-5):
     y = torch.empty_like(x1)
 
     with torch_device_fn.device(x1.device):
-        if N <= 4096:
+        if (
+            runtime.device.vendor_name == "nvidia"
+            and M >= 2048
+            and 32 <= N <= 512
+            and x1.dtype == x2.dtype == weight.dtype
+            and x1.dtype in (torch.float16, torch.bfloat16)
+        ):
+            from flag_gems.runtime.backend._nvidia.add_rms_rows import add_rms_rows
+
+            add_rms_rows(x1, x2, weight, y, M, N, eps, write_sum=False)
+        elif N <= 4096:
             BLOCK_SIZE = triton.next_power_of_2(N)
             add_rms_norm_kernel[M,](
                 y, x1, x2, weight, N, 1, N, 1, N, 1, N, eps, BLOCK_SIZE
