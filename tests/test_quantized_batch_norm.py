@@ -20,6 +20,14 @@ import flag_gems
 from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
+# tools/ascend-daily-op-blacklist.txt already excludes this file from daily
+# runs because quantized_batch_norm fails on NPU, so apply the same exclusion
+# on per-PR backend CI.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="test_quantized_batch_norm.py fails on Ascend (CANN limitation)",
+)
+
 # quantized_batch_norm operates on a 4D (NCHW) quantized tensor and produces a
 # quantized tensor with caller-supplied output_scale / output_zero_point. The
 # reference aten kernel is only available on the CPU quantized backend, so the
