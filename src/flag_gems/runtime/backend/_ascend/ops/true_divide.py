@@ -39,7 +39,7 @@ _FLAT_BLOCK = 4096
 # Larger DMA granularity pays off only while the three-buffer working set still
 # fits in the device L2 (fp16/bf16 tensors around 16M elements); HBM-saturated
 # shapes prefer the smaller tile because it keeps more requests outstanding.
-_BLOCK_LARGE = 8192
+_BLOCK_LARGE = 4096
 _LARGE_LO = 1 << 20
 _LARGE_HI = 1 << 25
 _FLAT_WARPS = 1
