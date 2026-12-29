@@ -405,8 +405,8 @@ def _cosh_out_fast_path(tensors) -> bool:
 
 
 def _foreach_cosh(self):
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH")
     if _cosh_out_fast_path(self):
-        logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH")
         return _foreach_cosh_out_fast_run(self)
     return _generic_foreach_cosh(self)
 
