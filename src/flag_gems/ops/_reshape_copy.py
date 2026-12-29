@@ -19,12 +19,16 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
 _BLOCK_SIZE = 1024
 _MAX_RANK = 8
+_INT32_LIMIT = 2**31
+_TRANSPOSE_TILE = 64
+_TRANSPOSE_TILE_64B = 32
 
 
 @triton.jit
@@ -46,6 +50,31 @@ def _reshape_copy_contig_kernel(
     offsets = offsets.to(tl.int64)
     values = tl.load(src_ptr + offsets, mask=mask)
     tl.store(dst_ptr + offsets, values, mask=mask)
+
+
+@triton.jit
+def _reshape_copy_transpose_kernel(
+    src_ptr,
+    dst_ptr,
+    rows,
+    cols,
+    TILE: tl.constexpr,
+):
+    """Tiled copy for a rank-2 fully reversed (transposed) source layout.
+
+    ``src_ptr`` carries the storage offset; for a layout with strides
+    ``(1, rows)`` the source element ``(r, c)`` sits at ``c * rows + r``.
+    The destination is contiguous row-major, so ``(r, c)`` sits at
+    ``r * cols + c``. Tiling keeps both the load and store lanes contiguous
+    along one axis, avoiding the per-element div/mod decomposition.
+    """
+    pid_r = tl.program_id(axis=0)
+    pid_c = tl.program_id(axis=1)
+    r = pid_r * TILE + tl.arange(0, TILE)
+    c = pid_c * TILE + tl.arange(0, TILE)
+    mask = (r[:, None] < rows) & (c[None, :] < cols)
+    values = tl.load(src_ptr + c[None, :] * rows + r[:, None], mask=mask)
+    tl.store(dst_ptr + r[:, None] * cols + c[None, :], values, mask=mask)
 
 
 @triton.jit
@@ -150,6 +179,29 @@ def _reshape_copy(self: torch.Tensor, size):
                 out,
                 numel,
                 BLOCK_SIZE=_BLOCK_SIZE,
+            )
+            return out
+
+        # Tiled transpose copy for Iluvatar only: its masked tile stores for
+        # partial tiles (e.g. a 6x4 transpose) are miscompiled on Ascend, so
+        # other vendors stay on the generic strided kernel.
+        if (
+            runtime.device.vendor_name == "iluvatar"
+            and self.dim() == 2
+            and numel < _INT32_LIMIT
+            and self.stride(0) == 1
+            and self.stride(1) == self.shape[0]
+        ):
+            rows, cols = self.shape
+            tile = _TRANSPOSE_TILE_64B if self.element_size() >= 8 else _TRANSPOSE_TILE
+            grid = (triton.cdiv(rows, tile), triton.cdiv(cols, tile))
+            _reshape_copy_transpose_kernel[grid](
+                self,
+                out,
+                rows,
+                cols,
+                TILE=tile,
+                num_warps=8,
             )
             return out
 

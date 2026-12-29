@@ -28,8 +28,26 @@ from flag_gems.utils import triton_lang_extension as tle
 logger = logging.getLogger(__name__)
 
 
+def _non_inner_num_warps(args):
+    """Warps for the non-inner kernel, tuned per k-tile width.
+
+    The shared ``softmax_non_inner`` config always asks for four warps, but a
+    ``TILE_K`` of four combined with four or more warps aborts the worker on this
+    backend (``syncWorkerFunction`` raises a Sip error, then the KMD reports a
+    Sip exception) whatever ``TILE_N`` and the row count are, so that tile keeps
+    two warps. Wider k tiles run fine with four, and they are the ones that need
+    them.
+    """
+    return 2 if args["TILE_K"] == 4 else 4
+
+
+# Same tiling as the shared config: only the warp count is decided here.
+_NON_INNER_HEURISTICS = dict(runtime.get_heuristic_config("softmax_non_inner"))
+_NON_INNER_HEURISTICS["num_warps"] = _non_inner_num_warps
+
+
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("softmax_non_inner"))
+@triton.heuristics(_NON_INNER_HEURISTICS)
 @triton.jit
 def logsumexp_kernel_non_inner(
     output_ptr,

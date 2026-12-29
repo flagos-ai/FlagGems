@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -124,6 +127,27 @@ _SPECIAL_CASES = tu.selected_cases(
 # of a larger buffer whose stride(0) is still packed.
 _MASK_LAYOUTS = ["plain", "offset"]
 
+_KL3 = (
+    flag_gems.vendor_name == "kunlunxin"
+    and triton.runtime.driver.active.get_current_target().arch == 3
+)
+# Native ATen can fall back to a missing CPU kernel on KL3 and Ascend.
+_USE_CPU_REFERENCE = _KL3 or flag_gems.vendor_name == "ascend"
+
+# The other backends use the native ATen reference. Measured on GCU
+# (enflame): torch.ops.aten._sparse_semi_structured_apply_dense is registered for the
+# CUDA dispatch key only, so this build raises NotImplementedError for both CPU and
+# PrivateUse1 tensors and no reference value can be computed.  The FlagGems kernel
+# itself runs on GCU, so only these reference-dependent cases are skipped and the
+# argument-contract families keep their enflame coverage.
+_ATEN_REFERENCE_SKIP = pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "aten::_sparse_semi_structured_apply_dense has no CPU/PrivateUse1 kernel in "
+        "this build, so the reference value cannot be computed"
+    ),
+)
+
 # Excluded, with no case derived from it: a row-strided mask view (buffer[::2],
 # stride(0) != 8 * size(1)). The mask checks read dim(), size(0), size(1),
 # stride(1), size(2), stride(2) and the dtype only, so the measured build ignores
@@ -208,8 +232,29 @@ def _make_offset_mask(rows, cols, device, seed=1):
     return _rand_bytes((total + _VIEW_PAD,), device, seed)[_VIEW_PAD:].view(shape)
 
 
+def _apply_reference(x, mask):
+    if not _USE_CPU_REFERENCE:
+        return torch.ops.aten._sparse_semi_structured_apply_dense(x, mask)
+
+    # Copy the storage without a device transpose, then restore the original view.
+    if x.device.type != "cpu":
+        x = torch.empty(0, dtype=x.dtype, device="cpu").set_(
+            x.untyped_storage().cpu(), x.storage_offset(), x.size(), x.stride()
+        )
+    rows, cols = mask.shape[:2]
+    shifts = torch.arange(8, dtype=torch.uint8, device="cpu")
+    bits = ((mask.cpu().unsqueeze(-1) >> shifts) & 1).bool()
+    # Each 8x8 tile contains four 4x4 quadrants in packed byte order.
+    tiles = bits.reshape(rows, cols, 2, 2, 4, 4)
+    keep = tiles.permute(0, 2, 4, 1, 3, 5).reshape(rows * 8, cols * 8)
+    return torch.where(keep[: x.size(0), : x.size(1)], x, 0)
+
+
 def _colmajor(inp):
     """The same values as a 2-D tensor whose stride(0) == 1."""
+    if _KL3:
+        # Keep the column-major strides without running a device transpose.
+        return inp.cpu().t().contiguous().to(inp.device).t()
     return inp.t().contiguous().t()
 
 
@@ -224,8 +269,11 @@ def _offset_input(rows, cols, layout, dtype, value_range):
 
 
 @pytest.mark.sparse_semi_structured_apply_dense
+@_ATEN_REFERENCE_SKIP
 @pytest.mark.parametrize("shape,dtype,value_range,layout,mask_pattern", _MAIN_CASES)
-@pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
+@pytest.mark.skipif(
+    cfg.TO_CPU and not _USE_CPU_REFERENCE, reason="Unsupported in CPU mode"
+)
 def test__sparse_semi_structured_apply_dense(
     shape, dtype, value_range, layout, mask_pattern
 ):
@@ -237,15 +285,18 @@ def test__sparse_semi_structured_apply_dense(
     mask = _make_mask(shape[0], shape[1], mask_pattern, flag_gems.device)
     ref_mask = tu.to_reference(mask)
 
-    ref_out = torch.ops.aten._sparse_semi_structured_apply_dense(ref_inp, ref_mask)
+    ref_out = _apply_reference(ref_inp, ref_mask)
     res_out = flag_gems._sparse_semi_structured_apply_dense(inp, mask)
 
     tu.assert_result_equal(res_out, ref_out)
 
 
 @pytest.mark.sparse_semi_structured_apply_dense
+@_ATEN_REFERENCE_SKIP
 @pytest.mark.parametrize("dtype,scenario,mask_pattern", _SPECIAL_CASES)
-@pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
+@pytest.mark.skipif(
+    cfg.TO_CPU and not _USE_CPU_REFERENCE, reason="Unsupported in CPU mode"
+)
 def test__sparse_semi_structured_apply_dense_special_values(
     dtype, scenario, mask_pattern
 ):
@@ -269,15 +320,18 @@ def test__sparse_semi_structured_apply_dense_special_values(
     )
     ref_mask = tu.to_reference(mask)
 
-    ref_out = torch.ops.aten._sparse_semi_structured_apply_dense(ref_inp, ref_mask)
+    ref_out = _apply_reference(ref_inp, ref_mask)
     res_out = flag_gems._sparse_semi_structured_apply_dense(inp, mask)
 
     tu.assert_result_equal(res_out, ref_out)
 
 
 @pytest.mark.sparse_semi_structured_apply_dense
+@_ATEN_REFERENCE_SKIP
 @pytest.mark.parametrize("shape,layout,dtype", _MASK_LAYOUT_CASES)
-@pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
+@pytest.mark.skipif(
+    cfg.TO_CPU and not _USE_CPU_REFERENCE, reason="Unsupported in CPU mode"
+)
 def test__sparse_semi_structured_apply_dense_mask_layout(shape, layout, dtype):
     inp = tu.make_input(dtype, shape, ["-1", "1"])
     ref_inp = tu.to_reference(inp)
@@ -288,15 +342,18 @@ def test__sparse_semi_structured_apply_dense_mask_layout(shape, layout, dtype):
         mask = _make_offset_mask(shape[0], shape[1], flag_gems.device)
     ref_mask = tu.to_reference(mask)
 
-    ref_out = torch.ops.aten._sparse_semi_structured_apply_dense(ref_inp, ref_mask)
+    ref_out = _apply_reference(ref_inp, ref_mask)
     res_out = flag_gems._sparse_semi_structured_apply_dense(inp, mask)
 
     tu.assert_result_equal(res_out, ref_out)
 
 
 @pytest.mark.sparse_semi_structured_apply_dense
+@_ATEN_REFERENCE_SKIP
 @pytest.mark.parametrize("shape,layout,operand,dtype", _VIEW_CASES)
-@pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
+@pytest.mark.skipif(
+    cfg.TO_CPU and not _USE_CPU_REFERENCE, reason="Unsupported in CPU mode"
+)
 def test__sparse_semi_structured_apply_dense_offset_views(
     shape, layout, operand, dtype
 ):
@@ -312,19 +369,20 @@ def test__sparse_semi_structured_apply_dense_offset_views(
     ref_inp = tu.to_reference(inp)
     ref_mask = tu.to_reference(mask)
 
-    ref_out = torch.ops.aten._sparse_semi_structured_apply_dense(ref_inp, ref_mask)
+    ref_out = _apply_reference(ref_inp, ref_mask)
     res_out = flag_gems._sparse_semi_structured_apply_dense(inp, mask)
 
     tu.assert_result_equal(res_out, ref_out)
 
 
-# The negative families below assert the rejections of the operator's CUDA
-# implementation, which the compile guard (USE_ROCM / _MSC_VER / CUDA_VERSION <
-# 11.8) excludes from other builds and which native_functions.yaml registers under
-# the CUDA dispatch key only. They are scoped to the measured vendor by the static
-# tables below.
-_NEGATIVE_CHECKS_VENDOR = "nvidia"
-_NEGATIVE_CHECKS_ACTIVE = flag_gems.vendor_name == _NEGATIVE_CHECKS_VENDOR
+# The negative families below assert the argument-contract rejections, which the
+# compile guard (USE_ROCM / _MSC_VER / CUDA_VERSION < 11.8) excludes from some
+# builds and which native_functions.yaml registers under the CUDA dispatch key
+# only. They are scoped to the measured vendors by the static tables below:
+# enflame validates the same contract ahead of any kernel launch, so the tables
+# are shared with nvidia. These cases need no aten reference.
+_NEGATIVE_CHECKS_VENDORS = ("nvidia", "enflame")
+_NEGATIVE_CHECKS_ACTIVE = flag_gems.vendor_name in _NEGATIVE_CHECKS_VENDORS
 
 # The scalar-type check runs before any data access, so these inputs are all
 # zeros: a random generator would already fail for the integer, bool and float8
@@ -421,10 +479,43 @@ def test__sparse_semi_structured_apply_dense_invalid_mask(defect):
         flag_gems._sparse_semi_structured_apply_dense(inp, mask)
 
 
+@_ATEN_REFERENCE_SKIP
 def test_sparse_semi_structured_apply_dense_dispatch():
     """Smoke-test the dispatcher path."""
     x = torch.randn(32, 64, dtype=torch.float16, device=flag_gems.device)
     tm = torch.randint(0, 256, (4, 8, 8), dtype=torch.uint8, device=flag_gems.device)
     res = flag_gems._sparse_semi_structured_apply_dense(x, tm)
-    ref = torch.ops.aten._sparse_semi_structured_apply_dense(x, tm)
+    ref = _apply_reference(x, tm)
     assert torch.equal(res.cpu(), ref.cpu())
+
+
+@pytest.mark.sparse_semi_structured_apply_dense
+@pytest.mark.skipif(not _KL3, reason="KL3 byte-addressed masks")
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("split", [False, True])
+def test_dense_unaligned_mask_kl3(dtype, split, monkeypatch):
+    # Partial tiles on both axes and a mask starting one byte into storage.
+    rows, cols = 9, 129
+    shape = _mask_shape(rows, cols)
+    total = shape[0] * shape[1] * shape[2]
+    mask = _rand_bytes((total + 1,), flag_gems.device, seed=1)[1:].view(shape)
+    generator = torch.Generator(device="cpu").manual_seed(1)
+    words = torch.randint(
+        -32768,
+        32768,
+        (rows, cols),
+        dtype=torch.int16,
+        device="cpu",
+        generator=generator,
+    )
+    x = words.view(dtype).to(flag_gems.device)
+    if split:
+        # Force both grid axes and the wide index path on a small tensor.
+        backend = importlib.import_module(
+            flag_gems._sparse_semi_structured_apply_dense.__module__
+        )
+        monkeypatch.setattr(backend, "_MAX_GRID_PROGRAMS", 2)
+        monkeypatch.setattr(backend, "_INT32_MAX", 10)
+    result = flag_gems._sparse_semi_structured_apply_dense(x, mask)
+    expected = _apply_reference(words, mask)
+    utils.gems_assert_equal(result.cpu().view(torch.int16), expected)
