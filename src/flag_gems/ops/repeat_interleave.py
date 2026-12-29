@@ -586,11 +586,40 @@ def _needs_gather(inp):
     return inp.is_complex() or (torch.is_grad_enabled() and inp.requires_grad)
 
 
+@triton.jit
+def _copy_complex_lanes(
+    src, dst, n, NEG: tl.constexpr, CONJ: tl.constexpr, BLOCK: tl.constexpr
+):
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    step = tl.num_programs(0).to(tl.int64) * BLOCK
+    for offset in range(start, n, step):
+        i = offset + tl.arange(0, BLOCK)
+        value = tl.load(src + i, i < n, other=0)
+        if NEG:
+            value = -value
+        if CONJ:
+            value = tl.where(i % 2 != 0, -value, value)
+        tl.store(dst + i, value, i < n)
+
+
 def _gather_values(inp):
     if not inp.is_complex():
         return resolve_neg(inp) if inp.is_neg() else inp
     if not (inp.is_conj() or inp.is_neg()):
         return torch.view_as_real(inp)
+
+    if inp.device.type == "npu":
+        # Preserve both interleaved lanes when flattening a non-dense logical view.
+        physical = inp.conj() if inp.is_conj() else inp
+        if physical.is_neg():
+            physical = physical._neg_view()
+        lanes = torch.view_as_real(physical).contiguous()
+        values = torch.empty_like(lanes)
+        grid = (min(triton.cdiv(lanes.numel(), 256), 65535),)
+        _copy_complex_lanes[grid](
+            lanes, values, lanes.numel(), inp.is_neg(), inp.is_conj(), BLOCK=256
+        )
+        return values
 
     import flag_gems
 
