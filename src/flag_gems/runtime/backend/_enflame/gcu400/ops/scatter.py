@@ -22,6 +22,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.scatter import (
+    _can_use_dense_scatter,
+    _scatter_value,
     clear,
     gather,
     scalar_scatter_layout,
@@ -456,6 +458,8 @@ def _enflame_scatter_invoke(inputs, p):
 
 def _enflame_scatter_vjp(grad, inputs, p):
     dim, index = p["dim"], p["index"]
+    grad = _scatter_value(grad)
+    index = _scatter_value(index)
     dx = clear(grad, dim, index)
     if not p["need_src"]:
         return dx, None
@@ -491,6 +495,10 @@ def _scatter_autograd(inputs, p):
 
 
 def scatter(inp, dim, index, src, reduce=None):
+    if not _can_use_dense_scatter(inp, index, src):
+        from flag_gems.ops.scatter import scatter as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ENFLAME_GCU400 SCATTER")
     if reduce is not None or not isinstance(src, torch.Tensor):
         return _scatter_forward_impl(inp, dim, index, src, reduce)
@@ -498,6 +506,10 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
+    if not _can_use_dense_scatter(inp, index, src):
+        from flag_gems.ops.scatter import scatter_ as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ENFLAME_GCU400 SCATTER_")
 
     orig_dtype = inp.dtype
