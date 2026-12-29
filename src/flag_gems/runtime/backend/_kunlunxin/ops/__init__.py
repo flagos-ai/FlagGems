@@ -273,6 +273,12 @@ from ._sparse_sum_backward import (  # noqa: F401
 
 # Imported for its process-global ``aten::_to_dense`` (SparseCUDA) override.
 from ._sparse_to_dense import _to_dense_impl  # noqa: F401
+from ._special_backward_alias import (  # noqa: F401
+    special_entr_backward,
+    special_erfcx_backward,
+    special_i0e_backward,
+    special_i1_backward,
+)
 from ._stack import _stack  # noqa: F401
 from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
     _thnn_differentiable_gru_cell_backward,
@@ -2530,9 +2536,11 @@ __all__ = [
     "special_chebyshev_polynomial_w",
     "special_chebyshev_polynomial_w_out",
     "special_digamma",
+    "special_entr_backward",
     "special_erf",
     "special_erfc",
     "special_erfcx",
+    "special_erfcx_backward",
     "special_erfinv",
     "special_erfinv_",
     "special_erfinv_out",
@@ -2547,7 +2555,9 @@ __all__ = [
     "special_i0",
     "special_i0_out",
     "special_i0e",
+    "special_i0e_backward",
     "special_i0e_out",
+    "special_i1_backward",
     "special_i1e",
     "special_i1e_out",
     "special_legendre_polynomial_p",
