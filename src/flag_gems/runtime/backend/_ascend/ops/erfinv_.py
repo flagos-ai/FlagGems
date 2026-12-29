@@ -69,7 +69,10 @@ def _erfinv_kernel(in_ptr, out_ptr, numel, BLOCK: tl.constexpr, LOW_PREC: tl.con
     # with tl.where only when branch 2 was actually computed. Correctness is
     # preserved for any block that does contain a w >= 5 element.
     p = p1
-    block_max_w = tl.max(tl.where(mask, w, 0.0))
+    # Out-of-domain |x| > 1 produces w = NaN; neutralize NaN in the reduction
+    # so it cannot hide a neighbouring element that needs the branch-2 tail.
+    w_for_max = tl.where(w == w, w, 0.0)
+    block_max_w = tl.max(tl.where(mask, w_for_max, 0.0))
     if block_max_w >= 5.0:
         w2 = tl.sqrt(w) - 3.0
         p2 = -0.000200214257
