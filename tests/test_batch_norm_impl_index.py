@@ -6,6 +6,12 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _expected_stats_dtype(fn, dtype):
+    if fn.__module__.startswith("flag_gems.ops."):
+        return torch.promote_types(dtype, torch.float32)
+    return dtype
+
+
 @pytest.mark.batch_norm_impl_index
 @pytest.mark.parametrize(
     "shape",
@@ -91,8 +97,35 @@ def test__batch_norm_impl_index(shape, dtype, affine):
         True,
     )
 
+    stats_dtype = _expected_stats_dtype(flag_gems._batch_norm_impl_index, dtype)
     utils.gems_assert_close(res_out, ref_out, dtype)
-    utils.gems_assert_close(res_save_mean, ref_save_mean, dtype)
-    utils.gems_assert_close(res_save_var, ref_save_var, dtype)
+    utils.gems_assert_close(res_save_mean, ref_save_mean, stats_dtype)
+    utils.gems_assert_close(res_save_var, ref_save_var, stats_dtype)
     utils.gems_assert_close(running_mean, ref_running_mean, dtype)
     utils.gems_assert_close(running_var, ref_running_var, dtype)
+
+
+@pytest.mark.batch_norm_impl_index
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+@pytest.mark.parametrize("training", [True, False])
+def test_batch_norm_impl_index_saved_stats_dtype(dtype, training):
+    if dtype == torch.float64 and not flag_gems.runtime.device.support_fp64:
+        pytest.skip("FP64 not supported")
+    if not flag_gems._batch_norm_impl_index.__module__.startswith("flag_gems.ops."):
+        pytest.skip("backend uses vendor _batch_norm_impl_index override")
+
+    device = flag_gems.device
+    stats_dtype = torch.promote_types(dtype, torch.float32)
+    x = torch.randn((4, 8, 12), dtype=dtype, device=device)
+    w = torch.ones(8, dtype=dtype, device=device)
+    b = torch.zeros(8, dtype=dtype, device=device)
+    rm = torch.zeros(8, dtype=stats_dtype, device=device)
+    rv = torch.ones(8, dtype=stats_dtype, device=device)
+    out, save_mean, save_invstd, _, _ = flag_gems._batch_norm_impl_index(
+        x, w, b, rm, rv, training, 0.1, 1e-5, True
+    )
+    assert out.dtype == dtype
+    assert save_mean.dtype == stats_dtype
+    assert save_invstd.dtype == stats_dtype

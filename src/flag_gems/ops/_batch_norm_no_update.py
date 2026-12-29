@@ -172,8 +172,9 @@ def _batch_norm_no_update(
 
     # Return 4 tensors to match aten schema: (output, save_mean, save_var, reserved)
     # save_mean and save_var are empty tensors as we don't compute batch statistics
-    save_mean = torch.empty((0,), dtype=input.dtype, device=input.device)
-    save_var = torch.empty((0,), dtype=input.dtype, device=input.device)
+    stats_dtype = torch.promote_types(input.dtype, torch.float32)
+    save_mean = torch.empty((0,), dtype=stats_dtype, device=input.device)
+    save_var = torch.empty((0,), dtype=stats_dtype, device=input.device)
     reserved = torch.empty((0,), dtype=torch.uint8, device=input.device)
 
     return output.view_as(input), save_mean, save_var, reserved

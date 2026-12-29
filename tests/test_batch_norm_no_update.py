@@ -82,3 +82,31 @@ def test_batch_norm_no_update(shape, dtype, affine):
     )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.batch_norm_no_update
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_batch_norm_no_update_saved_stats_dtype(dtype):
+    if dtype == torch.float64 and not flag_gems.runtime.device.support_fp64:
+        pytest.skip("FP64 not supported")
+    if not flag_gems._batch_norm_no_update.__module__.startswith("flag_gems.ops."):
+        pytest.skip("backend uses vendor _batch_norm_no_update override")
+
+    device = flag_gems.device
+    stats_dtype = torch.promote_types(dtype, torch.float32)
+    x = torch.randn((4, 8, 12), dtype=dtype, device=device)
+    w = torch.ones(8, dtype=dtype, device=device)
+    b = torch.zeros(8, dtype=dtype, device=device)
+    rm = torch.zeros(8, dtype=stats_dtype, device=device)
+    rv = torch.ones(8, dtype=stats_dtype, device=device)
+    out, save_mean, save_var, reserved = flag_gems._batch_norm_no_update(
+        x, w, b, rm, rv, 0.1, 1e-5
+    )
+    assert out.dtype == dtype
+    assert save_mean.shape == (0,)
+    assert save_var.shape == (0,)
+    assert save_mean.dtype == stats_dtype
+    assert save_var.dtype == stats_dtype
+    assert reserved.dtype == torch.uint8
