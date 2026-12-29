@@ -625,6 +625,62 @@ def ref_fmod(a, b, *, scalar_dtype=None):
     return ref
 
 
+def _max_nan_reference_leaf(inp):
+    """Leaf for the NaN-propagating max/max_dim reference.
+
+    Kunlunxin: the native device max/max_dim drops NaN and the backend advertises
+    no fp64, so the reference runs on CPU in float64 (``to_reference(...,
+    upcast=True)`` would only reach float32 there). Other backends keep the
+    shared ``to_reference(..., upcast=True)`` path.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        return inp.detach().to("cpu", torch.float64).requires_grad_(True)
+    return to_reference(inp, True).requires_grad_(True)
+
+
+def ref_max_nan(inp):
+    """Reference full-reduction max for an input that may contain NaN.
+
+    Kunlunxin's native device max drops NaN while the FlagGems reduction follows
+    the NaN-propagating contract; there the reference is computed on CPU in
+    float64 and returned in the input dtype/device (or CPU under ``--ref cpu``).
+    Other backends keep the shared ``to_reference`` path.
+    """
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.max(to_reference(inp))
+    ref = torch.max(inp.detach().to("cpu", torch.float64))
+    return ref.to(inp.dtype).to("cpu" if TO_CPU else inp.device)
+
+
+def ref_max_dim_nan(inp, dim, keepdim=False):
+    """Reference ``(values, indices)`` of ``torch.max(inp, dim, keepdim)``.
+
+    Uses the same vendor-aware reference leaf as :func:`ref_max_nan`; values and
+    indices are on the leaf's dtype/device (CPU float64 on kunlunxin).
+    """
+    leaf = _max_nan_reference_leaf(inp)
+    return torch.max(leaf, dim=dim, keepdim=keepdim)
+
+
+def ref_max_backward_nan(grad_output, inp, dim=None, keepdim=False):
+    """Reference gradient of ``torch.max`` for a NaN-containing input.
+
+    Kunlunxin: computed on CPU in float64 because the backend advertises no
+    fp64, so ``to_reference(..., upcast=True)`` would only reach float32 there.
+    Other backends use the shared ``to_reference(..., upcast=True)`` path.
+    """
+    leaf = _max_nan_reference_leaf(inp)
+    if flag_gems.vendor_name == "kunlunxin":
+        grad_ref = grad_output.detach().to("cpu", torch.float64)
+    else:
+        grad_ref = to_reference(grad_output, True)
+    if dim is None:
+        ref_out = torch.max(leaf)
+    else:
+        ref_out = torch.max(leaf, dim=dim, keepdim=keepdim).values
+    return torch.autograd.grad(ref_out, leaf, grad_ref)[0]
+
+
 def ref_thnn_fused_lstm_cell(input_gates, hidden_gates, cx, input_bias, hidden_bias):
     """Reference ``(hy, cy)`` for the fused LSTM-cell forward.
 
