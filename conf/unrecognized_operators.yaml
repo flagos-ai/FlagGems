@@ -3853,6 +3853,16 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: flash_attn_varlen_fun
+  description: Reference implementation of variable-length attention, exported as flag_gems.flash_attn_varlen_fun.
+  for:
+  - flash_attn_varlen_fun
+  labels:
+  - non-aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: flash_mla_with_kvcache
   description: Multi-head latent attention decode with a paged KV cache.
   for:
