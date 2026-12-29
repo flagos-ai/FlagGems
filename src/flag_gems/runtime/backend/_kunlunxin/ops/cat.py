@@ -20,6 +20,7 @@ import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+from flag_gems.utils.memory_overlap import assert_no_overlap
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -59,12 +60,14 @@ def copy_func(x):
     return x
 
 
-def _copy_single(a: torch.Tensor) -> torch.Tensor:
+def _copy_single(a: torch.Tensor, dim: int) -> torch.Tensor:
     """Return a fresh contiguous-holding copy of ``a`` (torch.cat never aliases).
 
     Uses the same tuned strided-aware copy as the multi-input paths so that a
     single (possibly non-contiguous) input is materialized exactly like ATen.
     """
+    if not -a.ndim <= dim < a.ndim:
+        raise IndexError("cat dimension out of range")
     out = torch.empty(a.shape, dtype=a.dtype, device=a.device)
     if a.numel():
         in_view = StridedBuffer(a, a.shape, a.stride())
@@ -152,7 +155,7 @@ def _cat_forward(
     if len(A) == 0:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
     if len(A) == 1:
-        return _copy_single(A[0])
+        return _copy_single(A[0], dim)
 
     # remove torch.Size([0]) tensors
     empty_template = A[0]
@@ -168,7 +171,7 @@ def _cat_forward(
             device=empty_template.device,
         )
     elif len(A) == 1:
-        return _copy_single(A[0])
+        return _copy_single(A[0], dim)
 
     assert dim >= -A[0].ndim and dim < A[0].ndim, f"Invalid dim: {dim}"
     # Convert negative dim to positive
@@ -378,6 +381,30 @@ def cat_out(
     # the exact same tuned StridedBuffer + pointwise_dynamic `copy_func` path
     # that the kunlunxin `cat` override already uses (bounded tiles + autoGrid +
     # libentry cache), just writing into the caller-provided `out`.
+    if (
+        not out.is_contiguous()
+        or (len(A) == 1 and not -A[0].ndim <= dim < A[0].ndim)
+        or any(
+            t.ndim == 0
+            or t.numel() == 0
+            or not t.is_contiguous()
+            or t.numel() > 2**31 - 1
+            or t.device != out.device
+            or t.dtype != out.dtype
+            or t.dtype != A[0].dtype
+            for t in A
+        )
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    output_numel = sum(t.numel() for t in A)
+    for tensor in A:
+        assert_no_overlap(out, tensor)
+        if output_numel != out.numel():
+            assert_no_overlap(out, tensor, destination_numel=output_numel)
     logger.debug("GEMS_KUNLUNXIN CAT_OUT")
 
     if len(A) == 0:
@@ -569,6 +596,19 @@ def cat(A, dim=0):
     tensors = tuple(A)
     if _needs_graph_op(tensors):
         return _cat_graph(list(tensors), dim)
+    if any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != tensors[0].dtype
+        or t.device != tensors[0].device
+        for t in tensors
+    ):
+        from flag_gems.ops.cat import cat as common_cat
+
+        return common_cat(tensors, dim)
+    # Retain the tuned upstream backward for the eligible homogeneous path.
     if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
         return CatFunction.apply(dim, *tensors)
     return _cat_forward(tensors, dim)

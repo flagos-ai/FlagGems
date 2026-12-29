@@ -95,6 +95,7 @@ backends:
       - decorator==5.1.1
       - attrs==24.2.0
       - psutil==6.0.0
+      - pandas==3.1.2
 
   ascend-cann900:
     python: "3.11"
@@ -116,6 +117,7 @@ backends:
       - decorator==5.2.1
       - attrs==25.3.0
       - psutil==7.0.0
+      - pandas==3.1.2
 
   ascend-flagos:
     python: "3.11"
@@ -129,6 +131,7 @@ backends:
       - decorator==5.2.1
       - attrs==25.3.0
       - psutil==7.0.0
+      - pandas==3.1.2
 
   biren-br2xx:
     python: "3.10"
