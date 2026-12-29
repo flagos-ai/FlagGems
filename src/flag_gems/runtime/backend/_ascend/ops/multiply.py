@@ -21,6 +21,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from .mul import mul
+
 logger = logging.getLogger(__name__)
 
 
@@ -196,6 +198,9 @@ def _pad(vals, pad_val, n):
 
 def multiply(A, B):
     logger.debug("GEMS_ASCEND MULTIPLY")
+    if not isinstance(B, torch.Tensor):
+        return mul(A, B)
+
     out_dtype = torch.promote_types(A.dtype, B.dtype)
     bshape = torch.broadcast_shapes(A.shape, B.shape)
     out = torch.empty(bshape, dtype=out_dtype, device=A.device)
