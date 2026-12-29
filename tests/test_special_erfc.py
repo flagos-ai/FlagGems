@@ -27,7 +27,8 @@ def test_special_erfc_small_int(shape, dtype):
     x = torch.randint(-10, 10, shape, dtype=torch.int32, device=flag_gems.device).to(
         dtype
     )
-    ref_x = utils.to_reference(x)
+    # Ascend aclnnErfc does not accept integral inputs; use CPU ATen.
+    ref_x = x.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(x)
     ref_out = torch.ops.aten.special_erfc(ref_x)
     act_out = flag_gems.special_erfc(x)
     utils.gems_assert_close(act_out, ref_out, torch.float32, equal_nan=True)
