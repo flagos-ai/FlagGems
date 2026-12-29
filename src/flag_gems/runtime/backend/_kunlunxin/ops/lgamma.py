@@ -149,7 +149,12 @@ def _p80_lgam_stirling(zz):
     se = 7.936507936507937e-04  # B6 / (6*5)
     se = se * t2 - 2.777777777777778e-03  # B4 / (4*3)
     se = se * t2 + 8.333333333333333e-02  # B2 / (2*1)
-    return (zz - 0.5) * tl.log(zz) - zz + 0.91893853320467274178 + t * se
+    # Evaluate zz * (log(zz) - 1) directly: forming (zz - 0.5) * log(zz) first
+    # overflows fp32 for zz > ~3.9e36 even when the final lgamma (which is
+    # smaller by ~zz) still fits in the output dtype, turning a finite result
+    # into +inf. The two forms are algebraically identical.
+    lg = tl.log(zz)
+    return zz * (lg - 1.0) - 0.5 * lg + 0.91893853320467274178 + t * se
 
 
 @triton.jit
