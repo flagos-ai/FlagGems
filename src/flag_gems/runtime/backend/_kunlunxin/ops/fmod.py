@@ -6,6 +6,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.fmod import fmod_tensor as _generic_fmod_tensor
+from flag_gems.ops.fmod import fmod_tensor_ as _generic_fmod_tensor_
 from flag_gems.utils import tl_extra_shim
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -82,8 +84,9 @@ def _fmod_pow2(x, y):
 )
 @triton.jit
 def fmod_func(x, y):
-    dtype = x.dtype
-    return _fmod(x.to(tl.float32), y.to(tl.float32)).to(dtype)
+    # Tensor divisors have no quotient bound. The FMA shortcut also returns
+    # infinity instead of NaN for an infinite dividend.
+    return tl_extra_shim.fmod(x.to(tl.float32), y.to(tl.float32)).to(x.dtype)
 
 
 @pointwise_dynamic(
@@ -100,9 +103,10 @@ def fmod_func_tensor_scalar(x, y):
 )
 @triton.jit
 def fmod_func_tensor_scalar_libdevice(x, y):
-    # Exactly-rounded fp32 fmod over the whole dtype range (libdevice fmodf).
-    dtype = x.dtype
-    return tl_extra_shim.fmod(x.to(tl.float32), y.to(tl.float32)).to(dtype)
+    # A Python scalar rounds to the floating tensor dtype before opmath.
+    if x.dtype.is_fp16() or x.dtype.is_bf16():
+        y = y.to(x.dtype)
+    return tl_extra_shim.fmod(x.to(tl.float32), y.to(tl.float32)).to(x.dtype)
 
 
 @pointwise_dynamic(
@@ -114,11 +118,22 @@ def fmod_func_tensor_scalar_pow2(x, y):
     return _fmod_pow2(x.to(tl.float32), y.to(tl.float32)).to(dtype)
 
 
-def fmod_tensor(A, B):
-    return fmod_func(A, B)
-
-
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _use_float_kernel(A, B):
+    # The fast kernel widens both inputs directly to fp32. Mixed operands
+    # must first round to their common dtype, and integers must stay exact.
+    return A.dtype == B.dtype and A.dtype in _FLOAT_DTYPES
+
+
+def fmod_tensor(A, B):
+    logger.debug("GEMS_KUNLUNXIN FMOD_TENSOR")
+    if not _use_float_kernel(A, B) or (
+        torch.is_grad_enabled() and (A.requires_grad or B.requires_grad)
+    ):
+        return _generic_fmod_tensor(A, B)
+    return fmod_func(A, B)
 
 
 def _pow2_divisor(B):
@@ -156,6 +171,9 @@ def fmod_scalar(A, B):
 
 
 def fmod_tensor_(A, B):
+    logger.debug("GEMS_KUNLUNXIN FMOD_TENSOR_")
+    if not _use_float_kernel(A, B):
+        return _generic_fmod_tensor_(A, B)
     return fmod_func(A, B, out0=A)
 
 
@@ -168,16 +186,8 @@ def fmod_scalar_(A, B):
 # ---------------------------------------------------------------------------
 # fmod_scalar_ (aten::fmod_.Scalar, in-place) fast path.
 #
-# Integrated from the generation166 candidate
-# (sha256 7ee7bf945cc7b34fe15e023e0721b884dd2e12ca7512893c56fa829182241f37)
-# with two correctness repairs against the accepted `_fmod` above:
-#   * quotient-boundary off-by-one: reuse `_fmod` (FMA residual + fire mask)
-#     instead of the candidate's bare `a - trunc(div_rn(a, b)) * b`;
-#   * premature scalar rounding: keep the divisor at fp32 instead of rounding
-#     it to the element dtype, matching the float64 master reference used for
-#     fp16/bf16.
-# Only this in-place scalar entry point uses the candidate; the tensor and
-# non-in-place scalar paths above keep the existing implementation.
+# Low-precision floating operands use the rounded divisor and libdevice.
+# The fp32 path keeps the FMA-based quotient-boundary correction.
 # ---------------------------------------------------------------------------
 
 _P80_BLOCK = 16384
@@ -192,8 +202,10 @@ _P80_DTYPES = (torch.float16, torch.float32, torch.bfloat16, torch.int8, torch.u
 def _p80_rem(a, braw, IS_INT: tl.constexpr):
     if IS_INT:
         return a % braw.to(a.dtype)
-    # Reuse the accepted `_fmod`: exact fp32 quotient + FMA residual with the
-    # quotient-boundary correction, divisor kept at fp32 precision.
+    if a.dtype.is_fp16() or a.dtype.is_bf16():
+        return tl_extra_shim.fmod(a.to(tl.float32), braw.to(a.dtype).to(tl.float32)).to(
+            a.dtype
+        )
     return _fmod(a.to(tl.float32), braw.to(tl.float32)).to(a.dtype)
 
 

@@ -134,18 +134,6 @@ def test_ge_scalar(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
-def _require_fp64_storage():
-    # Some XPU runtimes narrow doubles on transfer, before any comparison.
-    # Probe the actual round trip so a capable runtime still runs the test.
-    if flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
-    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
-        probe = torch.tensor([16777216, 16777217], dtype=torch.float64)
-        restored = probe.to(flag_gems.device).cpu()
-        if restored.dtype == torch.float32 or restored[0] == restored[1]:
-            pytest.skip("XPU cannot preserve adjacent FP64 values on transfer")
-
-
 @pytest.mark.ne
 @pytest.mark.gt
 @pytest.mark.ge
@@ -154,7 +142,7 @@ def _require_fp64_storage():
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_comparisons_preserve_wide_values(dtype):
     if dtype == torch.float64:
-        _require_fp64_storage()
+        utils.require_fp64_storage()
     ref_a = torch.tensor([16777217, 16777218, -16777217], dtype=dtype)
     ref_b = torch.tensor([16777216, 16777218, -16777216], dtype=dtype)
     a, b = ref_a.to(flag_gems.device), ref_b.to(flag_gems.device)
@@ -172,7 +160,7 @@ def test_comparisons_preserve_wide_values(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_comparison_broadcast_order(name, dtype):
     if dtype == torch.float64:
-        _require_fp64_storage()
+        utils.require_fp64_storage()
     # Include adjacent representable values, signed zeros and unordered pairs.
     values = torch.tensor(
         [

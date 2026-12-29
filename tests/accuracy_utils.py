@@ -71,6 +71,19 @@ int64_is_supported = flag_gems.runtime.device.support_int64
 fp8_is_supported = flag_gems.runtime.device.support_fp8
 complex_is_supported = flag_gems.runtime.device.support_complex
 
+
+def require_fp64_storage():
+    # Some XPU runtimes narrow doubles on transfer, before any comparison.
+    # Probe the actual round trip so a capable runtime still runs the test.
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if flag_gems.vendor_name == "kunlunxin" and not fp64_is_supported:
+        probe = torch.tensor([16777216, 16777217], dtype=torch.float64)
+        restored = probe.to(flag_gems.device).cpu()
+        if restored.dtype == torch.float32 or restored[0] == restored[1]:
+            pytest.skip("XPU cannot preserve adjacent FP64 values on transfer")
+
+
 # The vendor flag says fp8 is advertised, not that the device can compile the
 # kernel: Triton's CUDA backend only lowers fp8e4nv pointers on sm89+, so the
 # shared KernelGen helper adds that arch check on NVIDIA and trusts the vendor

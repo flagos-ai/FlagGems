@@ -1169,8 +1169,7 @@ def test_trunc_division_mixed_tensor_schema(a_dtype, b_dtype):
 @pytest.mark.fmod
 @pytest.mark.div_mode
 def test_fp64_python_scalar_survives_runtime_abi():
-    if flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    utils.require_fp64_storage()
     ref = torch.tensor([1.0, 1.00000000000005, 1.0000000000002], dtype=torch.float64)
     bound = 1.0000000000001
     x = ref.to(flag_gems.device)
@@ -1277,8 +1276,7 @@ def test_inplace_pointwise_rejects_floating_result_for_integer_destination():
 @pytest.mark.div_mode
 @pytest.mark.fmod
 def test_mixed_scalar_default_float64_keeps_allocation_dtype():
-    if flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    utils.require_fp64_storage()
     previous = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.float64)

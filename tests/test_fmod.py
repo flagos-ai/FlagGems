@@ -283,10 +283,31 @@ def test_fmod_scalar_broadcast(shapes, dtype):
 
 
 @pytest.mark.fmod
+@pytest.mark.fmod_tensor
+@pytest.mark.fmod_tensor_
+@pytest.mark.parametrize("weak_scalar", [False, True])
+def test_fmod_tensor_common_dtype(weak_scalar):
+    # Casting directly to float32 misses the initial rounding to float16.
+    a = torch.tensor([65504.0, -65504.0, 1.0], dtype=torch.float16)
+    b = (
+        torch.tensor(1.0001, dtype=torch.float32)
+        if weak_scalar
+        else torch.tensor([65505])
+    )
+    expected = torch.fmod(a, b)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    actual = flag_gems.fmod_tensor(x, y)
+    assert actual.dtype == expected.dtype
+    gems_assert_equal(actual, expected)
+    assert flag_gems.fmod_tensor_(x, y) is x
+    gems_assert_equal(x, expected)
+
+
+@pytest.mark.fmod
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_fmod_preserves_wide_values(dtype):
-    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if dtype == torch.float64:
+        utils.require_fp64_storage()
     ref = torch.tensor([16777217, -16777217, 2**40 + 1], dtype=dtype)
     rhs = torch.full_like(ref, 3)
     actual = flag_gems.fmod_tensor(ref.to(flag_gems.device), rhs.to(flag_gems.device))
