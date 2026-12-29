@@ -38,6 +38,12 @@ def _payload(size, nnz, dtype, device, seed=0):
 
 
 class SparseCooTensorWithDimsAndTensorsBenchmark(base.Benchmark):
+    # The constructor only assembles a sparse descriptor over the caller's
+    # buffers; neither the native baseline nor the FlagGems candidate launches
+    # a device kernel for the forward path, so --kernel-check has nothing to
+    # profile there.
+    kernel_check_exempt = True
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = SPARSE_COO_TENSOR_WITH_DIMS_AND_TENSORS_SHAPES
         self.shape_desc = "size, nnz"
@@ -66,5 +72,54 @@ def test_sparse_coo_tensor_with_dims_and_tensors():
         torch_op=torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors,
         gems_op=flag_gems.sparse_coo_tensor_with_dims_and_tensors,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    # Forward only binds existing indices and values into a sparse descriptor.
+    # Backward runs a data-gather kernel and retains the kernel check below.
+    bench.kernel_check_exempt = True
+    bench.run()
+
+
+class SparseCooTensorWithDimsAndTensorsBackwardBenchmark(
+    SparseCooTensorWithDimsAndTensorsBenchmark
+):
+    """Times the values gradient of the COO constructor.
+
+    ``is_backward=True`` makes the base class build the descriptor once per
+    case (outside the timed closure) and time
+    ``torch.autograd.grad(..., retain_graph=True)``, so the measured region is
+    the backward only. The candidate resolves through ``gems_op``: the
+    FlagGems entry routes differentiable payloads through its autograd wrapper,
+    whose backward is the fused Triton gather.
+    """
+
+    # The backward path launches real device kernels (ATen's sparse-mask
+    # gather baseline and the fused FlagGems gather), so keep the kernel check
+    # active for this subclass.
+    kernel_check_exempt = False
+
+    def _benchmark_callable(self, op, *args, **kwargs):
+        # The descriptor is sparse, so ``torch.randn_like`` cannot materialise
+        # an upstream gradient for it (``aten::normal_`` has no SparseCUDA
+        # kernel). Build a dense gradient of the logical shape instead; ATen
+        # accepts a dense ``grad_output`` for a sparse output.
+        out = op(*args, **kwargs)
+        dout = torch.randn(tuple(out.shape), dtype=out.dtype, device=out.device)
+        xs = [arg for arg in args if torch.is_tensor(arg) and arg.requires_grad]
+        return (
+            lambda: torch.autograd.grad(
+                (out,), tuple(xs), grad_outputs=(dout,), retain_graph=True
+            ),
+            xs,
+        )
+
+
+@pytest.mark.sparse_coo_tensor_with_dims_and_tensors_backward
+def test_sparse_coo_tensor_with_dims_and_tensors_backward():
+    bench = SparseCooTensorWithDimsAndTensorsBackwardBenchmark(
+        op_name="sparse_coo_tensor_with_dims_and_tensors",
+        torch_op=torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors,
+        gems_op=flag_gems.sparse_coo_tensor_with_dims_and_tensors,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()

@@ -26,7 +26,15 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "ALWAYS_BOOL")])
 @triton.jit
 def logical_not_func(x):
-    return not x.to(tl.int1)
+    # fp8 cannot cast to int1 in Triton (neither fp8e4nv nor fp8e5), so its
+    # truthiness is computed through an exact fp32 upcast instead. The result
+    # is widened to float32 — 0.0/1.0 store exactly into every destination
+    # dtype, including the fp8 self tensor of the in-place variant, whose
+    # store path also rejects int1. Non-fp8 inputs keep the direct int1 path.
+    if x.dtype.is_fp8():
+        return (x.to(tl.float32) == 0.0).to(tl.float32)
+    else:
+        return x.to(tl.int1) == 0
 
 
 def logical_not(A):

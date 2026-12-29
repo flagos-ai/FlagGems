@@ -37,7 +37,7 @@ def lt_func(x, y):
 
 
 def lt(A, B):
-    logger.debug("GEMS_ENFLAME LT")
+    logger.debug("GEMS_ENFLAME_GCU300 LT")
     if isinstance(A, torch.Tensor) and A.dtype == torch.int64:
         A = A.to(torch.int32)
     if isinstance(B, torch.Tensor) and B.dtype == torch.int64:
@@ -57,7 +57,7 @@ def lt_func_scalar(x, y):
 
 
 def lt_scalar(A, B):
-    logger.debug("GEMS_ENFLAME LT_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU300 LT_SCALAR")
     if isinstance(A, torch.Tensor) and A.dtype == torch.int64:
         A = A.to(torch.int32)
     if isinstance(B, torch.Tensor) and B.dtype == torch.int64:

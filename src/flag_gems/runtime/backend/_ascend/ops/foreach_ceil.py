@@ -46,9 +46,13 @@ its compare and the masked-access lowering are pure overhead on the streaming
 workloads, all of whose sizes are powers of two.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -444,6 +448,7 @@ def _launch_group(srcs, dsts, is_float, n):
 
 
 def foreach_ceil(self=None, *args, **kwargs):
+    logger.debug("GEMS_ASCEND FOREACH_CEIL")
     tensors = self
     if tensors is None and args:
         tensors = args[0]

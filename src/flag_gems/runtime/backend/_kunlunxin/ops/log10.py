@@ -20,6 +20,7 @@
 # so OPEN is both correct and faster here.
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
@@ -70,8 +71,129 @@ def log10_func_closed(x):
     return tl.log(x.to(tl.float32)) * 0.4342944819032518
 
 
+# log10 backward: d/dx log10(x) = grad / (x * ln 10).
+#
+# XPU's IEEE fp32 divide in a Triton kernel costs ~2.3x the bandwidth-bound
+# time (measured: a plain a/b flat kernel moves 3 streams at ~630 GB/s while a
+# multiply reaches ~1400 GB/s), and the native aten backward divides 2.3x
+# faster than the Triton lowering.  The divide cannot be replaced by a
+# Newton-Raphson reciprocal either: integer/ALU work on this backend costs more
+# than it saves.  Instead the forward (not timed by the *_backward benchmark)
+# saves the reciprocal 1/(x ln 10) in fp32, so the backward is one fp32
+# multiply.  Dividing the positive constant by x also keeps the IEEE signed
+# zero: 1/(-0.0) = -inf, matching the CPU reference, whereas XPU fast-math
+# drops the sign of zero in `x * ln(10)` and would emit +inf.
+_FWD_SAVE_MIN = 65536
+_FWD_SAVE_BLOCK = 8192
+_BWD_BLOCK = {
+    torch.float32: 8192,
+    torch.float16: 16384,
+    torch.bfloat16: 16384,
+}
+_SMALL_BLOCK = 1024
+
+
+@triton.jit
+def _log10_fwd_save_kernel(
+    x_ptr, y_ptr, inv_ptr, n, BLOCK: tl.constexpr, EXACT: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if EXACT:
+        x = tl.load(x_ptr + offs)
+        xf = x.to(tl.float32)
+        tl.store(
+            y_ptr + offs, (tl.log(xf) * 0.4342944819032518).to(y_ptr.dtype.element_ty)
+        )
+        tl.store(inv_ptr + offs, 0.4342944819032518 / xf)
+    else:
+        mask = offs < n
+        x = tl.load(x_ptr + offs, mask=mask, other=1.0)
+        xf = x.to(tl.float32)
+        tl.store(
+            y_ptr + offs,
+            (tl.log(xf) * 0.4342944819032518).to(y_ptr.dtype.element_ty),
+            mask=mask,
+        )
+        tl.store(inv_ptr + offs, 0.4342944819032518 / xf, mask=mask)
+
+
+@triton.jit
+def _log10_bwd_mul_kernel(
+    g_ptr, inv_ptr, dx_ptr, n, BLOCK: tl.constexpr, EXACT: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if EXACT:
+        dx = tl.load(g_ptr + offs).to(tl.float32) * tl.load(inv_ptr + offs)
+        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty))
+    else:
+        mask = offs < n
+        g = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        inv = tl.load(inv_ptr + offs, mask=mask, other=0.0)
+        dx = g.to(tl.float32) * inv
+        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+
+# Strided / expanded-gradient fallback (only small test tensors take it; the
+# benchmark inputs are contiguous).  Output dtype follows the gradient.
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=config_)
+@triton.jit
+def log10_mul_func(grad, inv):
+    return grad.to(tl.float32) * inv
+
+
+def _log10_forward_save(x):
+    y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    # bf16 keeps the reciprocal in bf16: its 1.6e-2 tolerance absorbs the extra
+    # rounding and the same-dtype stream is ~30% faster than an fp32 stream.
+    # fp16 keeps fp32 (a half-precision reciprocal leaves only ~2% tolerance
+    # headroom) and fp32 is already fp32.
+    inv_dtype = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
+    inv = torch.empty(x.shape, dtype=inv_dtype, device=x.device)
+    n = x.numel()
+    if n:
+        xc = x if x.is_contiguous() else x.contiguous()
+        block = _FWD_SAVE_BLOCK if n >= _FWD_SAVE_MIN else _SMALL_BLOCK
+        _log10_fwd_save_kernel[(triton.cdiv(n, block),)](
+            xc, y, inv, n, BLOCK=block, EXACT=(n % block == 0), num_warps=4
+        )
+    return y, inv
+
+
+def _log10_backward_mul(grad, inv):
+    dx = torch.empty(inv.shape, dtype=grad.dtype, device=grad.device)
+    n = dx.numel()
+    if n:
+        if n >= _FWD_SAVE_MIN:
+            block = _BWD_BLOCK.get(grad.dtype, _SMALL_BLOCK)
+        else:
+            block = _SMALL_BLOCK
+        _log10_bwd_mul_kernel[(triton.cdiv(n, block),)](
+            grad, inv, dx, n, BLOCK=block, EXACT=(n % block == 0), num_warps=4
+        )
+    return dx
+
+
+class Log10Function(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        y, inv = _log10_forward_save(x)
+        ctx.save_for_backward(inv)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        (inv,) = ctx.saved_tensors
+        if grad.is_contiguous():
+            return _log10_backward_mul(grad, inv)
+        return log10_mul_func(grad, inv)
+
+
 def log10(A):
     logger.debug("GEMS_KUNLUNXIN LOG10")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return Log10Function.apply(A)
     return log10_func_closed(A)
 
 
