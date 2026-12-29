@@ -91,7 +91,7 @@ def mul_contiguous_kernel(
     EVEN_SIZE: tl.constexpr,
 ):
     # The host launcher already restricts this path to n_elements < 2**31.
-    if dtype == "float16" or dtype == "float32" or dtype == "bfloat16":
+    if (dtype == "float16") | (dtype == "float32") | (dtype == "bfloat16"):
         _mul_contiguous_tile(
             x_ptr,
             y_ptr,
@@ -154,14 +154,11 @@ def _broadcast_tiled(
     out_ptr,
     n_elements,
     N: tl.constexpr,
-    TILE_COLS: tl.constexpr,
     OUTER: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    COL_TILES: tl.constexpr,
 ):
-    # Layout validation and launch parameters belong to the caller's backend.
-    BLOCK_N: tl.constexpr = min(BLOCK_SIZE, TILE_COLS)
-    BLOCK_M: tl.constexpr = max(1, BLOCK_SIZE // TILE_COLS)
-    COL_TILES: tl.constexpr = tl.cdiv(N, BLOCK_N)
     pid = tl.program_id(0).to(tl.int64)
     rows = (pid // COL_TILES) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = (pid % COL_TILES) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -395,6 +392,10 @@ def mul_scalar_kernel(
         _store_mul_result(output_ptr + offsets, value, mask=mask)
 
 
+def _broadcast_tile_shape(block_size, tile_cols):
+    return max(1, block_size // tile_cols), min(block_size, tile_cols)
+
+
 @libentry()
 @libtuner(
     configs=broadcast_configs(),
@@ -431,6 +432,19 @@ def mul_scalar_kernel(
     flagtune_variant="broadcast_2d",
     policy="flagtune",
 )
+@triton.heuristics(
+    {
+        "METAX_BLOCK_M": lambda args: _broadcast_tile_shape(
+            args["BLOCK_SIZE"], args["METAX_TILE_COLS"]
+        )[0],
+        "METAX_BLOCK_N": lambda args: _broadcast_tile_shape(
+            args["BLOCK_SIZE"], args["METAX_TILE_COLS"]
+        )[1],
+        "METAX_COL_TILES": lambda args: triton.cdiv(
+            args["METAX_N_COLS"], args["METAX_BLOCK_N"]
+        ),
+    }
+)
 @triton.jit
 def mul_broadcast_2d_kernel(
     a_ptr,
@@ -447,8 +461,11 @@ def mul_broadcast_2d_kernel(
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     IS_BOOL: tl.constexpr,
-    METAX_N_COLS: tl.constexpr = 0,
-    METAX_TILE_COLS: tl.constexpr = 0,
+    METAX_N_COLS: tl.constexpr,
+    METAX_TILE_COLS: tl.constexpr,
+    METAX_BLOCK_N: tl.constexpr,
+    METAX_BLOCK_M: tl.constexpr,
+    METAX_COL_TILES: tl.constexpr,
 ):
     if METAX_N_COLS:
         _broadcast_tiled(
@@ -457,9 +474,10 @@ def mul_broadcast_2d_kernel(
             out_ptr,
             n_elements,
             METAX_N_COLS,
-            METAX_TILE_COLS,
             b_s0 == 0,
-            BLOCK_SIZE,
+            METAX_BLOCK_N,
+            METAX_BLOCK_M,
+            METAX_COL_TILES,
         )
         return
     offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -511,7 +529,7 @@ def _launch_2d_broadcast(
     if n_elements == 0:
         return output
     metax_n_cols = 0
-    metax_tile_cols = 0
+    metax_tile_cols = 1
     if dtype in (torch.float32, torch.bfloat16) and output.is_contiguous():
         rows, cols = out_shape
         # Reversed row and outer broadcasts share the same dense tile kernel.
@@ -532,10 +550,17 @@ def _launch_2d_broadcast(
             metax_tile_cols = triton.next_power_of_2(cols)
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     if metax_n_cols:
-        grid = lambda meta: (
-            triton.cdiv(out_shape[0], max(1, meta["BLOCK_SIZE"] // metax_tile_cols))
-            * triton.cdiv(metax_n_cols, min(meta["BLOCK_SIZE"], metax_tile_cols)),
-        )
+
+        def metax_grid(meta):
+            block_m, block_n = _broadcast_tile_shape(
+                meta["BLOCK_SIZE"], metax_tile_cols
+            )
+            return (
+                triton.cdiv(out_shape[0], block_m) * triton.cdiv(metax_n_cols, block_n),
+            )
+
+        grid = metax_grid
+
     with torch_device_fn.device(output.device):
         kernel = mul_broadcast_2d_kernel
         launch = {}

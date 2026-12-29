@@ -354,3 +354,30 @@ def test_eq_scalar_special_values(payload, scalar):
     res_out = flag_gems.eq_scalar(inp, scalar)
 
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+
+@pytest.mark.eq
+@pytest.mark.eq_scalar
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        pytest.param(
+            torch.float64,
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name == "iluvatar",
+                reason="CoreX does not support the FP64 comparison reference on BI-V150",
+            ),
+        ),
+    ],
+)
+def test_eq_floating_precision(dtype):
+    delta = 2**-40 if dtype == torch.float64 else 2**-20
+    reference = torch.tensor(
+        [1.0, 1.0 + delta, float("nan"), float("inf")], dtype=dtype
+    )
+    candidate = reference.to(flag_gems.device)
+    expected = torch.eq(reference, 1.0)
+    utils.gems_assert_equal(flag_gems.eq_scalar(candidate, 1.0).cpu(), expected)
+    other = torch.ones_like(candidate)
+    utils.gems_assert_equal(flag_gems.eq(candidate, other).cpu(), expected)
