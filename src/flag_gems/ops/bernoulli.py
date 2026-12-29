@@ -30,6 +30,16 @@ logger = logging.getLogger(__name__)
 
 
 @libentry()
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK": 64}, num_warps=2, num_stages=2),
+        triton.Config({"BLOCK": 128}, num_warps=2, num_stages=2),
+        triton.Config({"BLOCK": 256}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK": 512}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK": 1024}, num_warps=8, num_stages=3),
+    ],
+    key=["N"],
+)
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N"])
 def bernoulli_kernel(
     out_ptr,
@@ -92,28 +102,13 @@ def _bernoulli_forward(self, *, generator=None):
     out = torch.empty_like(self)
     N = self.numel()
     UNROLL = 4
-    if N <= 1024:
-        block, num_warps, num_stages = 256, 4, 2
-    elif N <= 16384:
-        block, num_warps, num_stages = 1024, 8, 2
-    else:
-        block, num_warps, num_stages = 1024, 8, 3
-    grid = (triton.cdiv(N, block * UNROLL),)
+    grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
     increment = triton.cdiv(N, UNROLL)
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )
     with torch_device_fn.device(device):
-        bernoulli_kernel[grid](
-            out,
-            self,
-            N,
-            philox_seed,
-            philox_offset,
-            BLOCK=block,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+        bernoulli_kernel[grid_fn](out, self, N, philox_seed, philox_offset)
     return out
 
 
