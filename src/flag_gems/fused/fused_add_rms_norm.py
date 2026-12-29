@@ -18,7 +18,7 @@ import math
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -140,8 +140,14 @@ def fused_add_rms_norm(x, residual, normalized_shape, weight, eps=1e-5):
     with torch_device_fn.device(x.device):
         if N <= 4096:
             BLOCK_SIZE = triton.next_power_of_2(N)
+            # The residual is overwritten before the reduction. Give each
+            # column one reader, padding sub-warp rows with masked lanes.
+            launch = {}
+            if device.vendor_name == "nvidia" and BLOCK_SIZE < 128:
+                BLOCK_SIZE = max(32, BLOCK_SIZE)
+                launch["num_warps"] = BLOCK_SIZE // 32
             fused_add_rms_norm_kernel[M,](
-                x, residual, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+                x, residual, weight, N, 1, N, 1, N, eps, BLOCK_SIZE, **launch
             )
         else:
             BLOCK_SIZE = 1024
