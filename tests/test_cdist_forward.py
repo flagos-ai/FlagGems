@@ -5,6 +5,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # Shapes for cdist test: (P, M), (R, M) -> (P, R)
 # Note: torch.cdist doesn't support float16 on CUDA
 CDIST_FORWARD_SHAPES = [
@@ -27,8 +29,12 @@ def test_cdist_forward(shapes, dtype):
     x1 = torch.randn(*shape1, dtype=dtype, device=flag_gems.device)
     x2 = torch.randn(*shape2, dtype=dtype, device=flag_gems.device)
 
-    ref_x1 = utils.to_reference(x1)
-    ref_x2 = utils.to_reference(x2)
+    if IS_KUNLUNXIN:
+        ref_x1 = x1.cpu()
+        ref_x2 = x2.cpu()
+    else:
+        ref_x1 = utils.to_reference(x1)
+        ref_x2 = utils.to_reference(x2)
 
     ref_out = torch.cdist(ref_x1, ref_x2, p=2.0)
     res_out = flag_gems._cdist_forward(x1, x2, p=2.0)

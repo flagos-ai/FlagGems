@@ -73,7 +73,7 @@ def special_hermite_polynomial_he_tensor_scalar_fp64(x, n):
 
 
 def special_hermite_polynomial_he(x, n):
-    logger.debug("GEMS_METAX HERMITE_POLYNOMIAL_HE")
+    logger.debug("GEMS_METAX SPECIAL_HERMITE_POLYNOMIAL_HE")
 
     # Validate n is in supported range [0, 10]
     if isinstance(n, torch.Tensor):

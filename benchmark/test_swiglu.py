@@ -41,6 +41,24 @@ except ImportError:
     TE_AVAILABLE = False
     TE_OP = None
     GEMS_OP = None
+except RuntimeError as te_import_error:
+    # The installed transformer-engine here is only the PyPI metapackage, so
+    # transformer_engine.common aborts while importing and turns the module
+    # uncollectable.  enflame has no TE extension, so it measures against the
+    # eager torch composition instead (see `test_swiglu`); every other vendor
+    # keeps failing loudly because it is expected to ship a TE baseline.
+    if flag_gems.vendor_name != "enflame":
+        raise
+    TE_IMPORT_ERROR = te_import_error
+    TE_AVAILABLE = False
+    TE_OP = None
+    GEMS_OP = None
+
+
+try:
+    from lightop.activation import silu_and_mul_opt as LIGHTOP_SILU_AND_MUL_OPT
+except ImportError:
+    LIGHTOP_SILU_AND_MUL_OPT = None
 
 
 def _te_swiglu(inp, fp8_meta_tensor=None):
@@ -64,12 +82,38 @@ def test_swiglu():
             gems_op=GEMS_OP,
             dtypes=consts.FLOAT_DTYPES,
         )
+    elif flag_gems.vendor_name == "enflame":
+        # enflame GCU: no TransformerEngine/torch_npu baseline exists, so the
+        # reference is the eager torch composition of the same math.  This
+        # branch only changes what the enflame benchmark measures and leaves the
+        # TE/torch_npu paths of the other vendors untouched.
+        bench = base.TexGluForwardBenchmark(
+            op_name="swiglu",
+            torch_op=enflame_swiglu_golden,
+            gems_op=flag_gems.swiglu,
+            dtypes=consts.FLOAT_DTYPES,
+        )
     elif NPU_SWIGLU is not None:
         # Ascend: TransformerEngine is unavailable, so the golden is torch_npu.
         bench = SwigluBenchmark(
             op_name="swiglu",
             input_fn=utils.unary_input_fn,
             torch_op=npu_swiglu_golden,
+            gems_op=flag_gems.swiglu,
+            dtypes=consts.FLOAT_DTYPES,
+        )
+    elif flag_gems.vendor_name == "hygon":
+        # Hygon: prefer vllm-plugin-das / lightop fused kernel when installed;
+        # fall back gracefully to pure PyTorch on clean CI / kanban images.
+        hygon_ref = (
+            lightop_swiglu_golden
+            if LIGHTOP_SILU_AND_MUL_OPT is not None
+            else torch_swiglu_golden
+        )
+        bench = SwigluBenchmark(
+            op_name="swiglu",
+            input_fn=utils.unary_input_fn,
+            torch_op=hygon_ref,
             gems_op=flag_gems.swiglu,
             dtypes=consts.FLOAT_DTYPES,
         )
@@ -84,6 +128,28 @@ def test_swiglu():
 # core_shapes.yaml like other ops.
 def npu_swiglu_golden(input_tensor: torch.Tensor) -> torch.Tensor:
     return torch_npu.npu_swiglu(input_tensor, dim=-1)
+
+
+def enflame_swiglu_golden(input_tensor: torch.Tensor, quantizer=None) -> torch.Tensor:
+    """Eager torch SwiGLU: silu on the gate half times the shift half."""
+    gate, shift = input_tensor.chunk(2, dim=-1)
+    return torch.nn.functional.silu(gate) * shift
+
+
+def lightop_swiglu_golden(input_tensor: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(
+        (*input_tensor.shape[:-1], input_tensor.shape[-1] // 2),
+        dtype=input_tensor.dtype,
+        device=input_tensor.device,
+    )
+    LIGHTOP_SILU_AND_MUL_OPT(out, input_tensor)
+    return out
+
+
+def torch_swiglu_golden(input_tensor: torch.Tensor) -> torch.Tensor:
+    x1, x2 = input_tensor.float().chunk(2, dim=-1)
+    out = torch.nn.functional.silu(x1) * x2
+    return out if input_tensor.dtype == torch.float32 else out.to(input_tensor.dtype)
 
 
 class SwigluBenchmark(base.GenericBenchmark):
