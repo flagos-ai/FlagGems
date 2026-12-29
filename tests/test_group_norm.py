@@ -217,3 +217,56 @@ def test_group_norm_backward(N, C, H, W, num_groups, dtype, wb_none):
             res_weight_grad, ref_weight_grad, dtype, reduce_dim=N * HxW
         )
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype, reduce_dim=N * HxW)
+
+
+@pytest.mark.group_norm
+@pytest.mark.parametrize(
+    "N, C, H, W, num_groups",
+    [
+        (2, 256, 64, 64, 32),
+        (2, 320, 64, 64, 32),
+        (2, 512, 64, 64, 32),
+        (1, 320, 152, 104, 32),
+    ],
+)
+@pytest.mark.parametrize("wb_none", [False, True])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_group_norm_wide_groups(N, C, H, W, num_groups, dtype, wb_none):
+    res_inp = torch.randn(size=(N, C, H, W), dtype=dtype, device=flag_gems.device)
+    if wb_none:
+        res_weight = None
+        res_bias = None
+    else:
+        res_weight = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+        res_bias = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+    eps = 1e-5
+
+    ref_inp = utils.to_reference(res_inp, True)
+    ref_weight = utils.to_reference(res_weight, True)
+    ref_bias = utils.to_reference(res_bias, True)
+
+    ref_out, ref_mean, ref_rstd = torch.ops.aten.native_group_norm.default(
+        ref_inp,
+        ref_weight,
+        ref_bias,
+        N,
+        C,
+        H * W,
+        num_groups,
+        eps,
+    )
+
+    res_out, res_mean, res_rstd = flag_gems.group_norm(
+        res_inp,
+        res_weight,
+        res_bias,
+        N,
+        C,
+        H * W,
+        num_groups,
+        eps,
+    )
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_mean, ref_mean, dtype)
+    utils.gems_assert_close(res_rstd, ref_rstd, dtype)
