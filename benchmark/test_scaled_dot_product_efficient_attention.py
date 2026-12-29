@@ -40,3 +40,13 @@ def test_scaled_dot_product_efficient_attention():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+@pytest.mark.efficient_attention_forward
+def test__efficient_attention_forward():
+    bench = ScaledDotProductEfficientAttentionBenchmark(
+        op_name="_efficient_attention_forward",
+        torch_op=torch.ops.aten._scaled_dot_product_efficient_attention,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()

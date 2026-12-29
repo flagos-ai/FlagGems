@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
 
 
@@ -23,6 +25,7 @@ def fill_scalar_input_fn(shape, dtype, device):
     yield input, 3.14159,
 
 
+@pytest.mark.fill
 @pytest.mark.fill_scalar
 def test_fill_scalar():
     bench = base.GenericBenchmark(
@@ -39,6 +42,7 @@ def fill_tensor_input_fn(shape, dtype, device):
     yield input, 3.14159,
 
 
+@pytest.mark.fill
 @pytest.mark.fill_tensor
 def test_fill_tensor():
     bench = base.GenericBenchmark(
@@ -55,6 +59,7 @@ def fill_inplace_input_fn(shape, dtype, device):
     yield input, 3.14159,
 
 
+@pytest.mark.fill_
 @pytest.mark.fill_tensor_
 def test_fill_tensor_inplace():
     bench = base.GenericBenchmark(
@@ -73,6 +78,7 @@ def fill_tensor_out_input_fn(shape, dtype, device):
     yield input, value, {"out": out}
 
 
+@pytest.mark.fill
 @pytest.mark.fill_tensor_out
 def test_fill_tensor_out():
     bench = base.GenericBenchmark(
@@ -84,6 +90,7 @@ def test_fill_tensor_out():
     bench.run()
 
 
+@pytest.mark.fill_
 @pytest.mark.fill_scalar_
 def test_fill_scalar_inplace():
     bench = base.GenericBenchmark(
@@ -95,12 +102,49 @@ def test_fill_scalar_inplace():
     bench.run()
 
 
+def fill_backward_input_fn(shape, dtype, device):
+    yield torch.empty(shape, dtype=dtype, device=device), torch.tensor(
+        3.14159, dtype=dtype, device=device
+    )
+
+
+@pytest.mark.fill_backward
+def test_fill_backward():
+    bench = base.GenericBenchmark(
+        op_name="fill_backward",
+        input_fn=fill_backward_input_fn,
+        torch_op=torch.fill,
+        gems_op=flag_gems.fill_tensor,
+        is_backward=True,
+    )
+    bench.run()
+
+
+def fill_backward_inplace_input_fn(shape, dtype, device):
+    yield torch.empty(shape, dtype=dtype, device=device).clone(), torch.tensor(
+        3.14159, dtype=dtype, device=device
+    )
+
+
+@pytest.mark.fill_backward_
+def test_fill_backward_inplace():
+    bench = base.GenericBenchmark(
+        op_name="fill_backward_",
+        input_fn=fill_backward_inplace_input_fn,
+        torch_op=lambda x, value: x.clone().fill_(value),
+        gems_op=lambda x, value: flag_gems.fill_tensor_(x.clone(), value),
+        is_backward=True,
+    )
+    bench.run()
+
+
 def fill_scalar_out_input_fn(shape, dtype, device):
     input = torch.empty(shape, dtype=dtype, device=device)
     out = torch.empty_like(input)
     yield input, 3.14159, {"out": out}
 
 
+@pytest.mark.fill
 @pytest.mark.fill_scalar_out
 def test_fill_scalar_out():
     bench = base.GenericBenchmark(

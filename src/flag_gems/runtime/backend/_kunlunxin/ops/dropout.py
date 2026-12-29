@@ -186,7 +186,7 @@ def _dropout_backward_launch_config(N, dtype):
 
 
 def dropout(input, p, train=True):
-    logger.debug("GEMS_KUNLUNXIN NATIVE_DROPOUT_FORWARD")
+    logger.debug("GEMS_KUNLUNXIN DROPOUT")
     if not train or p == 0:
         out = input.clone()
         mask = torch.ones_like(input, dtype=torch.bool)
