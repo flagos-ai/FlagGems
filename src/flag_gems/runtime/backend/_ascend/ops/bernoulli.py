@@ -22,6 +22,7 @@ from triton.runtime import driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.ops.uniform import _mix32
+from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 
 logger = logging.getLogger(__name__)
@@ -189,17 +190,37 @@ def _sample(x, p, generator):
     return out
 
 
+@libentry()
+@triton.jit
+def _bernoulli_zero_kernel(out, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(out + offs, tl.full((BLOCK,), 0, out.dtype.element_ty), mask=mask)
+
+
 class _Bernoulli(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, p, generator):
         result = _sample(x, p, generator)
         if p is not None:
             ctx.mark_dirty(x)
+        ctx.zero_spec = None
+        if ctx.needs_input_grad[0]:
+            ctx.zero_spec = (x.shape, x.dtype, x.device)
         return result
 
     @staticmethod
     def backward(ctx, grad):
-        return torch.zeros_like(grad), None, None
+        if ctx.zero_spec is None:
+            return None, None, None
+        shape, dtype, device = ctx.zero_spec
+        out = torch.empty(shape, dtype=dtype, device=device)
+        n = out.numel()
+        if n:
+            grid = (triton.cdiv(n, 1024),)
+            with torch_device_fn.device(device):
+                _bernoulli_zero_kernel[grid](out, n, BLOCK=1024)
+        return out, None, None
 
 
 def _dispatch(x, p, generator):
@@ -247,4 +268,8 @@ def bernoulli_(self, p=0.5, *, generator=None):
     logger.debug("GEMS_ASCEND BERNOULLI_")
     if any(size > 1 and stride == 0 for size, stride in zip(self.shape, self.stride())):
         raise RuntimeError("unsupported operation: tensor has internal overlap")
+    if isinstance(p, torch.Tensor):
+        from flag_gems.ops.bernoulli_ import bernoulli_ as generic_bernoulli_
+
+        return generic_bernoulli_(self, p, generator=generator)
     return _dispatch(self, float(p), generator)
