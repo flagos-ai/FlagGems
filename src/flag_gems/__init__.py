@@ -90,10 +90,19 @@ _generic_cholesky_solve = cholesky_solve
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
-# Publish the stride-aware Ascend entry through both package exports.
-# The backend still imports its fallback from the original scatter_add module.
+# Direct ops calls normally use the generic autograd implementation. On
+# Ascend its pointwise clone can misread a strided input. Route that layout
+# to the backend without changing the ATen registration or dense calls.
 if vendor_name == "ascend":
-    _ops.scatter_add = scatter_add
+    from flag_gems.ops.scatter_add import scatter_add as _generic_scatter_add
+
+    def _scatter_add_with_strides(inp, dim, index, src):
+        if inp.device.type == "npu" and not inp.is_contiguous():
+            return scatter_add(inp, dim, index, src)
+        return _generic_scatter_add(inp, dim, index, src)
+
+    _ops.scatter_add = _scatter_add_with_strides
+
 
 # Generic and NVIDIA Hopper sqrt already handle autograd. Only wrap the
 # forward-only implementations supplied by other backends.
