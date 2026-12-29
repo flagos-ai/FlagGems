@@ -59,6 +59,7 @@ def test_relu6__cpu_input_gradient():
 
 
 @pytest.mark.relu6_
+@cases.generic_entry_point(flag_gems.relu6_)
 def test_relu6__keyword_argument():
     # The entry point takes the tensor under the keyword of its kernel.
     cases.inplace_keyword_argument(flag_gems.relu6_, _relu6_, "A")

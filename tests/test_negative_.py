@@ -123,6 +123,7 @@ def test_negative__cpu_input_gradient():
 
 
 @pytest.mark.negative_
+@cases.generic_entry_point(flag_gems.negative_)
 def test_negative__keyword_argument():
     # The entry point takes the tensor under the keyword of its kernel.
     cases.inplace_keyword_argument(flag_gems.negative_, torch.negative_, "A")

@@ -258,6 +258,20 @@ def inplace_then_inplace(op, reference):
     utils.gems_assert_close(dx, ref_dx, torch.float32)
 
 
+def generic_entry_point(op):
+    """A marker for a test of the signature of an entry point.
+
+    The signature under test is that of the generic operator. A vendor backend rebinds the name to
+    its copy under `flag_gems.runtime.backend`, which has a signature of its own: the Ascend `relu6`
+    and `selu` take `x` only.
+    """
+    module = getattr(op, "__module__", None) or ""
+    return pytest.mark.skipif(
+        module.startswith("flag_gems.runtime.backend"),
+        reason=f"{getattr(op, '__name__', op)} is the copy of a vendor backend here",
+    )
+
+
 def keyword_argument(op, reference, keyword):
     """`op` takes the tensor under `keyword`, as its kernel does, without and with autograd."""
     x = torch.randn((19, 37), dtype=torch.float32, device=flag_gems.device)
