@@ -544,10 +544,6 @@ def _foreach_reciprocal(self):
     return apply_unary("reciprocal", self, inplace=False)
 
 
-def _foreach_reciprocal_(self):
-    return apply_unary("reciprocal", self, inplace=True)
-
-
 def _foreach_round(self):
     return apply_unary("round", self, inplace=False)
 
