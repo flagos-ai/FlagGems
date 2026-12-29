@@ -83,10 +83,30 @@ def test_pad(shape, dtype, pad_mode, contiguous):
     pad_params_list = [int(pad_params[i]) for i in range(pad_params.shape[0])]
 
     ref_out = torch.nn.functional.pad(ref_x, pad_params_list, pad_mode, pad_value)
-    with flag_gems.use_gems():
-        res_out = torch.nn.functional.pad(x, pad_params_list, pad_mode, pad_value)
+    res_out = flag_gems.pad(x, pad_params_list, pad_mode, pad_value)
 
     if ref_out.dtype != res_out.dtype:
         ref_out = ref_out.to(res_out.dtype)
 
     gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.pad
+@pytest.mark.parametrize("pads", [(-2, 1), (1, -2), (-1, -1)])
+def test_circular_padding_uses_cropped_region(pads):
+    x = torch.arange(4).reshape(1, 4)
+    expected = torch.nn.functional.pad(x, pads, mode="circular")
+    result = flag_gems.pad(x.to(flag_gems.device), pads, mode="circular")
+    gems_assert_equal(result.cpu(), expected)
+
+
+@pytest.mark.pad
+def test_circular_padding_negative_crop_on_strided_view():
+    backing = torch.arange(48, dtype=torch.float32).reshape(4, 12)
+    source = backing[1:4:2, 1:11:2]
+    assert not source.is_contiguous()
+    expected = torch.nn.functional.pad(source, (-1, 2), mode="circular")
+    device_backing = backing.to(flag_gems.device)
+    actual = flag_gems.pad(device_backing[1:4:2, 1:11:2], (-1, 2), mode="circular")
+    gems_assert_equal(actual, expected)
+    gems_assert_equal(device_backing, backing)

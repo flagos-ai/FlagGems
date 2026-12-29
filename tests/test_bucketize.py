@@ -40,9 +40,7 @@ def test_bucketize(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     ref_out = _reference_bucketize(inp, boundaries)
-
-    with flag_gems.use_gems():
-        res_out = torch.bucketize(inp, boundaries)
+    res_out = flag_gems.bucketize(inp, boundaries)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -55,9 +53,7 @@ def test_bucketize_right(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     ref_out = _reference_bucketize(inp, boundaries, right=True)
-
-    with flag_gems.use_gems():
-        res_out = torch.bucketize(inp, boundaries, right=True)
+    res_out = flag_gems.bucketize(inp, boundaries, right=True)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -70,9 +66,7 @@ def test_bucketize_int32(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     ref_out = _reference_bucketize(inp, boundaries, out_int32=True)
-
-    with flag_gems.use_gems():
-        res_out = torch.bucketize(inp, boundaries, out_int32=True)
+    res_out = flag_gems.bucketize(inp, boundaries, out_int32=True)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -109,8 +103,50 @@ def test_bucketize_boundary_cases(right, boundary_values, boundary_dtype):
     )
 
     ref_out = _reference_bucketize(inp, boundaries, right=right)
-
-    with flag_gems.use_gems():
-        res_out = torch.bucketize(inp, boundaries, right=right)
+    res_out = flag_gems.bucketize(inp, boundaries, right=right)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.bucketize
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_bucketize_noncontiguous_input(dtype):
+    # Regression test: torch.empty_like(input) preserves a non-contiguous
+    # input's memory layout, so output.flatten() can't return a view and
+    # allocates separate storage. The kernel result must still end up in
+    # the tensor that gets returned.
+    boundaries = torch.tensor([1.0, 3.0, 5.0, 7.0, 9.0], device=flag_gems.device)
+    inp = torch.randn(6, 5, dtype=dtype, device=flag_gems.device).transpose(0, 1)
+    assert not inp.is_contiguous()
+
+    ref_out = _reference_bucketize(inp, boundaries)
+
+    with flag_gems.use_gems():
+        res_out = torch.bucketize(inp, boundaries)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.bucketize
+@pytest.mark.parametrize("dtype", [torch.int16, torch.bfloat16])
+@pytest.mark.parametrize("right", [False, True])
+@pytest.mark.parametrize("out_int32", [False, True])
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dtype regression")
+def test_bucketize_matching_dtypes(dtype, right, out_int32):
+    # The ordinary tests use float32 boundaries and upcast the input. Keep
+    # both operands in the tested dtype, including in the CPU reference.
+    values = [-32768, -9, -3, -1, 0, 1, 3, 9, 32767]
+    if dtype == torch.bfloat16:
+        values += [float("-inf"), float("inf"), float("nan")]
+    x = torch.tensor(values, dtype=dtype)
+    b = torch.arange(-35, 36, dtype=torch.int32).to(dtype)
+    inp = x.to(flag_gems.device)
+    edges = b.to(flag_gems.device)
+    for step in (16, 2):
+        expected = torch.bucketize(
+            x, b[::step].contiguous(), right=right, out_int32=out_int32
+        )
+        actual = flag_gems.bucketize(
+            inp, edges[::step], right=right, out_int32=out_int32
+        )
+        utils.gems_assert_equal(actual, expected)
