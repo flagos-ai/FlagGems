@@ -59,10 +59,18 @@ def _rne(x):
 
 
 @triton.jit
-def _dot3(a, b, USE_IEEE_DOT: tl.constexpr):
+def _dot3(a, b, BN: tl.constexpr, USE_IEEE_DOT: tl.constexpr):
     if USE_IEEE_DOT:
-        # BiShengHIR cannot lower the split-operand TF32 dot on Ascend.
-        return tl.dot(a, b, input_precision="ieee")
+        # BiShengHIR cannot lower the split-operand TF32 dot on Ascend, and
+        # IEEE tl.dot flushes precision on some CANN builds. Accumulate the
+        # K dimension explicitly instead.
+        lanes = tl.arange(0, BN)
+        acc = tl.zeros((a.shape[0], b.shape[1]), dtype=tl.float32)
+        for k in range(0, BN):
+            acol = tl.sum(tl.where(lanes[None, :] == k, a, 0.0), axis=1)
+            brow = tl.sum(tl.where(lanes[:, None] == k, b, 0.0), axis=0)
+            acc += acol[:, None] * brow[None, :]
+        return acc
     # 3xTF32 emulation of fp32 GEMM: keeps TF32 tensor-core throughput with
     # fp32-level accuracy for the ratio @ x GEMMs.
     ah = _rne(a)
@@ -206,7 +214,7 @@ def _euclidean_dist_backward_grad_kernel(
                 mask=mask_n[:, None] & mask_d[None, :],
                 other=0.0,
             ).to(tl.float32)
-            acc += _dot3(gw, xb, USE_IEEE_DOT)
+            acc += _dot3(gw, xb, BN, USE_IEEE_DOT)
         x2b = tl.load(
             x2_ptr + base2 + offs_m[:, None] * D + offs_d[None, :],
             mask=mask_m[:, None] & mask_d[None, :],
@@ -239,7 +247,7 @@ def _euclidean_dist_backward_grad_kernel(
                 mask=mask_n[:, None] & mask_d[None, :],
                 other=0.0,
             ).to(tl.float32)
-            acc += _dot3(gw, xb, USE_IEEE_DOT)
+            acc += _dot3(gw, xb, BN, USE_IEEE_DOT)
         x1b = tl.load(
             x1_ptr + base1 + offs_m[:, None] * D + offs_d[None, :],
             mask=mask_m[:, None] & mask_d[None, :],
