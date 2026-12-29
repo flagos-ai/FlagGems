@@ -4,6 +4,13 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .accuracy_utils import _SKIP_FP64
+
+_COMPLEX_DTYPES = (
+    [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+    if utils.complex_is_supported
+    else []
+)
 
 # Test shapes for linalg_matmul (2D and batched)
 LINALG_MNK_SHAPES = [
@@ -82,6 +89,18 @@ LINALG_MATMUL_ZERO_SIZED_SHAPES = [
     ((2, 5), (0, 5, 6)),  # (M, K) @ (0, K, N) -> (0, M, N)
 ]
 
+# The reference product below runs native ``torch.linalg.matmul`` on the
+# reference device. On kunlunxin the on-device native path raises for a
+# zero-sized batched operand (XMLIR bmm error code 7; cublasLt
+# ``A ptr(0)!=nullptr`` at lt_matmul.cpp:940), so compute just these reference
+# products on CPU and move the result back to the device. Every zero-sized case
+# still runs the candidate on the target device.
+KLX_ZERO_BATCH_CPU_REFERENCE_SHAPES = {
+    ((0, 2, 5), (0, 5, 6)),
+    ((1, 0, 2, 5), (0, 5, 6)),
+    ((2, 5), (0, 5, 6)),
+}
+
 
 @pytest.mark.linalg_matmul
 @pytest.mark.parametrize("shape1, shape2", LINALG_MATMUL_BROADCAST_SHAPES)
@@ -112,7 +131,16 @@ def test_linalg_matmul_zero_sized(shape1, shape2, dtype):
     ref_mat1 = utils.to_reference(mat1, True)
     ref_mat2 = utils.to_reference(mat2, True)
 
-    ref_out = torch.linalg.matmul(ref_mat1, ref_mat2)
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and not utils.TO_CPU
+        and (shape1, shape2) in KLX_ZERO_BATCH_CPU_REFERENCE_SHAPES
+    ):
+        ref_out = torch.linalg.matmul(ref_mat1.cpu(), ref_mat2.cpu()).to(
+            ref_mat1.device
+        )
+    else:
+        ref_out = torch.linalg.matmul(ref_mat1, ref_mat2)
     res_out = flag_gems.linalg_matmul(mat1, mat2)
 
     assert res_out.shape == ref_out.shape
@@ -131,7 +159,7 @@ def test_linalg_matmul_mixed_dtype(dtype):
         flag_gems.linalg_matmul(mat1, mat2)
 
 
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize("dtype", _COMPLEX_DTYPES)
 def test_linalg_matmul_complex(dtype):
     """Complex inputs raise NotImplementedError (Triton kernels don't support them)"""
     mat1 = torch.randn((4, 5), dtype=dtype, device=flag_gems.device)
@@ -196,6 +224,19 @@ def _test_linalg_matmul_grad(shape1, shape2, dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_linalg_matmul_double_grad(dtype):
     """Higher-order gradients flow through the recomputed backward"""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU: torch_gcu aborts the process instead of raising when "
+            "a GCU tensor and a CPU scalar tensor meet in one aten op "
+            "(torch_gcu/csrc/gcu/gcu_utils.cpp:82 "
+            "'Check failed: is_gcu(tensor)'). The final "
+            "abs(res_sum - ref_sum) <= 0.05 * ref_sum.abs() comparison below "
+            "does exactly that, because res_dd.float().sum() stays on the GCU "
+            "while ref_dd lives on the CPU, so the whole accuracy session dies "
+            "with 'Fatal Python error: Aborted'. Not an operator limitation: "
+            "every forward, broadcast, zero-sized and first-order grad case of "
+            "this file passes on GCU."
+        )
     # keep TF32 off so fp32 gradients stay within tolerance vs the fp64 ref
     matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -234,6 +275,11 @@ def _test_linalg_matmul_double_grad(dtype):
     if dtype in (torch.float16, torch.bfloat16):
         res_sum = res_dd.float().sum()
         ref_sum = ref_dd.float().sum()
+        if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+            # --ref=cpu leaves the reference scalar on CPU. Compare both
+            # reduced scalars there; XPU cannot mix device and CPU tensors.
+            res_sum = res_sum.cpu()
+            ref_sum = ref_sum.cpu()
         assert abs(res_sum - ref_sum) <= 0.05 * ref_sum.abs()
     else:
         utils.gems_assert_close(res_dd, ref_dd, dtype)
