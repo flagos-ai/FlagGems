@@ -40,14 +40,22 @@ class SlowConvTranspose2dBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
         # Keep the module-level shape list: core_shapes.yaml has no entry for
         # this operator and its tuples carry the extra conv parameters.
-        self.shapes = SLOW_CONV_TRANSPOSE2D_SHAPES
+        self.shapes = list(SLOW_CONV_TRANSPOSE2D_SHAPES)
+        if base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE:
+            self.shapes.extend(self.set_more_shapes())
 
     def set_more_shapes(self):
-        return None
+        # Retain the seven core shapes and cover uneven channels, rectangular
+        # kernels and asymmetric output padding in comprehensive runs.
+        return [
+            (2, 17, 31, 33, 19, 3, 3, 2, 1, (1, 0)),
+            (4, 32, 32, 32, 16, 4, 2, 2, 1, (0, 1)),
+            (1, 64, 64, 64, 32, 3, 3, 2, 1, (1, 1)),
+        ]
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
-            n, cin, h, w, cout, kh, kw, stride, padding = shape
+            n, cin, h, w, cout, kh, kw, stride, padding, *extra = shape
             inp = torch.randn((n, cin, h, w), dtype=cur_dtype, device=self.device)
             weight = torch.randn(
                 (cin, cout, kh, kw), dtype=cur_dtype, device=self.device
@@ -56,7 +64,8 @@ class SlowConvTranspose2dBenchmark(base.Benchmark):
             kernel_size = [kh, kw]
             stride_pair = [stride, stride]
             padding_pair = [padding, padding]
-            yield inp, weight, kernel_size, bias, stride_pair, padding_pair
+            args = (inp, weight, kernel_size, bias, stride_pair, padding_pair)
+            yield (*args, list(extra[0])) if extra else args
 
 
 @pytest.mark.slow_conv_transpose2d
@@ -65,7 +74,7 @@ def test_slow_conv_transpose2d(dtype):
     bench = SlowConvTranspose2dBenchmark(
         op_name="slow_conv_transpose2d",
         torch_op=torch.ops.aten.slow_conv_transpose2d,
-        gems_op=flag_gems.ops.slow_conv_transpose2d,
+        gems_op=flag_gems.slow_conv_transpose2d,
         dtypes=[dtype],
     )
     bench.run()

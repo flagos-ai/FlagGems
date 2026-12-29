@@ -607,6 +607,7 @@ from .silu import silu, silu_
 from .silu_backward import silu_backward
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
+from .slow_conv_transpose2d import slow_conv_transpose2d
 from .smm import smm
 from .smooth_l1_loss_backward import smooth_l1_loss_backward
 from .soft_margin_loss_backward import soft_margin_loss_backward
@@ -1340,6 +1341,7 @@ __all__ = [
     "silu_backward",
     "slice_backward",
     "slice_scatter",
+    "slow_conv_transpose2d",
     "smm",
     "smooth_l1_loss_backward",
     "soft_margin_loss_backward",
