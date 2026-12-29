@@ -171,7 +171,11 @@ def test_index_put_acc_true():
 
 @pytest.mark.index_put_
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+    flag_gems.vendor_name == "tsingmicro" or flag_gems.vendor_name == "enflame",
+    reason=(
+        "Issue #4131: not working (tsingmicro); enflame native aten "
+        "index_put_ accumulate=True baseline cannot be timed on device"
+    ),
 )
 def test_index_put__acc_true():
     bench = IndexPutAccTrueBenchmark(
