@@ -2908,8 +2908,18 @@ _FULL_CONFIG = (
     *_quantile_config,
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
-    ("quantize_per_tensor", quantize_per_tensor),
-    ("quantize_per_tensor.out", quantize_per_tensor_out),
+    (
+        "quantize_per_tensor",
+        quantize_per_tensor,
+        None,
+        QUANTIZED_KEYS,
+    ),
+    (
+        "quantize_per_tensor.out",
+        quantize_per_tensor_out,
+        None,
+        QUANTIZED_KEYS,
+    ),
     (
         "quantized_batch_norm",
         quantized_batch_norm,

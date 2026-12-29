@@ -1008,6 +1008,14 @@ from .pow import (
 from .prelu import prelu
 from .prod import prod, prod_dim
 from .quantile import quantile
+from .quantize_per_tensor import (  # noqa: F401
+    quantize_per_tensor,
+    quantize_per_tensor_out,
+)
+from .quantized_batch_norm import (  # noqa: F401
+    quantized_batch_norm,
+    quantized_batch_norm_out,
+)
 from .quantized_lstm import quantized_lstm
 from .quantized_max_pool3d import quantized_max_pool3d, quantized_max_pool3d_out
 from .rad2deg import rad2deg, rad2deg_
@@ -2381,6 +2389,10 @@ __all__ = [
     "prod",
     "prod_dim",
     "quantile",
+    "quantize_per_tensor",
+    "quantize_per_tensor_out",
+    "quantized_batch_norm",
+    "quantized_batch_norm_out",
     "quantized_lstm",
     "quantized_max_pool3d",
     "quantized_max_pool3d_out",

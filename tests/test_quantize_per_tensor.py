@@ -242,8 +242,16 @@ def test_quantize_per_tensor_memory_format(memory_format, shape):
     res_int_repr = flag_gems.quantize_per_tensor(inp, 0.1, 0, torch.qint8).int_repr()
 
     # The kernel allocates and fills the output in the suggested memory format,
-    # which is what this asserts (see `_quantize_per_tensor_impl`).
-    impl_int_repr = _quantize_per_tensor_impl(inp, 0.1, 0, torch.qint8)
+    # which is what this asserts (see `_quantize_per_tensor_impl`).  When a
+    # backend ships its own override module, exercise that module's helper
+    # (e.g. kunlunxin's native op always returns contiguous strides, so its
+    # backend impl mirrors that instead of the generic CUDA-style layout).
+    impl = _quantize_per_tensor_impl
+    if flag_gems.vendor_name == "kunlunxin":
+        impl = importlib.import_module(
+            flag_gems.quantize_per_tensor.__module__
+        )._quantize_per_tensor_impl
+    impl_int_repr = impl(inp, 0.1, 0, torch.qint8)
     assert impl_int_repr.stride() == ref_int_repr.stride(), (
         f"int_repr strides differ: got {tuple(impl_int_repr.stride())}, "
         f"expected {tuple(ref_int_repr.stride())}"
