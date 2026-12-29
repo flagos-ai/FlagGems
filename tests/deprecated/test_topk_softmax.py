@@ -51,9 +51,6 @@ def generate_test_params():
     return params
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "metax", reason="Issue #2857: RuntimeError"
-)
 @pytest.mark.topk_softmax
 @pytest.mark.parametrize("index_dtype", generate_test_params())
 @pytest.mark.parametrize(
@@ -83,20 +80,25 @@ def test_topk_softmax(
     device = flag_gems.device
 
     gating_output = torch.randn(
-        num_tokens, num_experts, dtype=torch.float32, device=device
+        num_tokens, num_experts, dtype=input_dtype, device=device
     )
 
     vllm_weights = torch.empty(num_tokens, topk, device=device, dtype=torch.float32)
     vllm_indices = torch.empty(num_tokens, topk, device=device, dtype=index_dtype)
     vllm_token_expert = torch.empty(num_tokens, topk, device=device, dtype=torch.int32)
 
-    vllm_topk_softmax(
-        vllm_weights,
-        vllm_indices,
-        vllm_token_expert,
-        gating_output,
-        renormalize,
-    )
+    try:
+        vllm_topk_softmax(
+            vllm_weights,
+            vllm_indices,
+            vllm_token_expert,
+            gating_output,
+            renormalize,
+        )
+    except AttributeError as exc:
+        # Some vLLM builds expose the symbol but not the underlying compiled
+        # _moe_C kernel; skip instead of reporting a FlagGems failure.
+        pytest.skip(f"vLLM topk_softmax kernel not available: {exc}")
 
     gems_weights = torch.empty_like(vllm_weights)
     gems_indices = torch.empty_like(vllm_indices)
@@ -113,9 +115,7 @@ def test_topk_softmax(
     assert torch.allclose(
         gems_weights, vllm_weights, atol=1e-5
     ), "topk_weights mismatch"
-    assert torch.equal(
-        gems_indices.cpu(), vllm_indices.cpu()
-    ), "topk_indices mismatch (fp32)"
+    assert torch.equal(gems_indices.cpu(), vllm_indices.cpu()), "topk_indices mismatch"
     assert torch.equal(
         gems_token_expert.cpu(), vllm_token_expert.cpu()
     ), "token_expert_indices mismatch"
