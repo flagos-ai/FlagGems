@@ -186,6 +186,13 @@ def check_eigh_decomposition(A, eigenvalues, eigenvectors, atol=1e-3):
     eigenbasis reconstructs A and is orthonormal, regardless of per-vector sign
     choices. Works for all Triton paths.
     """
+    if flag_gems.vendor_name == "ascend" and eigenvectors.is_complex():
+        # aclnnMatmul does not accept complex tensors. Keep the eigensolve on
+        # Ascend and check reconstruction and orthonormality on the CPU.
+        A = A.to(device="cpu")
+        eigenvalues = utils.to_cpu(eigenvalues, A)
+        eigenvectors = utils.to_cpu(eigenvectors, A)
+
     with ieee_float32_matmul():
         v_t = (
             eigenvectors.mH
