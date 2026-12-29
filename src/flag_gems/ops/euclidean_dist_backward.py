@@ -66,7 +66,7 @@ def _dot3(a, b, BN: tl.constexpr, USE_IEEE_DOT: tl.constexpr):
         # K dimension explicitly instead.
         lanes = tl.arange(0, BN)
         acc = tl.zeros((a.shape[0], b.shape[1]), dtype=tl.float32)
-        for k in range(0, BN):
+        for k in tl.static_range(BN):
             acol = tl.sum(tl.where(lanes[None, :] == k, a, 0.0), axis=1)
             brow = tl.sum(tl.where(lanes[:, None] == k, b, 0.0), axis=0)
             acc += acol[:, None] * brow[None, :]
@@ -359,7 +359,7 @@ def euclidean_dist_backward(grad, x1, x2):
             N * D,
             M * D,
             BM=BMR,
-            BN=32,
+            BN=8 if x1.device.type == "npu" else 32,
             BD=BD,
             USE_IEEE_DOT=x1.device.type == "npu",
             num_warps=nw,
