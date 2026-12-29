@@ -30,6 +30,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.shape_utils import can_use_int32_index
+from flag_gems.utils.variance import std_backward_contract
 
 logger = logging.getLogger(__name__)
 
@@ -51,14 +52,15 @@ def _launch_retry(launch):
 
 _BLOCK_SIZE = 4096
 _NON_INNER_BLOCK_SIZE = 64
-# Scale cap for direct single-CTA computation: medium N (including the 64k tier) is taken by one kernel, cheaper in
-# fixed
-# overhead than two "map+finish" launches; beyond that use the cross-CTA partial path to avoid single-CTA bandwidth
-# saturation.
+# Size limit for direct single-CTA computation: for medium N (including the 64k case), finishing in one kernel is
+# cheaper than the "map+finish"
+# two-launch approach in fixed overhead; beyond that, still use the cross-CTA partial-sum path to avoid single-CTA
+# bandwidth saturation.
 _GLOBAL_SINGLE_CTA_LIMIT = 65536
 _MAX_GLOBAL_PROGRAMS = 512
-# At large N each program gets more tiles, and 512 programs make each CTA hold too many resident tiles,
-# lowering effective bandwidth; measured 256 is faster for N >= 2M, so switch the program cap by scale.
+# For large N, each program gets more tiles; 512 programs would leave too many resident tiles per CTA,
+# actually reducing effective bandwidth; measurements show the 256 setting is faster for N >= 2M, so the program-count
+# cap is switched by size.
 _MAX_GLOBAL_WIDE_PROGRAMS = 256
 _GLOBAL_WIDE_GRID_MIN_ELEMS = 1 << 21
 _MAX_STRIDED_NDIM = 8
@@ -156,7 +158,6 @@ def _std_mean_row_kernel(
         deviation = values - mean
         squared_deviation_sum += tl.where(mask, deviation * deviation, 0.0)
     m2 = tl.sum(squared_deviation_sum)
-    m2 = tl.where(m2 < 0.0, 0.0, m2)
     std = tl.sqrt(m2 / denominator)
     tl.store(out_std + pid, std)
     tl.store(out_mean + pid, mean)
@@ -1393,8 +1394,18 @@ def _real_dtype(dtype):
     return dtype
 
 
+# Probe the named-tensor Python API once at import time. Builds that expose it
+# (torch 2.11 and earlier) execute exactly the original code path; builds that
+# removed it (torch 2.13 drops Tensor.names / rename / rename_ / refine_names
+# and the aten::rename* schemas) fall back to the unnamed-tensor path instead of
+# raising AttributeError from every reduction call.
+_NAMED_TENSOR_API = all(
+    hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+
+
 def _has_names(inp):
-    return any(name is not None for name in inp.names)
+    return _NAMED_TENSOR_API and any(name is not None for name in inp.names)
 
 
 def _canonical_dim(ndim, dim):
@@ -1428,14 +1439,28 @@ def _normalize_dims(dim, ndim):
 
 
 def _normalize_named_dims(inp, dim):
-    raw_dims = [dim] if isinstance(dim, str) else list(dim)
+    # The aten schemas declare the named overloads as ``Dimname[1] dim`` and the
+    # Python argument parser resolves an ``int`` positionally (dimname_to_position),
+    # so ``std_mean.names_dim(t, 1)`` is legal on an unnamed tensor. Only an
+    # actual name lookup needs the named-tensor API; request it lazily so the
+    # numeric form keeps working on builds that dropped Tensor.names.
+    raw_dims = [dim] if isinstance(dim, (int, str)) else list(dim)
     if not raw_dims:
         return list(range(inp.ndim))
+    names = tuple(inp.names) if _NAMED_TENSOR_API else (None,) * inp.ndim
     numeric_dims = []
-    for name in raw_dims:
-        if name not in inp.names:
-            raise RuntimeError(f"Name '{name}' not found in Tensor{list(inp.names)}.")
-        numeric_dims.append(inp.names.index(name))
+    for entry in raw_dims:
+        if isinstance(entry, int):
+            numeric_dims.append(entry)
+            continue
+        if not _NAMED_TENSOR_API:
+            raise RuntimeError(
+                f"std_mean named-dimension reduction on dim {entry!r} requires the "
+                "named-tensor API, which this torch build does not provide"
+            )
+        if entry not in names:
+            raise RuntimeError(f"Name '{entry}' not found in Tensor{list(names)}.")
+        numeric_dims.append(names.index(entry))
     return _normalize_dims(numeric_dims, inp.ndim)
 
 
@@ -1523,8 +1548,11 @@ def _run_global(
     is_complex,
 ):
     if is_complex:
-        inp_ptr = torch.view_as_real(inp).reshape(-1)
-        mean_ptr = torch.view_as_real(out_mean).reshape(-1)
+        # Metadata-only views: the kernels consume the interleaved real storage.
+        inp_ptr = torch.view_as_real(inp).reshape(-1)  # allow-torch-compute: pure view
+        mean_ptr = torch.view_as_real(out_mean).reshape(
+            -1
+        )  # allow-torch-compute: pure view
     else:
         inp_ptr = inp
         mean_ptr = out_mean
@@ -1670,7 +1698,9 @@ def _run_reduction(
     is_complex,
 ):
     if is_complex:
-        mean_ptr = torch.view_as_real(out_mean).reshape(-1)
+        mean_ptr = torch.view_as_real(out_mean).reshape(
+            -1
+        )  # allow-torch-compute: pure view
     else:
         mean_ptr = out_mean
 
@@ -1685,9 +1715,13 @@ def _run_reduction(
         M = math.prod(shape[:dim])
         K = math.prod(shape[dim + 1 :])
         contiguous = inp.contiguous()
-        inp_ptr = (
-            torch.view_as_real(contiguous).reshape(-1) if is_complex else contiguous
-        )
+        if is_complex:
+            # Metadata-only view over the freshly materialized contiguous copy.
+            inp_ptr = torch.view_as_real(contiguous).reshape(
+                -1
+            )  # allow-torch-compute: pure view
+        else:
+            inp_ptr = contiguous
         if K > 1:
             block_k = min(triton.next_power_of_2(K), _NON_INNER_BLOCK_SIZE)
             kernel = (
@@ -1846,9 +1880,13 @@ def _run_reduction(
     # materialization path only for unusually high-rank reductions.
     if len(batch_dims) > _MAX_STRIDED_NDIM or len(dims) > _MAX_STRIDED_NDIM:
         compressed = dim_compress(inp, dims)
-        inp_ptr = (
-            torch.view_as_real(compressed).reshape(-1) if is_complex else compressed
-        )
+        if is_complex:
+            # Metadata-only view; dim_compress already materialized a copy.
+            inp_ptr = torch.view_as_real(compressed).reshape(
+                -1
+            )  # allow-torch-compute: pure view
+        else:
+            inp_ptr = compressed
         kernel = _std_mean_row_complex_kernel if is_complex else _std_mean_row_kernel
         kernel[(M,)](
             inp_ptr,
@@ -1866,7 +1904,9 @@ def _run_reduction(
 
     # Keep the original storage view here: reshaping a non-contiguous complex
     # tensor would materialize a copy and invalidate the strides passed below.
-    inp_ptr = torch.view_as_real(inp) if is_complex else inp
+    inp_ptr = (
+        torch.view_as_real(inp) if is_complex else inp
+    )  # allow-torch-compute: pure view
     batch_metadata = _fixed_strided_metadata(batch_shape, batch_strides)
     reduce_metadata = _fixed_strided_metadata(reduce_shape, reduce_strides)
     use_int64_index = not can_use_int32_index(inp)
@@ -1955,9 +1995,13 @@ def _std_mean_impl(
         if M == 0:
             pass
         elif N == 0:
-            mean_ptr = (
-                torch.view_as_real(out_mean).reshape(-1) if is_complex else out_mean
-            )
+            if is_complex:
+                # Metadata-only view used by the NaN fill kernel.
+                mean_ptr = torch.view_as_real(out_mean).reshape(
+                    -1
+                )  # allow-torch-compute: pure view
+            else:
+                mean_ptr = out_mean
             _std_mean_nan_kernel[(triton.cdiv(M, _BLOCK_SIZE),)](
                 out_std, M, BLOCK_SIZE=_BLOCK_SIZE
             )
@@ -2001,18 +2045,457 @@ def _std_mean_impl(
     return out_std, out_mean
 
 
+@triton.jit
+def _std_backward_kernel_v2(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    out,
+    denominator,
+    count,
+    SHAPE: tl.constexpr,
+    size,
+    INNER_SIZE: tl.constexpr,
+    X_STRIDE: tl.constexpr,
+    MEAN_STRIDE: tl.constexpr,
+    STD_STRIDE: tl.constexpr,
+    GRAD_STD_STRIDE: tl.constexpr,
+    GRAD_MEAN_STRIDE: tl.constexpr,
+    HAS_GRAD_STD: tl.constexpr,
+    HAS_GRAD_MEAN: tl.constexpr,
+    NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
+    PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
+    ZERO_STD_GRAD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FAST_MODE: tl.constexpr = 0,
+    N_RED: tl.constexpr = 1,
+    K_INNER: tl.constexpr = 1,
+    BK: tl.constexpr = 1,
+    BN: tl.constexpr = 1,
+    EXACT: tl.constexpr = 0,
+    ROWS_TILE: tl.constexpr = 1,
+):
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    compute_dtype = tl.float64 if x.type.element_ty == tl.float64 else tl.float32
+    if FAST_MODE == 1:
+        tiles_per_row: tl.constexpr = (N_RED + BN - 1) // BN
+        rows = size // N_RED
+        if ROWS_TILE == 1:
+            num_tiles = rows * tiles_per_row
+            for tile in range(pid, num_tiles, num_programs):
+                row = tile // tiles_per_row
+                col = (tile - row * tiles_per_row) * BN
+                cols = col + tl.arange(0, BN)
+                offs = row * N_RED + cols
+                if EXACT:
+                    x_value = tl.load(x + offs).to(compute_dtype)
+                else:
+                    mask = cols < N_RED
+                    x_value = tl.load(x + offs, mask=mask, other=0).to(compute_dtype)
+                result = tl.zeros((BN,), dtype=compute_dtype)
+                if HAS_GRAD_MEAN:
+                    grad_mean_value = tl.load(grad_mean + row).to(compute_dtype)
+                    result += grad_mean_value / count
+                if HAS_GRAD_STD:
+                    mean_value = tl.load(mean + row).to(compute_dtype)
+                    grad_std_value = tl.load(grad_std + row).to(compute_dtype)
+                    std_value = tl.load(std + row).to(compute_dtype)
+                    delta = x_value - mean_value
+                    scale = grad_std_value / (denominator * std_value)
+                    scale = tl.where(std_value == 0, 0.0, scale)
+                    result += delta * scale
+                if EXACT:
+                    tl.store(out + offs, result)
+                else:
+                    tl.store(out + offs, result, mask=mask)
+        else:
+            row_tiles = (rows + ROWS_TILE - 1) // ROWS_TILE
+            num_tiles = row_tiles * tiles_per_row
+            r_lane = tl.arange(0, ROWS_TILE)
+            c_lane = tl.arange(0, BN)
+            for tile in range(pid, num_tiles, num_programs):
+                rt = tile // tiles_per_row
+                col = (tile - rt * tiles_per_row) * BN
+                r_idx = rt * ROWS_TILE + r_lane
+                cols = col + c_lane
+                rmask = r_idx < rows
+                offs = r_idx[:, None] * N_RED + cols[None, :]
+                mask = rmask[:, None] & (cols < N_RED)[None, :]
+                x_value = tl.load(x + offs, mask=mask, other=0).to(compute_dtype)
+                result = tl.zeros((ROWS_TILE, BN), dtype=compute_dtype)
+                if HAS_GRAD_MEAN:
+                    grad_mean_value = tl.load(
+                        grad_mean + r_idx, mask=rmask, other=0
+                    ).to(compute_dtype)
+                    result += (grad_mean_value / count)[:, None]
+                if HAS_GRAD_STD:
+                    mean_value = tl.load(mean + r_idx, mask=rmask, other=0).to(
+                        compute_dtype
+                    )
+                    grad_std_value = tl.load(grad_std + r_idx, mask=rmask, other=0).to(
+                        compute_dtype
+                    )
+                    std_value = tl.load(std + r_idx, mask=rmask, other=0).to(
+                        compute_dtype
+                    )
+                    scale = grad_std_value / (denominator * std_value)
+                    scale = tl.where(std_value == 0, 0.0, scale)
+                    result += (x_value - mean_value[:, None]) * scale[:, None]
+                tl.store(out + offs, result, mask=mask)
+    elif FAST_MODE == 2:
+        n_tiles: tl.constexpr = (N_RED + BN - 1) // BN
+        k_tiles: tl.constexpr = (K_INNER + BK - 1) // BK
+        rows_m = size // (N_RED * K_INNER)
+        total_tiles = rows_m * n_tiles * k_tiles
+        k_lane = tl.arange(0, BK)
+        n_lane = tl.arange(0, BN)
+        for tile in range(pid, total_tiles, num_programs):
+            kt = tile % k_tiles
+            rest = tile // k_tiles
+            nt = rest % n_tiles
+            m = rest // n_tiles
+            kk = kt * BK + k_lane
+            nn = nt * BN + n_lane
+            p_offs = m * K_INNER + kk
+            x_offs = (m * N_RED + nn)[:, None] * K_INNER + kk[None, :]
+            if EXACT:
+                x_value = tl.load(x + x_offs).to(compute_dtype)
+            else:
+                mask = (nn < N_RED)[:, None] & (kk < K_INNER)[None, :]
+                x_value = tl.load(x + x_offs, mask=mask, other=0).to(compute_dtype)
+            result = tl.zeros((BN, BK), dtype=compute_dtype)
+            if HAS_GRAD_MEAN:
+                if EXACT:
+                    grad_mean_value = tl.load(grad_mean + p_offs).to(compute_dtype)
+                else:
+                    grad_mean_value = tl.load(
+                        grad_mean + p_offs, mask=kk < K_INNER, other=0
+                    ).to(compute_dtype)
+                result += (grad_mean_value / count)[None, :]
+            if HAS_GRAD_STD:
+                if EXACT:
+                    mean_value = tl.load(mean + p_offs).to(compute_dtype)
+                    grad_std_value = tl.load(grad_std + p_offs).to(compute_dtype)
+                    std_value = tl.load(std + p_offs).to(compute_dtype)
+                else:
+                    k_mask = kk < K_INNER
+                    mean_value = tl.load(mean + p_offs, mask=k_mask, other=0).to(
+                        compute_dtype
+                    )
+                    grad_std_value = tl.load(
+                        grad_std + p_offs, mask=k_mask, other=0
+                    ).to(compute_dtype)
+                    std_value = tl.load(std + p_offs, mask=k_mask, other=0).to(
+                        compute_dtype
+                    )
+                delta = x_value - mean_value[None, :]
+                scale = grad_std_value / (denominator * std_value)
+                scale = tl.where(std_value == 0, 0.0, scale)
+                result += delta * scale[None, :]
+            if EXACT:
+                tl.store(out + x_offs, result)
+            else:
+                tl.store(out + x_offs, result, mask=mask)
+    else:
+        num_tiles = (size + BLOCK - 1) // BLOCK
+        for tile in range(pid, num_tiles, num_programs):
+            offsets = tile * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < size
+            x_offset = tl.full((BLOCK,), 0, tl.int64)
+            mean_offset = tl.full((BLOCK,), 0, tl.int64)
+            std_offset = tl.full((BLOCK,), 0, tl.int64)
+            grad_std_offset = tl.full((BLOCK,), 0, tl.int64)
+            grad_mean_offset = tl.full((BLOCK,), 0, tl.int64)
+            for i in tl.static_range(len(SHAPE)):
+                coordinate = (offsets // INNER_SIZE[i]) % SHAPE[i]
+                x_offset += coordinate * X_STRIDE[i]
+                mean_offset += coordinate * MEAN_STRIDE[i]
+                std_offset += coordinate * STD_STRIDE[i]
+                grad_std_offset += coordinate * GRAD_STD_STRIDE[i]
+                grad_mean_offset += coordinate * GRAD_MEAN_STRIDE[i]
+            x_value = tl.load(x + x_offset, mask=mask, other=0)
+            result = tl.full((BLOCK,), 0.0, compute_dtype)
+            if HAS_GRAD_MEAN:
+                grad_mean_value = tl.load(
+                    grad_mean + grad_mean_offset, mask=mask, other=0
+                )
+                result += grad_mean_value.to(compute_dtype) / count
+            if HAS_GRAD_STD:
+                mean_value = tl.load(mean + mean_offset, mask=mask, other=0)
+                grad_std_value = tl.load(grad_std + grad_std_offset, mask=mask, other=0)
+                delta = x_value.to(compute_dtype) - mean_value.to(compute_dtype)
+                if NATIVE_EMPTY_DIM_CORRECTION_ONE:
+                    invalid_delta = delta == 0
+                    if PROPAGATE_EMPTY_DIM_NAN:
+                        std_value = tl.load(std + std_offset, mask=mask, other=0)
+                        invalid_delta = (
+                            invalid_delta | (delta != delta) | (std_value != std_value)
+                        )
+                    std_part = tl.where(
+                        invalid_delta,
+                        float("nan"),
+                        tl.where(delta > 0, float("inf"), -float("inf"))
+                        * grad_std_value.to(compute_dtype),
+                    )
+                else:
+                    std_value = tl.load(std + std_offset, mask=mask, other=0)
+                    if ZERO_STD_GRAD:
+                        std_part = tl.where(
+                            std_value == std_value,
+                            tl.full((BLOCK,), 0.0, compute_dtype),
+                            float("nan"),
+                        )
+                    else:
+                        std_part = (
+                            grad_std_value.to(compute_dtype)
+                            * delta
+                            / (denominator * std_value.to(compute_dtype))
+                        )
+                        std_part = tl.where(std_value == 0, 0.0, std_part)
+                result += std_part
+            tl.store(out + offsets, result, mask=mask)
+
+
+_MAX_BACKWARD_GRID = 65535
+_BACKWARD_PLAN_CACHE = {}
+
+
+def _backward_plan(
+    shape,
+    keep_shape,
+    is_complex,
+    contiguous,
+    blocked,
+    zero_std_grad,
+    denominator,
+    count,
+):
+    key = (
+        shape,
+        keep_shape,
+        is_complex,
+        contiguous,
+        blocked,
+        zero_std_grad,
+        denominator == 0.0,
+        count,
+    )
+    plan = _BACKWARD_PLAN_CACHE.get(key)
+    if plan is not None:
+        return plan
+    size = math.prod(shape) if shape else 1
+    fast_mode = 0
+    n_red = 1
+    k_inner = 1
+    bk = 1
+    bn = 1
+    exact = False
+    rows_tile = 1
+    grid = (min(triton.cdiv(size, 256), _MAX_BACKWARD_GRID),)
+    can_fast = (
+        not is_complex
+        and contiguous
+        and not blocked
+        and not zero_std_grad
+        and denominator != 0.0
+        and count > 0
+    )
+    if can_fast:
+        active = [d for d in range(len(shape)) if shape[d] != 1]
+        reduced = [keep_shape[d] == 1 for d in active]
+        red_idx = [i for i, flag in enumerate(reduced) if flag]
+        if red_idx:
+            first_red = red_idx[0]
+            suffix = all(reduced[first_red:])
+            if suffix:
+                fast_mode = 1
+                n_red = count
+                rows = size // n_red
+                bn = min(triton.next_power_of_2(n_red), 4096)
+                if rows == 1 and n_red >= (1 << 20):
+                    bn = 8192
+                if rows >= 8 and bn >= 2048 and n_red % bn == 0:
+                    rows_tile = 4
+                exact = n_red % bn == 0
+                tiles = triton.cdiv(rows, rows_tile) * triton.cdiv(n_red, bn)
+                grid = (min(tiles, 48),)
+            elif len(red_idx) == 1:
+                fast_mode = 2
+                d = active[first_red]
+                n_red = shape[d]
+                k_inner = size // (math.prod(shape[:d]) * n_red)
+                bk = min(triton.next_power_of_2(k_inner), 512)
+                bn = min(
+                    triton.next_power_of_2(n_red),
+                    max(1, 32768 // bk),
+                )
+                exact = (n_red % bn == 0) and (k_inner % bk == 0)
+                tiles = (
+                    size
+                    // (n_red * k_inner)
+                    * triton.cdiv(n_red, bn)
+                    * triton.cdiv(k_inner, bk)
+                )
+                grid = (min(tiles, 48),)
+    plan = (fast_mode, n_red, k_inner, bk, bn, exact, grid, rows_tile)
+    if len(_BACKWARD_PLAN_CACHE) < 1024:
+        _BACKWARD_PLAN_CACHE[key] = plan
+    return plan
+
+
+def _std_backward_impl(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    keep_shape,
+    denominator,
+    count,
+    native_empty_dim_correction_one=False,
+    zero_std_grad=False,
+):
+    mean = mean.reshape(keep_shape)
+    std = std.reshape(keep_shape)
+    shape = tuple(x.shape)
+    input_shape = shape
+    is_complex = x.is_complex()
+    if is_complex:
+        x = torch.view_as_real(x)
+        mean = torch.view_as_real(mean)
+        std = std.unsqueeze(-1)
+        shape = shape + (2,)
+    expanded_shape = input_shape + ((2,) if is_complex else ())
+    mean = mean.expand(expanded_shape)
+    std = std.expand(expanded_shape)
+    if grad_std is not None:
+        grad_std = grad_std.reshape(keep_shape)
+        if is_complex:
+            grad_std = grad_std.unsqueeze(-1)
+        grad_std = grad_std.expand(expanded_shape)
+    if grad_mean is not None:
+        grad_mean = grad_mean.reshape(keep_shape)
+        if is_complex:
+            grad_mean = torch.view_as_real(grad_mean)
+        grad_mean = grad_mean.expand(expanded_shape)
+    grad = torch.empty(shape, dtype=x.dtype, device=x.device)
+    if grad.numel():
+        size = grad.numel()
+        fast_mode, n_red, k_inner, bk, bn, exact, grid, rows_tile = _backward_plan(
+            shape,
+            tuple(keep_shape),
+            is_complex,
+            x.is_contiguous(),
+            native_empty_dim_correction_one,
+            zero_std_grad,
+            denominator,
+            count,
+        )
+        inner_size = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
+        _std_backward_kernel_v2[grid](
+            x,
+            mean,
+            std,
+            grad_std,
+            grad_mean,
+            grad,
+            denominator,
+            count,
+            SHAPE=shape,
+            size=size,
+            INNER_SIZE=inner_size,
+            X_STRIDE=tuple(x.stride()),
+            MEAN_STRIDE=tuple(mean.stride()),
+            STD_STRIDE=tuple(std.stride()),
+            GRAD_STD_STRIDE=(
+                tuple(grad_std.stride()) if grad_std is not None else (0,) * len(shape)
+            ),
+            GRAD_MEAN_STRIDE=(
+                tuple(grad_mean.stride())
+                if grad_mean is not None
+                else (0,) * len(shape)
+            ),
+            HAS_GRAD_STD=grad_std is not None,
+            HAS_GRAD_MEAN=grad_mean is not None,
+            NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
+            PROPAGATE_EMPTY_DIM_NAN=native_empty_dim_correction_one and not is_complex,
+            ZERO_STD_GRAD=zero_std_grad,
+            BLOCK=256,
+            FAST_MODE=fast_mode,
+            N_RED=n_red,
+            K_INNER=k_inner,
+            BK=bk,
+            BN=bn,
+            EXACT=exact,
+            ROWS_TILE=rows_tile,
+            num_warps=2 if (fast_mode == 2 or rows_tile > 1) else 4,
+        )
+    if is_complex:
+        grad = torch.view_as_complex(grad)
+    return grad
+
+
+class _StdMean(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, correction, keepdim):
+        ctx.set_materialize_grads(False)
+        dims = _normalize_dims(dim, inp.ndim)
+        if inp.ndim == 0:
+            # A 0-d tensor accepts a virtual axis 0/-1 but has no physical dims to index.
+            dims = []
+        ctx.count = math.prod(inp.shape[d] for d in dims)
+        (
+            ctx.denominator,
+            ctx.native_empty_dim_correction_one,
+            ctx.zero_std_grad,
+            _,
+        ) = std_backward_contract(
+            ctx.count, inp.ndim, dim, dims, correction, inp.is_complex()
+        )
+        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+        std, mean = _std_mean_impl(inp, dims, correction, keepdim)
+        ctx.save_for_backward(inp, mean, std)
+        return std, mean
+
+    @staticmethod
+    def backward(ctx, grad_std, grad_mean):
+        inp, mean, std = ctx.saved_tensors
+        grad = _std_backward_impl(
+            inp,
+            mean,
+            std,
+            grad_std,
+            grad_mean,
+            ctx.keep_shape,
+            ctx.denominator,
+            ctx.count,
+            native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
+            zero_std_grad=ctx.zero_std_grad,
+        )
+        return grad, None, None, None
+
+
 def std_mean(inp, unbiased=True):
     logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, None, 1.0 if unbiased else 0.0, False)
     return _std_mean_impl(inp, None, 1.0 if unbiased else 0.0, False)
 
 
 def std_mean_dim(inp, dim, unbiased=True, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN.DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, dim, 1.0 if unbiased else 0.0, keepdim)
     return _std_mean_impl(inp, dim, 1.0 if unbiased else 0.0, keepdim)
 
 
 def std_mean_correction(inp, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN.CORRECTION")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, dim, correction, keepdim)
     return _std_mean_impl(inp, dim, correction, keepdim)
 
 
@@ -2178,7 +2661,13 @@ def _gcu_tensor_update_names(self, names, inplace):
 
 # Like the public std_mean binding above, the vendor module can execute twice
 # under two module names; the class-level flag keeps torch.Tensor patched once.
-if not getattr(torch.Tensor, "_flaggems_gcu_update_names_bridge", False):
-    _ORIG_TENSOR_UPDATE_NAMES = torch.Tensor._update_names
+# Some torch builds expose no ``_update_names`` binding at all, and importing
+# this module must never fail on those builds, so the bridge is installed only
+# when the original binding actually exists.
+_ORIG_TENSOR_UPDATE_NAMES = getattr(torch.Tensor, "_update_names", None)
+
+if _ORIG_TENSOR_UPDATE_NAMES is not None and not getattr(
+    torch.Tensor, "_flaggems_gcu_update_names_bridge", False
+):
     torch.Tensor._update_names = _gcu_tensor_update_names
     torch.Tensor._flaggems_gcu_update_names_bridge = True

@@ -59,3 +59,196 @@ def test_ceil_out(shape, dtype):
     flag_gems.ceil_out(inp, out=out)
 
     utils.gems_assert_equal(out, ref_out)
+
+
+@pytest.fixture
+def ceil_registration(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    def forbid_pointer(self):
+        raise AssertionError("ceil tracing must not access FakeTensor.data_ptr()")
+
+    monkeypatch.setattr(FakeTensor, "data_ptr", forbid_pointer)
+    previous = flag_gems.current_work_registrar
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["ceil", "ceil_", "ceil.out"])
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.ceil
+@pytest.mark.ceil_
+@pytest.mark.ceil_out
+@pytest.mark.parametrize("kind", ["fake", "functional_fake", "meta"])
+@pytest.mark.parametrize("shape", [(), (0,), (3, 5)])
+@pytest.mark.parametrize("direct", [False, True])
+def test_ceil_abstract_never_launches(
+    ceil_registration, monkeypatch, kind, shape, direct
+):
+    from contextlib import ExitStack
+    from importlib import import_module
+
+    from torch._subclasses.fake_tensor import FakeTensorMode, is_fake
+    from torch._subclasses.functional_tensor import (
+        FunctionalTensor,
+        FunctionalTensorMode,
+    )
+
+    def forbid_launch(*args, **kwargs):
+        raise AssertionError("abstract ceil must not launch device code")
+
+    module = import_module("flag_gems.ops.ceil")
+    monkeypatch.setattr(module, "ceil_func", forbid_launch)
+    monkeypatch.setattr(module, "fresh_zero_gradient", forbid_launch)
+    with ExitStack() as stack:
+        if kind != "meta":
+            stack.enter_context(FakeTensorMode())
+        if kind == "functional_fake":
+            stack.enter_context(FunctionalTensorMode())
+        x = torch.empty(shape, device="meta" if kind == "meta" else flag_gems.device)
+        if len(shape) == 2:
+            x = x.t()
+        if kind == "functional_fake":
+            assert isinstance(x, FunctionalTensor)
+        out = torch.empty_like(x)
+        actual = flag_gems.ceil(x) if direct else torch.ceil(x)
+        assert actual.shape == x.shape
+        assert actual.stride() == x.stride()
+        assert actual.dtype == x.dtype
+        assert actual.device == x.device
+        assert actual.is_meta if kind == "meta" else is_fake(actual)
+        returned = flag_gems.ceil_out(x, out=out) if direct else torch.ceil(x, out=out)
+        assert returned is out
+        returned = flag_gems.ceil_(x) if direct else x.ceil_()
+        assert returned is x
+
+
+@pytest.mark.ceil
+@pytest.mark.parametrize("direct", [False, True])
+def test_ceil_fake_backward_never_launches(ceil_registration, monkeypatch, direct):
+    from importlib import import_module
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def forbid_launch(*args, **kwargs):
+        raise AssertionError("fake backward must not enter the real zero-fill kernel")
+
+    monkeypatch.setattr(
+        import_module("flag_gems.ops.ceil"), "fresh_zero_gradient", forbid_launch
+    )
+    with FakeTensorMode():
+        x = torch.empty((3, 5), device=flag_gems.device, requires_grad=True)
+        result = flag_gems.ceil(x) if direct else torch.ceil(x)
+        grad = torch.autograd.grad(result, x, torch.ones_like(result))[0]
+        assert grad.shape == x.shape
+        assert grad.device == x.device
+
+
+@pytest.mark.ceil
+@pytest.mark.ceil_
+@pytest.mark.ceil_out
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_ceil_real_tensors_keep_triton(monkeypatch, dtype):
+    from importlib import import_module
+
+    import torch._refs
+
+    module = import_module("flag_gems.ops.ceil")
+    x = torch.randn((5, 7), device=flag_gems.device, dtype=dtype).t()
+    expected = torch.ceil(x)
+    original = module.ceil_func
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    def forbid_reference(*args, **kwargs):
+        raise AssertionError("real tensors must not use the abstract reference")
+
+    monkeypatch.setattr(module, "ceil_func", record)
+    monkeypatch.setattr(torch._refs, "ceil", forbid_reference)
+    torch.testing.assert_close(flag_gems.ceil(x), expected, rtol=0, atol=0)
+    out = torch.empty_like(x)
+    assert flag_gems.ceil_out(x, out=out) is out
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    assert flag_gems.ceil_(x) is x
+    torch.testing.assert_close(x, expected, rtol=0, atol=0)
+    assert len(calls) == 3
+
+
+@pytest.mark.ceil
+@pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_ceil_registered_compile(ceil_registration, backend, dtype):
+    if backend == "inductor" and flag_gems.vendor_name != "nvidia":
+        pytest.skip("Inductor CUDA regression")
+
+    def fn(x):
+        return torch.ceil(x) * 2
+
+    compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+    for shape in [(3, 5), (5, 7)]:
+        x = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+        expected = 2 * torch.ceil(x.detach().cpu()).to(x.device)
+        actual = compiled(x)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        grad = torch.autograd.grad(actual, x, torch.ones_like(actual))[0]
+        torch.testing.assert_close(grad, torch.zeros_like(x), rtol=0, atol=0)
+
+
+@pytest.mark.ceil
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="NVIDIA Inductor regression"
+)
+@pytest.mark.parametrize("cold_run", [0, 1])
+def test_ceil_inductor_cold_initialization(tmp_path, cold_run):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # Each parametrization starts a new interpreter with three empty caches.
+    # Never delete the developer's shared Triton or Inductor caches.
+    program = """
+import torch
+from torch._subclasses.fake_tensor import FakeTensor
+from torch.fx.experimental.proxy_tensor import make_fx
+import flag_gems
+
+def forbid_pointer(self):
+    raise AssertionError("cold compilation read FakeTensor.data_ptr()")
+FakeTensor.data_ptr = forbid_pointer
+x = torch.randn(64, 64, device='cuda', dtype=torch.bfloat16)
+expected = torch.sin(x) + 1.0
+flag_gems.enable()
+
+# Exercise the same primitive sequence even on Torch versions whose Inductor
+# initializer does not yet contain the torchao e8m0 pattern.
+def pattern(x):
+    return torch.clamp(torch.ceil(torch.log2(x)), min=-127, max=127)
+make_fx(pattern, tracing_mode='fake')(x)
+
+compiled = torch.compile(lambda x: torch.sin(x) + 1.0, dynamic=True, fullgraph=True)
+actual = compiled(x)
+torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+torch.cuda.synchronize()
+"""
+    env = os.environ.copy()
+    source = str(Path(flag_gems.__file__).resolve().parent.parent)
+    # Preserve an explicitly selected Triton installation in the parent path.
+    env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    env["FLAGGEMS_CACHE_DIR"] = str(tmp_path / "flaggems")
+    env["TRITON_CACHE_DIR"] = str(tmp_path / "triton")
+    env["TORCHINDUCTOR_CACHE_DIR"] = str(tmp_path / "inductor")
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
