@@ -237,6 +237,14 @@ def _assert_conv_transpose2d_matches(
     dtype,
 ):
     _skip_if_unsupported_test_device(dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and output_padding not in (0, (0, 0))
+    ):
+        pytest.skip(
+            "enflame device aten conv_transpose2d reference aborts on non-zero output_padding"
+        )
     if flag_gems.vendor_name == "hygon":
         monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
 
@@ -475,6 +483,10 @@ def test_conv_transpose2d_noncontiguous_tensors_match_pytorch(
     monkeypatch, noncontiguous
 ):
     _skip_if_unsupported_test_device(torch.float32)
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten conv_transpose2d reference aborts on non-zero output_padding"
+        )
     if flag_gems.vendor_name == "hygon":
         monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
 
