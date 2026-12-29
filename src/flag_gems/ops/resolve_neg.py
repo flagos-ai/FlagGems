@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.neg import neg_func
+from flag_gems.ops.resolve_conj import _resolve_complex
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,8 @@ def resolve_neg(A: torch.Tensor):
     logger.debug("GEMS RESOLVE_NEG")
     if not A.is_neg():
         return A
+    if A.is_complex():
+        return _resolve_complex(A)
     if A.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32):
         return _negate_small_integer(A._neg_view())
     return neg_func(A)
