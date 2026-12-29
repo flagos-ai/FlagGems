@@ -262,31 +262,18 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
     with torch_device_fn.device(x1.device):
         if _HAS_TLE and not _TLE_DISABLED and d >= _TLE_MIN_D and x1.dtype in _TL_DTYPE:
             xblock, yblock = _geom(n, d)
-            a1, a2, dk = x1, x2, d
-            if d < yblock:
-                # A descriptor block wider than the row extent cannot be used
-                # directly; pad the rows to one YBLOCK. Only the real columns
-                # are copied on device and the short tail is cleared, so the
-                # padding never contributes to the dot product or the norms.
-                dk = yblock
-                a1 = torch.empty((n, dk), dtype=x1.dtype, device=x1.device)
-                a2 = torch.empty((n, dk), dtype=x2.dtype, device=x2.device)
-                a1[:, :d].copy_(x1)
-                a2[:, :d].copy_(x2)
-                a1[:, d:].zero_()
-                a2[:, d:].zero_()
             try:
                 _cosine_similarity_tle_kernel[(triton.cdiv(n, xblock),)](
-                    TensorDescriptor.from_tensor(a1, [xblock, yblock]),
-                    TensorDescriptor.from_tensor(a2, [xblock, yblock]),
+                    TensorDescriptor.from_tensor(x1, [xblock, yblock]),
+                    TensorDescriptor.from_tensor(x2, [xblock, yblock]),
                     TensorDescriptor.from_tensor(out, [xblock]),
-                    dk,
+                    d,
                     float(eps),
                     XBLOCK=xblock,
                     YBLOCK=yblock,
                     IN_DTYPE=_TL_DTYPE[x1.dtype],
                     OUT_DTYPE=_TL_DTYPE[x1.dtype],
-                    NEED_ZERO=(dk % yblock != 0),
+                    NEED_ZERO=(d % yblock != 0),
                 )
                 return out.reshape(out_shape)
             except (RuntimeError, TritonError) as exc:
