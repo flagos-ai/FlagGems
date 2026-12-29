@@ -19,7 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-import flag_gems.ops
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
 
@@ -1104,24 +1103,6 @@ def addmm_backward(grad_output, mat1, mat2, beta=1.0, alpha=1.0):
     return grad_self, grad_mat1, grad_mat2
 
 
-class AddmmFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, bias, mat1, mat2, beta, alpha):
-        ctx.save_for_backward(mat1, mat2)
-        ctx.beta = beta
-        ctx.alpha = alpha
-        out = mat1.new_empty((mat1.shape[0], mat2.shape[1]))
-        return _launch_addmm(bias, mat1, mat2, out, beta, alpha, _select_addmm_config)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        mat1, mat2 = ctx.saved_tensors
-        grad_self, grad_mat1, grad_mat2 = addmm_backward(
-            grad_output, mat1, mat2, beta=ctx.beta, alpha=ctx.alpha
-        )
-        return grad_self, grad_mat1, grad_mat2, None, None
-
-
 def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
     logger.debug("GEMS_ENFLAME_GCU400 ADDMM")
     assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
@@ -1130,20 +1111,10 @@ def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
         assert broadcastable_to(
             bias.shape, (mat1.shape[0], mat2.shape[1])
         ), "Incompatible input shape"
-    if torch.is_grad_enabled() and (
-        bias.requires_grad or mat1.requires_grad or mat2.requires_grad
-    ):
-        return AddmmFunction.apply(bias, mat1, mat2, beta, alpha)
     # new_empty reuses an existing tensor's device/dtype, saving one
     # device/dtype resolution versus torch.empty(device=...) (this round's A/B: 85us -> 81us)
     out = mat1.new_empty((mat1.shape[0], mat2.shape[1]))
     return _launch_addmm(bias, mat1, mat2, out, beta, alpha, _select_addmm_config)
-
-
-addmm.attaches_autograd = True
-
-# Publish the override at the generic path so the _FULL_CONFIG addmm entry keeps its Autograd fallthrough.
-flag_gems.ops.addmm = addmm
 
 
 def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):

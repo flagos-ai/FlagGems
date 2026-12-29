@@ -456,11 +456,18 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
         raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
     if not repeats.is_contiguous():
         repeats = contiguous_cast(repeats)
-    if repeats.numel() == 0:
-        return inp.clone()
     inp_shape = list(inp.shape)
     if dim < 0:
         dim = dim + len(inp_shape)
+    if output_size is not None:
+        # Shared output-size validation (non-negative and overflow-safe).
+        _shared_repeat_interleave_ops._check_output(inp, dim, output_size)
+    if repeats.numel() == 0:
+        if inp_shape[dim] != 0:
+            raise RuntimeError("repeats must have the same size as input along dim")
+        if output_size not in (None, 0):
+            raise RuntimeError("repeat_interleave output_size does not match repeats")
+        return inp.clone()
     if repeats.size(0) != inp_shape[dim]:
         raise RuntimeError("repeats must have the same size as input along dim")
 
@@ -475,6 +482,10 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
             cumsum = repeats.cumsum(axis=0)
             total_rows = int(cumsum[-1].item())
             assert total_rows >= 0, "repeats can not be negative"
+            if output_size is not None and output_size != total_rows:
+                raise RuntimeError(
+                    "repeat_interleave output_size does not match repeats"
+                )
             if total_rows * inner_size <= 0x7FFFFFFF:
                 out_shape = [total_rows] + inp_shape[1:]
                 output = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
@@ -504,6 +515,6 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
                 )
                 return output
 
-    indices = repeat_interleave_tensor(repeats)
+    indices = repeat_interleave_tensor(repeats, output_size=output_size)
     res = torch.index_select(inp, dim, indices)  # allow-torch-compute
     return res
