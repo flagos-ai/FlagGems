@@ -25,7 +25,13 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.shape_utils import can_use_int32_index
-from flag_gems.utils.variance import check_variance_dtype
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    sqrt_variance,
+    std_backward_contract,
+    variance_shift,
+    welford_combine,
+)
 
 from .std_mean import _normalize_dims, std_mean_correction
 
@@ -337,65 +343,50 @@ def _std_dim_kernel_non_inner_welford(
 
     Each [TILE_N, TILE_K] tile is locally centered before merging, so the
     running moments stay cancellation-free for outlier anchors, and the
-    input is read exactly once (the two-pass kernel re-reads it). On
+    the tile is read once, plus its per-column anchor (unlike the two-pass kernel). On
     offset-dominated rows the result stays within native-ATen error class;
     on ordinary data it matches the two-pass recipe to the last ulp of the
     fp32 accumulation.
     """
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
-    k_off = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
-    k_mask = k_off < K
-    n_full = (N // TILE_N) * TILE_N
-
+    columns = pid_k * TILE_K + tl.arange(0, TILE_K)
+    valid_columns = columns < K
+    k_off = columns[None, :]
+    k_mask = valid_columns[None, :]
     count_acc = tl.zeros((TILE_K,), dtype=tl.float32)
     mean_acc = tl.zeros((TILE_K,), dtype=tl.float32)
     m2_acc = tl.zeros((TILE_K,), dtype=tl.float32)
+    # Keep the running mean in coordinates relative to a single finite
+    # per-column anchor. In particular, a constant 2**70 column contributes
+    # exactly zero even to the first merge with an empty accumulator.
+    origin = variance_shift(
+        tl.load(X + pid_m * N * K + columns, mask=valid_columns, other=0.0).to(
+            tl.float32
+        )
+    )
 
-    for n0 in range(0, n_full, TILE_N):
+    for n0 in range(0, N, TILE_N):
         n_off = n0 + tl.arange(0, TILE_N)[:, None]
         mask = (n_off < N) & k_mask
         x = tl.load(X + pid_m * N * K + n_off * K + k_off, mask=mask, other=0.0).to(
             tl.float32
         )
-        t_sum = tl.sum(x, axis=0)
-        t_mean = t_sum / TILE_N
-        t_m2 = tl.sum(
-            tl.where(mask, (x - t_mean[None, :]) * (x - t_mean[None, :]), 0.0), axis=0
+        centered = tl.where(mask, x - origin[None, :], 0.0)
+        t_count = tl.where(valid_columns, tl.minimum(TILE_N, N - n0), 0).to(tl.float32)
+        offset_mean = tl.sum(centered, axis=0) / tl.maximum(t_count, 1.0)
+        t_mean = offset_mean
+        delta = centered - offset_mean[None, :]
+        t_m2 = tl.sum(tl.where(mask, delta * delta, 0.0), axis=0)
+        # The zero-count identity must be selected before squaring the
+        # difference. A finite constant > sqrt(FLT_MAX) would otherwise
+        # produce inf * 0 on the first merge even though its variance is 0.
+        mean_acc, count_acc, m2_acc = welford_combine(
+            mean_acc, count_acc, m2_acc, t_mean, t_count, t_m2
         )
-        # Chan et al. pairwise combine; a zero running count makes the first
-        # merge an exact pick-up of the tile moments.
-        delta = t_mean - mean_acc
-        total = count_acc + TILE_N
-        delta_sq = tl.where(count_acc > 0.0, delta * delta, 0.0)
-        m2_acc += t_m2 + delta_sq * count_acc * (TILE_N / total)
-        mean_acc += delta * (TILE_N / total)
-        count_acc = total
-
-    if n_full < N:
-        n_off = n_full + tl.arange(0, TILE_N)[:, None]
-        mask = (n_off < N) & k_mask
-        x = tl.load(X + pid_m * N * K + n_off * K + k_off, mask=mask, other=0.0).to(
-            tl.float32
-        )
-        t_count = tl.sum(mask.to(tl.float32), axis=0)
-        t_sum = tl.sum(x, axis=0)
-        safe = t_count > 0.0
-        t_mean = tl.where(safe, t_sum / t_count, 0.0)
-        t_m2 = tl.sum(
-            tl.where(mask, (x - t_mean[None, :]) * (x - t_mean[None, :]), 0.0), axis=0
-        )
-        delta = t_mean - mean_acc
-        total = count_acc + t_count
-        safe_total = total > 0.0
-        frac = tl.where(safe_total, t_count / tl.where(safe_total, total, 1.0), 0.0)
-        delta_sq = tl.where(count_acc > 0.0, delta * delta, 0.0)
-        m2_acc += t_m2 + delta_sq * count_acc * frac
-        mean_acc += delta * frac
-        count_acc = total
 
     var = m2_acc / tl.maximum(N - correction, 0.0)
-    std_dev = tl.sqrt(var)
+    std_dev = sqrt_variance(var)
     out_off = pid_m * K + k_off
     tl.store(Out + out_off, std_dev.to(Out.dtype.element_ty), mask=k_mask)
 
@@ -734,26 +725,12 @@ class _Std(torch.autograd.Function):
         n = 1
         for d in dims:
             n *= x.shape[d]
-        effective_correction = 1.0 if correction is None else float(correction)
-        dof = n - effective_correction
-        empty_dims = x.ndim != 0 and isinstance(dim, (tuple, list)) and len(dim) == 0
-        explicit_dims = x.ndim != 0 and dim is not None and not empty_dims
-        if empty_dims:
-            ctx.denominator = (
-                1.0 if effective_correction == 0 else 1.0 - effective_correction
-            )
-        elif explicit_dims and not x.is_complex() and dof < 0:
-            ctx.denominator = dof
-        else:
-            ctx.denominator = max(0.0, dof)
-        ctx.native_empty_dim_correction_one = empty_dims and effective_correction == 1.0
-        ctx.zero_std_grad = (
-            x.is_complex()
-            and explicit_dims
-            and bool(dims)
-            and dims[-1] == x.ndim - 1
-            and dof <= 0
-        )
+        (
+            ctx.denominator,
+            ctx.native_empty_dim_correction_one,
+            ctx.zero_std_grad,
+            _,
+        ) = std_backward_contract(n, x.ndim, dim, dims, correction, x.is_complex())
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
         std, mean = std_mean_correction(x, dims, correction=correction, keepdim=keepdim)
         ctx.save_for_backward(x, mean, std)
@@ -806,6 +783,20 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
     input_ndim = x.ndim
     dims = _normalize_std_dims(dim, input_ndim)
 
+    if not x.is_complex():
+        extent = math.prod(x.shape[d] for d in dims)
+        if (
+            extent <= 1
+            or extent - effective_correction <= 0
+            or x.dtype == torch.float64
+        ):
+            # The existing std_mean path retains NaN/Inf, nonpositive
+            # degrees of freedom and FP64 precision rather than using the
+            # reduced-precision fast paths below.
+            return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[
+                0
+            ]
+
     if input_ndim == 0:
         out = torch.empty([], device=x.device, dtype=x.dtype)
         denominator = max(0.0, 1.0 - effective_correction)
@@ -815,7 +806,7 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
             )
         return out
 
-    if dim is None:
+    if dim is None or dim == [] or dim == ():
         N = x.numel()
         if N == 0:
             out = torch.full([], float("nan"), device=x.device, dtype=x.dtype)
