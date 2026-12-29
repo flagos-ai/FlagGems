@@ -410,6 +410,32 @@ class Benchmark:
             )
         return fn, xs
 
+    # --- Batched timing for sub-20us kernels (timing-floor mitigation) ------
+    # do_bench measures one fn() per event pair.  When a single call is
+    # shorter than ~10us the GCU event quantization (~0.03us step) pins the
+    # median to a handful of discrete grid points, so the reported latency
+    # collapses and speeds up small kernels artificially.  Lazily re-time
+    # such functions by running N back-to-back launches per event pair and
+    # dividing by N, which amortizes the quantization error by N.
+    _BATCH_TIMING_THRESHOLD_MS = 0.02  # batch when the single call is < 20us
+    _BATCH_TIMING_TARGET_MS = 1.0  # aim for ~1ms per batched sample
+    _BATCH_TIMING_MAX_REPEATS = 1000  # cap so pathological cases stay bounded
+
+    def _batch_timing_repeats(self, fn, latency_ms):
+        """Return N (>=1) launches per sample, or 1 when batching is unneeded.
+
+        Only sub-threshold (fast) functions are batched.  N is chosen so a
+        batched sample takes about ``_BATCH_TIMING_TARGET_MS`` while staying
+        within ``_BATCH_TIMING_MAX_REPEATS`` launches, which keeps the extra
+        wall-clock cost roughly constant regardless of how tiny the kernel is.
+        """
+        if latency_ms is None or latency_ms <= 0:
+            return 1
+        if latency_ms >= self._BATCH_TIMING_THRESHOLD_MS:
+            return 1
+        n = int(self._BATCH_TIMING_TARGET_MS / latency_ms)
+        return max(1, min(self._BATCH_TIMING_MAX_REPEATS, n))
+
     def _time_callable(self, fn, xs):
         if Config.mode == consts.BenchMode.OPERATOR:
             n_warm, n_rep = get_iter_count(fn)
@@ -440,6 +466,20 @@ class Benchmark:
                     return_mode="median",
                     grad_to_none=xs if self.is_backward else None,
                 )
+                # Timing-floor mitigation: a single call below ~20us gets
+                # pinned to GCU event-quantization grid points.  Re-measure
+                # with N back-to-back launches per event pair and average.
+                batch_n = self._batch_timing_repeats(fn, latency)
+                if batch_n > 1 and not self.is_backward:
+                    latency = (
+                        do_bench(
+                            lambda: [fn() for _ in range(batch_n)],
+                            warmup=Config.warm_up,
+                            rep=Config.repetition,
+                            return_mode="median",
+                        )
+                        / batch_n
+                    )
         elif Config.mode == consts.BenchMode.WRAPPER:
             n_warm, n_rep = get_iter_count(fn)
             for i in range(n_warm):
