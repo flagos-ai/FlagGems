@@ -203,6 +203,7 @@ from ._jagged_to_padded_dense_forward import (  # noqa: F401
 )
 from ._logcumsumexp import _logcumsumexp, _logcumsumexp_out  # noqa: F401
 from ._lu_with_info import _lu_with_info
+from ._make_dual_copy import _make_dual_copy  # noqa: F401
 from ._masked_scale import _masked_scale  # noqa: F401
 from ._native_batch_norm_legit import (
     _native_batch_norm_legit,
@@ -1444,6 +1445,8 @@ _patch_lu_unpack_ops_module()
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
+make_dual_copy = _make_dual_copy
+
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
@@ -1616,6 +1619,7 @@ __all__ = [
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
+    "_make_dual_copy",
     "_native_batch_norm_legit",
     "_native_batch_norm_legit_functional",
     "_native_batch_norm_legit_no_stats",
@@ -2237,6 +2241,7 @@ __all__ = [
     "lu_solve_out",
     "lu_unpack",
     "lu_unpack_out",
+    "make_dual_copy",
     "margin_ranking_loss",
     "masked_fill",
     "masked_fill_",
