@@ -531,6 +531,7 @@ def test_pow_repeated_vjp_with_changing_grad_layout(dtype):
     gradients = [
         torch.randn_like(actual),
         torch.randn((*actual.shape, 2), device=x.device, dtype=dtype)[..., 1],
+        torch.randn((32, 64), device=x.device, dtype=dtype).T,
     ]
     for grad in gradients:
         ag = torch.autograd.grad(actual, (x, e), grad, retain_graph=True)

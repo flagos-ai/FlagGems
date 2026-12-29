@@ -91,9 +91,10 @@ def sum_to_shape(grad, shape):
 
 @pointwise_dynamic(
     promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG"), (0, 1, 2, 3, "BOOL_TO_LONG")],
-    # Both derivatives together exceed the Ascend 910B unified buffer at 512.
+    # Keep the broadcast pow derivatives on flat tiles: the 910B ND lowering
+    # rejects the vector add for exponent - 1. Both outputs also need a 256 cap.
     config=(
-        replace(get_codegen_config(), max_tile_size=256)
+        replace(get_codegen_config(), max_tile_size=256, allow_ascend_nd_tile=False)
         if device.vendor_name == "ascend"
         else None
     ),
@@ -113,7 +114,14 @@ def tensor_tensor_gradient(x, exponent, result, g):
     return (dx, de.to(dtype))
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")])
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")],
+    config=(
+        replace(get_codegen_config(), allow_ascend_nd_tile=False)
+        if device.vendor_name == "ascend"
+        else None
+    ),
+)
 @triton.jit
 def tensor_tensor_base_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype

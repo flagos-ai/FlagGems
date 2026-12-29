@@ -93,6 +93,7 @@ class CodeGenConfig:
     prefer_block_pointer: bool
     prefer_1d_tile: bool
     balance_grid: bool = False
+    allow_ascend_nd_tile: bool = True
     # gen_configs: -> configs
     # prune_config: (as jit function, ) cofigs -> configs
 

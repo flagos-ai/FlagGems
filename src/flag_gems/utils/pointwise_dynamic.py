@@ -108,7 +108,7 @@ def _effective_prefer_1d_tile(config: CodeGenConfig, ndim: int) -> bool:
     """
     if not config.prefer_1d_tile:
         return False
-    if ndim <= 1:
+    if ndim <= 1 or not config.allow_ascend_nd_tile:
         return True
     return runtime_device.vendor_name != "ascend"
 
