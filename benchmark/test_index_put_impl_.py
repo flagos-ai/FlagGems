@@ -136,6 +136,13 @@ class IndexPutAccTrueBenchmark(base.GenericBenchmark):
 
 
 @pytest.mark.index_put_impl_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame native aten _index_put_impl_ accumulate=True baseline "
+        "cannot be timed on device"
+    ),
+)
 def test_index_put_impl_acc_true():
     bench = IndexPutAccTrueBenchmark(
         op_name="index_put_impl_",

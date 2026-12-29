@@ -17,9 +17,14 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver as triton_driver
 
+from flag_gems.ops import repeat_interleave as _shared_repeat_interleave_ops
+from flag_gems.ops.repeat_interleave import _needs_gather
+from flag_gems.ops.resolve_neg import resolve_neg
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -141,10 +146,9 @@ def repeat_interleave_fanout_kernel(
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
-    from flag_gems.ops.repeat_interleave import _uniform_input
-
-    inp, repeats = _uniform_input(inp, repeats, dim)
     logger.debug("GEMS_ENFLAME_GCU400 REPEAT_INTERLEAVE_SELF_INT")
+    if inp.is_neg():
+        inp = resolve_neg(inp)
     if dim is None:
         inp = inp.contiguous().flatten()
         dim = 0
@@ -361,18 +365,156 @@ def _fast_launch_parts(repeats, cumsum, out, size, device_index):
 
 
 def repeat_interleave_tensor(repeats, *, output_size=None):
-    logger.debug("GEMS_ENFLAME_GCU400 REPEAT_INTERLEAVE_TENSOR")
-    from flag_gems.ops.repeat_interleave import (
-        repeat_interleave_tensor as common_repeat,
-    )
+    global _FAST_LAUNCH_ENABLED
 
-    return common_repeat(repeats, output_size=output_size)
+    logger.debug("GEMS_ENFLAME_GCU400 REPEAT_INTERLEAVE_TENSOR")
+    assert repeats.ndim == 1, "repeat_interleave only accept 1D vector as repeat"
+    if repeats.is_neg():
+        repeats = resolve_neg(repeats)
+    if not repeats.is_contiguous():
+        repeats = contiguous_cast(repeats)
+    if repeats.numel() == 0:
+        if output_size not in (None, 0):
+            raise RuntimeError(
+                "repeat_interleave output_size does not match empty repeats"
+            )
+        return torch.empty((0,), dtype=repeats.dtype, device=repeats.device)
+    cumsum = repeats.cumsum(axis=0)
+    result_size = cumsum[-1].item()
+    assert result_size >= 0, "repeats can not be negative"
+    if output_size is not None and output_size != result_size:
+        raise RuntimeError("repeat_interleave output_size does not match repeats")
+    out = torch.empty((result_size,), dtype=repeats.dtype, device=repeats.device)
+    size = repeats.size(0)
+    grid = (min(size, NUM_SIPS * 4),)
+    if _FAST_LAUNCH_ENABLED:
+        try:
+            device_index = repeats.device.index or 0
+            launch, function, metadata = _fast_launch_parts(
+                repeats, cumsum, out, size, device_index
+            )
+            # The launcher arg list keeps the trailing constexpr slot (its value
+            # is compiled in, so the slot is never read).
+            launch(
+                grid[0],
+                1,
+                1,
+                triton_driver.active.get_current_stream(device_index),
+                function,
+                metadata,
+                None,
+                None,
+                None,
+                repeats,
+                cumsum,
+                out,
+                size,
+                TINY_FILL_BLOCK,
+            )
+            return out
+        except Exception:  # noqa: BLE001 - any Triton API drift falls back
+            _FAST_LAUNCH_ENABLED = False
+            logger.debug(
+                "repeat_interleave_tensor: warm launch unavailable", exc_info=True
+            )
+    repeat_interleave_tensor_kernel[grid](
+        repeats,
+        cumsum,
+        out,
+        size,
+        BLOCK_SIZE=TINY_FILL_BLOCK,
+        num_warps=1,
+    )
+    return out
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_ENFLAME_GCU400 REPEAT_INTERLEAVE_SELF_TENSOR")
-    from flag_gems.ops.repeat_interleave import (
-        repeat_interleave_self_tensor as common_repeat,
-    )
+    if _needs_gather(inp):
+        return _shared_repeat_interleave_ops.repeat_interleave_self_tensor(
+            inp, repeats, dim, output_size=output_size
+        )
+    if inp.is_neg():
+        inp = resolve_neg(inp)
+    if dim is None:
+        inp = inp.flatten()
+        dim = 0
+    else:
+        if dim < -inp.ndim or dim >= inp.ndim:
+            raise IndexError(
+                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
+                    -inp.ndim, inp.ndim - 1, dim
+                )
+            )
+    if repeats.is_neg():
+        repeats = resolve_neg(repeats)
+    if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
+        return repeat_interleave_self_int(
+            inp, repeats.item(), dim=dim, output_size=output_size
+        )
+    elif repeats.ndim > 1:
+        raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
+    if not repeats.is_contiguous():
+        repeats = contiguous_cast(repeats)
+    inp_shape = list(inp.shape)
+    if dim < 0:
+        dim = dim + len(inp_shape)
+    if output_size is not None:
+        # Shared output-size validation (non-negative and overflow-safe).
+        _shared_repeat_interleave_ops._check_output(inp, dim, output_size)
+    if repeats.numel() == 0:
+        if inp_shape[dim] != 0:
+            raise RuntimeError("repeats must have the same size as input along dim")
+        if output_size not in (None, 0):
+            raise RuntimeError("repeat_interleave output_size does not match repeats")
+        return inp.clone()
+    if repeats.size(0) != inp_shape[dim]:
+        raise RuntimeError("repeats must have the same size as input along dim")
 
-    return common_repeat(inp, repeats, dim, output_size=output_size)
+    if dim == 0:
+        inner_size = 1
+        for s in inp_shape[1:]:
+            inner_size *= s
+        N = inp_shape[0]
+        # int32 safety domain: offsets/repeats/cumsum inside this kernel are all int32;
+        # going out of range falls back to the composite path (int64 index mechanism unchanged).
+        if inner_size >= MIN_FUSED_INNER and inp.numel() <= 0x7FFFFFFF:
+            cumsum = repeats.cumsum(axis=0)
+            total_rows = int(cumsum[-1].item())
+            assert total_rows >= 0, "repeats can not be negative"
+            if output_size is not None and output_size != total_rows:
+                raise RuntimeError(
+                    "repeat_interleave output_size does not match repeats"
+                )
+            if total_rows * inner_size <= 0x7FFFFFFF:
+                out_shape = [total_rows] + inp_shape[1:]
+                output = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+                if total_rows == 0:
+                    return output
+                if not inp.is_contiguous():
+                    inp = inp.contiguous()
+                if not repeats.is_contiguous():
+                    repeats = repeats.contiguous()
+                cap = 8192 if inner_size >= GATHER_BIG_INNER else 4096
+                block = min(triton.next_power_of_2(inner_size), cap)
+                repeat_interleave_gather_kernel[
+                    (
+                        min(N, GATHER_GRID_X),
+                        min(triton.cdiv(inner_size, block), GCU_MAX_GRID_Y),
+                    )
+                ](
+                    inp,
+                    output,
+                    repeats,
+                    cumsum,
+                    N,
+                    inner_size,
+                    BLOCK=block,
+                    EVEN_INNER=(inner_size % block) == 0,
+                    num_warps=4,
+                )
+                return output
+
+    indices = repeat_interleave_tensor(repeats, output_size=output_size)
+    res = torch.index_select(inp, dim, indices)  # allow-torch-compute
+    return res

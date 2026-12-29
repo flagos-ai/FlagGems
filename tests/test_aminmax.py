@@ -64,10 +64,12 @@ def _aminmax_input_snapshot(value):
         value.is_conj(),
         value.is_neg(),
     )
-    contents = (
-        _aminmax_raw_cpu(value).contiguous().reshape(-1).view(torch.uint8).clone()
-    )
-    return metadata, contents
+    raw = _aminmax_raw_cpu(value).contiguous().reshape(-1).view(torch.uint8)
+    if value.dtype == torch.float64 and flag_gems.vendor_name == "enflame":
+        # GCU fp64 stores float32 in the first half and leaves the tail as scratch.
+        metadata = metadata[:8] + (value.numel() * 4,) + metadata[9:]
+        raw = raw[: value.numel() * 4]
+    return metadata, raw.clone()
 
 
 def _checked_aminmax(inp):
@@ -516,7 +518,8 @@ def test_aminmax_ascend_wide_dtype(dtype):
 
 @pytest.mark.aminmax
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 def test_aminmax_ascend_strided_out():
     cpu = torch.arange(17 * 23 * 7, dtype=torch.float64).reshape(17, 23, 7)
@@ -680,7 +683,8 @@ def test_aminmax_ascend_shared_output_version(offset):
 @pytest.mark.underscore_aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("resize", [True, False])
 def test_aminmax_ascend_private_output_version(resize):
@@ -696,7 +700,8 @@ def test_aminmax_ascend_private_output_version(resize):
 
 @pytest.mark.aminmax
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("dim", [None, -1, 0, (0, 2)])
 def test_aminmax_ascend_grid_stride(dim):
@@ -789,7 +794,8 @@ def test_aminmax_ascend_same_out(dim, keepdim, resize):
 @pytest.mark.underscore_aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("position", [0, 50000, -1])
 def test_aminmax_ascend_legacy_double_nan(position):
