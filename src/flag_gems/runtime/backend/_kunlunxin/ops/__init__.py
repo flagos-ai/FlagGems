@@ -12,6 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# ``conf/operators.yaml`` registers the autograd-only special backward IDs
+# below.  Their implementations are the private helpers in the generic
+# ``flag_gems.ops.special_*`` modules; re-export them under the registered IDs
+# so each ID has a same-named ``__all__`` export without changing dispatch.
+from flag_gems.ops.special_log_ndtr import (  # noqa: F401
+    _special_log_ndtr_backward as special_log_ndtr_backward,
+)
+from flag_gems.ops.special_ndtri import (  # noqa: F401
+    _special_ndtri_backward as special_ndtri_backward,
+)
+
 from .__iand__ import __iand___scalar, __iand___tensor  # noqa: F401
 from .__irshift__ import __irshift__  # noqa: F401
 from .__lshift__ import __lshift__  # noqa: F401
@@ -2557,6 +2568,7 @@ __all__ = [
     "special_log1p",
     "special_log1p_out",
     "special_log_ndtr",
+    "special_log_ndtr_backward",
     "special_log_softmax",
     "special_logit",
     "special_logit_out",
@@ -2570,6 +2582,7 @@ __all__ = [
     "special_multigammaln",
     "special_ndtr",
     "special_ndtri",
+    "special_ndtri_backward",
     "special_round",
     "special_round_out",
     "special_scaled_modified_bessel_k0",
