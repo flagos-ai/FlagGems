@@ -642,6 +642,10 @@ def _global_all(inp):
             )
         return out
 
+    tle_result = _tle_global_all(inp, out, n)
+    if tle_result is not None:
+        return tle_result
+
     plan = _flat_plan(n, inp.element_size())
     if plan is not None:
         grid, block = plan
@@ -699,6 +703,68 @@ def all_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     nz = tl.where(mask, val != 0, True)
     result = tl.reduce(nz, axis=0, combine_fn=reduce_all)
     tl.store(out, result)
+
+
+# 1-D global all through the tle row kernel. The pointer flat path is
+# bandwidth-bound at ~150 GB/s on this stack (13-16us on 1M elements against
+# aten's 10-12us), while the cluster DMA row kernel streams the same bytes and
+# emits one int8 predicate per row. Reshape to [512, n/512] so the 8 programs
+# (one per KL3 cluster) each reduce 64 rows; a single 512-byte partial reduce
+# finishes the scalar result. Measured on 1M: fp16 11.0us / fp32 12.7us against
+# 16.5 / 20.0us for the flat pointer path.
+_TLE_GLOBAL_ROWS = 512
+_TLE_GLOBAL_XBLOCK = 64
+_TLE_GLOBAL_YBLOCK = {
+    torch.float16: 512,  # 64x512 fp16 tile = 64 KB
+    torch.float32: 256,  # 64x256 fp32 tile = 64 KB
+}
+_TLE_GLOBAL_FAILED = set()
+
+
+def _tle_global_all(inp, out, n):
+    """Try the tle global path; return `out` or None to keep the old path."""
+    if not _TLE_MIN_AVAILABLE or inp.dtype not in _TLE_GLOBAL_YBLOCK:
+        return None
+    if n < (1 << 18) or n > (1 << 24) or n % _TLE_GLOBAL_ROWS:
+        return None
+    cols = n // _TLE_GLOBAL_ROWS
+    xblock = _TLE_GLOBAL_XBLOCK
+    yblock = _TLE_GLOBAL_YBLOCK[inp.dtype]
+    # Keep the column loop mask-free so the kernel never takes its padded fill.
+    if cols < yblock or cols % yblock:
+        return None
+    key = (inp.dtype, n)
+    if key in _TLE_GLOBAL_FAILED:
+        return None
+    mid = torch.empty(_TLE_GLOBAL_ROWS, dtype=torch.int8, device=inp.device)
+    try:
+        with torch_device_fn.device(inp.device):
+            _tle_min_row_kernel[(_TLE_GLOBAL_ROWS // xblock,)](
+                TensorDescriptor.from_tensor(
+                    inp.view(_TLE_GLOBAL_ROWS, cols),
+                    block_shape=[xblock, yblock],
+                ),
+                TensorDescriptor.from_tensor(mid, block_shape=[xblock]),
+                cols,
+                xblock,
+                yblock,
+                _TLE_TL_DTYPE[inp.dtype],
+                _TLE_TL_DTYPE[inp.dtype],
+                2,
+                False,
+            )
+            all_kernel_2[(1,)](
+                mid,
+                out,
+                _TLE_GLOBAL_ROWS,
+                _TLE_GLOBAL_ROWS,
+                buffer_size_limit=2048,
+            )
+    except Exception as exc:  # noqa: BLE001 -- any gap re-uses the old path
+        _TLE_GLOBAL_FAILED.add(key)
+        logger.debug("GEMS_KUNLUNXIN ALL tle global fast path unavailable (%s)", exc)
+        return None
+    return out
 
 
 def all(inp):
