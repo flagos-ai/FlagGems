@@ -391,6 +391,9 @@ from flag_gems.ops._saturate_weight_to_fp16 import _saturate_weight_to_fp16
 from flag_gems.ops._scaled_dot_product_attention_math import (
     _scaled_dot_product_attention_math,
 )
+from flag_gems.ops._scaled_dot_product_attention_math import (
+    _scaled_dot_product_attention_math as scaled_dot_product_attention_math,
+)
 from flag_gems.ops._scaled_dot_product_attention_math_for_mps import (
     _scaled_dot_product_attention_math_for_mps,
 )
@@ -3632,6 +3635,7 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
+    "scaled_dot_product_attention_math",
     "scaled_dot_product_cudnn_attention_backward",
     "scaled_dot_product_efficient_attention_backward",
     "scaled_dot_product_flash_attention_backward",
