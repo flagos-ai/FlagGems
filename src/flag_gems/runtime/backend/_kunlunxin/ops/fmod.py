@@ -1,11 +1,13 @@
 import logging
 import math
+import struct
 
 import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.fmod import fmod_scalar as _generic_fmod_scalar
 from flag_gems.ops.fmod import fmod_scalar_ as _generic_fmod_scalar_
 from flag_gems.ops.fmod import fmod_tensor as _generic_fmod_tensor
 from flag_gems.ops.fmod import fmod_tensor_ as _generic_fmod_tensor_
@@ -159,13 +161,29 @@ def _pow2_divisor(B):
     return a
 
 
+def _bf16_divisor(value):
+    # XPU can elide a scalar fp32 -> bf16 -> fp32 round trip. Round once
+    # before launch so both scalar paths get the same ATen divisor.
+    value = float(value)
+    if not math.isfinite(value):
+        return value
+    bits = struct.unpack("I", struct.pack("f", value))[0]
+    # Round to nearest even, including ties at the low 16-bit boundary.
+    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return struct.unpack("f", struct.pack("I", bits))[0]
+
+
 def fmod_scalar(A, B):
-    logger.debug("GEMS FMOD_SCALAR")
-    if A.dtype in _FLOAT_DTYPES:
-        pw = _pow2_divisor(B)
-        if pw is not None:
-            # Exact, branch-free fast path for power-of-two divisors (e.g. 0.5).
-            return fmod_func_tensor_scalar_pow2(A, pw)
+    logger.debug("GEMS_KUNLUNXIN FMOD_SCALAR")
+    # The specialized kernels compute in fp32, which loses wide operands.
+    if A.dtype not in _FLOAT_DTYPES:
+        return _generic_fmod_scalar(A, B)
+    if A.dtype == torch.bfloat16 and isinstance(B, (int, float)):
+        B = _bf16_divisor(B)
+    pw = _pow2_divisor(B)
+    if pw is not None:
+        # Exact, branch-free fast path for power-of-two divisors (e.g. 0.5).
+        return fmod_func_tensor_scalar_pow2(A, pw)
     # Exact over the full dtype range for every other divisor (including
     # non-power-of-two and non-finite scalars).
     return fmod_func_tensor_scalar_libdevice(A, B)
@@ -180,7 +198,11 @@ def fmod_tensor_(A, B):
 
 def fmod_scalar_(A, B):
     logger.debug("GEMS_KUNLUNXIN FMOD_SCALAR_")
-    if not A.is_floating_point() and not isinstance(B, int):
+    if A.dtype == torch.bfloat16 and isinstance(B, (int, float)):
+        B = _bf16_divisor(B)
+    if A.dtype == torch.float64 or (
+        not A.is_floating_point() and not isinstance(B, int)
+    ):
         return _generic_fmod_scalar_(A, B)
     if _p80_candidate_supported(A, B):
         return _p80_fmod_scalar_inplace_run(A, B)

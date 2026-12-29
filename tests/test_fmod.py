@@ -628,3 +628,17 @@ def test_fmod_scalar_reference_rounding_before_widening(dtype, divisor):
     utils.gems_assert_equal(flag_gems.fmod_scalar(candidate, divisor), expected)
     assert flag_gems.fmod_scalar_(candidate, divisor) is candidate
     utils.gems_assert_equal(candidate, expected)
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.fmod_scalar_
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="XPU scalar rounding")
+@pytest.mark.parametrize("divisor", [-0.999, 1.00390625, 1.01171875])
+def test_kunlunxin_fmod_bf16_scalar_large_tile(divisor):
+    # Include exact quotient boundaries and ties rounding in both directions.
+    values = torch.tensor([-2.375, -1.0, 1.0, 2.375], dtype=torch.bfloat16)
+    expected = torch.fmod(values, divisor).repeat(1024, 256)
+    x = values.repeat(1024, 256).to(flag_gems.device)
+    gems_assert_equal(flag_gems.fmod_scalar(x, divisor), expected)
+    assert flag_gems.fmod_scalar_(x, divisor) is x
+    gems_assert_equal(x, expected)
