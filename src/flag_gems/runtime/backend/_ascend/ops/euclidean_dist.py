@@ -60,17 +60,19 @@ def _euclidean_dist_kernel(
         x2_ptr + m_offsets[:, None] * D + d_offsets[None, :],
         mask=m_mask[:, None] & d_mask[None, :],
         other=0.0,
-    )
+    ).to(tl.float32)
 
     for i in tl.static_range(BM):
         n = pid_n * BM + i
         if n < N:
             # Load one x1 row [BLOCK_D]; masked d-lanes are 0 so padded
             # lanes contribute exactly (0 - 0) = 0 to the sum.
-            x1_row = tl.load(x1_ptr + n * D + d_offsets, mask=d_mask, other=0.0)
+            x1_row = tl.load(
+                x1_ptr + n * D + d_offsets, mask=d_mask, other=0.0
+            ).to(tl.float32)
             diff = x1_row[None, :] - x2_tile  # [CHUNK, BLOCK_D]
             acc = tl.sum(diff * diff, axis=1)  # [CHUNK]
-            dist = tl.sqrt(acc)
+            dist = tl.sqrt(acc).to(out_ptr.dtype.element_ty)
             tl.store(out_ptr + n * M + m_offsets, dist, mask=m_mask)
 
 
@@ -106,11 +108,13 @@ def _euclidean_dist_chunked_kernel(
                     x2_ptr + m_offsets[:, None] * D + d_off[None, :],
                     mask=m_mask[:, None] & d_ok[None, :],
                     other=0.0,
+                ).to(tl.float32)
+                x1_row = tl.load(x1_ptr + n * D + d_off, mask=d_ok, other=0.0).to(
+                    tl.float32
                 )
-                x1_row = tl.load(x1_ptr + n * D + d_off, mask=d_ok, other=0.0)
                 diff = x1_row[None, :] - x2_tile
                 acc += tl.sum(diff * diff, axis=1)
-            dist = tl.sqrt(acc)
+            dist = tl.sqrt(acc).to(out_ptr.dtype.element_ty)
             tl.store(out_ptr + n * M + m_offsets, dist, mask=m_mask)
 
 
@@ -131,15 +135,11 @@ def euclidean_dist(x1, x2):
         return out
 
     BM = 8
-    if D >= 256:
-        BM = 16
-        CHUNK = 32
-    else:
-        CHUNK = 16
+    CHUNK = 16
 
     grid = (triton.cdiv(M, CHUNK), triton.cdiv(N, BM))
 
-    if D <= 1024:
+    if D <= 512:
         BLOCK_D = _next_pow2(D)
         _euclidean_dist_kernel[grid](
             x1,
@@ -153,7 +153,7 @@ def euclidean_dist(x1, x2):
             BM=BM,
         )
     else:
-        BLOCK_D = 1024
+        BLOCK_D = 512
         _euclidean_dist_chunked_kernel[grid](
             x1,
             x2,
