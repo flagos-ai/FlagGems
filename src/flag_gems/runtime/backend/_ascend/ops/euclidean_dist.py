@@ -67,9 +67,9 @@ def _euclidean_dist_kernel(
         if n < N:
             # Load one x1 row [BLOCK_D]; masked d-lanes are 0 so padded
             # lanes contribute exactly (0 - 0) = 0 to the sum.
-            x1_row = tl.load(
-                x1_ptr + n * D + d_offsets, mask=d_mask, other=0.0
-            ).to(tl.float32)
+            x1_row = tl.load(x1_ptr + n * D + d_offsets, mask=d_mask, other=0.0).to(
+                tl.float32
+            )
             diff = x1_row[None, :] - x2_tile  # [CHUNK, BLOCK_D]
             acc = tl.sum(diff * diff, axis=1)  # [CHUNK]
             dist = tl.sqrt(acc).to(out_ptr.dtype.element_ty)
