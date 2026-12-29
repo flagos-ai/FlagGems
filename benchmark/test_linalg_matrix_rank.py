@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import torch
 
@@ -10,6 +12,9 @@ VENDOR_NAME = getattr(flag_gems, "vendor_name", "")
 IS_ASCEND = VENDOR_NAME == "ascend"
 IS_ILUVATAR = VENDOR_NAME == "iluvatar"
 IS_THEAD = VENDOR_NAME == "thead"
+_ENFLAME_TARGET_RANK = VENDOR_NAME == "enflame" and (
+    "linalg_matrix_rank_atol_rtol_float" in sys.argv
+)
 
 # Skip float64 where the device lacks native FP64 (capability bit, e.g.
 # Ascend -- whose aclnn svd_npu is float32-only -- or Iluvatar without an
@@ -243,7 +248,14 @@ def test_linalg_matrix_rank_hermitian():
             False,
             False,
             flag_gems.linalg_matrix_rank_tol,
-            marks=pytest.mark.linalg_matrix_rank,
+            marks=(
+                (
+                    pytest.mark.linalg_matrix_rank_atol_rtol_float,
+                    pytest.mark.linalg_matrix_rank,
+                )
+                if _ENFLAME_TARGET_RANK
+                else pytest.mark.linalg_matrix_rank
+            ),
             id="legacy-float",
         ),
         pytest.param(
@@ -309,6 +321,11 @@ def test_linalg_matrix_rank_overloads(
     use_out,
     gems_op,
 ):
+    if _ENFLAME_TARGET_RANK and op_name == "linalg_matrix_rank":
+        op_name = "linalg_matrix_rank_atol_rtol_float"
+        legacy = False
+        gems_op = flag_gems.linalg_matrix_rank
+
     def matrix_rank_overload_input_fn(shape, cur_dtype, device):
         matrix = torch.randn(shape, dtype=cur_dtype, device=device)
         tolerance = (

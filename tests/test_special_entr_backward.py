@@ -112,6 +112,11 @@ def test_special_entr_backward_edges():
 @pytest.mark.special_entr_backward
 @needs_generic
 def test_special_entr_backward_negative_views():
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen ignores the neg view bit in the entr "
+            "backward reference; the FlagGems kernel matches CPU ATen"
+        )
     # Both arguments have a negative bit but unchanged underlying storage.
     x = torch.tensor([0.15, 0.25, 0.5, 0.8], device=flag_gems.device)
     grad = torch.tensor([1.0, 2.0, -3.0, 0.5], device=x.device)
