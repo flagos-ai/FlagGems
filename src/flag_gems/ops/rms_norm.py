@@ -27,6 +27,7 @@ from flag_gems.utils.normalization_helpers import (
     dense_norm_operand,
     resolve_norm_operand,
     rms_norm_parameters,
+    use_packed_rms_norm,
 )
 from flag_gems.utils.reduction_helpers import (
     accumulation_dtype,
@@ -367,7 +368,21 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
         return y, inv_rms
 
     with torch_device_fn.device(x.device):
-        if N <= 4096:
+        if use_packed_rms_norm(x, M, N):
+            from flag_gems.runtime.backend._nvidia.rms_norm import rms_norm_rows
+
+            rms_norm_rows(
+                y,
+                inv_rms,
+                x,
+                weight,
+                input_row_stride,
+                M,
+                N,
+                eps,
+                round_before_weight=True,
+            )
+        elif N <= 4096:
             BLOCK_SIZE = triton.next_power_of_2(N)
             rms_norm_kernel[M,](
                 y, inv_rms, x, weight, N, 1, input_row_stride, 1, N, eps, BLOCK_SIZE

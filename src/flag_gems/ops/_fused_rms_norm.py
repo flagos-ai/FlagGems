@@ -28,6 +28,7 @@ from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.normalization_helpers import (
     dense_norm_operand,
     resolve_norm_operand,
+    use_packed_rms_norm,
 )
 from flag_gems.utils.reduction_helpers import fill_scalar_
 
@@ -135,6 +136,22 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     if M == 0 or N == 0:
         if N == 0:
             fill_scalar_(inv_rms, float("nan"))
+        return y, inv_rms
+    if use_packed_rms_norm(x, M, N, fused=True):
+        from flag_gems.runtime.backend._nvidia.rms_norm import rms_norm_rows
+
+        with torch_device_fn.device(x.device):
+            rms_norm_rows(
+                y,
+                inv_rms,
+                x,
+                None if weight is None else weight.contiguous(),
+                N,
+                M,
+                N,
+                eps,
+                round_before_weight=False,
+            )
         return y, inv_rms
     # Ascend's single-row tile can exceed UB. Reuse its existing bounded
     # row-loop kernels with the fused, rather than standalone, rounding mode.

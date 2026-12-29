@@ -93,9 +93,19 @@ def test_rms_norm(shape, dtype):
 
 @pytest.mark.rms_norm
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("pitch", [512, 576, 640])
-def test_rms_norm_pitched_rows(dtype, pitch):
-    rows, columns, eps = 13, 512, 1e-5
+@pytest.mark.parametrize(
+    "rows, columns, pitch",
+    [
+        (13, 512, 512),
+        (13, 512, 576),
+        (13, 512, 640),
+        (2049, 127, 144),
+        (2049, 128, 144),
+        (4097, 512, 576),
+    ],
+)
+def test_rms_norm_pitched_rows(dtype, rows, columns, pitch):
+    eps = 1e-5
     source = torch.randn((rows, pitch), dtype=dtype, device=flag_gems.device)
     x = source[:, :columns].requires_grad_()
     w = torch.randn(columns, dtype=dtype, device=x.device).requires_grad_()
