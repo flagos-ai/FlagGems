@@ -121,6 +121,7 @@ from .add import add, add_, add_backward
 from .addcmul import addcmul, addcmul_out
 from .addcmul_backward import addcmul_backward
 from .addmm import addmm, addmm_out
+from .addmm import addmm_backward
 from .addmm_dtype import addmm_dtype, addmm_dtype_out
 from .add_rms_norm import add_rms_norm
 from .addmv import addmv, addmv_out
@@ -1573,6 +1574,7 @@ from .rnn_tanh_cell import rnn_tanh_cell
 from .roll import roll
 from .roll import roll_backward
 from .rot90 import rot90
+from .rot90 import rot90_backward
 from .row_indices_copy import row_indices_copy, row_indices_copy_out
 from .row_stack import row_stack, row_stack_out
 from .rrelu import rrelu, rrelu_
@@ -2287,6 +2289,7 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_backward",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
@@ -3331,6 +3334,7 @@ __all__ = [
     "roll",
     "roll_backward",
     "rot90",
+    "rot90_backward",
     "round",
     "round_",
     "round_backward",
