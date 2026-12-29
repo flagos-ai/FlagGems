@@ -25,6 +25,14 @@ logger = logging.getLogger(__name__)
 _UNROLL = 8
 _BUF = 4096
 
+# The XPU3 compiler enables its interleave pass only when the launch grid is
+# exactly (12, 1, 1). Pairing that grid with one tile per CTA
+# (tile = next_pow2(cdiv(n, 12))) is markedly faster than a large 1D grid,
+# especially for bfloat16 (which has no native ALU/convert instructions).
+_GRID12_CTAS = 12
+_GRID12_MIN_NUMEL = 16_384
+_GRID12_MAX_NUMEL = _GRID12_CTAS * 8_388_608
+
 
 def _pick_block(n):
     if n >= 1_048_576 and n % 32768 == 0:
@@ -45,8 +53,12 @@ def hardswish_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
     xf = x.to(tl.float32)
-    inner = tl.minimum(tl.maximum(xf + 3.0, 0.0), 6.0)
-    tl.store(out_ptr + offsets, (xf * inner * (1.0 / 6.0)).to(x.dtype), mask=mask)
+    # clamp(x, -3, 3) + 3 == clamp(x + 3, 0, 6); the shifted clamp lowers
+    # substantially faster on XPU3 (notably for bfloat16).
+    clamped = tl.minimum(tl.maximum(xf, -3.0), 3.0)
+    tl.store(
+        out_ptr + offsets, (xf * (clamped + 3.0) * (1.0 / 6.0)).to(x.dtype), mask=mask
+    )
 
 
 @triton.jit
@@ -55,8 +67,8 @@ def hardswish_kernel_unmasked(x_ptr, out_ptr, BLOCK_SIZE: tl.constexpr):
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     x = tl.load(x_ptr + offsets)
     xf = x.to(tl.float32)
-    inner = tl.minimum(tl.maximum(xf + 3.0, 0.0), 6.0)
-    tl.store(out_ptr + offsets, (xf * inner * (1.0 / 6.0)).to(x.dtype))
+    clamped = tl.minimum(tl.maximum(xf, -3.0), 3.0)
+    tl.store(out_ptr + offsets, (xf * (clamped + 3.0) * (1.0 / 6.0)).to(x.dtype))
 
 
 def _launch(x, out):
@@ -66,6 +78,20 @@ def _launch(x, out):
             f"hardswish: out numel ({out.numel()}) must match input numel ({n})"
         )
     if n == 0:
+        return
+    if _GRID12_MIN_NUMEL <= n <= _GRID12_MAX_NUMEL:
+        block = triton.next_power_of_2(triton.cdiv(n, _GRID12_CTAS))
+        grid = (_GRID12_CTAS, 1, 1)
+        with torch_device_fn.device(x.device):
+            hardswish_kernel[grid](
+                x,
+                out,
+                n,
+                BLOCK_SIZE=block,
+                num_warps=16,
+                unroll_num=_UNROLL,
+                buffer_size_limit=_BUF,
+            )
         return
     block, warps, masked = _pick_block(n)
     grid = (triton.cdiv(n, block),)
