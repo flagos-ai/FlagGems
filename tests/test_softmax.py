@@ -159,9 +159,14 @@ def test_softmax_backward(shape, dtype, dim, neg_inf):
     ref_grad = utils.to_reference(res_grad, True)
     ref_out = utils.to_reference(res_out, True)
 
-    ref_in_grad = torch.ops.aten._softmax_backward_data(
-        ref_grad, ref_out, dim, ref_grad.dtype
-    )
+    if flag_gems.vendor_name == "kunlunxin" and shape[dim] == 1:
+        # Native XPU assumes a normalized output and returns zero for a
+        # singleton axis. These synthetic saved outputs need the full formula.
+        ref_in_grad = ref_out * (ref_grad - ref_grad * ref_out)
+    else:
+        ref_in_grad = torch.ops.aten._softmax_backward_data(
+            ref_grad, ref_out, dim, ref_grad.dtype
+        )
     res_in_grad = flag_gems.softmax_backward(res_grad, res_out, dim, dtype)
 
     utils.gems_assert_close(
@@ -284,6 +289,13 @@ def test_softmax_backward_half_to_float(dtype):
 
     res_in_grad = flag_gems.softmax_backward(res_grad, res_out, 1, dtype)
     assert res_in_grad.dtype == dtype
+    if flag_gems.vendor_name == "kunlunxin":
+        # The mixed native descriptor rounds the saved output before the
+        # reduction. Keep both operands in float32 until the final cast.
+        grad = res_grad.float()
+        ref = res_out * (grad - (grad * res_out).sum(dim=1, keepdim=True))
+        torch.testing.assert_close(res_in_grad, ref.to(dtype), atol=1e-3, rtol=1e-2)
+        return
     if flag_gems.vendor_name == "ascend":
         # torch-npu can return fp32 for the mixed descriptor. Compute the
         # formula in fp32, then round once to the forward input dtype.
@@ -315,6 +327,25 @@ def test_softmax_backward_kernel_attribution(dtype):
     shape = (1048576,)
     saved_out = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU does not emit CUDA profiler events. Observe both JIT launches
+        # without the cached flat launcher bypassing their run methods.
+        kernels = flag_gems.softmax_backward.__globals__
+        reduce_kernel = kernels["softmax_backward_kernel_split_sum_ns"]
+        apply_kernel = kernels["softmax_backward_kernel_split_out_ns"]
+        with (
+            patch.dict(kernels, _FLAT=None),
+            patch.object(reduce_kernel, "run", wraps=reduce_kernel.run) as reduce,
+            patch.object(apply_kernel, "run", wraps=apply_kernel.run) as apply,
+        ):
+            result = flag_gems.softmax_backward(grad, saved_out, 0, dtype)
+            flag_gems.runtime.torch_device_fn.synchronize()
+        reduce.assert_called_once()
+        apply.assert_called_once()
+        assert reduce.call_args.args[2] is apply.call_args.args[3]
+        assert result.data_ptr() == apply.call_args.args[2].data_ptr()
+        return
 
     if flag_gems.vendor_name == "ascend":
         # Ascend has a dedicated inner kernel. Observe its real launch without

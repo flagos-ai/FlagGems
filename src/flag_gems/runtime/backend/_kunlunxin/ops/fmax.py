@@ -5,7 +5,6 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.contiguous import contiguous
-from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -36,26 +35,34 @@ def fmax_kernel(
     # - if both are NaN, return NaN
     # NaN detection via integer bit pattern (avoids fp16/bf16 unordered
     # setcc which the XPU backend fails to select for large tiles).
-    if x.dtype == tl.float64:
-        x_nan = (x.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
-        y_nan = (y.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
-        # self wins ties; a lone NaN on the other side also routes to self.
-        choose_self = (x >= y) | y_nan
-        out = tl.where(x_nan, y, tl.where(y_nan, x, tl.where(x >= y, x, y)))
-    else:
-        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+    if x.dtype.is_floating():
+        if x.dtype == tl.float64:
+            x_nan = (
+                x.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF
+            ) > 0x7FF0000000000000
+            y_nan = (
+                y.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF
+            ) > 0x7FF0000000000000
+            # self wins ties; a lone NaN on the other side also routes to self.
+            choose_self = (x >= y) | y_nan
+            out = tl.where(x_nan, y, tl.where(y_nan, x, tl.where(x >= y, x, y)))
+        else:
             xf = x.to(tl.float32)
             yf = y.to(tl.float32)
-        else:
-            xf = x
-            yf = y
-        xi = xf.to(tl.int32, bitcast=True)
-        yi = yf.to(tl.int32, bitcast=True)
-        # NaN iff exp all-1 and mantissa non-zero (f16/bf16 upcast to f32)
-        x_nan = ((xi & 0x7F800000) == 0x7F800000) & ((xi & 0x007FFFFF) != 0)
-        y_nan = ((yi & 0x7F800000) == 0x7F800000) & ((yi & 0x007FFFFF) != 0)
-        choose_self = (xf >= yf) | y_nan
-        out = tl.where(x_nan, y, tl.where(y_nan, x, tl.where(xf >= yf, x, y)))
+            xi = xf.to(tl.int32, bitcast=True)
+            yi = yf.to(tl.int32, bitcast=True)
+            # NaN iff exp all-1 and mantissa non-zero (f16/bf16 upcast to f32)
+            x_nan = ((xi & 0x7F800000) == 0x7F800000) & ((xi & 0x007FFFFF) != 0)
+            y_nan = ((yi & 0x7F800000) == 0x7F800000) & ((yi & 0x007FFFFF) != 0)
+            choose_self = (xf >= yf) | y_nan
+            out = tl.where(x_nan, y, tl.where(y_nan, x, tl.where(xf >= yf, x, y)))
+    else:
+        # Integer operands compare in int64 so that values above 2**24 are
+        # never rounded through a float type.
+        xi = x.to(tl.int64)
+        yi = y.to(tl.int64)
+        choose_self = xi >= yi
+        out = tl.where(choose_self, x, y)
     if NEED_MASK:
         tl.store(out_ptr + offsets, out, mask=mask)
     else:
@@ -164,6 +171,83 @@ def _launch_fmax(a_c, b_c, out_c, sel_out=None):
         )
 
 
+@triton.jit
+def _sum_axis_kernel(
+    inp_ptr,
+    out_ptr,
+    N,
+    K,
+    BLOCK_K: tl.constexpr,
+    ACC_FP32: tl.constexpr,
+):
+    """Sum one axis of a contiguous (M, N, K) view (M from program_id(0)).
+
+    The accumulation order follows ATen's CPU reduction for these sizes so the
+    broadcast-gradient reduction of ``fmax_backward`` stays bit-identical to the
+    CPU reference the test compares against: four lane accumulators take full
+    chunks of four (lane i <- elements i, i+4, ...), the ``N % 4`` tail folds
+    into lane 0 in ascending order, and the lanes are then summed pairwise as
+    ``((l0 + l1) + l2) + l3``.
+    """
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    kk = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    kmask = kk < K
+    # Clamped column index: every load stays inside the tensor even for the
+    # padding lanes, so the result never depends on how the backend lowers a
+    # masked load's ``other`` value (an out-of-range tail row leaked garbage
+    # into the accumulator on this backend).
+    kidx = tl.minimum(kk, K - 1)
+    base = pid_m * N * K
+    if ACC_FP32:
+        acc_dtype = tl.float32
+    else:
+        acc_dtype = inp_ptr.dtype.element_ty
+    l0 = tl.zeros([BLOCK_K], dtype=acc_dtype)
+    l1 = tl.zeros([BLOCK_K], dtype=acc_dtype)
+    l2 = tl.zeros([BLOCK_K], dtype=acc_dtype)
+    l3 = tl.zeros([BLOCK_K], dtype=acc_dtype)
+    n_chunks = N // 4
+    for q in tl.range(0, n_chunks):
+        off = base + q * 4 * K + kidx
+        v0 = tl.load(inp_ptr + off).to(acc_dtype)
+        v1 = tl.load(inp_ptr + off + K).to(acc_dtype)
+        v2 = tl.load(inp_ptr + off + 2 * K).to(acc_dtype)
+        v3 = tl.load(inp_ptr + off + 3 * K).to(acc_dtype)
+        l0 += v0
+        l1 += v1
+        l2 += v2
+        l3 += v3
+    tail_start = n_chunks * 4
+    for t in tl.static_range(3):
+        n = tail_start + t
+        v = tl.load(inp_ptr + base + tl.minimum(n, N - 1) * K + kidx).to(acc_dtype)
+        l0 += tl.where(n < N, v, 0.0)
+    out = ((l0 + l1) + l2) + l3
+    tl.store(out_ptr + pid_m * K + kk, out, mask=kmask)
+
+
+def _sum_axis(inp, dim):
+    """Sum ``inp`` along ``dim`` with keepdim, preserving ATen's CPU add order."""
+    inp = inp.contiguous()
+    shape = list(inp.shape)
+    N = shape[dim]
+    K = 1
+    for size in shape[dim + 1 :]:
+        K *= size
+    out_shape = shape[:dim] + [1] + shape[dim + 1 :]
+    if inp.numel() == 0 or N == 0:
+        return torch.zeros(out_shape, dtype=inp.dtype, device=inp.device)
+    M = inp.numel() // (N * K)
+    out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+    acc_fp32 = inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    block_k = min(triton.next_power_of_2(K), 1024)
+    grid = (M, triton.cdiv(K, block_k))
+    with torch_device_fn.device(inp.device):
+        _sum_axis_kernel[grid](inp, out, N, K, BLOCK_K=block_k, ACC_FP32=acc_fp32)
+    return out
+
+
 def _sum_to_shape(grad, shape):
     if grad.shape == shape:
         return grad
@@ -177,23 +261,22 @@ def _sum_to_shape(grad, shape):
         for i, (size, target) in enumerate(zip(grad.shape, padded_shape))
         if target == 1 and size != 1
     )
-    if not dims:
-        return grad.reshape(shape)
-    # Fold the broadcast axes into one contiguous trailing dimension, keeping
-    # the surviving axes in their original order. Reducing a single contiguous
-    # inner axis both avoids the multi-axis reduction path and walks the
-    # elements in the same order as the reference, so fp32 stays bit-exact.
-    keep = tuple(i for i in range(grad.ndim) if i not in dims)
-    reduce_size = 1
-    for d in dims:
-        reduce_size *= grad.shape[d]
-    keep_size = grad.numel() // reduce_size
-    if keep == tuple(range(len(keep))) and dims == tuple(range(len(keep), grad.ndim)):
-        flat = grad.reshape(keep_size, reduce_size)
-    else:
-        flat = grad.permute(keep + dims).reshape(keep_size, reduce_size)
-    reduced = sum_dim(contiguous(flat), dim=(1,), keepdim=False)
-    return reduced.reshape(padded_shape).reshape(shape)
+    orig_dtype = grad.dtype
+    work = grad
+    if len(dims) > 1 and orig_dtype in (torch.float16, torch.bfloat16):
+        # ATen keeps one float accumulator across every reduced axis and only
+        # rounds back to the 16-bit dtype once, so the intermediate must stay
+        # in float32 between axes.
+        work = grad.to(torch.float32)
+    # ATen reduces the innermost (contiguous) axis first and threads the result
+    # out to the working dtype before the next axis, so a descending single-axis
+    # pass reproduces its rounding exactly.
+    for d in sorted(dims, reverse=True):
+        work = _sum_axis(work, d)
+    out = work.reshape(shape)
+    if out.dtype != orig_dtype:
+        out = out.to(orig_dtype)
+    return out
 
 
 def _fmax_forward(a, b, need_sel=False):

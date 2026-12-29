@@ -91,6 +91,7 @@ def _rowwise_prune_indices_kernel(
     counts_ptr,
     M,
     BLOCK_M: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     """Compressed row index per row plus the total kept-row count.
 
@@ -99,19 +100,29 @@ def _rowwise_prune_indices_kernel(
     receives the total number of kept rows (== ``sum(mask)``).
     """
     offsets = tl.arange(0, BLOCK_M)
-    valid = offsets < M
-    keep = tl.load(mask_ptr + offsets, mask=valid, other=0).to(tl.int1)
+    if EVEN:
+        keep = tl.load(mask_ptr + offsets).to(tl.int1)
+    else:
+        valid = offsets < M
+        keep = tl.load(mask_ptr + offsets, mask=valid, other=0).to(tl.int1)
     keep_int = keep.to(tl.int32)
 
     # Exclusive prefix sum: number of kept rows before each row.
     prefix = tl.cumsum(keep_int, axis=0) - keep_int
     row_index = tl.where(keep, prefix, _PRUNED_ROW)
 
-    tl.store(
-        row_indices_ptr + offsets,
-        row_index.to(row_indices_ptr.dtype.element_ty),
-        mask=valid,
-    )
+    if EVEN:
+        tl.store(
+            row_indices_ptr + offsets,
+            row_index.to(row_indices_ptr.dtype.element_ty),
+        )
+    else:
+        valid = offsets < M
+        tl.store(
+            row_indices_ptr + offsets,
+            row_index.to(row_indices_ptr.dtype.element_ty),
+            mask=valid,
+        )
     tl.store(counts_ptr, tl.sum(keep_int, axis=0))
 
 
@@ -207,17 +218,66 @@ def _rowwise_prune_scatter_kernel(
                     tl.store(out_ptr + out_row * K + k_offsets, vals, mask=k_mask)
 
 
+@triton.jit(do_not_specialize=["M", "K"])
+def _rowwise_prune_scatter_packed_kernel(
+    weight_ptr,
+    mask_words_ptr,
+    row_indices_ptr,
+    out_ptr,
+    M,
+    K,
+    RPP: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    """Row copy driven by packed bool-mask words (4 rows per scalar load).
+
+    Each program owns a contiguous chunk of ``RPP`` rows (a multiple of 4).
+    A single 32-bit load brings in the keep bits of four rows, replacing four
+    scalar ``row_indices`` loads.  The first kept row of a chunk reads its
+    compressed destination from ``row_indices`` once; later kept rows in the
+    same chunk simply increment the destination row, since compaction maps
+    kept rows to consecutive output rows.
+    """
+    pid = tl.program_id(0)
+    start = pid * RPP
+    end = tl.minimum(start + RPP, M)
+    lane = tl.arange(0, BLOCK_K)
+    num_k_tiles = tl.cdiv(K, BLOCK_K)
+    out_row = -1
+    for g in range(0, (end - start) // 4):
+        r = start + g * 4
+        word = tl.load(mask_words_ptr + (r >> 2))
+        for b in tl.static_range(0, 4):
+            if ((word >> (8 * b)) & 0xFF) != 0:
+                row = r + b
+                if out_row < 0:
+                    out_row = tl.load(row_indices_ptr + row).to(tl.int32)
+                for t in range(0, num_k_tiles):
+                    off = t * BLOCK_K + lane
+                    if EVEN:
+                        vals = tl.load(weight_ptr + row * K + off)
+                        tl.store(out_ptr + out_row * K + off, vals)
+                    else:
+                        km = off < K
+                        vals = tl.load(weight_ptr + row * K + off, mask=km)
+                        tl.store(out_ptr + out_row * K + off, vals, mask=km)
+                out_row += 1
+
+
 def _compute_row_indices(mask, M, compressed_indices_dtype):
     row_indices = torch.empty(M, dtype=compressed_indices_dtype, device=mask.device)
     counts = torch.empty(1, dtype=torch.int32, device=mask.device)
     with torch_device_fn.device(mask.device):
         if M <= _BLOCK_M:
+            block_m = triton.next_power_of_2(M)
             _rowwise_prune_indices_kernel[(1,)](
                 mask,
                 row_indices,
                 counts,
                 M,
-                BLOCK_M=triton.next_power_of_2(M),
+                BLOCK_M=block_m,
+                EVEN=(M == block_m),
                 num_warps=8,
             )
         else:
@@ -275,21 +335,42 @@ def _rowwise_prune_impl(weight, mask, compressed_indices_dtype):
     # a view of the first ``nnz`` rows, so no extra copy is performed.
     out_buf = torch.empty((M, K), dtype=weight.dtype, device=weight.device)
     tile_elems = min(_MAX_BLOCK_K, _MAX_TILE_BYTES // weight.element_size())
-    BLOCK_K = min(max(triton.next_power_of_2(K), 16), tile_elems)
-    even = (K % BLOCK_K) == 0
     grid_x = min(M, _SCATTER_GRID)
     with torch_device_fn.device(weight.device):
-        _rowwise_prune_scatter_kernel[(grid_x,)](
-            weight,
-            row_indices,
-            out_buf,
-            M,
-            K,
-            BLOCK_K=BLOCK_K,
-            GRID=grid_x,
-            EVEN=even,
-            num_warps=4,
-        )
+        packed_ok = M >= 256 and (M % 4) == 0 and (mask.data_ptr() % 4) == 0
+        if packed_ok:
+            mask_words = mask.view(torch.int32)
+            rpp = (M + grid_x - 1) // grid_x
+            rpp = ((rpp + 3) // 4) * 4
+            run_grid = (M + rpp - 1) // rpp
+            BLOCK_K = min(max(triton.next_power_of_2(K), 16), tile_elems)
+            even = (K % BLOCK_K) == 0
+            _rowwise_prune_scatter_packed_kernel[(run_grid,)](
+                weight,
+                mask_words,
+                row_indices,
+                out_buf,
+                M,
+                K,
+                RPP=rpp,
+                BLOCK_K=BLOCK_K,
+                EVEN=even,
+                num_warps=4,
+            )
+        else:
+            BLOCK_K = min(max(triton.next_power_of_2(K), 16), tile_elems)
+            even = (K % BLOCK_K) == 0
+            _rowwise_prune_scatter_kernel[(grid_x,)](
+                weight,
+                row_indices,
+                out_buf,
+                M,
+                K,
+                BLOCK_K=BLOCK_K,
+                GRID=grid_x,
+                EVEN=even,
+                num_warps=4,
+            )
     # One device->host read of the folded kept-row count; by now both kernels
     # are already in flight, so this sync overlaps the copy.
     nnz = _read_kept_count(counts)
@@ -299,3 +380,8 @@ def _rowwise_prune_impl(weight, mask, compressed_indices_dtype):
 def _rowwise_prune(weight, mask, compressed_indices_dtype):
     logger.debug("GEMS_KUNLUNXIN _ROWWISE_PRUNE")
     return _rowwise_prune_impl(weight, mask, compressed_indices_dtype)
+
+
+def rowwise_prune(weight, mask, compressed_indices_dtype):
+    """Public export alias for the operator id ``rowwise_prune`` (ATen ``_rowwise_prune``)."""
+    return _rowwise_prune(weight, mask, compressed_indices_dtype)

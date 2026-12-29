@@ -963,3 +963,13 @@ max_pool2d_with_indices:
     - [64, 256, 14, 14]
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
+
+# Kunlunxin benchmark shapes for multilabel_margin_loss_forward.
+multilabel_margin_loss_forward:
+  shapes:
+    - [64, 64]
+    - [256, 64]
+    - [64, 512]
+    - [256, 512]
+    - [64, 1024]
+  shape_desc: "N, C"
