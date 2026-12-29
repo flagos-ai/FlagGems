@@ -154,6 +154,10 @@ from .conv_tbc import conv_tbc, conv_tbc_out
 from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_backward_overrideable import (
+    convolution_backward_overrideable,
+    convolution_backward_overrideable_out,
+)
 from .convolution_overrideable import (
     convolution_overrideable,
     convolution_overrideable_out,
@@ -856,6 +860,8 @@ __all__ = [
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_backward_overrideable",
+    "convolution_backward_overrideable_out",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy",
@@ -1448,4 +1454,7 @@ else:
 # shared Ascend default (512); heavy kernels keep the conservative default.
 from ._wide_pointwise import apply as _apply_wide_pointwise  # noqa: E402
 
-_apply_wide_pointwise()
+# Simulated registry imports may expose placeholders for imported symbols;
+# only invoke the widening hook when a real callable was loaded.
+if callable(_apply_wide_pointwise):
+    _apply_wide_pointwise()
