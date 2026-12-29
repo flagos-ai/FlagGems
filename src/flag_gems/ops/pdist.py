@@ -78,21 +78,35 @@ def _pdist_forward_p2_kernel(
     i_offset = i * stride_x
     j_offset = j * stride_x
 
-    m_offsets = tl.arange(0, BLOCK_M)
-    m_mask = m_offsets < M
+    # Compute Euclidean distance with scaling so the squared differences
+    # neither overflow for large magnitudes nor underflow for subnormals.
+    max_abs = 0.0
+    for start in range(0, M, BLOCK_M):
+        m_offsets = start + tl.arange(0, BLOCK_M)
+        m_mask = m_offsets < M
+        xi_vals = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+        xj_vals = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+        max_abs = tl.maximum(max_abs, tl.max(tl.abs(xi_vals - xj_vals)))
 
-    xi_vals = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
-        tl.float32
-    )
-    xj_vals = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
-        tl.float32
-    )
+    scale = tl.where((max_abs > 0.0) & (max_abs < float("inf")), max_abs, 1.0)
+    sum_sq = 0.0
+    for start in range(0, M, BLOCK_M):
+        m_offsets = start + tl.arange(0, BLOCK_M)
+        m_mask = m_offsets < M
+        xi_vals = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+        xj_vals = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+        diff = (xi_vals - xj_vals) / scale
+        sum_sq += tl.sum(diff * diff, axis=0)
 
-    # Compute Euclidean distance: sum((xi - xj)^2)
-    diff = xi_vals - xj_vals
-    sq_dist = diff * diff
-    dist = tl.sum(sq_dist, axis=0)
-    dist = tl.sqrt(dist)
+    dist = tl.sqrt(sum_sq) * scale
 
     out_idx = pid * stride_out
     tl.store(out_ptr + out_idx, dist.to(out_ptr.dtype.element_ty))
