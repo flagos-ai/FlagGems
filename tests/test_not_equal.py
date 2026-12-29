@@ -365,17 +365,22 @@ def test_not_equal_scalar_negative_view(dtype, layout):
         pytest.skip("the backend serves the scalar entry with a kernel of its own")
     # A kernel reads the storage without the negative flag of a view. The values
     # cover -2 and 2: the first is equal to the scalar once negated, the second
-    # only in the storage.
+    # only in the storage. The view is taken on the device: a copy of the host
+    # tensor would give the sliced one contiguous strides.
     if layout == "rank_nine":
         inp = torch.arange(-16, 16, dtype=dtype).reshape(2, 2, 1, 1, 2, 1, 2, 1, 2)
     elif layout == "contiguous":
         inp = torch.arange(-16, 16, dtype=dtype)
     else:
         inp = torch.arange(-16, 16, dtype=dtype).reshape(8, 4)
-        inp = inp.t() if layout == "transpose" else inp[::2]
     inp = torch._neg_view(inp.to(flag_gems.device))
-    if layout == "rank_nine":
+    if layout == "transpose":
+        inp = inp.t()
+    elif layout == "slice":
+        inp = inp[::2]
+    elif layout == "rank_nine":
         inp = inp.transpose(0, 1)
+    assert inp.is_neg() and inp.is_contiguous() == (layout == "contiguous")
     scalar = 2
     expected = inp.cpu() != scalar
     utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, scalar), expected)
