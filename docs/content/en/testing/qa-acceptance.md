@@ -43,7 +43,7 @@ are:
 | `H800` | Nvidia | `flagos-runtime-nvidia-cuda13.3` |
 | `910B` | Ascend | `flagos-runtime-ascend-cann9.0.0` |
 | `C550` | Metax | `flagos-runtime-metax-maca3.8.1.3` |
-| `BW1000` | Hygon | `flagos-runtime-hygon-dtk26.04` |
+| `BW1000` | Hygon | `flagos-runtime-hygon-dtk26.10` |
 | `MTT-S5000` | MThreads | `flagos-runtime-mthreads-musa5.2.0` |
 | `BI-V150` | Iluvatar | `flaggems-test-iluvatar-bi-v150` |
 | `PPU-ZW810E` | THead | `flaggems-test-thead-ppu-zw810e` |
@@ -164,5 +164,5 @@ the workflow manually (**Actions -> ops-test -> Run workflow**) and fill in
 the inputs described above: `branch`, `vendors`, `ops`, `upload_log`, and
 `send_feishu`.
 
-See [Testing Python Operators](../unittest) for the lower-level `pytest`
+See [Testing Python Operators](unittest.md) for the lower-level `pytest`
 options that `tools/run_tests.py` drives under the hood.

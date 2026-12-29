@@ -8,6 +8,11 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -717,6 +722,35 @@ def weight_bias_backward_1d_kernel(
 
 
 @triton.jit
+def weight_bias_backward_partial_small_n_kernel(
+    dY,
+    X,
+    Mean,
+    Rstd,
+    PW,
+    PB,
+    BM: tl.constexpr,
+    N: tl.constexpr,
+):
+    # The launcher admits only a full row tile and all feature columns.
+    # Reduce the rows along the last axis required by the Kunlun compiler.
+    part = tl.program_id(0).to(tl.int64)
+    rows = part * BM + tl.arange(0, BM)
+    cols = tl.arange(0, N)
+    offsets = rows[None, :] * N + cols[:, None]
+    dy = tl.load(dY + offsets).to(tl.float32)
+    if PW is not None:
+        x = tl.load(X + offsets).to(tl.float32)
+        mean = tl.load(Mean + rows).to(tl.float32)
+        rstd = tl.load(Rstd + rows).to(tl.float32)
+        dw = tl.sum(dy * ((x - mean[None, :]) * rstd[None, :]), axis=1)
+        tl.store(PW + part * N + cols, dw)
+    if PB is not None:
+        db = tl.sum(dy, axis=1)
+        tl.store(PB + part * N + cols, db)
+
+
+@triton.jit
 def weight_bias_backward_finish_kernel(
     PW,
     PB,
@@ -827,9 +861,19 @@ def layer_norm_backward_dx_row_kernel(
 
 # small-M dx routing threshold: grid == M, keep it to a few waves.
 _DX_ROW_M_MAX = 64
-# only apply the small-M dx_row / wide-C wb tuning for moderate N; large N keeps
-# the original (proven-stable) paths.
+# only apply the small-M SIMD / wide-C wb tuning for moderate N; large N keeps
+# the original (proven-stable) paths. dx_row is NOT capped by this anymore: for
+# small M the 2D-tile grid == M/br collapses to a single program (no parallelism,
+# order-of-magnitude slower), so _ln_dx_triton always uses one program per row.
 _LN_BWD_N_MAX = 16384
+
+# dx_row mask-free tile cap. Measured on KL3 for small-M/large-N dx: 8192 cols
+# per program beats 1024/2048/4096 (fewer outer iterations, same per-row work).
+_DX_ROW_TILE_MAX = 8192
+# masked dx_row tile for N whose largest power-of-2 factor is too small for a
+# fast mask-free tile (e.g. 40999, 65568): 4096 is the sweet spot -- 8192 loses
+# on 40999 (extra masked lanes), 2048/1024 pay too many outer iterations.
+_DX_ROW_MASK_TILE = 4096
 
 # SIMD dx pays off only past a per-dtype N crossover (below it, the triton dx_row
 # is already fast and the SIMD launch + cross-core sync overhead loses). Measured
@@ -857,11 +901,11 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_KUNLUNXIN LAYER_NORM")
 
     N = math.prod(normalized_shape)
-    M = input.numel() // N
+    M = input.numel() // N if N else math.prod(input.shape[: -len(normalized_shape)])
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     if input.dtype in (torch.float16, torch.bfloat16):
         stats_dtype = input.dtype
     else:
@@ -871,9 +915,19 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     )
     mean = torch.empty_strided((M,), (1,), dtype=stats_dtype, device=input.device)
     rstd = torch.empty_strided((M,), (1,), dtype=stats_dtype, device=input.device)
+    if M == 0 or N == 0:
+        if M:
+            fill_scalar_(mean, 0)
+            fill_scalar_(rstd, float("nan"))
+        return y, mean, rstd
 
+    # Use the explicit row-axis reduction for small, multi-row FP32 inputs.
+    # Bound the row count so the existing padded fallback tile stays small.
+    narrow_fp32_multirow = (
+        input.dtype == torch.float32 and 2 <= M <= 32 and 4 <= N <= 32
+    )
     with torch_device_fn.device(input.device):
-        if N <= ONESHOT_N_MAX and (N & (N - 1)) == 0:
+        if N <= ONESHOT_N_MAX and (N & (N - 1)) == 0 and not narrow_fp32_multirow:
             grid = (M, 1, 1)
             layer_norm_oneshot_kernel[grid](
                 input,
@@ -979,10 +1033,16 @@ def _ln_dx_triton(
     # power-of-2 tile that DIVIDES N (mask-free). Masked 1D stores in this single-
     # program path proved unreliable on KL3 (device-state contamination), so odd /
     # non-pow2-friendly N fall back to the original 2D-tile kernel.
-    dtype_cap = 4096 if input.dtype == torch.float32 else 1024
+    # One program per row (grid == M) for every small-M shape: the 2D-tile
+    # kernel's grid is M/br, which collapses to a single program when M is small
+    # -- no parallelism, order-of-magnitude slower (e.g. M=16, N=131072: 1
+    # program vs 16). Mask-free when the tile divides N; otherwise a fixed masked
+    # tile (the old KL3 masked-1D-store concern applies to the masked 2D-tile
+    # fallback for odd N; the dx_row masked branch masks load+store consistently
+    # and is validated by the full tests/ matrix).
     pow2_div = N & (-N)  # largest power of 2 dividing N
-    tile_n = builtins.min(dtype_cap, pow2_div)
-    use_dx_row = (M <= _DX_ROW_M_MAX) and (tile_n >= 256) and (N <= _LN_BWD_N_MAX)
+    tile_n = builtins.min(_DX_ROW_TILE_MAX, pow2_div)
+    use_dx_row = (M <= _DX_ROW_M_MAX) and (tile_n >= 256)
     if use_dx_row:
         has_w = weight is not None
         grid = (M, 1, 1)
@@ -1018,6 +1078,48 @@ def _ln_dx_triton(
                 )
             else:
                 _dx_compile()
+    elif M <= _DX_ROW_M_MAX:
+        # Small M but N has no large power-of-2 factor (e.g. 40999, 65568): the
+        # mask-free tile would be < 256 cols. Use one program per row with a
+        # fixed masked tile (grid == M); measured 4096 as the sweet spot.
+        has_w = weight is not None
+        grid = (M, 1, 1)
+
+        def _dxrow_mask_compile():
+            return layer_norm_backward_dx_row_kernel[grid](
+                grad_out,
+                input,
+                weight,
+                mean,
+                rstd,
+                in_grad,
+                N,
+                TILE_N=_DX_ROW_MASK_TILE,
+                HAS_W=has_w,
+                NEED_MASK=True,
+                isCloseUnrollControl=True,
+            )
+
+        with torch_device_fn.device(input.device):
+            if has_w:
+                key = (input.dtype, N, _DX_ROW_MASK_TILE, grid[0])
+                operands = (
+                    grad_out.data_ptr(),
+                    input.data_ptr(),
+                    weight.data_ptr(),
+                    mean.data_ptr(),
+                    rstd.data_ptr(),
+                    in_grad.data_ptr(),
+                )
+                _flat_call(
+                    layer_norm_backward_dx_row_kernel,
+                    grid,
+                    key,
+                    _dxrow_mask_compile,
+                    operands,
+                )
+            else:
+                _dxrow_mask_compile()
     else:
         # The masked 2D kernel is non-deterministic on KL3 (rare dx spikes from
         # unreliable masked load/store on partially-OOB row/col blocks). When M
@@ -1066,18 +1168,21 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_KUNLUNXIN LAYER_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
 
-    # These tiny shapes are host-bound: every redundant dispatched op on the
-    # wrapper is pure overhead. Only call .contiguous() when actually needed.
-    def _cont(t):
-        return t if (t is None or t.is_contiguous()) else t.contiguous()
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
 
-    grad_out = _cont(grad_out)
-    input = _cont(input)
-    mean = _cont(mean)
-    rstd = _cont(rstd)
-    weight = _cont(weight)
-    bias = _cont(bias)
+    grad_out = dense_norm_operand(grad_out)
+    input = dense_norm_operand(input)
+    mean = dense_norm_operand(mean)
+    rstd = dense_norm_operand(rstd)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
 
     # N is the product of normalized_shape (the reduced feature dims); M is
     # everything else. Using input.shape[0] is only correct when there is exactly
@@ -1312,21 +1417,38 @@ def layer_norm_backward(
             else None
         )
         with torch_device_fn.device(input.device):
-            weight_bias_backward_1d_kernel[(triton.cdiv(N, bc), P, 1)](
-                grad_out,
-                input,
-                mean,
-                rstd,
-                pw,
-                pb,
-                M,
-                N,
-                BM=bm,
-                C=bc,
-                NEED_TAIL=need_tail,
-                DIRECT=False,
-                isCloseUnrollControl=True,
-            )
+            if (
+                N in (16, 32)
+                and bm == _WB1D_BM
+                and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                weight_bias_backward_partial_small_n_kernel[(P, 1, 1)](
+                    grad_out,
+                    input,
+                    mean,
+                    rstd,
+                    pw,
+                    pb,
+                    BM=bm,
+                    N=N,
+                    isCloseUnrollControl=True,
+                )
+            else:
+                weight_bias_backward_1d_kernel[(triton.cdiv(N, bc), P, 1)](
+                    grad_out,
+                    input,
+                    mean,
+                    rstd,
+                    pw,
+                    pb,
+                    M,
+                    N,
+                    BM=bm,
+                    C=bc,
+                    NEED_TAIL=need_tail,
+                    DIRECT=False,
+                    isCloseUnrollControl=True,
+                )
             weight_bias_backward_finish_kernel[(triton.cdiv(N, bc), 1, 1)](
                 pw,
                 pb,
