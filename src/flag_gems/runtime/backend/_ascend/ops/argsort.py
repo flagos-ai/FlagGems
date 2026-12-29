@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import hashlib
-import inspect
 import json
 import logging
 import os
@@ -31,11 +30,8 @@ from types import SimpleNamespace
 
 import torch
 import triton
-import triton.backends.ascend.compiler as compiler
 import triton.language as tl
 import triton.language.extra.cann.extension as al
-from triton.compiler import ASTSource
-from triton.runtime.jit import JITFunction
 
 from flag_gems.ops.argsort import (
     _argsort_merge,
@@ -45,96 +41,10 @@ from flag_gems.ops.argsort import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.sort_utils import validate_sort_extent
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
-
-# Scoped paired-sort lowering; no process-wide compiler replacement.
-original = compiler.ttir_to_linalg
-
-
-def _require(condition, message):
-    if not condition:
-        raise RuntimeError("Unsupported Ascend paired-sort lowering: " + message)
-
-
-def bridge(text):
-    pattern = (
-        "(%[\\w]+) = (?:call|func.call) @triton_sort\\((%[\\w]+), (%[\\w]+), (%[\\w]+)\\)"
-        " : \\(tensor<(\\d+(?:x\\d+)*)xf32>, i64, i1\\) -> tensor<\\5xf32>"
-    )
-    hits = list(re.finditer(pattern, text))
-    _require(len(hits) == 1, "expected one sort call")
-    m = hits[0]
-    dst, src, axis, desc, n = m.groups()
-    d = re.search(re.escape(desc) + r" = arith.constant (true|false)", text)
-    _require(d is not None, "static direction missing")
-    axis_match = re.search(re.escape(axis) + r" = arith.constant (\d+) : i64", text)
-    _require(axis_match is not None, "static sort axis missing")
-    sort_axis = int(axis_match.group(1))
-    replacement = (
-        f"%paired_value_empty = tensor.empty() : tensor<{n}xf32>\n"
-        f"    %paired_index_empty = tensor.empty() : tensor<{n}xi32>\n"
-        f"    {dst}, %paired_index = hivm.hir.vsort ins({src} : tensor<{n}xf32>) "
-        f"outs(%paired_value_empty, %paired_index_empty : tensor<{n}xf32>, tensor<{n}xi32>) "
-        f"descending = {d.group(1)} sort_axis = {sort_axis} -> tensor<{n}xf32>, tensor<{n}xi32>"
-    )
-    replacement += f"\n    %paired_index64 = arith.extsi %paired_index : tensor<{n}xi32> to tensor<{n}xi64>"
-    # Rewire the sort-dependent index placeholder before masked slicing.
-    # A constant placeholder can be broadcast-compressed by the frontend.
-    tail = text[m.end() :]
-    cast_pattern = (
-        r"(?m)^ *([%][\w]+) = arith.bitcast "
-        + re.escape(dst)
-        + r" : tensor<"
-        + n
-        + r"xf32> to tensor<"
-        + n
-        + r"xi32>[^\n]*\n"
-    )
-    casts = list(re.finditer(cast_pattern, tail))
-    _require(len(casts) == 1, "expected one sort-dependent index placeholder")
-    placeholder = casts[0].group(1)
-    tail = tail[: casts[0].start()] + tail[casts[0].end() :]
-    tail, count = re.subn(re.escape(placeholder) + r"(?![\w])", "%paired_index", tail)
-    _require(count >= 1, "missing paired index consumer")
-    text = text[: m.start()] + replacement + tail
-    return text
-
-
-BRIDGE_HASH = hashlib.sha256(inspect.getsource(bridge).encode()).hexdigest()
-
-
-class _PairedSortSource(ASTSource):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.ext = "mlirbc"
-
-    def hash(self):
-        return hashlib.sha256(
-            (super().hash() + BRIDGE_HASH + "masked-paired-v2-dependent").encode()
-        ).hexdigest()
-
-    def make_ir(self, target, options, codegen_fns, module_map, context):
-        _require(
-            target.backend == "npu" and options.use_bytecode,
-            "paired sort requires Ascend bytecode compilation",
-        )
-        mod = super().make_ir(target, options, codegen_fns, module_map, context)
-        metadata = {"target": target, **options.__dict__}
-        mod = compiler.make_ttir(mod, metadata, options)
-        text = original(mod, metadata, options, named_ops=True)
-        return bridge(text)
-
-
-class PairedSortJITFunction(JITFunction):
-    def create_binder(self):
-        result = super().create_binder()
-        self.ASTSource = _PairedSortSource
-        return result
-
-
-_paired_sort_jit = PairedSortJITFunction
 
 
 @triton.jit
@@ -327,7 +237,7 @@ def _argsort_short_narrow(inp, dim, descending):
             inp,
             out,
             n,
-            shape,
+            (1,) if len(shape) == 1 else shape,
             strides,
             axis_stride,
             out_strides,
@@ -542,6 +452,8 @@ def _argsort_normal_narrow(inp, dim, descending):
                     rows,
                     inner,
                     256,
+                    rows * block * 2 >= 2147483648,
+                    inner == 1 and block == n,
                     num_warps=warps,
                 )
             return out
@@ -647,22 +559,25 @@ def _ascend_fp32_merge_tiles(
     tl.store(indices_out + base + col, start + permutation, valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "RUN", "STEPS", "LOG_RUN"])
 def _ascend_fp32_partition_batch(
     keys,
     cuts,
-    N: tl.constexpr,
-    RUN: tl.constexpr,
+    N,
+    RUN,
     TILE: tl.constexpr,
     BATCH: tl.constexpr,
-    STEPS: tl.constexpr,
+    STEPS,
+    LOG_RUN,
 ):
+    tl.static_assert(TILE == 1024)
     row = tl.program_id(1)
     tile = tl.program_id(0) * BATCH + tl.arange(0, BATCH)
-    tiles: tl.constexpr = triton.cdiv(N, TILE)
+    tiles = (N + TILE - 1) >> 10
     valid = tile < tiles
     start = tl.minimum(tile * TILE, N)
-    pair = start // (2 * RUN) * (2 * RUN)
+    shift = LOG_RUN + 1
+    pair = (start >> shift) << shift
     a_len = tl.minimum(RUN, N - pair)
     b_start = pair + RUN
     b_len = tl.maximum(0, tl.minimum(RUN, N - b_start))
@@ -685,18 +600,18 @@ def _ascend_fp32_partition_batch(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["N", "RUN", "LOG_RUN"])
 def _ascend_fp32_merge_pass(
     keys_in,
     indices_in,
     cached_cuts,
     keys_out,
     indices_out,
-    N: tl.constexpr,
-    RUN: tl.constexpr,
+    N,
+    RUN,
     BLOCK: tl.constexpr,
     LOG_BLOCK: tl.constexpr,
-    SEARCH_STEPS: tl.constexpr,
+    LOG_RUN,
     SHAPE: tl.constexpr,
     OUT_STRIDES: tl.constexpr,
     OUT_AXIS_STRIDE: tl.constexpr,
@@ -704,12 +619,12 @@ def _ascend_fp32_merge_pass(
     WARPS: tl.constexpr,
 ):
     tl.static_assert(BLOCK == 1024 and LOG_BLOCK == 10)
-    tl.static_assert(N <= 262144)
-    tiles: tl.constexpr = triton.cdiv(N, BLOCK)
+    tiles = (N + BLOCK - 1) // BLOCK
     task = tl.program_id(0)
     row = task // tiles
     start = (task - row * tiles) * BLOCK
-    pair_start = start // (2 * RUN) * (2 * RUN)
+    shift = LOG_RUN + 1
+    pair_start = (start >> shift) << shift
     a_len = tl.minimum(RUN, N - pair_start)
     b_start = pair_start + RUN
     b_len = tl.maximum(0, tl.minimum(RUN, N - b_start))
@@ -873,23 +788,25 @@ def _argsort_ascend_fp32_merge(inp, dim, descending):
                 block,
                 partition_batch,
                 (run + 1).bit_length(),
+                run.bit_length() - 1,
                 num_warps=warps,
             )
+            write_final = final and inner == 1
             _ascend_fp32_merge_pass[rows * tiles,](
                 keys,
                 indices,
                 cached_cuts,
                 next_keys,
-                out if final and inner == 1 else next_indices,
+                out if write_final else next_indices,
                 n,
                 run,
                 block,
                 log_block,
-                (run + 1).bit_length(),
-                shape,
-                out_strides,
-                out_axis_stride,
-                final and inner == 1,
+                run.bit_length() - 1,
+                shape if write_final else (),
+                out_strides if write_final else (),
+                out_axis_stride if write_final else 1,
+                write_final,
                 warps,
                 num_warps=warps,
             )
@@ -907,6 +824,8 @@ def _argsort_ascend_fp32_merge(inp, dim, descending):
                 rows,
                 inner,
                 256,
+                rows * n * 2 >= 2147483648,
+                inner == 1,
                 num_warps=4,
             )
     return out
@@ -1194,169 +1113,6 @@ def _argsort_medium_lsd(inp, dim, descending):
 
 
 @triton.jit
-def _paired_row_offset(row, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
-    offset = tl.full(row.shape, 0, tl.int64)
-    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-        if axis == 0:
-            coord = row
-        else:
-            coord = row % SHAPE[axis]
-            row = row // SHAPE[axis]
-        offset += coord.to(tl.int64) * STRIDES[axis]
-    return offset
-
-
-@_paired_sort_jit
-def _argsort_paired_rows(
-    inp,
-    values,
-    out,
-    N: tl.constexpr,
-    ROWS: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    OUT_STRIDES: tl.constexpr,
-    AXIS_STRIDE: tl.constexpr,
-    OUT_AXIS_STRIDE: tl.constexpr,
-    B: tl.constexpr,
-    M: tl.constexpr,
-    DESC: tl.constexpr,
-    PACKED: tl.constexpr,
-):
-    row = tl.program_id(0) * M + tl.arange(0, M)
-    col = tl.arange(0, B)
-    mask = (row[:, None] < ROWS) & (col[None, :] < N)
-    if PACKED:
-        x = tl.load(
-            inp + row[:, None].to(tl.int64) * B + col[None, :],
-            row[:, None] < ROWS,
-            other=0,
-        )
-    else:
-        base = _paired_row_offset(row, SHAPE, STRIDES)
-        x = tl.load(
-            inp + base[:, None] + col[None, :].to(tl.int64) * AXIS_STRIDE, mask, other=0
-        )
-    x = tl.where(x != x, float("nan"), x)
-    sorted_values = al.sort(x, dim=-1, descending=DESC)
-    tl.store(
-        values + row[:, None] * B + col[None, :], sorted_values, row[:, None] < ROWS
-    )
-    output_base = _paired_row_offset(row, SHAPE, OUT_STRIDES)
-    tl.store(
-        out + output_base[:, None] + col[None, :].to(tl.int64) * OUT_AXIS_STRIDE,
-        sorted_values.to(tl.int32, bitcast=True).to(tl.int64),
-        mask,
-    )
-
-
-@triton.jit
-def _argsort_paired_pack(
-    inp,
-    packed,
-    N: tl.constexpr,
-    B: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    AXIS_STRIDE: tl.constexpr,
-    DESC: tl.constexpr,
-):
-    row = tl.program_id(0)
-    col = tl.program_id(1) * 256 + tl.arange(0, 256)
-    base = _paired_row_offset(row, SHAPE, STRIDES)
-    x = tl.load(inp + base + col.to(tl.int64) * AXIS_STRIDE, col < N, other=0)
-    x = tl.where(x != x, float("nan"), x)
-    x = tl.where(col < N, x, float("-inf") if DESC else float("nan"))
-    tl.store(packed + row.to(tl.int64) * B + col, x)
-
-
-@triton.jit
-def _argsort_paired_unpack(
-    indices,
-    out,
-    TOTAL: tl.constexpr,
-    N: tl.constexpr,
-    B: tl.constexpr,
-    INNER: tl.constexpr,
-):
-    flat = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256)
-    row = flat // (N * INNER) * INNER + flat % INNER
-    col = flat // INNER % N
-    value = tl.load(indices + row * B + col, flat < TOTAL, other=0)
-    tl.store(out + flat, value, flat < TOTAL)
-
-
-def _argsort_paired(inp, dim, descending):
-    dim %= inp.ndim
-    n = inp.shape[dim]
-    rows = inp.numel() // n
-    block = triton.next_power_of_2(n)
-    batch = (
-        4
-        if block <= 1024 and n == block and dim == inp.ndim - 1 and inp.is_contiguous()
-        else 1
-    )
-    out = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
-    values = torch.empty((rows, block), dtype=torch.float32, device=inp.device)
-    shape = tuple(s for i, s in enumerate(inp.shape) if i != dim)
-    strides = tuple(s for i, s in enumerate(inp.stride()) if i != dim)
-    out_strides = tuple(s for i, s in enumerate(out.stride()) if i != dim)
-    unpack = dim != inp.ndim - 1
-    indices = (
-        torch.empty((rows, block), dtype=torch.int64, device=inp.device)
-        if unpack
-        else out
-    )
-    kernel_shape = (rows,) if unpack else shape
-    kernel_out_strides = (block,) if unpack else out_strides
-    kernel_out_axis_stride = 1 if unpack else out.stride(dim)
-    inner = 1
-    for size in inp.shape[dim + 1 :]:
-        inner *= size
-    use_packed = n != block or not inp.is_contiguous() or dim != inp.ndim - 1
-    packed = (
-        torch.empty((rows, block), dtype=torch.float32, device=inp.device)
-        if use_packed
-        else inp
-    )
-    with torch_device_fn.device(inp.device):
-        if use_packed:
-            _argsort_paired_pack[(rows, triton.cdiv(block, 256))](
-                inp,
-                packed,
-                n,
-                block,
-                shape,
-                strides,
-                inp.stride(dim),
-                descending,
-                num_stages=1,
-            )
-        _argsort_paired_rows[(triton.cdiv(rows, batch),)](
-            packed,
-            values,
-            indices,
-            n,
-            rows,
-            kernel_shape,
-            strides,
-            kernel_out_strides,
-            inp.stride(dim),
-            kernel_out_axis_stride,
-            block,
-            batch,
-            descending,
-            use_packed,
-            num_stages=1,
-        )
-        if unpack:
-            _argsort_paired_unpack[(triton.cdiv(inp.numel(), 256),)](
-                indices, out, inp.numel(), n, block, inner, num_stages=1
-            )
-    return out
-
-
-@triton.jit
 def _argsort_integer_pack(
     inp,
     words,
@@ -1393,21 +1149,18 @@ def _argsort_integer_pack(
         tl.store(words + (word * ROWS + row) * B + lane, digit, lane < B)
 
 
-@PairedSortJITFunction
+@triton.jit
 def _argsort_integer_pass(
-    words,
+    plane,
     previous,
     out,
-    N: tl.constexpr,
     B: tl.constexpr,
-    ROWS: tl.constexpr,
-    WORD: tl.constexpr,
     FIRST: tl.constexpr,
     DESC: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, B)
-    keys = tl.load(words + (WORD * ROWS + row) * B + lane)
+    keys = tl.load(plane + row * B + lane)
     if FIRST:
         permutation = lane
     else:
@@ -1418,29 +1171,41 @@ def _argsort_integer_pass(
     tie = B - 1 - lane if DESC else lane
     bits = 0x3F000000 + keys.to(tl.int32) * B + tie
     ordered = al.sort(bits.to(tl.float32, bitcast=True), dim=-1, descending=DESC)
-    order = ordered.to(tl.int32, bitcast=True)
+    # Decode the lane already stored in the low bits of the sort key.
+    order = ordered.to(tl.int32, bitcast=True) & (B - 1)
+    if DESC:
+        order = B - 1 - order
     permutation = tl.gather(permutation.to(tl.float32), order, 0).to(tl.int32)
     tl.store(out + row * B + lane, permutation)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "B", "ROWS", "INNER"])
 def _argsort_integer_unpack(
     inp,
     out,
-    N: tl.constexpr,
-    B: tl.constexpr,
-    ROWS: tl.constexpr,
-    INNER: tl.constexpr,
+    N,
+    B,
+    ROWS,
+    INNER,
     T: tl.constexpr,
+    WIDE: tl.constexpr,
+    DENSE: tl.constexpr,
 ):
-    if ROWS * B * 2 >= 2147483648:
+    if WIDE:
+        N = N.to(tl.int64)
+        B = B.to(tl.int64)
+        ROWS = ROWS.to(tl.int64)
+        INNER = INNER.to(tl.int64)
         base = tl.program_id(0).to(tl.int64) * T
     else:
         base = tl.program_id(0) * T
     flat = base + tl.arange(0, T)
-    row = flat // (N * INNER) * INNER + flat % INNER
-    col = flat // INNER % N
-    index = tl.load(inp + row * B + col, flat < ROWS * N, other=0)
+    if DENSE:
+        index = tl.load(inp + flat, flat < ROWS * N, other=0)
+    else:
+        row = flat // (N * INNER) * INNER + flat % INNER
+        col = flat // INNER % N
+        index = tl.load(inp + row * B + col, flat < ROWS * N, other=0)
     values = tl.reshape(tl.join(index, tl.full((T,), 0, tl.int32)), (T * 2,))
     slot = base * 2 + tl.arange(0, T * 2)
     tl.store(out + slot, values, slot < ROWS * N * 2)
@@ -1507,13 +1272,10 @@ def _argsort_integer_paired(x, dim=-1, descending=False):
         )
         for word in range(words):
             _argsort_integer_pass[(rows,)](
-                scratch,
+                scratch[word],
                 p,
                 q,
-                n,
                 b,
-                rows,
-                word,
                 word == 0,
                 descending,
                 num_warps=1,
@@ -1531,6 +1293,8 @@ def _argsort_integer_paired(x, dim=-1, descending=False):
             rows,
             inner,
             256,
+            rows * b * 2 >= 2147483648,
+            inner == 1 and b == n,
             num_warps=4,
         )
     return out
@@ -1877,7 +1641,7 @@ def _argsort_short_output(x, dim=-1, descending=False):
                 x,
                 permutation,
                 n,
-                shape,
+                (1,) if x.dtype != torch.float32 and len(shape) == 1 else shape,
                 strides,
                 axis_stride,
                 output_strides,
@@ -1898,6 +1662,8 @@ def _argsort_short_output(x, dim=-1, descending=False):
             rows,
             inner,
             256,
+            rows * block * 2 >= 2147483648,
+            inner == 1 and block == n,
             num_warps=warps,
         )
     return out
@@ -1999,23 +1765,26 @@ def _argsort_int64_merge_tiles(
     tl.store(indices_out + base + col, start + permutation, valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "RUN", "STEPS", "LOG_RUN"])
 def _argsort_int64_partition_batch(
     high,
     low_words,
     cuts,
-    N: tl.constexpr,
-    RUN: tl.constexpr,
+    N,
+    RUN,
     TILE: tl.constexpr,
     BATCH: tl.constexpr,
-    STEPS: tl.constexpr,
+    STEPS,
+    LOG_RUN,
 ):
+    tl.static_assert(TILE == 1024)
     row = tl.program_id(1)
     tile = tl.program_id(0) * BATCH + tl.arange(0, BATCH)
-    tiles: tl.constexpr = triton.cdiv(N, TILE)
+    tiles = (N + TILE - 1) >> 10
     valid = tile < tiles
     start = tl.minimum(tile * TILE, N)
-    pair = start // (2 * RUN) * (2 * RUN)
+    shift = LOG_RUN + 1
+    pair = (start >> shift) << shift
     a_len = tl.minimum(RUN, N - pair)
     b_start = pair + RUN
     b_len = tl.maximum(0, tl.minimum(RUN, N - b_start))
@@ -2041,7 +1810,7 @@ def _argsort_int64_partition_batch(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["N", "RUN", "LOG_RUN"])
 def _argsort_int64_merge_pass(
     high_in,
     low_in,
@@ -2050,19 +1819,20 @@ def _argsort_int64_merge_pass(
     high_out,
     low_out,
     indices_out,
-    N: tl.constexpr,
-    RUN: tl.constexpr,
+    N,
+    RUN,
     BLOCK: tl.constexpr,
     LOG_BLOCK: tl.constexpr,
     WARPS: tl.constexpr,
+    LOG_RUN,
 ):
     tl.static_assert(BLOCK == 1024 and LOG_BLOCK == 10)
-    tl.static_assert(N <= 262144)
-    tiles: tl.constexpr = triton.cdiv(N, BLOCK)
+    tiles = (N + BLOCK - 1) // BLOCK
     task = tl.program_id(0)
     row = task // tiles
     start = (task - row * tiles) * BLOCK
-    pair_start = start // (2 * RUN) * (2 * RUN)
+    shift = LOG_RUN + 1
+    pair_start = (start >> shift) << shift
     a_len = tl.minimum(RUN, N - pair_start)
     b_start = pair_start + RUN
     b_len = tl.maximum(0, tl.minimum(RUN, N - b_start))
@@ -2232,6 +2002,7 @@ def _argsort_int64_merge(inp, dim, descending):
                 block,
                 batch,
                 (run + 1).bit_length(),
+                run.bit_length() - 1,
                 num_warps=warps,
             )
             _argsort_int64_merge_pass[rows * tiles,](
@@ -2247,6 +2018,7 @@ def _argsort_int64_merge(inp, dim, descending):
                 block,
                 log_block,
                 warps,
+                run.bit_length() - 1,
                 num_warps=warps,
             )
             high, next_high = next_high, high
@@ -2263,6 +2035,8 @@ def _argsort_int64_merge(inp, dim, descending):
             rows,
             inner,
             256,
+            rows * n * 2 >= 2147483648,
+            inner == 1,
             num_warps=4,
         )
     return out
@@ -3318,14 +3092,56 @@ def _argsort_asc_runtime(inp, descending):
         return out
 
 
+# Bound logical row batches for the legacy Ascend launch ABI.
+_MAX_BATCH_PROGRAMS = 32768
+
+
 def argsort(inp, dim=-1, descending=False):
     logger.debug("GEMS_ASCEND ARGSORT")
+    return _argsort_impl(inp, dim, descending, allow_ascendc=True)
+
+
+def _argsort_impl(inp, dim, descending, *, allow_ascendc):
     rank = inp.ndim
     if dim < -max(rank, 1) or dim >= max(rank, 1):
         raise IndexError("Dimension out of range")
     n = inp.shape[dim] if rank else 1
     if inp.numel() == 0:
         return torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
+    validate_sort_extent(n, inp.numel() // n)
+    # Account for per-row launches and the 256-element pack/unpack tiles.
+    # Partition entire rows, so every merge chain remains inside its launch.
+    programs_per_row = max(1, triton.cdiv(triton.next_power_of_2(n), 256))
+    max_rows = max(1, _MAX_BATCH_PROGRAMS // programs_per_row)
+    rows_count = inp.numel() // n
+    # Strided byte loads otherwise require one scalar program per element.
+    # Reuse the contiguous vector path even below the launch ABI limit.
+    strided_byte = (
+        inp.dtype in (torch.int8, torch.uint8)
+        and rank
+        and n > 1
+        and inp.stride(dim) != 1
+    )
+    # The FP32 row kernel composes a full padded row of indices. Strided
+    # INT64 stores can exceed the 192 KiB UB even at a width of 1025.
+    strided_fp32 = (
+        inp.dtype == torch.float32
+        and 1024 < n <= 4096
+        and any(size > 1 for size in inp.shape[dim % rank + 1 :])
+    )
+    if rows_count > max_rows or strided_byte or strided_fp32:
+        axis = dim % rank
+        moved = inp.movedim(axis, -1)
+        rows = moved.contiguous().reshape(-1, n)
+        indices = torch.empty(rows.shape, dtype=torch.int64, device=inp.device)
+        for start in range(0, rows.shape[0], max_rows):
+            stop = min(start + max_rows, rows.shape[0])
+            indices[start:stop].copy_(
+                _argsort_impl(
+                    rows[start:stop], -1, descending, allow_ascendc=allow_ascendc
+                )
+            )
+        return indices.reshape(moved.shape).movedim(-1, axis)
     if n == 1:
         out = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
         with torch_device_fn.device(inp.device):
@@ -3334,13 +3150,27 @@ def argsort(inp, dim=-1, descending=False):
             )
         return out
     if (
-        rank > 0
-        and inp.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        allow_ascendc
+        and rank > 0
+        and inp.dtype
+        in (
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+        )
         and 4096 < n <= 65536
         and dim % rank == rank - 1
         and inp.is_contiguous()
     ):
-        result = _argsort_asc_runtime(inp, descending)
+        runtime_input = (
+            inp.to(torch.float32)
+            if inp.dtype in (torch.int8, torch.uint8, torch.int16)
+            else inp
+        )
+        result = _argsort_asc_runtime(runtime_input, descending)
         if result is not None:
             return result
     if (
@@ -3374,8 +3204,6 @@ def argsort(inp, dim=-1, descending=False):
     if inp.dtype == torch.int64 and 4096 < n <= 262144:
         return _argsort_int64_merge(inp, dim, descending)
     if inp.dtype == torch.float32:
-        if rank > 0 and 256 < n <= 4096:
-            return _argsort_paired(inp, dim, descending)
         if 256 < n <= 1024:
             return _argsort_medium_lsd(inp, dim, descending)
         if 1024 < n <= 4096:

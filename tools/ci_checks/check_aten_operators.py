@@ -53,15 +53,76 @@ ATEN_NAME_PATTERN = re.compile(
     r"^_{0,2}[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)*$"
 )
 
+# ---------------------------------------------------------------------------
+# Whitelist: APIs that do NOT invoke a compute kernel and are therefore safe
+# to call from host functions (which must not launch compute work directly).
+# ---------------------------------------------------------------------------
+
+# Category 2 — metadata / property queries and view accessors.
+# These are attribute reads or lightweight methods that inspect tensor
+# metadata without dispatching a compute kernel.
+TENSOR_METADATA_APIS: frozenset[str] = frozenset(
+    {
+        "tensor.layout",  # sparse layout enum
+        "tensor.is_sparse",  # True if COO sparse
+        "tensor.is_sparse_csr",  # True if CSR sparse
+        "tensor.is_coalesced",  # COO coalesced flag query
+        "tensor.sparse_dim",  # number of sparse dimensions
+        "tensor.dense_dim",  # number of dense dimensions
+        "tensor._nnz",  # number of non-zero elements
+        "tensor.shape",  # size tuple
+        "tensor.ndim",  # number of dimensions
+        "tensor.dtype",  # element dtype
+        "tensor.device",  # device descriptor
+        "tensor.indices",  # COO indices tensor (view, no compute)
+        "tensor.values",  # COO values tensor (view, no compute)
+        "tensor.crow_indices",  # CSR/BSR row-pointer tensor (view)
+        "tensor.col_indices",  # CSR column-index tensor (view)
+        "tensor.ccol_indices",  # CSC column-pointer tensor (view)
+        "tensor.row_indices",  # CSC row-index tensor (view)
+        "tensor._values",  # values without coalesced restriction (view)
+    }
+)
+
+# Category 3 — sparse tensor construction / wrapping APIs.
+# These build a Tensor object from existing data buffers without running
+# a compute kernel over the data.
+SPARSE_CONSTRUCTION_APIS: frozenset[str] = frozenset(
+    {
+        "torch.sparse_coo_tensor",  # construct COO tensor
+        "torch.sparse_csr_tensor",  # construct CSR tensor
+        "torch.sparse_csc_tensor",  # construct CSC tensor
+        "torch.sparse_bsr_tensor",  # construct BSR tensor
+        "torch.sparse_bsc_tensor",  # construct BSC tensor
+        "torch.sparse_compressed_tensor",  # generic compressed format
+        "tensor.detach",  # shared-storage detached view
+        "tensor.sparse_resize_",  # metadata-only resize (in-place)
+        "tensor.sparse_resize_and_clear_",  # clear + metadata resize (in-place)
+    }
+)
+
+# Combined set used by host-function compliance checks.
+ALLOWED_HOST_APIS: frozenset[str] = TENSOR_METADATA_APIS | SPARSE_CONSTRUCTION_APIS
+
 
 def load_operators_yaml() -> dict[str, dict]:
-    """Load operators.yaml and return dict keyed by id."""
-    if not OPERATORS_YAML.exists():
-        print(f"::error::Cannot find {OPERATORS_YAML}", file=sys.stderr)
-        sys.exit(2)
-    with open(OPERATORS_YAML) as f:
-        data = yaml.safe_load(f)
-    return {op["id"]: op for op in data.get("ops", []) if "id" in op}
+    """Load active and deprecated metadata, keyed by operator ID."""
+    operators = {}
+    for path in (Path(OPERATORS_YAML), Path("conf/deprecated_operators.yaml")):
+        if not path.exists():
+            print(f"::error::Cannot find {path}", file=sys.stderr)
+            sys.exit(2)
+        with open(path) as f:
+            data = yaml.safe_load(f)
+        for op in data.get("ops", []):
+            if "id" in op:
+                if op["id"] in operators:
+                    print(
+                        f"::error::Duplicate operator ID: {op['id']}", file=sys.stderr
+                    )
+                    sys.exit(2)
+                operators[op["id"]] = op
+    return operators
 
 
 def load_allowlist() -> set[str] | None:

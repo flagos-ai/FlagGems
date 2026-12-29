@@ -30,6 +30,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
+from .bmm.gemm import use_tuned_path
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,27 +81,70 @@ _WIDE_MV_CONFIGS = {
 }
 
 
+def _transposed_mv_configs(m, n):
+    # For column-major A, spread short outputs over more workgroups.
+    # Long outputs benefit from wide, contiguous loads and fewer waves.
+    if n <= 256:
+        tiles = (
+            (256, 1, 4),
+            (128, 2, 4),
+            (256, 2, 4),
+            (256, 2, 8),
+            (512, 2, 8),
+            (128, 4, 8),
+        )
+        pipelines = (
+            (2048, 4, 4, 2, 3),
+            (256, 4, 4, 3, 4),
+            (512, 2, 8, 3, 4),
+            (128, 4, 8, 3, 3),
+        )
+    elif n <= 2048:
+        tiles = (
+            (64, 8, 8),
+            (128, 8, 8),
+            (256, 8, 8),
+            (32, 16, 1),
+            (64, 16, 4),
+            (128, 16, 8),
+        )
+        pipelines = ((128, 8, 8, 1, 4),)
+    else:
+        tiles = (
+            (32, 16, 1),
+            (64, 16, 1),
+            (128, 16, 1),
+            (256, 16, 1),
+        )
+        pipelines = ((128, 16, 1, 1, 4),)
+
+    tile = min(4096, max(32, triton.next_power_of_2(m)))
+    candidates = {
+        (min(bm, tile), bn, waves, loop, 2)
+        for bm, bn, waves in tiles
+        if bn <= n and bm * bn <= 64 * 64 * waves
+        for loop in (1, 2, 3)
+        if loop <= triton.cdiv(m, min(bm, tile))
+    }
+    # Preserve deeper pipelines that won the full cold-cache search.
+    candidates.update(
+        (bm, bn, waves, loop, stages)
+        for bm, bn, waves, loop, stages in pipelines
+        if bn <= n and loop <= triton.cdiv(m, bm) and bm <= tile
+    )
+    # Keep the deeper reduction tiles that also performed well with warm caches.
+    for bm, bn, waves in ((1024, 2, 1), (2048, 8, 4), (512, 16, 4), (1024, 16, 4)):
+        if bm <= tile and bn <= n and bm * bn <= 64 * 64 * waves:
+            candidates.add((bm, bn, waves, 1, 2))
+            if bm < m:
+                candidates.add((bm, bn, waves, 2, 2))
+    if m > tile:
+        candidates.add((tile, 1, 8, 2, 2))
+    return candidates
+
+
 def _prune_mv_configs(configs, named_args, **kwargs):
-    """Remove configurations that are a poor fit for the GEMV occupancy class.
-
-    The expanded Hygon search space is intentionally broad so it can cover
-    arbitrary layouts and reduction lengths.  For the contiguous model GEMVs,
-    profiling shows that narrower output tiles and smaller workgroups avoid
-    register/LDS overhead.  Keep this fast path limited to the dtypes and two
-    reduction lengths measured here; all other shapes and layouts retain the
-    complete search space.  FlagTune deliberately bypasses this shortcut so
-    its proposer can rank the full YAML configuration space.
-    """
-
-    # Do not encode a second, hand-picked search space in FlagTune.  In that
-    # mode the expanded YAML candidates are the contract and FlagTune owns the
-    # trade-off between tuning time and the selected kernel configuration.
-    if (
-        runtime.resolve_tuning_mode("mv", supports_cost_model=False)
-        is not runtime.TuningMode.DEFAULT
-    ):
-        return configs
-
+    """Bound Default tuning for dense row-major and column-major GEMVs."""
     try:
         matrix = named_args["A"]
         dtype = matrix.dtype
@@ -112,21 +157,36 @@ def _prune_mv_configs(configs, named_args, **kwargs):
     except (KeyError, TypeError, ValueError, AttributeError):
         return configs
 
-    # The measured configuration is valid for row-major A, contiguous B and
-    # contiguous output.  Strided views continue to use the full tuner space.
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return configs
-    if strides != (m, 1, 1, 1) or m not in (2048, 4096):
+    if m <= 0 or n <= 0:
         return configs
 
-    # The compact sets are the winning families from sweeps across the real
-    # model shapes for fp16, bf16 and fp32.
-    if n < 64:
-        candidates = _SMALL_MV_CONFIGS
-    elif n <= 2048:
-        candidates = _MID_MV_CONFIGS
+    if strides == (1, n, 1, 1) and n > 1:
+        candidates = _transposed_mv_configs(m, n)
+    elif strides != (m, 1, 1, 1):
+        return configs
+    elif m in (2048, 4096):
+        # Preserve the families measured on the representative model shapes.
+        if n < 64:
+            candidates = _SMALL_MV_CONFIGS
+        elif n <= 2048:
+            candidates = _MID_MV_CONFIGS
+        else:
+            candidates = _WIDE_MV_CONFIGS
     else:
-        candidates = _WIDE_MV_CONFIGS
+        tile_m = min(4096, max(32, triton.next_power_of_2(m)))
+        reduction_tiles = {tile_m, max(32, tile_m // 2)}
+        candidates = {
+            (block_m, block_n, warps, loop_stages, 2)
+            for block_m in reduction_tiles
+            for block_n in (1, 2, 4)
+            if block_n <= n
+            for warps in (1, 2, 4)
+            if warps <= max(1, block_m * block_n // 64)
+            for loop_stages in (1, 2)
+            if loop_stages == 1 or m > block_m
+        }
 
     pruned = []
     for config in configs:
@@ -148,20 +208,54 @@ def _prune_mv_configs(configs, named_args, **kwargs):
     return pruned or configs
 
 
-@libentry()
+def _prune_expanded_mv(configs, named_args, **kwargs):
+    if len(configs) == 1:  # Keep the fallback even outside the expanded tile range.
+        return configs
+    m, n = named_args["M"], named_args["N"]
+    # The row-major reduction bound excludes the smaller tiles needed
+    # for coalesced loads on transposed inputs. Keep the full Expand search.
+    if (
+        n > 1
+        and named_args.get("stride_an") == 1
+        and named_args.get("stride_am") == n
+        and named_args.get("stride_bm") == 1
+        and named_args.get("stride_cn") == 1
+        and runtime.resolve_tuning_mode("mv", supports_cost_model=True)
+        is runtime.TuningMode.COST_MODEL
+    ):
+        return _prune_mv_configs(configs, named_args)
+    # Limit the FP32 accumulator footprint and avoid redundant loop pipelines.
+    tile = min(4096, max(32, triton.next_power_of_2(m)))
+    kept = []
+    for cfg in configs:
+        bm, bn = cfg.kwargs["BLOCK_M"], cfg.kwargs["BLOCK_N"]
+        if not tile // 4 <= bm <= tile or bn > max(n, 1):
+            continue
+        if bm * bn > 64 * 64 * cfg.num_warps:
+            continue
+        if cfg.kwargs["LOOP_STAGES"] > max(1, triton.cdiv(m, bm)):
+            continue
+        kept.append(cfg)
+    return kept
+
+
+@libentry(cache_binding=True)
 @libtuner(
-    # Keep the default config fallback for callers that do not opt into
-    # FlagTune.  The real-model acceptance path sets FLAGTUNE_INCLUDE=mv,
-    # which switches this tuner to mv_hygon_expand.yaml at first launch.
-    configs=runtime.get_tuned_config("mv"),
-    key=["M", "N", "stride_an", "stride_am", "stride_bm"],
-    strategy=runtime.common.DEFAULT_STRATEGIES["mv_hygon"],
-    benchmark_mode="event",
+    configs=[
+        triton.Config(
+            {"BLOCK_M": 256, "BLOCK_N": 1, "LOOP_STAGES": 1}, num_warps=2, num_stages=2
+        )
+    ],
+    key=runtime.common.OP_KEY_ORDERS["mv_hygon"],
+    policy="flagtune",
+    use_cuda_graph=True,
     warmup=5,
     rep=50,
-    prune_configs_by={"early_config_prune": _prune_mv_configs},
+    prune_configs_by={"early_config_prune": _prune_expanded_mv},
     flagtune_op_name="mv",
     flagtune_expand_op_name="mv_hygon",
+    flagtune_op_id="flaggems/mv",
+    flagtune_variant="hygon_gemv",
 )
 @triton.jit
 def mv_kernel(
@@ -216,6 +310,51 @@ def mv_kernel(
     tl.store(c_ptrs, acc.to(C.dtype.element_ty), mask=n_mask)
 
 
+# Keep the original event-based Default tuner separate from Graph search.
+_default_mv = libentry()(
+    libtuner(
+        configs=runtime.get_tuned_config("mv"),
+        key=runtime.common.OP_KEY_ORDERS["mv_hygon"],
+        strategy=runtime.common.DEFAULT_STRATEGIES["mv_hygon"],
+        benchmark_mode="event",
+        warmup=5,
+        rep=50,
+        prune_configs_by={"early_config_prune": _prune_mv_configs},
+    )(mv_kernel.fn.fn)
+)
+
+
+# Pointer specialization is disabled so the kernel accepts contiguous views
+# with different alignment or backing-storage sizes.
+@triton.jit(
+    do_not_specialize=["A", "B", "C"],
+    do_not_specialize_on_alignment=["A", "B", "C"],
+)
+def _mv_small_kernel(A, B, C, N: tl.constexpr, M: tl.constexpr):
+    row = tl.program_id(0)
+    k = tl.arange(0, M)
+    a = tl.load(A + row * M + k).to(tl.float32)
+    b = tl.load(B + k).to(tl.float32)
+    value = tl.sum(a * b, axis=0)
+    tl.store(C + row, value)
+
+
+def _launch_small_mv(inp, vec, out, n, m):
+    if inp.device.index != torch_device_fn.current_device():
+        with torch_device_fn.device(inp.device):
+            _launch_small_mv(inp, vec, out, n, m)
+        return
+    _mv_small_kernel[(n,)](
+        inp,
+        vec,
+        out,
+        n,
+        m,
+        num_warps=2 if m == 2048 else 4,
+        num_stages=2,
+    )
+
+
 def mv(inp, vec):
     """Hygon ``mv`` entry point matching the ATen signature."""
 
@@ -225,10 +364,23 @@ def mv(inp, vec):
 
     N, M = inp.shape
     out = torch.empty((N,), device=inp.device, dtype=inp.dtype)
-    grid = lambda META: (triton.cdiv(N, META["BLOCK_N"]),)
+    tuned = use_tuned_path(mv_kernel.fn, A=inp, B=vec, C=out)
+    if (
+        not tuned
+        and 0 < N <= 2048
+        and M in (2048, 4096)
+        and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and inp.dtype == vec.dtype
+        and inp.is_contiguous()
+        and vec.is_contiguous()
+    ):
+        _launch_small_mv(inp, vec, out, N, M)
+        return out
 
+    grid = lambda META: (triton.cdiv(N, META["BLOCK_N"]),)
     with torch_device_fn.device(inp.device):
-        mv_kernel[grid](
+        kernel = mv_kernel if tuned else _default_mv
+        kernel[grid](
             inp,
             vec,
             out,

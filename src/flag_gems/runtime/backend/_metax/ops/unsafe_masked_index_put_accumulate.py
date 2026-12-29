@@ -21,6 +21,7 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _copy_kernel(inp_ptr, out_ptr, numel, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -64,6 +65,14 @@ def _scatter_accumulate_kernel(
 
 
 def _unsafe_masked_index_put_accumulate(inp, mask, indices, values):
+    if torch.is_grad_enabled() and (inp.requires_grad or values.requires_grad):
+        # The in-place scatter returns the input tensor itself, which drops
+        # the autograd graph; delegate to the generic autograd wrapper.
+        from flag_gems.ops._unsafe_masked_index_put_accumulate import (
+            _unsafe_masked_index_put_accumulate as generic,
+        )
+
+        return generic(inp, mask, indices, values)
     numel = inp.numel()
     rank = inp.ndim
     st = inp.stride()
