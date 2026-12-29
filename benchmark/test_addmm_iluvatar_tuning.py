@@ -16,9 +16,10 @@ import importlib
 import os
 import time
 
-import flag_gems
 import pytest
 import torch
+
+import flag_gems
 
 
 class _MemoryBenchmarkCache:
