@@ -44,7 +44,6 @@
 - convert_indices_from_csr_to_coo
 - convert_indices_from_csr_to_coo_out
 - convert_weight_to_int4pack
-- convolution_double_backward
 - convolution_mode
 - copy_from_and_resize
 - copy_from_and_resize_out

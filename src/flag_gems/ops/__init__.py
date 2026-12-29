@@ -63,6 +63,9 @@ from flag_gems.ops._conj_copy import _conj_copy, _conj_copy_out
 from flag_gems.ops._conj_physical import _conj_physical, _conj_physical_out
 from flag_gems.ops._convert_weight_to_int4pack import _convert_weight_to_int4pack
 from flag_gems.ops._convolution_double_backward import _convolution_double_backward
+from flag_gems.ops._convolution_double_backward import (
+    _convolution_double_backward as convolution_double_backward,
+)
 from flag_gems.ops._convolution_mode import _convolution_mode
 from flag_gems.ops._copy_from_and_resize import (
     _copy_from_and_resize,
@@ -2729,6 +2732,7 @@ __all__ = [
     "convolution_backward_out",
     "convolution_backward_overrideable",
     "convolution_backward_overrideable_out",
+    "convolution_double_backward",
     "convolution_overrideable",
     "convolution_overrideable_backward",
     "convolution_overrideable_out",
