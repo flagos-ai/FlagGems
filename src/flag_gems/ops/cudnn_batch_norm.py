@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -26,6 +27,21 @@ logger = logging.getLogger(__name__)
 _MIN_EPSILON = 1e-5
 _STAT_BLOCK = 1024
 _ELEMENT_BLOCK = 1024
+_THEAD = tl.constexpr(runtime_device.vendor_name == "thead")
+
+
+@triton.jit
+def _bn_rsqrt(var):
+    inv = tl_extra_shim.rsqrt(var)
+    if _THEAD and var.dtype == tl.float64:
+        # Recover FP64 precision from PPU's low-precision rsqrt seed.
+        refined = inv
+        for _ in tl.static_range(2):
+            # Multiply var by the estimate first to avoid squaring a large or tiny value.
+            residual = tl.fma(-(var * refined), refined, 1.0)
+            refined = tl.fma(0.5 * refined, residual, refined)
+        inv = tl.where((var > 0) & (var < float("inf")), refined, inv)
+    return inv
 
 
 def _spatial_stride(input):
@@ -68,7 +84,7 @@ def _bn_fused(
     shift = tl.sum(centered, 0) / M
     delta = tl.where(r < M, centered - shift, 0)
     var = tl.sum(delta * delta, 0) / M
-    inv = tl_extra_shim.rsqrt(var + EPS)
+    inv = _bn_rsqrt(var + EPS)
     mean = anchor + shift
     tl.store(Mean + c, mean)
     tl.store(Inv + c, inv)
@@ -102,7 +118,12 @@ def _bn_partial(
     p = tl.program_id(1)
     r = p * B + tl.arange(0, B)
     acc: tl.constexpr = tl.float64 if DOUBLE else tl.float32
-    x = tl.load(X + r // S * NS + c * CS + r % S * SS, r < M, 0).to(acc)
+    # Clamp instead of masking the load: on XPU a mask derived from
+    # ``program_id(1)`` may be dropped, turning the tail lanes into
+    # out-of-bounds reads.  In-bounds addresses plus ``tl.where`` keep the
+    # tail lanes at zero everywhere.
+    safe_r = tl.minimum(r, M - 1)
+    x = tl.load(X + safe_r // S * NS + c * CS + safe_r % S * SS).to(acc)
     anchor = tl.load(X + c * CS).to(acc)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
     x = tl.where(r < M, x - anchor, 0)
@@ -138,13 +159,18 @@ def _bn_merge(
     c = tl.program_id(0)
     p = tl.arange(0, B)
     acc: tl.constexpr = tl.float64 if DOUBLE else tl.float32
-    means = tl.load(PMean + c * PARTS + p, p < PARTS, 0).to(acc)
-    m2 = tl.load(PM2 + c * PARTS + p, p < PARTS, 0).to(acc)
+    # Same XPU tail-lane issue as _bn_partial: clamp the in-bounds address and
+    # zero the padding lanes with ``tl.where``.
+    safe_p = tl.minimum(p, PARTS - 1)
+    means = tl.load(PMean + c * PARTS + safe_p).to(acc)
+    m2 = tl.load(PM2 + c * PARTS + safe_p).to(acc)
+    means = tl.where(p < PARTS, means, 0)
+    m2 = tl.where(p < PARTS, m2, 0)
     counts = tl.where(p < PARTS, tl.minimum(STAT_B, M - p * STAT_B), 0)
     mean = tl.sum(means * counts, 0) / M
     delta = means - mean
     var = tl.sum(tl.where(p < PARTS, m2 + counts * delta * delta, 0), 0) / M
-    inv = tl_extra_shim.rsqrt(var + EPS)
+    inv = _bn_rsqrt(var + EPS)
     tl.store(MeanDelta + c, mean)
     anchor = tl.load(X + c * CS).to(acc)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
@@ -190,7 +216,7 @@ def _bn_apply(
         anchor = tl.load(X + c * (1 if CHANNELS_LAST else S), mask, 0).to(acc)
         anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
         x -= anchor
-    inv = stat if TRAIN else tl_extra_shim.rsqrt(stat + EPS)
+    inv = stat if TRAIN else _bn_rsqrt(stat + EPS)
     tl.store(Y + i, (x - mean) * inv * w + bias, mask)
 
 
@@ -216,7 +242,7 @@ def _bn_eval_fp64(
     offset = r // S * NS + c * CS + r % S * SS
     # Each program shares one channel's expensive FP64 reciprocal square root.
     mean = tl.load(RM + c)
-    inv = tl_extra_shim.rsqrt(tl.load(RV + c) + EPS)
+    inv = _bn_rsqrt(tl.load(RV + c) + EPS)
     w = tl.load(W + c)
     bias = tl.load(Bias + c)
     x = tl.load(X + offset, r < M, 0)
@@ -247,20 +273,29 @@ def _bn_eval_backward(
     c = tl.program_id(0)
     acc: tl.constexpr = tl.float64 if DOUBLE else tl.float32
     mean = tl.load(RM + c).to(acc)
-    inv = tl_extra_shim.rsqrt(tl.load(RV + c).to(acc) + EPS)
+    inv = _bn_rsqrt(tl.load(RV + c).to(acc) + EPS)
     w = tl.load(W + c).to(acc)
     dw = tl.full((B,), 0, acc)
     db = tl.full((B,), 0, acc)
     for start in range(tl.cdiv(M, B)):
         r = start * B + tl.arange(0, B)
-        offsets = r // S * NS + c * CS + r % S * SS
-        x = tl.load(X + offsets, r < M, 0).to(acc)
+        valid = r < M
+        # Clamp tail lanes instead of predicating the loads: an XPU mask
+        # shared by several loads in this loop can be dropped, which would
+        # read out of bounds.  The clamped addresses stay in bounds and the
+        # ``tl.where`` zeroes the tail contributions.
+        safe_r = tl.minimum(r, M - 1)
+        offsets = safe_r // S * NS + c * CS + safe_r % S * SS
         # DY is made contiguous; DX retains X's memory format.
-        dy = tl.load(DY + r // S * C * S + c * S + r % S, r < M, 0).to(acc)
+        dy_offsets = safe_r // S * C * S + c * S + safe_r % S
+        x = tl.load(X + offsets).to(acc)
+        dy = tl.load(DY + dy_offsets).to(acc)
+        x = tl.where(valid, x, 0)
+        dy = tl.where(valid, dy, 0)
         norm = (x - mean) * inv
-        dw += tl.where(r < M, dy * norm, 0)
+        dw += dy * norm
         db += dy
-        tl.store(DX + offsets, dy * w * inv, r < M)
+        tl.store(DX + offsets, dy * w * inv, valid)
     tl.store(DW + c, tl.sum(dw, 0))
     tl.store(DB + c, tl.sum(db, 0))
 

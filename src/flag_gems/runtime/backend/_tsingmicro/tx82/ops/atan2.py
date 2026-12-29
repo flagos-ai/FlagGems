@@ -33,7 +33,7 @@ def atan2_kernel(x, y):
 
 
 def atan2(input, other):
-    logger.debug("GEMS_TSINGMICRO ATAN2")
+    logger.debug("GEMS_TSINGMICRO_TX82 ATAN2")
     return atan2_kernel(input, other)
 
 

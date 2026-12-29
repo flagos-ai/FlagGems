@@ -52,6 +52,38 @@ def test_exponential_fast(shape, dtype):
     assert torch.abs(var_res - var_ref) < var_tol
 
 
+@pytest.mark.exponential_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_exponential_backward_(dtype, noncontiguous):
+    inp = torch.randn((8, 12), device=flag_gems.device, dtype=dtype)
+    if noncontiguous:
+        inp = inp.T
+    grad = torch.randn_like(inp)
+    ref = utils.to_reference(inp.detach().clone(), False).requires_grad_()
+    actual = inp.detach().clone().requires_grad_()
+    torch_out = ref.clone().exponential_(1.5)
+    gems_out = flag_gems.exponential_(actual.clone(), 1.5)
+    assert gems_out.data_ptr() != actual.data_ptr()
+    ref_grad = torch.autograd.grad(torch_out, ref, utils.to_reference(grad, False))[0]
+    gems_grad = torch.autograd.grad(gems_out, actual, grad)[0]
+    utils.gems_assert_equal(gems_grad, ref_grad)
+
+
+@pytest.mark.exponential_backward_
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_exponential_inplace_version(noncontiguous):
+    x = torch.randn((4, 5), device=flag_gems.device, requires_grad=True)
+    target = x.T if noncontiguous else x
+    saved = (target * target).sum()
+    with torch.no_grad():
+        old_version = target._version
+        flag_gems.exponential_(target)
+    assert target._version > old_version
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        saved.backward()
+
+
 def _exponential_samples(backend, seed, size):
     x = torch.empty(size, device=flag_gems.device, dtype=torch.float32)
     generator = torch.Generator(device=flag_gems.device).manual_seed(seed)
@@ -149,10 +181,13 @@ def test_exponential_consecutive_calls_advance_generator(backend, seed, size, dt
     """
     first, second = _consecutive_exponential_samples(backend, seed, size, dtype)
 
-    # Values drawn from a replayed counter are bit-identical, so counting how
-    # many of the second draw's values already appeared in the first draw
-    # detects the reuse without depending on the internal tile size.
-    repeated = torch.isin(second, first).float().mean().item()
+    def adjacent_pairs(samples):
+        bits = samples.cpu().float().view(torch.int32).to(torch.int64)
+        return (bits[:-1] << 32) | (bits[1:] & 0xFFFFFFFF)
+
+    repeated = (
+        torch.isin(adjacent_pairs(second), adjacent_pairs(first)).float().mean().item()
+    )
     assert repeated < 0.5, (
         f"{backend} seed={seed} size={size} dtype={dtype}: {repeated:.2%} of the "
         "second draw repeats values from the first draw; consecutive calls must "

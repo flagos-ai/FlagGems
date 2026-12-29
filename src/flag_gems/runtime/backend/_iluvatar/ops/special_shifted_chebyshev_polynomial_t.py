@@ -38,6 +38,8 @@ import torch
 import triton
 import triton.language as tl
 
+logger = logging.getLogger(__name__)
+
 _BLOCK = 1024
 # Small/medium outputs run on an underfilled grid (e.g. 96k elements is ~0.2
 # waves at BLOCK=1024, ~16% achieved occupancy, 60-80% memory-dependency
@@ -440,6 +442,7 @@ def _run_tensor(x, n, out_dt):
 
 
 def special_shifted_chebyshev_polynomial_t(x, n):
+    logger.debug("GEMS_ILUVATAR SPECIAL_SHIFTED_CHEBYSHEV_POLYNOMIAL_T")
     _LOG.debug(_LOG_MSG)
     dt = x.dtype
     out_dt = _OUT_DTYPE.get(dt)
