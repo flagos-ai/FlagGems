@@ -193,8 +193,180 @@ def _solve_dense(A, B, *, upper, unitriangular, out=None):
     return result
 
 
+@triton.jit
+def _grad_a_mask_kernel(
+    M_ptr,
+    GC_ptr,
+    OUT_ptr,
+    n,
+    total,
+    UPPER: tl.constexpr,
+    UNIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """out = tri(-M) + gc, using clamped loads and an arithmetic mask blend."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    active = offs < total
+    safe = tl.minimum(offs, total - 1)
+    m = tl.load(M_ptr + safe)
+    gc = tl.load(GC_ptr + safe)
+    col = safe % n
+    row = (safe // n) % n
+    if UPPER:
+        keep = col >= row
+    else:
+        keep = col <= row
+    if UNIT:
+        keep = keep & (col != row)
+    keep_f = keep.to(m.dtype)
+    res = -m * keep_f + gc
+    tl.store(OUT_ptr + offs, res, mask=active)
+
+
+def _reduce_leading_batch(full, target_batch):
+    """Sum a full-broadcast-batch tensor down to ``target_batch``."""
+    batch = tuple(int(v) for v in full.shape[:-2])
+    out_batch = tuple(int(v) for v in target_batch)
+    if batch == out_batch:
+        return full
+    rows, cols = full.shape[-2:]
+    padded = (1,) * (len(batch) - len(out_batch)) + out_batch
+    axes = []
+    for size_in, size_out, axis in zip(batch, padded, range(len(batch))):
+        if size_in != size_out:
+            if size_out != 1:
+                raise RuntimeError(
+                    "triangular_solve_backward: cannot reduce a batch axis of "
+                    f"size {size_in} onto size {size_out}"
+                )
+            axes.append(axis)
+    out = full
+    if axes:
+        from .sum import sum_dim
+
+        out = sum_dim(out, dim=axes, keepdim=True)
+    return out.reshape(*out_batch, rows, cols)
+
+
+def _triangular_solve_backward_vendor(
+    grad_solution,
+    grad_coefficient,
+    b_shape,
+    A,
+    solution,
+    upper,
+    transpose,
+    unitriangular,
+):
+    """Gradients matching flag_gems.ops.triangular_solve_backward semantics."""
+    from .bmm import bmm
+
+    batch = tuple(int(v) for v in solution.shape[:-2])
+    n, nrhs = solution.shape[-2], solution.shape[-1]
+
+    # grad_B: op(A)^{-T} grad_solution == solve with transpose flipped.
+    grad_b_full = _triangular_solve(
+        grad_solution,
+        A,
+        upper,
+        not transpose,
+        unitriangular,
+        _solve_dense,
+        solver_out=True,
+    )[0].contiguous()
+    grad_b_full = grad_b_full.reshape(*batch, n, nrhs)
+
+    # grad_A core: -tri(op(A)^{-T} gX @ X^T) (or X @ (op(A)^{-T} gX)^T when
+    # transposed); add the cloned-coefficient gradient on top.
+    if transpose:
+        lhs, rhs = solution, grad_b_full
+    else:
+        lhs, rhs = grad_b_full, solution
+    batches = math.prod(batch)
+    if batches == 0 or n == 0:
+        grad_a_full = torch.zeros(*batch, n, n, dtype=A.dtype, device=A.device)
+    else:
+        lhs_2d = lhs.reshape(batches, n, nrhs).contiguous()
+        rhs_2d = rhs.reshape(batches, n, nrhs).transpose(-1, -2).contiguous()
+        m = bmm(lhs_2d, rhs_2d)
+        gc = grad_coefficient.expand(*batch, n, n).reshape(batches, n, n).contiguous()
+        grad_a_full = torch.empty((batches, n, n), dtype=A.dtype, device=A.device)
+        total = batches * n * n
+        block = 256
+        with torch_device_fn.device(A.device):
+            _grad_a_mask_kernel[(triton.cdiv(total, block),)](
+                m,
+                gc,
+                grad_a_full,
+                n,
+                total,
+                UPPER=bool(upper),
+                UNIT=bool(unitriangular),
+                BLOCK=block,
+            )
+        grad_a_full = grad_a_full.reshape(*batch, n, n)
+
+    grad_b = _reduce_leading_batch(grad_b_full, tuple(b_shape[:-2]))
+    grad_a = _reduce_leading_batch(grad_a_full, tuple(A.shape[:-2]))
+    return grad_b, grad_a
+
+
+class _TriangularSolveFunction(torch.autograd.Function):
+    """Autograd node for the registered ``aten::triangular_solve`` path.
+
+    ``aten::triangular_solve`` is CompositeExplicitAutograd and the FlagGems
+    registration installs an Autograd fallthrough, so the differentiable
+    wrapper must live in the entry function itself (as the generic
+    implementation does). The vendor solver replaces only the dense solve and
+    the backward uses the vendor kernels (the generic backward kernel fails to
+    lower on this backend).
+    """
+
+    @staticmethod
+    def forward(ctx, B, A, upper, transpose, unitriangular):
+        solution, coefficient = _triangular_solve(
+            B, A, upper, transpose, unitriangular, _solve_dense, solver_out=True
+        )
+        ctx.save_for_backward(A, solution)
+        ctx.B_shape = B.shape
+        ctx.upper = upper
+        ctx.transpose = transpose
+        ctx.unitriangular = unitriangular
+        return solution, coefficient
+
+    @staticmethod
+    def backward(ctx, grad_solution, grad_coefficient):
+        A, solution = ctx.saved_tensors
+
+        if grad_solution is None:
+            grad_solution = torch.zeros_like(solution)
+        if grad_coefficient is None:
+            grad_coefficient = torch.zeros_like(A)
+
+        grad_b, grad_a = _triangular_solve_backward_vendor(
+            grad_solution,
+            grad_coefficient,
+            ctx.B_shape,
+            A,
+            solution,
+            ctx.upper,
+            ctx.transpose,
+            ctx.unitriangular,
+        )
+        needs = ctx.needs_input_grad
+        return (
+            grad_b if needs[0] else None,
+            grad_a if needs[1] else None,
+            None,
+            None,
+            None,
+        )
+
+
 def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
-    logger.debug("GEMS TRIANGULAR_SOLVE")
+    logger.debug("GEMS_KUNLUNXIN TRIANGULAR_SOLVE")
+    if torch.is_grad_enabled() and (B.requires_grad or A.requires_grad):
+        return _TriangularSolveFunction.apply(B, A, upper, transpose, unitriangular)
     return _triangular_solve(
         B, A, upper, transpose, unitriangular, _solve_dense, solver_out=True
     )

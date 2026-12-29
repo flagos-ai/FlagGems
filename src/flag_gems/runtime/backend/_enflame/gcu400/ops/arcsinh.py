@@ -75,7 +75,7 @@ def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
 
 
 def arcsinh(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ARCSINH")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCSINH")
     if x.is_floating_point():
         result_dtype = x.dtype
     else:
@@ -88,7 +88,7 @@ def arcsinh(x: torch.Tensor):
 
 
 def arcsinh_(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ARCSINH_")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCSINH_")
     if not x.is_floating_point():
         # Integer in-place is not representable; mirror the functional path.
         x.copy_(arcsinh(x))
@@ -104,7 +104,7 @@ def arcsinh_(x: torch.Tensor):
 
 
 def arcsinh_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ARCSINH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCSINH_OUT")
     x_contig = x.to(out.dtype).contiguous()
 
     if out.is_contiguous():

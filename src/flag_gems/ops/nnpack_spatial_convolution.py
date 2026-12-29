@@ -67,6 +67,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 
@@ -498,7 +501,7 @@ def _validate(input, weight, bias, padding, stride):
 
 
 def _device():
-    return torch.device("cuda", torch.cuda.current_device())
+    return torch.device(runtime_device.name, torch_device_fn.current_device())
 
 
 def _to_dev(t):

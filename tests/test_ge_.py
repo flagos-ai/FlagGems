@@ -332,6 +332,13 @@ def test_ge__tensor(shape, other_shape, dtype, other_dtype, value_range):
 @pytest.mark.ge_scalar_
 @pytest.mark.parametrize("dtype,scalar", SCALAR_CASES)
 def test_ge__scalar(dtype, scalar):
+    if (
+        flag_gems.vendor_name == "ascend"
+        and utils.TO_CPU
+        and dtype == torch.uint8
+        and scalar == -1
+    ):
+        pytest.skip("Ascend ge_.Scalar promotes uint8 against -1; CPU wraps -1 to 255")
     inp = make_input(dtype, (1024, 1024), ["-1", "1"])
 
     ref_inp = to_reference(inp)
@@ -347,6 +354,7 @@ def test_ge__scalar(dtype, scalar):
 
 @pytest.mark.ge_
 @pytest.mark.ge_tensor_
+@pytest.mark.ge_backward_
 @pytest.mark.parametrize("dtype,shape,value_range", BACKWARD_CASES)
 def test_ge__backward(dtype, shape, value_range):
     inp = make_input(dtype, shape, value_range)
@@ -376,6 +384,125 @@ def test_ge__backward(dtype, shape, value_range):
     assert_result_equal(res_receiver, ref_receiver)
     assert_result_close(res_grad, ref_grad)
     assert_result_equal(other, ref_other)
+
+
+@pytest.mark.ge_
+@pytest.mark.ge_tensor_
+@pytest.mark.ge_backward_
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("shape,other_shape", [((2, 3), (3,)), ((0, 3), (3,))])
+def test_ge__backward_other(dtype, shape, other_shape):
+    inp = make_input(dtype, shape, ["-1", "1"])
+    other = make_input(dtype, other_shape, ["-1", "1"])
+
+    def run(receiver, operand, op):
+        base = receiver.detach().clone().requires_grad_(True)
+        rhs = operand.detach().clone().requires_grad_(True)
+        view = base * 2
+        version = view._version
+        out = op(view, rhs)
+        grads = torch.autograd.grad(out, (base, rhs), torch.ones_like(out))
+        return out, view, version, grads
+
+    ref_out, ref_view, ref_before, ref_grads = run(
+        to_reference(inp), to_reference(other), torch.ops.aten.ge_.Tensor
+    )
+    res_out, res_view, res_before, res_grads = run(inp, other, flag_gems.ge_tensor_)
+    assert_result_equal(res_out, ref_out)
+    assert res_out is res_view
+    assert_result_equal(res_view, ref_view)
+    assert res_view._version - res_before == ref_view._version - ref_before == 1
+    for result, reference in zip(res_grads, ref_grads):
+        assert_result_equal(result, reference)
+
+
+@pytest.mark.ge_
+@pytest.mark.ge_tensor_
+@pytest.mark.ge_backward_
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("kind", ("transposed", "offset"))
+def test_ge__backward_view(dtype, kind):
+    storage_shape, other_shape = _VIEW_KINDS[kind]
+    inp = make_input(dtype, storage_shape, ["-1", "1"])
+    other = make_input(dtype, other_shape, ["-1", "1"])
+
+    def run(storage, operand, op):
+        base = storage.detach().clone().requires_grad_(True)
+        rhs = operand.detach().clone().requires_grad_(True)
+        receiver = _view_of(base * 2, kind)
+        version = receiver._version
+        out = op(receiver, rhs)
+        grads = torch.autograd.grad(out, (base, rhs), torch.ones_like(out))
+        return out, receiver, version, grads
+
+    ref_out, ref_view, ref_before, ref_grads = run(
+        to_reference(inp), to_reference(other), torch.ops.aten.ge_.Tensor
+    )
+    res_out, res_view, res_before, res_grads = run(inp, other, flag_gems.ge_tensor_)
+    assert_result_equal(res_out, ref_out)
+    assert res_out is res_view
+    assert_result_equal(res_view, ref_view)
+    assert res_view._version - res_before == ref_view._version - ref_before == 1
+    for result, reference in zip(res_grads, ref_grads):
+        assert_result_equal(result, reference)
+
+
+@pytest.mark.ge_
+@pytest.mark.ge_scalar_
+@pytest.mark.ge_backward_
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", ((256,), (0,)))
+def test_ge__scalar_backward(dtype, shape):
+    inp = make_input(dtype, shape, ["-1", "1"])
+
+    def run(receiver, op):
+        base = receiver.detach().clone().requires_grad_(True)
+        view = base * 2
+        version = view._version
+        out = op(view, 0.5)
+        (grad,) = torch.autograd.grad(out, base, torch.ones_like(out))
+        return out, view, version, grad
+
+    ref_out, ref_view, ref_before, ref_grad = run(
+        to_reference(inp), torch.ops.aten.ge_.Scalar
+    )
+    res_out, res_view, res_before, res_grad = run(inp, flag_gems.ge_scalar_)
+    assert_result_equal(res_out, ref_out)
+    assert res_out is res_view
+    assert_result_equal(res_view, ref_view)
+    assert res_view._version - res_before == ref_view._version - ref_before == 1
+    assert_result_equal(res_grad, ref_grad)
+
+
+@pytest.mark.ge_
+@pytest.mark.ge_tensor_
+@pytest.mark.ge_backward_
+@pytest.mark.parametrize("empty", (False, True))
+def test_ge__backward_rejects_leaf(empty):
+    size = 0 if empty else 2
+    other = torch.ones(size, device=flag_gems.device)
+    for op in (torch.ops.aten.ge_.Tensor, flag_gems.ge_tensor_):
+        leaf = torch.ones(size, device=flag_gems.device, requires_grad=True)
+        with pytest.raises(RuntimeError, match="leaf Variable"):
+            op(leaf, other)
+        view = leaf[:]
+        with pytest.raises(RuntimeError, match="view of a leaf Variable"):
+            op(view, other)
+
+
+@pytest.mark.ge_
+@pytest.mark.ge_scalar_
+@pytest.mark.ge_backward_
+@pytest.mark.parametrize("empty", (False, True))
+def test_ge__scalar_backward_rejects_leaf(empty):
+    size = 0 if empty else 2
+    for op in (torch.ops.aten.ge_.Scalar, flag_gems.ge_scalar_):
+        leaf = torch.ones(size, device=flag_gems.device, requires_grad=True)
+        with pytest.raises(RuntimeError, match="leaf Variable"):
+            op(leaf, 0.0)
+        view = leaf[:]
+        with pytest.raises(RuntimeError, match="view of a leaf Variable"):
+            op(view, 0.0)
 
 
 @pytest.mark.ge_
@@ -462,3 +589,66 @@ def test_ge__unsupported_dtype(dtype):
 
     with pytest.raises((RuntimeError, TypeError)):
         flag_gems.ge_tensor_(inp, other)
+
+
+@pytest.mark.ge_backward_
+@pytest.mark.parametrize("other_shape", [(4,), (1, 0, 3)])
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_ge_empty_rejects_invalid_broadcast(other_shape, requires_grad):
+    x = torch.empty((0, 3), device=flag_gems.device, requires_grad=requires_grad) * 2
+    y = torch.empty(other_shape, device=x.device)
+    version = x._version
+    with pytest.raises(RuntimeError):
+        flag_gems.ge_tensor_(x, y)
+    assert x._version == version
+
+
+@pytest.mark.ge_backward_
+def test_ge_illegal_view_does_not_overwrite_storage():
+    x = torch.full((4,), 3.0, device=flag_gems.device, requires_grad=True)
+    for base in (x, x * 2):
+        view = base.chunk(2)[0]
+        original, version = to_reference(base.detach()), base._version
+        with pytest.raises(RuntimeError):
+            flag_gems.ge_scalar_(view, 0.0)
+        assert base._version == version
+        utils.gems_assert_equal(base, original)
+
+
+@pytest.mark.ge_backward_
+@pytest.mark.parametrize("shape", [(0, 3), (7, 3), (349, 3)])
+def test_ge_backward_public_api(shape):
+    grad = torch.randn(shape[::-1], device=flag_gems.device).T
+    ref_grad = utils.to_reference(grad)
+    dx, dy = flag_gems.ge_backward_(grad, (3,), other_dtype=torch.float16)
+    utils.gems_assert_equal(dx, torch.zeros_like(ref_grad))
+    utils.gems_assert_equal(dy, ref_grad.new_zeros((3,), dtype=torch.float16))
+    dx, dy = flag_gems.ge_backward_(grad, (), need_self=False)
+    assert dx is None
+    utils.gems_assert_equal(dy, ref_grad.new_zeros(()))
+
+
+@pytest.mark.ge_backward_
+def test_ge_plan_distinguishes_equal_shapes_with_different_strides():
+    x = torch.arange(35, device=flag_gems.device, dtype=torch.float32).reshape(5, 7)
+    y = x.flip(1)
+    for lhs, rhs in ((x, y), (x.T.contiguous().T, y), (x, y.T.contiguous().T)):
+        expected = utils.to_reference(lhs).ge(utils.to_reference(rhs)).to(lhs.dtype)
+        receiver = lhs.clone().requires_grad_() * 1
+        out = flag_gems.ge_tensor_(receiver, rhs)
+        utils.gems_assert_equal(out, expected)
+
+
+@pytest.mark.ge_backward_
+def test_ge_broadcast_only_other_requires_grad():
+    x = torch.randn((3, 4), device=flag_gems.device)
+    y = torch.randn((4,), device=x.device, requires_grad=True)
+    ref_x = utils.to_reference(x).clone()
+    ref_y = utils.to_reference(y).detach().requires_grad_()
+    ref = ref_x.ge_(ref_y)
+    result = flag_gems.ge_tensor_(x, y)
+    upstream = torch.randn_like(result)
+    (expected,) = torch.autograd.grad(ref, ref_y, utils.to_reference(upstream))
+    (actual,) = torch.autograd.grad(result, y, upstream)
+    utils.gems_assert_equal(result, ref)
+    utils.gems_assert_equal(actual, expected)

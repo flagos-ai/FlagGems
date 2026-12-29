@@ -32,9 +32,11 @@ _SILU_CONFIG = CodeGenConfig(
     balance_grid=True,
 )
 
-# MetaX backend modules are dynamically imported under ``_metax`` while the
-# record handler listens to the ``flag_gems`` logger hierarchy.
-logger = logging.getLogger(__name__)
+# MetaX backend modules are dynamically imported under ``_metax``, so
+# ``__name__`` is not under the ``flag_gems`` logger hierarchy the record
+# handler listens to. Use an explicit child logger so the metax fast-path
+# record is captured together with the generic fallback's.
+logger = logging.getLogger("flag_gems.runtime.backend._metax.ops.silu")
 
 
 @triton.jit
@@ -51,5 +53,5 @@ silu_forward = pointwise_dynamic(
 def silu(self: torch.Tensor) -> torch.Tensor:
     if not self.is_contiguous() or self.dtype not in _SUPPORTED_DTYPES:
         return _generic_silu(self)
-    logger.debug("GEMS_METAX SILU_FORWARD")
+    logger.debug("GEMS_METAX SILU")
     return silu_forward(self)
