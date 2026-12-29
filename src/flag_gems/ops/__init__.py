@@ -423,8 +423,9 @@ from flag_gems.ops._sobol_engine_initialize_state_ import (
 from flag_gems.ops._sobol_engine_scramble_ import _sobol_engine_scramble_
 from flag_gems.ops._sparse_addmm import _sparse_addmm, _sparse_addmm_out
 from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
+from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax
+from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax as sparse_log_softmax
 from flag_gems.ops._sparse_log_softmax import (
-    _sparse_log_softmax,
     _sparse_log_softmax_int,
     _sparse_log_softmax_out,
     sparse_log_softmax_backward,
@@ -3755,6 +3756,7 @@ __all__ = [
     "sparse_csr_tensor",
     "sparse_csr_tensor_unsafe",
     "sparse_dim",
+    "sparse_log_softmax",
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
