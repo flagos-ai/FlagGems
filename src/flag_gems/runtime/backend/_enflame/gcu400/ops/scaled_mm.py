@@ -44,6 +44,12 @@ _TILE_K = 32
         "M",
         "N",
         "K",
+        "AM",
+        "AK",
+        "BK",
+        "BN",
+        "CM",
+        "CN",
     ]
 )
 def scaled_mm_kernel(
