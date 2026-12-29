@@ -25,6 +25,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.device_info import get_device_properties
 from flag_gems.utils.triton_version_utils import has_triton_tle
 
 if has_triton_tle(3, 6, 0):
@@ -62,7 +63,7 @@ def _use_radix_final_for_prefill(vocab_size):
 
 @triton.jit
 def _convert_to_uint32(x):
-    bits = x.to(tl.uint32, bitcast=True)
+    bits = x.to(tl.float32).to(tl.uint32, bitcast=True)
     sign_mask = tl.full(bits.shape, 0x80000000, tl.uint32)
     sign_set = (bits & sign_mask) != 0
     inv = (~bits) & tl.full(bits.shape, 0x7FFFFFFF, tl.uint32)
@@ -1203,6 +1204,7 @@ def top_k_per_row_prefill(
     """
     logger.debug("GEMS TOP_K_PER_ROW_PREFILL")
 
+    warp_size = getattr(get_device_properties(), "warp_size", None) or 32
     vocab_size = logits.shape[1]
     assert num_rows == logits.shape[0]
     if HAS_TLE:
@@ -1225,7 +1227,7 @@ def top_k_per_row_prefill(
                 BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
                 USE_RADIX_FINAL=False,
                 ROW_OFFSET=0,
-                num_warps=NUM_THREADS_PER_BLOCK // 32,
+                num_warps=NUM_THREADS_PER_BLOCK // warp_size,
             )
         if num_rows > num_insert_sort_blocks:
             num_radix_sort_blocks = num_rows - num_insert_sort_blocks
@@ -1242,7 +1244,7 @@ def top_k_per_row_prefill(
                 BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
                 USE_RADIX_FINAL=True,
                 ROW_OFFSET=num_insert_sort_blocks,
-                num_warps=NUM_THREADS_PER_BLOCK // 32,
+                num_warps=NUM_THREADS_PER_BLOCK // warp_size,
             )
     else:
         # based on tle version
@@ -1280,5 +1282,5 @@ def top_k_per_row_prefill(
             TOPK=top_k,
             BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
             ROW_OFFSET=0,
-            num_warps=NUM_THREADS_PER_BLOCK // 32,
+            num_warps=NUM_THREADS_PER_BLOCK // warp_size,
         )

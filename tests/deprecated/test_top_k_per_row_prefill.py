@@ -119,6 +119,27 @@ def check_topk_values_match(logits, indices_test, indices_ref, row_starts, top_k
 
 
 @pytest.mark.top_k_per_row_prefill
+@pytest.mark.top_k_per_row_decode
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX C550 regression")
+def test_metax_top_k_per_row_bfloat16():
+    # Exercise both public launch paths with the sparse attention shape in #6939.
+    rows, width, k = 4, 3600, 2048
+    torch.manual_seed(42)
+    logits = torch.randn(rows, width, device=device, dtype=torch.bfloat16)
+    starts = torch.zeros(rows, device=device, dtype=torch.int32)
+    ends = torch.full_like(starts, width)
+    expected = logits.float().topk(k).values
+    for op, arg in (
+        (top_k_per_row_prefill, starts),
+        (flag_gems.top_k_per_row_decode, 1),
+    ):
+        indices = torch.full((rows, k), -1, device=device, dtype=torch.int32)
+        op(logits, arg, ends, indices, rows, *logits.stride(), k)
+        values = logits.gather(1, indices.long()).float()
+        assert torch.equal(values.sort(descending=True).values, expected)
+
+
+@pytest.mark.top_k_per_row_prefill
 def test_top_k_per_row_prefill_radix_final_config_prefers_large_vocab():
     assert _use_radix_final_for_prefill(129280)
     assert not _use_radix_final_for_prefill(8193)

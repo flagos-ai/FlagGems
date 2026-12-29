@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.utils.device_info import get_device_capability
+from flag_gems.utils.device_info import get_device_capability, get_max_shared_memory
 from flag_gems.utils.triton_version_utils import has_triton_tle
 
 if has_triton_tle(3, 6, 0):
@@ -55,6 +55,13 @@ if runtime.device.vendor_name == "amd":
 
 
 def _flash_mla_sparse_early_config_prune(configs, named_args, **kwargs):
+    # The 64x64 tiles require 184 KiB on C550. Keep smaller backend
+    # candidates and offer a 16x32 tile that fits a 64 KiB block.
+    limit = get_max_shared_memory()
+    if limit and limit <= 64 * 1024:
+        return [cfg for cfg in configs if cfg.kwargs["BK"] < 64] + [
+            triton.Config({"BK": 16, "BH": 32}, num_warps=4, num_stages=2),
+        ]
     # The num_stages=4 pipelined config fails TTGIR compilation on Ampere
     # (capability 80) with "PassManager::run failed" (issue #3691). Keep the
     # deeper pipeline for sm90+ only and let Ampere run the num_stages=2
