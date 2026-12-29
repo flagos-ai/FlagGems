@@ -193,7 +193,13 @@ def test_values_backward_lazy_negative(request, nnz):
         v = sparse.values()
         if check_bridge:
             assert "ValuesFunction" in type(v.grad_fn).__name__
-        loss = (torch.complex(torch.ones_like(v), v).conj() - 1j).abs().square().mean()
+        if flag_gems.vendor_name == "enflame":
+            # torch_gcu rejects the complex128 scalar 1j; equivalent form keeps the stride-2 gradient.
+            loss = torch.complex(torch.ones_like(v), v + 1.0).abs().square().mean()
+        else:
+            loss = (
+                (torch.complex(torch.ones_like(v), v).conj() - 1j).abs().square().mean()
+            )
         return torch.autograd.grad(loss, sparse)[0].to_dense()
 
     dense = torch.ones(nnz, device=flag_gems.device)
@@ -269,8 +275,15 @@ def test_values_backward_sparse_seed_cotangent(values_autograd, dtype):
     utils.gems_assert_equal(grad_sparse.values(), utils.to_reference(grad))
     # The dense view of this gradient scatters the cotangent at the stored
     # coordinates and is zero everywhere else.
-    expected = torch.zeros(sparse.shape, dtype=grad.dtype, device=flag_gems.device)
-    expected[indices[0], indices[1]] = grad
+    if flag_gems.vendor_name == "enflame" and grad.is_complex():
+        # torch_gcu aborts on complex64 advanced-index setitem; build on the host.
+        expected_cpu = torch.zeros(sparse.shape, dtype=grad.dtype)
+        indices_cpu = indices.cpu()
+        expected_cpu[indices_cpu[0], indices_cpu[1]] = grad.cpu()
+        expected = expected_cpu.to(flag_gems.device)
+    else:
+        expected = torch.zeros(sparse.shape, dtype=grad.dtype, device=flag_gems.device)
+        expected[indices[0], indices[1]] = grad
     utils.gems_assert_equal(grad_sparse.to_dense(), utils.to_reference(expected))
 
 
@@ -380,6 +393,13 @@ def _make_compressed(layout, values):
 @pytest.mark.values_backward
 @pytest.mark.parametrize("layout", ["csr", "csc"])
 @pytest.mark.parametrize("failure", ["missing", "raises", "invalid"])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame GCU has no native aten::sparse_mask kernel for SparseCsrGCU; "
+        "native ValuesBackward0 backward for CSR/CSC cannot execute on this backend"
+    ),
+)
 def test_values_coo_skips_override_on_capture_failure(
     request, monkeypatch, layout, failure
 ):
@@ -410,6 +430,13 @@ def test_values_coo_skips_override_on_capture_failure(
 @pytest.mark.values_backward
 @pytest.mark.parametrize("layout", ["csr", "csc"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame GCU has no native aten::sparse_mask kernel for SparseCsrGCU; "
+        "native ValuesBackward0 backward for CSR/CSC cannot execute on this backend"
+    ),
+)
 def test_values_backward_preserves_native_autograd_for_non_coo(layout, dtype):
     """Enabling the hook must not break CSR/CSC ``values()`` gradients.
 

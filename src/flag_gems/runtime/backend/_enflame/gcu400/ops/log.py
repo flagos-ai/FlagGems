@@ -92,6 +92,8 @@ def log_backward(grad_output, x, *, _ctx=None):
             result,
             _ctx.direct_n,
             _ctx.direct_block,
+            _ctx.direct_even,
+            _ctx.direct_is_fp64,
         )
         if torch_device_fn.current_device() == _ctx.direct_device:
             _ctx.direct_launch(*args)
@@ -158,6 +160,8 @@ class _LogFunction(torch.autograd.Function):
             else:
                 block = _BLOCK_SIZE
                 warps = _NUM_WARPS
+            even_n = x.numel() % block == 0
+            is_fp64 = x.dtype == torch.float64
             grid = (min(triton.cdiv(x.numel(), block), _GRID_SIZE),)
             with torch_device_fn.device(x.device):
                 kernel = log_backward_kernel.warmup(
@@ -166,12 +170,16 @@ class _LogFunction(torch.autograd.Function):
                     x,
                     x.numel(),
                     BLOCK_SIZE=block,
+                    EVEN_N=even_n,
+                    IS_FP64=is_fp64,
                     num_warps=warps,
                     grid=grid,
                 )
             ctx.direct_launch = kernel[(grid[0], 1, 1)]
             ctx.direct_n = x.numel()
             ctx.direct_block = block
+            ctx.direct_even = even_n
+            ctx.direct_is_fp64 = is_fp64
             ctx.direct_device = x.device.index
         return log_func(x)
 
