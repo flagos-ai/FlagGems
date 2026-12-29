@@ -593,7 +593,17 @@ def _install_scatter_autograd_shim():
         ("scatter.src", torch.ops.aten.scatter.src),
         ("scatter_add", torch.ops.aten.scatter_add.default),
     )
+    # The same gcu400/ops/scatter.py can be loaded twice under different
+    # module names (_enflame.gcu400.ops.scatter and gcu400.ops.scatter), so
+    # this module-level shim runs more than once in one process.  Skip a
+    # (op, dispatch key) pair that Python has already registered: re-registering
+    # raises RuntimeError on torch builds whose Library.impl does not default to
+    # allow_override=True.  The existing registration already carries the same
+    # wrapper, so skipping loses nothing.
+    registered = getattr(torch.library, "_impls", ())
     for key, op in entries:
+        if f"aten/{key}/AutogradPrivateUse1" in registered:
+            continue
         native = get_kernel(op, "AutogradPrivateUse1")
         if native is None:
             continue
@@ -604,7 +614,16 @@ def _install_scatter_autograd_shim():
                 out.register_hook(materialize)
             return out
 
-        lib.impl(key, with_grad, "AutogradPrivateUse1", with_keyset=True)
+        try:
+            lib.impl(
+                key,
+                with_grad,
+                "AutogradPrivateUse1",
+                with_keyset=True,
+                allow_override=True,
+            )
+        except TypeError:
+            lib.impl(key, with_grad, "AutogradPrivateUse1", with_keyset=True)
     return lib
 
 
