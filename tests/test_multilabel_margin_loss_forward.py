@@ -354,6 +354,66 @@ def test_multilabel_margin_loss_forward_many_rows_target_length_reduce():
 
 
 @pytest.mark.multilabel_margin_loss_forward
+@pytest.mark.parametrize("shape", [(131072, 16), (2049, 16)])
+@pytest.mark.parametrize("reduction", [1, 2])
+def test_multilabel_margin_loss_forward_many_rows_large_batch(shape, reduction):
+    """Large row counts must tile the final and invalid-flag row reductions.
+
+    A single program cannot hold ``next_power_of_2(131072)`` lanes in its
+    vector/register budget; both reductions stream fixed-width row tiles
+    instead.  ``(2049, 16)`` adds a partial tail tile after the full tiles.
+    Each row has one active target followed by the ``-1`` sentinel.
+    """
+    n_rows, n_classes = shape
+    input = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    target = torch.full(shape, -1, dtype=torch.int64, device=flag_gems.device)
+    target[:, 0] = (
+        torch.arange(n_rows, dtype=torch.int64, device=flag_gems.device) % n_classes
+    )
+
+    # Vectorized equivalent of ``_reference`` for one active target per row.
+    input_cpu = input.detach().cpu()
+    active = target.detach().cpu()[:, 0]
+    active_values = input_cpu.gather(1, active[:, None])
+    margins = 1.0 - active_values + input_cpu
+    ref_mask = torch.zeros_like(input_cpu)
+    ref_mask.scatter_(1, active[:, None], 1.0)
+    contributions = torch.where(
+        (ref_mask == 0) & (margins > 0), margins, torch.zeros_like(margins)
+    )
+    row_losses = contributions.sum(dim=1) / n_classes
+    ref_loss = row_losses.mean() if reduction == 1 else row_losses.sum()
+    if not utils.TO_CPU:
+        ref_loss = ref_loss.to(flag_gems.device)
+        ref_mask = ref_mask.to(flag_gems.device)
+
+    loss, is_target = flag_gems.multilabel_margin_loss_forward(input, target, reduction)
+
+    utils.gems_assert_close(
+        loss,
+        ref_loss,
+        torch.float32,
+        reduce_dim=n_rows * n_classes,
+    )
+    utils.gems_assert_equal(is_target, ref_mask)
+
+
+@pytest.mark.multilabel_margin_loss_forward
+def test_multilabel_margin_loss_forward_many_rows_invalid_target_raises():
+    shape = (131072, 16)
+    n_rows, n_classes = shape
+    input = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    target = torch.full(shape, -1, dtype=torch.int64, device=flag_gems.device)
+    target[:, 0] = (
+        torch.arange(n_rows, dtype=torch.int64, device=flag_gems.device) % n_classes
+    )
+    target[-1, 1] = n_classes
+
+    with pytest.raises(RuntimeError, match="target values"):
+        flag_gems.multilabel_margin_loss_forward(input, target, 1)
+
+
+@pytest.mark.multilabel_margin_loss_forward
 @pytest.mark.parametrize(
     "target_values",
     [

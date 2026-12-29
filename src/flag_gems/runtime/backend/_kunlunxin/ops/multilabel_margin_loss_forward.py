@@ -38,6 +38,11 @@ _FAST_VALIDATE_MAX_CLASSES = 4096
 # Widest class tile that stays inside the per-core vector register budget when
 # the loop unroll control pass is enabled.
 _MAX_CLASS_BLOCK = 512
+# Fixed row-reduction tile.  A single-CTA vector of ``next_power_of_2(n_rows)``
+# lanes exceeds the backend vector/register budget for large batches (e.g.
+# 131072 rows), so the row reduction streams the vector in fixed-width tiles
+# and reduces the per-lane accumulator once after the loop.
+_ROW_REDUCE_BLOCK = 256
 
 
 @libentry()
@@ -182,12 +187,21 @@ def _mlml_reduce_rows_kernel(
     BLOCK: tl.constexpr,
 ):
     """Sum a 1-D row vector into one scalar (used for the mean/sum loss and
-    for the invalid-target flag reduction)."""
-    offs = tl.arange(0, BLOCK)
-    mask = offs < n_rows
-    vals = tl.load(row_loss_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    total = tl.sum(vals, axis=0)
-    tl.store(output_ptr, total / divisor)
+    for the invalid-target flag reduction).
+
+    ``BLOCK`` is a fixed tile width rather than ``next_power_of_2(n_rows)``:
+    the loop streams the rows in tiles so the per-program vector stays inside
+    the backend vector/register budget regardless of the batch size.  The
+    per-lane accumulator is reduced once after the loop; accumulating the
+    scalar block sum inside the loop miscompiles on XPU for partial tail
+    tiles."""
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for row_start in range(0, n_rows, BLOCK):
+        offs = row_start + tl.arange(0, BLOCK)
+        mask = offs < n_rows
+        vals = tl.load(row_loss_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        acc += vals
+    tl.store(output_ptr, tl.sum(acc, axis=0) / divisor)
 
 
 def _mlml_forward_impl(input: torch.Tensor, target: torch.Tensor, reduction=1):
@@ -248,7 +262,7 @@ def _mlml_forward_impl(input: torch.Tensor, target: torch.Tensor, reduction=1):
                 invalid,
                 n_rows,
                 1.0,
-                BLOCK=triton.next_power_of_2(n_rows),
+                BLOCK=_ROW_REDUCE_BLOCK,
             )
         else:
             invalid = torch.zeros((), dtype=torch.int32, device=input.device)
@@ -295,7 +309,7 @@ def _mlml_forward_impl(input: torch.Tensor, target: torch.Tensor, reduction=1):
                 loss,
                 n_rows,
                 reduction_divisor,
-                BLOCK=triton.next_power_of_2(n_rows),
+                BLOCK=_ROW_REDUCE_BLOCK,
             )
 
     return loss, is_target
