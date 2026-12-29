@@ -1027,6 +1027,9 @@ def mha_fwd(
     assert head_size == head_size_rounded, "head_size must be rounded to 32"
 
     def splits_heuristic(num_tasks, num_sms, n_blocks):
+        if num_tasks == 0 or n_blocks == 0:
+            return 1
+
         # splits when wave efficiency is low
         n_waves = triton.cdiv(num_tasks, num_sms)
         eff = (num_tasks / num_sms) / n_waves

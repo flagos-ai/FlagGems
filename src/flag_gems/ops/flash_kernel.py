@@ -233,6 +233,8 @@ def block_n_splitkv_heuristic(headdim):
 
 
 def is_even_mn(M, N, BM, BN, WL, WR):
+    if M == 0 or N == 0:
+        return False
     if M % BM == 0 and N % BN == 0:
         if M % N == 0 or N % M == 0:
             if (WL == -1 or WL % BN == 0) and (WR == -1 or WR % BN == 0):
