@@ -78,6 +78,14 @@ def _erfinv_kernel(
     else:
         y = _erfinv_poly7(x)
 
+    # erfinv(±1) = ±inf and |x| > 1 / NaN → nan, matching ATen semantics; the
+    # polynomial fit only covers (-0.9, 0.9) and returns a finite garbage value
+    # at the ±1 poles (e.g. poly5(-1) ≈ -1.644 instead of -inf).
+    y = tl.where(x != x, float("nan"), y)
+    y = tl.where(tl.abs(x) > 1.0, float("nan"), y)
+    y = tl.where(x == 1.0, float("inf"), y)
+    y = tl.where(x == -1.0, float("-inf"), y)
+
     if EVEN:
         tl.store(out_ptr + offsets, y.to(out_ptr.dtype.element_ty))
     else:
