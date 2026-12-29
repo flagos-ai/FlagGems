@@ -32,7 +32,7 @@ def test_special_hermite_polynomial_h(shape, dtype):
     # Test with tensor n in [0, 9]
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
-    if flag_gems.vendor_name == "tsingmicro":
+    if flag_gems.device == "raisa":
         pytest.skip("Issue #8621: Not supported")
     torch.manual_seed(0)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -61,7 +61,7 @@ def test_special_hermite_polynomial_h_scalar(shape, dtype):
     # Test with scalar n = 9 (largest supported degree)
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
-    if flag_gems.vendor_name == "tsingmicro":
+    if flag_gems.device == "raisa":
         pytest.skip("Issue #8621: Not supported")
     torch.manual_seed(0)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -87,7 +87,7 @@ def test_special_hermite_polynomial_h_out_of_range(dtype):
     # Verify that n >= 10 or n < 0 raises ValueError
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
-    if flag_gems.vendor_name == "tsingmicro":
+    if flag_gems.device == "raisa":
         pytest.skip("Issue #8621: Not supported")
     inp = torch.randn(4, 4, dtype=dtype, device=flag_gems.device)
 
