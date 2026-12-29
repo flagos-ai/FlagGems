@@ -3131,3 +3131,57 @@ def test_tuner_releases_input_after_failure(monkeypatch, phase):
     del tensor
     gc.collect()
     assert reference() is None
+
+
+def test_mthreads_do_bench_falls_back_without_torchada(monkeypatch):
+    """MThreads LibTuner with use_cuda_graph=True must fall back to
+    triton.testing.do_bench when torchada is not installed (e.g. Torch-FL)."""
+    import importlib as _importlib
+    import sys as _sys
+
+    mod = _sys.modules["flag_gems.utils.libentry"]
+
+    monkeypatch.setattr(mod.device, "vendor_name", "mthreads")
+
+    orig_import = _importlib.import_module
+
+    def fake_import(name, *args, **kwargs):
+        if name == "torchada":
+            raise ModuleNotFoundError("No module named 'torchada'")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(mod.importlib, "import_module", fake_import)
+
+    bench_calls = []
+
+    def fake_do_bench(kernel_call, warmup=25, rep=100, quantiles=None):
+        bench_calls.append((warmup, rep, quantiles))
+        kernel_call()
+        return [0.1, 0.2, 0.3]
+
+    def fail_cudagraph(*args, **kwargs):
+        raise AssertionError("do_bench_cudagraph must not be called without torchada")
+
+    monkeypatch.setattr(triton.testing, "do_bench", fake_do_bench)
+    monkeypatch.setattr(triton.testing, "do_bench_cudagraph", fail_cudagraph)
+
+    @triton.jit
+    def _dummy_kernel(x_ptr):
+        pass
+
+    tuner = LibTuner(
+        _dummy_kernel,
+        arg_names=["x_ptr"],
+        configs=[triton.Config({})],
+        key=[],
+        reset_to_zero=[],
+        restore_value=[],
+        use_cuda_graph=True,
+        warmup=10,
+        rep=50,
+    )
+    called = []
+    res = tuner.do_bench(lambda: called.append(True), quantiles=[0.5, 0.2, 0.8])
+    assert called == [True]
+    assert bench_calls == [(10, 50, [0.5, 0.2, 0.8])]
+    assert res == [0.1, 0.2, 0.3]
