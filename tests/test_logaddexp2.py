@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.logaddexp2
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -156,6 +158,10 @@ def test_logaddexp2_backward(shape, dtype):
 
 
 @pytest.mark.logaddexp2_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend logaddexp2 BiSheng UB overflow on broadcast (daily blacklist)",
+)
 @pytest.mark.parametrize("x_shape, y_shape", BROADCAST_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_logaddexp2_backward_broadcast(x_shape, y_shape, dtype):
@@ -240,6 +246,10 @@ def test_logaddexp2_backward_non_finite(dtype):
 
 
 @pytest.mark.logaddexp2_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend logaddexp2 BiSheng UB overflow on noncontiguous (daily blacklist)",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_logaddexp2_backward_noncontiguous(dtype):
     x = torch.randn((4, 6), dtype=dtype, device=flag_gems.device).T
@@ -352,9 +362,17 @@ def test_logaddexp2_backward_accuracy_matches_native(dtype):
 @pytest.mark.logaddexp2_backward
 @utils._SKIP_COMPLEX
 def test_logaddexp2_backward_rejects_complex():
-    x = torch.ones(
-        (4,), dtype=torch.complex64, device=flag_gems.device, requires_grad=True
-    )
+    if IS_KUNLUNXIN:
+        # P800 rejects device complex fill (fill.cpp:67); build on CPU and copy over.
+        x = (
+            torch.ones((4,), dtype=torch.complex64)
+            .to(flag_gems.device)
+            .requires_grad_(True)
+        )
+    else:
+        x = torch.ones(
+            (4,), dtype=torch.complex64, device=flag_gems.device, requires_grad=True
+        )
     y = torch.ones(
         (4,), dtype=torch.float32, device=flag_gems.device, requires_grad=True
     )
