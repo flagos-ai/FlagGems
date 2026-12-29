@@ -65,7 +65,7 @@ _FP8_COMPARE_DTYPES = tuple(
 
 def _install_complex_randn_shim():
     current = torch.randn
-    if getattr(current, "_flaggems_gcu_complex_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_complex_randn", False):
         return
 
     def _complex_safe_randn(*args, **kwargs):
@@ -94,6 +94,7 @@ def _install_complex_randn_shim():
 
     _complex_safe_randn._flaggems_gcu_complex_safe = True
     torch.randn = _complex_safe_randn
+    torch._flaggems_gcu_shim_complex_randn = True
 
 
 def _install_complex_isclose_shim():
@@ -379,6 +380,8 @@ def _add_backward_kernel(
     STORE_SELF: tl.constexpr,
     STORE_OTHER: tl.constexpr,
     LARGE: tl.constexpr,
+    EXACT: tl.constexpr,
+    REAL_ARITH: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_tiles = tl.cdiv(n_elements, BLOCK_SIZE)
@@ -386,42 +389,85 @@ def _add_backward_kernel(
         if LARGE:
             tile = tile.to(tl.int64)
         offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
+        if not EXACT:
+            mask = offsets < n_elements
 
         if GRAD_COMPLEX:
             grad_offsets = offsets * 2
-            grad_real = tl.load(grad_output_ptr + grad_offsets, mask=mask, other=0.0)
-            grad_imag = tl.load(
-                grad_output_ptr + grad_offsets + 1, mask=mask, other=0.0
-            )
+            if EXACT:
+                grad_real = tl.load(grad_output_ptr + grad_offsets)
+                grad_imag = tl.load(grad_output_ptr + grad_offsets + 1)
+            else:
+                grad_real = tl.load(
+                    grad_output_ptr + grad_offsets, mask=mask, other=0.0
+                )
+                grad_imag = tl.load(
+                    grad_output_ptr + grad_offsets + 1, mask=mask, other=0.0
+                )
         else:
-            grad_real = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
-            grad_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+            if EXACT:
+                grad_real = tl.load(grad_output_ptr + offsets)
+            else:
+                grad_real = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
+            if not REAL_ARITH:
+                grad_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
 
         if STORE_SELF:
             if SELF_COMPLEX:
                 self_offsets = offsets * 2
-                tl.store(grad_self_ptr + self_offsets, grad_real, mask=mask)
-                tl.store(grad_self_ptr + self_offsets + 1, grad_imag, mask=mask)
+                if EXACT:
+                    tl.store(grad_self_ptr + self_offsets, grad_real)
+                    tl.store(grad_self_ptr + self_offsets + 1, grad_imag)
+                else:
+                    tl.store(grad_self_ptr + self_offsets, grad_real, mask=mask)
+                    tl.store(grad_self_ptr + self_offsets + 1, grad_imag, mask=mask)
             else:
-                tl.store(grad_self_ptr + offsets, grad_real, mask=mask)
+                if EXACT:
+                    tl.store(grad_self_ptr + offsets, grad_real)
+                else:
+                    tl.store(grad_self_ptr + offsets, grad_real, mask=mask)
 
         if STORE_OTHER:
             # Second gradient is grad * conj(alpha); the store rounds to input dtype.
-            real = (
-                grad_real if grad_real.dtype == tl.float64 else grad_real.to(tl.float32)
-            )
-            imag = (
-                grad_imag if grad_imag.dtype == tl.float64 else grad_imag.to(tl.float32)
-            )
-            other_real = real * alpha_real + imag * alpha_imag
-            other_imag = imag * alpha_real - real * alpha_imag
-            if OTHER_COMPLEX:
-                other_offsets = offsets * 2
-                tl.store(grad_other_ptr + other_offsets, other_real, mask=mask)
-                tl.store(grad_other_ptr + other_offsets + 1, other_imag, mask=mask)
+            if REAL_ARITH:
+                real = (
+                    grad_real
+                    if grad_real.dtype == tl.float64
+                    else grad_real.to(tl.float32)
+                )
+                other_real = real * alpha_real
+                if EXACT:
+                    tl.store(grad_other_ptr + offsets, other_real)
+                else:
+                    tl.store(grad_other_ptr + offsets, other_real, mask=mask)
             else:
-                tl.store(grad_other_ptr + offsets, other_real, mask=mask)
+                real = (
+                    grad_real
+                    if grad_real.dtype == tl.float64
+                    else grad_real.to(tl.float32)
+                )
+                imag = (
+                    grad_imag
+                    if grad_imag.dtype == tl.float64
+                    else grad_imag.to(tl.float32)
+                )
+                other_real = real * alpha_real + imag * alpha_imag
+                other_imag = imag * alpha_real - real * alpha_imag
+                if OTHER_COMPLEX:
+                    other_offsets = offsets * 2
+                    if EXACT:
+                        tl.store(grad_other_ptr + other_offsets, other_real)
+                        tl.store(grad_other_ptr + other_offsets + 1, other_imag)
+                    else:
+                        tl.store(grad_other_ptr + other_offsets, other_real, mask=mask)
+                        tl.store(
+                            grad_other_ptr + other_offsets + 1, other_imag, mask=mask
+                        )
+                else:
+                    if EXACT:
+                        tl.store(grad_other_ptr + offsets, other_real)
+                    else:
+                        tl.store(grad_other_ptr + offsets, other_real, mask=mask)
 
 
 def _allocate_add_grad(grad_output, dtype):
@@ -500,7 +546,9 @@ def _add_backward_impl(
             STORE_SELF=store_self,
             STORE_OTHER=needs_other,
             LARGE=n_elements > 2147483647,
-            num_warps=2,
+            EXACT=n_elements % block_size == 0,
+            REAL_ARITH=(not grad_output.is_complex() and alpha_value.imag == 0.0),
+            num_warps=4,
         )
     return grad_self, grad_other
 

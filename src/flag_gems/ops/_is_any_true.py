@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,12 @@ def _max_warps_per_block():
         warp_size = triton.runtime.driver.active.get_current_target().warp_size
     except Exception:
         warp_size = 32
-    return max(1, 1024 // warp_size)
+    max_warps = max(1, 1024 // warp_size)
+    if runtime.device.vendor_name == "metax":
+        # A single 65536-wide tile would need 32 warps; the C550 allows 8
+        # (512 threads). Cap the launch width on that vendor.
+        max_warps = min(max_warps, 8)
+    return max_warps
 
 
 @triton.jit

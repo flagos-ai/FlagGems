@@ -20,6 +20,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.clone import _is_fake_or_meta
+from flag_gems.ops.new_zeros import _new_zeros_out_impl, _zero_buffer
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 _BIG = 0x7FFFF000
@@ -280,21 +284,7 @@ def new_zeros(self=None, size=None, *args, **kwargs):
         out = args[0]
 
     if out is not None:
-        # .out overload: adapt the supplied buffer, then zero it in place
-        sizes = _sizes(size)
-        if out.shape != sizes:
-            out.resize_(sizes)
-        if not (_MUSA and out.is_musa):
-            if not out.is_pinned():
-                raise RuntimeError(
-                    "new_zeros: a pageable host buffer cannot be zeroed by a "
-                    "device kernel"
-                )
-            return _zero_host(out)
-        if out.layout is _STRIDED and out.is_contiguous():
-            _fill_contiguous(out)
-            return out
-        return _zero_irregular(out)
+        return _new_zeros_out_impl(out, size, _fill_out)
 
     kind = type(size)
     if pure and (kind is list or kind is tuple or kind is torch.Size):
@@ -305,6 +295,9 @@ def new_zeros(self=None, size=None, *args, **kwargs):
             result = _alloc(self, size, dtype, layout, device, pin_memory)
     else:
         result = _alloc(self, size, dtype, layout, device, pin_memory)
+
+    if _is_fake_or_meta(result):
+        return result
 
     if _MUSA and result.is_musa:
         if result.layout is _STRIDED and result.is_contiguous():
@@ -353,3 +346,28 @@ def new_zeros(self=None, size=None, *args, **kwargs):
             pin_memory=True,
         )
     return _zero_host(result)
+
+
+def _fill_out(out):
+    if (
+        _MUSA
+        and out.is_musa
+        and out.layout is _STRIDED
+        and out.is_contiguous()
+        and not (_is_fake_or_meta(out) or out.is_neg() or out.is_conj())
+    ):
+        with torch_device_fn.device(out.device):
+            _fill_contiguous(out)
+        return
+    _zero_buffer(out)
+
+
+def new_zeros_out(
+    self, size, *, dtype=None, layout=None, device=None, pin_memory=None, out=None
+):
+    logger.debug("GEMS_MTHREADS NEW_ZEROS_OUT")
+    if out is None:
+        return new_zeros(
+            self, size, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
+        )
+    return _new_zeros_out_impl(out, size, _fill_out)
