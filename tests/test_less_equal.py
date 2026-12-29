@@ -74,21 +74,14 @@ _ASCEND_EXTREME_SCALARS = (
 )
 
 
-def _ascend_scalar_reference_cpu(scalar):
-    return (
-        flag_gems.vendor_name == "ascend"
-        and isinstance(scalar, int)
-        and int(scalar) in _ASCEND_EXTREME_SCALARS
-    )
-
-
 def _ascend_known_scalar_wrap_mismatch(scalar, dtype):
-    """Identify the known Ascend scalar-wrapping divergence.
+    """Identify integral scalar combinations that need a CPU reference.
 
-    Ascend compares integral scalars against the raw value, while ATen wraps
-    them into the tensor dtype first (e.g. int32_max against int8 is -1).
-    Only out-of-window / int32-extreme scalar combinations qualify, so
-    unrelated assertion failures still propagate.
+    Ascend's native torch.less_equal compares integral scalars against their
+    raw value, while ATen wraps them into the tensor dtype first (e.g.
+    int32_max against int8 is -1, and -3 against uint8 is 253). Out-of-window
+    scalars and int32 extremes therefore diverge on device; compute those
+    references on CPU, where ATen follows its wrapped-number semantics.
     """
     if flag_gems.vendor_name != "ascend":
         return False
@@ -101,6 +94,10 @@ def _ascend_known_scalar_wrap_mismatch(scalar, dtype):
         return not (info.min <= scalar <= info.max)
     info = torch.iinfo(dtype)
     return not (int(info.min) <= int(scalar) <= int(info.max))
+
+
+def _ascend_scalar_reference_cpu(scalar, dtype):
+    return _ascend_known_scalar_wrap_mismatch(scalar, dtype)
 
 
 LE_SCALAR_PARAMS = [
@@ -408,7 +405,7 @@ def test_less_equal_scalar_float_params(shape, dtype, param):
     _, scalar = param
     inp1 = _make_float_input(dtype, shape, -1.0, 1.0)
     ref_inp1 = utils.to_reference(inp1)
-    if _ascend_scalar_reference_cpu(scalar):
+    if _ascend_scalar_reference_cpu(scalar, dtype):
         ref_inp1 = ref_inp1.cpu()
 
     ref_out = torch.less_equal(ref_inp1, scalar)
@@ -431,15 +428,10 @@ def test_less_equal_scalar_int_params(shape, dtype, param):
     # that (see src/flag_gems/utils/scalar_utils.py).
     inp1 = _make_int_input(dtype, shape, -1.0, 1.0)
     ref_inp1 = utils.to_reference(inp1)
-    if _ascend_scalar_reference_cpu(scalar):
+    if _ascend_scalar_reference_cpu(scalar, dtype):
         ref_inp1 = ref_inp1.cpu()
 
     ref_out = torch.less_equal(ref_inp1, scalar)
     res_out = flag_gems.less_equal_scalar(inp1, scalar)
 
-    try:
-        utils.gems_assert_equal(res_out, ref_out)
-    except AssertionError:
-        if _ascend_known_scalar_wrap_mismatch(scalar, dtype):
-            pytest.xfail("known Ascend scalar wrapping mismatch; tracked separately")
-        raise
+    utils.gems_assert_equal(res_out, ref_out)
