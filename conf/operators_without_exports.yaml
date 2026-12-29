@@ -258,6 +258,8 @@
 - special_erfcx_backward
 - special_i0e_backward
 - special_i1_backward
+- special_log_ndtr_backward
+- special_ndtri_backward
 - special_xlog1py_backward
 - special_zeta_backward
 - stack_backward
