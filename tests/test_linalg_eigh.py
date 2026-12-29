@@ -119,6 +119,15 @@ def make_symmetric_matrix(shape, dtype, device, symmetric_only=True):
     When ``symmetric_only`` is False the matrix is made asymmetric so that the
     UPLO selection (which triangle is used) is actually exercised.
     """
+    if IS_KUNLUNXIN and getattr(dtype, "is_complex", False):
+        # Seed-consistent CPU complex input via utils.randn (avoids device mH / conj copy).
+        A_cpu = utils.randn(shape, dtype=dtype, device="cpu")
+        A_cpu = (A_cpu + A_cpu.mH) / 2
+        if not symmetric_only and A_cpu.shape[-1] >= 2:
+            A_cpu = A_cpu + torch.triu(
+                0.1 * torch.randn(A_cpu.shape, dtype=dtype), diagonal=1
+            )
+        return A_cpu.to(device)
     A = utils.randn(shape, dtype=dtype, device=device)
     if A.is_complex():
         A = (A + A.mH) / 2
@@ -206,16 +215,30 @@ def symmetrise(inp, UPLO):
     eigenpairs of the symmetrised matrix, so the reconstruction must be checked
     against that matrix, not the raw asymmetric input.
     """
-    idx = torch.arange(inp.shape[-1], device=inp.device)
-    if UPLO == "U":
-        tri_mask = idx[None, :] >= idx[:, None]
+    if IS_KUNLUNXIN and inp.is_complex() and inp.device.type != "cpu":
+        cpu_inp = inp.detach().cpu()
+        idx_c = torch.arange(cpu_inp.shape[-1])
+        tri_mask_c = (
+            idx_c[None, :] >= idx_c[:, None]
+            if UPLO == "U"
+            else idx_c[None, :] <= idx_c[:, None]
+        )
+        tri_c = cpu_inp * tri_mask_c
+        sym_c = tri_c + tri_c.mH
+        sym_c = sym_c.clone()
+        sym_c.diagonal(dim1=-2, dim2=-1).copy_(tri_c.diagonal(dim1=-2, dim2=-1))
+        return sym_c.to(inp.device)
     else:
-        tri_mask = idx[None, :] <= idx[:, None]
-    tri = inp * tri_mask
-    sym = tri + (tri.mH if inp.is_complex() else tri.transpose(-2, -1))
-    sym = sym.clone()
-    sym.diagonal(dim1=-2, dim2=-1).copy_(tri.diagonal(dim1=-2, dim2=-1))
-    return sym
+        idx = torch.arange(inp.shape[-1], device=inp.device)
+        if UPLO == "U":
+            tri_mask = idx[None, :] >= idx[:, None]
+        else:
+            tri_mask = idx[None, :] <= idx[:, None]
+        tri = inp * tri_mask
+        sym = tri + (tri.mH if inp.is_complex() else tri.transpose(-2, -1))
+        sym = sym.clone()
+        sym.diagonal(dim1=-2, dim2=-1).copy_(tri.diagonal(dim1=-2, dim2=-1))
+        return sym
 
 
 def check_eigh_decomposition(A, eigenvalues, eigenvectors, atol=1e-3):
@@ -336,8 +359,11 @@ def test_linalg_eigh_complex(shape, dtype):
     """Complex inputs: real embedding then the real Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
 
-    ref_inp = utils.to_reference(inp)
-    ref_out = torch.linalg.eigh(ref_inp)
+    if IS_KUNLUNXIN:
+        ref_out = torch.linalg.eigh(inp.detach().cpu())
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_out = torch.linalg.eigh(ref_inp)
 
     res_out = flag_gems.linalg_eigh(inp)
 
@@ -461,8 +487,11 @@ def test_linalg_eigh_trivial_complex(shape, dtype):
     """Complex n < 2 (0x0 / 1x1): diagonal/identity on device."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
 
-    ref_inp = utils.to_reference(inp)
-    ref_out = torch.linalg.eigh(ref_inp)
+    if IS_KUNLUNXIN:
+        ref_out = torch.linalg.eigh(inp.detach().cpu())
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_out = torch.linalg.eigh(ref_inp)
 
     res_out = flag_gems.linalg_eigh(inp)
 
@@ -485,8 +514,11 @@ def test_linalg_eigh_batch_complex(shape, dtype):
     """Batched complex n > 2: real embedding then the real Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
 
-    ref_inp = utils.to_reference(inp)
-    ref_out = torch.linalg.eigh(ref_inp)
+    if IS_KUNLUNXIN:
+        ref_out = torch.linalg.eigh(inp.detach().cpu())
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_out = torch.linalg.eigh(ref_inp)
 
     res_out = flag_gems.linalg_eigh(inp)
 
@@ -530,8 +562,11 @@ def test_linalg_eigh_uplo_upper_complex(shape, dtype):
     """UPLO="U" on the complex path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device, symmetric_only=False)
 
-    ref_inp = utils.to_reference(inp)
-    ref_out = torch.linalg.eigh(ref_inp, UPLO="U")
+    if IS_KUNLUNXIN:
+        ref_out = torch.linalg.eigh(inp.detach().cpu(), UPLO="U")
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_out = torch.linalg.eigh(ref_inp, UPLO="U")
 
     res_out = flag_gems.linalg_eigh(inp, UPLO="U")
 
@@ -582,8 +617,11 @@ def test_linalg_eigh_complex_global(shape, dtype):
     """Complex n >= 48: real embedding (2n >= 96) hits the global Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
 
-    ref_inp = utils.to_reference(inp)
-    ref_out = torch.linalg.eigh(ref_inp)
+    if IS_KUNLUNXIN:
+        ref_out = torch.linalg.eigh(inp.detach().cpu())
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_out = torch.linalg.eigh(ref_inp)
 
     res_out = flag_gems.linalg_eigh(inp)
 
@@ -629,8 +667,11 @@ def test_linalg_eigh_non_contiguous(dtype):
     view = A.transpose(-2, -1).contiguous().transpose(-2, -1)
     assert not view.is_contiguous()
 
-    ref_inp = utils.to_reference(view)
-    ref_out = torch.linalg.eigh(ref_inp)
+    if IS_KUNLUNXIN and view.is_complex():
+        ref_out = torch.linalg.eigh(view.detach().cpu())
+    else:
+        ref_inp = utils.to_reference(view)
+        ref_out = torch.linalg.eigh(ref_inp)
 
     res_out = flag_gems.linalg_eigh(view)
 
@@ -756,7 +797,10 @@ def test_underlying_linalg_eigh_no_vectors_complex_global(shape, dtype):
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
 
     ref_inp = utils.to_reference(inp)
-    ref_w, _ = torch.ops.aten._linalg_eigh.default(ref_inp, "L", False)
+    if IS_KUNLUNXIN:
+        ref_w, _ = torch.ops.aten._linalg_eigh.default(inp.detach().cpu(), "L", False)
+    else:
+        ref_w, _ = torch.ops.aten._linalg_eigh.default(ref_inp, "L", False)
 
     res_w, res_v = flag_gems._linalg_eigh(inp, "L", False)
 
@@ -1213,7 +1257,6 @@ def test_linalg_eigh_backward_complex_not_implemented():
         inp = ref_inp.detach().to(flag_gems.device).requires_grad_(True)
     else:
         inp = _make_eigh_input((4, 4), torch.complex64)
-        ref_inp = utils.to_reference(inp).requires_grad_()
         inp = inp.clone().requires_grad_()
         ref_w, ref_v = torch.linalg.eigh(ref_inp)
         torch.manual_seed(6)
