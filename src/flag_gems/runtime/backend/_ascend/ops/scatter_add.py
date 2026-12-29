@@ -65,6 +65,7 @@ from flag_gems.utils.shape_utils import (
     has_internal_overlapping,
 )
 
+from .copy import _gather_copy
 from .scatter import _needs_strided_grad_guard, _scatter_with_grad
 
 _MAXR = 8
@@ -88,7 +89,13 @@ logger = logging.getLogger(__name__)
 # copy helpers
 # --------------------------------------------------------------------------- #
 def _copy(src, dst):
-    if src.data_ptr() != dst.data_ptr():
+    if src.data_ptr() == dst.data_ptr() or not src.numel():
+        return
+    # ND pointwise copies can misread strided fp32 inputs on 910B. The
+    # owner kernel needs the exact initial values, including untouched -0.
+    if not src.is_contiguous() and dst.is_contiguous() and src.dtype == dst.dtype:
+        _gather_copy(dst, src)
+    else:
         copy_to(dst, src)
 
 
