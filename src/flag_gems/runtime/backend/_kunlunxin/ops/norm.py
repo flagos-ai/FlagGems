@@ -1,3 +1,5 @@
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -6,6 +8,8 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 from .vector_norm import vector_norm
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Flat L2-norm (norm p == 2 / p == None, dim == None) fast path.
@@ -156,6 +160,7 @@ def _norm_scalar_l2(x):
 
 
 def norm(x, p=2, dim=None, keepdim=False):
+    logger.debug("GEMS_KUNLUNXIN NORM")
     return vector_norm(x, ord=2 if p is None else p, dim=dim, keepdim=keepdim)
 
 

@@ -21,7 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
+from flag_gems import runtime  # noqa: F401
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.limits import get_dtype_min
@@ -457,6 +457,7 @@ def scan_part_max_abc_loop_key_kernel(
     num_c = tl.num_programs(1)
 
     t_idx = tl.arange(0, BLOCK)
+    last_mask = t_idx == (BLOCK - 1)
     min_value = get_dtype_min(inp.type.element_ty)
 
     # Grid-stride over the (A, C) planes: GCU caps grid.x at 65535 and grid.y
@@ -493,7 +494,13 @@ def scan_part_max_abc_loop_key_kernel(
 
                 r = tl.associative_scan(key, 0, _max_i64_key)
                 r = tl.maximum(r, carry)
-                carry = tl.max(r, axis=0)
+                # A max-scan is non-decreasing, so the chunk maximum is the last
+                # lane. Extract it with two int32 reductions: an int64 cross-lane
+                # reduction at num_warps=1 emits a tops_redmax_*_si64 ICALL that
+                # ld.lld cannot relocate.
+                hi = tl.sum(tl.where(last_mask, (r >> 32).to(tl.int32), 0), axis=0)
+                lo = tl.sum(tl.where(last_mask, r.to(tl.int32), 0), axis=0)
+                carry = (hi.to(tl.int64) << 32) | (lo.to(tl.int64) & 0xFFFFFFFF)
 
                 rk = (r >> 32).to(tl.int32)
                 rb = (r & 0xFFFFFFFF).to(tl.int32)
@@ -553,7 +560,7 @@ def cummax(
     *,
     out: Union[Tensor, Tuple[Tensor, ...], List[Tensor], None] = None,
 ) -> torch.return_types.cummax:
-    logger.debug("GEMS_ENFLAME CUMMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMMAX")
     assert dim >= -input.ndim and dim < input.ndim, "Invalid dim"
     shape = input.shape
     dim = dim % input.ndim
@@ -623,26 +630,3 @@ def _gcu_int64_indices():
         return int(val) != 0
     except ValueError:
         return False
-
-
-def _install_native_cummax_guard():
-    global _CUMMAX_GUARD_LIBRARY
-    if not _gcu_int64_indices():
-        return
-    if getattr(torch, _CUMMAX_GUARD_FLAG, False):
-        return
-    library = torch.library.Library("aten", "IMPL")
-    try:
-        library.impl("cummax", cummax, runtime.device.dispatch_key)
-    except RuntimeError as error:
-        logger.warning(
-            "cummax %s-key registration skipped: %s",
-            runtime.device.dispatch_key,
-            error,
-        )
-        return
-    _CUMMAX_GUARD_LIBRARY = library
-    setattr(torch, _CUMMAX_GUARD_FLAG, True)
-
-
-_install_native_cummax_guard()

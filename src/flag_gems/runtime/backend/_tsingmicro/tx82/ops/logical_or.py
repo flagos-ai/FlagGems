@@ -29,11 +29,11 @@ def logical_or_func(x, y):
 
 
 def logical_or(A, B):
-    logger.debug("GEMS_TSINGMICRO LOGICAL_OR")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOGICAL_OR")
     return logical_or_func(A, B)
 
 
 def logical_or_(A, B):
-    logger.debug("GEMS_TSINGMICRO LOGICAL_OR_")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOGICAL_OR_")
     logical_or_func(A, B, out0=A)
     return A

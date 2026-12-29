@@ -16,12 +16,55 @@
 import logging
 import math
 
+import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.ops.sinc import pointwise_autograd as _pointwise_autograd
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
+
+cos = tl_extra_shim.cos
+sin = tl_extra_shim.sin
+
+# The fast-path kernel indexes with int32 offsets; larger tensors (or any
+# non-contiguous / non-float16/32/bfloat16 input) fall back to the generic
+# pointwise path below, which handles arbitrary strides and dtypes.
+_SINC_FAST_PATH_MAX_NUMEL = 2**31 - 1
+
+
+@triton.jit
+def sinc_contiguous_kernel(x_ptr, y_ptr, numel, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    x = tl.load(x_ptr + offs, mask=mask)
+    xf = x.to(tl.float32)
+    px = math.pi * xf
+    y = tl.where(xf == 0.0, 1.0, tl.sin(px) / px)
+    tl.store(y_ptr + offs, y.to(y_ptr.type.element_ty), mask=mask)
+
+
+def _sinc_fast_path_block(numel):
+    # Device-swept sweet spots (GCU400, nw=2): 256 for launch-bound small
+    # tensors, then 4096 / 32768 / 65536 as the sin pipeline saturates.
+    if numel < 8192:
+        return 256
+    if numel < 1024 * 1024:
+        return 4096
+    if numel < 16 * 1024 * 1024:
+        return 32768
+    return 65536
+
+
+def _sinc_fast_path_allowed(A):
+    return (
+        A.is_contiguous()
+        and A.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and 0 < A.numel() <= _SINC_FAST_PATH_MAX_NUMEL
+    )
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
@@ -31,12 +74,218 @@ def sinc_func(x):
     return tl.where(x == 0.0, 1.0, tl.sin(px) / px)
 
 
+def _sinc_forward_impl(A):
+    if _sinc_fast_path_allowed(A):
+        out = torch.empty_like(A)
+        numel = A.numel()
+        block = _sinc_fast_path_block(numel)
+        grid = (triton.cdiv(numel, block),)
+        with torch_device_fn.device(A.device):
+            sinc_contiguous_kernel[grid](A, out, numel, BLOCK=block, num_warps=2)
+        return out
+    return sinc_func(A)
+
+
 def sinc(A):
     logger.debug("GEMS_ENFLAME_GCU400 SINC")
-    return sinc_func(A)
+
+    return _pointwise_autograd(A, _sinc_forward_impl)
 
 
 def sinc_(A):
     logger.debug("GEMS_ENFLAME_GCU400 SINC_")
+    if _sinc_fast_path_allowed(A):
+        numel = A.numel()
+        block = _sinc_fast_path_block(numel)
+        grid = (triton.cdiv(numel, block),)
+        with torch_device_fn.device(A.device):
+            sinc_contiguous_kernel[grid](A, A, numel, BLOCK=block, num_warps=2)
+        return A
     sinc_func(A, out0=A)
     return A
+
+
+@triton.jit
+def _sinc_round(v):
+    # GCU contracts fp32 products into following add/sub; the select keeps the rounding.
+    if v.dtype == tl.float32:
+        pos = v >= 0.0
+        mag = tl.where(pos, v, -v)
+        return tl.where(pos, mag, -mag)
+    return v
+
+
+@triton.jit
+def _sinc_mul(a, b):
+    return _sinc_round(tl_extra_shim.mul_rn(a, b))
+
+
+@triton.jit
+def _sinc_sub(a, b):
+    return _sinc_round(tl_extra_shim.sub_rn(a, b))
+
+
+@triton.jit
+def _sinc_add(a, b):
+    return _sinc_round(tl_extra_shim.add_rn(a, b))
+
+
+@triton.jit
+def _sinc_div(a, b):
+    return _sinc_round(tl_extra_shim.div_rn(a, b))
+
+
+@triton.jit
+def _sinc_value(grad_output, self, MIXED: tl.constexpr = False):
+    DTYPE: tl.constexpr = self.dtype
+    XTYPE: tl.constexpr = tl.float64 if DTYPE == tl.float64 else tl.float32
+    pi = tl.full((), 3.141592653589793, XTYPE)
+    x = self.to(XTYPE)
+    self_pi = _sinc_mul(x, pi).to(DTYPE)
+    squared = _sinc_mul(x, x).to(DTYPE)
+    denominator = _sinc_mul(squared.to(XTYPE), pi).to(DTYPE)
+    cosine = cos(self_pi.to(XTYPE)).to(DTYPE)
+    sine = sin(self_pi.to(XTYPE)).to(DTYPE)
+    product = _sinc_mul(self_pi.to(XTYPE), cosine.to(XTYPE)).to(DTYPE)
+    numerator = _sinc_sub(product.to(XTYPE), sine.to(XTYPE)).to(DTYPE)
+    quotient = _sinc_div(numerator.to(XTYPE), denominator.to(XTYPE)).to(DTYPE)
+    result = _sinc_mul(grad_output.to(XTYPE), quotient.to(XTYPE))
+    if DTYPE == tl.float16:
+        wide_pi = tl.full((), 3.141592653589793, tl.float32)
+        px = _sinc_mul(x, wide_pi)
+        wide_num = _sinc_sub(_sinc_mul(px, cos(px)), sin(px))
+        wide_den = _sinc_mul(_sinc_mul(x, x), wide_pi)
+        wide = _sinc_div(wide_num, wide_den)
+        result = tl.where(
+            tl.abs(x) >= 144.0, _sinc_mul(grad_output.to(XTYPE), wide), result
+        )
+    if MIXED:
+        return tl.where(denominator == 0, float("nan"), result)
+    return tl.where(denominator == 0, 0, result)
+
+
+@triton.jit
+def _second(g, x, h, D: tl.constexpr):
+    T: tl.constexpr = tl.float64 if D == tl.float64 else tl.float32
+    pi = tl.full((), 3.141592653589793, T)
+    a = x.to(T)
+    px = _sinc_mul(a, pi).to(D).to(T)
+    den = _sinc_mul(_sinc_mul(a, a).to(D).to(T), pi).to(D).to(T)
+    c = cos(px).to(D).to(T)
+    s = sin(px).to(D).to(T)
+    num = _sinc_sub(_sinc_mul(px, c).to(D).to(T), s).to(D).to(T)
+    up = _sinc_mul(tl.where(den == 0, 0.0, h.to(T)), g.to(T)).to(D).to(T)
+    dn = _sinc_div(up, den).to(D).to(T)
+    dd = (
+        _sinc_mul(-up, _sinc_div(_sinc_div(num, den).to(D).to(T), den).to(D).to(T))
+        .to(D)
+        .to(T)
+    )
+    dc = _sinc_mul(dn, c).to(D).to(T)
+    ds = _sinc_mul(_sinc_mul(dn, px).to(D).to(T), s).to(D).to(T)
+    dpx = _sinc_sub(_sinc_sub(dc, ds).to(D).to(T), dc).to(D).to(T)
+    dx = _sinc_mul(_sinc_mul(dd, pi).to(D).to(T), a).to(D).to(T)
+    return _sinc_add(_sinc_add(dx, dx).to(D).to(T), _sinc_mul(dpx, pi).to(D).to(T))
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _sinc_backward_kernel(grad_output, self):
+    return _sinc_value(grad_output, self)
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
+@triton.jit
+def _sinc_double_backward(g, x, h):
+    result = _second(g, x, h, x.dtype)
+    if x.dtype == tl.float16:
+        result = tl.where(
+            tl.abs(x.to(tl.float32)) >= 144.0, _second(g, x, h, tl.float32), result
+        )
+    return result
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _sinc_mixed_backward(h, x):
+    return _sinc_value(h, x, True)
+
+
+@triton.jit
+def _pointwise_flat(
+    G,
+    X,
+    O,
+    N: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    num_blocks = (N + B - 1) // B
+    for block_id in tl.range(pid, num_blocks, num_progs):
+        i = block_id * B + tl.arange(0, B)
+        live = i < N
+        g = tl.load(G + i, live, other=0).to(O.dtype.element_ty)
+        x = tl.load(X + i, live, other=0)
+        value = _sinc_value(g, x)
+        tl.store(O + i, value, live)
+
+
+def _run(kernel, grad, saved, out=None):
+    if grad.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise RuntimeError("backward requires a real floating gradient")
+    if saved.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ):
+        raise RuntimeError("backward requires a real floating saved tensor")
+    if grad.device != saved.device:
+        raise RuntimeError("gradient and saved tensor must be on the same device")
+    if torch_device_fn.current_device() != saved.device.index:
+        with torch_device_fn.device(saved.device):
+            return _run(kernel, grad, saved, out=out)
+    if (
+        grad.shape == saved.shape
+        and grad.is_contiguous()
+        and saved.is_contiguous()
+        and (out is None or out.is_contiguous())
+    ):
+        target = (
+            out
+            if out is not None
+            else torch.empty_like(
+                saved, dtype=torch.promote_types(grad.dtype, saved.dtype)
+            )
+        )
+        n = target.numel()
+        if n:
+            block = 1024
+            grid = (min(triton.cdiv(n, block), 65535),)
+            _pointwise_flat[grid](
+                grad,
+                saved,
+                target,
+                n,
+                block,
+                enable_fp_fusion=False,
+            )
+        return target
+    if out is None:
+        return kernel(grad, saved)
+    return kernel(grad, saved, out0=out)
+
+
+def sinc_backward(grad_output, self):
+    logger.debug("GEMS_ENFLAME_GCU400 SINC_BACKWARD")
+    return _run(_sinc_backward_kernel, grad_output, self)
+
+
+import importlib as _importlib  # noqa: E402
+
+# Rebind the generic autograd wrapper's lookup names to the gcu400 implementations.
+_generic_sinc_module = _importlib.import_module("flag_gems.ops.sinc")
+_generic_sinc_module.sinc_backward = sinc_backward
+_generic_sinc_module._sinc_double_backward = _sinc_double_backward
+_generic_sinc_module._sinc_mixed_backward = _sinc_mixed_backward

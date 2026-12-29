@@ -191,6 +191,10 @@ def test_cudnn_convolution_add_relu_reference():
         pytest.skip("aten::cudnn_convolution_add_relu has no CPU kernel")
     if flag_gems.vendor_name == "mthreads":
         pytest.skip("The native fused operator requires cuDNN")
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "aten::cudnn_convolution_add_relu is not implemented on Kunlunxin XPU"
+        )
     dtype = torch.float32
     for case in _BASE_CASES_2D + _BASE_CASES_3D:
         groups, stride, padding, dilation = case[2], case[3], case[4], case[5]
