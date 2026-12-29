@@ -47,7 +47,10 @@ def negative(x):
     # The kernel walks one row, and view(-1) below needs one: a tensor of other
     # strides, an upstream gradient of the backward included, is read through a
     # contiguous copy, as the copies of the other backends read it.
-    x = x.contiguous()
+    if not x.is_contiguous():
+        from flag_gems.ops.contiguous import contiguous
+
+        x = contiguous(x)
     out = torch.empty_like(x)
     numel = x.numel()
     if numel == 0:
