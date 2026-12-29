@@ -22,7 +22,7 @@ inputs are the dtype-preserving identity, so they ride the same copy body.
 
 import logging
 
-from ._foreach_unary_fused import OP_ABS, _run, _Spec
+from ._foreach_unary_fused import _should_use_generic, OP_ABS, _run, _Spec
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,10 @@ _SPEC = _Spec(
 
 def foreach_abs(self):
     logger.debug("GEMS_ASCEND FOREACH_ABS")
+    if _should_use_generic(self):
+        from flag_gems.ops._foreach_unary import apply_unary
+
+        return apply_unary("abs", self, inplace=False)
     return _run(_SPEC, self, inplace=False)
 
 
