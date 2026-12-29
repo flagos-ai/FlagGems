@@ -19,6 +19,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.testing import assert_close
 
 mm = importlib.import_module(flag_gems.mm.__module__)
 pytestmark = pytest.mark.skipif(
@@ -26,6 +27,41 @@ pytestmark = pytest.mark.skipif(
     or not getattr(mm, "HAS_PPU_TLE", False),
     reason="requires the T-Head MM implementation",
 )
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        pytest.param("mm", marks=pytest.mark.mm),
+        pytest.param("addmm", marks=pytest.mark.addmm),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "m,n,k,nt", [(1, 4096, 128, False), (2, 64, 4096, False), (2, 64, 4096, True)]
+)
+def test_fixed_row_gemm_handles_tiny_m(monkeypatch, op, dtype, m, n, k, nt):
+    implementation = importlib.import_module(getattr(flag_gems, op).__module__)
+
+    def reject_fallback(*args, **kwargs):
+        pytest.fail("The fixed BM16 kernel should handle this shape without fallback")
+
+    monkeypatch.setattr(implementation, f"_generic_{op}", reject_fallback)
+    monkeypatch.setattr(mm, "_run_ppu_mm", reject_fallback)
+    a = torch.randn((m, k), dtype=dtype, device=flag_gems.device)
+    if nt:
+        b = torch.randn((n, k), dtype=dtype, device=flag_gems.device).t()
+    else:
+        b = torch.randn((k, n), dtype=dtype, device=flag_gems.device)
+    lhs, rhs = a.cpu().double(), b.cpu().double()
+    if op == "mm":
+        expected = lhs @ rhs
+        actual = flag_gems.mm(a, b)
+    else:
+        bias = torch.randn((n,), dtype=dtype, device=flag_gems.device)
+        expected = torch.addmm(bias.cpu().double(), lhs, rhs, alpha=0.75, beta=-0.5)
+        actual = flag_gems.addmm(bias, a, b, alpha=0.75, beta=-0.5)
+    assert_close(actual.cpu(), expected, dtype, reduce_dim=k)
 
 
 @pytest.mark.parametrize(

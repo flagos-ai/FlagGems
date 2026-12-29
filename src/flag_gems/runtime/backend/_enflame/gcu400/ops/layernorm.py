@@ -23,6 +23,8 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import dense_norm_operand
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -559,6 +561,18 @@ _LNB_TILE_MAX = 16384
 _LNB_ROW_CAP = 32
 _LNB_DX_ROW_CAP = 512
 _LNB_DW_ROW_CAP = 512
+_LNB_FUSED_MAX_COLS = 8192
+_LNB_FUSED_TILE_MAX_LANES = 8192
+_LNB_FUSED_TARGET_CTAS = 32
+_LNB_FUSED_WIDE_TARGET_CTAS = 48
+_LNB_FUSED_WIDE_COLS = 2048
+_LNB_FUSED_DIRECT_ROWS = 32
+_LNB_FUSED_MIN_TILE_LANES = 256
+_LNB_SKIP_WHERE_MAX_COLS = 512
+_LNB_REDUCE_BLOCK_ROWS = 32
+_LNB_REDUCE_BLOCK_COLS = 128
+_LNB_REDUCE_WARPS = 1
+_LNB_FUSED_NUM_WARPS = 1
 
 
 def _lnb_narrow_col(row_width):
@@ -594,6 +608,32 @@ def _lnb_dw_tile(num_rows, elem_size, row_width):
     if num_rows >= _LNB_DW_LARGE_M_ROWS:
         return _LNB_DW_TILE_LARGE_M
     return _LNB_DW_TILE_DEFAULT
+
+
+def _lnb_fused_plan(num_rows, row_width):
+    """Pick (block_rows, programs, direct) for the fused dx/affine kernel."""
+    block = triton.next_power_of_2(row_width)
+    max_rows = max(1, _LNB_FUSED_TILE_MAX_LANES // max(block, 1))
+    if num_rows <= _LNB_FUSED_DIRECT_ROWS:
+        direct_rows = triton.next_power_of_2(max(num_rows, 1))
+        if direct_rows <= max_rows:
+            return direct_rows, 1, True
+    target = (
+        _LNB_FUSED_WIDE_TARGET_CTAS
+        if block >= _LNB_FUSED_WIDE_COLS
+        else _LNB_FUSED_TARGET_CTAS
+    )
+    min_rows = triton.cdiv(_LNB_FUSED_MIN_TILE_LANES, max(block, 1))
+    if num_rows <= target:
+        block_rows = max(1, min(max_rows, min_rows))
+    else:
+        rows = max(1, num_rows // target)
+        rows = 1 << max(0, rows.bit_length() - 1)
+        block_rows = max(1, min(max_rows, rows))
+        block_rows = max(block_rows, min_rows)
+        block_rows = min(block_rows, max_rows)
+    num_blocks = triton.cdiv(num_rows, block_rows)
+    return block_rows, min(num_blocks, target), num_blocks <= 1
 
 
 def _lnb_aabs_store():
@@ -644,59 +684,113 @@ def layer_norm_backward_kernel(
     Mean,
     Rstd,
     dX,
+    dW,
+    dB,
     M,
     N,
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
+    FUSED: tl.constexpr,
+    DO_DX: tl.constexpr,
+    DO_DW: tl.constexpr,
+    DO_DB: tl.constexpr,
+    DIRECT_AFFINE: tl.constexpr,
+    SKIP_WHERE: tl.constexpr,
 ):
-    pid = tl.program_id(0) * BLOCK_ROW_SIZE + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-    row_mask = pid < M
-    dY += pid * N
-    X += pid * N
-    dX += pid * N
-    Mean += pid
-    Rstd += pid
-
-    mean = tl.load(Mean, mask=row_mask).to(tl.float32)
-    rstd = tl.load(Rstd, mask=row_mask).to(tl.float32)
-
-    dx_part2 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    dx_part3 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-
-    for off in range(0, N, BLOCK_COL_SIZE):
-        cols = off + tl.arange(0, BLOCK_COL_SIZE)
-        col_mask = cols[None, :] < N
-        mask = row_mask & col_mask
-        dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
-        x = tl.load(X + cols[None, :], mask).to(tl.float32)
-        x = tl.where(mask, x - mean, 0.0)
-        x_hat = x * rstd
+    if FUSED:
+        prog = tl.program_id(0)
+        nprog = tl.num_programs(0)
+        num_blocks = tl.cdiv(M, BLOCK_ROW_SIZE)
+        cols = tl.arange(0, BLOCK_COL_SIZE)
+        col_mask = cols < N
         if W is None:
-            w = 1
+            w = 1.0
         else:
-            w = tl.load(W + cols, mask=cols < N).to(tl.float32)
-        dx_hat = dy * w
-        dx_part2 += dx_hat
-        dx_part3 += dx_hat * x_hat
+            w = tl.load(W + cols, mask=col_mask, other=0.0).to(tl.float32)
+        acc_dw = tl.zeros([BLOCK_COL_SIZE], dtype=tl.float32)
+        acc_db = tl.zeros([BLOCK_COL_SIZE], dtype=tl.float32)
+        for blk in range(prog, num_blocks, nprog):
+            rows = blk * BLOCK_ROW_SIZE + tl.arange(0, BLOCK_ROW_SIZE)
+            row_mask = rows < M
+            mask = row_mask[:, None] & col_mask[None, :]
+            offs = rows[:, None] * N + cols[None, :]
+            dy = tl.load(dY + offs, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
+            mean = tl.load(Mean + rows, mask=row_mask, other=0.0).to(tl.float32)
+            rstd = tl.load(Rstd + rows, mask=row_mask, other=0.0).to(tl.float32)
+            if SKIP_WHERE:
+                x_hat = (x - mean[:, None]) * rstd[:, None]
+            else:
+                x_hat = tl.where(mask, x - mean[:, None], 0.0) * rstd[:, None]
+            if DO_DX:
+                dx_hat = dy * w
+                s2 = tl.sum(dx_hat, axis=1)[:, None]
+                s3 = tl.sum(dx_hat * x_hat, axis=1)[:, None]
+                dx = rstd[:, None] * (dx_hat - (s2 + x_hat * s3) / N)
+                tl.store(dX + offs, dx, mask=mask)
+            if DO_DW:
+                acc_dw += tl.sum(dy * x_hat, axis=0)
+            if DO_DB:
+                acc_db += tl.sum(dy, axis=0)
+        if DO_DW:
+            if DIRECT_AFFINE:
+                tl.store(dW + cols, acc_dw, mask=col_mask)
+            else:
+                tl.store(dW + prog * N + cols, acc_dw, mask=col_mask)
+        if DO_DB:
+            if DIRECT_AFFINE:
+                tl.store(dB + cols, acc_db, mask=col_mask)
+            else:
+                tl.store(dB + prog * N + cols, acc_db, mask=col_mask)
+    else:
+        pid = tl.program_id(0) * BLOCK_ROW_SIZE + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
+        row_mask = pid < M
+        dY += pid * N
+        X += pid * N
+        dX += pid * N
+        Mean += pid
+        Rstd += pid
 
-    dx_2 = tl.sum(dx_part2, axis=1)[:, None]
-    dx_3 = tl.sum(dx_part3, axis=1)[:, None]
+        mean = tl.load(Mean, mask=row_mask).to(tl.float32)
+        rstd = tl.load(Rstd, mask=row_mask).to(tl.float32)
 
-    for off in range(0, N, BLOCK_COL_SIZE):
-        cols = off + tl.arange(0, BLOCK_COL_SIZE)
-        col_mask = cols[None, :] < N
-        mask = row_mask & col_mask
-        dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
-        x = tl.load(X + cols[None, :], mask).to(tl.float32)
-        if W is None:
-            w = 1
-        else:
-            w = tl.load(W + cols, mask=cols < N).to(tl.float32)
-        x = tl.where(mask, x - mean, 0.0)
-        x_hat = x * rstd
-        dx_hat = dy * w
-        dx = rstd * (dx_hat - (dx_2 + x_hat * dx_3) / N)
-        tl.store(dX + cols, dx, mask=mask)
+        dx_part2 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+        dx_part3 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+
+        for off in range(0, N, BLOCK_COL_SIZE):
+            cols = off + tl.arange(0, BLOCK_COL_SIZE)
+            col_mask = cols[None, :] < N
+            mask = row_mask & col_mask
+            dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
+            x = tl.load(X + cols[None, :], mask).to(tl.float32)
+            x = tl.where(mask, x - mean, 0.0)
+            x_hat = x * rstd
+            if W is None:
+                w = 1
+            else:
+                w = tl.load(W + cols, mask=cols < N).to(tl.float32)
+            dx_hat = dy * w
+            dx_part2 += dx_hat
+            dx_part3 += dx_hat * x_hat
+
+        dx_2 = tl.sum(dx_part2, axis=1)[:, None]
+        dx_3 = tl.sum(dx_part3, axis=1)[:, None]
+
+        for off in range(0, N, BLOCK_COL_SIZE):
+            cols = off + tl.arange(0, BLOCK_COL_SIZE)
+            col_mask = cols[None, :] < N
+            mask = row_mask & col_mask
+            dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
+            x = tl.load(X + cols[None, :], mask).to(tl.float32)
+            if W is None:
+                w = 1
+            else:
+                w = tl.load(W + cols, mask=cols < N).to(tl.float32)
+            x = tl.where(mask, x - mean, 0.0)
+            x_hat = x * rstd
+            dx_hat = dy * w
+            dx = rstd * (dx_hat - (dx_2 + x_hat * dx_3) / N)
+            tl.store(dX + cols, dx, mask=mask)
 
 
 @libentry()
@@ -712,41 +806,62 @@ def weight_bias_backward_kernel(
     N,
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
+    FROM_PARTIAL: tl.constexpr,
+    HAS_DW: tl.constexpr,
+    HAS_DB: tl.constexpr,
 ):
-    pid = ext.program_id(0) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
-    col_mask = pid < N
-    dY += pid[None, :]
-    X += pid[None, :]
-    accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    for off in range(0, M, BLOCK_ROW_SIZE):
-        rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-        row_mask = rows < M
-        mask = row_mask & col_mask[None, :]
-        dy = tl.load(dY + rows * N, mask).to(tl.float32)
-        x = tl.load(X + rows * N, mask).to(tl.float32)
-        mean = tl.load(Mean + rows, mask=rows < M).to(tl.float32)
-        rstd = tl.load(Rstd + rows, mask=rows < M).to(tl.float32)
-        x = tl.where(mask, x - mean, 0.0)
-        accW += dy * x * rstd
-        accB += dy
-    if dW:
-        dw = tl.sum(accW, axis=0)
-        tl.store(dW + pid, dw, mask=col_mask)
-    if dB:
-        db = tl.sum(accB, axis=0)
-        tl.store(dB + pid, db, mask=col_mask)
+    if FROM_PARTIAL:
+        pid = tl.program_id(0) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
+        col_mask = pid < N
+        accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+        accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+        for off in range(0, M, BLOCK_ROW_SIZE):
+            rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
+            mask = (rows < M) & col_mask[None, :]
+            if HAS_DW:
+                accW += tl.load(dY + rows * N + pid[None, :], mask=mask, other=0.0)
+            if HAS_DB:
+                accB += tl.load(X + rows * N + pid[None, :], mask=mask, other=0.0)
+        if HAS_DW:
+            tl.store(dW + pid, tl.sum(accW, axis=0), mask=col_mask)
+        if HAS_DB:
+            tl.store(dB + pid, tl.sum(accB, axis=0), mask=col_mask)
+    else:
+        pid = ext.program_id(0) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
+        col_mask = pid < N
+        dY += pid[None, :]
+        X += pid[None, :]
+        accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+        accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
+        for off in range(0, M, BLOCK_ROW_SIZE):
+            rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
+            row_mask = rows < M
+            mask = row_mask & col_mask[None, :]
+            dy = tl.load(dY + rows * N, mask).to(tl.float32)
+            x = tl.load(X + rows * N, mask).to(tl.float32)
+            mean = tl.load(Mean + rows, mask=rows < M).to(tl.float32)
+            rstd = tl.load(Rstd + rows, mask=rows < M).to(tl.float32)
+            x = tl.where(mask, x - mean, 0.0)
+            accW += dy * x * rstd
+            accB += dy
+        if HAS_DW:
+            dw = tl.sum(accW, axis=0)
+            tl.store(dW + pid, dw, mask=col_mask)
+        if HAS_DB:
+            db = tl.sum(accB, axis=0)
+            tl.store(dB + pid, db, mask=col_mask)
 
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_ENFLAME_GCU400 LAYERNORM_FORWARD")
 
+    normalized_shape = tuple(normalized_shape)
     N = math.prod(normalized_shape)
-    M = input.numel() // N
+    M = math.prod(input.shape[: input.dim() - len(normalized_shape)])
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = dense_norm_operand(input)
+    weight = None if weight is None else dense_norm_operand(weight)
+    bias = None if bias is None else dense_norm_operand(bias)
     y = torch.empty_like(input)
 
     # NOTE: when the input is half-precision(either float16 or bfloat16)
@@ -757,6 +872,12 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     stats = torch.empty(2 * M, dtype=input.dtype, device=input.device)
     mean = stats[:M]
     rstd = stats[M:]
+
+    if M == 0 or N == 0:
+        if N == 0:
+            fill_scalar_(mean, 0)
+            fill_scalar_(rstd, float("nan"))
+        return y, mean, rstd
 
     with torch_device_fn.device(input.device):
         if N <= 128:
@@ -916,49 +1037,133 @@ def layer_norm_backward(
         output_mask = (True, weight is not None, bias is not None)
 
     N = math.prod(normalized_shape)
-    if N == 0:
+    if input.numel() == 0:
         if (output_mask[1] and weight is None) or (output_mask[2] and bias is None):
             raise RuntimeError("tensor does not have a device")
-        return (
-            (
-                torch.empty_like(input, memory_format=torch.contiguous_format)
-                if output_mask[0]
-                else None
-            ),
-            (
-                torch.empty_like(weight, memory_format=torch.contiguous_format)
-                if output_mask[1]
-                else None
-            ),
-            (
-                torch.empty_like(bias, memory_format=torch.contiguous_format)
-                if output_mask[2]
-                else None
-            ),
+        in_grad = (
+            torch.empty_like(input, memory_format=torch.contiguous_format)
+            if output_mask[0]
+            else None
         )
+        weight_grad = (
+            torch.empty_like(weight, memory_format=torch.contiguous_format)
+            if output_mask[1]
+            else None
+        )
+        bias_grad = (
+            torch.empty_like(bias, memory_format=torch.contiguous_format)
+            if output_mask[2]
+            else None
+        )
+        if N > 0:
+            if weight_grad is not None:
+                fill_scalar_(weight_grad, 0)
+            if bias_grad is not None:
+                fill_scalar_(bias_grad, 0)
+        return in_grad, weight_grad, bias_grad
 
     tensors = (grad_out, input, mean, rstd, weight, bias)
-    if not all(t is None or t.is_contiguous() for t in tensors) and not any(
-        t is not None and t.is_neg() for t in tensors
-    ):
+    if not all(t is None or t.is_contiguous() for t in tensors):
         from flag_gems.ops.layernorm import layer_norm_backward as _generic_backward
 
         return _generic_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    grad_out = dense_norm_operand(grad_out)
+    input = dense_norm_operand(input)
+    mean = dense_norm_operand(mean)
+    rstd = dense_norm_operand(rstd)
+    weight = None if weight is None else dense_norm_operand(weight)
+    bias = None if bias is None else dense_norm_operand(bias)
 
     # Rows are flattened over every leading axis, not just dim 0: for a
     # multi-axis normalized_shape (e.g. (16,) over (64, 16, 64, 16)) using
     # input.shape[0] as M shrinks M and inflates N, so the kernels then index
     # the [N]-element weight/bias out of bounds and write NaN.
     M = input.numel() // N
+
+    if (
+        M > 0
+        and N <= _LNB_FUSED_MAX_COLS
+        and input.dtype
+        in (
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+        )
+    ):
+        do_dx = bool(output_mask[0])
+        do_dw = bool(output_mask[1] and weight is not None)
+        do_db = bool(output_mask[2] and bias is not None)
+        if not (do_dx or do_dw or do_db):
+            return None, None, None
+        in_grad = torch.empty_like(input) if do_dx else None
+        weight_grad = torch.empty_like(weight) if do_dw else None
+        bias_grad = torch.empty_like(bias) if do_db else None
+        block_rows, programs, direct = _lnb_fused_plan(M, N)
+        block_cols = triton.next_power_of_2(N)
+        if direct:
+            dw_ptr = weight_grad if do_dw else input
+            db_ptr = bias_grad if do_db else input
+            partial_w = partial_b = None
+        elif do_dw or do_db:
+            partial_w = torch.empty(
+                (programs, N), dtype=torch.float32, device=input.device
+            )
+            partial_b = torch.empty(
+                (programs, N), dtype=torch.float32, device=input.device
+            )
+            dw_ptr = partial_w
+            db_ptr = partial_b
+        else:
+            partial_w = partial_b = None
+            dw_ptr = db_ptr = input
+        with torch_device_fn.device(input.device):
+            _lnb_launch_pinned(
+                lambda: layer_norm_backward_kernel[(programs, 1, 1)](
+                    grad_out,
+                    input,
+                    weight,
+                    mean,
+                    rstd,
+                    in_grad if do_dx else input,
+                    dw_ptr,
+                    db_ptr,
+                    M,
+                    N,
+                    BLOCK_ROW_SIZE=block_rows,
+                    BLOCK_COL_SIZE=block_cols,
+                    FUSED=True,
+                    DO_DX=do_dx,
+                    DO_DW=do_dw,
+                    DO_DB=do_db,
+                    DIRECT_AFFINE=direct,
+                    SKIP_WHERE=block_cols <= _LNB_SKIP_WHERE_MAX_COLS,
+                    num_warps=_LNB_FUSED_NUM_WARPS,
+                )
+            )
+            if not direct and (do_dw or do_db):
+                red_grid = (triton.cdiv(N, _LNB_REDUCE_BLOCK_COLS), 1, 1)
+                _lnb_launch_pinned(
+                    lambda: weight_bias_backward_kernel[red_grid](
+                        partial_w,
+                        partial_b,
+                        mean,
+                        rstd,
+                        weight_grad,
+                        bias_grad,
+                        programs,
+                        N,
+                        BLOCK_ROW_SIZE=_LNB_REDUCE_BLOCK_ROWS,
+                        BLOCK_COL_SIZE=_LNB_REDUCE_BLOCK_COLS,
+                        FROM_PARTIAL=True,
+                        HAS_DW=do_dw,
+                        HAS_DB=do_db,
+                        num_warps=_LNB_REDUCE_WARPS,
+                    )
+                )
+        return in_grad, weight_grad, bias_grad
 
     if output_mask[0]:
         in_grad = torch.empty_like(input)
@@ -973,10 +1178,18 @@ def layer_norm_backward(
                     mean,
                     rstd,
                     in_grad,
+                    input,
+                    input,
                     M,
                     N,
                     BLOCK_ROW_SIZE=block_rows,
                     BLOCK_COL_SIZE=block_cols,
+                    FUSED=False,
+                    DO_DX=True,
+                    DO_DW=False,
+                    DO_DB=False,
+                    DIRECT_AFFINE=False,
+                    SKIP_WHERE=False,
                 )
             )
     else:
@@ -1005,6 +1218,9 @@ def layer_norm_backward(
                 N,
                 BLOCK_ROW_SIZE=block_rows,
                 BLOCK_COL_SIZE=block_cols,
+                FROM_PARTIAL=False,
+                HAS_DW=weight_grad is not None,
+                HAS_DB=bias_grad is not None,
             )
         )
     weight_grad = weight_grad if output_mask[1] else None

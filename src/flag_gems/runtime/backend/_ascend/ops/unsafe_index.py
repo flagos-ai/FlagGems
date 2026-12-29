@@ -48,6 +48,7 @@ from flag_gems.ops.unsafe_index import (
     _check_indices,
     _eliminate_scalar_indices,
     _unsafe_index_func,
+    unsafe_index_backward,
 )
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -404,9 +405,51 @@ def _launch_rows(inp, kidx, out, idx_dims, outer_dim, bcast_pos, R, S, index_ran
     return True
 
 
+class UnsafeIndexAutograd(torch.autograd.Function):
+    """Autograd node for the Ascend forward; VJP is the shared gather-reduce."""
+
+    @staticmethod
+    def forward(ctx, inp, indices):
+        ctx.indexed_axes = tuple(index is not None for index in indices)
+        ctx.input_spec = (tuple(inp.shape), inp.dtype, inp.device)
+        ctx.save_for_backward(*(index for index in indices if index is not None))
+        return _unsafe_index_forward_impl(inp, indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        shape, dtype, device = ctx.input_spec
+        # Shape/dtype/device are all the backward needs from ``self``; a
+        # zero-strided placeholder avoids holding the input alive.
+        self_tensor = torch.empty_strided(
+            shape, (0,) * len(shape), dtype=dtype, device=device
+        )
+        saved = iter(ctx.saved_tensors)
+        indices = [
+            next(saved) if indexed_axis else None for indexed_axis in ctx.indexed_axes
+        ]
+        return unsafe_index_backward(grad_output, self_tensor, indices), None
+
+
 def unsafe_index(inp, indices):
-    """Ascend fast path for ``aten._unsafe_index``; generic fallback otherwise."""
+    """Ascend fast path for ``aten._unsafe_index``; generic fallback otherwise.
+
+    When autograd is enabled and the input requires grad, the Ascend forward is
+    wrapped in an autograd Function so the public entry point stays
+    differentiable on this backend too.
+    """
     logger.debug("GEMS_ASCEND UNSAFE_INDEX")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        idx_list = list(indices)
+        if any(idx is not None for idx in idx_list):
+            return UnsafeIndexAutograd.apply(inp, tuple(idx_list))
+        return _unsafe_index_forward_impl(inp, idx_list)
+    return _unsafe_index_forward_impl(inp, indices)
+
+
+unsafe_index.attaches_autograd = True
+
+
+def _unsafe_index_forward_impl(inp, indices):
     if not indices:
         raise ValueError("at least one index must be provided")
     indices = _check_indices(inp, list(indices))
