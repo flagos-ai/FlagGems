@@ -117,7 +117,13 @@ def _embedding_bag_forward_kernel(
                     map_lane = tl.arange(0, index_block)
                     for map_base in range(map_begin, map_end, index_block):
                         map_pos = map_base + map_lane
-                        tl.store(offset_to_bag + map_pos, bag, map_pos < map_end)
+                        # Clamp inactive lanes onto the last position of this
+                        # bag: the stored value is identical, so a plain
+                        # (unmasked) store is exact and avoids XPU's unreliable
+                        # masked stores (which left offset2bag partially
+                        # uninitialised for unaligned bag ranges).
+                        map_pos_store = tl.minimum(map_pos, map_end - 1)
+                        tl.store(offset_to_bag + map_pos_store, bag)
                 else:
                     # A one-lane feature tile makes the XPU lowering silently
                     # drop wide (block) stores, which left offset2bag
@@ -223,17 +229,15 @@ def _embedding_bag_forward_kernel(
                 )
                 result = tl.where((winner >= 0) & (winner < num_weights), result, 0.0)
             if embedding_dim > 0:
-                tl.store(
-                    max_indices + bag * embedding_dim + dim,
-                    winner,
-                    dim < embedding_dim,
-                )
+                dim_store = tl.minimum(dim, embedding_dim - 1)
+                tl.store(max_indices + bag * embedding_dim + dim_store, winner)
         else:
             result = acc
             if mode == 1:
                 result = result / tl.maximum(count, 1).to(acc_dtype)
         if embedding_dim > 0:
-            tl.store(output + bag * embedding_dim + dim, result, dim < embedding_dim)
+            dim_store = tl.minimum(dim, embedding_dim - 1)
+            tl.store(output + bag * embedding_dim + dim_store, result)
         if dim_tile == 0:
             tl.store(bag_size + bag, count)
             tl.store(error + bag, code)
