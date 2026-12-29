@@ -156,3 +156,54 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     _assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.var_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend var/var_dim two-pass stability & DMA-safety regressions",
+)
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        ((8, 64), -1),
+        ((64, 8), 0),
+        ((2, 64, 4), 1),
+        ((16, 64, 33), 1),
+        ((32, 1024), -1),
+    ],
+)
+@pytest.mark.parametrize("correction", [0, 1])
+def test_accuracy_var_dim_large_offset_stability(shape, dim, correction):
+    # Large constant offset triggers catastrophic cancellation and negative
+    # variance under naive single-pass E[X^2] - E[X]^2 formulas.
+    inp = 1e4 + torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    res_out = flag_gems.var(inp, dim=[dim], correction=correction)
+    ref_out = torch.var(ref_inp, dim=dim, correction=correction)
+    assert bool((res_out >= 0).all())
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.var
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend full-reduce var multi-tile Chan-Welford & DMA-safety regression",
+)
+def test_accuracy_var_full_large_offset_multitile():
+    inp = 1e4 + torch.randn((16384,), dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    res_out = flag_gems.var(inp, correction=1)
+    ref_out = torch.var(ref_inp, correction=1)
+    assert bool((res_out >= 0).all())
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+    # Power-of-two constant > sqrt(FLT_MAX) triggers 0.0 * inf = NaN if masked
+    # lanes are not zeroed before squaring in stage 2, while exact power-of-two
+    # mean keeps true variance strictly 0.0.
+    huge = torch.full(
+        (1024,), float(2**66), dtype=torch.float32, device=flag_gems.device
+    )
+    res_huge = flag_gems.var(huge, correction=1)
+    assert not bool(torch.isnan(res_huge).any())
+    assert float(res_huge.item()) == 0.0

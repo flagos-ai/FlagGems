@@ -40,21 +40,42 @@ def _var_full_stage1_kernel(
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     ar = tl.arange(0, BLOCK)
+    one_off = tl.arange(0, 1)
+    zero_1 = tl.zeros((1,), dtype=tl.float32)
+
+    acc_cnt = tl.zeros((), dtype=tl.float32)
+    acc_mean = tl.zeros((), dtype=tl.float32)
+    acc_m2 = tl.zeros((), dtype=tl.float32)
     for tile in range(pid, num_tiles, nprog):
-        offs = tile * BLOCK + ar
+        offs = tile.to(tl.int64) * BLOCK + ar.to(tl.int64)
         mask = offs < N
         x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
         cnt = tl.sum(mask.to(tl.float32), axis=0)
         mean = tl.sum(x, axis=0) / cnt
         diff = tl.where(mask, x - mean, 0.0)
         m2 = tl.sum(diff * diff, axis=0)
-        tl.store(Count + tile, cnt)
-        tl.store(Mean + tile, mean)
-        tl.store(M2 + tile, m2)
+
+        # Merge tile statistics via Chan's parallel Welford update so each core
+        # writes exactly once at a 32-byte-aligned stride (pid * 8), avoiding
+        # cross-core sub-32B MTE3 DMA write races and 0D scalar stores.
+        tot = acc_cnt + cnt
+        delta = mean - acc_mean
+        is_first = acc_cnt == 0.0
+        new_mean = tl.where(is_first, mean, acc_mean + delta * (cnt / tot))
+        acc_m2 = tl.where(
+            is_first, m2, acc_m2 + m2 + delta * delta * (acc_cnt * cnt / tot)
+        )
+        acc_mean = new_mean
+        acc_cnt = tot
+
+    slot = pid.to(tl.int64) * 8 + one_off
+    tl.store(Count + slot, zero_1 + acc_cnt)
+    tl.store(Mean + slot, zero_1 + acc_mean)
+    tl.store(M2 + slot, zero_1 + acc_m2)
 
 
 @libentry()
-@triton.jit(do_not_specialize=["N", "correction", "num_tiles"])
+@triton.jit(do_not_specialize=["N", "correction", "num_slots"])
 def _var_full_stage2_kernel(
     Count,
     Mean,
@@ -62,33 +83,37 @@ def _var_full_stage2_kernel(
     Out,
     N,
     correction,
-    num_tiles,
+    num_slots,
     BLOCK: tl.constexpr,
 ):
     ar = tl.arange(0, BLOCK)
     total_cnt = tl.zeros((), dtype=tl.float32)
     sum_mc = tl.zeros((), dtype=tl.float32)
-    for start in range(0, num_tiles, BLOCK):
+    for start in range(0, num_slots, BLOCK):
         idx = start + ar
-        mask = idx < num_tiles
-        c = tl.load(Count + idx, mask=mask, other=0.0)
-        mean = tl.load(Mean + idx, mask=mask, other=0.0)
+        mask = idx < num_slots
+        slot = idx.to(tl.int64) * 8
+        c = tl.load(Count + slot, mask=mask, other=0.0)
+        mean = tl.load(Mean + slot, mask=mask, other=0.0)
         total_cnt += tl.sum(c, axis=0)
         sum_mc += tl.sum(mean * c, axis=0)
     global_mean = sum_mc / total_cnt
 
     total_m2 = tl.zeros((), dtype=tl.float32)
-    for start in range(0, num_tiles, BLOCK):
+    for start in range(0, num_slots, BLOCK):
         idx = start + ar
-        mask = idx < num_tiles
-        c = tl.load(Count + idx, mask=mask, other=0.0)
-        mean = tl.load(Mean + idx, mask=mask, other=0.0)
-        m2 = tl.load(M2 + idx, mask=mask, other=0.0)
-        d = mean - global_mean
+        mask = idx < num_slots
+        slot = idx.to(tl.int64) * 8
+        c = tl.load(Count + slot, mask=mask, other=0.0)
+        mean = tl.load(Mean + slot, mask=mask, other=0.0)
+        m2 = tl.load(M2 + slot, mask=mask, other=0.0)
+        d = tl.where(mask, mean - global_mean, 0.0)
         total_m2 += tl.sum(m2 + c * d * d, axis=0)
-    denom = tl.maximum(N - correction, 0.0)
+    denom = tl.maximum(N.to(tl.float32) - correction, 0.0)
     var = total_m2 / denom
-    tl.store(Out, var.to(Out.dtype.element_ty))
+    one_off = tl.arange(0, 1)
+    out_val = tl.zeros((1,), dtype=tl.float32) + var
+    tl.store(Out + one_off, out_val.to(Out.dtype.element_ty))
 
 
 @libentry()
@@ -102,21 +127,32 @@ def _var_inner_kernel(
     num_tiles,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    GROUP_T: tl.constexpr,
     USE_INT64: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     row_ar = tl.arange(0, BLOCK_M)
     col_ar = tl.arange(0, BLOCK_N)
-    for tile in range(pid, num_tiles, nprog):
-        rows = tile * BLOCK_M + row_ar
-        row_mask = rows < M
+    # Contiguous GROUP_T-aligned tile ownership guarantees every core writes
+    # disjoint 32-byte MTE3 DMA blocks on Out even when BLOCK_M < 16.
+    num_groups = tl.cdiv(num_tiles, GROUP_T)
+    g_per = num_groups // nprog
+    g_rem = num_groups % nprog
+    g_start = pid * g_per + tl.minimum(pid, g_rem)
+    g_end = (pid + 1) * g_per + tl.minimum(pid + 1, g_rem)
+    t_start = g_start * GROUP_T
+    t_end = tl.minimum(g_end * GROUP_T, num_tiles)
+    for tile in range(t_start, t_end):
         if USE_INT64:
-            row_base = rows.to(tl.int64) * N
-        else:
+            rows = tile.to(tl.int64) * BLOCK_M + row_ar.to(tl.int64)
             row_base = rows * N
+        else:
+            rows = tile * BLOCK_M + row_ar
+            row_base = rows * N
+        row_mask = rows < M
+        # Pass 1: compute per-row mean (two-pass avoids E[X^2] - E[X]^2 cancellation).
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        acc2 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for off in range(0, N, BLOCK_N):
             cols = off + col_ar
             mask = row_mask[:, None] & (cols[None, :] < N)
@@ -126,11 +162,23 @@ def _var_inner_kernel(
                 offs = row_base[:, None] + cols[None, :]
             x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
             acc += x
-            acc2 += x * x
-        s = tl.sum(acc, axis=1)
-        s2 = tl.sum(acc2, axis=1)
-        denom = tl.maximum(N - correction, 0.0)
-        var = (s2 - s * s / N) / denom
+        mean = tl.sum(acc, axis=1) / N
+
+        # Pass 2: sum of squared centered deviations.
+        m2_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + col_ar
+            mask = row_mask[:, None] & (cols[None, :] < N)
+            if USE_INT64:
+                offs = row_base[:, None] + cols[None, :].to(tl.int64)
+            else:
+                offs = row_base[:, None] + cols[None, :]
+            x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
+            diff = tl.where(mask, x - mean[:, None], 0.0)
+            m2_acc += diff * diff
+        m2 = tl.sum(m2_acc, axis=1)
+        denom = tl.maximum(N.to(tl.float32) - correction, 0.0)
+        var = m2 / denom
         tl.store(Out + rows, var.to(Out.dtype.element_ty), mask=row_mask)
 
 
@@ -145,21 +193,28 @@ def _var_leading_kernel(
     num_tiles,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    GROUP_T: tl.constexpr,
     USE_INT64: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     row_ar = tl.arange(0, BLOCK_M)
     col_ar = tl.arange(0, BLOCK_N)
-    for tile in range(pid, num_tiles, nprog):
-        rows = tile * BLOCK_M + row_ar
-        row_mask = rows < M
+    num_groups = tl.cdiv(num_tiles, GROUP_T)
+    g_per = num_groups // nprog
+    g_rem = num_groups % nprog
+    g_start = pid * g_per + tl.minimum(pid, g_rem)
+    g_end = (pid + 1) * g_per + tl.minimum(pid + 1, g_rem)
+    t_start = g_start * GROUP_T
+    t_end = tl.minimum(g_end * GROUP_T, num_tiles)
+    for tile in range(t_start, t_end):
         if USE_INT64:
-            row_off = rows.to(tl.int64)
+            rows = tile.to(tl.int64) * BLOCK_M + row_ar.to(tl.int64)
         else:
-            row_off = rows
+            rows = tile * BLOCK_M + row_ar
+        row_mask = rows < M
+        # Pass 1: compute per-column mean.
         acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
-        acc2 = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
         for off in range(0, N, BLOCK_N):
             cols = off + col_ar
             mask = (cols[:, None] < N) & row_mask[None, :]
@@ -167,77 +222,92 @@ def _var_leading_kernel(
                 col_off = cols.to(tl.int64) * M
             else:
                 col_off = cols * M
-            offs = col_off[:, None] + row_off[None, :]
+            offs = col_off[:, None] + rows[None, :]
             x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
             acc += x
-            acc2 += x * x
-        s = tl.sum(acc, axis=0)
-        s2 = tl.sum(acc2, axis=0)
-        denom = tl.maximum(N - correction, 0.0)
-        var = (s2 - s * s / N) / denom
+        mean = tl.sum(acc, axis=0) / N
+
+        # Pass 2: sum of squared centered deviations.
+        m2_acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + col_ar
+            mask = (cols[:, None] < N) & row_mask[None, :]
+            if USE_INT64:
+                col_off = cols.to(tl.int64) * M
+            else:
+                col_off = cols * M
+            offs = col_off[:, None] + rows[None, :]
+            x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
+            diff = tl.where(mask, x - mean[None, :], 0.0)
+            m2_acc += diff * diff
+        m2 = tl.sum(m2_acc, axis=0)
+        denom = tl.maximum(N.to(tl.float32) - correction, 0.0)
+        var = m2 / denom
         tl.store(Out + rows, var.to(Out.dtype.element_ty), mask=row_mask)
 
 
 @libentry()
-@triton.jit(do_not_specialize=["P", "N", "Q", "correction", "num_tiles"])
+@triton.jit(do_not_specialize=["M", "N", "Q", "correction", "num_tiles"])
 def _var_single_axis_kernel(
     X,
     Out,
-    P,
+    M,
     N,
     Q,
     correction,
     num_tiles,
-    BLOCK_P: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    BLOCK_Q: tl.constexpr,
     USE_INT64: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    ntq = tl.cdiv(Q, BLOCK_Q)
-    p_ar = tl.arange(0, BLOCK_P)
+    m_ar = tl.arange(0, BLOCK_M)
     n_ar = tl.arange(0, BLOCK_N)
-    q_ar = tl.arange(0, BLOCK_Q)
+    # Linear tiling over M = P * Q with BLOCK_M >= 16 guarantees every core
+    # writes disjoint 32-byte-aligned blocks on Out regardless of Q.
     for tile in range(pid, num_tiles, nprog):
-        pb = tile // ntq
-        qb = tile % ntq
-        p = pb * BLOCK_P + p_ar
-        q = qb * BLOCK_Q + q_ar
-        pm = p < P
-        qm = q < Q
         if USE_INT64:
-            pbase = p.to(tl.int64) * (N.to(tl.int64) * Q)
-            q_off = q.to(tl.int64)
+            m = tile.to(tl.int64) * BLOCK_M + m_ar.to(tl.int64)
+            p = m // Q
+            q = m - p * Q
+            base = p * (N.to(tl.int64) * Q) + q
         else:
-            pbase = p * (N * Q)
-            q_off = q
-        acc = tl.zeros((BLOCK_P, BLOCK_Q), dtype=tl.float32)
-        acc2 = tl.zeros((BLOCK_P, BLOCK_Q), dtype=tl.float32)
+            m = tile * BLOCK_M + m_ar
+            p = m // Q
+            q = m - p * Q
+            base = p * (N * Q) + q
+        m_mask = m < M
+
+        # Pass 1: compute mean along N.
+        acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
         for n0 in range(0, N, BLOCK_N):
             n = n0 + n_ar
-            mask = pm[:, None, None] & (n[None, :, None] < N) & qm[None, None, :]
+            mask = (n[:, None] < N) & m_mask[None, :]
             if USE_INT64:
-                offs = (
-                    pbase[:, None, None]
-                    + n[None, :, None].to(tl.int64) * Q
-                    + q_off[None, None, :]
-                )
+                offs = base[None, :] + n[:, None].to(tl.int64) * Q
             else:
-                offs = (
-                    pbase[:, None, None] + n[None, :, None] * Q + q_off[None, None, :]
-                )
+                offs = base[None, :] + n[:, None] * Q
             x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
-            acc += tl.sum(x, axis=1)
-            acc2 += tl.sum(x * x, axis=1)
-        denom = tl.maximum(N - correction, 0.0)
-        var = (acc2 - acc * acc / N) / denom
-        if USE_INT64:
-            out_offs = p.to(tl.int64)[:, None] * Q + q_off[None, :]
-        else:
-            out_offs = p[:, None] * Q + q[None, :]
-        out_mask = pm[:, None] & qm[None, :]
-        tl.store(Out + out_offs, var.to(Out.dtype.element_ty), mask=out_mask)
+            acc += x
+        mean = tl.sum(acc, axis=0) / N
+
+        # Pass 2: sum of squared centered deviations along N.
+        m2_acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+        for n0 in range(0, N, BLOCK_N):
+            n = n0 + n_ar
+            mask = (n[:, None] < N) & m_mask[None, :]
+            if USE_INT64:
+                offs = base[None, :] + n[:, None].to(tl.int64) * Q
+            else:
+                offs = base[None, :] + n[:, None] * Q
+            x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
+            diff = tl.where(mask, x - mean[None, :], 0.0)
+            m2_acc += diff * diff
+        m2 = tl.sum(m2_acc, axis=0)
+        denom = tl.maximum(N.to(tl.float32) - correction, 0.0)
+        var = m2 / denom
+        tl.store(Out + m, var.to(Out.dtype.element_ty), mask=m_mask)
 
 
 def _full_block(N):
@@ -268,17 +338,12 @@ def _leading_blocks(M, N):
     return max(1, bm), max(1, bn)
 
 
-def _single_axis_blocks(P, N, Q):
-    M = P * Q
-    target = CORE_NUM * 4
-    mtile = triton.next_power_of_2(max(1, triton.cdiv(M, target)))
-    mtile = min(1024, max(64, mtile))
-    bq = min(triton.next_power_of_2(Q), mtile)
-    bp = max(1, mtile // bq)
-    bp = min(bp, max(1, triton.next_power_of_2(P)))
-    bn = triton.next_power_of_2(N)
-    bn = min(bn, max(1, 4096 // (bp * bq)))
-    return max(1, bp), max(1, bn), max(1, bq)
+def _single_axis_blocks(M, N):
+    # Keep BLOCK_M >= 16 (multiple of 32 bytes even for fp16/bf16) so every
+    # tile writes disjoint 32-byte MTE3 DMA blocks on Out.
+    bm = min(max(16, triton.next_power_of_2(M)), 128)
+    bn = min(triton.next_power_of_2(N), max(1, _TILE_ELEMS // bm))
+    return bm, max(1, bn)
 
 
 def _normalize_dims(x, dim):
@@ -302,8 +367,7 @@ def _normalize_dims(x, dim):
 
 
 def _var_impl(x, dim=None, *, correction=None, keepdim=False):
-    if correction is None:
-        correction = 1.0
+    correction = 1.0 if correction is None else float(correction)
     dims = _normalize_dims(x, dim)
     ndim = x.ndim
 
@@ -320,11 +384,13 @@ def _var_impl(x, dim=None, *, correction=None, keepdim=False):
         out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
         block = _full_block(N)
         num_tiles = triton.cdiv(N, block)
-        count = torch.empty(num_tiles, dtype=torch.float32, device=x.device)
-        mean = torch.empty(num_tiles, dtype=torch.float32, device=x.device)
-        m2 = torch.empty(num_tiles, dtype=torch.float32, device=x.device)
-        grid = (min(num_tiles, CORE_NUM * 8),)
-        mid_block = min(max(64, triton.next_power_of_2(num_tiles)), 4096)
+        num_progs = min(num_tiles, CORE_NUM * 8)
+        # 8-float (32-byte) stride per core guarantees disjoint MTE3 DMA writes.
+        count = torch.empty(num_progs * 8, dtype=torch.float32, device=x.device)
+        mean = torch.empty(num_progs * 8, dtype=torch.float32, device=x.device)
+        m2 = torch.empty(num_progs * 8, dtype=torch.float32, device=x.device)
+        grid = (num_progs,)
+        mid_block = min(max(64, triton.next_power_of_2(num_progs)), 4096)
         with torch_device_fn.device(x.device):
             _var_full_stage1_kernel[grid](x, count, mean, m2, N, num_tiles, BLOCK=block)
             _var_full_stage2_kernel[(1,)](
@@ -334,7 +400,7 @@ def _var_impl(x, dim=None, *, correction=None, keepdim=False):
                 out,
                 N,
                 correction,
-                num_tiles,
+                num_progs,
                 BLOCK=mid_block,
             )
         return out
@@ -376,7 +442,9 @@ def _var_impl(x, dim=None, *, correction=None, keepdim=False):
         if suffix:
             bm, bn = _inner_blocks(N)
             num_tiles = triton.cdiv(M, bm)
-            grid = (min(num_tiles, CORE_NUM * 8),)
+            group_t = max(1, 16 // bm)
+            num_groups = triton.cdiv(num_tiles, group_t)
+            grid = (min(num_groups, CORE_NUM * 8),)
             _var_inner_kernel[grid](
                 x,
                 out,
@@ -386,12 +454,15 @@ def _var_impl(x, dim=None, *, correction=None, keepdim=False):
                 num_tiles,
                 BLOCK_M=bm,
                 BLOCK_N=bn,
+                GROUP_T=group_t,
                 USE_INT64=use_int64,
             )
         elif prefix:
             bm, bn = _leading_blocks(M, N)
             num_tiles = triton.cdiv(M, bm)
-            grid = (min(num_tiles, CORE_NUM * 8),)
+            group_t = max(1, 16 // bm)
+            num_groups = triton.cdiv(num_tiles, group_t)
+            grid = (min(num_groups, CORE_NUM * 8),)
             _var_leading_kernel[grid](
                 x,
                 out,
@@ -401,31 +472,27 @@ def _var_impl(x, dim=None, *, correction=None, keepdim=False):
                 num_tiles,
                 BLOCK_M=bm,
                 BLOCK_N=bn,
+                GROUP_T=group_t,
                 USE_INT64=use_int64,
             )
         elif k == 1:
             red_axis = sorted_dims[0]
-            P = 1
-            for axis in range(red_axis):
-                P *= shape[axis]
             Q = 1
             for axis in range(red_axis + 1, ndim):
                 Q *= shape[axis]
-            bp, bn, bq = _single_axis_blocks(P, N, Q)
-            ntq = triton.cdiv(Q, bq)
-            num_tiles = triton.cdiv(P, bp) * ntq
+            bm, bn = _single_axis_blocks(M, N)
+            num_tiles = triton.cdiv(M, bm)
             grid = (min(num_tiles, CORE_NUM * 8),)
             _var_single_axis_kernel[grid](
                 x,
                 out,
-                P,
+                M,
                 N,
                 Q,
                 correction,
                 num_tiles,
-                BLOCK_P=bp,
+                BLOCK_M=bm,
                 BLOCK_N=bn,
-                BLOCK_Q=bq,
                 USE_INT64=use_int64,
             )
         else:
