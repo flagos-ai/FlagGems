@@ -120,11 +120,11 @@ def _resolve_bound(symbol, dtype):
 
 
 def _make_input(dtype, shape, value_range):
-    """Build a dense tensor of ``shape`` / ``dtype`` within ``value_range``."""
+    """Sample the requested range on CPU before moving values to the test device."""
     low = _resolve_bound(value_range[0], dtype)
     high = _resolve_bound(value_range[1], dtype)
     if dtype == torch.bool:
-        return torch.randint(0, 2, shape, device=flag_gems.device).bool()
+        return torch.randint(0, 2, shape, device="cpu").bool()
     if not (dtype.is_floating_point or dtype.is_complex):
         low, high = int(low), int(high)
         dtype_min, dtype_max = _dtype_bounds(dtype)
@@ -132,9 +132,9 @@ def _make_input(dtype, shape, value_range):
         high = min(high, int(dtype_max))
         low = min(low, high)
     if low == high:
-        return torch.full(shape, low, device=flag_gems.device, dtype=dtype)
+        return torch.full(shape, low, device="cpu", dtype=dtype)
     return torch.testing.make_tensor(
-        shape, dtype=dtype, device=flag_gems.device, low=low, high=high
+        shape, dtype=dtype, device="cpu", low=low, high=high
     )
 
 
@@ -145,7 +145,9 @@ def _default_bounds(dtype):
     return (-5.0, 6.0) if info.min < 0 else (0.0, 6.0)
 
 
-def _make_sparse_input(shape, nnz, dtype, value_range=None, seed=2026):
+def _make_sparse_input(
+    shape, nnz, dtype, value_range=None, seed=2026, *, device=flag_gems.device
+):
     # Seeded indices may repeat; default floats are non-negative to avoid
     # cancellation so that CPU/CUDA accumulation stays comparable.
     gen = torch.Generator("cpu").manual_seed(seed)
@@ -157,7 +159,7 @@ def _make_sparse_input(shape, nnz, dtype, value_range=None, seed=2026):
     )
     if value_range is not None:
         # Build on CPU to pair with the CPU indices in the constructor below.
-        values = _make_input(dtype, (nnz,), value_range).to("cpu")
+        values = _make_input(dtype, (nnz,), value_range)
     elif dtype == torch.bool:
         values = torch.randint(0, 2, (nnz,), dtype=torch.bool, generator=gen)
     elif dtype.is_floating_point:
@@ -173,7 +175,7 @@ def _make_sparse_input(shape, nnz, dtype, value_range=None, seed=2026):
         values = torch.randint(
             low_i, high_i, (nnz,), dtype=torch.int64, generator=gen
         ).to(dtype)
-    return torch.sparse_coo_tensor(indices, values, shape, device=flag_gems.device)
+    return torch.sparse_coo_tensor(indices, values, shape, device=device)
 
 
 _SPECIAL_PAYLOADS = {
@@ -273,7 +275,11 @@ def test_coalesce_large_key_space(case, dtype):
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test_coalesce_coalesced_input(case, dtype):
     shape, nnz = case
-    inp = _make_sparse_input(shape, nnz, dtype).coalesce()
+    inp = (
+        _make_sparse_input(shape, nnz, dtype, device="cpu")
+        .coalesce()
+        .to(flag_gems.device)
+    )
     assert inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
 
@@ -360,6 +366,128 @@ def _make_empty_out(shape, dtype, device):
     indices = torch.empty((len(shape), 0), dtype=torch.long, device=device)
     values = torch.empty((0,), dtype=dtype, device=device)
     return torch.sparse_coo_tensor(indices, values, shape, device=device)
+
+
+@pytest.fixture
+def coalesce_regression_device():
+    # Prefer the renamed device even when Torch-FL exposes a CUDA alias.
+    if hasattr(torch, "flagos") and torch.flagos.is_available():
+        return torch.device("flagos")
+    if flag_gems.device == "cuda" and torch.cuda.is_available():
+        return torch.device("cuda")
+    pytest.skip("_coalesce requires CUDA or FlagOS")
+
+
+_COALESCE_CPU_CASES = ("issue9523", "strided_hybrid", "zero_width", "scalar", "empty")
+
+
+def _make_coalesce_cpu_case(case, device):
+    if case == "issue9523":
+        shape = (2, 2)
+        indices = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64).to(device)
+        values = torch.tensor([2.0, 3.0], dtype=torch.float32).to(device)
+    elif case == "strided_hybrid":
+        shape = (3, 3, 2)
+        indices = (
+            torch.tensor([[2, 1], [0, 1], [2, 1], [1, 0]], dtype=torch.int64)
+            .to(device)
+            .t()
+        )
+        values = (
+            torch.tensor(
+                [[3.0, 6.0, -3.0, 8.0], [4.0, 6.0, -4.0, 9.0]], dtype=torch.float32
+            )
+            .to(device)
+            .t()
+        )
+    elif case == "zero_width":
+        shape = (3, 0)
+        indices = torch.tensor([[2, 0, 2]], dtype=torch.int64).to(device)
+        values = torch.empty((3, 0), dtype=torch.float32, device=device)
+    elif case == "scalar":
+        shape = ()
+        indices = torch.empty((0, 3), dtype=torch.int64, device=device)
+        values = torch.tensor([2.0, -5.0, 1.0], dtype=torch.float32).to(device)
+    else:
+        assert case == "empty"
+        shape = (3, 3, 2)
+        indices = torch.empty((2, 0), dtype=torch.int64, device=device)
+        values = torch.empty((0, 2), dtype=torch.float32, device=device)
+
+    inp = torch.sparse_coo_tensor(indices, values, shape, is_coalesced=False)
+    if case == "strided_hybrid":
+        assert not inp._indices().is_contiguous()
+        assert not inp._values().is_contiguous()
+    return inp
+
+
+def _assert_exact_cpu_coo(actual, expected, inp):
+    assert actual.layout == torch.sparse_coo
+    assert actual.device == inp.device
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert actual.is_coalesced() and not inp.is_coalesced()
+    assert actual._nnz() == expected._nnz()
+    assert actual.sparse_dim() == expected.sparse_dim()
+    assert actual.dense_dim() == expected.dense_dim()
+    torch.testing.assert_close(
+        actual._indices().cpu(), expected._indices(), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        actual._values().cpu(), expected._values(), rtol=0, atol=0
+    )
+
+
+@pytest.mark.underscore_coalesce
+@pytest.mark.parametrize("case", _COALESCE_CPU_CASES)
+def test__coalesce_cpu_regression(case, coalesce_regression_device):
+    ref = _make_coalesce_cpu_case(case, "cpu")
+    inp = _make_coalesce_cpu_case(case, coalesce_regression_device)
+    expected = torch.ops.aten._coalesce(ref)
+    actual = flag_gems._coalesce(inp)
+    assert actual is not inp
+    _assert_exact_cpu_coo(actual, expected, inp)
+
+
+def _make_coalesce_regression_out(inp):
+    indices = torch.zeros((inp.sparse_dim(), 1), dtype=torch.int64, device=inp.device)
+    values = torch.full(
+        (1, *inp._values().shape[1:]), -17, dtype=inp.dtype, device=inp.device
+    )
+    return torch.sparse_coo_tensor(indices, values, inp.shape, is_coalesced=True)
+
+
+@pytest.mark.underscore_coalesce_out
+@pytest.mark.parametrize("case", _COALESCE_CPU_CASES)
+def test__coalesce_out_cpu_regression(case, coalesce_regression_device):
+    ref = _make_coalesce_cpu_case(case, "cpu")
+    inp = _make_coalesce_cpu_case(case, coalesce_regression_device)
+    ref_out = _make_coalesce_regression_out(ref)
+    out = _make_coalesce_regression_out(inp)
+    expected = torch.ops.aten._coalesce.out(ref, out=ref_out)
+    actual = flag_gems._coalesce_out(inp, out=out)
+    assert actual is out
+    _assert_exact_cpu_coo(out, expected, inp)
+
+
+@pytest.mark.underscore_coalesce
+@pytest.mark.parametrize("keyspace", [2047, 2048, 2049, 2**22 - 1, 2**22, 2**22 + 1])
+def test__coalesce_compaction_boundary(keyspace, coalesce_regression_device):
+    # Straddle the occupancy tile and in-program prefix limits while filling
+    # the last key, including the partially occupied final tile.
+    n = (keyspace + 63) // 64
+    indices = torch.arange(n, dtype=torch.int64).mul_(64).reshape(1, n)
+    indices[0, :2] = keyspace - 1
+    values = torch.ones(n, dtype=torch.float32)
+    ref = torch.sparse_coo_tensor(indices, values, (keyspace,), is_coalesced=False)
+    inp = torch.sparse_coo_tensor(
+        indices.to(coalesce_regression_device),
+        values.to(coalesce_regression_device),
+        (keyspace,),
+        is_coalesced=False,
+    )
+    expected = torch.ops.aten._coalesce(ref)
+    _assert_exact_cpu_coo(flag_gems._coalesce(inp), expected, inp)
 
 
 @pytest.mark.underscore_coalesce
@@ -518,7 +646,11 @@ def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
 
 @pytest.mark.underscore_coalesce
 def test__coalesce_rejects_coalesced_input():
-    inp = _make_sparse_input((8, 8), 40, torch.float32).coalesce()
+    inp = (
+        _make_sparse_input((8, 8), 40, torch.float32, device="cpu")
+        .coalesce()
+        .to(flag_gems.device)
+    )
     with pytest.raises(RuntimeError, match="is_coalesced"):
         flag_gems._coalesce(inp)
 
