@@ -107,3 +107,25 @@ def test_topk_softmax(
     if renormalize:
         sums = gems_weights.sum(dim=-1)
         assert torch.allclose(sums, torch.ones_like(sums), atol=1e-5)
+
+
+@pytest.mark.topk_softmax
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin launcher")
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_topk_softmax_without_vllm(renormalize):
+    # The old launcher stub left all three output buffers unchanged.
+    logits = (torch.arange(256, dtype=torch.float16) / 32).repeat(1024, 1)
+    expected, ids = logits.float().softmax(-1).topk(32)
+    if renormalize:
+        expected /= expected.sum(-1, keepdim=True)
+
+    weights = torch.full_like(expected, -1, device=flag_gems.device)
+    indices = torch.full_like(weights, -1, dtype=torch.int32)
+    source_rows = torch.full_like(indices, -1)
+    topk_softmax(
+        weights, indices, source_rows, logits.to(flag_gems.device), renormalize
+    )
+    torch.testing.assert_close(weights.cpu(), expected)
+    assert torch.equal(indices.cpu(), ids.int())
+    expected_rows = torch.arange(32 * 1024, dtype=torch.int32).view(32, 1024).t()
+    assert torch.equal(source_rows.cpu(), expected_rows)
