@@ -1,0 +1,117 @@
+# Shared Expand and Cost Model candidate spaces for the Hygon ADDMM kernels.
+addmm:
+- gen: true
+  param_map:
+    META:
+      BLOCK_SIZE_M: block_m
+      BLOCK_SIZE_N: block_n
+      BLOCK_SIZE_K: block_k
+      GROUP_SIZE_M: group_m
+    num_stages: stages
+    num_warps: warps
+  block_m:
+  - 256
+  - 128
+  - 64
+  - 32
+  block_n:
+  - 256
+  - 128
+  - 64
+  - 32
+  block_k:
+  - 128
+  - 64
+  - 32
+  - 16
+  group_m:
+  - 16
+  - 8
+  - 4
+  - 2
+  - 1
+  warps:
+  - 8
+  - 4
+  - 2
+  stages:
+  - 4
+  - 3
+  - 2
+  - 1
+
+# Aligned row-major uses four unmasked half-tiles. All three axes below
+# divide that path's dispatch alignment (256, 256, 128).
+addmm_hygon_tiled:
+- param_map:
+    META: {BLOCK_SIZE_M: bm, BLOCK_SIZE_N: bn, BLOCK_SIZE_K: bk, GROUP_SIZE_M: gm}
+    num_warps: warps
+    num_stages: stages
+  bm: [64, 128]
+  bn: [64, 128]
+  bk: [32, 64]
+  gm: [1, 4, 8]
+  warps: [4]
+  stages: [1, 2]
+- param_map:
+    META: {BLOCK_SIZE_M: bm, BLOCK_SIZE_N: bn, BLOCK_SIZE_K: bk, GROUP_SIZE_M: gm}
+    num_warps: warps
+    num_stages: stages
+  bm: [128]
+  bn: [128, 256]
+  bk: [32, 64]
+  gm: [1, 4]
+  warps: [8]
+  stages: [1, 2]
+
+addmm_hygon_short_k:
+- param_map:
+    META: {BN: bn}
+    num_warps: warps
+    num_stages: stages
+  bn: [1, 2, 4, 8, 16, 32, 64]
+  warps: [1, 2, 4, 8]
+  stages: [1]
+- param_map:
+    META: {BN: bn}
+    num_warps: warps
+    num_stages: stages
+  bn: [128]
+  warps: [4, 8]
+  stages: [1]
+
+# The BK and BN arguments are input strides; only BLOCK_* tune the tiles.
+compact_gemm_hygon:
+- param_map:
+    META: {BLOCK_M: bm, BLOCK_N: bn, BLOCK_K: bk, GROUP_M: gm}
+    num_warps: warps
+    num_stages: stages
+  bm: [32, 64]
+  bn: [32, 64]
+  bk: [32, 64, 128]
+  gm: [1, 4]
+  warps: [2, 4]
+  stages: [2]
+- param_map:
+    META: {BLOCK_M: bm, BLOCK_N: bn, BLOCK_K: bk, GROUP_M: gm}
+    num_warps: warps
+    num_stages: stages
+  bm: [64]
+  bn: [64, 128]
+  bk: [32, 64]
+  gm: [1, 4]
+  warps: [4, 8]
+  stages: [1]
+
+# Split count and reduction stay fixed while the partial GEMM tile is tuned.
+small_splitk_hygon:
+- gen: true
+  param_map:
+    META: {TM: m, TN: n, TK: k}
+    num_warps: warps
+    num_stages: stages
+  m: [16, 32, 64]
+  n: [16, 32, 64]
+  k: [32, 64, 128]
+  warps: [4, 8]
+  stages: [2]

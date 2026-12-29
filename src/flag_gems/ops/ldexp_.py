@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.copy import copy_
+from flag_gems.ops.ldexp import _ldexp32
 from flag_gems.ops.neg import neg
 from flag_gems.ops.zeros_like import zeros_like
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
@@ -43,7 +44,14 @@ _WRAP_INTEGER_EXPONENT = tuple(map(int, torch.__version__.split(".")[:2])) >= (2
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def ldexp_inplace_func(x, other):
-    return x.to(tl.float32) * _exp2(other.to(tl.float32))
+    # IEEE: 0 * 2**(+inf) and ±inf * 2**(-inf) are NaN; a plain x * exp2(e)
+    # relies on the backend's exp2/MAC handling of the non-finite exponent.
+    # Build the scale explicitly so every backend produces the same result.
+    xf = x.to(tl.float32)
+    ef = other.to(tl.float32)
+    scale = _exp2(ef)
+    zero_times_inf = (xf == 0.0) & (ef == float("inf"))
+    return tl.where(zero_times_inf, float("nan"), xf * scale)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -58,7 +66,7 @@ def ldexp_inplace_integral_func(x, other, wrap_exponent: tl.constexpr):
     exponent = other.to(tl.int32)
     if not wrap_exponent:
         exponent = tl.maximum(tl.minimum(other, 2147483647), -2147483648).to(tl.int32)
-    return _ldexp(x.to(tl.float32), exponent)
+    return _ldexp32(x.to(tl.float32), exponent)
 
 
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])

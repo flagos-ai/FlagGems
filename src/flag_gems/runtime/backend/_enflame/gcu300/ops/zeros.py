@@ -44,7 +44,7 @@ def zeros_kernel(
 
 
 def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_ENFLAME ZEROS")
+    logger.debug("GEMS_ENFLAME_GCU300 ZEROS")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if device is None:
@@ -61,7 +61,7 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
 
 
 def zero_(x: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ZERO_")
+    logger.debug("GEMS_ENFLAME_GCU300 ZERO_")
     N = x.numel()
     grid_fn = lambda meta: (min(triton.cdiv(N, meta["BLOCK_SIZE"]), 24),)
     with torch_device_fn.device(x.device):

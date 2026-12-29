@@ -108,14 +108,17 @@ def gcd_kernel_i16(x_ptr, y_ptr, lut_ptr, out_ptr, n_elements, BLOCK: tl.constex
 
 
 @triton.jit
-def gcd_kernel_i32(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+def gcd_kernel_i32(x_ptr, y_ptr, out_ptr, n_elements, min_value, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offsets = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask, other=0)
-    y = tl.load(y_ptr + offsets, mask=mask, other=0)
-    min_value: tl.constexpr = -(1 << 31)
+    # Widen to i32 before any arithmetic: this kernel also serves int8/uint8,
+    # whose narrow loads would overflow on abs of the most negative value. In
+    # i32 every int8/uint8 magnitude except that one value is exact, and for
+    # int32 inputs the widening is a no-op.
+    x = tl.load(x_ptr + offsets, mask=mask, other=0).to(tl.int32)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0).to(tl.int32)
     min_x = x == min_value
     min_y = y == min_value
     ax_native = tl.where(min_x, x, tl.abs(x))
@@ -172,11 +175,21 @@ def gcd_kernel_i64(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
 
 def _kernel_meta(dtype):
     if dtype == torch.int16:
-        return gcd_kernel_i16, 512, 4
-    if dtype == torch.int32:
-        return gcd_kernel_i32, 512, 4
+        return gcd_kernel_i16, 512, 4, None
+    if dtype in (torch.int8, torch.uint8, torch.int32):
+        # int8/uint8 share the i32 kernel: every magnitude fits exactly in i32
+        # (abs(INT8_MIN) = 128), matching ATen which also computes gcd for
+        # byte dtypes through a 32-bit path. min_value carries the dtype's own
+        # most-negative value so the wrap-around fallback triggers on it, same
+        # as ATen's in-type Euclid loop.
+        min_value = {
+            torch.int8: -(1 << 7),
+            torch.uint8: 0,  # no negative value, fallback never triggers
+            torch.int32: -(1 << 31),
+        }[dtype]
+        return gcd_kernel_i32, 512, 4, min_value
     if dtype == torch.int64:
-        return gcd_kernel_i64, 256, 4
+        return gcd_kernel_i64, 256, 4, None
     raise TypeError(f"unsupported dtype for gcd: {dtype}")
 
 
@@ -205,11 +218,13 @@ def _launch_gcd(lhs, rhs, out):
     if numel == 0:
         return out
 
-    kernel, block, num_warps = _kernel_meta(out.dtype)
+    kernel, block, num_warps, min_value = _kernel_meta(out.dtype)
     grid = (triton.cdiv(numel, block),)
     if out.dtype == torch.int16:
         lut = _get_i16_min_lut(out.device)
         kernel[grid](lhs, rhs, lut, out, numel, BLOCK=block, num_warps=num_warps)
+    elif out.dtype in (torch.int8, torch.uint8, torch.int32):
+        kernel[grid](lhs, rhs, out, numel, min_value, BLOCK=block, num_warps=num_warps)
     else:
         kernel[grid](lhs, rhs, out, numel, BLOCK=block, num_warps=num_warps)
     return out

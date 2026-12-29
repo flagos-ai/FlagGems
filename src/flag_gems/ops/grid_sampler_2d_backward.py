@@ -21,6 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
@@ -399,7 +400,7 @@ def grid_sampler_2d_backward(
     Returns:
         Tuple of (grad_input, grad_grid) based on output_mask
     """
-    logger.debug("GEMS grid_sampler_2d_backward")
+    logger.debug("GEMS GRID_SAMPLER_2D_BACKWARD")
 
     if interpolation_mode == 2:
         raise NotImplementedError(
@@ -445,7 +446,7 @@ def grid_sampler_2d_backward(
     grad_input_ptr = grad_input_acc if grad_input_acc is not None else input
     grad_grid_ptr = grad_grid_acc if grad_grid_acc is not None else grid
 
-    with torch.cuda.device(grad_output.device):
+    with torch_device_fn.device(grad_output.device):
         _grid_sampler_2d_backward_kernel[grid_launch](
             grad_output,
             input,
