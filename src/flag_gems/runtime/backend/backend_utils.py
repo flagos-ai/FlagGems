@@ -38,6 +38,9 @@ class VendorDescriptor:
     fp8_enabled: bool = True
     complex_enabled: bool = True
     tle_enabled: bool = False
+    # Native lazy ZeroTensor factories keep an unspecified device index
+    # verbatim instead of resolving it to the active device.
+    preserve_zerotensor_device_index: bool = False
 
 
 def get_tune_config(vendor_name=None, file_mode="r", file_path=None):

@@ -81,7 +81,11 @@ def test_round_low_precision(shape, dtype):
         inp = torch.randint(0, 250, shape, dtype=dtype, device=flag_gems.device)
     else:
         inp = torch.randint(-125, 125, shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    # Native aclnnRound rejects byte inputs in Ascend CI (161002). Run only
+    # the reference on CPU; the FlagGems round still runs on the NPU.
+    ref_inp = (
+        inp.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(inp)
+    )
 
     ref_out = torch.round(ref_inp)
     res_out = flag_gems.round(inp)
@@ -97,7 +101,13 @@ def test_round__low_precision(shape, dtype):
         inp = torch.randint(0, 250, shape, dtype=dtype, device=flag_gems.device)
     else:
         inp = torch.randint(-125, 125, shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
+    # Native aclnnInplaceRound also fails on byte inputs (161002). The CPU
+    # copy keeps the in-place reference separate from the NPU input.
+    ref_inp = (
+        inp.cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(inp.clone())
+    )
 
     ref_out = torch.round_(ref_inp)
     res_out = flag_gems.round_(inp)
@@ -115,7 +125,11 @@ def test_round_out_low_precision(shape, dtype):
     else:
         inp = torch.randint(-125, 125, shape, dtype=dtype, device=flag_gems.device)
     out = torch.empty_like(inp)
-    ref_inp = utils.to_reference(inp)
+    # The native out variant hits the same aclnnRound error (161002). Keep
+    # the reference input and output on CPU, and the candidate on the NPU.
+    ref_inp = (
+        inp.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(inp)
+    )
     ref_out = torch.empty_like(ref_inp)
 
     torch.round(ref_inp, out=ref_out)
@@ -293,12 +307,13 @@ def test_round_backward_noncontiguous(dtype):
 
 @pytest.mark.round_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name in ("enflame", "kunlunxin"),
+    flag_gems.vendor_name in ("enflame", "ascend", "kunlunxin"),
     reason=(
-        "torch.profiler does not populate device_time_total on enflame/kunlunxin, "
+        "torch.profiler does not populate device_time_total on enflame/ascend/kunlunxin, "
         "so kernel launch counts cannot be observed on this backend"
     ),
 )
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_round_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 
