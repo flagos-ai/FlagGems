@@ -129,23 +129,10 @@ def test_vjp(op, dtype, variant, strided):
     verify(inputs, p, strided)
 
 
-def gems_unsafe_index():
-    """The gems ``unsafe_index`` entry point that carries a VJP.
-
-    ``flag_gems.unsafe_index`` is the active vendor override.  A forward-only
-    override (Ascend) builds no autograd node, so those backends keep using the
-    generic kernel, which wraps its own autograd Function.
-    """
-    fn = flag_gems.unsafe_index
-    if not getattr(fn, "attaches_autograd", False):
-        fn = flag_gems.ops.unsafe_index
-    return fn
-
-
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return gems_unsafe_index()(x, p["indices"])
+    return flag_gems.unsafe_index(x, p["indices"])
 
 
 class NoNativeCompute(TorchDispatchMode):
@@ -309,13 +296,13 @@ def test_backward_bounds_atomic_writes():
 def test_cpu_index_and_input_version():
     x = torch.randn(3, device=flag_gems.device, requires_grad=True)
     index = torch.tensor([0, 2], device="cpu")
-    y = gems_unsafe_index()(x, [index])
+    y = flag_gems.unsafe_index(x, [index])
     with torch.no_grad():
         x.add_(1)
     utils.gems_assert_equal(
         torch.autograd.grad(y.sum(), x)[0], utils.to_reference(x.new_tensor([1, 0, 1]))
     )
-    y = gems_unsafe_index()(x, [index])
+    y = flag_gems.unsafe_index(x, [index])
     index.add_(0)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         torch.autograd.grad(y.sum(), x)
