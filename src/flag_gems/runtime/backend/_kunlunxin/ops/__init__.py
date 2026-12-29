@@ -233,6 +233,7 @@ from ._pdist_backward import _pdist_backward
 from ._pdist_forward import _pdist_forward, pdist
 from ._prelu_kernel import _prelu_kernel  # noqa: F401
 from ._prelu_kernel_backward import _prelu_kernel_backward  # noqa: F401
+from ._reshape_from_tensor import _reshape_from_tensor  # noqa: F401
 from ._rowwise_prune import _rowwise_prune  # noqa: F401
 from ._scaled_dot_product_efficient_attention import (
     _scaled_dot_product_efficient_attention,
@@ -1446,6 +1447,7 @@ _patch_lu_unpack_ops_module()
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
 make_dual_copy = _make_dual_copy
+reshape_from_tensor = _reshape_from_tensor
 
 __all__ = [
     "__iand___scalar",
@@ -1643,6 +1645,7 @@ __all__ = [
     "_padded_dense_to_jagged_forward",
     "_pdist_backward",
     "_pdist_forward",
+    "_reshape_from_tensor",
     "_resize_output",
     "_resize_output_",
     "_rowwise_prune",
@@ -2433,6 +2436,7 @@ __all__ = [
     "replication_pad2d_backward",
     "replication_pad2d_backward_grad_input",
     "replication_pad2d_out",
+    "reshape_from_tensor",
     "resize",
     "resize_",
     "resize_as",
