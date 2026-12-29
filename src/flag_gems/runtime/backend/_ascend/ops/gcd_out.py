@@ -851,6 +851,10 @@ def gcd_out(self, other, *, out=None):
             ) or _same_storage_unsafe_overlap(
                 out, other, promoted_dtype in (torch.int32, torch.int64)
             )
+            # A shape-changing ``out=self`` or ``out=other`` call must retain
+            # the original input metadata until the broadcast result is
+            # computed, even when the current flat layouts are identical.
+            alias_before_resize = alias_before_resize or out is self or out is other
 
     if resize_out and not alias_before_resize:
         out.resize_(out_shape)
