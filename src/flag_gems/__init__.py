@@ -1307,7 +1307,16 @@ _FULL_CONFIG = (
     ),
     ("addcmul.out", addcmul_out),
     ("addcmul_", addcmul_),
-    ("addmm", addmm),
+    (
+        "addmm",
+        addmm,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if addmm is _ops.addmm
+            else ()
+        ),
+    ),
     ("addmm.dtype", addmm_dtype),
     ("addmm.dtype_out", addmm_dtype_out),
     ("addmm.out", addmm_out),
@@ -3062,7 +3071,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("repeat_interleave.self_int", repeat_interleave_self_int),
-    ("repeat_interleave.self_Tensor", repeat_interleave_self_tensor),
+    (
+        "repeat_interleave.self_Tensor",
+        repeat_interleave_self_tensor,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("repeat_interleave.Tensor", repeat_interleave_tensor),
     ("replication_pad1d", replication_pad1d),
     ("replication_pad1d.out", replication_pad1d_out),
@@ -3104,7 +3118,16 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("rot90", rot90),
+    (
+        "rot90",
+        rot90,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rot90 is _ops.rot90
+            else ()
+        ),
+    ),
     (
         "round",
         round,
@@ -3162,7 +3185,9 @@ _FULL_CONFIG = (
         None,
         (
             (AUTOGRAD_BACKEND_DISPATCH_KEY,)
-            if scatter is _ops.scatter or vendor_name == "ascend"
+            if scatter is _ops.scatter
+            or vendor_name == "ascend"
+            or scatter.__module__.endswith("gcu300.ops.scatter")
             else ()
         ),
     ),
@@ -3175,6 +3200,7 @@ _FULL_CONFIG = (
         (
             (f"Autograd{backend_info.dispatch_key}",)
             if scatter_add.__module__ == "flag_gems.ops.scatter_add"
+            or scatter_add.__module__.endswith("gcu300.ops.scatter_add")
             else ()
         ),
     ),
@@ -3335,10 +3361,20 @@ _FULL_CONFIG = (
     ("special_chebyshev_polynomial_w", special_chebyshev_polynomial_w),
     ("special_chebyshev_polynomial_w.out", special_chebyshev_polynomial_w_out),
     ("special_digamma", special_digamma),
-    ("special_entr", special_entr),
+    (
+        "special_entr",
+        _ops.special_entr,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_erf", special_erf),
     ("special_erfc", special_erfc),
-    ("special_erfcx", special_erfcx),
+    (
+        "special_erfcx",
+        _ops.special_erfcx,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_erfinv", special_erfinv),
     ("special_erfinv.out", special_erfinv_out),
     ("special_erfinv_", special_erfinv_),
@@ -3355,9 +3391,19 @@ _FULL_CONFIG = (
     ("special_hermite_polynomial_he", special_hermite_polynomial_he),
     ("special_i0", special_i0),
     ("special_i0.out", special_i0_out),
-    ("special_i0e", special_i0e),
+    (
+        "special_i0e",
+        _ops.special_i0e,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i0e.out", special_i0e_out),
-    ("special_i1", special_i1),
+    (
+        "special_i1",
+        _ops.special_i1,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i1.out", special_i1_out),
     ("special_i1e", special_i1e),
     ("special_i1e.out", special_i1e_out),
@@ -4062,6 +4108,7 @@ __all__ = [
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
+    "sparse_log_softmax_backward_data",
     "sparse_sparse_matmul_backward",
     "standard_gamma_backward",
     "use_gems",
