@@ -411,6 +411,15 @@ def _foreach_cosh(self):
     return _generic_foreach_cosh(self)
 
 
+_increment_versions = torch._C._increment_version
+
+
+def _bump_versions(tensors):
+    """Bump each tensor's version counter once, as an in-place op must."""
+    if tensors:
+        _increment_versions(tensors if isinstance(tensors, list) else list(tensors))
+
+
 def _cosh_inplace_fast_path(tensors) -> bool:
     """Whether the whole list is the contiguous real-float case covered by the
     fused in-place kernel.  Integral promotion, complex, fp64 (which the kernel
@@ -440,8 +449,15 @@ def _cosh_inplace_fast_path(tensors) -> bool:
 def _foreach_cosh_(self):
     if _cosh_inplace_fast_path(self):
         logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH_")
-        return _foreach_cosh_fast_run(self)
-    return apply_unary("cosh", self, inplace=True)
+        _foreach_cosh_fast_run(self)
+        _bump_versions(self)
+        return None
+    result = apply_unary("cosh", self, inplace=True)
+    # Staged (non-flat) views were written back through ``copy_``, which
+    # already bumped their version counter; flat-addressable members were
+    # written by the kernel directly and need the explicit bump.
+    _bump_versions([t for t in self if is_flat_addressable(t)])
+    return result
 
 
 def _foreach_erf(self):
