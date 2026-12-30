@@ -62,6 +62,10 @@ def test_exp_out(shape, dtype):
 
 
 @pytest.mark.exp
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="Requires native FP64; an FP32 fallback cannot validate FP64 precision",
+)
 def test_exp_float64_precision():
     if flag_gems.vendor_name == "enflame":
         pytest.skip("enflame GCU has no native FP64 arithmetic")
@@ -87,6 +91,10 @@ def test_exp_float64_precision():
 
 
 @pytest.mark.exp
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="Requires native FP64; an FP32 fallback cannot validate FP64 precision",
+)
 def test_exp_float64_numerical_derivative():
     if flag_gems.vendor_name == "enflame":
         pytest.skip("enflame GCU has no native FP64 arithmetic")
