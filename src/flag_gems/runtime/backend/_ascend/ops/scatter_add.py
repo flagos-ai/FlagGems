@@ -43,8 +43,9 @@ reference rounds once on store; a per-add low-precision fold doesn't match):
   into the output for fp32) -- the only path where the destination side cannot
   be owned.
 
-Everything else falls through to a strided N-d kernel that handles any ``dim``,
-non-contiguous inputs and rank > 2.
+A bounded non-last-axis case uses the same destination-owned reduction with
+affine row strides and FP32 accumulation. The generic strided N-d kernel handles all
+other axes, widths and layouts.
 """
 
 import logging
@@ -54,8 +55,17 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
+from flag_gems.ops.scatter import _validate_scatter
+from flag_gems.ops.scatter_add import _scatter_autograd
+from flag_gems.utils.memory_overlap import assert_no_overlap
+from flag_gems.utils.reduction_helpers import copy_to
+from flag_gems.utils.shape_utils import (
+    MemOverlap,
+    can_use_int32_index,
+    has_internal_overlapping,
+)
+
 _MAXR = 8
-_COPY_BLOCK = 8192
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
 _DENSE_MAX_COLS = 1024  # destination-owned path upper bound
 _DENSE_MAX_SRC = 4096  # ... and its source-width bound
@@ -75,106 +85,9 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 # copy helpers
 # --------------------------------------------------------------------------- #
-@triton.jit(do_not_specialize=["n"])
-def _copy_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    step = tl.num_programs(0)
-    for blk in range(pid, tl.cdiv(n, BLOCK), step):
-        off = blk * BLOCK + tl.arange(0, BLOCK)
-        mask = off < n
-        tl.store(dst_ptr + off, tl.load(src_ptr + off, mask=mask), mask=mask)
-
-
-@triton.jit(do_not_specialize=["n"] + _D_ARGS + _SS_ARGS)
-def _copy_nd_kernel(
-    src_ptr,
-    dst_ptr,
-    n,
-    d0,
-    d1,
-    d2,
-    d3,
-    d4,
-    d5,
-    d6,
-    d7,
-    ss0,
-    ss1,
-    ss2,
-    ss3,
-    ss4,
-    ss5,
-    ss6,
-    ss7,
-    BLOCK: tl.constexpr,
-):
-    """Contiguous ``dst`` copy of an arbitrarily strided ``src``."""
-    pid = tl.program_id(0)
-    step = tl.num_programs(0)
-    for blk in range(pid, tl.cdiv(n, BLOCK), step):
-        off = blk * BLOCK + tl.arange(0, BLOCK)
-        mask = off < n
-        cur = off
-        src_off = tl.zeros([BLOCK], dtype=tl.int64)
-        md = cur % d7
-        src_off += md * ss7
-        cur = cur // d7
-        md = cur % d6
-        src_off += md * ss6
-        cur = cur // d6
-        md = cur % d5
-        src_off += md * ss5
-        cur = cur // d5
-        md = cur % d4
-        src_off += md * ss4
-        cur = cur // d4
-        md = cur % d3
-        src_off += md * ss3
-        cur = cur // d3
-        md = cur % d2
-        src_off += md * ss2
-        cur = cur // d2
-        md = cur % d1
-        src_off += md * ss1
-        cur = cur // d1
-        md = cur % d0
-        src_off += md * ss0
-        tl.store(dst_ptr + off, tl.load(src_ptr + src_off, mask=mask), mask=mask)
-
-
 def _copy(src, dst):
-    n = dst.numel()
-    if n == 0 or src.data_ptr() == dst.data_ptr():
-        return
-    if src.is_contiguous() and n <= _INT32_MAX:
-        grid = (min(triton.cdiv(n, _COPY_BLOCK), _MAX_GRID_X),)
-        _copy_kernel[grid](src, dst, n, BLOCK=_COPY_BLOCK)
-        return
-    shape = [1] * (_MAXR - src.dim()) + list(src.shape)
-    strides = [0] * (_MAXR - src.dim()) + list(src.stride())
-    grid = (min(triton.cdiv(n, 512), _MAX_GRID_X),)
-    _copy_nd_kernel[grid](
-        src,
-        dst,
-        n,
-        shape[0],
-        shape[1],
-        shape[2],
-        shape[3],
-        shape[4],
-        shape[5],
-        shape[6],
-        shape[7],
-        strides[0],
-        strides[1],
-        strides[2],
-        strides[3],
-        strides[4],
-        strides[5],
-        strides[6],
-        strides[7],
-        BLOCK=512,
-    )
+    if src.data_ptr() != dst.data_ptr():
+        copy_to(dst, src)
 
 
 # --------------------------------------------------------------------------- #
@@ -384,13 +297,17 @@ def _scatter_add_atomic_kernel(
 # --------------------------------------------------------------------------- #
 # generic N-d kernel (any dim / strides; int64 addressing)
 # --------------------------------------------------------------------------- #
-@triton.jit(do_not_specialize=["n", "odim"] + _D_ARGS + _SS_ARGS + _IS_ARGS + _OS_ARGS)
+@triton.jit(
+    debug=True,
+    do_not_specialize=["n", "odim", "size"] + _D_ARGS + _SS_ARGS + _IS_ARGS + _OS_ARGS,
+)
 def _scatter_add_nd_kernel(
     src_ptr,
     index_ptr,
     out_ptr,
     n,
     odim,
+    size,
     d0,
     d1,
     d2,
@@ -436,7 +353,7 @@ def _scatter_add_nd_kernel(
     for blk in range(pid, tl.cdiv(n, BLOCK), step):
         off = blk * BLOCK + tl.arange(0, BLOCK)
         mask = off < n
-        cur = off
+        cur = tl.where(mask, off, 0)
         src_off = tl.zeros([BLOCK], dtype=tl.int64)
         idx_off = tl.zeros([BLOCK], dtype=tl.int64)
         out_off = tl.zeros([BLOCK], dtype=tl.int64)
@@ -492,8 +409,132 @@ def _scatter_add_nd_kernel(
         val = tl.load(src_ptr + src_off, mask=mask, other=0).to(
             out_ptr.dtype.element_ty
         )
-        out_off += idx * odim
-        tl.atomic_add(out_ptr + out_off, val, mask=mask, sem="relaxed")
+        valid = (idx >= 0) & (idx < size)
+        if tl.sum((mask & ~valid).to(tl.int32), axis=0) != 0:
+            tl.device_assert(False, "scatter index out of bounds")
+        active = mask & valid
+        idx = tl.where(active, idx, 0)
+        dest = tl.where(active, out_off + idx * odim, 0)
+        tl.atomic_add(out_ptr + dest, val, mask=active, sem="relaxed")
+
+
+@triton.jit(
+    debug=True,
+    do_not_specialize=[
+        "rows",
+        "out_cols",
+        "src_cols",
+        "col_blocks",
+        "odim",
+        "idim",
+        "sdim",
+    ]
+    + _D_ARGS
+    + _SS_ARGS
+    + _IS_ARGS
+    + _OS_ARGS,
+)
+def _scatter_add_nd_owner_kernel(
+    src_ptr,
+    index_ptr,
+    out_ptr,
+    rows,
+    out_cols,
+    src_cols,
+    col_blocks,
+    odim,
+    idim,
+    sdim,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    d5,
+    d6,
+    d7,
+    ss0,
+    ss1,
+    ss2,
+    ss3,
+    ss4,
+    ss5,
+    ss6,
+    ss7,
+    is0,
+    is1,
+    is2,
+    is3,
+    is4,
+    is5,
+    is6,
+    is7,
+    os0,
+    os1,
+    os2,
+    os3,
+    os4,
+    os5,
+    os6,
+    os7,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+):
+    # The shape/stride tuples describe only non-scatter axes. The remaining
+    # destination column is affine, so each output has one owner even when
+    # many source indices repeat. A masked lane never forms an invalid address.
+    dims = (d0, d1, d2, d3, d4, d5, d6, d7)
+    ss = (ss0, ss1, ss2, ss3, ss4, ss5, ss6, ss7)
+    ins = (is0, is1, is2, is3, is4, is5, is6, is7)
+    outs = (os0, os1, os2, os3, os4, os5, os6, os7)
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    for tile in range(pid, rows * col_blocks, step):
+        row = (tile // col_blocks).to(tl.int64)
+        col_block = tile % col_blocks
+        src_base = tl.full((), 0, tl.int64)
+        idx_base = tl.full((), 0, tl.int64)
+        out_base = tl.full((), 0, tl.int64)
+        for axis in tl.static_range(7, -1, -1):
+            coord = row % dims[axis]
+            row = row // dims[axis]
+            src_base += coord * ss[axis]
+            idx_base += coord * ins[axis]
+            out_base += coord * outs[axis]
+        dst = col_block * BLOCK + tl.arange(0, BLOCK)
+        dmask = dst < out_cols
+        safe_dst = tl.minimum(dst, out_cols - 1)
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        # A single reduction tracks untouched columns and the all-negative-zero
+        # case. The latter must keep the original zero sign after adding only -0.
+        update_kind = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, src_cols, CHUNK):
+            col = start + tl.arange(0, CHUNK)
+            smask = col < src_cols
+            safe_col = tl.minimum(col, src_cols - 1)
+            idx = tl.load(index_ptr + idx_base + safe_col * idim, smask, other=-1).to(
+                tl.int64
+            )
+            value = tl.load(src_ptr + src_base + safe_col * sdim, smask, other=0).to(
+                tl.float32
+            )
+            valid = (idx >= 0) & (idx < out_cols)
+            # Use the same conditional scalar assertion contract as the
+            # Ascend advanced-index bounds check. Valid chunks never enter
+            # the assertion path, and invalid indices still cannot write.
+            if tl.sum((smask & ~valid).to(tl.int32), axis=0) != 0:
+                tl.device_assert(False, "scatter index out of bounds")
+            idx = tl.where(smask & valid, idx, -1).to(tl.int32)
+            matched = idx[:, None] == dst[None, :]
+            acc += tl.sum(tl.where(matched, value[:, None], 0.0), axis=0)
+            neg_zero = value.to(tl.int32, bitcast=True) == -2147483648
+            kind = tl.where(matched, tl.where(neg_zero[:, None], 1, 2), 0)
+            update_kind = tl.maximum(update_kind, tl.max(kind, axis=0))
+        addr = out_ptr + out_base + safe_dst * odim
+        active = dmask & (update_kind != 0)
+        base = tl.load(addr, mask=active, other=0).to(tl.float32)
+        result = tl.where(update_kind == 1, base, base + acc)
+        tl.store(addr, result.to(out_ptr.dtype.element_ty), mask=active)
 
 
 # --------------------------------------------------------------------------- #
@@ -628,6 +669,59 @@ def _run_lastdim(inp, index, src, out):
     return out
 
 
+def _prefer_nd_owner(inp, dim, index):
+    # A single affine destination owner avoids conflicting atomic updates.
+    # Restrict it to the existing owner tile budget and bound chunk work by
+    # two full-tensor passes. The established dense 2D last-axis fast path
+    # is selected before this guard in _run; all other axes use the same
+    # cost criterion. Wider or expensive reductions keep the generic path.
+    if inp.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    width = inp.shape[dim]
+    span = index.shape[dim]
+    if not 0 < width <= _DENSE_MAX_COLS or not 0 < span <= _DENSE_MAX_SRC:
+        return False
+    rows = index.numel() // span
+    chunks = triton.cdiv(span, _DENSE_CHUNK)
+    return rows * width * chunks <= 2 * inp.numel()
+
+
+def _run_nd_owner(inp, dim, index, src, out):
+    # Preserve all output rows outside index's non-scatter extents.
+    _copy(inp, out)
+    axes = [d for d in range(inp.ndim) if d != dim]
+    pad = [1] * (_MAXR - len(axes))
+    zeros = [0] * len(pad)
+    dims = pad + [index.shape[d] for d in axes]
+    ss = zeros + [src.stride(d) for d in axes]
+    ins = zeros + [index.stride(d) for d in axes]
+    outs = zeros + [out.stride(d) for d in axes]
+    width, span = out.shape[dim], index.shape[dim]
+    rows = index.numel() // span
+    block = min(128, max(32, triton.next_power_of_2(width)))
+    col_blocks = triton.cdiv(width, block)
+    grid = (min(rows * col_blocks, _MAX_GRID_X),)
+    _scatter_add_nd_owner_kernel[grid](
+        src,
+        index,
+        out,
+        rows,
+        width,
+        span,
+        col_blocks,
+        out.stride(dim),
+        index.stride(dim),
+        src.stride(dim),
+        *dims,
+        *ss,
+        *ins,
+        *outs,
+        BLOCK=block,
+        CHUNK=_DENSE_CHUNK,
+    )
+    return out
+
+
 def _run_generic(inp, dim, index, src, out):
     n = index.numel()
     dtype = inp.dtype
@@ -660,6 +754,7 @@ def _run_generic(inp, dim, index, src, out):
         buf,
         n,
         odim,
+        inp.shape[dim],
         idx_shape[0],
         idx_shape[1],
         idx_shape[2],
@@ -706,17 +801,58 @@ def _run(inp, dim, index, src, out):
         return out
     if _is_lastdim_fastpath(inp, d, index, src):
         return _run_lastdim(inp, index, src, out)
+    if _prefer_nd_owner(inp, d, index):
+        return _run_nd_owner(inp, d, index, src, out)
     return _run_generic(inp, d, index, src, out)
 
 
-def scatter_add(inp, dim, index, src):
-    logger.debug("GEMS_ASCEND SCATTER_ADD")
+def _invoke_scatter_add(inputs, params):
+    inp, src = inputs
     out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
-    return _run(inp, dim, index, src, out)
+    return _run(inp, params["dim"], params["index"], src, out)
+
+
+def _can_use_ascend_add(inp, dim, index, src):
+    # The Ascend ND kernel handles all axes and reads each operand using
+    # its own strides. It computes coordinates in int32 before widening.
+    if (
+        inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not 0 < inp.ndim <= _MAXR
+        or index.ndim != inp.ndim
+        or src.ndim != inp.ndim
+        or index.numel() == 0
+    ):
+        return False
+    for tensor in (inp, index, src):
+        if tensor.is_neg() or tensor.numel() > _INT32_MAX:
+            return False
+        if not tensor.is_contiguous() and not can_use_int32_index(tensor):
+            return False
+    _validate_scatter(inp, dim, index, src, "add")
+    return True
+
+
+def scatter_add(inp, dim, index, src):
+    if not _can_use_ascend_add(inp, dim, index, src):
+        from flag_gems.ops.scatter_add import scatter_add as common_scatter
+
+        return common_scatter(inp, dim, index, src)
+    logger.debug("GEMS_ASCEND SCATTER_ADD")
+    return _scatter_autograd(
+        [inp, src], {"dim": dim, "index": index}, invoke=_invoke_scatter_add
+    )
 
 
 def scatter_add_(x, dim, index, src):
+    if not _can_use_ascend_add(x, dim, index, src):
+        from flag_gems.ops.scatter_add import scatter_add_ as common_scatter
+
+        return common_scatter(x, dim, index, src)
     logger.debug("GEMS_ASCEND SCATTER_ADD_")
+    if has_internal_overlapping(x) == MemOverlap.Yes:
+        raise RuntimeError("scatter destination has internal overlap")
+    assert_no_overlap(x, index)
+    assert_no_overlap(x, src)
     if x.is_contiguous():
         return _run(x, dim, index, src, x)
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
