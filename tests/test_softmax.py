@@ -82,6 +82,43 @@ def test_softmax(shape, dtype, dim, neg_inf):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+_SOFTMAX_CASES = [(shape, dim) for shape in SHAPES for dim in DIM_LIST]
+_SOFTMAX_CASES += [((), 0), ((256,), 0), ((256,), -1), ((256, 256, 16), -1)]
+
+
+@pytest.mark.underscore_softmax
+@pytest.mark.parametrize("shape,dim", _SOFTMAX_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_underscore_softmax(shape, dim, dtype, neg_inf, caplog):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    op = flag_gems._softmax
+    ref = torch.nn.functional.softmax(utils.to_reference(inp, True), dim=dim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        out = op(inp, dim, False)
+    assert f"{utils.gems_log_prefix(op)} _SOFTMAX" in caplog.messages
+    assert out.dtype == dtype
+    utils.gems_assert_close(out, ref, dtype, equal_nan=True)
+
+
+@pytest.mark.underscore_softmax
+@pytest.mark.parametrize(
+    "dtype", [dt for dt in utils.FLOAT_DTYPES if dt != torch.float32]
+)
+@pytest.mark.parametrize("shape", [(32, 256), (0, 256), (256, 256, 16)])
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_underscore_softmax_half_to_float(dtype, shape, neg_inf):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    out = flag_gems._softmax(inp, -1, True)
+    assert out.dtype == torch.float32
+    ref = torch.nn.functional.softmax(utils.to_reference(inp, True), dim=-1)
+    utils.gems_assert_close(out, ref, torch.float32, equal_nan=True)
+
+
 @pytest.mark.softmax_out
 @pytest.mark.parametrize(
     "shape",
