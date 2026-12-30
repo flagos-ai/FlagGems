@@ -42,7 +42,8 @@ import triton.language as tl
 
 from flag_gems.runtime import device
 
-from .not_equal import not_equal_func
+from .not_equal import not_equal_broadcast, not_equal_func
+from .not_equal_scalar__opt import not_equal_scalar
 
 logger = logging.getLogger(__name__)
 device = device.name
@@ -86,12 +87,18 @@ def _not_equal_flat_kernel(X, Y, Out, N, BLOCK: tl.constexpr, EVEN: tl.constexpr
 
 
 def not_equal(A, B):
+    if not isinstance(A, torch.Tensor):
+        if isinstance(B, torch.Tensor):
+            return not_equal_scalar(B, A)
+        raise TypeError("not_equal: at least one operand must be a Tensor")
+    if not isinstance(B, torch.Tensor):
+        return not_equal_scalar(A, B)
     if A.device != B.device:
         if A.device.type == device:
             B = B.to(A.device)
         else:
             A = A.to(B.device)
-    logger.debug("GEMS_ENFLAME NOT_EQUAL")
+    logger.debug("GEMS_ENFLAME_GCU400 NOT_EQUAL")
     if (
         A.dtype is B.dtype
         and A.dtype in _FAST_DTYPES
@@ -107,8 +114,13 @@ def not_equal(A, B):
             num_warps = 4
         else:
             es = A.element_size()
-            block = max(8192, min(65536, 131072 // es))
-            num_warps = 4 if n <= (1 << 20) else 2
+            if n <= (1 << 18):
+                block, num_warps = 8192, 4
+            elif es <= 2 and n <= (3 << 18):
+                block, num_warps = 16384, 4
+            else:
+                block = max(8192, min(65536, 131072 // es))
+                num_warps = 4 if n <= (1 << 20) else 2
         grid = (triton.cdiv(n, block),)
         if n < _INT32_LIMIT and grid[0] <= _GRID_LIMIT:
             out = torch.empty_like(A, dtype=torch.bool)
@@ -122,4 +134,6 @@ def not_equal(A, B):
                 num_warps=num_warps,
             )
             return out
+    if A.shape != B.shape and not (A.is_complex() or B.is_complex()):
+        return not_equal_broadcast(A, B)
     return not_equal_func(A, B)

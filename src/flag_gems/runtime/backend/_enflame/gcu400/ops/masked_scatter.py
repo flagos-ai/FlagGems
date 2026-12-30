@@ -139,6 +139,10 @@ def masked_scatter_kernel(
 
 
 def masked_scatter_impl(inp, mask, source, N):
+    # An empty input scatters nothing; next_power_of_2(0) would yield tl.arange(0, 0).
+    if N == 0:
+        return inp
+
     if N <= 4096:
         BLOCK_SIZE = triton.next_power_of_2(N)
         num_warps = 4

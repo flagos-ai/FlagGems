@@ -132,3 +132,47 @@ def test__transformer_encoder_layer_fwd(
         utils.gems_assert_close(res_out, ref_out, dtype, atol=2e-1)
     else:
         utils.gems_assert_close(res_out, ref_out, dtype, atol=1e-1)
+
+
+@pytest.mark.transformer_encoder_layer_fwd
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("norm_first", [False, True])
+def test_transformer_encoder_dense_tails(dtype, norm_first):
+    # Use a partial attention tile and a partial FFN output tile.
+    batch, seq, embed, heads, hidden = 2, 35, 96, 3, 112
+    # Keep the inputs reproducible across backends and pytest selections.
+    generator = torch.Generator(device="cpu").manual_seed(0)
+
+    def randn(*shape, scale=1.0):
+        values = torch.randn(shape, dtype=torch.float32, generator=generator) * scale
+        return values.to(device=flag_gems.device, dtype=dtype)
+
+    args = (
+        randn(batch, seq, embed),
+        embed,
+        heads,
+        randn(3 * embed, embed, scale=embed**-0.5),
+        randn(3 * embed),
+        randn(embed, embed, scale=embed**-0.5),
+        randn(embed),
+        True,
+        norm_first,
+        1e-5,
+        randn(embed),
+        randn(embed),
+        randn(embed),
+        randn(embed),
+        randn(hidden, embed, scale=embed**-0.5),
+        randn(hidden),
+        randn(embed, hidden, scale=hidden**-0.5),
+        randn(embed),
+    )
+    # utils.to_reference honors utils.TO_CPU before the FP32 comparison.
+    ref_args = tuple(
+        utils.to_reference(value).float() if isinstance(value, torch.Tensor) else value
+        for value in args
+    )
+    expected = torch.ops.aten._transformer_encoder_layer_fwd(*ref_args)
+    result = flag_gems._transformer_encoder_layer_fwd(*args)
+    atol = 2e-3 if dtype == torch.float32 else 3e-2
+    utils.gems_assert_close(result, expected, dtype, atol=atol)

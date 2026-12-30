@@ -204,7 +204,7 @@ def _alpha_dropout_tail_block(n_tail):
 
 
 def alpha_dropout(input, p=0.5, train=True):
-    logger.debug("GEMS_KUNLUNXIN ALPHA_DROPOUT_FORWARD")
+    logger.debug("GEMS_KUNLUNXIN ALPHA_DROPOUT")
     if not train or p == 0:
         return input.clone()
     if p == 1:

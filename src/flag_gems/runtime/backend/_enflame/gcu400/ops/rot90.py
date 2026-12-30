@@ -24,6 +24,14 @@ from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
+_NUM_SPC = 48
+_SMALL_NUMEL = 131072
+_FLAT_COPY_BLOCK = 8192
+_TILE_MAX = 128
+_TILE_WARPS = 1
+_PAIR_TILES = 128
+_PAIR_TILES_WIDE = 64
+
 
 @triton.autotune(configs=runtime.get_tuned_config("rot90"), key=["n_elements"])
 @triton.jit
@@ -33,6 +41,7 @@ def rot90_kernel_2d(
     n_elements,
     M,
     N,
+    R,
     k_norm,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -42,6 +51,13 @@ def rot90_kernel_2d(
     Input shape: [M, N, D2, D3, ...]
     Output shape for k=1,3: [N, M, D2, D3, ...]
     Output shape for k=0,2: [M, N, D2, D3, ...]
+
+    dims [0, 1] are the two leading axes of a contiguous tensor, so the flat
+    index splits as ``plane * R + rest``: ``plane`` enumerates the [M, N]
+    plane in row-major order and ``rest`` (R = numel / (M * N), the product of
+    the trailing dims) is a contiguous run that both sides walk in the same
+    order. The rotation therefore permutes only ``plane`` while ``rest`` is
+    copied verbatim, which keeps the kernel correct for any rank >= 2.
 
     Formulas (verified):
     - k=0 (identity): out[i,j] = in[i,j] -> in_dim0=out_dim0, in_dim1=out_dim1
@@ -57,109 +73,388 @@ def rot90_kernel_2d(
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
+    # Trailing-dim run and its position inside the output plane.
+    rest = offsets % R
+    plane = offsets // R
+
     m_minus_1 = M - 1
     n_minus_1 = N - 1
 
-    if k_norm == 0:
-        # Identity case - output same shape as input [M, N, ...]
-        stride_0 = n_elements // M
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder % N
-
-        in_dim0 = out_dim0
-        in_dim1 = out_dim1
-
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
-
-    elif k_norm == 1:
-        # 90° clockwise - output shape [N, M, ...]
-        stride_0 = n_elements // N
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder % M
-
+    if k_norm == 1:
+        # 90 deg clockwise - output plane is [N, M]
+        out_dim0 = plane // M
+        out_dim1 = plane % M
         # out[i,j] = in[j, N-1-i] where i=out_dim0, j=out_dim1
-        in_dim0 = out_dim1
-        in_dim1 = n_minus_1 - out_dim0
-
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
+        in_plane = out_dim1 * N + (n_minus_1 - out_dim0)
 
     elif k_norm == 2:
-        # 180° - output same shape as input [M, N, ...]
-        stride_0 = n_elements // M
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder % N
-
+        # 180 deg - output plane is [M, N]
+        out_dim0 = plane // N
+        out_dim1 = plane % N
         # out[i,j] = in[M-1-i, N-1-j]
-        in_dim0 = m_minus_1 - out_dim0
-        in_dim1 = n_minus_1 - out_dim1
+        in_plane = (m_minus_1 - out_dim0) * N + (n_minus_1 - out_dim1)
 
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
-
-    else:  # k_norm == 3
-        # 270° clockwise - output shape [N, M, ...]
-        stride_0 = n_elements // N
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder % M
-
+    elif k_norm == 3:
+        # 270 deg clockwise - output plane is [N, M]
+        out_dim0 = plane // M
+        out_dim1 = plane % M
         # out[i,j] = in[M-1-j, i]
-        in_dim0 = m_minus_1 - out_dim1
-        in_dim1 = out_dim0
+        in_plane = (m_minus_1 - out_dim1) * N + out_dim0
 
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
+    else:  # k_norm == 0, identity (normally served by the flat-copy kernel)
+        in_plane = plane
 
-    x = tl.load(in_ptr + in_offset, mask=mask)
+    x = tl.load(in_ptr + in_plane * R + rest, mask=mask)
     tl.store(out_ptr + offsets, x, mask=mask)
 
 
+@triton.jit
+def _rot90_flat_copy_kernel(
+    in_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    # k=0: identity permutation, contiguous on both sides.
+    pid = tl.program_id(0)
+    num_ctas = tl.num_programs(0)
+    num_tiles = tl.cdiv(n_elements, BLOCK)
+    for tile in range(pid, num_tiles, num_ctas):
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        if EVEN:
+            v = tl.load(in_ptr + offs)
+            tl.store(out_ptr + offs, v)
+        else:
+            m = offs < n_elements
+            v = tl.load(in_ptr + offs, mask=m)
+            tl.store(out_ptr + offs, v, mask=m)
+
+
+@triton.jit
+def _rot90_k1_tile_kernel(
+    in_ptr,
+    out_ptr,
+    M,
+    N,
+    num_c_tiles,
+    num_tiles,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    U: tl.constexpr,
+):
+    # out[i, j] = in[j, N-1-i], out shape [N, M].  DMA-form load via a 2D
+    # block pointer with positive strides (N, 1); the raw store absorbs the
+    # row reversal with a -M stride on dim0 while its fast dim ascends.
+    pid = tl.program_id(0)
+    num_ctas = tl.num_programs(0)
+    ir = tl.arange(0, BLOCK_R)
+    ic = tl.arange(0, BLOCK_C)
+    t_last = num_tiles - 1
+    GU = num_ctas * U
+    for t0 in range(pid * U, num_tiles, GU):
+        ta = tl.minimum(t0, t_last)
+        rta = ta // num_c_tiles
+        cta = ta - rta * num_c_tiles
+        r0a = tl.minimum(rta * BLOCK_R, N - BLOCK_R)
+        c0a = tl.minimum(cta * BLOCK_C, M - BLOCK_C)
+        src_a = tl.make_block_ptr(
+            in_ptr,
+            (M, N),
+            (N, 1),
+            (c0a, N - BLOCK_R - r0a),
+            (BLOCK_C, BLOCK_R),
+            (1, 0),
+        )
+        va = tl.load(src_a)
+        if U == 2:
+            tb = tl.minimum(t0 + 1, t_last)
+            rtb = tb // num_c_tiles
+            ctb = tb - rtb * num_c_tiles
+            r0b = tl.minimum(rtb * BLOCK_R, N - BLOCK_R)
+            c0b = tl.minimum(ctb * BLOCK_C, M - BLOCK_C)
+            src_b = tl.make_block_ptr(
+                in_ptr,
+                (M, N),
+                (N, 1),
+                (c0b, N - BLOCK_R - r0b),
+                (BLOCK_C, BLOCK_R),
+                (1, 0),
+            )
+            vb = tl.load(src_b)
+        tl.store(
+            out_ptr + (r0a + BLOCK_R - 1 - ir)[:, None] * M + (c0a + ic)[None, :],
+            tl.trans(va),
+        )
+        if U == 2:
+            tl.store(
+                out_ptr + (r0b + BLOCK_R - 1 - ir)[:, None] * M + (c0b + ic)[None, :],
+                tl.trans(vb),
+            )
+
+
+@triton.jit
+def _rot90_k2_tile_kernel(
+    in_ptr,
+    out_ptr,
+    M,
+    N,
+    num_c_tiles,
+    num_tiles,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    U: tl.constexpr,
+):
+    # out[i, j] = in[M-1-i, N-1-j], out shape [M, N].  Descending fast-dim
+    # raw load + ascending raw store, same orientation, no transpose.
+    pid = tl.program_id(0)
+    num_ctas = tl.num_programs(0)
+    ir = tl.arange(0, BLOCK_R)
+    ic = tl.arange(0, BLOCK_C)
+    t_last = num_tiles - 1
+    GU = num_ctas * U
+    for t0 in range(pid * U, num_tiles, GU):
+        ta = tl.minimum(t0, t_last)
+        rta = ta // num_c_tiles
+        cta = ta - rta * num_c_tiles
+        r0a = tl.minimum(rta * BLOCK_R, M - BLOCK_R)
+        c0a = tl.minimum(cta * BLOCK_C, N - BLOCK_C)
+        va = tl.load(
+            in_ptr + (M - 1 - (r0a + ir))[:, None] * N + (N - 1 - (c0a + ic))[None, :]
+        )
+        if U == 2:
+            tb = tl.minimum(t0 + 1, t_last)
+            rtb = tb // num_c_tiles
+            ctb = tb - rtb * num_c_tiles
+            r0b = tl.minimum(rtb * BLOCK_R, M - BLOCK_R)
+            c0b = tl.minimum(ctb * BLOCK_C, N - BLOCK_C)
+            vb = tl.load(
+                in_ptr
+                + (M - 1 - (r0b + ir))[:, None] * N
+                + (N - 1 - (c0b + ic))[None, :]
+            )
+        tl.store(out_ptr + (r0a + ir)[:, None] * N + (c0a + ic)[None, :], va)
+        if U == 2:
+            tl.store(out_ptr + (r0b + ir)[:, None] * N + (c0b + ic)[None, :], vb)
+
+
+@triton.jit
+def _rot90_k3_tile_kernel(
+    in_ptr,
+    out_ptr,
+    M,
+    N,
+    num_c_tiles,
+    num_tiles,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    U: tl.constexpr,
+    NEW_FORM: tl.constexpr,
+):
+    # out[i, j] = in[M-1-j, i], out shape [N, M].
+    pid = tl.program_id(0)
+    num_ctas = tl.num_programs(0)
+    ir = tl.arange(0, BLOCK_R)
+    ic = tl.arange(0, BLOCK_C)
+    t_last = num_tiles - 1
+    GU = num_ctas * U
+    for t0 in range(pid * U, num_tiles, GU):
+        ta = tl.minimum(t0, t_last)
+        rta = ta // num_c_tiles
+        cta = ta - rta * num_c_tiles
+        r0a = tl.minimum(rta * BLOCK_R, N - BLOCK_R)
+        c0a = tl.minimum(cta * BLOCK_C, M - BLOCK_C)
+        if NEW_FORM:
+            va = tl.load(
+                tl.make_block_ptr(
+                    in_ptr,
+                    (M, N),
+                    (N, 1),
+                    (M - BLOCK_C - c0a, r0a),
+                    (BLOCK_C, BLOCK_R),
+                    (1, 0),
+                )
+            )
+        else:
+            va = tl.load(
+                in_ptr + (M - 1 - (c0a + ic))[:, None] * N + (r0a + ir)[None, :]
+            )
+        if U == 2:
+            tb = tl.minimum(t0 + 1, t_last)
+            rtb = tb // num_c_tiles
+            ctb = tb - rtb * num_c_tiles
+            r0b = tl.minimum(rtb * BLOCK_R, N - BLOCK_R)
+            c0b = tl.minimum(ctb * BLOCK_C, M - BLOCK_C)
+            if NEW_FORM:
+                vb = tl.load(
+                    tl.make_block_ptr(
+                        in_ptr,
+                        (M, N),
+                        (N, 1),
+                        (M - BLOCK_C - c0b, r0b),
+                        (BLOCK_C, BLOCK_R),
+                        (1, 0),
+                    )
+                )
+            else:
+                vb = tl.load(
+                    in_ptr + (M - 1 - (c0b + ic))[:, None] * N + (r0b + ir)[None, :]
+                )
+        if NEW_FORM:
+            tl.store(
+                out_ptr + (r0a + ir)[:, None] * M + (c0a + BLOCK_C - 1 - ic)[None, :],
+                tl.trans(va),
+            )
+        else:
+            dst_a = tl.make_block_ptr(
+                out_ptr, (N, M), (M, 1), (r0a, c0a), (BLOCK_R, BLOCK_C), (1, 0)
+            )
+            tl.store(dst_a, tl.trans(va))
+        if U == 2:
+            if NEW_FORM:
+                tl.store(
+                    out_ptr
+                    + (r0b + ir)[:, None] * M
+                    + (c0b + BLOCK_C - 1 - ic)[None, :],
+                    tl.trans(vb),
+                )
+            else:
+                dst_b = tl.make_block_ptr(
+                    out_ptr, (N, M), (M, 1), (r0b, c0b), (BLOCK_R, BLOCK_C), (1, 0)
+                )
+                tl.store(dst_b, tl.trans(vb))
+
+
+def _prev_pow2(value):
+    block = _TILE_MAX
+    while block > value:
+        block //= 2
+    return block
+
+
+def _launch_tiled(inp, out, k_norm, M, N):
+    if k_norm == 2:
+        r_dim, c_dim = M, N
+    else:
+        r_dim, c_dim = N, M
+    block_r = min(_TILE_MAX, _prev_pow2(r_dim))
+    block_c = min(_TILE_MAX, _prev_pow2(c_dim))
+    num_r_tiles = triton.cdiv(r_dim, block_r)
+    num_c_tiles = triton.cdiv(c_dim, block_c)
+    num_tiles = num_r_tiles * num_c_tiles
+    # k3 pairs tiles from 1024^2-class grids on; k1/k2 pair from 2048^2-class
+    # grids, plus 1024^2-class for 4-byte dtypes
+    if k_norm == 3:
+        unroll = 2 if num_tiles >= _PAIR_TILES_WIDE else 1
+    elif num_tiles >= _PAIR_TILES or (
+        num_tiles >= _PAIR_TILES_WIDE and inp.element_size() == 4
+    ):
+        unroll = 2
+    else:
+        unroll = 1
+    grid = (min(_NUM_SPC, triton.cdiv(num_tiles, unroll)),)
+    if k_norm == 1:
+        kernel = _rot90_k1_tile_kernel
+    elif k_norm == 2:
+        kernel = _rot90_k2_tile_kernel
+    else:
+        kernel = _rot90_k3_tile_kernel
+    with torch_device_fn.device(inp.device):
+        if k_norm == 3:
+            kernel[grid](
+                inp,
+                out,
+                M,
+                N,
+                num_c_tiles,
+                num_tiles,
+                BLOCK_R=block_r,
+                BLOCK_C=block_c,
+                U=unroll,
+                NEW_FORM=unroll == 2 or inp.element_size() == 4,
+                num_warps=_TILE_WARPS,
+            )
+        else:
+            kernel[grid](
+                inp,
+                out,
+                M,
+                N,
+                num_c_tiles,
+                num_tiles,
+                BLOCK_R=block_r,
+                BLOCK_C=block_c,
+                U=unroll,
+                num_warps=_TILE_WARPS,
+            )
+
+
 def rot90_2d(inp, k, dims, out):
-    """Handle the case when dims = [0, 1] using optimized Triton kernel."""
+    """Handle the case when dims = [0, 1] with size-dispatched kernels."""
     M = inp.shape[dims[0]]
     N = inp.shape[dims[1]]
     n_elements = out.numel()
     if n_elements == 0:
         return
 
+    # Trailing dims after the rotated plane form one contiguous run of R
+    # elements that the permutation copies verbatim (see rot90_kernel_2d).
+    R = n_elements // (M * N)
     # Normalize k to 0, 1, 2, 3
     k_norm = ((k % 4) + 4) % 4
 
-    grid = lambda META: (triton.cdiv(n_elements, META["BLOCK_SIZE"]),)
-    with torch_device_fn.device(inp.device):
-        rot90_kernel_2d[grid](
-            inp,
-            out,
-            n_elements,
-            M,
-            N,
-            k_norm,
+    if k_norm == 0:
+        grid = (min(_NUM_SPC, triton.cdiv(n_elements, _FLAT_COPY_BLOCK)),)
+        with torch_device_fn.device(inp.device):
+            _rot90_flat_copy_kernel[grid](
+                inp,
+                out,
+                n_elements,
+                BLOCK=_FLAT_COPY_BLOCK,
+                EVEN=n_elements % _FLAT_COPY_BLOCK == 0,
+                num_warps=4,
+            )
+        return
+
+    # The tiled kernels tile a single [M, N] plane with unit-stride rows, so
+    # they only cover the rank-2 layout; a rank-n input with trailing dims
+    # keeps the flat kernel, which handles the R run natively.
+    if n_elements <= _SMALL_NUMEL or R > 1:
+        grid = lambda META: (triton.cdiv(n_elements, META["BLOCK_SIZE"]),)
+        with torch_device_fn.device(inp.device):
+            rot90_kernel_2d[grid](inp, out, n_elements, M, N, R, k_norm)
+    else:
+        _launch_tiled(inp, out, k_norm, M, N)
+
+
+def _normalize_dims(dims):
+    if isinstance(dims, int):
+        raise TypeError("rot90(): argument 'dims' must be tuple of ints, not int")
+    return tuple(dims)
+
+
+def _rot90_impl(input, k, dims):
+    """Rotate the input tensor without attaching an autograd node."""
+    dims = _normalize_dims(dims)
+    ndim = input.ndim
+    if ndim < 2 or len(dims) != 2:
+        raise RuntimeError(
+            "rot90 requires at least two dimensions and two rotation axes"
         )
+    dim0, dim1 = dims
+    if not -ndim <= dim0 < ndim or not -ndim <= dim1 < ndim:
+        raise RuntimeError("rot90 rotation axes are out of range")
+    # ATen accepts negative plane indices; the permute bookkeeping below indexes lists directly.
+    dim0 %= ndim
+    dim1 %= ndim
+    if dim0 == dim1:
+        raise RuntimeError("rot90 rotation axes must be different")
 
-
-def rot90(input, k=1, dims=[0, 1]):
-    """
-    Rotate an n-D tensor by 90 degrees in the plane specified by dims.
-
-    Args:
-        input: the input tensor
-        k: number of times to rotate (default: 1)
-        dims: axis to rotate (default: [0, 1])
-
-    Returns:
-        Rotated tensor
-    """
     logger.debug("GEMS_ENFLAME_GCU400 ROT90")
     x = input
     if not x.is_contiguous():
         x = x.contiguous()
 
-    dim0, dim1 = dims[0], dims[1]
     M = x.shape[dim0]
     N = x.shape[dim1]
 
@@ -179,7 +474,7 @@ def rot90(input, k=1, dims=[0, 1]):
 
     if dim0 == 0 and dim1 == 1:
         # Direct path for dims = [0, 1]
-        rot90_2d(x, k, dims, out)
+        rot90_2d(x, k, (0, 1), out)
     else:
         # General case: transpose to bring dims to [0, 1], rotate, transpose back
         ndim = x.ndim
@@ -202,8 +497,52 @@ def rot90(input, k=1, dims=[0, 1]):
 
         # Transpose, rotate 2D plane, transpose back
         x_transposed = x.permute(perm)
-        out_transposed = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        rot90_2d(x_transposed, k, [0, 1], out_transposed)
+        # The swapped plane dims (k=1/3) land on axes 0/1 in permuted space.
+        transposed_shape = [x.shape[d] for d in perm]
+        if k_norm == 1 or k_norm == 3:
+            transposed_shape[0], transposed_shape[1] = (
+                transposed_shape[1],
+                transposed_shape[0],
+            )
+        out_transposed = torch.empty(transposed_shape, device=x.device, dtype=x.dtype)
+        rot90_2d(x_transposed.contiguous(), k, [0, 1], out_transposed)
         out.copy_(out_transposed.permute(inverse_perm))
 
     return out
+
+
+def rot90_backward(grad, k=1, dims=[0, 1]):
+    """Rotate the output gradient in the opposite direction in one launch."""
+    logger.debug("GEMS_ENFLAME_GCU400 ROT90_BACKWARD")
+    return _rot90_impl(grad.resolve_neg(), -k, dims)
+
+
+class Rot90AutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, k, dims):
+        ctx.k = k
+        ctx.dims = dims
+        return _rot90_impl(input, k, dims)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return rot90_backward(grad_output, ctx.k, ctx.dims), None, None
+
+
+def rot90(input, k=1, dims=[0, 1]):
+    """
+    Rotate an n-D tensor by 90 degrees in the plane specified by dims.
+
+    Args:
+        input: the input tensor
+        k: number of times to rotate (default: 1)
+        dims: axis to rotate (default: [0, 1])
+
+    Returns:
+        Rotated tensor
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 ROT90")
+    dims = _normalize_dims(dims)
+    if torch.is_grad_enabled() and input.requires_grad:
+        return Rot90AutogradFunction.apply(input, k, dims)
+    return _rot90_impl(input, k, dims)

@@ -29,5 +29,5 @@ def log_func(x):
 
 
 def log(A):
-    logger.debug("GEMS_TSINGMICRO LOG")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOG")
     return log_func(A)

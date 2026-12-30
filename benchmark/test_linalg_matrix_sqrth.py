@@ -19,14 +19,7 @@ import flag_gems
 
 from . import base, consts
 from .conftest import Config
-
-pytestmark = pytest.mark.skipif(
-    not hasattr(torch.ops.aten, "linalg_matrix_sqrth"),
-    reason=(
-        "linalg_matrix_sqrth requires PyTorch nightly 2026-06-27 or newer, "
-        "or PyTorch 2.15+"
-    ),
-)
+from .test_linalg_matrix_sqrth_backward import _reference_forward
 
 CORE_SHAPES = [
     (1, 1),
@@ -74,11 +67,19 @@ class MatrixSqrthOutBenchmark(MatrixSqrthBenchmark):
             yield inp, {"out": out}
 
 
+def _reference_sqrth_out(inp, *, out):
+    if hasattr(torch.ops.aten, "linalg_matrix_sqrth"):
+        return torch.ops.aten.linalg_matrix_sqrth.out(inp, out=out)
+    out.copy_(_reference_forward(inp))
+    return out
+
+
 @pytest.mark.linalg_matrix_sqrth
 def test_linalg_matrix_sqrth():
     bench = MatrixSqrthBenchmark(
         op_name="linalg_matrix_sqrth",
-        torch_op=torch.ops.aten.linalg_matrix_sqrth.default,
+        torch_op=_reference_forward,
+        gems_op=flag_gems.linalg_matrix_sqrth,
         dtypes=DTYPES,
     )
     bench.run()
@@ -88,7 +89,8 @@ def test_linalg_matrix_sqrth():
 def test_linalg_matrix_sqrth_out():
     bench = MatrixSqrthOutBenchmark(
         op_name="linalg_matrix_sqrth_out",
-        torch_op=torch.ops.aten.linalg_matrix_sqrth.out,
+        torch_op=_reference_sqrth_out,
+        gems_op=flag_gems.linalg_matrix_sqrth_out,
         dtypes=DTYPES,
     )
     bench.run()
