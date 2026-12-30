@@ -304,6 +304,7 @@ from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumul
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
+from .var_mean import var_mean
 from .weight_int8pack_mm import weight_int8pack_mm
 from .weight_norm_interface_backward import weight_norm_interface_backward
 from .zero import zero, zero_, zero_out
@@ -623,6 +624,7 @@ __all__ = [
     "triplet_margin_loss",
     "upsample_linear1d",
     "upsample_nearest2d",
+    "var_mean",
     "weight_int8pack_mm",
     "weight_norm_interface_backward",
     "zero",
