@@ -295,6 +295,7 @@ from .special_shifted_chebyshev_polynomial_w import (
 )
 from .standard_gamma_grad import standard_gamma_grad
 from .tanh import tanh
+from .tile import tile
 from .to_copy import to_copy
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
@@ -616,6 +617,7 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_w",
     "standard_gamma_grad",
     "tanh",
+    "tile",
     "to_copy",
     "topk_w8a16_fp8",
     "triangular_solve",
