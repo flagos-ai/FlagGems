@@ -383,6 +383,12 @@ class _PowTensorTensor(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, exponent, result = ctx.saved_tensors
+        if device.vendor_name == "kunlunxin":
+            from _kunlunxin.utils.pow_backward import _tensor_tensor_backward
+
+            return _tensor_tensor_backward(
+                x, exponent, result, grad, ctx.needs_input_grad
+            )
         # A frozen operand does not need its derivative, temporary buffer, or
         # broadcast reduction. Keep the established arithmetic/rounding order.
         need_x, need_exponent = ctx.needs_input_grad
