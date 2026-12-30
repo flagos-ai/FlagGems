@@ -165,8 +165,8 @@ def test_generic_autograd_fallthrough_preserves_cpu_and_meta_autograd(reg_key):
         z = (x + y).log().tanh().clone()
         assert z.requires_grad and z.grad_fn is not None
         z.sum().backward()
-        assert torch.allclose(x.grad, expected_x.grad)
-        assert torch.allclose(y.grad, expected_y.grad)
+        assert torch.equal(x.grad, expected_x.grad)
+        assert torch.equal(y.grad, expected_y.grad)
 
         # CPU abs (which delegates to abs.out internally) must not crash with
         # the out= autograd RuntimeError and must compute exact gradients.
