@@ -35,7 +35,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice as _ld
 
 
 def _vendor_sort(*args, **kwargs):
@@ -217,7 +216,7 @@ def _lse_dense(
         else:
             x = raw.to(tl.float32)
         mx = tl.max(tl.where(rmask, x, float("-inf")), axis=0)
-        e = tl.where(rmask, _ld.exp(x - mx[None, :]), 0.0)
+        e = tl.where(rmask, tl.exp(x - mx[None, :]), 0.0)
         s = _bfly(e, NP2R, BLOCK_CI)
         ls = tl.log(s)
         tl.store(OUT + ptr, (tl.where(rmask, x, 0.0) - mx[None, :]) - ls, mask=rmask)
@@ -243,7 +242,7 @@ def _lse_dense(
                 x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
             else:
                 x = raw.to(tl.float32)
-            s += _ld.exp(x - mx)
+            s += tl.exp(x - mx)
         ls = tl.log(s)
         for r in range(0, R):
             raw = tl.load(V + base + r * INNER, mask=m, other=0.0)
@@ -273,11 +272,11 @@ def _lse_wide(
     if F64:
         x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
         mx = tl.max(tl.where(rm, x, float("-inf")), axis=0)
-        s = tl.sum(tl.where(rm, _ld.exp(x - mx), 0.0), axis=0)
+        s = tl.sum(tl.where(rm, tl.exp(x - mx), 0.0), axis=0)
     else:
         x = raw.to(tl.float32)
         mx = tl.max(tl.where(rm, x, float("-inf")), axis=0)
-        s = tl.sum(tl.where(rm, _ld.exp(x - mx), 0.0), axis=0)
+        s = tl.sum(tl.where(rm, tl.exp(x - mx), 0.0), axis=0)
     ls = tl.log(s)
     tl.store(OUT + base + r, (tl.where(rm, x, 0.0) - mx) - ls, mask=rm)
 
@@ -335,7 +334,7 @@ def _group_lse(
             x = raw.to(tl.float32).to(tl.float64) if VIA32 else raw.to(tl.float64)
         else:
             x = raw.to(tl.float32)
-        s += _ld.exp(x - mx)
+        s += tl.exp(x - mx)
     ls = tl.log(s)
     for j in range(lo, hi):
         p = tl.load(ORDER + j)
@@ -368,7 +367,7 @@ def _bwd_dense(DY, OUT, DO, R, INNER, OI, F64: tl.constexpr, BLOCK_CI: tl.conste
         for r in range(0, R):
             dy = tl.load(DY + base + r * INNER, mask=m, other=0.0).to(tl.float64)
             ov = tl.load(OUT + base + r * INNER, mask=m, other=0.0).to(tl.float64)
-            tl.store(DO + base + r * INNER, dy - _ld.exp(ov) * acc, mask=m)
+            tl.store(DO + base + r * INNER, dy - tl.exp(ov) * acc, mask=m)
     else:
         acc = tl.zeros([BLOCK_CI], dtype=tl.float32)
         for r in range(0, R):
@@ -376,7 +375,7 @@ def _bwd_dense(DY, OUT, DO, R, INNER, OI, F64: tl.constexpr, BLOCK_CI: tl.conste
         for r in range(0, R):
             dy = tl.load(DY + base + r * INNER, mask=m, other=0.0).to(tl.float32)
             ov = tl.load(OUT + base + r * INNER, mask=m, other=0.0).to(tl.float32)
-            tl.store(DO + base + r * INNER, dy - _ld.exp(ov) * acc, mask=m)
+            tl.store(DO + base + r * INNER, dy - tl.exp(ov) * acc, mask=m)
 
 
 @triton.jit
@@ -419,7 +418,7 @@ def _bwd_gwrite(
             dy = tl.load(DY + p * Dn + off, mask=md, other=0.0).to(tl.float32)
             ov = tl.load(OUT + p * Dn + off, mask=md, other=0.0).to(tl.float32)
             a = tl.load(ACC + g * Dn + off, mask=md, other=0.0).to(tl.float32)
-        tl.store(DO + p * Dn + off, dy - _ld.exp(ov) * a, mask=md)
+        tl.store(DO + p * Dn + off, dy - tl.exp(ov) * a, mask=md)
 
 
 # --------------------------------------------------------------------------
@@ -1153,9 +1152,9 @@ def _bwd_fast_strides8(strides):
 # common ranks with the launch overhead removed.
 #
 # All reductions walk their axis in ascending member order in the values' own
-# dtype and exp comes from libdevice, so the arithmetic per element matches the
-# general path and the native kernel; the speedup comes from fusing the
-# coordinate join into the producer kernels instead of the launch count.
+# dtype, so the arithmetic per element matches the general path and the native
+# kernel; the speedup comes from fusing the coordinate join into the producer
+# kernels instead of the launch count.
 @triton.jit
 def _bwd_join(
     g_vals,
@@ -1208,7 +1207,7 @@ def _bwd_contiguous_long(dy, y_vals, o_vals, R: tl.constexpr, BLOCK: tl.constexp
     grad = tl.load(dy + row * R + col, mask=mask, other=0.0)
     value = tl.load(y_vals + row * R + col, mask=mask, other=0.0)
     total = tl.sum(grad, axis=0)
-    tl.store(o_vals + row * R + col, grad - _ld.exp(value) * total, mask=mask)
+    tl.store(o_vals + row * R + col, grad - tl.exp(value) * total, mask=mask)
 
 
 @triton.jit
@@ -1265,7 +1264,7 @@ def _bwd_fast_dense(
             )
             g2 = tl.load(dy + ptr + r0 * INNER, mask=m3, other=0.0)
             ov = tl.load(y_vals + ptr + r0 * INNER, mask=m3, other=0.0)
-            res = g2 - _ld.exp(ov) * acc[:, None, :]
+            res = g2 - tl.exp(ov) * acc[:, None, :]
             tl.store(o_vals + ptr + r0 * INNER, res, mask=m3)
     else:
         acc = tl.zeros([BLOCK_ROWS, BLOCK_CI], dtype=tl.float32)
@@ -1286,7 +1285,7 @@ def _bwd_fast_dense(
             )
             g2 = tl.load(dy + ptr + r0 * INNER, mask=m3, other=0.0)
             ov = tl.load(y_vals + ptr + r0 * INNER, mask=m3, other=0.0)
-            res = g2 - _ld.exp(ov) * acc[:, None, :]
+            res = g2 - tl.exp(ov) * acc[:, None, :]
             tl.store(o_vals + ptr + r0 * INNER, res, mask=m3)
 
 
@@ -1359,7 +1358,7 @@ def _bwd_fast_gwrite(
             g2 = tl.load(dy + p * Dn + off, mask=md, other=0.0).to(tl.float32)
             ov = tl.load(y_vals + p * Dn + off, mask=md, other=0.0).to(tl.float32)
             a = tl.load(ACC + g * Dn + off, mask=md, other=0.0).to(tl.float32)
-        tl.store(DO + p * Dn + off, g2 - _ld.exp(ov) * a, mask=md)
+        tl.store(DO + p * Dn + off, g2 - tl.exp(ov) * a, mask=md)
 
 
 def _bwd_fast_backward(

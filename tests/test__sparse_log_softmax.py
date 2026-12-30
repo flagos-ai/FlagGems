@@ -48,6 +48,21 @@ def _constructible_dtype(dtype):
     return _DTYPE_CONSTRUCTIBLE.get(dtype, True)
 
 
+def _reference_input(inp):
+    """Return an independent oracle input, using CPU on Ascend.
+
+    Ascend has no native ``aten::_sparse_log_softmax`` kernel, so the ATen
+    reference must run on CPU.  Preserve the autograd metadata expected by the
+    sparse backward tests.
+    """
+    if flag_gems.vendor_name == "ascend":
+        cpu_inp = inp.detach().cpu()
+        if inp.requires_grad:
+            cpu_inp.requires_grad_(True)
+        return tu.to_reference(cpu_inp)
+    return tu.to_reference(inp)
+
+
 SUPPORTED_DTYPES = [torch.float32] + (
     [torch.float64] if utils.fp64_is_supported else []
 )
@@ -468,7 +483,7 @@ def _uncoalesced_input(shape, sparse_dim, dtype, dim):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax(shape, sparse_dim, dim, value_range, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, value_range, dim=dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -480,7 +495,7 @@ def test__sparse_log_softmax(shape, sparse_dim, dim, value_range, dtype):
 @pytest.mark.parametrize("in_dtype,out_dtype", CONVERSION_ROWS)
 def test__sparse_log_softmax_int_conversion(in_dtype, out_dtype):
     inp = _sparse_input(_PARAM_SHAPE, _PARAM_SPARSE_DIM, in_dtype, dim=_PARAM_DIM)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.int(ref_inp, _PARAM_DIM, out_dtype)
     res_out = flag_gems._sparse_log_softmax(inp, _PARAM_DIM, dtype=out_dtype)
@@ -492,7 +507,7 @@ def test__sparse_log_softmax_int_conversion(in_dtype, out_dtype):
 @pytest.mark.parametrize("dtype", DEFAULT_DTYPE_DTYPES)
 def test__sparse_log_softmax_int_default_dtype(dtype):
     inp = _sparse_input(_PARAM_SHAPE, _PARAM_SPARSE_DIM, dtype, dim=_PARAM_DIM)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.int(ref_inp, _PARAM_DIM)
     res_out = flag_gems._sparse_log_softmax(inp, _PARAM_DIM)
@@ -505,7 +520,7 @@ def test__sparse_log_softmax_int_default_dtype(dtype):
 @pytest.mark.parametrize("dtype,scenario", SPECIAL_CASES)
 def test__sparse_log_softmax_special_values(shape, sparse_dim, dim, dtype, scenario):
     inp = _sparse_special_input(shape, sparse_dim, dtype, scenario, dim=dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -519,7 +534,7 @@ def test__sparse_log_softmax_int_special_values(in_dtype, out_dtype, scenario):
     inp = _sparse_special_input(
         _PARAM_SHAPE, _PARAM_SPARSE_DIM, in_dtype, scenario, dim=_PARAM_DIM
     )
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.int(ref_inp, _PARAM_DIM, out_dtype)
     res_out = flag_gems._sparse_log_softmax(inp, _PARAM_DIM, dtype=out_dtype)
@@ -532,7 +547,7 @@ def test__sparse_log_softmax_int_special_values(in_dtype, out_dtype, scenario):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_backward(shape, sparse_dim, dim, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, dim=dim, requires_grad=True)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -566,7 +581,7 @@ def test__sparse_log_softmax_backward(shape, sparse_dim, dim, dtype):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_empty_input(shape, sparse_dim, dim, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, nnz=0, dim=dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -579,7 +594,7 @@ def test__sparse_log_softmax_empty_input(shape, sparse_dim, dim, dtype):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_uncoalesced_input(shape, sparse_dim, dim, dtype):
     inp = _uncoalesced_input(shape, sparse_dim, dtype, dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
@@ -594,7 +609,7 @@ def test__sparse_log_softmax_uncoalesced_input(shape, sparse_dim, dim, dtype):
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_out(shape, sparse_dim, dim, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, dim=dim)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
     ref_out = _empty_coo_like(ref_inp)
     res_out = _empty_coo_like(inp)
 
@@ -671,7 +686,7 @@ def test_sparse_log_softmax_dispatch():
     res_int = flag_gems._sparse_log_softmax_int(inp, 1, torch.float32)
     o = torch.empty_like(inp)
     res_out = flag_gems._sparse_log_softmax_out(inp, 1, False, out=o)
-    ref = torch.ops.aten._sparse_log_softmax(utils.to_reference(inp), 1)
+    ref = torch.ops.aten._sparse_log_softmax(_reference_input(inp), 1)
     assert res.shape == ref.shape
     assert torch.equal(res._indices().cpu(), ref._indices().cpu())
     assert torch.equal(res_int._indices().cpu(), ref._indices().cpu())
@@ -768,7 +783,7 @@ def test__sparse_log_softmax_backward_support_diff(
     shape, sparse_dim, dim, scenario, dtype
 ):
     inp = _sparse_input(shape, sparse_dim, dtype, dim=dim, requires_grad=True)
-    ref_inp = tu.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
