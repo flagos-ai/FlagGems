@@ -229,23 +229,31 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
     UNROLL = 2 if is_double else 4
     N = x.numel()
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
-    # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
-    # hence we cannot obtain the per thread offset as in Pytorch.
-    increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(
-        increment, generator=generator
-    )
+    # MetaX ATen advances a Generator offset by exactly 4 per exponential_ call
+    # for every shape and dtype, and vLLM relies on that contract to discard a
+    # draw via `gen.set_offset(gen.get_offset() - 4)`. Reserve the same 4 units
+    # so rewinding restores the pre-call state (Issue #8764).
+    philox_seed, philox_offset = philox_backend_seed_offset(4, generator=generator)
+    # The kernel consumes counters [offset, offset + grid * BLOCK), so feeding
+    # the 4-unit offset straight to it would make consecutive calls overlap (and
+    # replays rewind to the middle of the previous call's range). The generator
+    # state only exposes seed and offset, so place the call index (offset / 4)
+    # in the high counter word and start the per-program counters at zero.
+    # Each call then owns a disjoint counter range, and rewinding the offset by
+    # 4 restores the same call index and redraws the exact same stream.
+    call_index = (philox_offset >> 2) & 0x7FFFFFFF  # keep kernel_offset int64
+    kernel_offset = call_index << 32
     eps = torch.finfo(dtype).eps
     x_ = x if inplace else torch.empty(x.size(), dtype=dtype, device=device)
     type_index = lst.index(dtype)
     with torch_device_fn.device(device):
         if lambd == 1.0:
             fused_exponential_kernel_opt[grid_fn](
-                x_, N, type_index, philox_seed, philox_offset
+                x_, N, type_index, philox_seed, kernel_offset
             )
         else:
             fused_exponential_kernel[grid_fn](
-                x_, N, is_double, lambd, eps, philox_seed, philox_offset
+                x_, N, is_double, lambd, eps, philox_seed, kernel_offset
             )
     if not inplace:
         x.copy_(x_)

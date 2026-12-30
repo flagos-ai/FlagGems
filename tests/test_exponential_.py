@@ -254,3 +254,126 @@ def test_exponential_race_matches_categorical(seed):
         f"{expected:.0f} +/- {stderr:.0f} (5 sigma); the exponential noise no "
         "longer matches Exp(1)"
     )
+
+
+@pytest.mark.exponential_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX offset contract")
+@pytest.mark.parametrize("size", [1, 16, 151936])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64]
+)
+def test_metax_exponential_generator_offset_rewind(size, dtype):
+    """MetaX exponential_ must advance a Generator offset by exactly 4 (#8764).
+
+    vLLM discards a sampled request by rewinding its per-request generator with
+    ``gen.set_offset(gen.get_offset() - 4)``. MetaX ATen's ``exponential_``
+    advances the offset by 4 for every shape and dtype, so the FlagGems
+    override must follow the same contract or the discarded draw cannot be
+    rolled back and every later sample uses a shifted noise tensor.
+    """
+    seed = 1234
+    control_gen = torch.Generator(device=flag_gems.device).manual_seed(seed)
+    trial_gen = torch.Generator(device=flag_gems.device).manual_seed(seed)
+    before = trial_gen.get_state().clone()
+    pre_offset = trial_gen.get_offset()
+
+    control = torch.empty(size, device=flag_gems.device, dtype=dtype)
+    discarded = torch.empty_like(control)
+    subsequent = torch.empty_like(control)
+    with flag_gems.use_gems(include=["exponential_"]):
+        control.exponential_(generator=control_gen)
+        discarded.exponential_(generator=trial_gen)
+        post_offset = trial_gen.get_offset()
+
+        assert post_offset - pre_offset == 4
+        assert torch.equal(discarded, control)
+
+        trial_gen.set_offset(post_offset - 4)
+        assert trial_gen.get_offset() == pre_offset
+        assert torch.equal(trial_gen.get_state(), before)
+        subsequent.exponential_(generator=trial_gen)
+    assert torch.equal(subsequent, control)
+
+
+@pytest.mark.exponential_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX offset contract")
+@pytest.mark.parametrize("size", [16, 151936])
+def test_metax_exponential_row_view_offset_rewind(size):
+    """Per-request rows, the vLLM call shape, use the same rewind contract."""
+    control_gen = torch.Generator(device=flag_gems.device).manual_seed(4321)
+    trial_gen = torch.Generator(device=flag_gems.device).manual_seed(4321)
+    before = trial_gen.get_state().clone()
+    rows = torch.empty((2, size), device=flag_gems.device, dtype=torch.float32)
+
+    with flag_gems.use_gems(include=["exponential_"]):
+        rows[0].exponential_(generator=control_gen)
+        pre_offset = trial_gen.get_offset()
+        rows[1].exponential_(generator=trial_gen)
+        post_offset = trial_gen.get_offset()
+        assert post_offset - pre_offset == 4
+        assert torch.equal(rows[0], rows[1])
+
+        trial_gen.set_offset(post_offset - 4)
+        assert torch.equal(trial_gen.get_state(), before)
+        subsequent = torch.empty(size, device=flag_gems.device, dtype=torch.float32)
+        subsequent.exponential_(generator=trial_gen)
+    assert torch.equal(subsequent, rows[0])
+
+
+@pytest.mark.exponential_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX offset contract")
+@pytest.mark.parametrize("size", [16, 151936])
+def test_metax_exponential_default_generator_offset_rewind(size):
+    """The default generator follows the same 4-unit rewind contract (#8764)."""
+    from flag_gems.runtime import torch_device_fn
+
+    generator = torch_device_fn.default_generators[torch_device_fn.current_device()]
+    saved = generator.get_state().clone()
+    try:
+        generator.manual_seed(1234)
+        before = generator.get_state().clone()
+        pre_offset = generator.get_offset()
+        control = torch.empty(size, device=flag_gems.device, dtype=torch.float32)
+        subsequent = torch.empty_like(control)
+
+        flag_gems.exponential_(control)
+        post_offset = generator.get_offset()
+        assert post_offset - pre_offset == 4
+
+        generator.set_offset(post_offset - 4)
+        assert torch.equal(generator.get_state(), before)
+        flag_gems.exponential_(subsequent)
+        assert torch.equal(subsequent, control)
+    finally:
+        generator.set_state(saved)
+
+
+@pytest.mark.exponential_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX offset contract")
+@pytest.mark.parametrize("size", [16, 100, 151936])
+def test_metax_exponential_consecutive_calls_use_disjoint_counters(size):
+    """The 4-unit offset step must not make consecutive calls share counters.
+
+    A call consumes up to ``ceil(N / UNROLL)`` philox counters plus the tail
+    program, which is far more than the 4 offset units reserved for vLLM's
+    rewind. Counter indexing therefore has to be derived from the call index so
+    a second draw (or the redraw after a rewind) never replays the first.
+    """
+    generator = torch.Generator(device=flag_gems.device).manual_seed(7)
+    first = torch.empty(size, device=flag_gems.device, dtype=torch.float32)
+    second = torch.empty_like(first)
+    flag_gems.exponential_(first, generator=generator)
+    flag_gems.exponential_(second, generator=generator)
+    assert generator.get_offset() == 8
+
+    def adjacent_pairs(samples):
+        bits = samples.cpu().float().view(torch.int32).to(torch.int64)
+        return (bits[:-1] << 32) | (bits[1:] & 0xFFFFFFFF)
+
+    repeated = (
+        torch.isin(adjacent_pairs(second), adjacent_pairs(first)).float().mean().item()
+    )
+    assert repeated < 1e-4, (
+        f"size={size}: {repeated:.4%} of consecutive pairs repeat values from "
+        "the previous call; consecutive draws must consume disjoint counters"
+    )
