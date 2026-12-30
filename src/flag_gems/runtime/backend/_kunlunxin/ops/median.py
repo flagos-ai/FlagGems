@@ -1314,8 +1314,8 @@ def _median_dim_backward(grad_values, indices, input_shape, reduction_size, inne
     )
     if grad_input.numel() == 0:
         return grad_input
-    grad_values = grad_values.contiguous().reshape(-1)
-    indices = indices.contiguous().reshape(-1)
+    grad_values = _stage_flat(grad_values)
+    indices = _stage_flat(indices)
     with torch_device_fn.device(grad_values.device):
         if inner_size == 1:
             # One store per row: a per-row grid costs more in CTA launch than
@@ -1348,6 +1348,14 @@ def _median_dim_backward(grad_values, indices, input_shape, reduction_size, inne
     return grad_input
 
 
+def _stage_flat(t):
+    if not t.is_contiguous():
+        staged = torch.empty(t.shape, dtype=t.dtype, device=t.device)
+        _gems_copy_(staged, t)
+        t = staged
+    return t.view(-1)
+
+
 def _median_flat_for_backward(inp):
     flat = inp.reshape(-1)
     if not flat.is_contiguous():
@@ -1378,6 +1386,9 @@ class _Median(torch.autograd.Function):
     def backward(ctx, grad_output):
         logger.debug("GEMS_KUNLUNXIN MEDIAN_BACKWARD")
         flat, value = ctx.saved_tensors
+        if torch.is_grad_enabled() and grad_output.requires_grad:
+            weights = _median_flat_backward(torch.ones_like(grad_output), flat, value)
+            return weights.reshape(ctx.input_shape) * grad_output
         grad_input = _median_flat_backward(grad_output, flat, value)
         return grad_input.reshape(ctx.input_shape)
 
@@ -1396,6 +1407,7 @@ class _MedianDim(torch.autograd.Function):
         ctx.input_shape = tuple(inp.shape)
         ctx.reduction_size = inp.shape[dim] if inp.ndim else 0
         ctx.inner_size = math.prod(inp.shape[dim + 1 :]) if inp.ndim else 1
+        ctx.axis = dim
         ctx.mark_non_differentiable(indices)
         ctx.save_for_backward(indices)
         return values, indices
@@ -1404,13 +1416,18 @@ class _MedianDim(torch.autograd.Function):
     def backward(ctx, grad_values, grad_indices):
         logger.debug("GEMS_KUNLUNXIN MEDIAN_DIM_BACKWARD")
         (indices,) = ctx.saved_tensors
+        higher = torch.is_grad_enabled() and grad_values.requires_grad
         grad_input = _median_dim_backward(
-            grad_values,
+            torch.ones_like(grad_values) if higher else grad_values,
             indices,
             ctx.input_shape,
             ctx.reduction_size,
             ctx.inner_size,
         )
+        if higher:
+            if grad_values.ndim < len(ctx.input_shape):
+                grad_values = grad_values.unsqueeze(ctx.axis)
+            grad_input = grad_input * grad_values
         return grad_input, None, None
 
 

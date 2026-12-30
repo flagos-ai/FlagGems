@@ -2154,3 +2154,43 @@ def test_median_backward_dim_non_contiguous(dtype, keepdim):
     expected = torch.zeros_like(res_in_grad).scatter(0, gather_indices, grad_shape)
     torch.testing.assert_close(res_in_grad, expected)
     assert res_in_grad.shape == res_inp.shape
+
+
+@pytest.mark.median_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX multi-program backward"
+)
+@pytest.mark.parametrize(
+    "shape,dim", [((8192,), None), ((4, 2048), None), ((2048, 8), 1), ((2, 4, 512), 1)]
+)
+def test_klx_median_large_backward(shape, dim):
+    src = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    if dim is None:
+        src = src % 7
+        if len(shape) == 2:
+            src[0, ::2] = float("nan")
+
+    def run(dev, gems, higher):
+        x = src.to(dev).requires_grad_()
+        if dim is None:
+            y = gems_median(x) if gems else x.median()
+        else:
+            y = (
+                gems_median_dim(x, dim=dim, keepdim=False)
+                if gems
+                else x.median(dim=dim)
+            )[0]
+        g = (
+            torch.arange(y.numel() * 2, dtype=x.dtype)
+            .reshape((*y.shape, 2))
+            .to(dev)[..., 1]
+            .requires_grad_()
+        )
+        dx = torch.autograd.grad(y, x, g, create_graph=higher)[0]
+        if not higher:
+            return (dx,)
+        return dx, torch.autograd.grad(dx, g, torch.ones_like(dx))[0]
+
+    for higher in (False, True):
+        for a, b in zip(run(flag_gems.device, True, higher), run("cpu", False, higher)):
+            utils.gems_assert_close(a, b, src.dtype)
