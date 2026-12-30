@@ -235,3 +235,22 @@ def test_only_enable_default(tmp_path, monkeypatch, caplog):
     assert found_ops.issubset(
         set(include_ops)
     ), f"Found unexpected ops via default include: {found_ops - set(include_ops)}"
+
+
+def test_full_config_extra_dispatch_keys_well_formed():
+    """Every extra dispatch key must be a key string or a ``(key, impl)`` pair.
+
+    A flat ``(AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel)`` tuple
+    iterates into a key string and a bare function: the registrar binds the
+    operator to the generic Autograd key (routing CPU tensors into the device
+    kernel) and then tries to register the function as a dispatch key (#10793).
+    """
+    malformed = []
+    for item in flag_gems._FULL_CONFIG:
+        if len(item) > 3:
+            for spec in item[3]:
+                if not isinstance(spec, str) and not (
+                    isinstance(spec, tuple) and len(spec) == 2
+                ):
+                    malformed.append((item[0], spec))
+    assert not malformed, f"malformed extra_dispatch_keys entries: {malformed}"
