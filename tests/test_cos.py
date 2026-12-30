@@ -426,3 +426,17 @@ def test_cos_backward_forward_only_override_keeps_aten_autograd():
         flag_gems.cos = generic_cos
 
     utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+@pytest.mark.cos
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP64")
+def test_hygon_cos_fp64_autograd():
+    ref = torch.linspace(0.25, 4.0, 257, dtype=torch.float64, requires_grad=True)
+    x = ref.detach().to(flag_gems.device).requires_grad_()
+    expected = torch.cos(ref)
+    actual = flag_gems.cos(x)
+    grad = torch.linspace(-1, 1, x.numel(), dtype=x.dtype)
+    expected.backward(grad)
+    actual.backward(grad.to(x.device))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(x.grad.cpu(), ref.grad, rtol=1e-12, atol=1e-12)

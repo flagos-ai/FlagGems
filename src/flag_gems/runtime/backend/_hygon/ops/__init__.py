@@ -226,6 +226,7 @@ from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
+from .cos import cos, cos_
 from .cudnn_convolution import cudnn_convolution
 from .dequantize import dequantize
 from .diagonal_scatter import diagonal_scatter
@@ -304,6 +305,7 @@ from .linalg_solve_triangular import (
     linalg_solve_triangular_out,
 )
 from .linear import linear
+from .log import log
 from .log_normal_ import log_normal_
 from .lstm import lstm
 from .masked_scale import masked_scale
@@ -346,6 +348,7 @@ from .pow import (
     pow_tensor_tensor_,
 )
 from .randperm import randperm
+from .reciprocal import reciprocal, reciprocal_
 from .reflection_pad1d_backward import reflection_pad1d_backward
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .renorm import renorm
@@ -365,6 +368,7 @@ from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
 from .router_gemm import router_gemm
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
+from .rsqrt import rsqrt, rsqrt_
 from .scalar_tensor import scalar_tensor
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add
@@ -411,6 +415,7 @@ from .special_shifted_chebyshev_polynomial_v import (
     special_shifted_chebyshev_polynomial_v,
 )
 from .split_with_sizes_copy import split_with_sizes_copy
+from .sqrt import sqrt, sqrt_
 from .swiglu import swiglu
 from .thnn_fused_gru_cell_backward import (
     _thnn_fused_gru_cell_backward,
@@ -621,6 +626,8 @@ __all__ = [
     "conv_tbc_backward",
     "convolution_overrideable",
     "convolution_overrideable_out",
+    "cos",
+    "cos_",
     "cudnn_convolution",
     "dequantize",
     "diagonal_scatter",
@@ -699,6 +706,7 @@ __all__ = [
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linear",
+    "log",
     "log_normal_",
     "lstm",
     "masked_scale",
@@ -742,6 +750,8 @@ __all__ = [
     "pow_tensor_tensor",
     "pow_tensor_tensor_",
     "randperm",
+    "reciprocal",
+    "reciprocal_",
     "reflection_pad1d_backward",
     "reflection_pad3d_backward",
     "remainder",
@@ -761,6 +771,8 @@ __all__ = [
     "router_gemm",
     "rrelu_with_noise",
     "rrelu_with_noise_",
+    "rsqrt",
+    "rsqrt_",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
@@ -803,6 +815,8 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_u",
     "special_shifted_chebyshev_polynomial_v",
     "split_with_sizes_copy",
+    "sqrt",
+    "sqrt_",
     "swiglu",
     "tile",
     "topk",

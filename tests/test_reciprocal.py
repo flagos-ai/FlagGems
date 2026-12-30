@@ -41,7 +41,8 @@ def test_reciprocal_dispatch_and_autograd(caplog, registered_reciprocal):
     inp = reference.detach().to(flag_gems.device).requires_grad_()
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.reciprocal)):
         result = torch.reciprocal(inp)
-    assert "GEMS RECIPROCAL" in caplog.text
+    prefix = "GEMS_HYGON" if flag_gems.vendor_name == "hygon" else "GEMS"
+    assert f"{prefix} RECIPROCAL" in caplog.text
     result.sum().backward()
     torch.testing.assert_close(result.cpu(), expected.detach())
     torch.testing.assert_close(inp.grad.cpu(), reference.grad)
@@ -235,3 +236,17 @@ def test_fp64_pointwise_backward_and_strided_upstream_gradient():
         # The inputs distinguish scalar bounds separated by less than an
         # FP32 ULP; generic dtype tolerance would mask that ABI regression.
         utils.gems_assert_close(x.grad, ref.grad, ref.grad.dtype, rtol=1e-15, atol=0)
+
+
+@pytest.mark.reciprocal
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP64")
+def test_hygon_reciprocal_fp64_autograd():
+    ref = torch.linspace(0.25, 4.0, 257, dtype=torch.float64, requires_grad=True)
+    x = ref.detach().to(flag_gems.device).requires_grad_()
+    expected = torch.reciprocal(ref)
+    actual = flag_gems.reciprocal(x)
+    grad = torch.linspace(-1, 1, x.numel(), dtype=x.dtype)
+    expected.backward(grad)
+    actual.backward(grad.to(x.device))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(x.grad.cpu(), ref.grad, rtol=1e-12, atol=1e-12)
