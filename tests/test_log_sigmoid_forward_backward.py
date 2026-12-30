@@ -50,6 +50,11 @@ def _skip_unsupported_autograd(dtype):
             "enflame GCU400 bfloat16 log_sigmoid_forward autograd reference does "
             "not build a grad_fn (#11822)"
         )
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen aten::log_sigmoid_forward returns an "
+            "uninitialized buffer; the CPU reference path passes"
+        )
 
 
 @pytest.mark.log_sigmoid_forward_backward
@@ -154,6 +159,11 @@ def test_log_sigmoid_forward_backward_outputs(shape, dtype):
 def test_log_sigmoid_forward_backward_reused_graph_unaligned_gradient(dtype):
     # Distinct runtime gradients must remain independent of the saved launch;
     # the storage-offset gradient also exercises its alignment fallback.
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen aten::log_sigmoid_forward returns an "
+            "uninitialized buffer; the CPU reference path passes"
+        )
     shape = (8, 16)
     x = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
     ref_x = utils.to_reference(x.detach().clone(), True).requires_grad_()

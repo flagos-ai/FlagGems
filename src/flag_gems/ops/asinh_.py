@@ -71,11 +71,14 @@ def _asinh_inplace_forward(*args, **kwargs):
             "result type Float cannot be cast to the desired output type"
         )
 
+    n_elements = x.numel()
+    if n_elements == 0:
+        return x
+
     BLOCK_SIZE = 1024
     COMPUTE_FP32 = x.dtype in (torch.float16, torch.bfloat16)
 
     if x.is_contiguous():
-        n_elements = x.numel()
         grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
         with torch_device_fn.device(x.device):
             asinh_kernel_[grid](
@@ -84,7 +87,6 @@ def _asinh_inplace_forward(*args, **kwargs):
         return x
     else:
         y = copy_tensor(x)
-        n_elements = y.numel()
         grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
         with torch_device_fn.device(y.device):
             asinh_kernel_[grid](

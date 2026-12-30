@@ -24,6 +24,15 @@ BINCOUNT_SIZES = [16, 100, 1024, 10000] if not QUICK_MODE else [100, 1024]
 BINCOUNT_MAXVALS = [10, 100, 1000] if not QUICK_MODE else [100]
 
 
+def _reference_weighted_bincount(inp, weights):
+    ref_inp = utils.to_reference(inp)
+    ref_weights = utils.to_reference(weights)
+    if flag_gems.vendor_name == "ascend" and ref_weights.dtype == torch.bfloat16:
+        # aclnnBincount does not support BF16 weights.
+        return torch.bincount(ref_inp.cpu(), weights=ref_weights.cpu().float())
+    return torch.bincount(ref_inp, weights=ref_weights)
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5253: Not supported"
 )
@@ -61,10 +70,8 @@ def test_accuracy_bincount_with_weights(size, max_val, dtype):
         )
     inp = torch.randint(0, max_val, (size,), dtype=torch.int64, device=flag_gems.device)
     weights = torch.randn(size, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
-    ref_weights = utils.to_reference(weights)
 
-    ref_out = torch.bincount(ref_inp, weights=ref_weights)
+    ref_out = _reference_weighted_bincount(inp, weights)
     res_out = flag_gems.bincount(inp, weights=weights)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -141,10 +148,8 @@ def test_accuracy_bincount_weights_edge_cases(dtype):
     weights = torch.tensor(
         [1.0, 2.0, 3.0, 4.0, 5.0], dtype=dtype, device=flag_gems.device
     )
-    ref_inp = utils.to_reference(inp)
-    ref_weights = utils.to_reference(weights)
 
-    ref_out = torch.bincount(ref_inp, weights=ref_weights)
+    ref_out = _reference_weighted_bincount(inp, weights)
     res_out = flag_gems.bincount(inp, weights=weights)
 
     utils.gems_assert_close(res_out, ref_out, dtype)

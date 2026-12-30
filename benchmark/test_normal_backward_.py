@@ -131,8 +131,6 @@ class BackwardBenchmark(base.Benchmark):
         return (args, kwargs)
 
 
-@pytest.mark.normal
-@pytest.mark.normal_
 @pytest.mark.normal_backward_
 def test_backward():
     BackwardBenchmark("normal_backward_").run()

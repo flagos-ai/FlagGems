@@ -58,6 +58,11 @@ def test_xlogy_out(shape, dtype):
 @pytest.mark.xlogy
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_xlogy_special_values(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten torch.xlogy returns 0 for (x == 0, y == NaN); "
+            "the reference violates ATen NaN precedence"
+        )
     # Exercise the PyTorch precedence: NaN(other) -> NaN; x == 0 -> 0; else x*log(y)
     x = torch.tensor([0.0, 0.0, 2.0, 3.0, 0.0], dtype=dtype, device=flag_gems.device)
     y = torch.tensor(
@@ -154,7 +159,7 @@ def _make_byte_input(shape, dtype):
 def test_xlogy_byte(shape, dtype):
     x = _make_byte_input(shape, dtype)
     # keep ``other`` positive so ``log`` stays finite for a clean comparison
-    y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
+    y = utils.randint_in_range(shape, torch.uint8, low=1, high=6).to(flag_gems.device)
 
     ref_x = utils.to_reference(x, True)
     ref_y = utils.to_reference(y, True)
@@ -187,7 +192,7 @@ def test_xlogy_tensor_scalar_byte(shape, dtype):
 @pytest.mark.parametrize("dtype", BYTE_DTYPES)
 def test_xlogy_scalar_tensor_byte(shape, dtype):
     scalar = 2.0
-    y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
+    y = utils.randint_in_range(shape, torch.uint8, low=1, high=6).to(flag_gems.device)
 
     ref_y = utils.to_reference(y, True)
     ref_out = torch.xlogy(scalar, ref_y)
@@ -240,6 +245,17 @@ def _xlogy_params_skip(dtype, val):
 def test_xlogy_value_ranges_x(shape, rng, dtype):
     # Sweep ``x`` across the five ranges; keep ``y`` positive so log stays
     # finite and the comparison is a plain relative-tolerance check.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype == torch.float32
+        and rng[0] in ("[min,0]", "[0,max]")
+    ):
+        pytest.skip(
+            "enflame fp32 overflow boundary: FlagGems double-float log rounds "
+            "x*log(y) at the FLT_MAX edge differently from the device-side fp32 "
+            "aten reference (1-ULP log); the fp64 CPU reference matches the kernel"
+        )
     _, lo, hi = rng
     x = _make_xlogy_range_input(shape, dtype, lo, hi)
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01

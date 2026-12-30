@@ -72,10 +72,7 @@ def embedding_renorm_kernel(
             tl.store(row_start + offset, x * scale, mask=mask)
 
 
-def embedding_renorm_(weight, indices, max_norm, norm_type):
-    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_RENORM_")
-    assert weight.dim() == 2, "embedding_renorm_ expects a 2D weight matrix"
-
+def _embedding_renorm_impl(weight, indices, max_norm, norm_type):
     # ATen renormalizes each embedding row at most once. Rather than collapse
     # duplicates with a host-synchronizing torch.unique (which dominated the
     # runtime), sort the indices on-device so equal rows are adjacent and let
@@ -106,3 +103,37 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
         )
 
     return weight
+
+
+class EmbeddingRenormFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight, indices, max_norm, norm_type):
+        # Forward rescales weight rows in place; snapshot pre-mutation rows for the VJP.
+        ctx.save_for_backward(weight.clone(), indices)
+        ctx.max_norm = max_norm
+        ctx.norm_type = norm_type
+        return _embedding_renorm_impl(weight, indices, max_norm, norm_type)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        weight, indices = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        from .embedding_renorm_backward import embedding_renorm_backward
+
+        grad = embedding_renorm_backward(
+            grad_output, weight, indices, ctx.max_norm, ctx.norm_type
+        )
+        return grad, None, None, None
+
+
+def embedding_renorm_(weight, indices, max_norm, norm_type):
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_RENORM_")
+    assert weight.dim() == 2, "embedding_renorm_ expects a 2D weight matrix"
+    if (
+        isinstance(weight, torch.Tensor)
+        and weight.requires_grad
+        and torch.is_grad_enabled()
+    ):
+        return EmbeddingRenormFunction.apply(weight, indices, max_norm, norm_type)
+    return _embedding_renorm_impl(weight, indices, max_norm, norm_type)
