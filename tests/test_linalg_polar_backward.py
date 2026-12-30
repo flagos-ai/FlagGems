@@ -22,6 +22,11 @@ from . import conftest as cfg
 
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="FlagGems native SVD used by linalg_polar is not supported on Ascend",
+)
+
 if cfg.QUICK_MODE:
     # Square, batched, or rectangular cases exercise the supported matrix layouts.
     POLAR_BACKWARD_SHAPES = [(8, 4)]

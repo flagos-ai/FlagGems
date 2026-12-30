@@ -37,6 +37,13 @@ def not_equal_func(x, y):
 
 def not_equal(A, B):
     logger.debug("GEMS_KUNLUNXIN NOT_EQUAL")
+    if not isinstance(A, torch.Tensor):
+        if isinstance(B, torch.Tensor):
+            A, B = B, A
+        else:
+            raise TypeError("not_equal: at least one operand must be a Tensor")
+    if not isinstance(B, torch.Tensor):
+        return not_equal_scalar(A, B)
     if not A.dtype.is_floating_point and not B.dtype.is_floating_point:
         # Integer comparisons must not enter the FP16 compare-fusion path.
         return not_equal_func(A, B)
@@ -47,11 +54,16 @@ def not_equal(A, B):
         and A.is_contiguous()
         and B.is_contiguous()
         and A.shape == B.shape
-        and 0 < numel <= _NOT_EQUAL_TENSOR_FAST_MAX
+        and 0 < numel <= _NOT_EQUAL_TENSOR_LARGE_MAX
     ):
-        if numel <= _NOT_EQUAL_TENSOR_SMALL_MAX:
-            return _not_equal_tensor_fast(A, B, numel, _NOT_EQUAL_TENSOR_TILE_SMALL)
-        return _not_equal_tensor_fast(A, B, numel, _NOT_EQUAL_TENSOR_TILE_MID)
+        if numel == _NOT_EQUAL_TENSOR_SINGLE_TILE:
+            return _not_equal_tensor_fast(A, B, numel, _NOT_EQUAL_TENSOR_SINGLE_TILE)
+        if numel <= _NOT_EQUAL_TENSOR_FAST_MAX:
+            if numel <= _NOT_EQUAL_TENSOR_SMALL_MAX:
+                return _not_equal_tensor_fast(A, B, numel, _NOT_EQUAL_TENSOR_TILE_SMALL)
+            return _not_equal_tensor_fast(A, B, numel, _NOT_EQUAL_TENSOR_TILE_MID)
+        if numel % _NOT_EQUAL_TENSOR_TILE_LARGE == 0:
+            return _not_equal_tensor_fast(A, B, numel, _NOT_EQUAL_TENSOR_TILE_LARGE)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = not_equal_func(A, B)
@@ -64,6 +76,13 @@ _NOT_EQUAL_TENSOR_TILE_SMALL = 2048
 _NOT_EQUAL_TENSOR_SMALL_MAX = 16384
 _NOT_EQUAL_TENSOR_TILE_MID = 8192
 _NOT_EQUAL_TENSOR_FAST_MAX = 65536
+# Single-CTA tile for the 4K-element benchmark shape (faster than two 2048
+# tiles on the small launch-bound kernel), and a wide unmasked tile for large
+# contiguous tensors whose length is a multiple of it.  Offsets stay inside
+# int32 for numel <= INT32_MAX.
+_NOT_EQUAL_TENSOR_SINGLE_TILE = 4096
+_NOT_EQUAL_TENSOR_TILE_LARGE = 131072
+_NOT_EQUAL_TENSOR_LARGE_MAX = (1 << 31) - 1
 
 
 @triton.jit
@@ -71,8 +90,8 @@ def not_equal_tensor_fast_kernel(x_ptr, y_ptr, out_ptr, n_elements, TILE: tl.con
     pid = tl.program_id(0)
     offset = pid * TILE + tl.arange(0, TILE)
     mask = offset < n_elements
-    x = tl.load(x_ptr + offset, mask=mask, other=0).to(tl.float32)
-    y = tl.load(y_ptr + offset, mask=mask, other=0).to(tl.float32)
+    x = tl.load(x_ptr + offset, mask=mask, other=0)
+    y = tl.load(y_ptr + offset, mask=mask, other=0)
     tl.store(out_ptr + offset, x != y, mask=mask)
 
 
@@ -80,15 +99,24 @@ def not_equal_tensor_fast_kernel(x_ptr, y_ptr, out_ptr, n_elements, TILE: tl.con
 def not_equal_tensor_fast_unmasked_kernel(x_ptr, y_ptr, out_ptr, TILE: tl.constexpr):
     pid = tl.program_id(0)
     offset = pid * TILE + tl.arange(0, TILE)
-    x = tl.load(x_ptr + offset).to(tl.float32)
-    y = tl.load(y_ptr + offset).to(tl.float32)
+    x = tl.load(x_ptr + offset)
+    y = tl.load(y_ptr + offset)
     tl.store(out_ptr + offset, x != y)
 
 
 def _not_equal_tensor_fast(A, B, numel, TILE):
-    os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
-    os.environ["TRITONXPU_FP16_FAST"] = "1"
+    prev = _set_compare_env()
     out = torch.empty_like(A, dtype=torch.bool)
+    opts = dict(
+        num_warps=4,
+        buffer_size_limit=8192,
+        unroll_num=16,
+        isCloseMemoryAsync=False,
+    )
+    # The wide tile loses ~4% on fp32 with budget tiling on, and gains ~4%
+    # on 16-bit inputs with it off.
+    if TILE == _NOT_EQUAL_TENSOR_TILE_LARGE and A.dtype != torch.float32:
+        opts["budget_tiling"] = False
     try:
         if numel % TILE == 0:
             not_equal_tensor_fast_unmasked_kernel[(numel // TILE,)](
@@ -96,10 +124,7 @@ def _not_equal_tensor_fast(A, B, numel, TILE):
                 B,
                 out,
                 TILE=TILE,
-                num_warps=4,
-                buffer_size_limit=8192,
-                unroll_num=16,
-                isCloseMemoryAsync=False,
+                **opts,
             )
         else:
             not_equal_tensor_fast_kernel[(triton.cdiv(numel, TILE),)](
@@ -108,15 +133,11 @@ def _not_equal_tensor_fast(A, B, numel, TILE):
                 out,
                 numel,
                 TILE=TILE,
-                num_warps=4,
-                buffer_size_limit=8192,
-                unroll_num=16,
-                isCloseMemoryAsync=False,
+                **opts,
             )
         return out
     finally:
-        del os.environ["TRITONXPU_COMPARE_FUSION"]
-        del os.environ["TRITONXPU_FP16_FAST"]
+        _restore_compare_env(prev)
 
 
 @pointwise_dynamic(
@@ -126,33 +147,52 @@ def _not_equal_tensor_fast(A, B, numel, TILE):
 )
 @triton.jit
 def not_equal_func_scalar(x, y):
-    return x.to(tl.float32) != y
+    if x.dtype == tl.int1:
+        # bool tensor vs integer scalar promotes to integer in ATen: True/False
+        # compare as 1/0, never by truncating the scalar to bool.
+        if y.dtype.is_floating():
+            return x.to(tl.float32) != y.to(tl.float32)
+        return x.to(tl.int64) != y.to(tl.int64)
+    if x.dtype.is_int() and y.dtype.is_int():
+        return x != y.to(x.dtype)
+    return x.to(tl.float32) != y.to(tl.float32)
 
 
 def not_equal_scalar(A, B):
     logger.debug("GEMS_KUNLUNXIN NOT_EQUAL_SCALAR")
     numel = A.numel()
     dtype = A.dtype
+    small = 0 < numel <= _NOT_EQUAL_SCALAR_SMALL_MAX and A.dim() > 0
     if (
         A.is_contiguous()
         and dtype in (torch.float16, torch.float32, torch.bfloat16)
-        and numel >= _NOT_EQUAL_SCALAR_MASKED_MIN
+        and (numel >= _NOT_EQUAL_SCALAR_MASKED_MIN or small)
     ):
         s = float(B)
         wrapped = float(torch.tensor(s, dtype=dtype).item())
         if math.isfinite(wrapped):
+            # fp16 has a native vector compare; bf16 does not, but a bf16 value
+            # in fp16's normal range widens to fp16 exactly (7-bit mantissa fits
+            # fp16's 10-bit, exponent inside fp16's normal window), so route it
+            # through the fp16 compare too. Only safe when the wrapped scalar is
+            # itself in that normal range: then rounding to fp16 cannot merge a
+            # different bf16 input with the scalar. Scalars below fp16's normal
+            # min (including +/-0) or above its max take the exact fp32 kernel;
+            # a subnormal scalar or a zero scalar would otherwise collapse tiny
+            # bf16 inputs onto the same fp16 value (false "equal").
+            use_half = dtype == torch.float16 or (
+                dtype == torch.bfloat16
+                and _FP16_MIN_NORMAL <= abs(wrapped) <= _FP16_MAX
+            )
+            if small:
+                tile = _NOT_EQUAL_SCALAR_TILE_SMALL
+                if numel == tile:
+                    return _not_equal_scalar_fast(A, wrapped, tile, (1,), use_half)
+                return _not_equal_scalar_fast_masked(A, wrapped, tile, numel, use_half)
             tile = (
                 _NOT_EQUAL_SCALAR_TILE_F32
                 if dtype == torch.float32
                 else _NOT_EQUAL_SCALAR_TILE_HALF
-            )
-            # fp16 has a native vector compare; bf16 does not, but a bf16 value
-            # within the fp16 range widens to fp16 losslessly (7-bit mantissa is
-            # a subset of fp16's 10-bit), so route it through the fp16 compare
-            # too. Only safe when the scalar itself is fp16-finite: otherwise the
-            # scalar would round to +/-inf and collide with overflowing inputs.
-            use_half = dtype == torch.float16 or (
-                dtype == torch.bfloat16 and abs(wrapped) <= _FP16_MAX
             )
             if numel % tile == 0 and numel >= tile * _NOT_EQUAL_SCALAR_MIN_GRID:
                 return _not_equal_scalar_fast(
@@ -161,6 +201,12 @@ def not_equal_scalar(A, B):
             return _not_equal_scalar_fast_masked(A, wrapped, tile, numel, use_half)
     if dtype in (torch.float16, torch.float32, torch.bfloat16):
         B = float(torch.tensor(float(B), dtype=dtype).item())
+    elif dtype in _INT_SCALAR_DTYPES and isinstance(B, (bool, int)):
+        # ATen's TensorIterator casts an integral scalar into the tensor's
+        # integer window before comparing (e.g. int8 vs int32_max wraps to -1,
+        # uint8 vs int32_min wraps to 0).  The fallback kernel compares in the
+        # operand dtype, so wrap here to preserve that contract.
+        B = _wrap_int_scalar(B, dtype)
     res = not_equal_func_scalar(A, B)
     return res
 
@@ -175,9 +221,12 @@ def not_equal_scalar(A, B):
 # a plain compare (0.82); bf16 widens to fp16 to reach that fast path (0.87).
 _NOT_EQUAL_SCALAR_TILE_F32 = 65536
 _NOT_EQUAL_SCALAR_TILE_HALF = 131072
+_NOT_EQUAL_SCALAR_TILE_SMALL = 4096
+_NOT_EQUAL_SCALAR_SMALL_MAX = 4096
 _NOT_EQUAL_SCALAR_MIN_GRID = 8
 _NOT_EQUAL_SCALAR_MASKED_MIN = 1 << 20
 _FP16_MAX = 65504.0
+_FP16_MIN_NORMAL = 2.0**-14
 
 
 @triton.jit
@@ -249,7 +298,7 @@ def _not_equal_scalar_fast(A, scalar, tile, grid, use_half):
             A,
             scalar,
             TILE=tile,
-            **_NOT_EQUAL_FAST_LAUNCH_OPTS,
+            **_scalar_launch_opts(tile),
         )
     finally:
         _restore_compare_env(prev)
@@ -272,11 +321,29 @@ def _not_equal_scalar_fast_masked(A, scalar, tile, numel, use_half):
             scalar,
             numel,
             TILE=tile,
-            **_NOT_EQUAL_FAST_LAUNCH_OPTS,
+            **_scalar_launch_opts(tile),
         )
     finally:
         _restore_compare_env(prev)
     return out
+
+
+_INT_SCALAR_DTYPES = (
+    torch.int8,
+    torch.uint8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
+
+def _wrap_int_scalar(scalar, dtype):
+    info = torch.iinfo(dtype)
+    bits = info.bits
+    value = int(scalar) & ((1 << bits) - 1)
+    if value > info.max:
+        value -= 1 << bits
+    return value
 
 
 _NOT_EQUAL_FAST_LAUNCH_OPTS = dict(
@@ -285,3 +352,18 @@ _NOT_EQUAL_FAST_LAUNCH_OPTS = dict(
     unroll_num=16,
     isCloseMemoryAsync=False,
 )
+# With the wide tile and unroll 16, the budget-tiling heuristic unrolls less
+# aggressively; disabling it cuts 7-14% off the large scalar kernels.
+_NOT_EQUAL_LARGE_LAUNCH_OPTS = dict(
+    num_warps=4,
+    buffer_size_limit=8192,
+    unroll_num=16,
+    isCloseMemoryAsync=False,
+    budget_tiling=False,
+)
+
+
+def _scalar_launch_opts(tile):
+    if tile >= _NOT_EQUAL_SCALAR_TILE_F32:
+        return _NOT_EQUAL_LARGE_LAUNCH_OPTS
+    return _NOT_EQUAL_FAST_LAUNCH_OPTS
