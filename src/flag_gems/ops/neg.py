@@ -164,6 +164,8 @@ def _make_negative_backward(inp):
 
 logger = logging.getLogger(__name__)
 
+_ADINPLACE_OR_VIEW = torch._C.DispatchKey.ADInplaceOrView
+
 
 # Triton 3.9 keeps make_block_ptr as a raising stub. Use the existing masked
 # pointer codegen on all versions, without mutating the shared backend policy.
@@ -276,12 +278,24 @@ def _neg_inplace_graph_fake(inp):
     return inp
 
 
+def _check_inplace(inp):
+    """The calls native rejects for an in-place operator on a tensor that requires grad."""
+    if inp.is_leaf:
+        raise RuntimeError(
+            "a leaf Variable that requires grad is being used in an in-place operation."
+        )
+    root = inp
+    while root._base is not None:
+        root = root._base
+    if root.is_leaf:
+        raise RuntimeError(
+            "a view of a leaf Variable that requires grad is being used in an in-place operation."
+        )
+
+
 def _neg_inplace_graph_autograd(inp):
     if torch.is_grad_enabled() and inp.requires_grad:
-        if inp.is_leaf:
-            raise RuntimeError(
-                "a leaf Variable that requires grad is being used in an in-place operation."
-            )
+        _check_inplace(inp)
         return NegInplaceFunction.apply(inp)
     with torch._C._AutoDispatchBelowAutograd():
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(inp)
@@ -337,6 +351,20 @@ def neg_(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     logger.debug("GEMS NEG_")
+    if A.is_inference() or torch._C._dispatch_tls_is_dispatch_key_excluded(
+        _ADINPLACE_OR_VIEW
+    ):
+        # An inference tensor keeps no version counter and gets no node. Any other
+        # tensor arrives with that key excluded when the autograd kernel of ATen
+        # sent the call on: the counter was advanced and the node built there.
+        return _negate_in_place(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        # Rejected before anything is written, as native does.
+        _check_inplace(A)
+        return NegInplaceFunction.apply(A)
+    # No node is built on this path, so the write has to advance the version
+    # counter itself. It comes first: a call native rejects writes nothing.
+    torch.autograd.graph.increment_version(A)
     return _negate_in_place(A)
 
 

@@ -302,3 +302,173 @@ def test_neg__complex_lazy_view_registered(dtype, bits):
     assert res_out is view
     assert (view.is_conj(), view.is_neg()) == ("conj" in bits, "neg" in bits)
     utils.gems_assert_equal(base, torch.neg(ref_base))
+
+
+# float32 takes the generic kernel only where no backend serves it with one of its own; a complex
+# tensor takes the shared function on every backend.
+AUTOGRAD_DTYPES = [torch.float32, *COMPLEX_DTYPES]
+
+
+def _autograd_input(shape, dtype):
+    """A tensor on the device and a CPU tensor with the same values that no test writes to."""
+    reference = utils.randn(shape, dtype=dtype, device="cpu")
+    return reference.to(flag_gems.device), reference.clone()
+
+
+def _skip_behind_a_copy(dtype):
+    """The tests of the autograd bookkeeping hold the shared function to its word."""
+    from importlib import import_module
+
+    if (
+        not dtype.is_complex
+        and flag_gems.neg_ is not import_module("flag_gems.ops.neg").neg_
+    ):
+        pytest.skip("the backend serves neg_ with a kernel of its own")
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("dtype", AUTOGRAD_DTYPES)
+def test_neg__gradient_of_a_non_leaf(dtype):
+    """Called on a tensor with a gradient, the write is recorded: the gradient changes sign."""
+    _skip_behind_a_copy(dtype)
+    inp, ref_inp = _autograd_input((16, 7), dtype)
+    given, ref_given = _autograd_input((16, 7), dtype)
+    inp.requires_grad_()
+    ref_inp.requires_grad_()
+
+    ref_value = torch.mul(ref_inp, 2.0)
+    value = torch.mul(inp, 2.0)
+    assert flag_gems.neg_(value) is value
+
+    (ref_grad,) = torch.autograd.grad(torch.neg(ref_value), ref_inp, ref_given)
+    (grad,) = torch.autograd.grad(value, inp, given)
+
+    assert type(value.grad_fn).__name__ == "NegInplaceFunctionBackward"
+    utils.gems_assert_equal(grad, ref_grad)
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("dtype", AUTOGRAD_DTYPES)
+@pytest.mark.parametrize("kind", ["leaf", "view", "view_of_view", "transposed"])
+def test_neg__rejects_leaves(dtype, kind):
+    """The calls native rejects are rejected before anything is written."""
+    _skip_behind_a_copy(dtype)
+    inp, ref_inp = _autograd_input((16, 7), dtype)
+    inp.requires_grad_()
+    x = {
+        "leaf": inp,
+        "view": inp[:2],
+        "view_of_view": inp[:2][:1],
+        "transposed": inp.t(),
+    }[kind]
+    before = x._version
+    message = "a leaf Variable" if kind == "leaf" else "a view of a leaf Variable"
+
+    with pytest.raises(RuntimeError, match=message):
+        flag_gems.neg_(x)
+
+    assert x._version == before
+    utils.gems_assert_equal(inp.detach(), ref_inp)
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("dtype", AUTOGRAD_DTYPES)
+def test_neg__counts_the_write_once(dtype):
+    """A call that builds no node advances the version counter once; an inference tensor keeps none."""
+    _skip_behind_a_copy(dtype)
+    inp, _ = _autograd_input((16, 7), dtype)
+
+    before = inp._version
+    assert flag_gems.neg_(inp) is inp
+    assert inp._version == before + 1
+
+    with torch.no_grad():
+        before = inp._version
+        flag_gems.neg_(inp)
+        assert inp._version == before + 1
+
+    with torch.inference_mode():
+        before = inp._version
+        flag_gems.neg_(inp)
+        assert inp._version == before + 1
+
+        created = torch.empty_like(inp)
+        assert flag_gems.neg_(created) is created
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("dtype", AUTOGRAD_DTYPES)
+def test_neg__registered_adds_nothing_to_aten(dtype):
+    """Through the registered operator ATen keeps the counter and the node; the kernel adds to neither."""
+    _skip_behind_a_copy(dtype)
+    inp, ref_inp = _autograd_input((16, 7), dtype)
+    given, ref_given = _autograd_input((16, 7), dtype)
+    inp.requires_grad_()
+    ref_inp.requires_grad_()
+
+    ref_value = torch.mul(ref_inp, 2.0)
+    value = torch.mul(inp, 2.0)
+    (ref_grad,) = torch.autograd.grad(torch.neg(ref_value), ref_inp, ref_given)
+    with _registered(["neg_"]):
+        before = value._version
+        assert torch.neg_(value) is value
+        assert value._version == before + 1
+        assert type(value.grad_fn).__name__ == "NegBackward0"
+        (grad,) = torch.autograd.grad(value, inp, given)
+
+    utils.gems_assert_equal(grad, ref_grad)
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.parametrize("bits", LAZY_BITS)
+def test_neg__complex_lazy_view_counts_once(dtype, bits):
+    """The view and its base share one version counter: it advances once, and the bit stays."""
+    base, _ = _complex_input((16, 7), dtype)
+    view = _lazy_view(base, bits)
+    before = base._version
+
+    assert flag_gems.neg_(view) is view
+
+    assert (base._version, view._version) == (before + 1, before + 1)
+    assert (view.is_conj(), view.is_neg()) == ("conj" in bits, "neg" in bits)
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.parametrize("bits", LAZY_BITS)
+def test_neg__complex_lazy_view_gradient(dtype, bits):
+    """In place on a view with a lazy bit that requires grad: the gradient follows the bit."""
+    inp, ref_inp = _complex_input((16, 7), dtype)
+    given, ref_given = _complex_input((16, 7), dtype)
+    ref_inp.requires_grad_()
+    inp.requires_grad_()
+    ref_view = _lazy_view(torch.mul(ref_inp, 2.0), bits)
+    view = _lazy_view(torch.mul(inp, 2.0), bits)
+
+    torch.neg_(ref_view)
+    (ref_grad,) = torch.autograd.grad(ref_view, ref_inp, ref_given)
+    assert flag_gems.neg_(view) is view
+    (grad,) = torch.autograd.grad(view, inp, given)
+
+    utils.gems_assert_equal(grad, ref_grad)
+
+
+@pytest.mark.neg_
+def test_neg__graph_op_rejects_views_of_leaves():
+    """The graph operator keeps the two rejections of native as well."""
+    from importlib import import_module
+
+    import_module("flag_gems.ops.neg")
+    inp, _ = _autograd_input((16, 7), torch.float32)
+    inp.requires_grad_()
+    for x, message in (
+        (inp, "a leaf Variable"),
+        (inp[:2], "a view of a leaf Variable"),
+    ):
+        before = x._version
+
+        with pytest.raises(RuntimeError, match=message):
+            torch.ops.flag_gems._neg_inplace_graph_v1.default(x)
+
+        assert x._version == before
