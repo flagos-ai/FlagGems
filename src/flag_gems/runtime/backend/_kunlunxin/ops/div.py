@@ -21,6 +21,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.ops.div import _trunc_divide_scalars as trunc_div_scalars
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.scalar_promotion import promoted_dtypes
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -812,6 +813,15 @@ def div_mode(A, B, rounding_mode=None):
 
 
 def div_mode_(A, B, rounding_mode=None):
+    if isinstance(A, torch.Tensor):
+        _, result = promoted_dtypes(
+            A,
+            B,
+            kind="INT_TO_FLOAT" if rounding_mode is None else "DEFAULT",
+            allow_fp8_storage=rounding_mode is None,
+        )
+        if not torch.can_cast(result, A.dtype):
+            raise RuntimeError(f"result type {result} cannot be cast to {A.dtype}")
     if rounding_mode is None:
         return true_divide_(A, B)
     elif rounding_mode == "trunc":

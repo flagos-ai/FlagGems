@@ -375,8 +375,9 @@ from .searchsorted import (
     searchsorted_scalar,
     searchsorted_scalar_out,
 )
-from .silu import silu, silu_, silu_backward
+from .silu import silu, silu_, silu_backward, silu_backward_out
 from .softplus_backward import softplus_backward as softplus_backward
+from .softplus_backward import softplus_backward_out
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
 from .special_bessel_j0 import special_bessel_j0
@@ -777,7 +778,9 @@ __all__ = [
     "silu",
     "silu_",
     "silu_backward",
+    "silu_backward_out",
     "softplus_backward",
+    "softplus_backward_out",
     "softshrink_backward",
     "sort",
     "sort_stable",
