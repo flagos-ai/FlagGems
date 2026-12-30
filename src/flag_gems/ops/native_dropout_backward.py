@@ -31,7 +31,10 @@ def _dropout_backward_flat_kernel(
     m = offs < N
     dy = tl.load(dy_ptr + offs, mask=m, other=0.0, eviction_policy="evict_first")
     keep = tl.load(mask_ptr + offs, mask=m, other=0, eviction_policy="evict_first")
-    dx = dy * keep.to(dy.dtype) * scale
+    # Some Triton backends (e.g. MetaX) cannot lower the i1 -> bfloat16 cast of
+    # `keep.to(dy.dtype)` to LLVM (invalid llvm.uitofp on i16), so select on the
+    # boolean directly instead of multiplying by the converted mask.
+    dx = tl.where(keep != 0, dy * scale, 0.0)
     tl.store(dx_ptr + offs, dx, mask=m, eviction_policy="evict_first")
 
 
@@ -65,7 +68,7 @@ def _dropout_backward_strided_kernel(
         dx_off += idx * tl.load(dx_strides_ptr + d)
     dy = tl.load(dy_ptr + dy_off, mask=m, other=0.0, eviction_policy="evict_first")
     keep = tl.load(mask_ptr + mask_off, mask=m, other=0, eviction_policy="evict_first")
-    dx = dy * keep.to(dy.dtype) * scale
+    dx = tl.where(keep != 0, dy * scale, 0.0)
     tl.store(dx_ptr + dx_off, dx, mask=m, eviction_policy="evict_first")
 
 
