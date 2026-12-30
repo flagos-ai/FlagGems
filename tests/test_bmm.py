@@ -855,3 +855,37 @@ def test_bmm_large_batch_stride():
     dx, dw = torch.autograd.grad(y, (a, w), torch.ones_like(y))
     assert torch.all(dx == 3072)
     assert torch.all(dw == batch * 14)
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar",
+    reason="Iluvatar FlagTree small-tile multi-stage synchronization workaround",
+)
+def test_iluvatar_bmm_autotune_configs_single_stage():
+    from flag_gems import runtime
+
+    configs = runtime.get_tuned_config("bmm")
+    assert configs
+    assert all(config.num_stages == 1 for config in configs)
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar",
+    reason="Iluvatar FlagTree small-tile multi-stage synchronization workaround",
+)
+def test_iluvatar_bmm_small_tile_repeated_deterministic():
+    # Attention-style bmm with a transposed B operand and small M (#6057).
+    torch.manual_seed(0)
+    batch, m, k, n = 32, 5, 128, 128
+    mat1 = torch.randn((batch, m, k), dtype=torch.bfloat16, device=flag_gems.device)
+    mat2 = torch.randn(
+        (batch, n, k), dtype=torch.bfloat16, device=flag_gems.device
+    ).transpose(1, 2)
+    ref_out = torch.bmm(utils.to_reference(mat1, True), utils.to_reference(mat2, True))
+    first = flag_gems.bmm(mat1, mat2)
+    for _ in range(10):
+        out = flag_gems.bmm(mat1, mat2)
+        assert torch.equal(out, first), "bmm output varied between launches"
+    utils.gems_assert_close(first, ref_out, torch.bfloat16, reduce_dim=k)
