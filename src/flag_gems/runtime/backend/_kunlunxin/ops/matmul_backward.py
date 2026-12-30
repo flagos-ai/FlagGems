@@ -197,6 +197,18 @@ def _group_m(block_m, block_n, rows):
 
 def _launch(ker, a, b, c, m, n, k, cfg):
     block_m, block_n, block_k, num_warps = cfg
+    # Large FP16 products benefit from different tiles depending on
+    # which input is transposed. Keep exact divisibility for unmasked loads.
+    group = _group_m(block_m, block_n, m)
+    if a.dtype == torch.float16 and min(m, n, k) >= 2048 and (m | n | k) % 512 == 0:
+        if max(m, n, k) <= 3072:
+            block_k = 512
+            if ker is _mm_tn_kernel:
+                block_m = 128
+            group = m // block_m
+        elif ker is _mm_nt_kernel:
+            block_m, block_n = 512, 128
+            group = m // block_m
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
     ker[grid](
         a,
@@ -214,7 +226,7 @@ def _launch(ker, a, b, c, m, n, k, cfg):
         block_m,
         block_n,
         block_k,
-        _group_m(block_m, block_n, m),
+        group,
         num_warps=num_warps,
     )
 
