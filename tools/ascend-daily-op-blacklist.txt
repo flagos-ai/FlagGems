@@ -475,7 +475,6 @@ tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward_no
 tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward_outputs[dtype2-shape0]  # Ascend log_sigmoid_forward override does not preserve autograd
 tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward_reused_graph_unaligned_gradient[dtype2]  # Ascend log_sigmoid_forward override does not preserve autograd
 tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward_special_values[dtype2]  # Ascend log_sigmoid_forward override does not preserve autograd
-tests/test_nonzero.py::test_nonzero_conjugate_view[False]  # Noncontiguous complex conjugate view returns incorrect indices
 tests/test_pow_backward.py::test_pow_repeated_vjp_with_changing_grad_layout[dtype2]  # BF16 backward fails BiShengHIR lowering
 tests/test_pow_backward.py::test_pow_tensor_single_required_gradient_and_broadcast[dtype2-base]  # BF16 base gradient fails BiShengHIR lowering
 tests/test_resize_as.py::test_resize_as[dtype2-shape0]  # The BF16 resize kernel launch is on the CI abort stack after vector core error 507035
