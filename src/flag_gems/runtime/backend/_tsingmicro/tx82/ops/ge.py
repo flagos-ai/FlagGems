@@ -29,7 +29,7 @@ def ge_func(x, y):
 
 
 def ge(A, B):
-    logger.debug("GEMS_TSINGMICRO GE")
+    logger.debug("GEMS_TSINGMICRO_TX82 GE")
     return ge_func(A, B)
 
 

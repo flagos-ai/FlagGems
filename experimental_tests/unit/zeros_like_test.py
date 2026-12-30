@@ -21,12 +21,8 @@ import pytest  # noqa: E402
 import torch  # noqa: E402
 
 import flag_gems  # noqa: E402
-from flag_gems.experimental_ops.zeros_like import (  # noqa: E402
-    zeros_like as gems_zeros_like,
-)
-from flag_gems.experimental_ops.zeros_like import (  # noqa: E402
-    zeros_like_out as gems_zeros_like_out,
-)
+from flag_gems.experimental_ops.zeros_like import zeros_like as gems_zeros_like
+from flag_gems.experimental_ops.zeros_like import zeros_like_out as gems_zeros_like_out
 
 # Add parent directory to path to import flag_gems
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))

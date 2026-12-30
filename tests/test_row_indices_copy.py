@@ -298,3 +298,90 @@ def test_row_indices_copy_out_dtype_mismatch_raises():
         gems_err = True
 
     assert ref_err and gems_err
+
+
+@pytest.mark.row_indices_copy
+@pytest.mark.row_indices_copy_out
+@pytest.mark.parametrize("index_dtype", INDEX_DTYPES)
+def test_row_indices_copy_large_and_ragged(index_dtype):
+    device = flag_gems.device
+    rows, cols, nnz = 2048, 256, 131077
+    base_per_col = nnz // cols
+    rem = nnz - base_per_col * cols
+    counts = [base_per_col + (1 if i < rem else 0) for i in range(cols)]
+    ccol = torch.zeros(cols + 1, dtype=index_dtype, device="cpu")
+    ccol[1:] = torch.cumsum(torch.tensor(counts, dtype=index_dtype), dim=0)
+    row = torch.cat([torch.arange(c, dtype=index_dtype) for c in counts])
+    vals = torch.ones(nnz, dtype=torch.float32)
+    csc = torch.sparse_csc_tensor(
+        ccol.to(device), row.to(device), vals.to(device), size=(rows, cols)
+    )
+    ref_csc = utils.to_reference(csc)
+    orig_snapshot = utils.to_reference(csc.row_indices().clone())
+
+    ref_out = torch.row_indices_copy(ref_csc)
+    res_out = flag_gems.row_indices_copy(csc)
+    assert res_out.dtype == ref_out.dtype
+    assert res_out.shape == ref_out.shape
+    assert res_out.is_contiguous()
+    assert res_out.data_ptr() != csc.row_indices().data_ptr()
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(csc.row_indices(), orig_snapshot)
+
+    out_buf = torch.empty(nnz, dtype=index_dtype, device=device)
+    res_out2 = flag_gems.row_indices_copy_out(csc, out=out_buf)
+    assert res_out2.data_ptr() == out_buf.data_ptr()
+    utils.gems_assert_equal(res_out2, ref_out)
+
+
+@pytest.mark.row_indices_copy
+@pytest.mark.row_indices_copy_out
+@pytest.mark.parametrize("nnz", [1, 7, 137, 4101])
+@pytest.mark.parametrize("index_dtype", INDEX_DTYPES)
+def test_row_indices_copy_out_slice_no_clobber(nnz, index_dtype):
+    device = flag_gems.device
+    ccol = torch.tensor([0, nnz], dtype=index_dtype, device=device)
+    row = torch.arange(nnz, dtype=index_dtype, device=device)
+    vals = torch.ones(nnz, dtype=torch.float32, device=device)
+    csc = torch.sparse_csc_tensor(ccol, row, vals, size=(nnz, 1))
+    ref_out = torch.row_indices_copy(utils.to_reference(csc))
+
+    offset, pad = 3, 64
+    buf = torch.full((offset + nnz + pad,), 123456, dtype=index_dtype, device=device)
+    out_slice = buf[offset : offset + nnz]
+    res = flag_gems.row_indices_copy_out(csc, out=out_slice)
+    assert res.data_ptr() == out_slice.data_ptr()
+    utils.gems_assert_equal(res, ref_out)
+    assert torch.all(buf[:offset] == 123456).item()
+    assert torch.all(buf[offset + nnz :] == 123456).item()
+
+
+@pytest.mark.row_indices_copy
+@pytest.mark.row_indices_copy_out
+def test_row_indices_copy_log_and_dispatch(caplog):
+    device = flag_gems.device
+    csc = _make_csc((16, 16, 64), torch.int64, device)
+    ref_out = torch.row_indices_copy(utils.to_reference(csc))
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.row_indices_copy)
+    ):
+        res = flag_gems.row_indices_copy(csc)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.row_indices_copy)} ROW_INDICES_COPY"
+        in caplog.text
+    )
+    utils.gems_assert_equal(res, ref_out)
+
+    caplog.clear()
+    out_buf = torch.empty_like(res)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.row_indices_copy_out)
+    ):
+        res_out = flag_gems.row_indices_copy_out(csc, out=out_buf)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.row_indices_copy_out)} ROW_INDICES_COPY_OUT"
+        in caplog.text
+    )
+    assert res_out.data_ptr() == out_buf.data_ptr()
+    utils.gems_assert_equal(res_out, ref_out)

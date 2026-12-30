@@ -294,52 +294,10 @@ def group_norm_backward(
     grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
 ):
     logger.debug("GEMS_ASCEND GROUP_NORM_BACKWARD")
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    group_size = triton.cdiv(C, group)
+    from flag_gems.ops.groupnorm import (
+        group_norm_backward as _generic_group_norm_backward,
+    )
 
-    if output_mask[0]:
-        grad_inp = torch.empty_like(input)
-        grid = (N * group,)
-        with torch_device_fn.device(input.device):
-            group_norm_backward_kernel[grid](
-                grad_out,
-                input,
-                weight,
-                mean,
-                rstd,
-                group,
-                group_size,
-                grad_inp,
-                C,
-                HxW,
-                BLOCK_GROUP_SIZE=triton.next_power_of_2(group_size),
-            )
-    else:
-        grad_inp = None
-
-    if output_mask[1] is False and output_mask[2] is False:
-        return grad_inp, None, None
-
-    weight_grad = torch.empty_like(weight) if output_mask[1] else None
-    bias_grad = torch.empty_like(weight) if output_mask[2] else None
-    with torch_device_fn.device(input.device):
-        weight_bias_backward_kernel[(C, 1, 1)](
-            grad_out,
-            input,
-            mean,
-            rstd,
-            weight_grad,
-            bias_grad,
-            group,
-            group_size,
-            N,
-            C,
-            HxW,
-            BLOCK_N=triton.next_power_of_2(N),
-            BLOCK_HW=triton.next_power_of_2(HxW),
-        )
-    return grad_inp, weight_grad, bias_grad
+    return _generic_group_norm_backward(
+        grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
+    )

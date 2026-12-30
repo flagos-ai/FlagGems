@@ -14,6 +14,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
 
 # (input_size, hidden_size, num_layers)
@@ -31,6 +33,19 @@ _RNN_MODES = [
     (torch.nn.GRU, 3, 0, None),
     (torch.nn.LSTM, 2, 2, None),
 ]
+
+if flag_gems.vendor_name == "thead":
+    # T-Head's ACDNN rejects the relu/tanh RNN modes and projected LSTM
+    # (ACDNN_STATUS_NOT_SUPPORTED: "unsupported rnn mode: 0/1", "No support for
+    # RNN ProjSize"). Disable the cuDNN fast path so module ``.to(device)``
+    # does not call the unsupported flatten op, and keep only the modes whose
+    # aten::_cudnn_rnn_flatten_weight baseline ACDNN can run.
+    torch.backends.cudnn.enabled = False
+    _RNN_MODES = [
+        mode_info
+        for mode_info in _RNN_MODES
+        if mode_info[1] not in (0, 1) and mode_info[2] == 0
+    ]
 
 
 class CudnnRnnFlattenWeightBenchmark(base.Benchmark):
@@ -99,6 +114,13 @@ class CudnnRnnFlattenWeightBenchmark(base.Benchmark):
                         )
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::_cudnn_rnn_flatten_weight; its CPU "
+        "fallback cannot serve the benchmark, so there is no native baseline"
+    ),
+)
 @pytest.mark.cudnn_rnn_flatten_weight
 def test_cudnn_rnn_flatten_weight():
     bench = CudnnRnnFlattenWeightBenchmark(
@@ -118,13 +140,30 @@ class CudnnRnnFlattenWeightOutBenchmark(CudnnRnnFlattenWeightBenchmark):
             weights = args[0]
             # The flat buffer size is fixed by the layout, so ask the reference
             # implementation once (outside the timed region) for the length.
-            size = torch.ops.aten._cudnn_rnn_flatten_weight(
-                [w.clone() for w in weights], *args[1:]
-            ).numel()
+            try:
+                size = torch.ops.aten._cudnn_rnn_flatten_weight(
+                    [w.clone() for w in weights], *args[1:]
+                ).numel()
+            except (NotImplementedError, RuntimeError):
+                # torch_gcu has no PrivateUse1 kernel for that aten operator, so
+                # the layout probe only works through the FlagGems override.
+                if base.vendor_name != "enflame":
+                    raise
+                with flag_gems.use_gems():
+                    size = torch.ops.aten._cudnn_rnn_flatten_weight(
+                        [w.clone() for w in weights], *args[1:]
+                    ).numel()
             out = torch.empty(size, dtype=weights[0].dtype, device=self.device)
             yield args + ({"out": out},)
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::_cudnn_rnn_flatten_weight.out; its "
+        "CPU fallback cannot serve the benchmark, so there is no native baseline"
+    ),
+)
 @pytest.mark.cudnn_rnn_flatten_weight_out
 def test_cudnn_rnn_flatten_weight_out():
     bench = CudnnRnnFlattenWeightOutBenchmark(
