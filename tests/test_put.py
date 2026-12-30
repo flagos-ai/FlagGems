@@ -433,8 +433,7 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
     # `cuda_take_put_kernel() index out of bounds` as a *device-side* assert.
     # The bounds failure must stay on the device -- on the success path there is
     # no host round trip -- so this runs in a subprocess (a tripped device
-    # assertion poisons the CUDA context for the rest of the process) and
-    # asserts both the failure and the absence of a host-side sync.
+    # assertion poisons the CUDA context for the rest of the process).
     if flag_gems.vendor_name in {"mthreads", "metax", "iluvatar"}:
         pytest.skip("native put has no target-device trap for invalid indices")
     bad = -numel - 1 - bad_offset if negative else numel + bad_offset
@@ -447,8 +446,10 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
         index = torch.tensor([0, bad], dtype=torch.int64, device=flag_gems.device)
         source = torch.randn(2, dtype=torch.float32, device=flag_gems.device)
 
-        # Success path must not synchronize (no host round trip on a valid call).
+        # Finish the valid call first to rule out an earlier kernel failure.
         flag_gems.put(inp, index[:1], source[:1], accumulate=accumulate)
+        flag_gems.runtime.torch_device_fn.synchronize()
+        print("VALID_OK", flush=True)
 
         out = flag_gems.put(inp, index, source, accumulate=accumulate)
         flag_gems.runtime.torch_device_fn.synchronize()
@@ -463,7 +464,8 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
     proc = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, env=env
     )
-    assert "NO_ERROR" not in proc.stdout, (
+    assert "VALID_OK" in proc.stdout, proc.stderr[-500:]
+    assert proc.returncode != 0 and "NO_ERROR" not in proc.stdout, (
         "an out-of-range index was silently accepted; "
         f"stdout={proc.stdout!r} stderr={proc.stderr[-300:]!r}"
     )
@@ -471,6 +473,11 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
     # HSA hardware exception.
     assert (
         "device-side assert" in proc.stderr
+        # PTX trap is reported as cudaErrorLaunchFailure on CUDA 13.
+        or (
+            flag_gems.vendor_name == "nvidia"
+            and "cudaErrorLaunchFailure" in proc.stderr
+        )
         or "trap" in proc.stderr.lower()
         or "HSA_STATUS_ERROR_EXCEPTION" in proc.stderr
         or "sip assert" in proc.stderr.lower()

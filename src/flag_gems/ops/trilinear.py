@@ -566,7 +566,9 @@ def trilinear_backward(
 
 class TrilinearFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim):
+    def forward(
+        ctx, i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim, compute
+    ):
         ctx.save_for_backward(i1, i2, i3)
         ctx.params = (
             tuple(expand1),
@@ -574,7 +576,7 @@ class TrilinearFunction(torch.autograd.Function):
             tuple(expand3),
             tuple(sumdim),
         )
-        return _trilinear_compute(i1, i2, i3, expand1, expand2, expand3, sumdim)
+        return compute(i1, i2, i3, expand1, expand2, expand3, sumdim)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -591,7 +593,7 @@ class TrilinearFunction(torch.autograd.Function):
             sumdim,
             ctx.needs_input_grad[:3],
         )
-        return *grads, None, None, None, None, None
+        return grads + (None,) * 6
 
 
 def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
@@ -623,6 +625,7 @@ def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
             expand3,
             sumdim,
             unroll_dim,
+            _trilinear_compute,
         )
     return _trilinear_compute(i1, i2, i3, expand1, expand2, expand3, sumdim)
 
