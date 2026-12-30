@@ -107,8 +107,11 @@ def assert_close(
 
 def assert_equal(res, ref, equal_nan=False):
     res, ref = _maybe_move_to_cpu(res, ref)
-    if res.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and (
-        res.dtype == ref.dtype
+    if (
+        isinstance(res, torch.Tensor)
+        and isinstance(ref, torch.Tensor)
+        and res.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and res.dtype == ref.dtype
     ):
         # Some backends (e.g. MUSA muDNN) do not implement an fp8 EQ kernel;
         # fp8 values are exactly representable in fp32, so upcast both sides
