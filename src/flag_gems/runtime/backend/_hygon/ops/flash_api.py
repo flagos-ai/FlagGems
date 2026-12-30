@@ -27,7 +27,6 @@ from .flash_kernel import (
     block_m_splitkv_heuristic,
     block_n_splitkv_heuristic,
     flash_fwd_kernel,
-    flash_fwd_kernel_wide_k,
     flash_fwd_splitkv_combine_kernel,
     flash_fwd_splitkv_kernel,
     flash_varlen_fwd_kernel,
@@ -38,8 +37,10 @@ _debug = False
 
 
 def CHECK_DEVICE(x):
-    # Torch-FL can present the same Hygon device as CUDA inside a boxed call.
-    assert x.device.type in (flag_gems.device, "cuda")
+    # Torch-FL exposes Hygon tensors as CUDA while boxing ATen calls.
+    assert x.device.type == flag_gems.device or (
+        flag_gems.device == "flagos" and x.device.type == "cuda"
+    )
 
 
 class fwd_params:
@@ -758,30 +759,8 @@ def mha_fwd(
 
         # Do kernel dispatching
         def dispatch(B, H, Q, K, D, params):
-            if (
-                q_dtype == torch.bfloat16
-                and D == 96
-                and Q >= 1024
-                and Q % 64 == 0
-                and K >= 1024
-                and K % 128 == 0
-                and not (is_causal or is_local or is_dropout or is_alibi or is_softcap)
-                and softmax_scale > 0
-                and k.stride() == v.stride()
-            ):
-                # Rounding the running softmax weights to BF16 makes the
-                # result sensitive to where the key blocks end.
-                return flash_fwd_kernel_wide_k[(Q // 64, H * B)](
-                    *params.args(),
-                    BLOCK_M=64,
-                    BLOCK_N=128,
-                    num_warps=4,
-                    num_stages=1,
-                    MATCH_BF16_ROUNDING=True,
-                    enable_fp_fusion=False,
-                )
             num_sms = torch_device_fn.get_device_properties(
-                q_device.index
+                "cuda"
             ).multi_processor_count
 
             # Try bh parallel

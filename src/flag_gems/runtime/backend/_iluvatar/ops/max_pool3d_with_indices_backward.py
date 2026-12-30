@@ -114,15 +114,21 @@ def max_pool3d_with_indices_backward(
     n_planes = self.shape[0] * self.shape[1]
     G_plane = grad_output.shape[2] * grad_output.shape[3] * grad_output.shape[4]
     DHW = self.shape[2] * self.shape[3] * self.shape[4]
+    # The scatter and the fp32->low-precision conversion both address the
+    # buffers with flat NCDHW offsets, so the operands and the result must be
+    # contiguous: a channels_last_3d `self` would otherwise permute the
+    # returned values.  This matches the generic implementation.
+    grad_output = grad_output.contiguous()
+    indices = indices.contiguous()
     n_g = grad_output.numel()
     n_i = self.numel()
     dt = self.dtype
 
     if dt == torch.float32:
-        out = torch.zeros_like(self)
+        out = torch.zeros_like(self, memory_format=torch.contiguous_format)
         acc = out
     else:
-        out = torch.empty_like(self)
+        out = torch.empty_like(self, memory_format=torch.contiguous_format)
         acc = torch.zeros(self.shape, dtype=torch.float32, device=self.device)
 
     if n_i == 0 or n_g == 0:

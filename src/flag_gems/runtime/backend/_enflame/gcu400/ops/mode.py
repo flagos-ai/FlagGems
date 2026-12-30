@@ -179,7 +179,7 @@ def _mode_scan_body(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N"])
 def mode_kernel(
     sorted_inp,
     out_col,
@@ -203,6 +203,9 @@ def _scan_config(M):
 def mode(inp, dim=-1, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 MODE")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+    if torch.is_grad_enabled() and inp.requires_grad:
+        values, indices = ModeFunction.apply(inp, dim, keepdim)
+        return namedtuple("mode", ["values", "indices"])(values, indices)
 
     shape = list(inp.shape)
     dim = dim % inp.ndim
@@ -251,3 +254,189 @@ def mode(inp, dim=-1, keepdim=False):
 
     Mode_out = namedtuple("mode", ["values", "indices"])
     return Mode_out(values=out_value, indices=out_index)
+
+
+@libentry()
+@triton.jit
+def mode_backward_lastdim_kernel(
+    grad_ptr,
+    index_ptr,
+    out_ptr,
+    N,
+    tiles,
+    total_blocks,
+    BLOCK: tl.constexpr,
+):
+    """Gradient slab writer for a reduction over the innermost dimension."""
+    pid = tle.program_id(0)
+    stride = tl.num_programs(0)
+    for block_id in range(pid, total_blocks, stride):
+        row = block_id // tiles
+        tile = block_id % tiles
+        offsets = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < N
+        grad = tl.load(grad_ptr + row)
+        index = tl.load(index_ptr + row)
+        value = tl.where(offsets == index, grad, tl.zeros_like(grad))
+        tl.store(out_ptr + row.to(tl.int64) * N + offsets, value, mask=mask)
+
+
+@libentry()
+@triton.jit
+def mode_backward_lastdim_even_kernel(
+    grad_ptr,
+    index_ptr,
+    out_ptr,
+    N,
+    tiles,
+    total_blocks,
+    BLOCK: tl.constexpr,
+):
+    """Even-block variant of the last-dimension gradient slab writer."""
+    pid = tle.program_id(0)
+    stride = tl.num_programs(0)
+    for block_id in range(pid, total_blocks, stride):
+        row = block_id // tiles
+        tile = block_id % tiles
+        offsets = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        grad = tl.load(grad_ptr + row)
+        index = tl.load(index_ptr + row)
+        value = tl.where(offsets == index, grad, tl.zeros_like(grad))
+        tl.store(out_ptr + row.to(tl.int64) * N + offsets, value)
+
+
+@libentry()
+@triton.jit
+def mode_backward_tile_kernel(
+    grad_ptr,
+    index_ptr,
+    out_ptr,
+    reduction,
+    inner,
+    chunk,
+    tiles,
+    total_blocks,
+    BJ: tl.constexpr,
+    BR: tl.constexpr,
+):
+    """Gradient slab writer when the reduced dimension is interior."""
+    pid_oj = tle.program_id(0)
+    stride_oj = tl.num_programs(0)
+    pid_r = tle.program_id(1)
+    row_start = pid_r.to(tl.int64) * chunk
+    for block_id in range(pid_oj, total_blocks, stride_oj):
+        outer = block_id // tiles
+        pid_j = block_id % tiles
+        column = pid_j * BJ + tl.arange(0, BJ)
+        column_mask = column < inner
+        flat = outer.to(tl.int64) * inner + column
+        index = tl.load(index_ptr + flat, mask=column_mask, other=-1)
+        grad = tl.load(grad_ptr + flat, mask=column_mask, other=0.0)
+        zero = tl.zeros_like(grad)
+        base = out_ptr + outer.to(tl.int64) * (reduction * inner) + column
+        for offset_r in range(row_start, row_start + chunk, BR):
+            rows = offset_r.to(tl.int64) + tl.arange(0, BR)
+            row_mask = rows < reduction
+            hit = (rows[:, None] == index[None, :]) & row_mask[:, None]
+            value = tl.where(hit, grad[None, :], zero[None, :])
+            tl.store(
+                base + rows[:, None] * inner,
+                value,
+                mask=row_mask[:, None] & column_mask[None, :],
+            )
+
+
+_MODE_BACKWARD_COLUMNS = 1024
+_MODE_BACKWARD_PROGRAMS = 528
+_MAX_GRID_X = 65535
+_MAX_GRID_Y = 255
+
+
+def _mode_backward_geometry(sizes, dim):
+    """Return ``(outer, reduction, inner)`` of ``dim`` in ``sizes``."""
+    ndim = len(sizes)
+    dim = dim + ndim if dim < 0 else dim
+    assert 0 <= dim < ndim, f"Invalid dim {dim} for a {ndim}-D tensor"
+    outer = 1
+    for size in sizes[:dim]:
+        outer *= size
+    reduction = sizes[dim]
+    inner = 1
+    for size in sizes[dim + 1 :]:
+        inner *= size
+    return outer, reduction, inner
+
+
+def mode_backward(grad, dim, indices, sizes, keepdim):
+    """Gradient of ``torch.mode(self, dim, keepdim).values`` w.r.t. ``self``."""
+    logger.debug("GEMS_ENFLAME_GCU400 MODE_BACKWARD")
+    out = grad.new_empty(sizes)
+    if out.numel() == 0:
+        return out
+    outer, reduction, inner = _mode_backward_geometry(sizes, dim)
+    grad = grad.contiguous()
+    index = indices.contiguous()
+    with torch_device_fn.device(grad.device):
+        if inner == 1:
+            block = 4096 // out.element_size()
+            if block > reduction:
+                block = 1 << (reduction - 1).bit_length()
+            tiles = triton.cdiv(reduction, block)
+            total_blocks = outer * tiles
+            grid = (min(total_blocks, _MAX_GRID_X),)
+            if reduction % block == 0:
+                mode_backward_lastdim_even_kernel[grid](
+                    grad, index, out, reduction, tiles, total_blocks, block
+                )
+            else:
+                mode_backward_lastdim_kernel[grid](
+                    grad, index, out, reduction, tiles, total_blocks, block
+                )
+        else:
+            columns = min(_MODE_BACKWARD_COLUMNS, triton.next_power_of_2(inner))
+            lanes = max(1, _MODE_BACKWARD_COLUMNS // columns)
+            tiles = triton.cdiv(inner, columns)
+            budget = max(1, _MODE_BACKWARD_PROGRAMS // (tiles * outer))
+            splits = min(triton.cdiv(reduction, lanes), budget, _MAX_GRID_Y)
+            chunk = triton.cdiv(reduction, splits)
+            splits = triton.cdiv(reduction, chunk)
+            total_blocks = outer * tiles
+            grid = (min(total_blocks, _MAX_GRID_X), splits)
+            mode_backward_tile_kernel[grid](
+                grad,
+                index,
+                out,
+                reduction,
+                inner,
+                chunk,
+                tiles,
+                total_blocks,
+                columns,
+                lanes,
+            )
+    return out
+
+
+class ModeFunction(torch.autograd.Function):
+    """Autograd wrapper for ``flag_gems.mode``."""
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        values, indices = mode(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(indices)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        ctx.sizes = tuple(inp.shape)
+        ctx.mark_non_differentiable(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        if not ctx.needs_input_grad[0] or grad_values is None:
+            return None, None, None
+        (indices,) = ctx.saved_tensors
+        return (
+            mode_backward(grad_values, ctx.dim, indices, ctx.sizes, ctx.keepdim),
+            None,
+            None,
+        )

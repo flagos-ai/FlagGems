@@ -19,9 +19,26 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sgn import _sgn_impl, sgn_backward
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
+
+# dtypes the in-place sgn_kernel_ handles natively; everything else real goes
+# through _sgn_impl (which supports bool and all real dtypes, complex included).
+supported_dtypes = frozenset(
+    {
+        torch.float16,
+        torch.float32,
+        torch.float64,
+        torch.bfloat16,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    }
+)
 
 
 @triton.jit
@@ -35,13 +52,42 @@ def sgn_kernel_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
     pos = x > 0
     neg = x < 0
-    res = pos.to(x.dtype) - neg.to(x.dtype)
+    # Build the 0/1/-1 result through float32: a direct int1 -> bfloat16 cast
+    # becomes an invalid llvm.uitofp on MACA. 0/1/-1 round-trip exactly
+    # through every supported output dtype (sign_kernel uses the same relay).
+    res = (pos.to(tl.float32) - neg.to(tl.float32)).to(x.dtype)
 
     # Propagate NaNs for floating types
     is_nan = x != x
     res = tl.where(is_nan, x, res)
 
     tl.store(x_ptr + offsets, res, mask=mask)
+
+
+class _SgnInplace(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        # Preserve the magnitude for backward. A complex-half clone is
+        # unsupported on Ascend, so copy its physical components instead.
+        original = x
+        if x.is_complex():
+            raw = x.conj() if x.is_conj() else x
+            if x.is_neg():
+                raw = torch._neg_view(raw)
+            original = torch.view_as_complex(torch.view_as_real(raw).clone())
+            if x.is_conj():
+                original = original.conj()
+            if x.is_neg():
+                original = torch._neg_view(original)
+        _sgn_impl(x, x)
+        ctx.mark_dirty(x)
+        ctx.save_for_backward(original, x)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad):
+        original, result = ctx.saved_tensors
+        return sgn_backward(original, grad, result)
 
 
 def sgn_(*args, **kwargs):
@@ -57,20 +103,37 @@ def sgn_(*args, **kwargs):
     if x is None:
         raise TypeError("sgn_ expects a single Tensor argument")
 
-    unsupported = (not x.is_contiguous()) or x.is_complex()
-    supported_dtypes = {
-        torch.float16,
-        torch.float32,
-        torch.float64,
-        torch.bfloat16,
-        torch.int8,
-        torch.int16,
-        torch.int32,
-        torch.int64,
-        torch.uint8,
-    }
-    if unsupported or x.dtype not in supported_dtypes:
-        return torch.ops.aten.sgn_(x)
+    if x.device.type == "npu":
+        if torch.is_grad_enabled() and x.requires_grad:
+            if x.is_leaf:
+                raise RuntimeError(
+                    "a leaf Variable that requires grad is being used in an in-place operation."
+                )
+            if x._base is not None and x._base.is_leaf and x._base.requires_grad:
+                raise RuntimeError(
+                    "a view of a leaf Variable that requires grad is being used in an in-place operation."
+                )
+            return _SgnInplace.apply(x)
+        _sgn_impl(x, x)
+        if not torch._C._dispatch_tls_is_dispatch_key_excluded(
+            torch._C.DispatchKey.ADInplaceOrView
+        ):
+            torch.autograd.graph.increment_version(x)
+        return x
+
+    if x.is_complex():
+        # sgn on complex numbers reduces them to unit magnitude; the in-place
+        # variant shares the out-of-place kernel and writes back.
+        return _sgn_impl(x, x)
+
+    # Do NOT fall back to torch.ops.aten.sgn_ here: sgn_ itself is registered
+    # as the CUDA kernel for that op, so the fallback would re-enter this
+    # function and recurse forever (observed with bool and fp8 inputs).
+    # Every real dtype (bool included) is handled by the shared _sgn_impl
+    # from sgn.py, which writes in place; complex went through the branch
+    # above.
+    if not x.is_contiguous() or x.dtype not in supported_dtypes:
+        return _sgn_impl(x, x)
 
     n_elements = x.numel()
     if n_elements == 0:

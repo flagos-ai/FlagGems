@@ -12,15 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Output metadata checks shared by mm and bmm."""
+"""Output checks and tile selection shared by mm and bmm."""
 
 import functools
 import inspect
 
 import torch
 
+from flag_gems import runtime
 from flag_gems.ops.copy import copy_
 from flag_gems.ops.fill import fill_scalar_
+
+
+def prune_small_gemm_configs(configs, named_args, **kwargs):
+    """Avoid compiling large tensor-core tiles for small NVIDIA products."""
+    if runtime.device.vendor_name != "nvidia" or len(configs) <= 1:
+        return configs
+    args = {**named_args, **kwargs}
+    m, n, k = args["M"], args["N"], args["K"]
+    if max(m, n) > 256 or k > 1024:
+        return configs
+
+    # A 32x32 tile already covers a small output. Retain larger tiles for
+    # wider axes and enough K depth for pipelining, up to 4 warps per CTA.
+    kept = []
+    for cfg in configs:
+        meta = cfg.kwargs
+        if "TILE_M" in meta:
+            bm, bn, bk = meta["TILE_M"], meta["TILE_N"], meta["TILE_K"]
+        elif "BLOCK_M" in meta:
+            bm, bn, bk = meta["BLOCK_M"], meta["BLOCK_N"], meta["BLOCK_K"]
+        else:
+            return configs
+        if cfg.num_warps > 4 or bm > 64 or bn > 128:
+            continue
+        if bk > 64:
+            # For long reductions, retain narrow Hopper TMA tiles that
+            # load 256 elements per step without duplicating group sizes.
+            if k >= 512 and bk == 256 and bn == 32 and meta.get("GROUP_M") == 1:
+                kept.append(cfg)
+            continue
+        if "GROUP_M" in meta:
+            # The descriptor and batched spaces include small 32-wide tiles.
+            if bm > max(32, m) or bn > max(32, n) or cfg.num_stages > 3:
+                continue
+            if k <= 32 and bk > 32:
+                continue
+        elif cfg.num_stages > 4 and bm > 16:
+            continue
+        kept.append(cfg)
+    return kept or configs
 
 
 def prepare_out(out, shape, dtype, device):

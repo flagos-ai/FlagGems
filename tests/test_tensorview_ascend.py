@@ -186,6 +186,59 @@ def test_probe_reports_a_reason_when_unavailable(tv):
     assert tv.HAS_TENSORVIEW is (tv.tle is not None)
 
 
+def test_probe_handles_runtime_error_from_tle_getattr(tv, monkeypatch):
+    """flagtree's ``tle.__getattr__`` raises RuntimeError for missing primitives.
+
+    ``getattr(module, name, None)`` only catches AttributeError, so a
+    RuntimeError from ``triton.backends.__getattr__`` must still degrade
+    ``_probe_tensorview`` cleanly instead of breaking ``import flag_gems``.
+    """
+    import sys
+    import types
+
+    import triton
+
+    class FakeTLE(types.ModuleType):
+        def __getattr__(self, name):
+            raise RuntimeError(
+                f"tl.ext.{name} is not provided by an installed Triton backend"
+            )
+
+    fake_tle = FakeTLE("triton.experimental.tle")
+    fake_tle.__path__ = []
+    fake_tle.tile_load = lambda index, dst_space: None
+    fake_tle.tile_store = lambda value, index, src_space: None
+    fake_exp = types.ModuleType("triton.experimental")
+    fake_exp.__path__ = []
+    fake_exp.tle = fake_tle
+
+    fake_lang = types.ModuleType("triton.experimental.tle.language")
+    fake_lang.__path__ = []
+    fake_dsa = types.ModuleType("triton.experimental.tle.language.dsa")
+    fake_dsa.__path__ = []
+    fake_ascend = types.ModuleType("triton.experimental.tle.language.dsa.ascend")
+    fake_ascend.UB = object()
+
+    fake_tle.language = fake_lang
+    fake_lang.dsa = fake_dsa
+    fake_dsa.ascend = fake_ascend
+
+    monkeypatch.delenv("FLAGGEMS_ASCEND_TENSORVIEW", raising=False)
+    monkeypatch.setattr(triton, "experimental", fake_exp, raising=False)
+    for mod_name, mod_obj in (
+        ("triton.experimental", fake_exp),
+        ("triton.experimental.tle", fake_tle),
+        ("triton.experimental.tle.language", fake_lang),
+        ("triton.experimental.tle.language.dsa", fake_dsa),
+        ("triton.experimental.tle.language.dsa.ascend", fake_ascend),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    module, reason = tv._probe_tensorview()
+    assert module is None
+    assert "make_partition_view" in reason
+
+
 # --------------------------------------------------------------------------
 # dynamic stage: what tensorview_call absorbs and what it lets through
 # --------------------------------------------------------------------------
