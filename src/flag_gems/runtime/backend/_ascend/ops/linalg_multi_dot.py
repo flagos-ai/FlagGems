@@ -32,7 +32,6 @@ Two architectures:
 import logging
 
 import torch
-import torch_npu  # noqa: F401
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

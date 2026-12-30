@@ -179,13 +179,13 @@ if HAS_TLE_RAW:
             )
             # S1 convert .. S4 over the staged row, in place. Both VDMEM
             # windows are written by the region (l1 holds the sort keys, ws the
-            # published counts and the k-element staging), so both are declared
-            # as outputs: that is what orders the region against the S5 read
-            # below and keeps its effects visible to the compiler.
+            # published counts and the k-element staging); a deferred raw region
+            # has conservative Read/Write effects, which orders it against the
+            # S5 read below.
             tle_raw.call(
                 _edsl_topk_mradix_l1,
                 [tle.gpu.local_ptr(l1, (0, 0)), ws_ptr, N, K, int(SORTED), IN_KIND],
-                output_indices=[0, 1],
+                output_indices=[],
             )
             # S5 writeback: both staged streams are 32-bit words; the values are
             # fp32 bit patterns and the indices the (int32) row positions.

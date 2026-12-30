@@ -230,12 +230,27 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             ).expand(expected.shape)
         if case.grad_nan and grad.numel():
             grad = torch.full_like(grad, float("nan"))
+        # As in the in-place suite, check the native FP16 derivative before
+        # scaling. A one-ulp difference can grow to two after weighting.
+        order, value = case.args
+        check_derivative = (
+            value.device.type == "npu"
+            and not utils.TO_CPU
+            and dtype == torch.float16
+            and order >= 2
+        )
         expected_grad = torch.autograd.grad(
             expected,
             tuple((refs[i] for i in case.grad_inputs)),
-            utils.to_reference(grad),
+            torch.ones_like(expected) if check_derivative else utils.to_reference(grad),
             allow_unused=True,
         )
+        if check_derivative:
+            derivative = torch.polygamma(
+                order + 1, value.detach().cpu().double()
+            ).half()
+            assert_tree(expected_grad[0], derivative.to(value.device))
+            expected_grad = ((grad.cpu() * derivative).to(value.device),)
         if utils.TO_CPU and dtype == torch.float16:
             expected_forward, expected_grad = polygamma_cpu_cuda_precision(
                 case, refs, utils.to_reference(grad)
@@ -337,7 +352,6 @@ def check_stream(op):
         assert all((actual == expected for (actual, expected) in launches)), launches
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
@@ -352,7 +366,6 @@ def test_backward(dtype, shape, strided, variant):
     check_case("polygamma_backward", dtype, shape, strided, variant)
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dispatch,record", [(True, False), (False, True)])
 def test_dispatch_and_compute(dispatch, record):
@@ -363,20 +376,17 @@ def test_dispatch_and_compute(dispatch, record):
     )
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("hooks", [False, True])
 def test_saved_hooks_and_fresh_data(hooks):
     check_saved_hooks_and_fresh_data("polygamma_backward", hooks)
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 def test_nondefault_stream():
     check_stream("polygamma_backward")
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("order", range(7))
@@ -386,14 +396,18 @@ def test_polygamma_derivative_wide_positive_domain(dtype, order):
             "enflame GCU compiler cannot legalize the pointwise_dynamic zeta "
             "kernel for bfloat16 order 6"
         )
+    # CANN logspace does not accept double precision.
+    ref_device = "cpu" if flag_gems.vendor_name == "ascend" else flag_gems.device
     x = (
-        torch.logspace(-2, 2, 1025, dtype=torch.float64, device=flag_gems.device)
-        .to(dtype)
+        torch.logspace(-2, 2, 1025, dtype=torch.float64, device=ref_device)
+        .to(device=flag_gems.device, dtype=dtype)
         .requires_grad_()
     )
     y = flag_gems.polygamma(order, x)
     (actual,) = torch.autograd.grad(y, x, torch.full_like(y, 0.75))
-    reference = torch.polygamma(order + 1, x.detach().double()).to(dtype) * 0.75
+    reference = (
+        torch.polygamma(order + 1, x.detach().to(ref_device).double()).to(x) * 0.75
+    )
     utils.gems_assert_close(
         actual, utils.to_reference(reference), dtype, equal_nan=True
     )
@@ -413,7 +427,6 @@ def _restore_registrar_state():
         flag_gems.current_work_registrar = previous
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("order", [-1, -2, -5])
@@ -431,9 +444,11 @@ def test_negative_order_autograd_error_and_no_mutation(dtype, order):
     torch.testing.assert_close(value, before, rtol=0, atol=0)
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype",
+    [dt for dt in utils.ALL_FLOAT_DTYPES if dt in (torch.float32, torch.float64)],
+)
 @pytest.mark.parametrize("order", [8, 16, 32])
 @pytest.mark.parametrize("strided", [False, True])
 def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
@@ -445,7 +460,10 @@ def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
         )
     # Low-precision values overflow for these orders; use the two native dtypes
     # with a useful finite reference on this positive-domain interval.
-    values = torch.linspace(2.0, 8.0, 33, dtype=dtype, device=flag_gems.device)
+    ref_device = "cpu" if flag_gems.vendor_name == "ascend" else flag_gems.device
+    values = torch.linspace(2.0, 8.0, 33, dtype=dtype, device=ref_device).to(
+        flag_gems.device
+    )
     if strided:
         storage = torch.empty((33, 2), dtype=dtype, device=values.device)
         storage[:, 1] = values
@@ -454,7 +472,10 @@ def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
     output = flag_gems.polygamma(order, values)
     grad = torch.full_like(output, 0.75)
     actual = torch.autograd.grad(output, values, grad)[0]
-    reference = torch.polygamma(order + 1, values.detach().double()).to(dtype) * grad
+    reference = (
+        torch.polygamma(order + 1, values.detach().to(ref_device).double()).to(values)
+        * grad
+    )
     utils.gems_assert_close(
         actual, utils.to_reference(reference), dtype, equal_nan=True
     )

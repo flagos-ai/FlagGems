@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 from importlib.metadata import version
 
@@ -52,6 +53,16 @@ def _ascend_missing_flash_kernel(op):
 
 @pytest.fixture
 def flash_backward_baseline(monkeypatch):
+    if flag_gems.vendor_name == "enflame":
+        monkeypatch.setattr(base.Config, "skip_native", True)
+        monkeypatch.setattr(
+            base.Config,
+            "native_baseline_skip_reason",
+            "torch_gcu has no PrivateUse1 kernel for "
+            "aten::_flash_attention_backward, so only the Triton candidate "
+            "is benchmarked",
+        )
+        return
     for op in ("flash_attention_forward", "flash_attention_backward"):
         if _ascend_missing_flash_kernel(op):
             monkeypatch.setattr(base.Config, "skip_native", True)
@@ -122,7 +133,13 @@ def sdp_flash_attn_forward_native(
 
     scale = softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(D))
 
-    output, lse, rng_state, _, _ = torch.ops.aten._flash_attention_forward(
+    # GCU aten _flash_attention_forward returns rng_state=None, so use the
+    # FlagGems forward to build the saved backward state on enflame.
+    if flag_gems.vendor_name == "enflame":
+        forward = flag_gems.flash_attention_forward
+    else:
+        forward = torch.ops.aten._flash_attention_forward
+    output, lse, rng_state, _, _ = forward(
         Q_fa,
         K_fa,
         V_fa,
@@ -321,6 +338,17 @@ class _AttentionBackwardBenchmark(base.GenericBenchmark):
 class FlashAttentionBackwardBenchmark(_AttentionBackwardBenchmark):
     aggregate_results_by_dtype = True
 
+    def record_shapes(self, *args, **kwargs):
+        query = args[1]
+        case = [query.size(0), query.size(2), args[8], args[9], query.size(3), args[11]]
+        # MThreads builds BHSD tensors; the other input factories use BSHD.
+        if flag_gems.vendor_name == "mthreads":
+            case[1] = query.size(1)
+        return {
+            "case": case,
+            "baseline_key": json.dumps({"case": case}, sort_keys=True),
+        }
+
     def __init__(self, *args, causal, head_size, **kwargs):
         self.causal = causal
         self.head_size = head_size
@@ -444,10 +472,6 @@ def _flash_attn_bwd_gems(
 
 
 @pytest.mark.usefixtures("flash_backward_baseline")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.flash_attention_backward
 @pytest.mark.parametrize("causal", (False, True), ids=("noncausal", "causal"))
 @pytest.mark.parametrize("head_size", _SAFE_HEAD_SIZES, ids=lambda dim: f"d{dim}")
@@ -579,10 +603,6 @@ def _flash_family_param(family, index, case):
 
 @pytest.mark.flash_attention_backward
 @pytest.mark.usefixtures("flash_backward_baseline")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.parametrize(
     "family,case_index",
     [
@@ -733,7 +753,8 @@ def _sdp_flash_attn_bwd_aten(
     scale=None,
 ):
     inputs = (dOut_bshd, Q_bshd, K_bshd, V_bshd, out_bshd)
-    if _NATIVE_SDPA_BHSD:
+    if _NATIVE_SDPA_BHSD or flag_gems.vendor_name == "enflame":
+        # GCU aten SDPA flash backward expects the canonical BHSD layout.
         inputs = tuple(tensor.transpose(1, 2) for tensor in inputs)
     return torch.ops.aten._scaled_dot_product_flash_attention_backward(
         *inputs,
@@ -787,10 +808,6 @@ def _sdp_flash_attn_bwd_gems(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.scaled_dot_product_flash_attention_backward
 @pytest.mark.parametrize("is_causal", [False, True])
 def test_perf_scaled_dot_product_flash_attention_backward(is_causal):

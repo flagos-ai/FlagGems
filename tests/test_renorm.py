@@ -207,6 +207,7 @@ def test_renorm_backward_noncontiguous(dtype):
         "so the kernel launch-count assertion cannot be measured"
     ),
 )
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_renorm_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 
