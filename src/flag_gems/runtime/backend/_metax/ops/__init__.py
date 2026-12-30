@@ -241,7 +241,7 @@ from .native_layer_norm import native_layer_norm
 from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
-from .normal import normal_
+from .normal import normal_, normal_float_float_
 from .nuclear_norm import nuclear_norm
 from .one_hot import one_hot
 from .ones import ones
@@ -302,7 +302,7 @@ from .to_copy import to_copy
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .triplet_margin_loss import triplet_margin_loss
-from .unique import _unique2
+from .unique import _unique2, unique2
 from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
@@ -571,6 +571,7 @@ __all__ = [
     "nonzero",
     "nonzero_numpy",
     "normal_",
+    "normal_float_float_",
     "nuclear_norm",
     "one_hot",
     "ones",
@@ -628,6 +629,7 @@ __all__ = [
     "triangular_solve",
     "triangular_solve_out",
     "triplet_margin_loss",
+    "unique2",
     "upsample_linear1d",
     "upsample_nearest2d",
     "var_mean",

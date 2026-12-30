@@ -593,3 +593,6 @@ def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
         return data_out, None, counts
     else:
         return data_out[:out_size], None, None
+
+
+unique2 = _unique2

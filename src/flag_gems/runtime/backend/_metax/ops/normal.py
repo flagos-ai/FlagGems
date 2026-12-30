@@ -177,6 +177,12 @@ def normal_float_tensor(mean, std, *, generator=None):
     return _normal_float_tensor_raw(mean, std, generator=generator)
 
 
+def normal_float_float_(self, mean: float, std: float, *, generator=None):
+    # In-place normal with scalar mean and std; the registry id maps here so
+    # conf/operators.yaml has a same-named export under this backend.
+    return normal_(self, mean, std, generator=generator)
+
+
 def normal_(self, mean=0, std=1, *, generator=None):
     if torch.is_grad_enabled() and self.requires_grad:
         if self.is_leaf or (
