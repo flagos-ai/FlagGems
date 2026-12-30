@@ -179,14 +179,22 @@ def test_conv2d_small_tiles_regression(shape, kernel, dtype):
     weight = torch.randn(
         kernel, dtype=dtype, device=flag_gems.device, requires_grad=True
     )
-    ref_inp = utils.to_reference(inp, True)
-    ref_weight = utils.to_reference(weight, True)
+
+    def reference(tensor):
+        # Even with TF32 disabled, muDNN's input gradient for the 128-channel
+        # tile exceeds the test tolerance against a CPU FP64 convolution.
+        if vendor_name == "mthreads" and shape[1] == 128:
+            return tensor.to(device="cpu", dtype=torch.float64)
+        return utils.to_reference(tensor, True)
+
+    ref_inp = reference(inp)
+    ref_weight = reference(weight)
     ref_out = torch.nn.functional.conv2d(ref_inp, ref_weight).to(dtype)
     res_out = flag_gems.conv2d(inp, weight)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
     out_grad = torch.randn_like(ref_out).to(flag_gems.device)
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = reference(out_grad)
     ref_in_grad, ref_weight_grad = torch.autograd.grad(
         ref_out, (ref_inp, ref_weight), ref_grad
     )
