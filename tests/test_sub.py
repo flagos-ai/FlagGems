@@ -385,3 +385,45 @@ def test_sub_inplace_cpu_scalar_destination_stays_on_cpu():
     with pytest.raises(RuntimeError, match="same device"):
         flag_gems.sub_(destination, other)
     utils.gems_assert_equal(destination, torch.tensor(3.0))
+
+
+# A backend that replaces one of these operators with an implementation of its
+# own keeps it: the float64 paths below are those of the generic operators.
+_generic_float64 = pytest.mark.skipif(
+    any("runtime.backend" in op.__module__ for op in (flag_gems.sub, flag_gems.sub_)),
+    reason="this backend replaces sub with its own implementation",
+)
+
+
+@utils._SKIP_FP64
+@pytest.mark.sub
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+@_generic_float64
+def test_sub_float64_number(shape, number):
+    """A Python number next to a float64 tensor is subtracted as the double it is."""
+    inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    reference = inp.cpu()
+
+    utils.gems_assert_double(flag_gems.sub(inp, number), torch.sub(reference, number))
+    utils.gems_assert_double(flag_gems.sub(number, inp), torch.sub(number, reference))
+
+    res_out = flag_gems.sub_(inp, number)
+    assert res_out is inp
+    utils.gems_assert_double(res_out, reference.sub_(number))
+
+
+@utils._SKIP_FP64
+@pytest.mark.sub
+@pytest.mark.parametrize("alpha", [0.1, 1e100])
+@_generic_float64
+def test_sub_float64_alpha(alpha):
+    """alpha is a double next to float64 tensors."""
+    inp1 = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    inp2 = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
+    ref1, ref2 = inp1.cpu(), inp2.cpu()
+
+    res_out = flag_gems.sub(inp1, inp2, alpha=alpha)
+    utils.gems_assert_double(res_out, torch.sub(ref1, ref2, alpha=alpha))
+    res_out = flag_gems.sub(inp1, 0.1, alpha=alpha)
+    utils.gems_assert_double(res_out, torch.sub(ref1, 0.1, alpha=alpha))

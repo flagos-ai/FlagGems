@@ -16,12 +16,14 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.arithmetic_contracts import (
     normalize_binary_devices,
     validate_alpha,
 )
+from flag_gems.utils.float64_scalar import double_from_bits, kernel_numbers
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 
 logger = logging.getLogger(__name__)
@@ -30,6 +32,8 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def sub_func(x, y, alpha):
+    if (x.dtype == tl.float64) | (y.dtype == tl.float64):
+        alpha = double_from_bits(alpha)
     return x - y * alpha
 
 
@@ -38,6 +42,9 @@ def sub_func(x, y, alpha):
 )
 @triton.jit
 def sub_func_tensor_scalar(x, y, alpha):
+    if x.dtype == tl.float64:
+        y = double_from_bits(y)
+        alpha = double_from_bits(alpha)
     return x - y * alpha
 
 
@@ -46,6 +53,9 @@ def sub_func_tensor_scalar(x, y, alpha):
 )
 @triton.jit
 def sub_func_scalar_tensor(x, y, alpha):
+    if y.dtype == tl.float64:
+        x = double_from_bits(x)
+        alpha = double_from_bits(alpha)
     return x - y * alpha
 
 
@@ -67,6 +77,9 @@ sub_func_scalar_tensor.register_complex(
 def sub_complex_func(ar, ai, br, bi, alpha_real, alpha_imag):
     # torch.sub computes a complex product for B * alpha, not two independent
     # real multiplications of the interleaved components.
+    if ar.dtype == tl.float64:
+        alpha_real = double_from_bits(alpha_real)
+        alpha_imag = double_from_bits(alpha_imag)
     real = ar - (br * alpha_real - bi * alpha_imag)
     imag = ai - (br * alpha_imag + bi * alpha_real)
     return real, imag
@@ -78,6 +91,9 @@ def sub_complex_func(ar, ai, br, bi, alpha_real, alpha_imag):
 )
 @triton.jit
 def sub_complex_real_b_func(ar, ai, br, alpha_real, alpha_imag):
+    if ar.dtype == tl.float64:
+        alpha_real = double_from_bits(alpha_real)
+        alpha_imag = double_from_bits(alpha_imag)
     return ar - br * alpha_real, ai - br * alpha_imag
 
 
@@ -87,6 +103,9 @@ def sub_complex_real_b_func(ar, ai, br, alpha_real, alpha_imag):
 )
 @triton.jit
 def sub_complex_real_a_func(ar, br, bi, alpha_real, alpha_imag):
+    if ar.dtype == tl.float64:
+        alpha_real = double_from_bits(alpha_real)
+        alpha_imag = double_from_bits(alpha_imag)
     real = ar - (br * alpha_real - bi * alpha_imag)
     imag = -(br * alpha_imag + bi * alpha_real)
     return real, imag
@@ -121,7 +140,7 @@ def _sub_complex_forward(A, B, alpha):
         B.shape[:-1] if b_complex else B.shape,
     )
     out = torch.empty((*shape, 2), dtype=real_dtype, device=device)
-    alpha = complex(alpha)
+    alpha = kernel_numbers(real_dtype, complex(alpha).real, complex(alpha).imag)
 
     def parts(value, is_complex):
         if not is_complex:
@@ -135,11 +154,11 @@ def _sub_complex_forward(A, B, alpha):
     out0, out1 = (out[0], out[1]) if out.ndim == 1 else (out[..., 0], out[..., 1])
     kwargs = dict(out0=out0, out1=out1)
     if a_complex and b_complex:
-        sub_complex_func(ar, ai, br, bi, alpha.real, alpha.imag, **kwargs)
+        sub_complex_func(ar, ai, br, bi, *alpha, **kwargs)
     elif a_complex:
-        sub_complex_real_b_func(ar, ai, B, alpha.real, alpha.imag, **kwargs)
+        sub_complex_real_b_func(ar, ai, B, *alpha, **kwargs)
     else:
-        sub_complex_real_a_func(A, br, bi, alpha.real, alpha.imag, **kwargs)
+        sub_complex_real_a_func(A, br, bi, *alpha, **kwargs)
     return torch.view_as_complex(out)
 
 
@@ -193,11 +212,13 @@ def _sub_forward(A, B, alpha):
     ):
         return _sub_complex_forward(A, B, alpha)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return sub_func(A, B, alpha)
+        dtype = torch.promote_types(A.dtype, B.dtype)
+        return sub_func(A, B, *kernel_numbers(dtype, alpha))
     if isinstance(A, torch.Tensor):
-        return sub_func_tensor_scalar(A, B, alpha)
+        return sub_func_tensor_scalar(A, *kernel_numbers(A.dtype, B, alpha))
     if isinstance(B, torch.Tensor):
-        return sub_func_scalar_tensor(A, B, alpha)
+        number, weight = kernel_numbers(B.dtype, A, alpha)
+        return sub_func_scalar_tensor(number, B, weight)
     # Both scalar.
     return torch.tensor(A - B * alpha)
 
@@ -219,6 +240,7 @@ def sub_(A, B, *, alpha=1):
     validate_alpha(A, B, alpha, inplace=True, subtract=True)
     A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(B, torch.Tensor):
-        return sub_func(A, B, alpha, out0=A)
+        dtype = torch.promote_types(A.real.dtype, B.real.dtype)
+        return sub_func(A, B, *kernel_numbers(dtype, alpha), out0=A)
     else:
-        return sub_func_tensor_scalar(A, B, alpha, out0=A)
+        return sub_func_tensor_scalar(A, *kernel_numbers(A.dtype, B, alpha), out0=A)

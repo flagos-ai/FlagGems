@@ -29,6 +29,7 @@ import triton.language as tl
 from flag_gems.ops.rsub import rsub_func_tensor_scalar
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.float64_scalar import kernel_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ class RsubScalarAutogradFunction(torch.autograd.Function):
     def forward(ctx, A, B, alpha):
         ctx.alpha = alpha
         ctx.self_dtype = A.dtype
-        return rsub_func_tensor_scalar(A, B, alpha)
+        return rsub_func_tensor_scalar(A, *kernel_numbers(A.dtype, B, alpha))
 
     @staticmethod
     def backward(ctx, grad_output):
