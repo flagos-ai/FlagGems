@@ -64,6 +64,23 @@ def _cpu_pad_supports_complex64():
 
 _CPU_PAD_COMPLEX64 = _cpu_pad_supports_complex64()
 
+# The native XPU forward/backward reject negative padding and complex inputs,
+# and its torch stack cannot fill a complex64 tensor on device. Build those
+# test inputs on the CPU and move them; the candidate still runs on the XPU.
+_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+def _randn_on_device(shape, dtype, device):
+    if _KUNLUNXIN and dtype.is_complex:
+        return torch.randn(shape, dtype=dtype, device="cpu").to(device)
+    return torch.randn(shape, dtype=dtype, device=device)
+
+
+def _ones_on_device(shape, dtype, device):
+    if _KUNLUNXIN and dtype.is_complex:
+        return torch.ones(shape, dtype=dtype, device="cpu").to(device)
+    return torch.ones(shape, dtype=dtype, device=device)
+
 
 @pytest.mark.replication_pad1d_backward
 @pytest.mark.parametrize("shape", REPLICATION_PAD1D_BACKWARD_SHAPES)
@@ -100,11 +117,17 @@ def test_replication_pad1d_backward(shape, padding, dtype):
     use_cpu_reference = flag_gems.vendor_name == "mthreads" and dtype == torch.complex64
     if use_cpu_reference and not _CPU_PAD_COMPLEX64:
         pytest.skip("CPU reference cannot pad ComplexFloat (PadImpl not implemented)")
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    if flag_gems.vendor_name == "iluvatar" and dtype == torch.complex128:
+    inp = _randn_on_device(shape, dtype, flag_gems.device)
+    if _KUNLUNXIN:
+        # Native XPU backward rejects negative padding and complex inputs, so
+        # compute the oracle with the independent CPU ATen kernel.
+        grad_shape = (*shape[:-1], shape[-1] + sum(padding))
+        grad_output = _ones_on_device(grad_shape, dtype, inp.device)
+        ref_inp, ref_grad = inp.cpu(), grad_output.cpu()
+    elif flag_gems.vendor_name == "iluvatar" and dtype == torch.complex128:
         # Only the gradient's geometry depends on the forward call.
         grad_shape = (*inp.shape[:-1], inp.shape[-1] + sum(padding))
-        grad_output = torch.ones(grad_shape, dtype=dtype, device=inp.device)
+        grad_output = _ones_on_device(grad_shape, dtype, inp.device)
         ref_inp, ref_grad = inp.cpu(), grad_output.cpu()
     elif flag_gems.vendor_name == "mthreads" and dtype == torch.complex64:
         ref_inp = inp.cpu()
@@ -117,7 +140,7 @@ def test_replication_pad1d_backward(shape, padding, dtype):
         # Ascend forward with negative padding can poison this process even
         # though its backward API supports the same padding.
         grad_shape = (*shape[:-1], shape[-1] + sum(padding))
-        grad_output = torch.ones(grad_shape, dtype=dtype, device=inp.device)
+        grad_output = _ones_on_device(grad_shape, dtype, inp.device)
         ref_grad = utils.to_reference(grad_output)
 
     ref_out = torch.ops.aten.replication_pad1d_backward(ref_grad, ref_inp, padding)
@@ -142,8 +165,8 @@ def test_replication_pad1d_backward_grad_output_dtype_mismatch():
     ):
         pytest.skip("float64 is not supported by this device")
     inp = torch.randn(2, 3, 8, dtype=torch.float64, device=flag_gems.device)
-    padded = torch.ops.aten.replication_pad1d(inp, (1, 1))
-    bad_grad = torch.ones_like(padded, dtype=torch.float32)
+    grad_shape = (*inp.shape[:-1], inp.shape[-1] + 2)
+    bad_grad = torch.ones(grad_shape, dtype=torch.float32, device=flag_gems.device)
     # Native backends use different messages for the same dtype rejection.
     with pytest.raises(RuntimeError):
         flag_gems.replication_pad1d_backward(bad_grad, inp, (1, 1))
@@ -162,9 +185,71 @@ def test_replication_pad1d_backward_grad_input_takes_input_options(dtype):
     ):
         pytest.skip("float64 is not supported by this device")
     inp = torch.randn(2, 3, 8, dtype=dtype, device=flag_gems.device)
-    padded = torch.ops.aten.replication_pad1d(inp, (2, 1))
-    grad = torch.ones_like(padded)
+    grad_shape = (*inp.shape[:-1], inp.shape[-1] + 3)
+    grad = torch.ones(grad_shape, dtype=dtype, device=flag_gems.device)
     res = flag_gems.replication_pad1d_backward(grad, inp, (2, 1))
     assert res.dtype == inp.dtype
     assert res.device == inp.device
     assert tuple(res.shape) == tuple(inp.shape)
+
+
+@pytest.mark.replication_pad1d_backward
+@pytest.mark.parametrize(
+    "shape,padding",
+    [
+        ((2, 3, 8), (2, 1)),
+        ((2, 2, 1300), (3, 5)),
+        ((1, 2, 4), (1100, 1200)),
+        ((3, 1500), (-2, 1)),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.PRIMARY_FLOAT_DTYPES)
+def test_replication_pad1d_backward_non_uniform(shape, padding, dtype):
+    """Non-uniform gradients, including widths beyond one 1024-lane tile."""
+    grad_shape = (*shape[:-1], shape[-1] + sum(padding))
+    inp = _randn_on_device(shape, dtype, flag_gems.device)
+    grad_output = torch.randn(grad_shape, dtype=dtype, device="cpu").to(
+        flag_gems.device
+    )
+
+    # Low-precision CPU edge sums accumulate in half precision and drift on
+    # wide spans; grade the candidate against a float32 CPU reference instead.
+    if dtype in (torch.float16, torch.bfloat16):
+        ref_out = torch.ops.aten.replication_pad1d_backward(
+            grad_output.cpu().to(torch.float32),
+            inp.cpu().to(torch.float32),
+            padding,
+        ).to(dtype)
+    else:
+        ref_out = torch.ops.aten.replication_pad1d_backward(
+            grad_output.cpu(), inp.cpu(), padding
+        )
+    res_out = flag_gems.replication_pad1d_backward(grad_output, inp, padding)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.replication_pad1d_backward
+@pytest.mark.skipif(
+    not utils.complex_is_supported,
+    reason="complex tensors are not supported on this backend",
+)
+@pytest.mark.parametrize("padding", [(1, 1), (-1, 2)])
+def test_replication_pad1d_backward_conjugated_grad(padding):
+    """A lazy conjugated grad_output matches its materialized equivalent."""
+    shape = (2, 3, 8)
+    grad_shape = (*shape[:-1], shape[-1] + sum(padding))
+    inp = _randn_on_device(shape, torch.complex64, flag_gems.device)
+    base_cpu = torch.randn(grad_shape, dtype=torch.complex64, device="cpu")
+    materialized = base_cpu.conj().resolve_conj().to(flag_gems.device)
+    lazy_grad = base_cpu.to(flag_gems.device).conj()
+    assert lazy_grad.is_conj()
+
+    res_lazy = flag_gems.replication_pad1d_backward(lazy_grad, inp, padding)
+    res_materialized = flag_gems.replication_pad1d_backward(materialized, inp, padding)
+    ref_out = torch.ops.aten.replication_pad1d_backward(
+        materialized.cpu(), inp.cpu(), padding
+    )
+
+    utils.gems_assert_close(res_lazy, res_materialized, torch.complex64)
+    utils.gems_assert_close(res_lazy, ref_out, torch.complex64)

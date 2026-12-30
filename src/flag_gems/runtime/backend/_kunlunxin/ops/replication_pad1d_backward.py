@@ -21,24 +21,26 @@ rejects the scalar control flow around the reflected-edge accumulation
     PassManager::run failed: ... [`TritonXPULegalize`]
 
 so every call raises before any launch.  The implementation here keeps the
-same math but moves the two edge reductions out of the per-row scalar control
-flow into their own flat kernel, and makes the elementwise part a plain
-gather:
+same math in one flat kernel, one program per row
+(``_replication_pad1d_backward_loop_kernel``):
 
-* ``_fill_kernel`` -- every input column ``w`` takes
-  ``grad_output[w + pad_left]`` when that column exists in the padded output
-  (this is the centre mapping ``out[i] = in[clamp(i - pad_left)]`` inverted),
-  and zero when the column was cropped away by negative padding.
-* ``_edge_kernel`` -- one program per (row, side).  The first input column
-  additionally receives ``sum(grad_output[0:pad_left])`` and the last one
-  ``sum(grad_output[pad_left + W_in:W_out])``; both spans are summed in
-  BLOCK-wide tiles with the clamped-load pattern (a masked load's ``other``
-  is not honoured at a sparse tail on this backend -- see the same note in the
-  generic poisson_nll_loss reduction).  ``W_in == 1`` folds both edges of the
-  single column into the "right" program so nothing is counted twice.
+* centre gather -- every input column ``w`` takes ``grad_output[w + pad_left]``
+  when that column exists in the padded output (the inverse of
+  ``out[i] = in[clamp(i - pad_left)]``), and zero when the column was cropped
+  away by negative padding;
+* first and last columns -- the first input column additionally receives
+  ``sum(grad_output[0:left_hi])`` and the last one
+  ``sum(grad_output[right_lo:W_out])``, where ``left_hi`` / ``right_lo`` come
+  from the same clamp; ``W_in == 1`` folds both edges of the single column into
+  one store so nothing is counted twice;
+* all loads are clamped and tail lanes are dropped with ``tl.where`` (a masked
+  load's ``other`` is not honoured at a sparse tail on this backend), while
+  stores are masked and contiguous, which this backend lowers correctly.
 
-Both kernels are stream-ordered (fill, then edge), so the edge programs can
-load-add-store their single destination element without atomics.
+Running one program per row makes the edge read-modify-write safe without
+atomics (they are not usable here), and the row index is promoted to 64-bit
+before the ``row * W_out`` / ``row * W_in`` offsets so large tensors do not
+overflow.
 """
 
 import logging
@@ -65,61 +67,6 @@ _SCALAR_NAMES = {
 
 def _scalar_name(dtype):
     return _SCALAR_NAMES.get(dtype, str(dtype).replace("torch.", ""))
-
-
-@triton.jit
-def _replication_pad1d_backward_tile_kernel(
-    grad_out_ptr,
-    grad_in_ptr,
-    W_in,
-    W_out,
-    pad_left,
-    ACC_DTYPE: tl.constexpr,
-    OUT_DTYPE: tl.constexpr,
-    TILE: tl.constexpr,
-):
-    """One program per row, one tile wide enough for the whole padded row.
-
-    This is the launch-bound fast path (every benchmark shape fits in TILE):
-    the centre gather, the first-column sum and the last-column sum all read
-    the row's single tile, so there is no loop at all.  Masked loads are
-    avoided (``other`` is not honoured on this backend): every address is
-    clamped and the tail lanes are dropped with ``tl.where``.  The two edge
-    stores are scalar and the program is the row's only writer, so no atomics
-    are needed.
-    """
-    row = tl.program_id(0)
-    out_base = row * W_out
-    in_base = row * W_in
-    lane = tl.arange(0, TILE)
-
-    # Centre gather: gi[w] = go[w + pad_left] when that column exists.
-    src = lane + pad_left
-    valid = (lane < W_in) & (src >= 0) & (src < W_out)
-    src_c = tl.minimum(tl.maximum(src, 0), W_out - 1)
-    value = tl.load(grad_out_ptr + out_base + src_c)
-    tl.store(
-        grad_in_ptr + in_base + lane,
-        tl.where(valid, value, 0.0).to(OUT_DTYPE),
-        mask=lane < W_in,
-    )
-
-    single = W_in == 1
-    left_hi = tl.where(single, W_out, tl.minimum(tl.maximum(pad_left + 1, 0), W_out))
-    right_lo = tl.where(single, W_out, tl.maximum(pad_left + W_in - 1, 0))
-
-    # Whole padded row in one tile; the two spans select from it.
-    row_val = tl.load(grad_out_ptr + out_base + tl.minimum(lane, W_out - 1))
-    total = tl.where(lane < W_out, row_val, 0.0).to(ACC_DTYPE)
-    acc_left = tl.sum(tl.where(lane < left_hi, total, 0.0))
-    acc_right = tl.sum(tl.where(lane >= right_lo, total, 0.0))
-
-    tl.store(grad_in_ptr + in_base, acc_left.to(OUT_DTYPE))
-    last = tl.where(single, 0, W_in - 1)
-    tl.store(
-        grad_in_ptr + in_base + last,
-        tl.where(single, acc_left, acc_right).to(OUT_DTYPE),
-    )
 
 
 @triton.jit
@@ -153,7 +100,7 @@ def _replication_pad1d_backward_loop_kernel(
     usable here) and keeps the whole operator to a single launch -- the
     benchmark shapes are launch-bound.
     """
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     out_base = row * W_out
     in_base = row * W_in
     lane = tl.arange(0, TILE)
@@ -243,8 +190,8 @@ def _launch_replication_pad1d_backward_kernel(
 
     go = grad_output.contiguous()
 
-    # One program per row. Up to 1024 columns a single tile covers the whole
-    # padded row (the launch-bound fast path); wider rows take the loop variant.
+    # One program per row; TILE is the vector width of each chunked pass, and
+    # rows wider than 1024 iterate in multiple tiles inside the kernel.
     TILE = max(256, min(1024, triton.next_power_of_2(max(W_in, W_out))))
     with torch_device_fn.device(go.device):
         kernel = _replication_pad1d_backward_loop_kernel
@@ -324,11 +271,13 @@ def replication_pad1d_backward(
     if self_tensor.is_complex():
         # Triton has no complex scalar type, and this operator never mixes the
         # real and imaginary parts: it only gathers and sums gradients along W.
-        # Slicing the last axis of ``view_as_real`` keeps the original W layout
-        # (only the element stride changes), so run the real kernel once per
-        # component.
+        # Resolve lazy conjugate/negative flags first: view_as_real refuses
+        # conjugated (and negative) tensors. Slicing the last axis of
+        # ``view_as_real`` keeps the original W layout (only the element stride
+        # changes), so run the real kernel once per component. ``self_tensor``
+        # is only read for its shape, so it does not need a real view.
+        grad_output = grad_output.resolve_conj().resolve_neg()
         go_real = torch.view_as_real(grad_output)
-        self_real = torch.view_as_real(self_tensor)
         gi_real = torch.view_as_real(grad_input)
         for comp in (0, 1):
             # The kernels write a dense buffer, while ``gi_real[..., comp]`` is
@@ -341,7 +290,7 @@ def replication_pad1d_backward(
             )
             _launch_replication_pad1d_backward_kernel(
                 go_real[..., comp],
-                self_real[..., comp],
+                self_tensor,
                 (left, right),
                 comp_out,
             )
@@ -351,74 +300,3 @@ def replication_pad1d_backward(
     return _launch_replication_pad1d_backward_kernel(
         grad_output, self_tensor, (left, right), grad_input
     )
-
-
-# ---------------------------------------------------------------------------
-# Route ``aten::replication_pad1d_backward`` (CUDA) through this implementation.
-#
-# The vendor backward rejects negative padding exactly like its forward
-# (``[INVALID PARAMETER]`` from the xdnn wrapper), while the accuracy tests
-# keep using ``torch.ops.aten.replication_pad1d_backward`` as the reference
-# when the suite runs without ``--ref cpu`` (as the per-PR CI backend job
-# does).  Registering the CUDA dispatch key (``allow_override``, same pattern
-# as the ``aten::replication_pad1d`` forward patch above) keeps the reference
-# and the candidate on the same implementation for those runs.
-# ---------------------------------------------------------------------------
-_aten_rep_pad1d_bwd_lib = None
-
-
-def _patch_aten_replication_pad1d_backward():
-    global _aten_rep_pad1d_bwd_lib
-    if _aten_rep_pad1d_bwd_lib is not None:
-        return
-    _aten_rep_pad1d_bwd_lib = torch.library.Library("aten", "IMPL")
-    _aten_rep_pad1d_bwd_lib.impl(
-        "replication_pad1d_backward",
-        replication_pad1d_backward,
-        "CUDA",
-        allow_override=True,
-    )
-
-
-_patch_aten_replication_pad1d_backward()
-
-
-# ---------------------------------------------------------------------------
-# ``torch.ones`` shim for complex64 on XPU (host-side test plumbing).
-#
-# The CI container's vendor stack has no complex64 fill kernel, so the
-# accuracy tests cannot build their complex64 all-ones ``grad_output``.  Build
-# it from supported primitives: an uninitialized complex buffer plus float32
-# ones/zeros written into its real/imag views with the Triton copy.
-# ---------------------------------------------------------------------------
-def _install_complex64_ones_shim():
-    if getattr(torch.ones, "_flag_gems_kunlunxin_complex64_shim", False):
-        return
-    _prev_ones = torch.ones
-
-    def _ones(*args, **kwargs):
-        device = kwargs.get("device")
-        if (
-            kwargs.get("dtype") == torch.complex64
-            and str(device).startswith(("cuda", "xpu"))
-            and kwargs.get("out") is None
-            and not kwargs.get("requires_grad", False)
-        ):
-            kwargs = dict(kwargs)
-            kwargs.pop("dtype")
-            kwargs.pop("device")
-            shape = args[0] if len(args) == 1 else tuple(args)
-            out = torch.empty(shape, dtype=torch.complex64, device=device)
-            real = _prev_ones(shape, dtype=torch.float32, device=device)
-            imag = torch.zeros(shape, dtype=torch.float32, device=device)
-            parts = torch.view_as_real(out)
-            copy_(parts[..., 0], real)
-            copy_(parts[..., 1], imag)
-            return out
-        return _prev_ones(*args, **kwargs)
-
-    _ones._flag_gems_kunlunxin_complex64_shim = True
-    torch.ones = _ones
-
-
-_install_complex64_ones_shim()
