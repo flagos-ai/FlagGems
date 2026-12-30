@@ -353,12 +353,11 @@ def _prune_dense_dkv_configs(configs, named_args, **kwargs):
         # Multi-stage MUSA lowering can corrupt dK and dV on the S5000.
         return [cfg for cfg in configs if cfg.num_stages == 1]
 
-    split_dv = (
-        kwargs.get("DV_PRECISION") == "split"
-        and device.vendor_name == "metax"
-        and kwargs["HEAD_DIM"] == 128
-    )
-    return [cfg for cfg in configs if cfg != _SINGLE_STAGE_DENSE_CONFIG or split_dv]
+    if device.vendor_name == "metax" and kwargs["HEAD_DIM"] == 128:
+        # C550 has 64 KiB of shared memory. Both input and split dV need
+        # the single-stage candidate when every pipelined tile exceeds it.
+        return configs
+    return [cfg for cfg in configs if cfg != _SINGLE_STAGE_DENSE_CONFIG]
 
 
 @libentry()
