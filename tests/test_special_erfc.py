@@ -247,7 +247,8 @@ def test_erfc_byte_int_dtype_edges(shape, dtype):
             dtype=dtype,
             device=flag_gems.device,
         )
-    ref_x = utils.to_reference(inp)
+    # Ascend aclnnErfc does not accept integral inputs; use CPU ATen.
+    ref_x = inp.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(inp)
 
     ref_out = torch.ops.aten.special_erfc(ref_x)
     res_out = flag_gems.special_erfc(inp)
