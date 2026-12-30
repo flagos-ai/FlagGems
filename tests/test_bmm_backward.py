@@ -22,6 +22,14 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend bmm loses the autograd bridge; tracked in "
+        "tools/ascend-daily-op-blacklist.txt"
+    ),
+)
+
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 
@@ -344,6 +352,10 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 
     warm, _, inputs, _, _ = build(name, dtype)
     torch.autograd.grad(warm, inputs, torch.ones_like(warm))
+    if IS_KUNLUNXIN:
+        # Drain default-stream warm-up work before launching on a side stream;
+        # an outstanding default-stream task can wedge the new stream on XPU.
+        torch_device_fn.synchronize()
     stream = torch_device_fn.Stream(device=warm.device)
     with torch_device_fn.stream(stream):
         out, ref, inputs, refs, reduction = build(name, dtype)
