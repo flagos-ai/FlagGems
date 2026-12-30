@@ -522,11 +522,5 @@ def test_slogdet_api_log(caplog):
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.slogdet)):
         res_sign, res_logabsdet = flag_gems.slogdet(A)
     assert f"{utils.gems_log_prefix(flag_gems.slogdet)} SLOGDET" in caplog.text
-    torch.testing.assert_close(
-        res_sign.cpu(), ref.sign.cpu().to(res_sign.dtype), **_tols(torch.float32, 4)
-    )
-    torch.testing.assert_close(
-        res_logabsdet.cpu(),
-        ref.logabsdet.cpu().to(res_logabsdet.dtype),
-        **_tols(torch.float32, 4),
-    )
+    utils.gems_assert_close(res_sign, ref.sign, torch.float32)
+    utils.gems_assert_close(res_logabsdet, ref.logabsdet, torch.float32)

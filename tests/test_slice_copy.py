@@ -317,7 +317,10 @@ def test_slice_copy_complex(dtype):
             "enflame (torch_gcu): aten::eq has no complex kernel, so the "
             "complex64 equality checks cannot run"
         )
-    inp = _make_input((4, 6, 5), dtype)
+    # Complex payloads are built on CPU and transferred: some accelerators
+    # cannot cast complex64 to complex32 on device even though they store the
+    # dtype (see _slice_input).
+    inp = _slice_input((4, 6, 5), dtype)
 
     cases = [
         (0, 1, 4, 1),  # step1 path, inner > 1
@@ -326,10 +329,18 @@ def test_slice_copy_complex(dtype):
         (2, 1, None, 1),
     ]
     for dim, start, end, step in cases:
-        ref_out = _aten_slice_copy(inp, dim, start, end, step)
+        try:
+            ref_out = _aten_slice_copy(inp, dim, start, end, step)
+        except RuntimeError:
+            # Some accelerators cannot run the native slice_copy for complex32
+            # (Ascend: aclnnInplaceCopy rejects DT_COMPLEX32). The copy is a
+            # pure data move, so take the same aten oracle on CPU instead.
+            ref_out = _aten_slice_copy(inp.cpu(), dim, start, end, step).to(inp.device)
         res_out = flag_gems.slice_copy(inp, dim, start, end, step)
         assert res_out.dtype == dtype
-        assert bool((res_out == ref_out).all())
+        # Some accelerators have no complex equality kernel on device (Ascend
+        # aclnnEqTensor rejects complex32); compare the copied values on the host.
+        assert bool((res_out.cpu() == ref_out.cpu()).all())
 
 
 @pytest.mark.slice_copy
