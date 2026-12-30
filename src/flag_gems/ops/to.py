@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.copy import _copy_to_bool_kernel
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 
@@ -139,6 +140,8 @@ def _to_copy_same_device(x, target_dtype, target_device, target_memory_format):
     else:
         out = torch.empty_like(x, memory_format=target_memory_format, **empty_kwargs)
 
+    if target_dtype == torch.bool and x.dtype != torch.bool:
+        return _copy_to_bool_kernel(x, out0=out)
     return _to_copy_func(x, out0=out)
 
 
