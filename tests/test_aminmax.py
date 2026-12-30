@@ -64,10 +64,12 @@ def _aminmax_input_snapshot(value):
         value.is_conj(),
         value.is_neg(),
     )
-    contents = (
-        _aminmax_raw_cpu(value).contiguous().reshape(-1).view(torch.uint8).clone()
-    )
-    return metadata, contents
+    raw = _aminmax_raw_cpu(value).contiguous().reshape(-1).view(torch.uint8)
+    if value.dtype == torch.float64 and flag_gems.vendor_name == "enflame":
+        # GCU fp64 stores float32 in the first half and leaves the tail as scratch.
+        metadata = metadata[:8] + (value.numel() * 4,) + metadata[9:]
+        raw = raw[: value.numel() * 4]
+    return metadata, raw.clone()
 
 
 def _checked_aminmax(inp):
@@ -163,7 +165,7 @@ def test_accuracy_aminmax_no_dim(shape, dtype):
 #
 # The operator ids stay `_aminmax` / `_aminmax_out`, but pytest refuses to build a
 # marker from an attribute starting with an underscore, so the markers are spelled
-# `underscore_aminmax` / `underscore_aminmax_out`. The earlier approach of
+# `underscore_aminmax` / `aminmax_out`. The earlier approach of
 # registering the names on pytest's private MarkGenerator has been dropped.
 # ---------------------------------------------------------------------------
 
@@ -245,7 +247,7 @@ def test__aminmax_scalar():
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.parametrize("shape", UNDERSCORE_AMINMAX_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test__aminmax_out(shape, dtype):
@@ -343,7 +345,7 @@ def test_underscore_aminmax_non_contiguous(view):
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 def test_underscore_aminmax_out_resizes_and_aliases():
     """Mis-shaped outputs are resized to scalars and the caller's objects returned."""
     inp = torch.randn(64, dtype=torch.float32, device=flag_gems.device)
@@ -359,7 +361,7 @@ def test_underscore_aminmax_out_resizes_and_aliases():
     utils.gems_assert_equal(out1, ref_max)
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.parametrize("bad", ["dtype", "device"])
 def test_underscore_aminmax_out_rejects_mismatch(bad):
     """A dtype or device mismatch on the outputs raises, as in ATen."""
@@ -516,7 +518,8 @@ def test_aminmax_ascend_wide_dtype(dtype):
 
 @pytest.mark.aminmax
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 def test_aminmax_ascend_strided_out():
     cpu = torch.arange(17 * 23 * 7, dtype=torch.float64).reshape(17, 23, 7)
@@ -677,10 +680,11 @@ def test_aminmax_ascend_shared_output_version(offset):
     utils.gems_assert_equal(buf, utils.to_reference(ref))
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("resize", [True, False])
 def test_aminmax_ascend_private_output_version(resize):
@@ -696,7 +700,8 @@ def test_aminmax_ascend_private_output_version(resize):
 
 @pytest.mark.aminmax
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("dim", [None, -1, 0, (0, 2)])
 def test_aminmax_ascend_grid_stride(dim):
@@ -786,10 +791,11 @@ def test_aminmax_ascend_same_out(dim, keepdim, resize):
 
 
 @pytest.mark.underscore_aminmax
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("position", [0, 50000, -1])
 def test_aminmax_ascend_legacy_double_nan(position):

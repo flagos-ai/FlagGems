@@ -64,9 +64,13 @@ def _acos_backward_kernel(
     value = radicand.to(tl.float32)
     vector_path = tl.rsqrt(value)
     scalar_path = 1.0 / tl.sqrt(value).to(input.dtype).to(tl.float32)
-    # The scalar tail only exists once a chunk is at least one vector wide;
-    # smaller tensors are processed entirely on the vector path.
-    tail = (CHUNK >= 32) & (offsets % CHUNK >= CHUNK - (CHUNK % 32))
+    # Each ATen block is CHUNK long except the last one, which holds the
+    # remainder. The scalar tail is the last `block_len % 32` elements of
+    # every block, so the last block needs its own (shorter) tail bound.
+    block_start = (offsets // CHUNK) * CHUNK
+    block_len = tl.minimum(CHUNK, n_elements - block_start)
+    tail_start = block_len - (block_len % 32)
+    tail = (block_len >= 32) & (offsets - block_start >= tail_start)
     inverse_sqrt = tl.where(tail, scalar_path, vector_path)
     # ATen rounds the reciprocal sqrt back to the input dtype before the
     # final multiply; keeping it in fp32 changes the result for ~30% of
