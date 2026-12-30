@@ -43,7 +43,7 @@ from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
 from flag_gems.runtime.functionalization import foreach_copy_functionalize
 from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
-from flag_gems.runtime.op_registrar import GeneralOpRegistrar
+from flag_gems.runtime.op_registrar import OVERLOAD_PARENTS, GeneralOpRegistrar
 
 try:
     from flag_gems._version import commit_id as _commit_id
@@ -416,6 +416,8 @@ _FULL_CONFIG = (
         "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
         _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
     ),
+    ("_fft_c2r", _fft_c2r),
+    ("_fft_r2c", _fft_r2c),
     ("_fill_mem_eff_dropout_mask_", _fill_mem_eff_dropout_mask_),
     ("_flash_attention_backward", flash_attention_backward),
     ("_flash_attention_forward", _flash_attention_forward),
@@ -794,7 +796,7 @@ _FULL_CONFIG = (
         _sobol_engine_initialize_state_,
     ),
     ("_sobol_engine_scramble_", _sobol_engine_scramble_),
-    ("_softmax", softmax),
+    ("_softmax", _softmax),
     ("_softmax.out", softmax_out),
     ("_softmax_backward_data", softmax_backward),
     ("_softmax_backward_data.out", softmax_backward_out),
@@ -1307,7 +1309,16 @@ _FULL_CONFIG = (
     ),
     ("addcmul.out", addcmul_out),
     ("addcmul_", addcmul_),
-    ("addmm", addmm),
+    (
+        "addmm",
+        addmm,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if addmm is _ops.addmm
+            else ()
+        ),
+    ),
     ("addmm.dtype", addmm_dtype),
     ("addmm.dtype_out", addmm_dtype_out),
     ("addmm.out", addmm_out),
@@ -1366,6 +1377,7 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
+    ("aminmax.out", aminmax_out),
     (
         "angle",
         angle,
@@ -1421,17 +1433,7 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("asin_", asin_),
-    (
-        ("asinh", asinh, None, (f"Autograd{backend_info.dispatch_key}",))
-        if vendor_name == "nvidia"
-        else ("asinh", asinh)
-    ),
     ("asinh.out", asinh_out),
-    (
-        ("asinh_", asinh_, None, (f"Autograd{backend_info.dispatch_key}",))
-        if vendor_name == "nvidia"
-        else ("asinh_", asinh_)
-    ),
     ("atan", atan, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2", atan2, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2.out", atan2_out),
@@ -1469,24 +1471,6 @@ _FULL_CONFIG = (
             if bernoulli.__module__ == "flag_gems.ops.bernoulli"
             else ()
         ),
-    ),
-    *(
-        (
-            (
-                "bernoulli_.float",
-                bernoulli_,
-                None,
-                (f"Autograd{backend_info.dispatch_key}",),
-            ),
-            (
-                "bernoulli_.Tensor",
-                bernoulli_,
-                None,
-                (f"Autograd{backend_info.dispatch_key}",),
-            ),
-        )
-        if bernoulli_.__module__ == "flag_gems.ops.bernoulli_"
-        else (("bernoulli_.float", bernoulli_),)
     ),
     ("bilinear", bilinear),
     ("binary_cross_entropy", binary_cross_entropy),
@@ -1778,7 +1762,6 @@ _FULL_CONFIG = (
     ),
     ("copysign_.Tensor", copysign_),
     ("corrcoef", corrcoef),
-    *_cos_config,
     ("cos_", cos_),
     # Autograd fallthrough: the CoshFunction wrapper owns the differentiable
     # path. Without it the device-key override drops ATen's autograd formula
@@ -1872,13 +1855,13 @@ _FULL_CONFIG = (
     ("dist", dist),
     ("div.out", true_divide_out),
     ("div.Scalar", true_divide),
-    ("div.Scalar_mode", div_mode),
+    ("div.Scalar_mode", div_scalar_mode),
     ("div.Tensor", true_divide),
-    ("div.Tensor_mode", div_mode),
+    ("div.Tensor_mode", div_tensor_mode),
     ("div_.Scalar", true_divide_),
-    ("div_.Scalar_mode", div_mode_),
+    ("div_.Scalar_mode", div_scalar_mode_),
     ("div_.Tensor", true_divide_),
-    ("div_.Tensor_mode", div_mode_),
+    ("div_.Tensor_mode", div_tensor_mode_),
     ("divide.Scalar", true_divide),
     ("divide.Scalar_mode", div_mode),
     ("divide.Tensor", divide),
@@ -2631,7 +2614,7 @@ _FULL_CONFIG = (
     ("msort", msort),
     ("msort.out", msort_out),
     ("mT", mT),
-    ("mul.Scalar", mul),
+    ("mul.Scalar", mul_scalar),
     (
         "mul.Tensor",
         mul,
@@ -2896,7 +2879,6 @@ _FULL_CONFIG = (
     ),
     ("put.out", put_out),
     ("put_", put_),
-    *_quantile_config,
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
     ("quantize_per_tensor", quantize_per_tensor),
@@ -3062,7 +3044,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("repeat_interleave.self_int", repeat_interleave_self_int),
-    ("repeat_interleave.self_Tensor", repeat_interleave_self_tensor),
+    (
+        "repeat_interleave.self_Tensor",
+        repeat_interleave_self_tensor,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("repeat_interleave.Tensor", repeat_interleave_tensor),
     ("replication_pad1d", replication_pad1d),
     ("replication_pad1d.out", replication_pad1d_out),
@@ -3104,7 +3091,16 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("rot90", rot90),
+    (
+        "rot90",
+        rot90,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rot90 is _ops.rot90
+            else ()
+        ),
+    ),
     (
         "round",
         round,
@@ -3162,7 +3158,9 @@ _FULL_CONFIG = (
         None,
         (
             (AUTOGRAD_BACKEND_DISPATCH_KEY,)
-            if scatter is _ops.scatter or vendor_name == "ascend"
+            if scatter is _ops.scatter
+            or vendor_name == "ascend"
+            or scatter.__module__.endswith("gcu300.ops.scatter")
             else ()
         ),
     ),
@@ -3175,6 +3173,7 @@ _FULL_CONFIG = (
         (
             (f"Autograd{backend_info.dispatch_key}",)
             if scatter_add.__module__ == "flag_gems.ops.scatter_add"
+            or scatter_add.__module__.endswith("gcu300.ops.scatter_add")
             else ()
         ),
     ),
@@ -3335,10 +3334,20 @@ _FULL_CONFIG = (
     ("special_chebyshev_polynomial_w", special_chebyshev_polynomial_w),
     ("special_chebyshev_polynomial_w.out", special_chebyshev_polynomial_w_out),
     ("special_digamma", special_digamma),
-    ("special_entr", special_entr),
+    (
+        "special_entr",
+        _ops.special_entr,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_erf", special_erf),
     ("special_erfc", special_erfc),
-    ("special_erfcx", special_erfcx),
+    (
+        "special_erfcx",
+        _ops.special_erfcx,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_erfinv", special_erfinv),
     ("special_erfinv.out", special_erfinv_out),
     ("special_erfinv_", special_erfinv_),
@@ -3355,9 +3364,19 @@ _FULL_CONFIG = (
     ("special_hermite_polynomial_he", special_hermite_polynomial_he),
     ("special_i0", special_i0),
     ("special_i0.out", special_i0_out),
-    ("special_i0e", special_i0e),
+    (
+        "special_i0e",
+        _ops.special_i0e,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i0e.out", special_i0e_out),
-    ("special_i1", special_i1),
+    (
+        "special_i1",
+        _ops.special_i1,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i1.out", special_i1_out),
     ("special_i1e", special_i1e),
     ("special_i1e.out", special_i1e_out),
@@ -3376,7 +3395,12 @@ _FULL_CONFIG = (
     ("special_legendre_polynomial_p", special_legendre_polynomial_p),
     ("special_log1p", special_log1p),
     ("special_log1p.out", special_log1p_out),
-    ("special_log_ndtr", special_log_ndtr),
+    (
+        "special_log_ndtr",
+        _ops.special_log_ndtr,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_log_softmax", special_log_softmax),
     ("special_logit", special_logit),
     ("special_logit.out", special_logit_out),
@@ -3391,7 +3415,12 @@ _FULL_CONFIG = (
     ("special_modified_bessel_k1.out", special_modified_bessel_k1_out),
     ("special_multigammaln", special_multigammaln),
     ("special_ndtr", special_ndtr),
-    ("special_ndtri", special_ndtri),
+    (
+        "special_ndtri",
+        _ops.special_ndtri,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_psi", special_psi),
     ("special_psi.out", special_psi_out),
     ("special_round", special_round),
@@ -3818,6 +3847,9 @@ for _item in _FULL_CONFIG:
     fn = _item[1]
     func_name = fn.__name__ if hasattr(fn, "__name__") else str(fn)
     FULL_CONFIG_BY_FUNC.setdefault(func_name, []).append(_item)
+    _parent = OVERLOAD_PARENTS.get(_item[0])
+    if _parent and _parent != func_name:
+        FULL_CONFIG_BY_FUNC.setdefault(_parent, []).append(_item)
 
 # Friendly names for only_enable(include=[...]) when the registered impl is *.out
 for _alias, _target in (
@@ -4062,6 +4094,7 @@ __all__ = [
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
+    "sparse_log_softmax_backward_data",
     "sparse_sparse_matmul_backward",
     "standard_gamma_backward",
     "use_gems",

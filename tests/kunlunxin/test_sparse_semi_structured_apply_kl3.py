@@ -20,9 +20,12 @@ import flag_gems
 from tests import accuracy_utils as utils
 
 pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name != "kunlunxin"
-    or triton.runtime.driver.active.get_current_target().arch != 3,
-    reason="requires Kunlunxin KL3",
+    (flag_gems.vendor_name != "kunlunxin" and flag_gems.vendor_name != "enflame")
+    or (
+        flag_gems.vendor_name == "kunlunxin"
+        and triton.runtime.driver.active.get_current_target().arch != 3
+    ),
+    reason="requires Kunlunxin KL3 or enflame GCU400",
 )
 
 APPLY_DTYPES = [torch.float16, torch.bfloat16]
@@ -68,6 +71,11 @@ def test_sparse_semi_structured_apply_kl3(M, K, dtype):
 @pytest.mark.sparse_semi_structured_apply
 def test_sparse_semi_structured_apply_dispatch_kl3(caplog):
     """Smoke-test the dispatcher path."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame implementation logs GEMS_ENFLAME_GCU400, but this case "
+            "asserts the Kunlunxin KL3 log token"
+        )
     x = torch.randn(32, 64, dtype=torch.float16, device=flag_gems.device)
     tm = torch.randint(0, 256, (4, 8, 8), dtype=torch.uint8, device=flag_gems.device)
     ref0, ref1 = _apply_reference(x, tm)
@@ -101,6 +109,12 @@ def test_sparse_semi_structured_apply_dispatch_kl3(caplog):
     ids=["transpose", "sliced", "padded_transpose", "broadcast"],
 )
 def test_sparse_semi_structured_apply_strided_kl3(dtype, padding, strides, caplog):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame implementation logs GEMS_ENFLAME_GCU400, but this case "
+            "asserts the Kunlunxin KL3 log token, and the broadcast input "
+            "stride (0, 1) crashes the GCU kernel"
+        )
     m, k = 96, 192
     sr, sc = strides
     size = 5 + (m - 1) * sr + (k - 1) * sc + 1
