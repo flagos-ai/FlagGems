@@ -19,7 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import device as _runtime_device
 from flag_gems.utils import pointwise_dynamic
 
@@ -78,6 +77,14 @@ _DTYPE_CODE = {
     torch.float8_e4m3fn: 1,
     torch.float8_e5m2: 1,
 }
+# The integer dtypes whose negation the kernels form of a negative view.
+_NEG_VIEW_DTYPES = (
+    torch.int8,
+    torch.uint8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
 
 _MAX_RANK = 8
 # Hardware limit for grid.x on this target.
@@ -116,6 +123,24 @@ def _ne_cmp(a, b, CAST: tl.constexpr):
         a = a.to(tl.uint8)
         b = b.to(tl.uint8)
     return a != b
+
+
+@triton.jit
+def _ne_neg_view(x):
+    """The negation of ``x`` in its own integer dtype, the minimum included.
+
+    A native kernel forms this of a negative view of an integer tensor before it compares the
+    tensor with a float.
+    """
+    bits = x.dtype.primitive_bitwidth
+    if bits == 64:
+        return -x
+    # The bounds are made on the device: an int of 2**31 or more passed as an
+    # argument of an int64 operation is taken as a uint32 and sign-extended.
+    one = tl.zeros([1], dtype=tl.int64) + 1
+    half = (one << (bits - 1)) if x.dtype.is_int_signed() else tl.zeros([1], tl.int64)
+    mask = (one << bits) - 1
+    return (((-x.to(tl.int64) + half) & mask) - half).to(x.dtype)
 
 
 @triton.jit
@@ -224,6 +249,7 @@ def _ne_scalar_kernel(
     BLOCK: tl.constexpr,
     CAST: tl.constexpr,
     USE_I64: tl.constexpr,
+    NEG_VIEW: tl.constexpr,
 ):
     pid = tl.program_id(0)
     ncta = tl.num_programs(0)
@@ -235,6 +261,8 @@ def _ne_scalar_kernel(
             offs = start + tl.arange(0, BLOCK)
             mask = offs < lim
             x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+            if NEG_VIEW:
+                x = _ne_neg_view(x)
             tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
     else:
         lim = n
@@ -244,6 +272,8 @@ def _ne_scalar_kernel(
             offs = start + tl.arange(0, BLOCK)
             mask = offs < lim
             x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+            if NEG_VIEW:
+                x = _ne_neg_view(x)
             tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
 
 
@@ -357,6 +387,7 @@ def _ne_strided_scalar_kernel(
     s7,
     BLOCK: tl.constexpr,
     CAST: tl.constexpr,
+    NEG_VIEW: tl.constexpr,
 ):
     pid = tl.program_id(0)
     ncta = tl.num_programs(0)
@@ -394,7 +425,90 @@ def _ne_strided_scalar_kernel(
         ox += i0 * sx0
 
         x = tl.load(x_ptr + ox, mask=mask, other=0.0)
+        if NEG_VIEW:
+            x = _ne_neg_view(x)
         tl.store(o_ptr + offs, _ne_cmp(x, other, CAST), mask=mask)
+
+
+# Launch shape of the strided scalar kernel: a block of 256 elements in 4 warps.
+_STRIDED_BLOCK = 256
+_STRIDED_WARPS = 4
+
+# Tile of the tiled scalar kernel: 2048 elements in 8 warps, 32 along the first
+# dimension of the view and 64 along the other ones. The kernel takes a view of
+# _TILE_RANK dimensions at the most.
+_TILE_I = 32
+_TILE_J = 64
+_TILE_WARPS = 8
+_TILE_RANK = 4
+# The most that two elements next to each other along the first dimension of a
+# view may lie apart: half a sector of 32 bytes.
+_TILE_SPAN = 16
+
+
+@triton.jit(
+    do_not_specialize=[
+        "other",
+        "rows",
+        "rest",
+        "s0",
+        "d1",
+        "d2",
+        "d3",
+        "s1",
+        "s2",
+        "s3",
+    ]
+)
+def _ne_tiled_scalar_kernel(
+    x_ptr,
+    o_ptr,
+    other,
+    rows,
+    rest,
+    s0,
+    d1,
+    d2,
+    d3,
+    s1,
+    s2,
+    s3,
+    RANK: tl.constexpr,
+    TILE_I: tl.constexpr,
+    TILE_J: tl.constexpr,
+    CAST: tl.constexpr,
+    NEG_VIEW: tl.constexpr,
+    UNIT_S0: tl.constexpr,
+):
+    # A tile reads along the first dimension of the view, where its elements lie
+    # closest, and writes along the last dimensions of the output, where they
+    # are next to each other. The index in the other dimensions is decomposed
+    # once per lane of the second axis of the tile; the output keeps the order
+    # of the dimensions, so that index is also the offset in the output.
+    # Neighbouring programs take neighbouring tiles of rows, and read elements
+    # that lie next to each other in the storage.
+    pid = tl.program_id(0)
+    tiles_i = tl.cdiv(rows, TILE_I)
+    i = (pid % tiles_i) * TILE_I + tl.arange(0, TILE_I)
+    j = (pid // tiles_i) * TILE_J + tl.arange(0, TILE_J)
+    sizes = (d1, d2, d3)
+    strides = (s1, s2, s3)
+    index = j
+    offset = tl.zeros((TILE_J,), dtype=tl.int32)
+    for dim in tl.static_range(RANK - 1, 0, -1):
+        offset += (index % sizes[dim - 1]) * strides[dim - 1]
+        index = index // sizes[dim - 1]
+    inside = (i[:, None] < rows) & (j[None, :] < rest)
+    if UNIT_S0:
+        source = x_ptr + (offset[None, :] + i[:, None])
+    else:
+        source = x_ptr + (offset[None, :] + i[:, None] * s0)
+    x = tl.load(source, mask=inside, other=0)
+    if NEG_VIEW:
+        x = _ne_neg_view(x)
+    tl.store(
+        o_ptr + (i[:, None] * rest + j[None, :]), _ne_cmp(x, other, CAST), mask=inside
+    )
 
 
 def _block_for(n):
@@ -447,27 +561,91 @@ def _strided_reach(t):
     )
 
 
+def _moving_strides(t):
+    """The strides of the dimensions of ``t`` that move: not of size one and not broadcast."""
+    return [stride for size, stride in zip(t.shape, t.stride()) if size > 1 and stride]
+
+
+def _dense_last(t):
+    """Whether the last dimension of ``t`` that moves is the one whose elements lie closest.
+
+    The strided kernel writes along the order of the output. Only there does it
+    read along the dimension it writes along; another view it reads element by
+    element, several times slower than the copy of ATen reads it along its
+    dense dimension.
+    """
+    strides = _moving_strides(t)
+    return bool(strides) and strides[-1] == min(strides)
+
+
+def _tiled_view(t):
+    """What a launch of the tiled kernel reads in ``t``, or None when it is not for ``t``.
+
+    The tiled kernel is for a view whose elements lie closest along its first
+    dimension: a transposition. Two elements next to each other along that
+    dimension lie within _TILE_SPAN bytes: farther apart, every element of a
+    tile sits in a sector of its own, and measured the tile reads the view about
+    as fast as the copy, or slower. Below half a tile of elements in that
+    dimension, or a tile of indices in the other ones, most lanes of a tile
+    would be masked. A tile moves little data for a narrow element: for one
+    byte, and for two bytes in a view of more dimensions than two, the copy was
+    as fast or faster.
+    """
+    shape, strides = t.shape, t.stride()
+    rank = len(shape)
+    if not 2 <= rank <= _TILE_RANK:
+        return None
+    wide = t.element_size() >= 4 or (t.element_size() == 2 and rank == 2)
+    rows, rest = shape[0], t.numel() // shape[0]
+    if not wide or rows < _TILE_I // 2 or rest < _TILE_J:
+        return None
+    stride, others = strides[0], strides[1:]
+    moving = [other for size, other in zip(shape[1:], others) if size > 1 and other]
+    span = _TILE_SPAN // t.element_size()
+    if not moving or not 0 < stride <= span or stride >= min(moving):
+        return None
+    # The kernel addresses the input and the output in int32, with the lanes of
+    # the last tile included.
+    far = (rows + _TILE_I) * max(stride, rest) + (rest + _TILE_J) * max(moving)
+    if far > _INT32_MAX:
+        return None
+    pad = _TILE_RANK - rank
+    return rows, rest, stride, shape[1:] + (1,) * pad, others + (1,) * pad
+
+
 def _run_scalar(t, s):
-    if not t.is_contiguous():
-        # MetaX mcPyTorch host-to-device copies of 4-D tensors land in NHWC
-        # strides (non-contiguous); there the input keeps reaching the kernel
-        # as a dense buffer.
-        if _runtime_device.vendor_name == "metax":
-            t = t.contiguous()
-        elif not _strided_reach(t):
-            # The strided kernel takes eight dimensions and addresses the input
-            # in int32: beyond that it is read from a dense buffer.
-            t = contiguous(t)
     n = t.numel()
     out = torch.empty(t.shape, dtype=torch.bool, device=t.device)
     if n == 0:
         return out
+    tiled = None
+    if not t.is_contiguous():
+        if _runtime_device.vendor_name == "nvidia":
+            tiled = _tiled_view(t)
+            if tiled is None and not (_strided_reach(t) and _dense_last(t)):
+                # A transposition outside the tile of the tiled kernel. The copy
+                # reads it along its dense dimension, which the strided kernel,
+                # bound to the order of the output, cannot.
+                t = t.contiguous()
+        else:
+            # MetaX mcPyTorch host-to-device copies of 4-D tensors land in NHWC
+            # strides (non-contiguous); the flat scalar kernel needs a dense
+            # buffer. The strides were measured on NVIDIA alone: on the other
+            # backends a view is read from a dense buffer, as before.
+            t = t.contiguous()
     if isinstance(s, bool):
         s = int(s)
-    # A kernel reads the storage without the negative flag of a view, and
-    # (-x != s) is (x != -s).
+    # A kernel reads the storage without the negative flag of a view. The negation
+    # is exact for a floating-point tensor, and for an integer tensor compared with
+    # an integer both sides wrap in the dtype of the tensor: there (-x != s) is
+    # (x != -s). An integer tensor compared with a float is negated in its own
+    # dtype first, its minimum included, and that the kernel does itself.
+    neg_view = False
     if t.is_neg():
-        s = -s
+        if isinstance(s, float) and t.dtype in _NEG_VIEW_DTYPES:
+            neg_view = True
+        else:
+            s = -s
     if isinstance(s, float):
         cast = _DTYPE_CODE.get(t.dtype, 1) if t.is_floating_point() else 1
         arg = float(s)
@@ -479,8 +657,8 @@ def _run_scalar(t, s):
         else:
             cast = _DTYPE_CODE.get(t.dtype, 3)
         arg = int(s)
-    block = _block_for(n)
     if t.is_contiguous():
+        block = _block_for(n)
         _ne_scalar_kernel[_grid(n, block)](
             t,
             out,
@@ -489,16 +667,44 @@ def _run_scalar(t, s):
             BLOCK=block,
             CAST=cast,
             USE_I64=n > _INT32_MAX,
+            NEG_VIEW=neg_view,
             num_warps=_num_warps_for(block),
         )
         return out
-    # A strided scalar operand must honour the input strides; the flat scalar
-    # kernel assumes contiguous storage and would read the wrong elements.
+    if tiled is not None:
+        rows, rest, s0, sizes, strides = tiled
+        _ne_tiled_scalar_kernel[
+            ((rows + _TILE_I - 1) // _TILE_I * ((rest + _TILE_J - 1) // _TILE_J),)
+        ](
+            t,
+            out,
+            arg,
+            rows,
+            rest,
+            s0,
+            sizes[0],
+            sizes[1],
+            sizes[2],
+            strides[0],
+            strides[1],
+            strides[2],
+            RANK=t.dim(),
+            TILE_I=_TILE_I,
+            TILE_J=_TILE_J,
+            CAST=cast,
+            NEG_VIEW=neg_view,
+            UNIT_S0=s0 == 1,
+            num_warps=_TILE_WARPS,
+        )
+        return out
+    # The elements that are next to each other in the output are next to each
+    # other in the input: the strided kernel reads along them. It honours the
+    # strides of the input; the flat kernel reads storage offsets 0..n-1.
     shape, strides = _without_leading_ones(t)
     pad = _MAX_RANK - len(shape)
     sa = [0] * pad + strides
     shp = [1] * pad + shape
-    _ne_strided_scalar_kernel[_grid(n, block)](
+    _ne_strided_scalar_kernel[_grid(n, _STRIDED_BLOCK)](
         t,
         out,
         arg,
@@ -519,9 +725,10 @@ def _run_scalar(t, s):
         shp[5],
         shp[6],
         shp[7],
-        BLOCK=block,
+        BLOCK=_STRIDED_BLOCK,
         CAST=cast,
-        num_warps=_num_warps_for(block),
+        NEG_VIEW=neg_view,
+        num_warps=_STRIDED_WARPS,
     )
     return out
 

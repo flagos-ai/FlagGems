@@ -287,7 +287,20 @@ def test_not_equal_scalar_strided_views(view):
 def _generic_scalar_namespace():
     """The globals of the generic scalar entry, or None behind a copy of a backend."""
     namespace = getattr(flag_gems.not_equal_scalar, "__globals__", {})
-    return namespace if "_ne_strided_scalar_kernel" in namespace else None
+    if (
+        "_ne_strided_scalar_kernel" in namespace
+        and "_ne_tiled_scalar_kernel" in namespace
+    ):
+        return namespace
+    return None
+
+
+DTYPES_OF_KERNEL = {
+    "f32": torch.float32,
+    "f16": torch.float16,
+    "i8": torch.int8,
+    "i64": torch.int64,
+}
 
 
 class _LaunchCounter:
@@ -309,21 +322,23 @@ class _LaunchCounter:
 
 @pytest.mark.not_equal
 @pytest.mark.not_equal_scalar
-@pytest.mark.skipif(flag_gems.vendor_name == "metax", reason="a view is copied there")
 @pytest.mark.parametrize(
-    "layout, expected",
-    [("contiguous", (1, 0, 0)), ("transpose", (0, 1, 0)), ("rank_nine", (1, 0, 1))],
+    "layout",
+    ["contiguous", "transpose", "slice", "expand", "transposition", "rank_nine"],
 )
-def test_not_equal_scalar_kernel_per_input(monkeypatch, layout, expected):
-    # Launches of the flat kernel, of the strided kernel and of the dense
-    # buffer (FlagGems' `contiguous`), in that order: a contiguous input, a
-    # view the strided kernel addresses, and a view beyond its eight
-    # dimensions.
+def test_not_equal_scalar_kernel_per_input(monkeypatch, layout):
+    # Launches of the flat kernel, of the tiled kernel and of the strided
+    # kernel, in that order. On NVIDIA a view is read through its strides by
+    # the kernel of its layout. Every other view, and every view on the other
+    # backends, is read from a dense copy first: the flat kernel, which reads
+    # storage offsets alone, then serves a view.
     namespace = _generic_scalar_namespace()
     if namespace is None:
         pytest.skip("the backend serves the scalar entry with a kernel of its own")
     if layout == "transpose":
         inp = torch.randint(0, 3, (8, 5), device=flag_gems.device).t()
+    elif layout == "transposition":
+        inp = torch.randint(0, 3, (256, 256), device=flag_gems.device).t()
     elif layout == "rank_nine":
         # The random kernels of torch_npu take eight dimensions at the most.
         inp = (
@@ -331,29 +346,32 @@ def test_not_equal_scalar_kernel_per_input(monkeypatch, layout, expected):
             .to(flag_gems.device)
             .transpose(0, 1)
         )
+    elif layout == "slice":
+        inp = torch.randint(0, 3, (6, 10), device=flag_gems.device)[:, ::2]
+    elif layout == "expand":
+        inp = torch.randint(0, 3, (3, 4), device=flag_gems.device)
+        inp = inp.unsqueeze(0).expand(5, -1, -1)
     else:
         inp = torch.randint(0, 3, (8, 5), device=flag_gems.device)
-    flat, strided, dense = [], [], []
-    contiguous = namespace.get("contiguous")
-
-    def counted_contiguous(inp_):
-        dense.append(1)
-        return contiguous(inp_)
-
-    monkeypatch.setitem(
-        namespace,
-        "_ne_scalar_kernel",
-        _LaunchCounter(namespace["_ne_scalar_kernel"], flat),
-    )
-    monkeypatch.setitem(
-        namespace,
-        "_ne_strided_scalar_kernel",
-        _LaunchCounter(namespace["_ne_strided_scalar_kernel"], strided),
-    )
-    if contiguous is not None:
-        monkeypatch.setitem(namespace, "contiguous", counted_contiguous)
+    assert inp.is_contiguous() == (layout == "contiguous")
+    flat, tiled, strided = [], [], []
+    for name, launches in (
+        ("_ne_scalar_kernel", flat),
+        ("_ne_tiled_scalar_kernel", tiled),
+        ("_ne_strided_scalar_kernel", strided),
+    ):
+        monkeypatch.setitem(
+            namespace,
+            name,
+            _LaunchCounter(namespace[name], launches),
+        )
     utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, 1), inp.cpu() != 1)
-    assert (len(flat), len(strided), len(dense)) == expected
+    expected = {"contiguous": (1, 0, 0), "transpose": (1, 0, 0), "rank_nine": (1, 0, 0)}
+    if flag_gems.vendor_name == "nvidia":
+        expected.update(slice=(0, 0, 1), expand=(0, 0, 1), transposition=(0, 1, 0))
+    else:
+        expected.update(slice=(1, 0, 0), expand=(1, 0, 0), transposition=(1, 0, 0))
+    assert (len(flat), len(tiled), len(strided)) == expected[layout]
 
 
 @pytest.mark.not_equal
@@ -384,6 +402,119 @@ def test_not_equal_scalar_negative_view(dtype, layout):
     scalar = 2
     expected = inp.cpu() != scalar
     utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, scalar), expected)
+
+
+@pytest.mark.not_equal
+@pytest.mark.not_equal_scalar
+@pytest.mark.parametrize(
+    "dtype", [torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64]
+)
+@pytest.mark.parametrize("which", ["min", "max"])
+@pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice"])
+def test_not_equal_scalar_negative_view_integer_with_float(dtype, which, layout):
+    if _generic_scalar_namespace() is None:
+        pytest.skip("the backend serves the scalar entry with a kernel of its own")
+    # An integer tensor compared with a float is negated in its own dtype, the
+    # minimum included, before the comparison. Negated, the minimum equals the
+    # float of it and the negative of the maximum equals the float of the
+    # maximum; with the scalar negated instead, each comparison comes out the
+    # other way where the storage holds that value. The values cover the
+    # minimum, the negative of the maximum and the maximum, and every second
+    # one of them keeps the first two.
+    info = torch.iinfo(dtype)
+    picks = (
+        [0, 1, info.max] if info.min == 0 else [info.min, 0, -info.max, -1, 1, info.max]
+    )
+    values = torch.tensor(picks, dtype=torch.int64)
+    values = values.repeat(-(-4096 // len(picks)))[:4096].to(dtype)
+    inp = torch._neg_view(values.to(flag_gems.device))
+    if layout == "transpose":
+        inp = inp.reshape(64, 64).t()
+    elif layout == "slice":
+        inp = inp[::2]
+    assert inp.is_neg()
+    scalar = float(info.min if which == "min" else info.max)
+    expected = inp.cpu() != scalar
+    assert expected.any() and not expected.all()
+    utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, scalar), expected)
+
+
+@pytest.mark.not_equal
+@pytest.mark.not_equal_scalar
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="measured on NVIDIA alone"
+)
+@pytest.mark.parametrize(
+    "shape, strides, dtype, kernel",
+    [
+        ((32, 64), (1, 64), "f32", "tiled"),
+        ((16, 64), (1, 64), "f32", "tiled"),
+        ((64, 64), (1, 64), "f32", "tiled"),
+        ((4096, 64), (1, 4096), "f32", "tiled"),
+        ((64, 4096), (1, 64), "f32", "tiled"),
+        ((2048, 4096), (2, 8192), "f32", "tiled"),
+        ((64, 64), (2, 128), "f32", "tiled"),
+        ((64, 64), (4, 256), "f32", "tiled"),
+        ((64, 64), (1, 64), "i64", "tiled"),
+        ((64, 64), (2, 128), "i64", "tiled"),
+        ((1024, 16, 256), (1, 262144, 1024), "f32", "tiled"),
+        ((1024, 256, 16), (1, 16384, 64), "f32", "tiled"),
+        ((64, 1, 64), (1, 4096, 64), "f32", "tiled"),
+        ((64, 2, 2, 64), (1, 8192, 4096, 64), "f32", "tiled"),
+        ((64, 64), (1, 64), "f16", "tiled"),
+        ((64, 64), (4, 256), "f16", "tiled"),
+        ((64, 64), (8, 512), "f16", "tiled"),
+        ((64, 64), (128, 2), "f32", "strided"),
+        ((64, 64), (0, 1), "f32", "strided"),
+        ((6, 1024, 128), (0, 128, 1), "f32", "strided"),
+        ((8, 5), (1, 8), "f32", "flat"),
+        ((15, 64), (1, 64), "f32", "flat"),
+        ((64, 63), (1, 64), "f32", "flat"),
+        ((15, 64, 64), (1, 1024, 64), "f32", "flat"),
+        ((64, 64), (8, 512), "f32", "flat"),
+        ((64, 64), (16, 1024), "f16", "flat"),
+        ((64, 64), (4, 256), "i64", "flat"),
+        ((1024, 16, 256), (16, 1, 16384), "f32", "flat"),
+        ((64, 2, 2, 2, 64), (1, 16384, 8192, 4096, 2048), "f32", "flat"),
+        ((1024, 16, 256), (1, 262144, 1024), "f16", "flat"),
+        ((64, 64), (1, 64), "i8", "flat"),
+    ],
+)
+def test_not_equal_scalar_transposition_kernel(
+    monkeypatch, shape, strides, dtype, kernel
+):
+    namespace = _generic_scalar_namespace()
+    if namespace is None:
+        pytest.skip("the backend serves the scalar entry with a kernel of its own")
+    # A view of two to four dimensions whose elements lie closer along its first
+    # dimension than along any other takes the tiled kernel, from half a tile of
+    # elements in that dimension on, unless the element is one byte, or is two
+    # bytes in a view of more dimensions than two; two elements next to each
+    # other along that dimension lie within sixteen bytes. A view whose last
+    # dimension that moves is its densest one takes the strided kernel, which
+    # writes along the output. Every other view is copied first and takes the
+    # flat kernel: a transposition below the tile of the tiled kernel included.
+    count = 1
+    for size, stride in zip(shape, strides):
+        count += (size - 1) * stride
+    base = torch.randint(
+        -2, 3, (count,), device=flag_gems.device, dtype=DTYPES_OF_KERNEL[dtype]
+    )
+    inp = torch.as_strided(base, shape, strides)
+    assert not inp.is_contiguous()
+    launches = {"flat": [], "tiled": [], "strided": []}
+    for name, key in (
+        ("_ne_scalar_kernel", "flat"),
+        ("_ne_tiled_scalar_kernel", "tiled"),
+        ("_ne_strided_scalar_kernel", "strided"),
+    ):
+        monkeypatch.setitem(
+            namespace,
+            name,
+            _LaunchCounter(namespace[name], launches[key]),
+        )
+    utils.gems_assert_equal(flag_gems.not_equal_scalar(inp, 1.0), inp.cpu() != 1.0)
+    assert {name for name, seen in launches.items() if seen} == {kernel}
 
 
 @pytest.mark.not_equal
