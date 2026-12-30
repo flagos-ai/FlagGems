@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -55,6 +56,34 @@ def fmin_kernel(
         y = tl.load(y_ptr + offsets, mask=mask)
         out = tl.minimum(x, y)
         tl.store(out_ptr + offsets, out, mask=mask)
+
+
+@libentry()
+@triton.jit
+def fmin_backward_kernel(
+    x_ptr,
+    y_ptr,
+    grad_ptr,
+    dx_ptr,
+    dy_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    num_tile = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
+    for tile_id in tl.range(pid, num_tile, GRID_SIZE, num_stages=NUM_STAGES):
+        offsets = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        x = tl.load(x_ptr + offsets, mask=mask, other=0)
+        y = tl.load(y_ptr + offsets, mask=mask, other=0)
+        grad = tl.load(grad_ptr + offsets, mask=mask, other=0)
+        # ATen fmin backward: ties (including a NaN pair) go to ``x``, a single
+        # NaN side contributes nothing.
+        take_x = (x <= y) | (y != y)
+        tl.store(dx_ptr + offsets, tl.where(take_x, grad, 0), mask=mask)
+        tl.store(dy_ptr + offsets, tl.where(take_x, 0, grad), mask=mask)
 
 
 def _to_tensor(x, device=None, dtype=None):
@@ -130,8 +159,86 @@ def _launch_fmin(a_c, b_c, out_c):
         )
 
 
-def fmin(a, b):
-    logger.debug("GEMS_ENFLAME_GCU400 FMIN")
+def _launch_fmin_backward(x_c, y_c, grad_c, dx_c, dy_c):
+    n_elements = x_c.numel()
+    if n_elements == 0:
+        return
+    if n_elements <= 4096:
+        block_size = max(512, triton.next_power_of_2(n_elements // 2))
+        num_stages = 1
+    else:
+        block_size = 65536 if x_c.element_size() <= 2 else 32768
+        if n_elements < block_size:
+            block_size = max(1024, triton.next_power_of_2(n_elements))
+        num_stages = 4
+    num_tile = triton.cdiv(n_elements, block_size)
+    grid = (min(_GRID_SIZE, num_tile), 1, 1)
+    with torch_device_fn.device(x_c.device.index):
+        fmin_backward_kernel[grid](
+            x_c,
+            y_c,
+            grad_c,
+            dx_c,
+            dy_c,
+            n_elements,
+            BLOCK_SIZE=block_size,
+            GRID_SIZE=min(_GRID_SIZE, num_tile),
+            NUM_STAGES=num_stages,
+            num_warps=2,
+        )
+
+
+def _sum_to_shape(grad, shape):
+    if grad.shape == shape:
+        return grad
+    if grad.numel() == 0:
+        return torch.zeros(shape, dtype=grad.dtype, device=grad.device)
+    padded_shape = (1,) * (grad.ndim - len(shape)) + tuple(shape)
+    dims = tuple(
+        i
+        for i, (size, target) in enumerate(zip(grad.shape, padded_shape))
+        if target == 1 and size != 1
+    )
+    if dims:
+        grad = sum_dim(grad, dim=dims, keepdim=True)
+    return grad.reshape(shape)
+
+
+def fmin_backward(grad_output, a, b):
+    logger.debug("GEMS_ENFLAME_GCU400 FMIN_BACKWARD")
+    a_c, b_c, _, compute_dtype = _prepare_inputs(a, b)
+    grad = grad_output.to(compute_dtype)
+    if grad.shape != a_c.shape:
+        grad = torch.broadcast_tensors(grad, a_c)[0]  # allow-torch-compute
+    grad = grad.contiguous()
+    dx = torch.empty_like(a_c)
+    dy = torch.empty_like(b_c)
+    _launch_fmin_backward(a_c, b_c, grad, dx, dy)
+    return _sum_to_shape(dx, a.shape), _sum_to_shape(dy, b.shape)
+
+
+class FminFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        out, a_c, b_c = _fmin_forward(a, b)
+        ctx.save_for_backward(a_c, b_c)
+        ctx.a_shape = a.shape
+        ctx.b_shape = b.shape
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, y = ctx.saved_tensors
+        grad = grad_output.contiguous()
+        if grad.dtype != x.dtype:
+            grad = grad.to(x.dtype)
+        dx = torch.empty_like(x)
+        dy = torch.empty_like(y)
+        _launch_fmin_backward(x, y, grad, dx, dy)
+        return _sum_to_shape(dx, ctx.a_shape), _sum_to_shape(dy, ctx.b_shape)
+
+
+def _fmin_forward(a, b):
     a_c, b_c, out_dtype, compute_dtype = _prepare_inputs(a, b, out=None)
     out_shape = a_c.shape
     if compute_dtype == out_dtype:
@@ -143,7 +250,19 @@ def fmin(a, b):
     _launch_fmin(a_c, b_c, out_c)
     if out_c.dtype != out.dtype:
         out.copy_(out_c.to(out_dtype))
-    return out
+    return out, a_c, b_c
+
+
+def fmin(a, b):
+    logger.debug("GEMS_ENFLAME_GCU400 FMIN")
+    if (
+        torch.is_grad_enabled()
+        and isinstance(a, torch.Tensor)
+        and isinstance(b, torch.Tensor)
+        and (a.requires_grad or b.requires_grad)
+    ):
+        return FminFunction.apply(a, b)
+    return _fmin_forward(a, b)[0]
 
 
 def fmin_out(a, b, out):

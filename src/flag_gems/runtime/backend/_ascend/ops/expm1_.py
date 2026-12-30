@@ -28,10 +28,11 @@ Architecture (vec-explicit TLE):
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must precede triton import in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,7 @@ def _num_vectorcore(dev_index):
         return v
     v = 0
     try:
-        props = torch_npu.npu.get_device_properties(key)
+        props = torch_device_fn.get_device_properties(key)
         v = int(getattr(props, "vector_core_num", 0) or 0)
     except Exception:  # noqa: BLE001
         v = 0

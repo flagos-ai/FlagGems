@@ -190,20 +190,21 @@ def test_masked_fill_mutual_broadcast_and_wide_values(shape, value_kind):
 
 
 @pytest.mark.masked_fill
-@pytest.mark.parametrize(
-    "dtype",
-    [
-        pytest.param(torch.float64, marks=utils._SKIP_FP64),
-        torch.complex64,
-        pytest.param(torch.complex128, marks=utils._SKIP_FP64),
-    ],
-)
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex64, torch.complex128])
 def test_masked_fill_precise_scalar_and_complex(dtype):
     if (
         dtype in (torch.float64, torch.complex128)
         and flag_gems.vendor_name == "mthreads"
     ):
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if (
+        dtype in (torch.float64, torch.complex128)
+        and flag_gems.vendor_name == "enflame"
+    ):
+        pytest.skip(
+            "enflame GCU400 has no native FP64 arithmetic; "
+            "device transfer narrows Double to Float so exact FP64 fill is unreachable"
+        )
     value = 1.0000000000001 if not dtype.is_complex else 1.0000000000001 + 2j
     source = torch.tensor([3, 4, 5], dtype=dtype)
     mask_cpu = torch.tensor([True, False, True])
@@ -384,9 +385,6 @@ def test_masked_fill_complex_lazy_views(inplace, flags, value_kind):
         assert actual is actual_input
         assert actual.is_conj() == expected.is_conj()
         assert actual.is_neg() == expected.is_neg()
-    if inplace:
-        # Check the logical view on CPU from its verified backing storage.
-        actual = lazy_view(actual_base.cpu())
     utils.gems_assert_equal(actual.resolve_conj().resolve_neg(), expected)
     utils.gems_assert_equal(actual_base, expected_base)
 
