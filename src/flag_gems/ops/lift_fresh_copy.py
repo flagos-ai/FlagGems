@@ -27,8 +27,11 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def _copy_kernel(in_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    # Address offsets must be 64-bit: with a 32-bit product `pid * BLOCK_SIZE`
+    # wraps negative past 2**31-1 elements and the mask stops matching (the
+    # kernel then performs out-of-bounds accesses). See Issue #6954.
+    block_start = pid.to(tl.int64) * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
     x = tl.load(in_ptr + offsets, mask=mask)
     tl.store(out_ptr + offsets, x, mask=mask)
@@ -56,13 +59,6 @@ def lift_fresh_copy(*args, **kwargs):
         )
 
     x_contig = x.contiguous()
-
-    # Triton address offsets are 32-bit: above 2**31-1 elements `pid * BLOCK_SIZE`
-    # wraps to a negative offset and the mask stops matching, so the kernel
-    # performs out-of-bounds accesses. Fall back to a native copy, the same guard
-    # `ops/copy.py` applies. See Issue #6954.
-    if x_contig.numel() > 2**31 - 1:
-        return x_contig.clone()
 
     out = torch.empty_like(x_contig, memory_format=torch.contiguous_format)
 
@@ -100,12 +96,6 @@ def lift_fresh_copy_out(x: torch.Tensor, out: torch.Tensor = None):
             out.resize_(x_contig.shape)
             if not out.is_contiguous():
                 out = out.contiguous()
-
-    # Same 32-bit offset guard as `lift_fresh_copy` above; `copy_` is the native
-    # equivalent and itself applies the `ops/copy.py` guard.
-    if x_contig.numel() > 2**31 - 1:
-        out.copy_(x_contig)
-        return out.view_as(x_contig)
 
     n_elements = x_contig.numel()
     if n_elements == 0:
