@@ -227,6 +227,7 @@ except ImportError:
     # Skip the MetaX-only module when its backend is absent; the other modules
     # import normally and MetaX behaviour is unchanged.
     pass
+from .linspace import linspace
 from .mode import mode
 from .mul import mul, mul_
 from .mv import mv
@@ -523,6 +524,7 @@ __all__ = [
     "linalg_solve_triangular_out",
     "linalg_svdvals",
     "linear",
+    "linspace",
     "log_normal_",
     "log_sigmoid_forward",
     "log_softmax",
