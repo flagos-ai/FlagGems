@@ -238,7 +238,6 @@
 - sparse_semi_structured_linear
 - sparse_semi_structured_mm
 - sparse_semi_structured_tile
-- sparse_softmax
 - sparse_softmax_backward
 - sparse_softmax_backward_data
 - sparse_sparse_matmul
