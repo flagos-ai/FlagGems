@@ -81,7 +81,10 @@ def test_full_config_binds_generic_triangular_solve():
     for node in ast.walk(tree):
         if isinstance(node, ast.Tuple) and len(node.elts) == 4:
             key_node, fn_node = node.elts[0], node.elts[1]
-            if isinstance(key_node, ast.Constant) and key_node.value == "triangular_solve":
+            if (
+                isinstance(key_node, ast.Constant)
+                and key_node.value == "triangular_solve"
+            ):
                 matched.append(fn_node)
     assert len(matched) == 1
     fn_node = matched[0]
@@ -91,7 +94,9 @@ def test_full_config_binds_generic_triangular_solve():
     assert fn_node.attr == "triangular_solve"
 
 
-def test_registrar_drops_fallthrough_only_for_forward_only_triangular_solve(monkeypatch):
+def test_registrar_drops_fallthrough_only_for_forward_only_triangular_solve(
+    monkeypatch,
+):
     torch = pytest.importorskip("torch")
     import flag_gems
     from flag_gems.runtime.op_registrar import GeneralOpRegistrar
@@ -115,7 +120,12 @@ def test_registrar_drops_fallthrough_only_for_forward_only_triangular_solve(monk
     vendor_autograd_ts.__name__ = "triangular_solve"
     vendor_autograd_ts.attaches_autograd = True
 
-    entry = ("triangular_solve", generic_ts, None, (("AutogradPrivateUse1", fallthrough),))
+    entry = (
+        "triangular_solve",
+        generic_ts,
+        None,
+        (("AutogradPrivateUse1", fallthrough),),
+    )
     monkeypatch.setattr(flag_gems, "_FULL_CONFIG", (entry,))
 
     reg = object.__new__(GeneralOpRegistrar)
