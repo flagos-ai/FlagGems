@@ -288,7 +288,7 @@ def first_wave(
         "iters_per_tile",
     ],
 )
-def first_wave_for_bf16(
+def first_wave_fp32_partials(
     A,
     B,
     C,
@@ -499,13 +499,16 @@ def streamk_mm(a, b, c, M, N, K, sm_count=108):
         iters_remaining = total_iters_streamk % tiles_per_wave
         even_k = K % BLOCK_K == 0
 
-        if a.dtype == torch.bfloat16:
+        if a.dtype in (torch.float16, torch.bfloat16):
+            # Accumulate all cooperative K partials in FP32, then cast once.
+            # Atomic adds to an FP16 destination round every partial and make
+            # the result depend on the order in which programs arrive.
             locks = torch.zeros((tiles_per_wave,), device=a.device, dtype=torch.int32)
             P = torch.empty(
                 (tiles_per_wave, BLOCK_M, BLOCK_N), device=a.device, dtype=torch.float32
             )
             # with torch_device_fn.device(a.device):
-            first_wave_for_bf16[(tiles_per_wave,)](
+            first_wave_fp32_partials[(tiles_per_wave,)](
                 a,
                 b,
                 c,
