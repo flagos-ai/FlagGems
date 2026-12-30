@@ -82,7 +82,7 @@ def test_stack_bool(shape, dim, caplog):
     assert f"{utils.gems_log_prefix(flag_gems.stack)} STACK" in caplog.text
     assert result.device == inputs[0].device
     assert result.dtype == torch.bool
-    assert torch.equal(result.cpu(), expected)
+    utils.gems_assert_equal(result, expected)
 
 
 @pytest.mark.stack
@@ -96,7 +96,7 @@ def test_stack_scalars(dtype, dim, caplog):
     assert f"{utils.gems_log_prefix(flag_gems.stack)} STACK" in caplog.text
     assert result.device == inputs[0].device
     assert result.dtype == dtype
-    assert torch.equal(result.cpu(), values)
+    utils.gems_assert_equal(result, values)
 
 
 @pytest.mark.underscore_stack
