@@ -456,3 +456,44 @@ def test_split_grid_limit():
     result = flag_gems.softmax_backward(grad, out, 0, out.dtype)
     for r, g, x in zip(result.split(2**22), grad.split(2**22), out.split(2**22)):
         assert torch.equal(r, g * x)
+
+
+@pytest.mark.softmax
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2048, 32),
+        (4096, 64),
+        (2048, 129),
+        (2048, 256),
+        (1024, 512),
+        (4, 65536),
+        (16, 40000),
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("neg_inf_mode", ["none", "partial", "all_row"])
+def test_softmax_short_batch_and_wide_split(shape, dtype, neg_inf_mode):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf_mode == "partial":
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    elif neg_inf_mode == "all_row":
+        inp[0].fill_(float("-inf"))
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.nn.functional.softmax(ref_inp, dim=-1)
+    res_out = flag_gems.softmax(inp, -1)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+    if neg_inf_mode == "none":
+        grad = torch.randn_like(inp)
+        ref_grad = torch._softmax_backward_data(
+            utils.to_reference(grad, True),
+            utils.to_reference(res_out, True),
+            -1,
+            ref_inp.dtype,
+        )
+        res_grad = flag_gems.softmax_backward(grad, res_out, -1, dtype)
+        utils.gems_assert_close(
+            res_grad, ref_grad, dtype, reduce_dim=shape[-1], equal_nan=True
+        )
