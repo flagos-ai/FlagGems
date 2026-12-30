@@ -306,6 +306,126 @@ def _std_dim_non_inner_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Contiguous complex64 std VJP: tiled DMA and group-level saved operands.
+# ---------------------------------------------------------------------------
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N", "L", "TOTAL_TILES"])
+def _std_backward_complex_contiguous_kernel(
+    X,
+    Mean,
+    Std,
+    GradStd,
+    Out,
+    denominator,
+    N,
+    L,
+    TILES_N,
+    TILES_L,
+    TOTAL_TILES,
+    GRID_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+):
+    # Physical complex64 storage is (M, N, 2*K), with real/imaginary
+    # components interleaved in L. The saved mean is (M, L), while the
+    # real std/upstream are (M, K). Reuse them across each reduction tile.
+    pid = tl.program_id(0)
+    k = L // 2
+    for tile in tl.range(pid, TOTAL_TILES, GRID_DIM):
+        m = tl.full((), tile // (TILES_N * TILES_L), tl.int64)
+        n0 = (tile // TILES_L % TILES_N) * BLOCK_N
+        l0 = (tile % TILES_L) * BLOCK_L
+        lane = l0 + tl.arange(0, BLOCK_L)
+        mean = tl.load(Mean + m * L + lane, mask=lane < L, other=0.0)
+        std = tl.load(Std + m * k + lane // 2, mask=lane < L, other=0.0)
+        upstream = tl.load(GradStd + m * k + lane // 2, mask=lane < L, other=0.0)
+        x_block = tl.make_block_ptr(
+            base=X + m * N * L,
+            shape=(N, L),
+            strides=(L, 1),
+            offsets=(n0, l0),
+            block_shape=(BLOCK_N, BLOCK_L),
+            order=(1, 0),
+        )
+        out_block = tl.make_block_ptr(
+            base=Out + m * N * L,
+            shape=(N, L),
+            strides=(L, 1),
+            offsets=(n0, l0),
+            block_shape=(BLOCK_N, BLOCK_L),
+            order=(1, 0),
+        )
+        x = tl.load(x_block, boundary_check=(0, 1), padding_option="zero")
+        delta = x - mean[None, :]
+        result = upstream[None, :] * delta / (denominator * std[None, :])
+        result = tl.where(std[None, :] == 0, 0.0, result)
+        tl.store(out_block, result + 0.0, boundary_check=(0, 1))
+
+
+def _std_backward_complex_contiguous(x, mean, std, grad_std, keep_shape, denominator):
+    # This is a capability/stride guard, not a shape-specific fast path.
+    # Discontiguous reduction axes and arbitrary upstream strides retain
+    # the existing generic implementation. No fallback is attempted after
+    # a launch.
+    if (
+        x.dtype != torch.complex64
+        or mean.dtype != torch.complex64
+        or std.dtype != torch.float32
+        or grad_std is None
+        or grad_std.dtype != torch.float32
+        or any(not t.is_contiguous() or t.is_neg() for t in (x, mean, std, grad_std))
+        or x.is_conj()
+        or mean.is_conj()
+    ):
+        return None
+    shape = tuple(x.shape)
+    reduced = [i for i, size in enumerate(shape) if size != keep_shape[i]]
+    if not reduced:
+        return None
+    first, last = reduced[0], reduced[-1]
+    if any(keep_shape[i] != 1 for i in range(first, last + 1)):
+        return None
+    m = math.prod(shape[:first])
+    n = math.prod(shape[first : last + 1])
+    k = math.prod(shape[last + 1 :])
+    channels = 2 * k
+    # Keep native block-pointer dimensions and tile arithmetic in their
+    # signed 32-bit domain; the generic wide-index path covers larger cases.
+    if not m or not n or not k or n * channels > 2**31 - 1:
+        return None
+    block_l = min(256, triton.next_power_of_2(channels))
+    block_n = min(4096, 8192 // block_l)
+    tiles_n = triton.cdiv(n, block_n)
+    tiles_l = triton.cdiv(channels, block_l)
+    total_tiles = m * tiles_n * tiles_l
+    if total_tiles > 2**31 - 1:
+        return None
+    grid = min(total_tiles, _GRID_DIM)
+    out = torch.empty(shape + (2,), device=x.device, dtype=torch.float32)
+    with torch_device_fn.device(x.device):
+        _std_backward_complex_contiguous_kernel[(grid,)](
+            torch.view_as_real(x),
+            torch.view_as_real(mean),
+            std,
+            grad_std,
+            out,
+            denominator,
+            n,
+            channels,
+            tiles_n,
+            tiles_l,
+            total_tiles,
+            GRID_DIM=grid,
+            BLOCK_N=block_n,
+            BLOCK_L=block_l,
+            num_warps=4,
+        )
+    return torch.view_as_complex(out)
+
+
+# ---------------------------------------------------------------------------
 # Python wrapper
 # ---------------------------------------------------------------------------
 

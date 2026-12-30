@@ -688,6 +688,25 @@ def _std_backward_impl(
     shape = tuple(x.shape)
     input_shape = shape
     is_complex = x.is_complex()
+    if (
+        x.dtype == torch.complex64
+        and runtime.device.vendor_name == "enflame"
+        and runtime.backend.BackendArchEvent().arch == "gcu300"
+        and grad_mean is None
+        and grad_std is not None
+        and not native_empty_dim_correction_one
+        and not global_complex_nan
+        and pair_axis < 0
+    ):
+        from flag_gems.runtime.backend._enflame.gcu300.ops.std import (
+            _std_backward_complex_contiguous,
+        )
+
+        result = _std_backward_complex_contiguous(
+            x, mean, std, grad_std.reshape(keep_shape), keep_shape, denominator
+        )
+        if result is not None:
+            return result
     if is_complex:
         x = torch.view_as_real(x)
         mean = torch.view_as_real(mean)
