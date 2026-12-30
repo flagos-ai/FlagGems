@@ -13,6 +13,7 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 _ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
 _HYGON = tl.constexpr(runtime_device.vendor_name == "hygon")
+_KUNLUNXIN = tl.constexpr(runtime_device.vendor_name == "kunlunxin")
 _LEGACY_ASCEND = (
     runtime_device.vendor_name == "ascend" and triton.__version__.startswith("3.2.")
 )
@@ -877,6 +878,16 @@ def _input_gradient_vector(
             go = tl.load(GO + tl.where(valid, go_offset, 0))
             w = tl.load(W + tl.where(valid, weight_offset, 0))
             acc += tl.where(valid, go * w, 0)
+        elif _KUNLUNXIN:
+            go = tl.load(GO + tl.where(valid, go_offset, tl.zeros_like(go_offset))).to(
+                ACC
+            )
+            w = tl.load(
+                W + tl.where(valid, weight_offset, tl.zeros_like(weight_offset))
+            ).to(ACC)
+            go = tl.where(valid, go, tl.zeros_like(go))
+            w = tl.where(valid, w, tl.zeros_like(w))
+            acc += go * w
         else:
             go = tl.load(GO + go_offset, valid, 0).to(ACC)
             w = tl.load(W + weight_offset, valid, 0).to(ACC)
@@ -1006,8 +1017,18 @@ def _input_gradient(
         ):
             go_offset = tl.where(valid, go_offset, 0)
             weight_offset = tl.where(valid, weight_offset, 0)
-        go = tl.load(GO + go_offset, valid, 0).to(ACC)
-        w = tl.load(W + weight_offset, valid, 0).to(ACC)
+        if _KUNLUNXIN:
+            go = tl.load(GO + tl.where(valid, go_offset, tl.zeros_like(go_offset))).to(
+                ACC
+            )
+            w = tl.load(
+                W + tl.where(valid, weight_offset, tl.zeros_like(weight_offset))
+            ).to(ACC)
+            go = tl.where(valid, go, tl.zeros_like(go))
+            w = tl.where(valid, w, tl.zeros_like(w))
+        else:
+            go = tl.load(GO + go_offset, valid, 0).to(ACC)
+            w = tl.load(W + weight_offset, valid, 0).to(ACC)
         acc += go * w
     tl.store(DX + dest, tl.sum(acc, 1), m < N * CI * IS)
 
@@ -1294,8 +1315,14 @@ def _weight_gradient(
         ):
             xo = tl.where(valid, xo, 0)
             yo = tl.where(valid, yo, 0)
-        x = tl.load(X + xo, valid, 0).to(ACC)
-        y = tl.load(Y + yo, valid, 0).to(ACC)
+        if _KUNLUNXIN:
+            x = tl.load(X + tl.where(valid, xo, tl.zeros_like(xo))).to(ACC)
+            y = tl.load(Y + tl.where(valid, yo, tl.zeros_like(yo))).to(ACC)
+            x = tl.where(valid, x, tl.zeros_like(x))
+            y = tl.where(valid, y, tl.zeros_like(y))
+        else:
+            x = tl.load(X + xo, valid, 0).to(ACC)
+            y = tl.load(Y + yo, valid, 0).to(ACC)
         acc += x * y
     if SPLIT > 1:
         dest = split * (CO * (CI // GROUPS) * KS) + m
@@ -1331,7 +1358,13 @@ def _bias_gradient(
         offset += _spatial_offset(
             r % OS, OUTPUT_SHAPE0, OUTPUT_SHAPE1, OUTPUT_SHAPE2, GS2, GS3, GS4
         )
-        acc += tl.load(GO + offset, r < N * OS, 0).to(ACC)
+        if _KUNLUNXIN:
+            val = tl.load(GO + tl.where(r < N * OS, offset, tl.zeros_like(offset))).to(
+                ACC
+            )
+            acc += tl.where(r < N * OS, val, tl.zeros_like(val))
+        else:
+            acc += tl.load(GO + offset, r < N * OS, 0).to(ACC)
     tl.store(DB + channel * BS, tl.sum(acc, 0))
 
 
@@ -1390,7 +1423,11 @@ def _copy_gradient(
     target = m // (D1 * spatial) * T0 + (m // spatial % D1) * T1
     source += _spatial_offset(m % spatial, D2, D3, D4, S2, S3, S4)
     target += _spatial_offset(m % spatial, D2, D3, D4, T2, T3, T4)
-    value = tl.load(SRC + source, m < TOTAL, 0)
+    if _KUNLUNXIN:
+        value = tl.load(SRC + tl.where(m < TOTAL, source, tl.zeros_like(source)))
+        value = tl.where(m < TOTAL, value, tl.zeros_like(value))
+    else:
+        value = tl.load(SRC + source, m < TOTAL, 0)
     tl.store(DST + target, value, m < TOTAL)
 
 
@@ -2404,8 +2441,13 @@ def _convolution_backward_uncached(
         ):
             # Explicit packing also removes scalar gather overhead for depthwise.
             matrix_channels = 1
+        # Kunlunxin: the tl.dot gradient kernels do not lower on XPU
+        # (unstructured tts.gather) and the masked loads in the elementwise
+        # kernels return garbage; use the non-dot vector/tiled kernels with
+        # clamped loads instead.
         use_dot = (
             input.dtype != torch.float64
+            and runtime_device.vendor_name != "kunlunxin"
             and not _LEGACY_ASCEND
             and (runtime_device.vendor_name != "ascend" or math.prod(i) > 1)
             and input.shape[1] // groups >= matrix_channels
@@ -2890,7 +2932,9 @@ def _convolution_backward_uncached(
                 dw_br = 1024 if single_reduction else 128
                 splits = (
                     1
-                    if single_reduction or reduction_size <= 1024
+                    if single_reduction
+                    or reduction_size <= 1024
+                    or runtime_device.vendor_name == "kunlunxin"
                     else min(16, triton.cdiv(reduction_size, 512))
                 )
                 partial = (
@@ -3287,18 +3331,23 @@ def _convolution_backward_out_impl(
                     for size, step in zip(out.shape, out.stride())
                 ):
                     raise RuntimeError("convolution_backward.out: overlapping output")
-                with torch_device_fn.device(input.device):
-                    _launch_gradient(
-                        _copy_gradient,
-                        (triton.cdiv(result.numel(), 512),),
-                        result,
-                        out,
-                        result.numel(),
-                        *((1,) * (5 - result.ndim) + tuple(result.shape)),
-                        *((0,) * (5 - result.ndim) + result.stride()),
-                        *((0,) * (5 - out.ndim) + out.stride()),
-                        512,
-                    )
+                if runtime_device.vendor_name == "kunlunxin":
+                    # The Triton copy kernel's masked store with a computed
+                    # address vector is miscompiled on XPU (dropped lanes).
+                    out.copy_(result)
+                else:
+                    with torch_device_fn.device(input.device):
+                        _launch_gradient(
+                            _copy_gradient,
+                            (triton.cdiv(result.numel(), 512),),
+                            result,
+                            out,
+                            result.numel(),
+                            *((1,) * (5 - result.ndim) + tuple(result.shape)),
+                            *((0,) * (5 - result.ndim) + result.stride()),
+                            *((0,) * (5 - out.ndim) + out.stride()),
+                            512,
+                        )
     return out0, out1, out2
 
 

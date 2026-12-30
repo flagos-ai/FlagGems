@@ -25,6 +25,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.device_info import get_device_capability, get_sm_count
+from flag_gems.utils.gemm_contract import matrix_contract, prune_small_gemm_configs
 from flag_gems.utils.triton_version_utils import (  # noqa: F401
     HAS_TLE,
     HAS_TLE_DEVICE_MESH,
@@ -60,6 +61,7 @@ def prev_multiple_of(a, b):
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
+    prune_configs_by={"early_config_prune": prune_small_gemm_configs},
     # Add 'stride_am' and 'stride_bk' to trigger autotune for tensors with the same shape but different strides.
     key=["M", "N", "K", "stride_am", "stride_bk"],
     strategy=["align32", "align32", "align32", "align32", "align32"],
@@ -586,6 +588,7 @@ def streamk_scenario(a, b, M, N, K):
     )
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS MM")
 
@@ -615,6 +618,7 @@ def mm(a, b):
     return general_mm(a, b, c, M, N, K)
 
 
+@matrix_contract(2, out=True, contiguous_out=False)
 def mm_out(a, b, *, out):
     logger.debug("GEMS MM_OUT")
 

@@ -21,6 +21,7 @@ from pathlib import Path
 import torch
 import triton
 import triton.language as tl
+from triton.compiler import errors as compiler_errors
 
 from flag_gems import runtime
 from flag_gems.runtime import device as runtime_device
@@ -37,6 +38,29 @@ _MUL_EXPAND_PATH = str(
     Path(__file__).resolve().parent.parent / "mul_ascend_expand.yaml"
 )
 _MUL_MAX_GRID = 65535
+_TRITON_COMPILE_ERRORS = tuple(
+    err
+    for err in (
+        getattr(compiler_errors, "TritonError", None),
+        getattr(compiler_errors, "CompilationError", None),
+        getattr(compiler_errors, "MLIRCompilationError", None),
+    )
+    if isinstance(err, type)
+) or (RuntimeError,)
+
+# Dtypes the pointwise_dynamic mul kernel cannot express: fp8 has no register
+# arithmetic in Triton, and complex goes through its own path.
+_UNSUPPORTED_POINTWISE_DTYPES = tuple(
+    d
+    for d in (
+        getattr(torch, "float8_e4m3fn", None),
+        getattr(torch, "float8_e5m2", None),
+        torch.complex32,
+        torch.complex64,
+        torch.complex128,
+    )
+    if d is not None
+)
 
 _FALLBACK_KEYSET = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
@@ -1126,10 +1150,52 @@ def _launch_2d_broadcast(
     return output
 
 
+# The hand-written ``mul_generic_nd_kernel`` reconstructs the multi-index from
+# the flat offset with per-element 64-bit ``%``/``//``; on Ascend that lowers
+# to a scalarized loop and is ~80x slower than the ND-tile pointwise kernel for
+# broadcast shapes (24ms vs 0.3ms for a 4D broadcast).  Route the >2D broadcast
+# path through ``pointwise_dynamic`` (ND-tile codegen) instead; the ND-tile
+# kernel also keeps the aliasing contract the tuner restore logic needs, since
+# every element is read and written exactly once.
+def _launch_generic_via_pointwise(
+    a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
+):
+    if len(out_shape) == 0:
+        out_shape = (1,)
+    a_view = torch.as_strided(a_t, out_shape, a_stride)
+    b_view = torch.as_strided(b_t, out_shape, b_stride)
+    out_view = torch.as_strided(output, out_shape, out_stride)
+    from flag_gems.runtime.backend._ascend.ops._mul_nd_broadcast import (
+        _mul_broadcast_nd_bool,
+        _mul_broadcast_nd_func,
+    )
+
+    fn = _mul_broadcast_nd_bool if dtype == torch.bool else _mul_broadcast_nd_func
+    fn(a_view, b_view, out0=out_view)
+    return output
+
+
 def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
+    if (
+        len(out_shape) >= 3
+        and not a_t.is_complex()
+        and not b_t.is_complex()
+        and dtype not in _UNSUPPORTED_POINTWISE_DTYPES
+    ):
+        try:
+            return _launch_generic_via_pointwise(
+                a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
+            )
+        except (
+            RuntimeError,
+            TypeError,
+            ValueError,
+            *_TRITON_COMPILE_ERRORS,
+        ):
+            pass
     shape = out_shape or (1,)
     ndim = len(shape)
     a_stride = a_stride or (0,)

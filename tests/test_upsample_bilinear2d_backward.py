@@ -28,16 +28,16 @@ if flag_gems.vendor_name == "mthreads":
 
 _CANN_SIZE_RATIO = False
 if flag_gems.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
+    from flag_gems.utils.cann_version import get_cann_version
 
-    _CANN_SIZE_RATIO = get_cann_version() in ("8.5.0", "9.0.0")
+    _CANN_SIZE_RATIO = get_cann_version() in ("8.5.0", "9.0.0", "9.1.1")
 
 DTYPES = [
     torch.float32,
     pytest.param(
         torch.float64,
         marks=pytest.mark.skipif(
-            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame")
+            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin")
             or (
                 flag_gems.vendor_name == "mthreads"
                 and not TO_CPU
@@ -47,6 +47,8 @@ DTYPES = [
                 "FP64 arithmetic is unavailable on Iluvatar; "
                 "native backward rejects FP64 on Ascend/MUSA; "
                 "enflame/GCU does not support FP64; "
+                "Kunlunxin XPU does not support FP64 (float64 tensors are stored "
+                "as float32); "
                 "MUSA CPU-reference validation remains enabled"
             ),
         ),
@@ -97,8 +99,10 @@ def _make_grad(case, dtype):
 
 def _reference_grad(grad, input_size=None, output_size=None):
     # This exact TorchMUSA release dispatches native bilinear backward to nearest.
+    # Ascend native backward also applies explicit scales on identity shapes across
+    # CANN releases (including 9.1.1), while PyTorch CPU/CUDA and FlagGems copy.
     if _MUSA_NATIVE_BUG or (
-        _CANN_SIZE_RATIO
+        flag_gems.vendor_name == "ascend"
         and input_size is not None
         and tuple(input_size[-2:]) == tuple(output_size)
     ):
@@ -113,8 +117,9 @@ def _reference_grad(grad, input_size=None, output_size=None):
 
 
 def _reference_scales(input_size, output_size, scales_h, scales_w):
-    # CANN 8.5.0/9.0.0's directly tested C API ignores nonidentity scales. Match that
-    # backend contract in the CPU oracle; identity remains the requested copy.
+    # CANN 8.5.0/9.0.0/9.1.1's directly tested C API ignores nonidentity scales.
+    # Match that backend contract in the CPU oracle; identity remains the
+    # requested copy.
     if _CANN_SIZE_RATIO and tuple(input_size[-2:]) != tuple(output_size):
         return None, None
     return scales_h, scales_w
@@ -567,10 +572,10 @@ def test_upsample_bilinear2d_backward_grad_input_channels_last_cache_reuse(dtype
 @pytest.mark.upsample_bilinear2d_backward
 @pytest.mark.upsample_bilinear2d_backward_grad_input
 @pytest.mark.skipif(
-    flag_gems.vendor_name in ("ascend", "iluvatar", "enflame"),
+    flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin"),
     reason=(
         "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
-        "enflame/GCU does not support FP64"
+        "enflame/GCU does not support FP64; Kunlunxin XPU does not support FP64"
     ),
 )
 @pytest.mark.parametrize("align_corners", [False, True])
@@ -634,10 +639,10 @@ def test_upsample_bilinear2d_backward_fp64_opmath(
             (128, 132),
             torch.float64,
             marks=pytest.mark.skipif(
-                flag_gems.vendor_name in ("ascend", "iluvatar", "enflame"),
+                flag_gems.vendor_name in ("ascend", "iluvatar", "enflame", "kunlunxin"),
                 reason=(
                     "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
-                    "enflame/GCU does not support FP64"
+                    "enflame/GCU does not support FP64; Kunlunxin XPU does not support FP64"
                 ),
             ),
         ),
