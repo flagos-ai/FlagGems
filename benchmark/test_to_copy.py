@@ -55,7 +55,8 @@ _TO_COPY_TORCH_OP = _to_copy_ref if _IS_KUNLUNXIN else torch.ops.aten._to_copy
 _TO_COPY_GEMS_OP = flag_gems.to_copy if _IS_KUNLUNXIN else None
 
 _NVIDIA_ONLY = pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda",
+    (flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda")
+    and flag_gems.vendor_name != "enflame",
     reason="to_copy_backward is an NVIDIA general-operator implementation",
 )
 

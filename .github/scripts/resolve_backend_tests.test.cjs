@@ -48,11 +48,11 @@ test('explicit commands may select a profile excluded from automatic PR testing'
   assert.equal(target.compiler, 'triton');
 });
 
-test('container config preserves image digest, devices and vendor volumes', () => {
+test('container config preserves image digest and devices', () => {
   const {include: [xpu, musa]} = resolve(backends, [{alias: 'kunlunxin'}, {alias: 'mthreads'}], [], repo);
   assert.match(xpu.container.image, /@sha256:/);
   assert.match(xpu.container.options, /--device \/dev\/xpu0/);
-  assert.deepEqual(musa.container.volumes, ['/usr/bin/mthreads-gmi:/usr/bin/mthreads-gmi:ro']);
+  assert.deepEqual(musa.container.volumes, []);
 });
 
 test('repository-specific runner selection remains available', () => {

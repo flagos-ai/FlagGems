@@ -18,7 +18,16 @@ import torch
 import triton
 import triton.language as tl
 
-from .addmm import addmm
+from flag_gems.ops.linear import (
+    _bias_row_stride,
+    _prepare_linear_bias,
+    _validate_linear_inputs,
+)
+from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to, fill_scalar_
+
+from .add import add_
+from .addmm import _addmm_contiguous_2d as _contiguous_2d
+from .addmm import _lacks_unit_stride_axis, addmm
 from .mm import mm
 
 logger = logging.getLogger(__name__)
@@ -314,6 +323,8 @@ def _fused_linear(input_flat, weight, bias):
     """
     M, K = input_flat.shape
     N = weight.shape[0]
+    if _lacks_unit_stride_axis(weight):
+        weight = _contiguous_2d(weight)
     BM, BN, BK = _fused_blocks(M, N, K)
     # XPU miscompiles the fused bias epilogue for fp32 when the dot's rhs tile is
     # (BK=256, BN=256): the bias broadcast add is dropped entirely (the output is
@@ -475,23 +486,49 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS_KUNLUNXIN LINEAR")
 
-    input_dim = input.dim()
-    single_1d = input_dim == 1
+    K, N = _validate_linear_inputs(input, weight, bias)
+    bias = _prepare_linear_bias(bias, input, N)
+
+    single_1d = input.ndim == 1
     if single_1d:
         input = input.unsqueeze(0)
 
     batch_dims = input.shape[:-1]
-    K = input.shape[-1]
-    N = weight.shape[0]
     M = 1
     for d in batch_dims:
         M *= d
 
+    if M == 0 or N == 0:
+        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
+        return output.squeeze(0) if single_1d else output
+    if K == 0:
+        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
+        if bias is None:
+            fill_scalar_(output, 0)
+        else:
+            # Preserve independent result storage and use the shared device copy
+            # for broadcast/strided bias, including expanded zero-stride views.
+            copy_to(output.view(M, N), bias.expand(M, N))
+        return output.squeeze(0) if single_1d else output
+
     input_flat = input.reshape(M, K)
+    row_bias = _bias_row_stride(bias) != 0
+    if bias is not None and not row_bias:
+        # Retain the tuned fused kernel's unit-stride vector contract. Scalars,
+        # singleton and strided vectors are normalized outside that kernel.
+        bias = bias[0] if bias.ndim == 2 else bias
+        bias = contiguous_cast(bias)
 
     if _use_fma_fp32(M, N, K, input_flat.dtype):
-        # Tiny fp32: exact vector reduction, see _linear_exact_fp32_kernel.
-        output = _fma_linear(input_flat, weight, bias)
+        # Keep the measured exact vector reduction and its threshold; a
+        # row-dependent FP32 bias is added through the vendor device path.
+        output = _fma_linear(input_flat, weight, None if row_bias else bias)
+        if row_bias:
+            add_(output, bias)
+    elif row_bias:
+        # The existing vendor addmm supports row-dependent broadcast input and
+        # accumulates bias before casting the result. No new fused ABI needed.
+        output = addmm(bias, input_flat, weight.t())
     elif _use_fused(M, N, K):
         # Single-launch fused matmul + bias; W.t() handled via swapped strides.
         output = _fused_linear(input_flat, weight, bias)
@@ -509,7 +546,7 @@ def linear(input, weight, bias=None):
         # numbers (0.98/1.57 vs 0.83/1.04) since mm needs no aligned copy.
         output = mm(input_flat, weight.t())
         if bias is not None:
-            output.add_(bias)
+            add_(output, bias)
 
     output = output.view(*batch_dims, N)
 

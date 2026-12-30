@@ -123,7 +123,9 @@ def test_max_pool1d_default_stride(
         ((1, 1, 129), 3, 2, 1, 2),
     ],
 )
-def test_max_pool1d_extended_kernel_branches(shape, kernel_size, stride, padding, dilation):
+def test_max_pool1d_extended_kernel_branches(
+    shape, kernel_size, stride, padding, dilation
+):
     if flag_gems.vendor_name == "ascend" and not utils.TO_CPU and dilation != 1:
         pytest.skip("dilation=2 requires the CPU reference on Ascend")
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
@@ -149,11 +151,15 @@ def test_max_pool1d_extended_kernel_branches(shape, kernel_size, stride, padding
 
 @pytest.mark.max_pool1d
 def test_max_pool1d_noncontiguous_special_values():
-    base = torch.full((2, 3, 64), float("-inf"), dtype=torch.float32, device=flag_gems.device)
+    base = torch.full(
+        (2, 3, 64), float("-inf"), dtype=torch.float32, device=flag_gems.device
+    )
     base[..., 10] = float("nan")
     inp = base.transpose(1, 2)
     ref_inp = utils.to_reference(inp)
-    ref_out = torch.ops.aten.max_pool1d(ref_inp, kernel_size=[3], stride=[2], padding=[1])
+    ref_out = torch.ops.aten.max_pool1d(
+        ref_inp, kernel_size=[3], stride=[2], padding=[1]
+    )
     result = flag_gems.max_pool1d(inp, kernel_size=[3], stride=[2], padding=[1])
     utils.gems_assert_equal(result, ref_out)
 

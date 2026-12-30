@@ -43,6 +43,11 @@ def _selected_along_dim(inp, dim, indices, keepdim):
 
 def _call_median_dim(inp, dim, keepdim, equal_nan=False, exact_indices=True):
     """Reference against ATen; compare indices only when they are well defined."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame: aten::median.dim has no usable GCU kernel; the native "
+            "device reference aborts the process (SIGABRT); --ref cpu covers the case"
+        )
     ref_inp = utils.to_reference(inp)
     ref = torch.median(ref_inp, dim=dim, keepdim=keepdim)
 
@@ -236,11 +241,11 @@ def test_median_dim_empty_but_nonzero_reduction(shape, dim):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 def test_median_dim_named_dim_preserves_names(keepdim):
     """``dim`` may be given as a name, and the surviving names are kept."""
-    if flag_gems.vendor_name == "enflame" and not all(
+    if not all(
         hasattr(torch.Tensor, api) for api in ("refine_names", "rename", "names")
     ):
         pytest.skip(
-            "enflame: this torch build removes the named-tensor API "
+            "This torch build lacks the named-tensor API "
             "(Tensor.names/rename/refine_names), so named cases cannot run"
         )
     inp = torch.randn((32, 7), dtype=torch.float32, device=flag_gems.device)

@@ -744,7 +744,8 @@ def _run_histogram(self, bins, weight, density, out):
         else (tl.float16 if out_dtype == torch.float16 else tl.bfloat16)
     )
 
-    hist_bins = triton.next_power_of_2(num_bins + 1)
+    # GCU tar_store needs 32-bit vectors of >=32 lanes; HIST_BINS pads to 16 otherwise.
+    hist_bins = max(32, triton.next_power_of_2(num_bins + 1))
     has_weight = weight is not None
     if has_weight:
         w = weight.reshape(-1).contiguous()
