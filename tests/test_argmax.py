@@ -163,13 +163,13 @@ def test_argmax_metax_wide_last_dim(
     cpu[1, 0, -1] = 0.0
     cpu[1, 1, :] = torch.nan
     inp = cpu.to(flag_gems.device)
-    expected = torch.argmax(cpu, dim=-1, keepdim=keepdim)
+    expected = torch.argmax(utils.to_reference(inp), dim=-1, keepdim=keepdim)
     op = flag_gems.argmax
     with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
         actual = op(inp, dim=-1, keepdim=keepdim)
     metax_wide_argmax_launcher.assert_called_once()
     assert f"{utils.gems_log_prefix(op)} ARGMAX" in caplog.messages
-    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.argmax
@@ -182,14 +182,14 @@ def test_argmax_metax_wide_fallback(
     rows, width, stride, caplog, metax_wide_argmax_launcher
 ):
     storage = torch.randn((rows, stride * width))
-    expected = torch.argmax(storage[:, ::stride], dim=-1)
     inp = storage.to(flag_gems.device)[:, ::stride]
+    expected = torch.argmax(utils.to_reference(inp), dim=-1)
     op = flag_gems.argmax
     with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
         actual = op(inp, dim=-1)
     metax_wide_argmax_launcher.assert_not_called()
     assert f"{utils.gems_log_prefix(op)} ARGMAX" in caplog.messages
-    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.argmax
