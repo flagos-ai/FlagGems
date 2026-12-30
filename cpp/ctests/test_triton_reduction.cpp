@@ -91,7 +91,7 @@ TEST(reduction_op_test, sum_dim_multi) {
 TEST(reduction_op_test, nonzero) {
   const torch::Device device = flag_gems::test::default_device();
   torch::Tensor a = torch::randn({32, 1024}, device);
-  a = (a > 0.5).transpose(0, 1);
+  a = a > 0.5;
 
   torch::Tensor out_torch = at::nonzero(a);
   torch::Tensor out_triton = flag_gems::nonzero(a);
@@ -100,6 +100,14 @@ TEST(reduction_op_test, nonzero) {
   }
 
   auto result = flag_gems::accuracy_utils::gems_assert_close(out_triton, out_torch);
+  EXPECT_TRUE(result.ok) << result.message;
+}
+
+TEST(reduction_op_test, nonzero_transposed) {
+  const auto device = flag_gems::test::default_device();
+  const auto input = (torch::randn({32, 1024}, device) > 0.5).transpose(0, 1);
+  ASSERT_FALSE(input.is_contiguous());
+  auto result = flag_gems::accuracy_utils::gems_assert_equal(flag_gems::nonzero(input), at::nonzero(input));
   EXPECT_TRUE(result.ok) << result.message;
 }
 
