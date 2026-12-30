@@ -405,10 +405,19 @@ def _cosh_out_fast_path(tensors) -> bool:
 
 
 def _foreach_cosh(self):
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH")
     if _cosh_out_fast_path(self):
-        logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH")
         return _foreach_cosh_out_fast_run(self)
     return _generic_foreach_cosh(self)
+
+
+_increment_versions = torch._C._increment_version
+
+
+def _bump_versions(tensors):
+    """Bump each tensor's version counter once, as an in-place op must."""
+    if tensors:
+        _increment_versions(tensors if isinstance(tensors, list) else list(tensors))
 
 
 def _cosh_inplace_fast_path(tensors) -> bool:
@@ -440,8 +449,15 @@ def _cosh_inplace_fast_path(tensors) -> bool:
 def _foreach_cosh_(self):
     if _cosh_inplace_fast_path(self):
         logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH_")
-        return _foreach_cosh_fast_run(self)
-    return apply_unary("cosh", self, inplace=True)
+        _foreach_cosh_fast_run(self)
+        _bump_versions(self)
+        return None
+    result = apply_unary("cosh", self, inplace=True)
+    # Staged (non-flat) views were written back through ``copy_``, which
+    # already bumped their version counter; flat-addressable members were
+    # written by the kernel directly and need the explicit bump.
+    _bump_versions([t for t in self if is_flat_addressable(t)])
+    return result
 
 
 def _foreach_erf(self):
@@ -542,10 +558,6 @@ def _foreach_neg_(self):
 
 def _foreach_reciprocal(self):
     return apply_unary("reciprocal", self, inplace=False)
-
-
-def _foreach_reciprocal_(self):
-    return apply_unary("reciprocal", self, inplace=True)
 
 
 def _foreach_round(self):
@@ -866,12 +878,12 @@ def _foreach_rsqrt_impl(tensors, inplace):
 
 
 def _foreach_rsqrt(self):
-    logger.debug("GEMS _FOREACH_RSQRT")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_RSQRT")
     return _foreach_rsqrt_impl(self, inplace=False)
 
 
 def _foreach_rsqrt_(self):
-    logger.debug("GEMS _FOREACH_RSQRT_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_RSQRT_")
     _foreach_rsqrt_impl(self, inplace=True)
     # In-place schema returns ``()``; returning the list makes the dispatcher
     # reject the kernel.

@@ -78,6 +78,7 @@ from .arcsin import arcsin
 from .arcsin_ import arcsin_
 from .arcsinh import arcsinh
 from .arcsinh_ import arcsinh_
+from .arcsinh_out import arcsinh_out
 from .arctan import arctan
 from .arctan2 import arctan2_
 from .arctan_ import arctan_
@@ -154,6 +155,10 @@ from .conv_tbc import conv_tbc, conv_tbc_out
 from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_backward_overrideable import (
+    convolution_backward_overrideable,
+    convolution_backward_overrideable_out,
+)
 from .convolution_overrideable import (
     convolution_overrideable,
     convolution_overrideable_out,
@@ -421,6 +426,7 @@ from .linalg_cholesky import linalg_cholesky
 from .linalg_cond import linalg_cond, linalg_cond_p_str
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_eig import linalg_eig
 from .linalg_lstsq import linalg_lstsq
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
@@ -789,6 +795,7 @@ __all__ = [
     "arcsin_",
     "arcsinh",
     "arcsinh_",
+    "arcsinh_out",
     "arctan",
     "arctan2_",
     "arctan_",
@@ -856,6 +863,8 @@ __all__ = [
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_backward_overrideable",
+    "convolution_backward_overrideable_out",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy",
@@ -1124,6 +1133,7 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eig",
     "linalg_lstsq",
     "linalg_lu",
     "linalg_lu_factor",
@@ -1448,4 +1458,7 @@ else:
 # shared Ascend default (512); heavy kernels keep the conservative default.
 from ._wide_pointwise import apply as _apply_wide_pointwise  # noqa: E402
 
-_apply_wide_pointwise()
+# Simulated registry imports may expose placeholders for imported symbols;
+# only invoke the widening hook when a real callable was loaded.
+if callable(_apply_wide_pointwise):
+    _apply_wide_pointwise()

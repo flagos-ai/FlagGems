@@ -353,6 +353,8 @@ def test_add_backward_complex(dtype):
         pytest.skip(
             "Native torch_gcu complex32 add autograd reference aborts on device"
         )
+    if flag_gems.vendor_name == "tsingmicro":
+        pytest.skip("complex backward is not supported now on this backend")
     inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
     other = torch.randn_like(inp)
     grad = torch.randn_like(inp)

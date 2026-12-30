@@ -367,6 +367,12 @@ def test_sgn_out_noncontiguous(dtype):
 @pytest.mark.sgn_out
 @pytest.mark.parametrize("shape", [(), (3, 0), (4099,), (4097, 4097)])
 def test_sgn_out_extents(shape, caplog):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU device-side torch.sgn reference is unusable "
+            "(wrong values for floats, abort for integers); the FlagGems "
+            "kernel is correct under the CPU reference"
+        )
     inp = _make_input(shape, torch.float32)
     out = torch.full_like(inp, 3)
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.sgn_out)):
@@ -422,6 +428,12 @@ def test_sgn_out_storage(layout, rows, cols):
 )
 def test_sgn_out_packed_transpose(dtype, rows, cols):
     # A masked store on the final short tile must not touch the next row.
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU device-side torch.sgn reference is unusable "
+            "(wrong values for floats, abort for integers); the FlagGems "
+            "kernel is correct under the CPU reference"
+        )
     inp = _make_input((rows, cols), dtype)
     ref = torch.sgn(_to_reference(inp))
     storage = torch.full((cols + 2, rows), 7, dtype=dtype, device=inp.device)
