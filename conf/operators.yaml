@@ -201,6 +201,16 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: _fft_c2c
+  description: Computes the complex-to-complex discrete Fourier transform (backend of torch.fft.fft/ifft/fftn/ifftn on complex input and of their backward).
+  for:
+  - _fft_c2c
+  labels:
+  - aten
+  kind:
+  - Spectral
+  stages:
+  - alpha: '5.6'
 - id: _fft_c2r
   description: Computes the inverse real discrete Fourier transform (complex-to-real).
   for:

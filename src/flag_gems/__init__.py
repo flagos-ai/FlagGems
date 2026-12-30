@@ -416,6 +416,7 @@ _FULL_CONFIG = (
         "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
         _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
     ),
+    ("_fft_c2c", _fft_c2c),
     ("_fft_c2r", _fft_c2r),
     ("_fft_r2c", _fft_r2c),
     ("_fill_mem_eff_dropout_mask_", _fill_mem_eff_dropout_mask_),
