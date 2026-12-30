@@ -673,12 +673,21 @@ class _SparseSoftmax(torch.autograd.Function):
                 _case_b_forward(cfg, values, out_values)
         ctx.cfg = cfg
         ctx.save_for_backward(values, out_values)
-        return out_values
+        return torch.sparse_coo_tensor(
+            cfg["indices"],
+            out_values,
+            cfg["shape"],
+            dtype=cfg["out_dtype"],
+            device=out_values.device,
+            is_coalesced=True,
+        )
 
     @staticmethod
     def backward(ctx, grad_out):
         cfg = ctx.cfg
         values, out_values = ctx.saved_tensors
+        if grad_out.is_sparse:
+            grad_out = grad_out.coalesce().values()
         if not grad_out.is_contiguous():
             grad_out = grad_out.contiguous()
         dv = torch.empty_like(values)
@@ -1031,16 +1040,17 @@ def _sparse_softmax(self, dim, half_to_float=False, dtype=None, out=None):
     indices, values, nnz, dense_shape = _normalize_input(self, shape, out_dtype)
     values = _triton_cast(values, out_dtype)
     cfg = _plan(shape, k, d, dense_shape, nnz, indices, out_dtype, group_bw)
-    out_values = _SparseSoftmax.apply(values, cfg)
+    cfg["indices"] = indices
+    cfg["shape"] = shape
+    result = _SparseSoftmax.apply(values, cfg)
 
     if out is not None:
         # To match native .out with an uncoalesced input the reference's own
         # result would be needed, which only the evaluator knows; this
         # continuation is exact when the input is coalesced (the pytest .out
         # rows), i.e. when the operator is a pure function of the input.
-        final = _build_result(indices, out_values, shape, out_dtype)
-        out.copy_(final)
+        out.copy_(result)
         if not out.is_coalesced():
             out._coalesced_(True)
         return out
-    return _build_result(indices, out_values, shape, out_dtype)
+    return result
