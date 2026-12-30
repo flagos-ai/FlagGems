@@ -203,7 +203,13 @@ def _row_loss_kernel(
                 marg = (1.0 - xj) + xd
             # The non-target set excludes the raw id, so an out-of-range id
             # leaves the whole tile inactive exactly as it does below.
-            keep = cm & in_range0 & (offs != raw0) & (marg > 0.0)
+            if ASCEND:
+                # The NPU native kernel propagates NaN hinge margins instead of
+                # dropping them with a signed comparison.
+                pos = (marg > 0.0) | (marg != marg)
+            else:
+                pos = marg > 0.0
+            keep = cm & in_range0 & (offs != raw0) & pos
             if ACC64:
                 tot += tl.sum(tl.where(keep, marg, 0.0), axis=0)
             else:
@@ -242,15 +248,21 @@ def _row_loss_kernel(
                     else:
                         marg = (1.0 - xj)[:, None] + xd[None, :]
                     keep = jm[:, None] & nt[None, :]
+                    if ASCEND:
+                        # The NPU native kernel propagates NaN hinge margins
+                        # instead of dropping them with a signed comparison.
+                        pos = (marg > 0.0) | (marg != marg)
+                    else:
+                        pos = marg > 0.0
                     if ACC64:
                         tot += tl.sum(
-                            tl.sum(tl.where(keep & (marg > 0.0), marg, 0.0), axis=1),
+                            tl.sum(tl.where(keep & pos, marg, 0.0), axis=1),
                             axis=0,
                         )
                     else:
                         tot += tl.sum(
                             tl.sum(
-                                tl.where(keep & (marg > 0.0), marg.to(tl.float32), 0.0),
+                                tl.where(keep & pos, marg.to(tl.float32), 0.0),
                                 axis=1,
                             ),
                             axis=0,
