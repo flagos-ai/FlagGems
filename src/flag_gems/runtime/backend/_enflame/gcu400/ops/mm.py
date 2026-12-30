@@ -369,7 +369,7 @@ def _mm_config_prune(configs, named_args, **kwargs):
         "K_BLOCKS": _mm_heur_k_blocks,
     }
 )
-@triton.jit(do_not_specialize=["M", "N", "K"])
+@triton.jit
 def mm_gemm_kernel(
     A,
     B,

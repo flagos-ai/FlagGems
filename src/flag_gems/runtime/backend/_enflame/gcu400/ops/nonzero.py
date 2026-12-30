@@ -73,6 +73,7 @@ def nonzero_complex_flag_count_kernel(
 def nonzero_block_offset_kernel(
     counts,
     offsets,
+    total,
     n_blocks,
     BLOCK: tl.constexpr,
 ):
@@ -82,6 +83,9 @@ def nonzero_block_offset_kernel(
     p = tl.cumsum(c, axis=0)
     # Exclusive prefix sum (output start offset of each block)
     tl.store(offsets + offs, p - c, mask=mask)
+    # Grid is (1,): this program already holds every block count, so store
+    # the total here instead of reducing on host with an ATen tensor add.
+    tl.store(total, tl.sum(c))
 
 
 @libentry()
@@ -382,10 +386,13 @@ def nonzero(inp, *, as_tuple=False):
             )
         if n_blocks > 1:
             offset_block = max(MIN_BLOCK, triton.next_power_of_2(n_blocks))
+            total = torch.empty(1, dtype=torch.int32, device=inp.device)
             nonzero_block_offset_kernel[(1,)](
-                counts, offsets, n_blocks, offset_block, num_warps=1
+                counts, offsets, total, n_blocks, offset_block, num_warps=1
             )
-        num_nonzeros = int((offsets[n_blocks - 1] + counts[n_blocks - 1]).item())
+            num_nonzeros = int(total[0].item())
+        else:
+            num_nonzeros = int(counts[0].item())
 
         out = torch.empty_strided(
             (num_nonzeros, inp_ndim),
