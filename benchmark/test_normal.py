@@ -81,6 +81,20 @@ def test_normal_inplace():
     bench.run()
 
 
+@pytest.mark.normal_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_normal_():
+    bench = base.GenericBenchmark(
+        input_fn=normal_inplace_input_fn,
+        op_name="normal_",
+        torch_op=torch.Tensor.normal_,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
 def normal_float_tensor_input_fn(shape, cur_dtype, device):
     mean = 3.0
     scale = torch.full(shape, fill_value=10.0, dtype=cur_dtype, device=device)
