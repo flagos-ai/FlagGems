@@ -21,7 +21,6 @@ import triton
 
 from flag_gems.ops.rsqrt import rsqrt as _generic_rsqrt
 from flag_gems.ops.rsqrt import rsqrt_ as _generic_rsqrt_
-from flag_gems.ops.rsqrt import rsqrt_backward as _generic_rsqrt_backward
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.triton_lang_helper import tl_extra_shim
 
@@ -34,6 +33,12 @@ def rsqrt_fp64(x):
     return tl_extra_shim.rsqrt(x)
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _rsqrt_grad_fp64(grad, result):
+    return -0.5 * grad * result * result * result
+
+
 class _HygonRsqrtAutogradFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -44,7 +49,7 @@ class _HygonRsqrtAutogradFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         (result,) = ctx.saved_tensors
-        return _generic_rsqrt_backward(grad_output, result)
+        return _rsqrt_grad_fp64(grad_output, result)
 
 
 def rsqrt(A):

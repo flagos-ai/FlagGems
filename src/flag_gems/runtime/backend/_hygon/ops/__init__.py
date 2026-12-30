@@ -195,6 +195,7 @@ from .addmv_ import addmv_
 from .addr import addr
 from .any import any, any_dim, any_dims
 from .arccosh_ import arccosh_
+from .argmax import argmax
 from .argsort import argsort
 from .as_strided_scatter import as_strided_scatter
 from .attention import (  # noqa: F401
@@ -352,7 +353,7 @@ from .reflection_pad1d_backward import reflection_pad1d_backward
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .renorm import renorm
 from .renorm_ import renorm_ as renorm_
-from .repeat import repeat
+from .repeat import repeat, repeat_backward
 from .repeat_interleave import (
     repeat_interleave_self_int,
     repeat_interleave_self_tensor,
@@ -378,9 +379,10 @@ from .searchsorted import (
     searchsorted_scalar,
     searchsorted_scalar_out,
 )
-from .silu import silu, silu_, silu_backward
+from .silu import silu, silu_, silu_backward, silu_backward_out
 from .sin import sin, sin_
 from .softplus_backward import softplus_backward as softplus_backward
+from .softplus_backward import softplus_backward_out
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
 from .special_bessel_j0 import special_bessel_j0
@@ -415,11 +417,13 @@ from .special_shifted_chebyshev_polynomial_v import (
 )
 from .split_with_sizes_copy import split_with_sizes_copy
 from .sqrt import sqrt, sqrt_
+from .swiglu import swiglu
 from .thnn_fused_gru_cell_backward import (
     _thnn_fused_gru_cell_backward,
     _thnn_fused_gru_cell_backward_out,
 )
 from .tile import tile
+from .topk import topk  # noqa: F401
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide as true_divide
@@ -592,6 +596,7 @@ __all__ = [
     "any_dim",
     "any_dims",
     "arccosh_",
+    "argmax",
     "argsort",
     "as_strided_scatter",
     "avg_pool1d",
@@ -755,6 +760,7 @@ __all__ = [
     "renorm",
     "renorm_",
     "repeat",
+    "repeat_backward",
     "repeat_interleave_self_int",
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
@@ -785,9 +791,11 @@ __all__ = [
     "silu",
     "silu_",
     "silu_backward",
+    "silu_backward_out",
     "sin",
     "sin_",
     "softplus_backward",
+    "softplus_backward_out",
     "softshrink_backward",
     "sort",
     "sort_stable",
@@ -812,7 +820,9 @@ __all__ = [
     "split_with_sizes_copy",
     "sqrt",
     "sqrt_",
+    "swiglu",
     "tile",
+    "topk",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",

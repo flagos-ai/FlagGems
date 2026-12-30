@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 
+from flag_gems.ops.sqrt import _sqrt
 from flag_gems.ops.sqrt import sqrt as _generic_sqrt
 from flag_gems.ops.sqrt import sqrt_ as _generic_sqrt_
 from flag_gems.utils import pointwise_dynamic
@@ -35,7 +36,7 @@ def sqrt(A):
     logger.debug("GEMS_HYGON SQRT")
     if A.dtype != torch.float64:
         return _generic_sqrt(A)
-    return sqrt_fp64(A)
+    return _sqrt(A, sqrt_fp64)
 
 
 def sqrt_(A):

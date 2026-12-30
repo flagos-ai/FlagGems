@@ -19,7 +19,6 @@ import torch
 import triton
 
 from flag_gems.ops.log import log as _generic_log
-from flag_gems.ops.log import log_backward as _generic_log_backward
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.triton_lang_helper import tl_extra_shim
 
@@ -32,6 +31,13 @@ def log_fp64(x):
     return tl_extra_shim.log(x)
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _log_grad_fp64(grad, x):
+    # The generic div_rn intrinsic only accepts float32 on Hygon.
+    return grad / x
+
+
 class _HygonLogFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -41,7 +47,7 @@ class _HygonLogFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         (x,) = ctx.saved_tensors
-        return _generic_log_backward(grad_output, x)
+        return _log_grad_fp64(grad_output, x)
 
 
 def log(A):

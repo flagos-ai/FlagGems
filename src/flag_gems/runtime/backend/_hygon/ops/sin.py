@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 
+from flag_gems.ops.sin import pointwise_autograd
 from flag_gems.ops.sin import sin as _generic_sin
 from flag_gems.ops.sin import sin_ as _generic_sin_
 from flag_gems.utils import pointwise_dynamic
@@ -35,7 +36,7 @@ def sin(A):
     logger.debug("GEMS_HYGON SIN")
     if A.dtype != torch.float64:
         return _generic_sin(A)
-    return sin_fp64(A)
+    return pointwise_autograd(A, sin_fp64)
 
 
 def sin_(A):

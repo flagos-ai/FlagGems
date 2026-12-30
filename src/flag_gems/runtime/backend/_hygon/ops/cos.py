@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 
+from flag_gems.ops.cos import CosFunction
 from flag_gems.ops.cos import cos as _generic_cos
 from flag_gems.ops.cos import cos_ as _generic_cos_
 from flag_gems.utils import pointwise_dynamic
@@ -31,11 +32,23 @@ def cos_fp64(x):
     return tl_extra_shim.cos(x)
 
 
+class _HygonCosFunction(CosFunction):
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        return cos_fp64(A)
+
+
 def cos(A):
     logger.debug("GEMS_HYGON COS")
     if A.dtype != torch.float64:
         return _generic_cos(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _HygonCosFunction.apply(A)
     return cos_fp64(A)
+
+
+cos.attaches_autograd = True
 
 
 def cos_(A):
