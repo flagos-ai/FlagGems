@@ -61,10 +61,7 @@ from .expand_copy import expand_copy
 from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
 from .feature_dropout import feature_dropout
 from .fft_ifftshift import fft_ifftshift
-from .flash_attention_backward import (
-    flash_attention_backward,
-    scaled_dot_product_cudnn_attention_backward,
-)
+from .flash_attention_backward import flash_attention_backward
 from .float_power_scalar_tensor import (
     float_power_scalar_tensor,
     float_power_scalar_tensor_out,
@@ -327,7 +324,6 @@ __all__ = [
     "row_stack",
     "row_stack_out",
     "scaled_dot_product_attention",
-    "scaled_dot_product_cudnn_attention_backward",
     "scatter_add_",
     "smm",
     "softplus_backward",

@@ -2534,7 +2534,7 @@ def scaled_dot_product_cudnn_attention_backward(
         attn_bias=attn_bias,
         bias_requires_grad=bias_requires_grad,
         compensate_dv=device.vendor_name
-        in ("mthreads", "metax", "hygon", "ascend", "thead"),
+        in ("mthreads", "metax", "hygon", "ascend", "thead", "iluvatar"),
         # Only the Iluvatar cuDNN entry aligns causal masks bottom-right for
         # q_len != kv_len; PyTorch's SDPA-style cuDNN entries use top-left.
         causal_diag=(
