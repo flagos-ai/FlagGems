@@ -76,6 +76,10 @@ case $BACKEND in
     source /opt/dtk-26.04/env.sh
     echo "PATH=$PATH"
     ;;
+  hygon-dtk2610)
+    source /opt/dtk-26.10/env.sh
+    echo "PATH=$PATH"
+    ;;
   iluvatar|iluvatar-corex450)
     export COREX_ROOT=/usr/local/corex
     export PATH=$COREX_ROOT/bin:$PATH

@@ -1,3 +1,4 @@
+import json
 from typing import Generator
 
 import pytest
@@ -149,6 +150,41 @@ class CudnnConvolutionReluOutBenchmark(base.GenericBenchmark):
     def get_input_iter(self, dtype) -> Generator:
         for case in self.shapes:
             yield from cudnn_convolution_relu_out_input_fn(case, dtype, self.device)
+
+    def record_shapes(self, *args, **kwargs):
+        # The external baseline stores this legacy benchmark's
+        # (input, out_channels, kernel, padding) case key instead of the full
+        # call signature, so the default lookup never matches it. Expose the
+        # collector's semantic key (see consts.lookup_base_record_ex) next to
+        # the regular argument shapes.
+        detail = super().record_shapes(*args, **kwargs)
+        inp, weight = args[0], args[1]
+        padding = args[4]
+        if isinstance(padding, (list, tuple)):
+            padding = padding[0]
+        case = (tuple(inp.shape), int(weight.shape[0]), int(weight.shape[-1]), padding)
+        try:
+            case_index = self.shapes.index(case)
+        except ValueError:
+            return detail
+        key = json.dumps(
+            {
+                "case": case_index,
+                "shape": [list(inp.shape), case[1], case[2], case[3]],
+                "variant": 0,
+            },
+            separators=(",", ":"),
+        )
+        if isinstance(detail, (list, tuple)):
+            detail = (
+                {"args": detail[0], "kwargs": detail[1]}
+                if len(detail) == 2
+                else {"args": detail[0]}
+            )
+        elif not isinstance(detail, dict):
+            detail = {"shape": detail}
+        detail["baseline_key"] = key
+        return detail
 
 
 def cudnn_convolution_relu_input_fn(case, dtype, device):

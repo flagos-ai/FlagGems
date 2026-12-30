@@ -42,6 +42,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.comparison import check_comparison_write, comparison_backward
+
 logger = logging.getLogger(__name__)
 
 # 1024 elements per program: the comparison is memory bound, so one 4-warp
@@ -131,9 +133,15 @@ def _ge_contig_kernel(
         else:
             b = tl.load(other_ptr + idx, mask=idx < numel, other=0).to(CT)
     if EVEN:
-        tl.store(self_ptr + idx, (a >= b).to(OT))
+        # tl.where keeps the 0/1 result in float32 so a bfloat16 receiver does
+        # not fold it into an int1 -> bfloat16 cast (invalid llvm.uitofp on MACA).
+        tl.store(self_ptr + idx, tl.where(a >= b, 1.0, 0.0).to(OT))
     else:
-        tl.store(self_ptr + idx, (a >= b).to(OT), mask=idx < numel)
+        tl.store(
+            self_ptr + idx,
+            tl.where(a >= b, 1.0, 0.0).to(OT),
+            mask=idx < numel,
+        )
 
 
 @triton.jit(do_not_specialize=["other_scalar"])
@@ -174,18 +182,11 @@ def _ge_nd_kernel(
         b = tl.full([BLOCK], other_scalar, CT)
     else:
         b = tl.load(other_ptr + off_o, mask=mask, other=0).to(CT)
-    tl.store(self_ptr + off_s, (a >= b).to(OT), mask=mask)
-
-
-def _operand_broadcasts_to(receiver, operand):
-    b = operand.shape
-    if len(b) > receiver.dim():
-        return False
-    for i in range(1, len(b) + 1):
-        db = b[-i]
-        if db != 1 and db != receiver.shape[-i]:
-            return False
-    return True
+    tl.store(
+        self_ptr + off_s,
+        tl.where(a >= b, 1.0, 0.0).to(OT),
+        mask=mask,
+    )
 
 
 def _byte_view(tensor):
@@ -209,16 +210,14 @@ def _plan(self, other):
         other_dtype = other.dtype
         if other_dtype not in _SUPPORTED:
             raise RuntimeError(f"ge_ not implemented for {other_dtype}")
-        if not _operand_broadcasts_to(self, other):
-            raise RuntimeError(
-                "ge_: the operand cannot be broadcast to the receiver's shape"
-            )
         # result_type of identical dtypes is that dtype; skip the C++ call.
         if other_dtype is dtype:
             key = (dtype, self.shape, other.shape, 0, 0, numel)
         else:
             key = (dtype, self.shape, other.shape, other_dtype, 1, numel)
 
+    # A shape alone does not determine the kernel or the offsets in the ND plan.
+    key += (self.device, self.stride(), None if scalar else other.stride())
     plan = _PLANS.get(key)
     if plan is not None:
         return plan
@@ -376,6 +375,11 @@ def _launch(self, other):
     )
 
 
+def ge_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
+    """Return zero gradients for ge_. Omit other_shape for a scalar or frozen operand."""
+    return comparison_backward(grad_output, other_shape, other_dtype, need_self)
+
+
 class _GeInplace(torch.autograd.Function):
     """Autograd bookkeeping for the in-place comparison.
 
@@ -388,15 +392,17 @@ class _GeInplace(torch.autograd.Function):
         if x.numel():
             _launch(x, y)
         ctx.mark_dirty(x)
-        if isinstance(y, torch.Tensor) and ctx.needs_input_grad[1]:
-            ctx.other = y.detach()
+        ctx.other_shape = y.shape if ctx.needs_input_grad[1] else None
+        ctx.other_dtype = y.dtype if ctx.needs_input_grad[1] else None
         return x
 
     @staticmethod
     def backward(ctx, grad_output):
-        return (
-            torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None,
-            torch.zeros_like(ctx.other) if ctx.needs_input_grad[1] else None,
+        return ge_backward_(
+            grad_output,
+            ctx.other_shape,
+            other_dtype=ctx.other_dtype,
+            need_self=ctx.needs_input_grad[0],
         )
 
 
@@ -409,6 +415,7 @@ def ge_tensor_(self, other):
     if not isinstance(other, torch.Tensor):
         raise TypeError("ge_tensor_() received a non-Tensor operand")
 
+    check_comparison_write(self, other)
     if self.requires_grad or other.requires_grad:
         if torch.is_grad_enabled() and self.dtype.is_floating_point:
             return _GeInplace.apply(self, other)
@@ -428,6 +435,7 @@ def ge_scalar_(self, other):
     if isinstance(other, torch.Tensor) or not isinstance(other, (bool, int, float)):
         raise TypeError("ge_scalar_() received a non-scalar operand")
 
+    check_comparison_write(self, other)
     if self.requires_grad:
         if torch.is_grad_enabled() and self.dtype.is_floating_point:
             return _GeInplace.apply(self, other)

@@ -159,6 +159,32 @@ def _fill_zeros(t):
     )
 
 
+_FILL_LAUNCH_CACHE = {}
+
+
+def _zero_fill_i32(ptr, n32, device):
+    """Zero ``n32`` int32 slots at ``ptr`` through a cached packed launch."""
+    block = 16384
+    blocks = (n32 + block - 1) // block
+    key = (block, blocks, device)
+    entry = _FILL_LAUNCH_CACHE.get(key)
+    if entry is None:
+        dummy = torch.empty(1, dtype=torch.int32, device=device)
+        ck = _zero_fill_contig.warmup(
+            dummy, n32, BLOCK=block, grid=(blocks,), num_warps=4
+        )
+        launcher = ck.run
+        n_const = launcher._signature.get("n") == "constexpr"
+        entry = (launcher.launch, ck.function, ck.packed_metadata, n_const)
+        _FILL_LAUNCH_CACHE[key] = entry
+    launch, function, metadata, n_const = entry
+    stream = torch._C._cuda_getCurrentRawStream(device.index or 0)
+    if n_const:
+        launch(blocks, 1, 1, stream, function, metadata, None, None, None, ptr)
+    else:
+        launch(blocks, 1, 1, stream, function, metadata, None, None, None, ptr, n32)
+
+
 def _zero(t):
     """Fill ``t`` with zeros, reinterpreting dtypes Triton cannot store.
 
@@ -213,11 +239,52 @@ def _new_zeros_with_same_feature_meta(self, other, *, self_num_batch_dims=0):
         if n <= self_dim
         else tuple(self.shape) + (0,) * (n - self_dim)
     )
-
     other_shape = tuple(other.shape)
-    other_stride = other.stride()
     offset = other.storage_offset()
+
+    # Fast path for a single batch dim and a 1-D non-trivial contiguous
+    # ``other``: its stride is necessarily 1, so the derived layout is the
+    # plain contiguous layout and no stride bookkeeping is needed.
+    if (
+        n == 1
+        and self_dim >= 1
+        and len(other_shape) == 1
+        and batch[0] > 0
+        and other_shape[0] > 1
+        and offset == 0
+        and other.is_contiguous()
+        and other.untyped_storage().nbytes() == other.numel() * other.element_size()
+    ):
+        shape = (batch[0], other_shape[0])
+        nbytes = shape[0] * other_shape[0] * other.element_size()
+        if (nbytes & 3) == 0:
+            out = other.new_empty(shape)
+            if (out.data_ptr() & 3) == 0:
+                _zero_fill_i32(out.data_ptr(), nbytes >> 2, out.device)
+                return out
+        return _zero(other.new_empty(shape))
+
     snum = _storage_numel(other)
+    # Dense contiguous `other` at offset 0 with full storage: the derived
+    # layout is torch's contiguous layout, so skip the stride bookkeeping.
+    if (
+        offset == 0
+        and snum == other.numel()
+        and other.is_contiguous()
+        and 0 not in batch
+        and 0 not in other_shape
+        and other.stride() == _empty_strides(other_shape)
+    ):
+        shape = batch + other_shape
+        nbytes = math.prod(shape) * other.element_size()
+        if nbytes and (nbytes & 3) == 0:
+            out = other.new_empty(shape)
+            if (out.data_ptr() & 3) == 0:
+                _zero_fill_i32(out.data_ptr(), nbytes >> 2, out.device)
+                return out
+        return _zero(other.new_empty(shape))
+
+    other_stride = other.stride()
     src_strides = [0] * len(batch)
     base = snum
     for i in range(len(batch) - 1, -1, -1):

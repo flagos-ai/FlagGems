@@ -25,6 +25,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.device_info import get_sm_count
 
+from .._layout import _eligible
+
 logger = logging.getLogger(__name__)
 
 
@@ -421,6 +423,13 @@ def mul_scalar_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="broadcast_2d",
     policy="flagtune",
+    # mul_ runs this kernel in-place (out_ptr aliases a_ptr). Autotuning
+    # benchmarks each candidate repeatedly on that same buffer, so without
+    # restoring it every trial compounds the multiply and the input overflows
+    # to inf (or underflows to 0) before the real launch. Restoring out_ptr
+    # between trials keeps the input pristine; it is harmless for out-of-place
+    # callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.heuristics(
     {
@@ -519,6 +528,22 @@ def mul(A, B, *, out=None):
     logger.debug("GEMS_NVIDIA_HOPPER MUL")
     if (
         out is None
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.ndim == B.ndim == 3
+        and B.size(1) == 1
+        and A.size(0) >= 1024
+    ):
+        fn = (
+            try_train_head_mul
+            if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad)
+            else try_head_mul
+        )
+        result = fn(A, B)
+        if result is not None:
+            return result
+    if (
+        out is None
         and torch.is_grad_enabled()
         and isinstance(A, torch.Tensor)
         and isinstance(B, torch.Tensor)
@@ -526,3 +551,131 @@ def mul(A, B, *, out=None):
     ):
         return _HopperMulFunction.apply(A, B)
     return _mul(A, B, out=out, launchers=_REAL_LAUNCHERS)
+
+
+@triton.jit
+def _head_mul(X, Y, Z, H: tl.constexpr, D: tl.constexpr):
+    i = tl.program_id(0)
+    col = tl.arange(0, D)
+    idx = i * H * D + tl.arange(0, H)[:, None] * D + col[None, :]
+    tl.store(Z + idx, tl.load(X + idx) * tl.load(Y + i * D + col)[None, :])
+
+
+@triton.jit
+def _plane_mul(X, Y, Z, M, D: tl.constexpr):
+    # [tokens,heads,d] viewed over a contiguous [heads,tokens,d] buffer.
+    token = tl.program_id(0) * 8 + tl.arange(0, 8)
+    offset = token[:, None] * D + tl.arange(0, D)[None, :]
+    mask = token[:, None] < M
+    idx = tl.program_id(1) * M * D + offset
+    x = tl.load(X + idx, mask, 0.0)
+    y = tl.load(Y + offset, mask, 0.0)
+    tl.store(Z + idx, x * y, mask)
+
+
+def try_head_mul(x, y):
+    if not (
+        _eligible(x, y)
+        and x.ndim == 3
+        and y.ndim == 3
+        and x.dtype == y.dtype == torch.float32
+        and y.is_contiguous()
+        and x.numel() < 2**31
+        and not (torch.is_grad_enabled() and (x.requires_grad or y.requires_grad))
+    ):
+        return None
+    m, h, d = x.shape
+    if not (
+        m >= 1024 and h in (8, 16, 32) and d in (32, 64, 128) and y.shape == (m, 1, d)
+    ):
+        return None
+    if x.is_contiguous():
+        z = torch.empty_like(x)
+        _head_mul[(m,)](x, y, z, h, d, num_warps=4 if h * d <= 1024 else 8)
+    elif triton.__version__ == "3.6.0" and d == 64 and x.stride() == (d, m * d, 1):
+        z = torch.empty_like(x)
+        _plane_mul[((m + 7) // 8, h)](x, y, z, m, d, num_warps=2)
+    else:
+        return None
+    return z
+
+
+@triton.jit
+def _heads_grad(X, W, G, DX, DW, H: tl.constexpr, D: tl.constexpr, XS, XH, GS, GH, GD):
+    i = tl.program_id(0)
+    h = tl.arange(0, H)[:, None]
+    d = tl.arange(0, D)
+    g = tl.load(G + i.to(tl.int64) * GS + h * GH + d[None, :] * GD)
+    if DX is not None:
+        w = tl.load(W + i * D + d)
+        tl.store(DX + i * XS + h * XH + d[None, :], g * w[None, :])
+    if DW is not None:
+        x = tl.load(X + i * XS + h * XH + d[None, :])
+        tl.store(DW + i * D + d, tl.sum(g * x, 0))
+
+
+class _Heads(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        m, h, d = x.shape
+        z = torch.empty_like(x)
+        if x.is_contiguous():
+            _head_mul[(m,)](x, w, z, h, d, num_warps=4)
+        else:
+            _plane_mul[((m + 7) // 8, h)](x, w, z, m, d, num_warps=2)
+        return z
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, g):
+        x, w = ctx.saved_tensors
+        m, h, d = x.shape
+        g = g.resolve_neg()
+        dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
+        dw = torch.empty_like(w) if ctx.needs_input_grad[1] else None
+
+        def launch():
+            _heads_grad[(m,)](
+                x,
+                w,
+                g,
+                dx,
+                dw,
+                h,
+                d,
+                x.stride(0),
+                x.stride(1),
+                *g.stride(),
+                num_warps=4,
+            )
+
+        if torch_device_fn.current_device() == x.device.index:
+            launch()
+        else:
+            with torch_device_fn.device(x.device):
+                launch()
+        return dx, dw
+
+
+def try_train_head_mul(x, w):
+    """First-order FP32 broadcast. Return None outside the measured layout."""
+    if (
+        not _eligible(x, w, training=True)
+        or x.ndim != 3
+        or x.dtype != torch.float32
+        or w.dtype != x.dtype
+        or triton.__version__ != "3.6.0"
+    ):
+        return None
+    m, h, d = x.shape
+    if not (
+        m >= 1024
+        and (h, d) == (16, 64)
+        and x.numel() < 2**31
+        and w.shape == (m, 1, d)
+        and w.is_contiguous()
+        and (x.is_contiguous() or x.stride() == (64, m * 64, 1))
+    ):
+        return None
+    return _Heads.apply(x, w)
