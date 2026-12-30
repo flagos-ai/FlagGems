@@ -112,6 +112,9 @@ def fused_add_rms_norm_kernel(
     r = tl.load(residual_ptr + cols_i64 * r_stride_c, mask, other=0.0).to(cdtype)
 
     x += r
+    # A block with more threads than columns holds this row in several copies, and every
+    # copy stores the residual. No copy may store before all copies have read it.
+    tl.debug_barrier()
     # write back to residual
     tl.store(residual_ptr + cols_i64 * r_stride_c, x, mask=mask)
 

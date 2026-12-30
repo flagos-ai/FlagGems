@@ -1274,6 +1274,11 @@ def test_scatter_registered_logical_sign(kind, inplace, neg_x, neg_src):
 @pytest.mark.parametrize("add", [False, True])
 @pytest.mark.parametrize("lazy", [False, True])
 def test_scatter_registered_gradient_sign(add, lazy):
+    if flag_gems.vendor_name == "enflame" and lazy:
+        pytest.skip(
+            "enflame device aten gather/scatter autograd formula does not "
+            "resolve a lazy negative-view grad"
+        )
     index = torch.tensor([[1, 3], [2, 0], [0, 3]], dtype=torch.int64)
     inp = torch.arange(1, 13, dtype=torch.float32).view(3, 4) / 16
     src = torch.arange(13, 19, dtype=torch.float32).view(3, 2) / 16
