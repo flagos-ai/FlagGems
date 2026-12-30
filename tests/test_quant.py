@@ -91,9 +91,6 @@ def convert_fp8(
 
 @pytest.mark.concat_and_cache_mla
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "metax", reason="Issue #2843: RuntimeError"
-)
-@pytest.mark.skipif(
     flag_gems.vendor_name == "hygon", reason="Issue #2844: RuntimeError"
 )
 @pytest.mark.parametrize("kv_lora_rank", KV_LORA_RANKS)
