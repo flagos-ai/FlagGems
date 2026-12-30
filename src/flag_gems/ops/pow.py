@@ -98,6 +98,21 @@ _ASCEND_FLAT_CONFIG = (
 )
 
 
+_NVIDIA = tl.constexpr(device.vendor_name == "nvidia")
+
+
+@triton.jit
+def _tensor_base_gradient_power(a, em1, dtype: tl.constexpr):
+    power = libdevice.pow(a, em1)
+    if _NVIDIA and dtype == tl.float16:
+        # A one-ULP change in the fp32 power near a half midpoint can
+        # propagate through both half multiplications in the base gradient.
+        # CUDA's fast power is only defined here for positive finite bases.
+        positive = (a > 0.0) & (a < float("inf")) & (tl.abs(em1) < float("inf"))
+        power = tl.where(positive, libdevice.fast_powf(a, em1), power)
+    return power.to(dtype)
+
+
 @pointwise_dynamic(
     promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG"), (0, 1, 2, 3, "BOOL_TO_LONG")],
     # Keep the broadcast pow derivatives on flat tiles: the 910B ND lowering
@@ -114,7 +129,7 @@ def tensor_tensor_gradient(x, exponent, result, g):
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a, e = (x.to(compute), exponent.to(compute))
     em1 = (e - 1).to(dtype).to(compute)
-    power = libdevice.pow(a, em1).to(dtype).to(compute)
+    power = _tensor_base_gradient_power(a, em1, dtype).to(compute)
     scale = (e * power).to(dtype).to(compute)
     dx = tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
     logx = libdevice.log(a).to(dtype).to(compute)
@@ -133,7 +148,7 @@ def tensor_tensor_base_gradient(x, exponent, g):
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a, e = x.to(compute), exponent.to(compute)
     em1 = (e - 1).to(dtype).to(compute)
-    power = libdevice.pow(a, em1).to(dtype).to(compute)
+    power = _tensor_base_gradient_power(a, em1, dtype).to(compute)
     scale = (e * power).to(dtype).to(compute)
     return tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
 
@@ -268,7 +283,7 @@ def _dense_pow_tensor_gradients(
     result = tl.load(R + i, live, other=1).to(tl.float32)
     grad = tl.load(G + i, live, other=0).to(tl.float32)
     em1 = (exponent - 1).to(dtype).to(tl.float32)
-    power = libdevice.pow(a, em1).to(dtype).to(tl.float32)
+    power = _tensor_base_gradient_power(a, em1, dtype).to(tl.float32)
     scale = (exponent * power).to(dtype).to(tl.float32)
     dx = tl.where(exponent == 0, 0, grad * scale).to(dtype)
     logx = libdevice.log(a).to(dtype).to(tl.float32)
