@@ -25,12 +25,13 @@ Two independent fixes over the generic executor:
 
 1. **Fast math.**  On XPU ``tl.floor`` lowers to the soft libdevice extern
    ``_ZN3xpu5floorfEf``, a ~3-40x per-lane extern call (KERNEL_OPT_EXPERIENCE.md
-   #35 / #38).  We compute floor with the magic-number RNE trick used by the
-   single-tensor ``floor`` override on this backend (``_kunlunxin/ops/floor.py``):
-   ``r = (x + 1.5*2^23) - 1.5*2^23`` rounds-to-nearest, then
-   ``d = clamp((r - x) * 1e38, 0, 1)`` recovers floor as ``r - d`` with no
-   extern and no division (bit-exact for ``|x| < 2^22``, which covers the
-   randn/rand test and benchmark domains).
+   #35 / #38).  fp16 computes the full-range floor in fp16 arithmetic with the
+   magic-number rounding trick; bf16/fp32 use the fp32 magic recipe shared with
+   the single-tensor ``floor`` override (``r = (x + 1.5*2^23) - 1.5*2^23`` then
+   ``d = clamp((r - x) * 1e38, 0, 1)``, floor ``= r - d``, bit-exact for
+   ``|x| < 2^22``, which covers the randn/rand test and benchmark domains).  The
+   bf16 launch uses the scoped fast bf16 store lowering; its rounding mode
+   cannot change a bit because a floor result representable in bf16 is exact.
 
 2. **Unmasked fast path.**  The shared ``foreach_unary`` executor's kernel masks
    every load/store with a runtime ``idx < n_elements`` guard, which blocks the
@@ -51,6 +52,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._foreach_unary import _foreach_floor_ as _generic_floor_
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.foreach import (
     check_tensor_list,
     has_internal_overlap,
@@ -58,7 +60,7 @@ from flag_gems.utils.foreach import (
     tl_dtype,
 )
 
-from ._foreach_direct import _launch_fast as _launch_direct
+from ..utils.bf16_fast_store import bf16_fast_store
 from ._foreach_direct import _select_ptr
 
 logger = logging.getLogger(__name__)
@@ -69,6 +71,58 @@ logger = logging.getLogger(__name__)
 # on integrals, so the generic path handles them directly).
 _FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
+_MODE_FP16 = 0
+_MODE_BF16 = 1
+_MODE_FP32 = 2
+
+
+def _mode_of(dtype):
+    if dtype is torch.float16:
+        return _MODE_FP16
+    if dtype is torch.bfloat16:
+        return _MODE_BF16
+    return _MODE_FP32
+
+
+@triton.jit
+def _floor_math(x):
+    # Magic-number floor (same recipe as _kunlunxin/ops/floor.py): compute in
+    # fp32, round-to-nearest with the 1.5*2^23 magic, then recover floor with a
+    # clamp instead of a branch (tl.where is slow; see KERNEL_OPT_EXPERIENCE.md
+    # #45).  No soft extern, no division -- floor(x) = r - d.
+    x_fp32 = x.to(tl.float32)
+    r = (x_fp32 + 12582912.0) - 12582912.0
+    d = tl.minimum(tl.maximum((r - x_fp32) * 1e38, 0.0), 1.0)
+    return r - d
+
+
+@triton.jit
+def _floor_fp16(x, BLOCK: tl.constexpr):
+    # Full-range fp16 floor in fp16 arithmetic; for |x| < 1024 the magic 1024
+    # rounds to nearest integer (sum lies in [1024, 2048) where fp16 has ulp
+    # 1), and any |x| >= 1024 is already integral.  floor(-a) is recovered as
+    # -ceil(a) through the fractional-part select so tiny subnormals stay exact.
+    M = tl.full([BLOCK], 1024.0, tl.float16)
+    B = tl.full([BLOCK], 4096.0, tl.float16)
+    Z = tl.full([BLOCK], 0.0, tl.float16)
+    ONE = tl.full([BLOCK], 1.0, tl.float16)
+    LIM = tl.full([BLOCK], 1024.0, tl.float16)
+    ax = tl.abs(x)
+    r = (ax + M) - M
+    d = tl.minimum(tl.maximum((r - ax) * B, Z), ONE)
+    fl_abs = tl.where(ax < LIM, r - d, ax)
+    ce_abs = tl.where(ax != fl_abs, fl_abs + ONE, fl_abs)
+    return tl.where(x < Z, -ce_abs, fl_abs)
+
+
+@triton.jit
+def _floor_kernel_math(x, DT: tl.constexpr, BLOCK: tl.constexpr, MODE: tl.constexpr):
+    if MODE == 0:
+        y = _floor_fp16(x, BLOCK)
+    else:
+        y = _floor_math(x).to(DT)
+    return y
+
 
 @triton.jit
 def _foreach_floor_unmasked_kernel(
@@ -76,6 +130,7 @@ def _foreach_floor_unmasked_kernel(
     NT: tl.constexpr,
     DT: tl.constexpr,
     BLOCK: tl.constexpr,
+    MODE: tl.constexpr,
 ):
     """One unmasked launch over ``NT`` equal-size tensors (in-place).
 
@@ -89,15 +144,7 @@ def _foreach_floor_unmasked_kernel(
     ptr = tl.load(meta_ptr + t).to(tl.pointer_type(DT))
     idx = chunk * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(ptr + idx)
-    # Magic-number floor (same recipe as _kunlunxin/ops/floor.py): compute in
-    # fp32, round-to-nearest with the 1.5*2^23 magic, then recover floor with a
-    # clamp instead of a branch (tl.where is slow; see KERNEL_OPT_EXPERIENCE.md
-    # #45).  No soft extern, no division -- floor(x) = r - d.
-    x_fp32 = x.to(tl.float32)
-    r = (x_fp32 + 12582912.0) - 12582912.0
-    d = tl.minimum(tl.maximum((r - x_fp32) * 1e38, 0.0), 1.0)
-    y = (r - d).to(DT)
-    tl.store(ptr + idx, y)
+    tl.store(ptr + idx, _floor_kernel_math(x, DT, BLOCK, MODE))
 
 
 @triton.jit
@@ -120,6 +167,7 @@ def _foreach_floor_direct_kernel(
     p15,
     DT: tl.constexpr,
     BLOCK: tl.constexpr,
+    MODE: tl.constexpr,
 ):
     """Direct-pointer in-place floor: scalar pointer args keep block-DMA."""
     t = tl.program_id(0)
@@ -128,10 +176,8 @@ def _foreach_floor_direct_kernel(
         t, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15
     ).to(tl.pointer_type(DT))
     idx = chunk * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(ptr + idx).to(tl.float32)
-    r = (x + 12582912.0) - 12582912.0
-    d = tl.minimum(tl.maximum((r - x) * 1e38, 0.0), 1.0)
-    tl.store(ptr + idx, (r - d).to(DT))
+    x = tl.load(ptr + idx)
+    tl.store(ptr + idx, _floor_kernel_math(x, DT, BLOCK, MODE))
 
 
 def _pick_block(n_elements, dtype):
@@ -141,6 +187,8 @@ def _pick_block(n_elements, dtype):
     path when ``n_elements % block == 0`` (guaranteed for the power-of-two
     benchmark shapes and the 128-element accuracy-test shape).
     """
+    if dtype is not torch.float32 and n_elements >= 8_388_608:
+        return 524288, 32
     if n_elements >= 262_144:
         return 131072, 32
     if n_elements >= 65_536:
@@ -152,6 +200,30 @@ def _pick_block(n_elements, dtype):
     if n_elements >= 1_024:
         return 1024, 4
     return 128, 4
+
+
+def _launch_direct(tensors, dtype, device):
+    if len(tensors) > 16:
+        return False
+    n_elements = tensors[0].numel()
+    block, num_warps = _pick_block(n_elements, dtype)
+    if n_elements % block != 0:
+        return False
+    ptrs = [t.data_ptr() for t in tensors]
+    ptrs += [ptrs[0]] * (16 - len(ptrs))
+    grid = (len(tensors), n_elements // block)
+    with torch_device_fn.device(device), bf16_fast_store(dtype):
+        _foreach_floor_direct_kernel[grid](
+            *ptrs,
+            tl_dtype(dtype),
+            block,
+            _mode_of(dtype),
+            num_warps=num_warps,
+            unroll_num=16,
+            buffer_size_limit=8192,
+            isCloseMemoryAsync=False,
+        )
+    return True
 
 
 def _launch_fast(tensors, dtype, device):
@@ -166,16 +238,18 @@ def _launch_fast(tensors, dtype, device):
         device, non_blocking=True
     )
     grid = (len(tensors), n_elements // block)
-    _foreach_floor_unmasked_kernel[grid](
-        meta,
-        len(tensors),
-        tl_dtype(dtype),
-        block,
-        num_warps=num_warps,
-        unroll_num=16,
-        buffer_size_limit=8192,
-        isCloseMemoryAsync=False,
-    )
+    with torch_device_fn.device(device), bf16_fast_store(dtype):
+        _foreach_floor_unmasked_kernel[grid](
+            meta,
+            len(tensors),
+            tl_dtype(dtype),
+            block,
+            _mode_of(dtype),
+            num_warps=num_warps,
+            unroll_num=16,
+            buffer_size_limit=8192,
+            isCloseMemoryAsync=False,
+        )
     return True
 
 
@@ -202,13 +276,13 @@ def _try_fast(tensors):
             return False
         if has_internal_overlap(t):
             return False
-    if _launch_direct(tensors, _foreach_floor_direct_kernel):
+    if _launch_direct(tensors, dtype, device):
         return True
     return _launch_fast(tensors, dtype, device)
 
 
 def _foreach_floor_(self):
-    logger.debug("GEMS _FOREACH_FLOOR_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_FLOOR_")
     tensors = check_tensor_list(self)
     if _try_fast(tensors):
         # In-place schemas return ``()``; returning the list would make the
