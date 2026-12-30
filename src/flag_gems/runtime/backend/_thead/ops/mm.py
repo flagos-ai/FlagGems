@@ -44,6 +44,7 @@ from .gemm_utils import (
     _LOAD_B_AIU,
     _LOAD_BOTH_AIU,
     _LOAD_REGULAR,
+    _MAX_MASKED_ROW_TILE_RATIO,
     _PPU_DESCRIPTOR_CHUNK_N,
     _PPU_DESCRIPTOR_MAX_N,
     _PPU_SMS,
@@ -67,6 +68,7 @@ from .gemm_utils import (
     _prune_grouped_row_gemv_configs,
     _prune_narrow_n_configs,
     _prune_single_gemv_configs,
+    _prune_small_m_configs,
     _prune_split_k_configs,
     _should_use_multi_row_gemv,
     _should_use_narrow_n_gemv,
@@ -348,7 +350,7 @@ def _ppu_mm_configs():
 
 
 def _ppu_small_m_configs():
-    """Production shortlist for 2 <= M < 32 with a fixed legal M tile."""
+    """Production shortlist for a single fixed physical M tile."""
 
     # Tuple order is BLOCK_N, BLOCK_K, num_warps, num_stages, LOAD_MODE.
     # Keeping the physical M tile fixed at 16 prevents AABS from shrinking a
@@ -1343,7 +1345,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
+        prune_configs_by={"early_config_prune": _prune_small_m_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -2796,17 +2798,23 @@ def _dispatch_ppu_gemm(
         fuse_bias=bias is not None,
         fp32_output=out.dtype == torch.float32,
     )
+    # MAIN has no candidate below its minimum legal masked row extent. Skip
+    # the empty tuner space on both direct dispatch and error fallback.
+    can_use_main = M * _MAX_MASKED_ROW_TILE_RATIO >= _SMALL_M_TILE
+    if route is _PPUMMRoute.MAIN and not can_use_main:
+        return None
     try:
         return _PPU_MM_RUNNERS[route](a, b, out, bias=bias, alpha=alpha, beta=beta)
     except NoLegalConfigError:
         # Odd K can rule out every split, while a single masked GEMM still works.
         if route is _PPUMMRoute.MAIN:
             return None
-        fallback = (
-            _run_ppu_narrow_n_mm
-            if route is _PPUMMRoute.SPLIT_K and N <= 64 and M > _SMALL_M_TILE
-            else _run_ppu_mm
-        )
+        if route is _PPUMMRoute.SPLIT_K and N <= 64 and M > _SMALL_M_TILE:
+            fallback = _run_ppu_narrow_n_mm
+        elif can_use_main:
+            fallback = _run_ppu_mm
+        else:
+            return None
         try:
             return fallback(a, b, out, bias=bias, alpha=alpha, beta=beta)
         except NoLegalConfigError:

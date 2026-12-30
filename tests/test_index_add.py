@@ -40,6 +40,13 @@ CONTIGUOUS_SUFFIX_CASES = [
     ((1024, 64), 0),
 ]
 
+# These large contiguous cases satisfy the CUDA gather fast-path threshold and
+# use a unique index so the inverse-index Triton kernel is exercised directly.
+UNIQUE_GATHER_CASES = [
+    ((2, 8, 2048, 16), 2),
+    ((2, 8, 2048, 32), 2),
+]
+
 
 def _make_repeated_index(index_len):
     index_range = max(index_len // 2, 1)
@@ -86,6 +93,29 @@ def test_index_add_contiguous_suffix(shape, dim, dtype):
     res_out = flag_gems.index_add(inp, dim, index, src, alpha=alpha)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.index_add
+@pytest.mark.index_add_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("shape, dim", UNIQUE_GATHER_CASES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_index_add_unique_contiguous_gather(inplace, shape, dim, dtype):
+    inp = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
+    index = torch.arange(inp.size(dim), device=flag_gems.device)
+    src = torch.ones(shape, dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp)
+    ref_src = utils.to_reference(src)
+    ref_index = utils.to_reference(index)
+    if inplace:
+        ref_inp.index_add_(dim, ref_index, ref_src)
+        flag_gems.index_add_(inp, dim, index, src)
+        utils.gems_assert_equal(inp, ref_inp)
+    else:
+        ref_out = torch.index_add(ref_inp, dim, ref_index, ref_src)
+        res_out = flag_gems.index_add(inp, dim, index, src)
+        utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.index_add_
