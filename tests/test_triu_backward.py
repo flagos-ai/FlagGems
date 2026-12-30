@@ -109,6 +109,28 @@ def test_triu_backward_high_rank_noncontiguous(diagonal):
 
 
 @pytest.mark.triu_backward
+@pytest.mark.parametrize("diagonal", [-2, 0, 3])
+def test_triu_backward_high_rank_no_singleton_leading_dims(diagonal):
+    """Rank 10 fallback must also work without size-1 leading dimensions."""
+    shape = (2, 2, 2, 2, 2, 2, 2, 3, 5, 7)
+    host_base = torch.randn(math.prod(shape), dtype=torch.float32)
+    host_grad = host_base.view(shape).transpose(-1, -2)
+    grad = host_base.to(flag_gems.device).as_strided(
+        host_grad.shape, host_grad.stride()
+    )
+    assert grad.dim() == 10
+    assert not grad.is_contiguous()
+    assert all(size > 1 for size in shape[:-2])
+
+    expected = torch.triu(host_grad.clone(), diagonal)
+    res_grad = flag_gems.triu_backward(grad, None, diagonal)
+    assert res_grad.shape == grad.shape
+    assert res_grad.is_contiguous()
+    res_flat = res_grad.as_strided((grad.numel(),), (1,)).cpu()
+    utils.gems_assert_equal(res_flat, expected.reshape(-1))
+
+
+@pytest.mark.triu_backward
 def test_triu_backward_high_rank_fallback_actually_runs():
     """Instrument the kernel to prove the deep-rank branch took the fallback.
 

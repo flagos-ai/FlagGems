@@ -32,6 +32,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.kernel_utils import copy_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -291,12 +292,9 @@ def triu_backward(
     # already a fresh dense allocation, so only the read side needs fixing up
     # and the result stays correct for any rank.
     if len(shape) - 2 > _MAX_LEADING_DIMS:
-        # Squeeze size-1 leading dimensions before the contiguous copy when
-        # possible: torch_npu's native copy rejects tensors above 8 dims.
-        squeezed = g.squeeze()
-        dense = (
-            squeezed.contiguous().view(shape) if squeezed.dim() <= 8 else g.contiguous()
-        )
+        # Native torch_npu copy rejects tensors above 8 dims; materialize the
+        # dense gradient with a rank-agnostic Triton strided copy instead.
+        dense = copy_tensor(g)
         _launch_rows(dense, out, M, N, diag, R, n_elem, n_sm)
         return out
 
