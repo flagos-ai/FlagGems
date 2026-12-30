@@ -184,12 +184,38 @@ class CutlassScaledMMPerfKit:
                 return (ceil(K / 128), ceil(N / 128))
 
 
+def _torch_scaled_mm(c, a, b, scale_a, scale_b, bias=None):
+    def group_broadcast(t, shape):
+        t = t.view(-1, 1) if t.ndim == 1 else t
+        for i, s in enumerate(shape):
+            if t.shape[i] != s and t.shape[i] != 1:
+                t = (
+                    t.unsqueeze(i + 1)
+                    .expand(*t.shape[: i + 1], s // t.shape[i], *t.shape[i + 1 :])
+                    .flatten(i, i + 1)
+                )
+        return t
+
+    sa = scale_a.view(-1, 1) if scale_a.ndim <= 1 else scale_a
+    sb = scale_b.view(1, -1) if scale_b.ndim <= 1 else scale_b
+    lhs = group_broadcast(sa, a.shape) * a.to(torch.float32)
+    rhs = group_broadcast(sb, b.shape) * b.to(torch.float32)
+    out = torch.mm(lhs, rhs).to(c.dtype)
+    if bias is not None:
+        out = out + bias
+    c.copy_(out)
+    return c
+
+
 class CutlassScaledMMBenchmark(base.Benchmark):
     def __init__(self):
         extended_dtypes = ["scalar_only", "vector_only", "scalar_and_vector", "block"]
-        super().__init__(
-            "cutlass_scaled_mm", torch.ops._C.cutlass_scaled_mm, extended_dtypes
+        ref_op = (
+            torch.ops._C.cutlass_scaled_mm
+            if VLLM_AVAILABLE and hasattr(torch.ops._C, "cutlass_scaled_mm")
+            else _torch_scaled_mm
         )
+        super().__init__("cutlass_scaled_mm", ref_op, extended_dtypes)
         self.set_gems(flag_gems.cutlass_scaled_mm)
         self.kit = CutlassScaledMMPerfKit
         self.kit.init_perf_params()
@@ -200,9 +226,14 @@ class CutlassScaledMMBenchmark(base.Benchmark):
     def get_input_iter(self, dtype):
         params = getattr(self.kit, f"{dtype}_params")
 
+        sm_cap = (
+            torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+        )
         for p in params:
             M, N, K = p["M"], p["N"], p["K"]
             in_dtype = p["in_dtype"]
+            if in_dtype == torch.float8_e4m3fn and sm_cap < (8, 9):
+                continue
             out_dtype = p["out_dtype"]
             a_scale_category = p["a_scale_category"]
             b_scale_category = p["b_scale_category"]
@@ -244,8 +275,8 @@ class CutlassScaledMMBenchmark(base.Benchmark):
 
 
 @pytest.mark.skipif(
-    not (VLLM_AVAILABLE and CUDA_AVAILABLE),
-    reason="requires vLLM and NVIDIA Hopper architecture",
+    not CUDA_AVAILABLE,
+    reason="requires CUDA",
 )
 @pytest.mark.cutlass_scaled_mm
 def test_cutlass_scaled_mm_benchmark():
