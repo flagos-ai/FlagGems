@@ -22,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils.kernel_utils import copy_tensor
 from flag_gems.utils.vendor_utils import vendor_value
 
 
@@ -127,6 +128,14 @@ def ormqr_backward(a, tau, other, grad, left, transpose):
     def strides(x):
         s = tuple(x.stride())
         return s if left else (*s[:-2], s[-1], s[-2])
+
+    if not left:
+        # Right application swaps the two logical strides; Ascend's lowering
+        # miscomputes the reflector VJP when both swapped strides are even.
+        if not other.is_contiguous():
+            other = copy_tensor(other)
+        if not grad.is_contiguous():
+            grad = copy_tensor(grad)
 
     dt = torch.empty(tau.shape, dtype=tau.dtype, device=tau.device)
     da = zero_gradient(a)
