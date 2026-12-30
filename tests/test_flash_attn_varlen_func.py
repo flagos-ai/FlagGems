@@ -162,7 +162,6 @@ def ref_paged_attn(
 
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.flash_attn_varlen_opt_func
-@pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")
 @pytest.mark.parametrize("seq_lens", [[(1, 1328), (5, 18), (129, 463)]])
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
@@ -353,7 +352,6 @@ def test_flash_attn_varlen_func(
 
 
 @pytest.mark.flash_attn_varlen_func
-@pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")
 @pytest.mark.parametrize("dtype", NONCONTIG_DTYPES)
 @pytest.mark.parametrize("optimize_init", NONCONTIG_OPTIMIZE_INIT)
@@ -440,7 +438,6 @@ def test_flash_attn_varlen_func_noncontiguous_kv_cache(
         torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=1e-2, msg=msg)
 
 
-@pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not working")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.parametrize("seq_lens", [[(1, 1328), (1, 18), (1, 463)]])

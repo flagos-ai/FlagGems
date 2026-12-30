@@ -27,8 +27,6 @@ from flag_gems.config import use_c_extension
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import broadcasted_stride
 
-from .flash_api import mha_varlan_fwd
-
 logger = logging.getLogger(__name__)
 
 
@@ -2112,6 +2110,118 @@ def _fa_qk_m_kernel(
 
 
 @triton.jit
+def _fa_qk_raw_kernel(
+    Q,
+    K,
+    QK,
+    sm_scale,
+    stride_qb,
+    stride_qs,
+    stride_qh,
+    stride_qd,
+    stride_kb,
+    stride_ks,
+    stride_kh,
+    stride_kd,
+    Q_CTX,
+    KV_CTX,
+    K_PAD,
+    q_head_num,
+    GROUP_HEAD: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PADDED_D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Raw scaled logits pass used when softcapping is enabled.
+
+    Only ``qk = (Q @ K^T) * scale`` is stored (valid ``n < KV_CTX`` cells).
+    Softcapping and masking are applied in a separate elementwise pass
+    because the XPU backend miscompiles the ``exp``-based tanh chain when it
+    is fused into the ``tl.dot`` tile; see ``_fa_softcap_mask_kernel``.
+    """
+    start_m = tl.program_id(0)
+    off_hz = tl.program_id(1)
+    batch_id = off_hz // q_head_num
+    head_id = off_hz % q_head_num
+    kv_head_id = head_id // GROUP_HEAD
+    q_base = Q + batch_id * stride_qb + head_id * stride_qh
+    k_base = K + batch_id * stride_kb + kv_head_id * stride_kh
+    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, PADDED_D)
+    q_mask = offs_m < Q_CTX
+    q_ptrs = q_base + offs_m[:, None] * stride_qs + offs_d[None, :] * stride_qd
+    query = tl.load(q_ptrs, mask=q_mask[:, None], other=0.0)
+    qk_base = QK + off_hz * Q_CTX * K_PAD
+    for start_n in range(0, KV_CTX, BLOCK_N):
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        kv_mask = offs_n < KV_CTX
+        k_ptrs = k_base + offs_n[:, None] * stride_ks + offs_d[None, :] * stride_kd
+        key = tl.load(k_ptrs, mask=kv_mask[:, None], other=0.0)
+        qk = tl.dot(query, tl.trans(key)).to(tl.float32) * sm_scale
+        qk_ptrs = qk_base + offs_m[:, None] * K_PAD + offs_n[None, :]
+        tl.store(qk_ptrs, qk, mask=q_mask[:, None] & (offs_n[None, :] < KV_CTX))
+
+
+@triton.jit
+def _fa_softcap_mask_max_kernel(
+    QK,
+    CMASK,
+    PART,
+    KV_CTX,
+    K_PAD,
+    NCH,
+    USE_CMASK: tl.constexpr,
+    CAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Softcap + mask + per-chunk row-max pass over the QK buffer.
+
+    ``qk' = CAP * tanh(qk / CAP) - cmask`` for valid cells (``col < KV_CTX``
+    and not the -1e30 padding sentinel); invalid cells keep the sentinel.
+    ``tanh`` is evaluated as ``sign(z) * (1 - exp(-2|z|)) / (1 + exp(-2|z|))``
+    (``tl.math.tanh`` is unavailable and the ``exp2`` chain is miscompiled).
+    Each program handles one (row, chunk) pair and stores the chunk's row-max
+    into ``PART``; a separate reduction kernel combines the chunks (an
+    in-kernel loop over chunks is miscompiled by the XPU backend).
+    """
+    pid = tl.program_id(0)
+    row = pid // NCH
+    cid = pid % NCH
+    offs = cid * BLOCK + tl.arange(0, BLOCK)
+    mk = offs < K_PAD
+    ptr = row * K_PAD + offs
+    qk = tl.load(QK + ptr, mask=mk, other=-1e30)
+    qk = tl.where(mk, qk, -1e30)
+    valid = mk & (offs < KV_CTX) & (qk > -1e29)
+    z = qk / CAP
+    e = tl.exp(-2.0 * tl.abs(z))
+    t = (1.0 - e) / (1.0 + e)
+    t = tl.where(z < 0.0, -t, t)
+    sc = t * CAP
+    if USE_CMASK:
+        cm = tl.load(CMASK + ptr, mask=mk, other=0.0)
+        cm = tl.where(mk, cm, 0.0)
+        sc = sc - cm
+    out = tl.where(valid, sc, qk)
+    tl.store(QK + ptr, out, mask=mk)
+    tl.store(PART + row * NCH + cid, tl.max(out, 0))
+
+
+@triton.jit
+def _fa_partmax_reduce_kernel(PART, M, NCH, NCH_POW2: tl.constexpr):
+    """Reduce the per-chunk row maxima into the final row max."""
+    row = tl.program_id(0)
+    offs = tl.arange(0, NCH_POW2)
+    mk = offs < NCH
+    v = tl.load(PART + row * NCH + offs, mask=mk, other=-1e30)
+    v = tl.where(mk, v, -1e30)
+    mx = tl.max(v, 0)
+    mx = tl.where(mx > -1e29, mx, 0.0)
+    tl.store(M + row, mx)
+
+
+@triton.jit
 def _fa_lout_kernel(
     QK,
     V,
@@ -2247,17 +2357,7 @@ def flash_attention_forward(
         raise NotImplementedError(
             "Kunlunxin flash_attention_forward does not support debug mask"
         )
-    if softcap > 0.0:
-        # exp2-tanh softcap chain is miscompiled by the XPU backend in every
-        # placement (see the two-pass notes above).
-        raise NotImplementedError(
-            "Kunlunxin flash_attention_forward does not support softcap"
-        )
-    if alibi_slopes is not None:
-        # 0-d loaded scalar x 2D alibi is miscompiled by the XPU backend.
-        raise NotImplementedError(
-            "Kunlunxin flash_attention_forward does not support alibi_slopes"
-        )
+    has_alibi = alibi_slopes is not None
 
     HEAD_DIM_Q, HEAD_DIM_K = query.shape[-1], key.shape[-1]
     HEAD_DIM_V = value.shape[-1]
@@ -2314,8 +2414,39 @@ def flash_attention_forward(
     # sentinel must stay far below any real logit so that kernel A can tell a
     # fully masked row from a row of merely very negative logits.
     cmask = None
-    use_cmask = is_causal or has_window or v_padded
-    if is_causal or has_window:
+    use_cmask = is_causal or has_window or v_padded or has_alibi
+    if has_alibi:
+        # Materialize the alibi bias on the host and fold it into the dense
+        # cmask kernel A subtracts: qk' = qk - (mask - alibi_bias).  Building
+        # the bias on the device inside the kernel (0-d slope x 2D distance)
+        # is miscompiled by the XPU backend.
+        rows = torch.arange(q_len, device=device)[:, None]
+        cols = torch.arange(k_pad, device=device)[None, :]
+        off = k_len - q_len
+        valid = cols < k_len
+        if is_causal:
+            valid = valid & (cols <= (rows + off))
+        if wl >= 0:
+            valid = valid & (cols >= (rows + off - wl))
+        if wr >= 0:
+            valid = valid & (cols <= (rows + off + wr))
+        slopes = alibi_slopes.to(torch.float32)
+        if slopes.dim() == 1:
+            slopes = slopes.unsqueeze(0).expand(batch, -1)
+        if is_causal:
+            # FlashAttention's causal alibi is row-independent:
+            # bias = slope * (col - k_len + 1); cm = -bias.
+            dist = (k_len - 1 - cols).to(torch.float32)
+            cm_vals = slopes[:, :, None, None] * dist[None, None, :, :]
+        else:
+            # bias = -slope * |row + k_len - q_len - col|; cm = -bias.
+            dist = (rows + off - cols).abs().to(torch.float32)
+            cm_vals = slopes[:, :, None, None] * dist[None, None, :, :]
+        cm_vals = torch.where(
+            valid[None, None, :, :], cm_vals, torch.full_like(cm_vals, 1e30)
+        )
+        cmask = cm_vals.reshape(batch * q_head_num, q_len, k_pad).contiguous()
+    elif is_causal or has_window:
         cmask2d = torch.full((q_len, k_pad), 1e30, dtype=torch.float32, device=device)
         rows = torch.arange(q_len, device=device)[:, None]
         cols = torch.arange(k_pad, device=device)[None, :]
@@ -2381,30 +2512,79 @@ def flash_attention_forward(
         BLOCK_N=BLOCK_N,
     )
     with torch_device_fn.device(device):
-        _fa_qk_m_kernel[grid](
-            q_in,
-            k_in,
-            qk_buf,
-            m_buf,
-            cmask if use_cmask else qk_buf,
-            softmax_scale,
-            q_in.stride(0),
-            q_in.stride(1),
-            q_in.stride(2),
-            q_in.stride(3),
-            k_in.stride(0),
-            k_in.stride(1),
-            k_in.stride(2),
-            k_in.stride(3),
-            q_len,
-            k_len,
-            k_pad,
-            q_head_num,
-            USE_CMASK=use_cmask,
-            num_warps=8,
-            num_stages=1,
-            **common,
-        )
+        if softcap > 0.0:
+            _fa_qk_raw_kernel[grid](
+                q_in,
+                k_in,
+                qk_buf,
+                softmax_scale,
+                q_in.stride(0),
+                q_in.stride(1),
+                q_in.stride(2),
+                q_in.stride(3),
+                k_in.stride(0),
+                k_in.stride(1),
+                k_in.stride(2),
+                k_in.stride(3),
+                q_len,
+                k_len,
+                k_pad,
+                q_head_num,
+                num_warps=8,
+                num_stages=1,
+                **common,
+            )
+            total_rows = batch * q_head_num * q_len
+            n_chunks = triton.cdiv(k_pad, 256)
+            part_buf = torch.empty(
+                (total_rows, n_chunks), dtype=torch.float32, device=device
+            )
+            _fa_softcap_mask_max_kernel[(total_rows * n_chunks,)](
+                qk_buf,
+                cmask if use_cmask else qk_buf,
+                part_buf,
+                k_len,
+                k_pad,
+                n_chunks,
+                USE_CMASK=use_cmask,
+                CAP=float(softcap),
+                BLOCK=256,
+                num_warps=4,
+                num_stages=1,
+            )
+            _fa_partmax_reduce_kernel[(total_rows,)](
+                part_buf,
+                m_buf,
+                n_chunks,
+                NCH_POW2=triton.next_power_of_2(n_chunks),
+                num_warps=4,
+                num_stages=1,
+            )
+        else:
+            _fa_qk_m_kernel[grid](
+                q_in,
+                k_in,
+                qk_buf,
+                m_buf,
+                cmask if use_cmask else qk_buf,
+                softmax_scale,
+                q_in.stride(0),
+                q_in.stride(1),
+                q_in.stride(2),
+                q_in.stride(3),
+                k_in.stride(0),
+                k_in.stride(1),
+                k_in.stride(2),
+                k_in.stride(3),
+                q_len,
+                k_len,
+                k_pad,
+                q_head_num,
+                USE_CMASK=use_cmask,
+                num_warps=8,
+                num_stages=1,
+                **common,
+            )
         d_off = 0
         while d_off < padded_d:
             _fa_lout_kernel[grid](
@@ -2578,50 +2758,153 @@ def flash_attn_varlen_func(
         assert (
             block_table is None or seqused_k is not None
         ), "seqused_k must be provided if block_table is provided"
-        if softmax_scale is None:
-            softmax_scale = q.shape[-1] ** (-0.5)
-        # custom op does not support non-tuple input
-        if window_size is None:
-            real_window_size = (-1, -1)
-        else:
-            assert len(window_size) == 2
-            real_window_size = (window_size[0], window_size[1])
-        q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-        dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
+        if dropout_p != 0.0:
+            raise NotImplementedError(
+                "Kunlunxin flash_attn_varlen_func does not support dropout"
+            )
+        if return_attn_probs:
+            raise NotImplementedError(
+                "Kunlunxin flash_attn_varlen_func does not support return_attn_probs"
+            )
         if fa_version != 2:
             raise RuntimeError("Only FA2 is implemented.")
         if num_splits > 0:
             raise RuntimeError("num_splits > 0 is not implemented in GEMS.")
-        max_seqlen_q = (
-            max_seqlen_q.item() if hasattr(max_seqlen_q, "item") else max_seqlen_q
-        )
-        max_seqlen_k = (
-            max_seqlen_k.item() if hasattr(max_seqlen_k, "item") else max_seqlen_k
-        )
-        out, q, k, v, softmax_lse, *_ = mha_varlan_fwd(
-            q,
-            k,
-            v,
-            out,
-            cu_seqlens_q,
-            # cu_seqlens_k not used since we use seqused_k, but flash_api.cpp
-            # still wants it so we pass all zeros
-            dummy_cu_seqlens_k if cu_seqlens_k is None else cu_seqlens_k,
-            seqused_k,
-            None,
-            block_table,
-            alibi_slopes,
-            max_seqlen_q,
-            max_seqlen_k,
-            dropout_p,
-            softmax_scale,
-            False,
-            causal,
-            real_window_size[0],
-            real_window_size[1],
-            softcap,
-            return_softmax_lse and dropout_p > 0,
-            None,
-        )
+        if softmax_scale is None:
+            softmax_scale = q.shape[-1] ** (-0.5)
+        if window_size is None:
+            wl, wr = -1, -1
+        else:
+            assert len(window_size) == 2
+            wl, wr = int(window_size[0]), int(window_size[1])
+
+        # The generic varlen flash kernel cannot be lowered by the XPU
+        # compiler, so walk the sequences on the host and run the backend's
+        # two-pass forward (see ``flash_attention_forward``) on each one,
+        # gathering paged KV blocks first. Padded KV is handled inside
+        # ``flash_attention_forward``; sequence counts are small for varlen
+        # prefill.
+        cu_q = cu_seqlens_q.to(torch.int64).cpu()
+        batch = cu_q.numel() - 1
+        cu_k = cu_seqlens_k.to(torch.int64).cpu() if cu_seqlens_k is not None else None
+        seqused = seqused_k.to(torch.int64).cpu() if seqused_k is not None else None
+        slopes = None
+        if alibi_slopes is not None:
+            slopes = alibi_slopes.to(torch.float32)
+            if slopes.dim() == 1:
+                slopes = slopes.unsqueeze(0).expand(batch, -1)
+        if out is None:
+            out = torch.empty_like(q)
+        softmax_lse = None
+        if return_softmax_lse:
+            softmax_lse = torch.zeros(
+                (q.shape[1], q.shape[0]), dtype=torch.float32, device=q.device
+            )
+
+        for i in range(batch):
+            qs, qe = int(cu_q[i]), int(cu_q[i + 1])
+            q_len = qe - qs
+            if seqused is not None:
+                kv_len = int(seqused[i])
+            else:
+                kv_len = int(cu_k[i + 1] - cu_k[i])
+            if q_len == 0:
+                continue
+            if kv_len == 0:
+                out[qs:qe].zero_()
+                continue
+            if block_table is not None:
+                block_size = k.shape[1]
+                n_blk = (kv_len + block_size - 1) // block_size
+                blk_ids = block_table[i, :n_blk].to(torch.int64)
+                k_seq = k.index_select(0, blk_ids).reshape(
+                    n_blk * block_size, k.shape[2], k.shape[3]
+                )[:kv_len]
+                v_seq = v.index_select(0, blk_ids).reshape(
+                    n_blk * block_size, v.shape[2], v.shape[3]
+                )[:kv_len]
+            elif cu_k is not None:
+                ks = int(cu_k[i])
+                k_seq = k[ks : ks + kv_len]
+                v_seq = v[ks : ks + kv_len]
+            elif k.dim() == 4:
+                k_seq = k[i, :kv_len]
+                v_seq = v[i, :kv_len]
+            else:
+                k_seq = k[:kv_len]
+                v_seq = v[:kv_len]
+            q_i = q[qs:qe].unsqueeze(0)
+            k_i = k_seq.unsqueeze(0)
+            v_i = v_seq.unsqueeze(0)
+            a_i = slopes[i : i + 1] if slopes is not None else None
+            o_i, lse_i, *_ = flash_attention_forward(
+                q_i,
+                k_i,
+                v_i,
+                None,
+                None,
+                q_len,
+                kv_len,
+                0.0,
+                causal,
+                False,
+                scale=softmax_scale,
+                softcap=softcap,
+                window_size_left=wl,
+                window_size_right=wr,
+                alibi_slopes=a_i,
+            )
+            out[qs:qe].copy_(o_i[0])
+            if softmax_lse is not None:
+                softmax_lse[:, qs:qe] = lse_i[0]
 
     return (out, softmax_lse) if return_softmax_lse else out
+
+
+def flash_attn_varlen_opt_func(
+    q,
+    k,
+    v,
+    max_seqlen_q,
+    cu_seqlens_q,
+    max_seqlen_k,
+    cu_seqlens_k=None,
+    seqused_k=None,
+    q_v=None,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    window_size=None,
+    softcap=0.0,
+    alibi_slopes=None,
+    deterministic=False,
+    return_attn_probs=False,
+    block_table=None,
+    return_softmax_lse=False,
+    out=None,
+    lse=None,
+    **kwargs,
+):
+    return flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        max_seqlen_q,
+        cu_seqlens_q,
+        max_seqlen_k,
+        cu_seqlens_k,
+        seqused_k,
+        q_v,
+        dropout_p,
+        softmax_scale,
+        causal,
+        window_size,
+        softcap,
+        alibi_slopes,
+        deterministic,
+        return_attn_probs,
+        block_table,
+        return_softmax_lse,
+        out,
+        **kwargs,
+    )

@@ -660,7 +660,6 @@ def attention_ref(
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not supported")
-@pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2814: Not supported")
 @pytest.mark.skipif(vendor_name == "tsingmicro", reason="Issue #4083: Not working")
 @pytest.mark.flash_attention_forward
 @pytest.mark.parametrize(
@@ -734,10 +733,67 @@ def test_flash_attention_forward_gqa_alibi_softcap(
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
+@pytest.mark.flash_attention_forward
+@pytest.mark.parametrize(
+    "batch,num_head,num_head_k,q_seq_len,kv_seq_len", [(2, 8, 2, 256, 256)]
+)
+@pytest.mark.parametrize("head_size", [128])
+@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize("soft_cap", [10.0, 50.0])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_flash_attention_forward_softcap(
+    batch,
+    num_head,
+    num_head_k,
+    q_seq_len,
+    kv_seq_len,
+    head_size,
+    is_causal,
+    soft_cap,
+    dtype,
+):
+    """Softcapping (Gemma2 attention logit cap) must match the dense reference."""
+    device = torch_device_fn.current_device()
+    q, k, v = make_input(
+        batch, num_head, num_head_k, q_seq_len, kv_seq_len, head_size, dtype, device
+    )
+    ref_q = utils.to_reference(q, False)
+    ref_k = utils.to_reference(k, False)
+    ref_v = utils.to_reference(v, False)
+    scale = float(1.0 / np.sqrt(head_size))
+
+    torch_out, _ = attention_ref(
+        ref_q,
+        ref_k,
+        ref_v,
+        scale,
+        None,
+        None,
+        None,
+        0.0,
+        None,
+        causal=is_causal,
+        window_size=(-1, -1),
+        softcap=soft_cap,
+    )
+
+    gems_out, _, _, _, _ = gems_flash_fwd(
+        q,
+        k,
+        v,
+        scale,
+        is_causal,
+        softcap=soft_cap,
+        disable_splitkv=True,
+    )
+
+    utils.gems_assert_close(gems_out, torch_out, dtype)
+
+
+@pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
 @pytest.mark.skipif(vendor_name == "metax", reason="Issue #2811: Not working")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not working")
-@pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2814: Not working")
 @pytest.mark.skipif(vendor_name == "tsingmicro", reason="Issue #4083: Not working")
 @pytest.mark.flash_attention_forward
 @pytest.mark.parametrize(
