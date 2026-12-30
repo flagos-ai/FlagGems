@@ -99,6 +99,8 @@ _ASCEND_FLAT_CONFIG = (
 
 
 _NVIDIA = tl.constexpr(device.vendor_name == "nvidia")
+# Triton scans both constexpr branches when it builds its dependency cache.
+_positive_pow = getattr(libdevice, "fast_powf", libdevice.pow)
 
 
 @triton.jit
@@ -109,7 +111,7 @@ def _tensor_base_gradient_power(a, em1, dtype: tl.constexpr):
         # propagate through both half multiplications in the base gradient.
         # CUDA's fast power is only defined here for positive finite bases.
         positive = (a > 0.0) & (a < float("inf")) & (tl.abs(em1) < float("inf"))
-        power = tl.where(positive, libdevice.fast_powf(a, em1), power)
+        power = tl.where(positive, _positive_pow(a, em1), power)
     return power.to(dtype)
 
 
