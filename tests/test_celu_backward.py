@@ -380,3 +380,17 @@ def test_celu_inplace_saved_result_layout(dtype, alpha, packed):
     actual = torch.autograd.grad(output, leaf, grad)[0]
     expected = torch.autograd.grad(expected_output, ref, grad.to(ref.device))[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype)
+
+
+@pytest.mark.celu_backward
+@pytest.mark.celu_backward_
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX saved result")
+def test_klx_celu_negative_alpha():
+    x = torch.tensor([-0.5, 0.5], device=flag_gems.device, requires_grad=True)
+    ref = x.detach().cpu().requires_grad_()
+    torch.nn.functional.celu(ref, alpha=-1.0).sum().backward()
+    flag_gems.celu(x, -1.0).sum().backward()
+    utils.gems_assert_close(x.grad, ref.grad, torch.float32)
+    y = flag_gems.celu_(x.clone(), -1.0)
+    with pytest.raises(RuntimeError, match="negative alpha"):
+        y.sum().backward()

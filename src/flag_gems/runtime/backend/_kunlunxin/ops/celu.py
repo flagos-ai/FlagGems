@@ -96,7 +96,7 @@ def _celu_backward_flat_kernel(
     BLOCK: tl.constexpr,
     NEED_MASK: tl.constexpr,
 ):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     if NEED_MASK:
         mask = offs < n
         g = tl.load(g_ptr + offs, mask=mask, other=0.0)
@@ -243,12 +243,17 @@ class CeluAutograd(torch.autograd.Function):
         result = _celu_forward(x, alpha, out=x if inplace else None)
         ctx.save_for_backward(result if inplace else x)
         ctx.inplace = inplace
+        ctx.negative_alpha = alpha < 0
         if inplace:
             ctx.mark_dirty(x)
         return result
 
     @staticmethod
     def backward(ctx, grad):
+        if ctx.inplace and ctx.negative_alpha:
+            raise RuntimeError(
+                "In-place celu backward is not supported for negative alpha"
+            )
         if torch.is_grad_enabled():
             return CeluAutograd._backward_once(ctx, grad)
         # Reading saved_tensors each time preserves version checks and unpack
