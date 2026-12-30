@@ -73,6 +73,27 @@ def test_index_select():
     bench.run()
 
 
+class IndexSelectHostBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(64, 8), (2048, 8), (8192, 8)]
+
+    def get_input_iter(self, dtype):
+        for n, width in self.shapes:
+            x = torch.arange(n * width, device=self.device).reshape(n, width).to(dtype)
+            index = torch.arange(n, device=self.device, dtype=torch.int64)
+            yield x, 0, index
+
+
+@pytest.mark.index_select
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX metadata shapes")
+def test_metax_index_select_native_benchmark():
+    bench = IndexSelectHostBenchmark(
+        op_name="index_select", torch_op=torch.index_select, dtypes=[torch.float32]
+    )
+    bench.set_gems(flag_gems.index_select)
+    bench.run()
+
+
 class AscendIndexSelectBenchmark(base.Benchmark):
     def get_input_iter(self, dtype):
         x = torch.randn((1048576, 64), dtype=dtype, device=self.device)

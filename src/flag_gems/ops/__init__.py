@@ -596,13 +596,11 @@ from flag_gems.ops.add import add, add_, add_backward
 from flag_gems.ops.addbmm import addbmm, addbmm_, addbmm_backward
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_backward, addcdiv_out
 from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
-from flag_gems.ops.addmm import (
-    addmm,
-    addmm_backward,
-    addmm_dtype,
-    addmm_dtype_out,
-    addmm_out,
-)
+from flag_gems.ops.addmm import addmm
+from flag_gems.ops.addmm import addmm as addmm_vector_bias
+from flag_gems.ops.addmm import addmm_backward, addmm_dtype, addmm_dtype_out
+from flag_gems.ops.addmm import addmm_out
+from flag_gems.ops.addmm import addmm_out as addmm_out_vector_bias
 from flag_gems.ops.addmm_ import addmm_
 from flag_gems.ops.addmv import addmv, addmv_backward, addmv_out
 from flag_gems.ops.addmv_ import addmv_
@@ -1055,6 +1053,9 @@ from flag_gems.ops.fused_dropout_backward import FusedDropoutFunction  # noqa: F
 from flag_gems.ops.fused_dropout_backward import fused_dropout_backward
 from flag_gems.ops.fused_moving_avg_obs_fake_quant import (
     fused_moving_avg_obs_fake_quant,
+)
+from flag_gems.ops.fused_moving_avg_obs_fq_helper_backward import (
+    fused_moving_avg_obs_fq_helper_backward,
 )
 from flag_gems.ops.fw_primal_copy import _fw_primal_copy, _fw_primal_copy_out
 from flag_gems.ops.gather import gather, gather_backward
@@ -2529,6 +2530,8 @@ __all__ = [
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
+    "addmm_out_vector_bias",
+    "addmm_vector_bias",
     "addmv",
     "addmv_",
     "addmv_backward",
@@ -2999,6 +3002,7 @@ __all__ = [
     "fused_adamw__tensor_lr",
     "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
+    "fused_moving_avg_obs_fq_helper_backward",
     "fused_sgd_",
     "FusedDropoutFunction",
     "gather",

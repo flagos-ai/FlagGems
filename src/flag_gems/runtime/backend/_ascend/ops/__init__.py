@@ -610,6 +610,7 @@ from .silu_backward import silu_backward
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
 from .smm import smm
+from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_out
 from .smooth_l1_loss_backward import smooth_l1_loss_backward
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
@@ -1345,7 +1346,9 @@ __all__ = [
     "slice_backward",
     "slice_scatter",
     "smm",
+    "smooth_l1_loss",
     "smooth_l1_loss_backward",
+    "smooth_l1_loss_out",
     "soft_margin_loss_backward",
     "softmax",
     "softmax_backward",
