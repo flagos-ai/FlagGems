@@ -25,7 +25,12 @@ import flag_gems
 
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
-from .gemm_utils import GEMM_DTYPES, accuracy_dtype_cases, accuracy_shapes
+from .gemm_utils import (
+    GEMM_DTYPES,
+    accuracy_dtype_cases,
+    accuracy_shapes,
+    check_gemm_replay,
+)
 
 MNK_SHAPES = accuracy_shapes("mm", QUICK_MODE)
 
@@ -73,6 +78,44 @@ def test_mm(M, N, K, dtype, b_column_major):
     res_out = flag_gems.mm(mat1, mat2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.mm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon graph replay")
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+@pytest.mark.parametrize(
+    "m,n,k,layout",
+    [
+        (32, 2048, 512, "NN"),
+        (48, 1472, 2560, "NN"),
+        (192, 1536, 896, "NN"),
+        (160, 2176, 768, "NN"),
+        (37, 105, 1027, "NN"),
+        (65, 247, 2045, "NT"),
+        (40, 6, 8192, "NT"),
+        (103, 103, 517, "gram"),
+        (128, 768, 512, "unaligned"),
+        (93, 128, 160, "strided_out"),
+    ],
+)
+def test_hygon_mm_out_replay(m, n, k, layout, dtype):
+    def rand(*shape):
+        return torch.randn(shape, device=flag_gems.device, dtype=dtype)
+
+    if layout == "gram":
+        a = rand(k, m).t()
+        b = a.t()
+    else:
+        a = rand(m * k + 1)[1:].view(m, k) if layout == "unaligned" else rand(m, k)
+        b = rand(n, k).t() if layout == "NT" else rand(k, n)
+    out = rand(n, m).t() if layout == "strided_out" else rand(m, n)
+
+    def run():
+        assert flag_gems.mm_out(a, b, out=out) is out
+        return out
+
+    check_gemm_replay(run, a, b, torch.mm)
 
 
 @pytest.mark.mm
