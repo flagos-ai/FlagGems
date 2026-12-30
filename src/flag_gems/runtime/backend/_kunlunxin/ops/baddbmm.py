@@ -744,6 +744,54 @@ def _baddbmm_bias_grad(grad, beta, bias):
     return out
 
 
+def baddbmm_backward(
+    grad_output,
+    bias,
+    A,
+    B,
+    beta=1.0,
+    alpha=1.0,
+    needs_input_grad=(True, True, True),
+):
+    logger.debug("GEMS_KUNLUNXIN BADDBMM_BACKWARD")
+    need_bias, need_a, need_b = needs_input_grad
+    n = B.shape[2]
+    m = A.shape[1]
+    bias_bn = 0
+    bias_bk = 0
+    if need_bias and bias.numel() == n and bias.dtype == grad_output.dtype:
+        if grad_output.is_contiguous() and A.shape[0] > 0 and m > 0:
+            if m % 64 == 0 and n % 64 == 0:
+                bias_bn, bias_bk = 64, 64
+            elif m % 16 == 0 and n % 8 == 0:
+                bias_bn, bias_bk = 8, 16
+    fused_bias = bias_bn != 0
+    grad_a, grad_b, grad_c = _baddbmm_matrix_grad(
+        A,
+        B,
+        grad_output,
+        alpha,
+        beta,
+        bool(need_a),
+        bool(need_b),
+        fused_bias,
+        (16, n) if fused_bias else None,
+        bias.dtype if fused_bias else None,
+        bias_bn or 64,
+        bias_bk or 64,
+    )
+    grad_bias = None
+    if fused_bias:
+        grad_bias = grad_c[0]
+        if bias.ndim != 1:
+            grad_bias = grad_bias.view(bias.shape)
+    elif need_bias:
+        grad_bias = _baddbmm_bias_grad(grad_output, beta, bias)
+    grad_a = grad_a if need_a else None
+    grad_b = grad_b if need_b else None
+    return grad_bias, grad_a, grad_b
+
+
 class BaddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, bias, A, B, beta, alpha):
@@ -755,43 +803,16 @@ class BaddbmmFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        logger.debug("GEMS_KUNLUNXIN BADDBMM_BACKWARD")
         A, B, bias = ctx.saved_tensors
-        need_bias, need_a, need_b = ctx.needs_input_grad[0:3]
-        n = B.shape[2]
-        m = A.shape[1]
-        bias_bn = 0
-        bias_bk = 0
-        if need_bias and bias.numel() == n and bias.dtype == grad_output.dtype:
-            if grad_output.is_contiguous() and A.shape[0] > 0 and m > 0:
-                if m % 64 == 0 and n % 64 == 0:
-                    bias_bn, bias_bk = 64, 64
-                elif m % 16 == 0 and n % 8 == 0:
-                    bias_bn, bias_bk = 8, 16
-        fused_bias = bias_bn != 0
-        grad_a, grad_b, grad_c = _baddbmm_matrix_grad(
+        grad_bias, grad_a, grad_b = baddbmm_backward(
+            grad_output,
+            bias,
             A,
             B,
-            grad_output,
-            ctx.alpha,
-            ctx.beta,
-            bool(need_a),
-            bool(need_b),
-            fused_bias,
-            (16, n) if fused_bias else None,
-            bias.dtype if fused_bias else None,
-            bias_bn or 64,
-            bias_bk or 64,
+            beta=ctx.beta,
+            alpha=ctx.alpha,
+            needs_input_grad=ctx.needs_input_grad[0:3],
         )
-        grad_bias = None
-        if fused_bias:
-            grad_bias = grad_c[0]
-            if bias.ndim != 1:
-                grad_bias = grad_bias.view(bias.shape)
-        elif need_bias:
-            grad_bias = _baddbmm_bias_grad(grad_output, ctx.beta, bias)
-        grad_a = grad_a if need_a else None
-        grad_b = grad_b if need_b else None
         return grad_bias, grad_a, grad_b, None, None
 
 
