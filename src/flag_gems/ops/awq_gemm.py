@@ -59,13 +59,16 @@ def _select_config(M: int, N: int, group_size: int, device: str) -> dict:
     derived from `group_size` at launch time)."""
     block_size_k = _pick_block_size_k(group_size)
     if device != "cuda":
+        # Non-NVIDIA backends (e.g. Ascend NPU) have a much smaller on-chip
+        # buffer; a 64x64 tile with pipelining overflows the unified buffer.
+        # Keep the tile and pipeline small so the dequantized tiles fit.
         return {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 32,
             "BLOCK_SIZE_K": block_size_k,
-            "GROUP_SIZE_M": 4,
+            "GROUP_SIZE_M": 1,
             "num_warps": 4,
-            "num_stages": 3,
+            "num_stages": 1,
         }
     # Decode-shaped batches (M <= 16) keep a small M-tile for occupancy.
     if M <= 16:
