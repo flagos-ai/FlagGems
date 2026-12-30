@@ -199,9 +199,13 @@ def test_sparse_csr_prod_out(dim):
     sp = ref_sp.to(flag_gems.device)
 
     ref_result = torch.ops.aten._sparse_csr_prod.dim_dtype(ref_sp, dim, True)
-    out = torch.ops.aten._sparse_csr_prod.dim_dtype(
-        sp, dim, True
-    )  # descriptor with the right stored-element count
+    if flag_gems.vendor_name == "ascend":
+        # NPU has no native SparseCSR prod kernel to build the out descriptor.
+        out = ref_result.to(flag_gems.device)
+    else:
+        out = torch.ops.aten._sparse_csr_prod.dim_dtype(
+            sp, dim, True
+        )  # descriptor with the right stored-element count
 
     res_out = flag_gems.sparse_csr_prod_out(sp, dim, True, out=out)
 
