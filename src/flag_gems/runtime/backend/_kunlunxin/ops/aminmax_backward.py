@@ -444,7 +444,13 @@ def aminmax_backward(
     M = math.prod(batch_shapes)
     N = math.prod(reduce_shapes)
 
-    if inp.is_contiguous() and ndim > 0:
+    # The tiled paths assume unit-stride gradients, including after flattening.
+    if (
+        inp.is_contiguous()
+        and ndim > 0
+        and grad_min.is_contiguous()
+        and grad_max.is_contiguous()
+    ):
         if len(reduce_dims) == ndim:
             # Whole-tensor reduction: one batch row over the flat buffer.
             return _fast_last_axis(

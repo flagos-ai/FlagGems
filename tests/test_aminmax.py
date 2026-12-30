@@ -64,10 +64,12 @@ def _aminmax_input_snapshot(value):
         value.is_conj(),
         value.is_neg(),
     )
-    contents = (
-        _aminmax_raw_cpu(value).contiguous().reshape(-1).view(torch.uint8).clone()
-    )
-    return metadata, contents
+    raw = _aminmax_raw_cpu(value).contiguous().reshape(-1).view(torch.uint8)
+    if value.dtype == torch.float64 and flag_gems.vendor_name == "enflame":
+        # GCU fp64 stores float32 in the first half and leaves the tail as scratch.
+        metadata = metadata[:8] + (value.numel() * 4,) + metadata[9:]
+        raw = raw[: value.numel() * 4]
+    return metadata, raw.clone()
 
 
 def _checked_aminmax(inp):
@@ -161,12 +163,10 @@ def test_accuracy_aminmax_no_dim(shape, dtype):
 # ---------------------------------------------------------------------------
 # aten::_aminmax / aten::_aminmax.out
 #
-# The operator ids stay `_aminmax` / `_aminmax_out`. Pytest refuses to build a
-# marker from an attribute starting with an underscore: `_aminmax` would strip to
-# `aminmax`, which collides with the separate `aminmax` operator, so its marker is
-# `underscore_aminmax`; `_aminmax_out` strips to the non-colliding `aminmax_out`.
-# The earlier approach of registering names on pytest's private MarkGenerator has
-# been dropped.
+# The operator ids stay `_aminmax` / `_aminmax_out`, but pytest refuses to build a
+# marker from an attribute starting with an underscore, so the markers are spelled
+# `underscore_aminmax` / `aminmax_out`. The earlier approach of
+# registering the names on pytest's private MarkGenerator has been dropped.
 # ---------------------------------------------------------------------------
 
 # Shapes for the whole-tensor _aminmax reduction.
@@ -523,7 +523,8 @@ def test_aminmax_ascend_wide_dtype(dtype):
 
 @pytest.mark.aminmax
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 def test_aminmax_ascend_strided_out():
     cpu = torch.arange(17 * 23 * 7, dtype=torch.float64).reshape(17, 23, 7)
@@ -684,10 +685,11 @@ def test_aminmax_ascend_shared_output_version(offset):
     utils.gems_assert_equal(buf, utils.to_reference(ref))
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("resize", [True, False])
 def test_aminmax_ascend_private_output_version(resize):
@@ -703,7 +705,8 @@ def test_aminmax_ascend_private_output_version(resize):
 
 @pytest.mark.aminmax
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("dim", [None, -1, 0, (0, 2)])
 def test_aminmax_ascend_grid_stride(dim):
@@ -793,10 +796,11 @@ def test_aminmax_ascend_same_out(dim, keepdim, resize):
 
 
 @pytest.mark.underscore_aminmax
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="Ascend reduction coverage",
 )
 @pytest.mark.parametrize("position", [0, 50000, -1])
 def test_aminmax_ascend_legacy_double_nan(position):
@@ -1159,3 +1163,30 @@ def test_aminmax_backward_single_kernel(tmp_path):
     backward = [(name, count) for name, count in launches if "aminmax" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.aminmax_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX tiled backward")
+@pytest.mark.parametrize("shape", [(2, 2), (4, 32, 8)])
+@pytest.mark.parametrize("expand", [False, True])
+def test_klx_aminmax_grad_stride(shape, expand):
+    x = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    low, high = torch.aminmax(x, dim=1)
+    src = torch.arange(1, low.numel() + 1, dtype=x.dtype).reshape(low.shape)
+    dev = flag_gems.device
+    grad = (
+        torch.ones((), device=dev).expand(low.shape)
+        if expand
+        else torch.stack((src, torch.full_like(src, 99)), dim=-1).to(dev)[..., 0]
+    )
+    out = flag_gems.aminmax_backward(
+        grad,
+        torch.zeros(low.shape, device=dev),
+        x.to(dev),
+        low.to(dev),
+        high.to(dev),
+        dim=1,
+    )
+    expected = torch.zeros_like(x)
+    expected.select(1, 0).copy_(grad.cpu())
+    utils.gems_assert_equal(out, expected)

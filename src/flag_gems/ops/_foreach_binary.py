@@ -146,6 +146,9 @@ def _apply_pow_special(base, exponent, result):
 
 
 _POW_ZERO_BITS = tl.constexpr(_runtime_device.vendor_name in ("ascend", "nvidia"))
+_MTHREADS_FORWARD_POW_ZERO_BITS = tl.constexpr(
+    _runtime_device.vendor_name == "mthreads"
+)
 
 
 @triton.jit
@@ -200,6 +203,13 @@ def _pow_fn(a, b):
     # path: ATen computes ``bool ** float`` in floating point (``False ** -1``
     # is ``inf``), which the plain power already gives once the operand is
     # promoted.
+    # MUSA forward pow can lose a negative zero even when both input and
+    # output transfers preserve its bits. Reuse the storage-dtype fixup for
+    # supported floating output types; the reverse-pow policy is unchanged.
+    preserve_zero: tl.constexpr = _POW_ZERO_BITS or (
+        _MTHREADS_FORWARD_POW_ZERO_BITS
+        and (a.dtype == tl.float16 or a.dtype == tl.bfloat16 or a.dtype == tl.float32)
+    )
     af = a.to(tl.float32)
     bf = b.to(tl.float32)
     if _FAST_MATH and (a.dtype == tl.float16 or a.dtype == tl.bfloat16):
@@ -259,7 +269,7 @@ def _pow_fn(a, b):
         # ``b == 0`` is pinned to 1 because ``exp2(-inf * 0)`` is NaN while
         # ``pow(0, 0)`` and ``pow(nan, 0)`` are 1.
         r = tl.where(bf == 0.0, 1.0, r)
-        if _POW_ZERO_BITS:
+        if preserve_zero:
             # Reuse the existing parity computation on NVIDIA's fast half
             # path; the magnitude and nonzero sign formula stay unchanged.
             r = _pow_restore_negative_zero(
@@ -282,12 +292,12 @@ def _pow_fn(a, b):
             r = tl.where((af == 1.0) | (bf == 0.0), 1.0, tl.exp2(tl.log2(af) * bf))
             if a.dtype == tl.float64:
                 r = _apply_pow_special(a, b, r)
-            if _POW_ZERO_BITS:
+            if preserve_zero:
                 # Match the slow arm's storage dtype across the dynamic guard.
                 r = r.to(a.dtype)
         else:
             r = _pow_slow(a, b)
-            if _POW_ZERO_BITS:
+            if preserve_zero:
                 r = _pow_preserve_negative_zero(a, b, r)
     else:
         # Keep the existing integral conversion and final truncation;
@@ -768,6 +778,7 @@ def _apply_lerp(self, tensors1, weight, inplace: bool):
             _lerp_tensor_weight_fn,
             inplace=inplace,
             allowed_dtypes=op.allowed,
+            lerp=True,
         )
     else:
         res = foreach_ternary(
@@ -778,6 +789,7 @@ def _apply_lerp(self, tensors1, weight, inplace: bool):
             _lerp_scalar_weight_fn,
             inplace=inplace,
             allowed_dtypes=op.allowed,
+            lerp=True,
         )
     return None if inplace else res
 
@@ -995,7 +1007,7 @@ def _flat_eligible(dst, src):
     )
 
 
-def _launch_group(pairs):
+def _launch_group(pairs, block_for_size=None):
     first_dst, first_src, _ = pairs[0]
     device = first_dst.device
     with torch_device_fn.device(device):
@@ -1004,6 +1016,8 @@ def _launch_group(pairs):
             active = len(chunk)
             capacity = 1 << (active - 1).bit_length()
             block = _BLOCK
+            if block_for_size is not None:
+                block = block_for_size(max(n for _, _, n in chunk))
             args = []
             tiles = 0
             for dst, src, n in chunk:
@@ -1027,7 +1041,7 @@ def _storage_id(tensor):
 _get_storage_id = getattr(torch._C, "_storage_id", _storage_id)
 
 
-def _try_dense_copy(dsts, srcs):
+def _try_dense_copy(dsts, srcs, block_for_size=None):
     if not isinstance(dsts, (list, tuple)) or not isinstance(srcs, (list, tuple)):
         return False
     count = len(dsts)
@@ -1084,7 +1098,7 @@ def _try_dense_copy(dsts, srcs):
         writes.add(dst_storage)
         pairs.append((dst, src, n))
     if pairs:
-        _launch_group(pairs)
+        _launch_group(pairs, block_for_size)
     if empty:
         increment_version(empty)
     return True
