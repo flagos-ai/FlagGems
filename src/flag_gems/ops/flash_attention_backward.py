@@ -192,6 +192,7 @@ def _flash_attn_bwd_dq_fused(
     stride_bn,
     seqlen_q,
     seqlen_k,
+    causal_diag,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -259,7 +260,7 @@ def _flash_attn_bwd_dq_fused(
     if IS_CAUSAL:
         start_n_max = tl.minimum(
             start_n_max,
-            ((start_m + 1) * BLOCK_M - 1 + BLOCK_N) // BLOCK_N,
+            ((start_m + 1) * BLOCK_M - 1 - causal_diag + BLOCK_N) // BLOCK_N,
         )
 
     dq = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
@@ -302,7 +303,7 @@ def _flash_attn_bwd_dq_fused(
         dist = offs_m[:, None] - offs_n_c[None, :]
         mask_s = mask_m[:, None] & mask_n[None, :]
         if IS_CAUSAL:
-            mask_s = mask_s & (dist >= 0)
+            mask_s = mask_s & (dist >= causal_diag)
         if HAS_WINDOW:
             mask_s = mask_s & (dist <= window_size_left) & (dist >= -window_size_right)
         if HAS_ALIBI:
@@ -416,6 +417,7 @@ def _flash_attn_bwd_dkv(
     stride_bn,
     seqlen_q,
     seqlen_k,
+    causal_diag,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -440,7 +442,10 @@ def _flash_attn_bwd_dkv(
     v_base = batch_idx * stride_vb + head_k_idx * stride_vh
 
     if IS_CAUSAL:
-        if start_n * BLOCK_N >= seqlen_q:
+        # Key tile n attends query tiles m with m >= n + causal_diag, so a key
+        # tile can only be skipped once n >= seqlen_q - causal_diag.  With
+        # causal_diag == 0 (upper-left alignment) this reduces to n >= seqlen_q.
+        if start_n * BLOCK_N >= seqlen_q - causal_diag:
             dk_zero = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
             dv_zero = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
 
@@ -495,7 +500,9 @@ def _flash_attn_bwd_dkv(
         )
 
     if IS_CAUSAL:
-        global_m_min = tl.maximum(global_m_min, (start_n * BLOCK_N) // BLOCK_M)
+        global_m_min = tl.maximum(
+            global_m_min, (start_n * BLOCK_N + causal_diag) // BLOCK_M
+        )
 
     valid_tiles_m = global_m_max - global_m_min
     if valid_tiles_m <= 0:
@@ -555,7 +562,7 @@ def _flash_attn_bwd_dkv(
         dist = offs_m_c[:, None] - offs_n[None, :]
         mask_s = mask_m[:, None] & mask_n[None, :]
         if IS_CAUSAL:
-            mask_s = mask_s & (dist >= 0)
+            mask_s = mask_s & (dist >= causal_diag)
         if HAS_WINDOW:
             mask_s = mask_s & (dist <= window_size_left) & (dist >= -window_size_right)
         if HAS_ALIBI:
@@ -1130,11 +1137,18 @@ def flash_attn_backward(
     attn_bias=None,
     bias_requires_grad=False,
     compensate_dv=False,
+    causal_diag=None,
 ):
     if is_dropout and dropout_p > 0.0 and rng_state is None:
         raise ValueError("开启 dropout 时，必须传入 rng_state")
 
     is_varlen = _is_varlen(cu_seq_q, cu_seq_k)
+    # Diagonal shift for causal masking: 0 is upper-left alignment (flash);
+    # seqlen_q - seqlen_k is bottom-right alignment (cuDNN entries). The varlen
+    # kernels stay upper-left per sequence.
+    causal_diag = 0 if causal_diag is None else int(causal_diag)
+    if is_varlen and causal_diag != 0:
+        raise ValueError("causal_diag is not supported on the varlen path")
 
     if is_varlen:
         Total_Q, H_q, Head_Dim = Q.shape
@@ -1364,6 +1378,7 @@ def flash_attn_backward(
                 sb_n,
                 SeqLen_q,
                 SeqLen_k,
+                causal_diag,
                 HEAD_DIM=Head_Dim,
                 IS_CAUSAL=is_causal,
                 IS_DROPOUT=use_dropout,
@@ -1428,6 +1443,7 @@ def flash_attn_backward(
                 sb_n,
                 SeqLen_q,
                 SeqLen_k,
+                causal_diag,
                 HEAD_DIM=Head_Dim,
                 IS_CAUSAL=is_causal,
                 IS_DROPOUT=use_dropout,
@@ -2510,6 +2526,13 @@ def scaled_dot_product_cudnn_attention_backward(
         bias_requires_grad=bias_requires_grad,
         compensate_dv=device.vendor_name
         in ("mthreads", "metax", "hygon", "ascend", "thead"),
+        # Only the Iluvatar cuDNN entry aligns causal masks bottom-right for
+        # q_len != kv_len; PyTorch's SDPA-style cuDNN entries use top-left.
+        causal_diag=(
+            query_bshd.shape[1] - key_bshd.shape[1]
+            if is_causal and device.vendor_name == "iluvatar"
+            else 0
+        ),
     )
 
     dQ = dQ_bshd.permute(0, 2, 1, 3).contiguous()

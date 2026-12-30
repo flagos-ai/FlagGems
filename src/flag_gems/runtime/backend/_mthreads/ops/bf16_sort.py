@@ -26,7 +26,7 @@ _devices = frozenset(
 )
 
 
-def sort_stable(inp, *, stable, dim=-1, descending=False):
+def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     if (
         stable
         and inp.dtype == torch.bfloat16
