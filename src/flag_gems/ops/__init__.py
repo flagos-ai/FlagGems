@@ -109,6 +109,8 @@ from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
 from flag_gems.ops._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
 )
+from flag_gems.ops._fft_c2r import _fft_c2r
+from flag_gems.ops._fft_r2c import _fft_r2c
 from flag_gems.ops._fill_mem_eff_dropout_mask_ import _fill_mem_eff_dropout_mask_
 from flag_gems.ops._flash_attention_forward import _flash_attention_forward
 from flag_gems.ops._foreach_binary import (
@@ -424,6 +426,7 @@ from flag_gems.ops._sobol_engine_initialize_state_ import (
     _sobol_engine_initialize_state_,
 )
 from flag_gems.ops._sobol_engine_scramble_ import _sobol_engine_scramble_
+from flag_gems.ops._softmax import _softmax
 from flag_gems.ops._sparse_addmm import _sparse_addmm, _sparse_addmm_out
 from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
 from flag_gems.ops._sparse_log_softmax import _sparse_log_softmax
@@ -619,6 +622,7 @@ from flag_gems.ops.alpha_dropout_ import alpha_dropout_
 from flag_gems.ops.amax import amax, amax_backward
 from flag_gems.ops.amin import amin, amin_, amin_backward
 from flag_gems.ops.aminmax import aminmax, aminmax_backward
+from flag_gems.ops.aminmax_out import aminmax_out
 from flag_gems.ops.and_scalar import and_scalar
 from flag_gems.ops.and_tensor import and_tensor
 from flag_gems.ops.angle import angle, angle_backward
@@ -904,7 +908,6 @@ from flag_gems.ops.dim import dim
 from flag_gems.ops.dim_arange import _dim_arange as dim_arange
 from flag_gems.ops.dimV import _dimV as dimV
 from flag_gems.ops.dist import dist
-from flag_gems.ops.div import div_mode, div_mode_
 from flag_gems.ops.div import floor_divide
 from flag_gems.ops.div import floor_divide as floor_divide_tensor
 from flag_gems.ops.div import floor_divide_
@@ -912,6 +915,13 @@ from flag_gems.ops.div import floor_divide_ as floor_divide_tensor_
 from flag_gems.ops.div import true_divide_out
 from flag_gems.ops.div_backward import DivFunction  # noqa: F401
 from flag_gems.ops.div_backward import div_backward
+from flag_gems.ops.div_scalar_mode import div_scalar_mode, div_scalar_mode_
+from flag_gems.ops.div_tensor_mode import (
+    div_mode,
+    div_mode_,
+    div_tensor_mode,
+    div_tensor_mode_,
+)
 from flag_gems.ops.divide import divide
 from flag_gems.ops.dot import dot
 from flag_gems.ops.dot_backward import DotFunction  # noqa: F401
@@ -1419,6 +1429,7 @@ from flag_gems.ops.mse_loss_backward import mse_loss_backward
 from flag_gems.ops.msort import msort, msort_out
 from flag_gems.ops.mT import mT
 from flag_gems.ops.mul import mul, mul_, mul_backward
+from flag_gems.ops.mul_scalar import mul_scalar
 from flag_gems.ops.multi_margin_loss import (
     multi_margin_loss,
     multi_margin_loss_backward,
@@ -2138,6 +2149,8 @@ __all__ = [
     "_fake_quantize_learnable_per_tensor_affine",
     "_fake_quantize_learnable_per_tensor_affine_backward",
     "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
+    "_fft_c2r",
+    "_fft_r2c",
     "_fill_mem_eff_dropout_mask_",
     "_flash_attention_forward",
     "_foreach_abs",
@@ -2397,6 +2410,7 @@ __all__ = [
     "_sobol_engine_ff_",
     "_sobol_engine_initialize_state_",
     "_sobol_engine_scramble_",
+    "_softmax",
     "_sparse_addmm",
     "_sparse_addmm_out",
     "_sparse_log_softmax",
@@ -2545,6 +2559,7 @@ __all__ = [
     "amin_backward",
     "aminmax",
     "aminmax_backward",
+    "aminmax_out",
     "and_scalar",
     "and_tensor",
     "angle",
@@ -2836,6 +2851,10 @@ __all__ = [
     "div_backward",
     "div_mode",
     "div_mode_",
+    "div_scalar_mode",
+    "div_scalar_mode_",
+    "div_tensor_mode",
+    "div_tensor_mode_",
     "DivFunction",
     "divide",
     "dot",
@@ -3399,6 +3418,7 @@ __all__ = [
     "mul",
     "mul_",
     "mul_backward",
+    "mul_scalar",
     "multi_margin_loss",
     "multi_margin_loss_backward",
     "multi_margin_loss_backward_out",
