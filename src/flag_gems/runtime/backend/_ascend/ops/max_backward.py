@@ -88,8 +88,12 @@ def _max_backward_lastdim_kernel(
             )
 
 
-def max_backward(grad_output, self, result, indices, dim):
+def max_backward(grad_output, self, result, indices=None, dim=None):
     logger.debug("GEMS_ASCEND MAX_BACKWARD")
+    if dim is None:
+        from flag_gems.ops.max import evenly_distribute_backward
+
+        return evenly_distribute_backward(grad_output, self, result)
     ndim = self.ndim
     if ndim == 0:
         if dim not in (-1, 0):
