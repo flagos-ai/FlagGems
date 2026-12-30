@@ -111,6 +111,8 @@ def test_benchmark_nanmean():
         torch_op=torch_op,
         dtypes=consts.FLOAT_DTYPES,
     )
+    if flag_gems.vendor_name == "enflame":
+        bench.set_gems(flag_gems.nanmean)
     bench.run()
 
 

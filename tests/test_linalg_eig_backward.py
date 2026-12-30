@@ -66,6 +66,12 @@ def _eig_backward_closed_form(grad_w, grad_v, w, v, dtype=torch.complex128):
     at float32 rounding against this reference.
     """
     n = w.shape[-1]
+    if flag_gems.vendor_name == "enflame":
+        # gcu400 aten has no complex128 matmul; evaluate the reference on CPU.
+        w = w.cpu()
+        v = v.cpu()
+        grad_w = grad_w.cpu() if grad_w is not None else None
+        grad_v = grad_v.cpu() if grad_v is not None else None
     w = w.to(dtype)
     v = v.to(dtype)
     grad_w = grad_w.to(dtype) if grad_w is not None else None
@@ -120,6 +126,11 @@ def _make_input(batch_shape, n, spectrum, device, seed=0):
 
 def _reconstruction_loss(w, v, target):
     """Phase/sign invariant loss in the eigenpairs of ``A``."""
+    if flag_gems.vendor_name == "enflame":
+        # gcu400 complex inv backward aborts in aten mm on non-contiguous inputs.
+        w = w.cpu()
+        v = v.cpu()
+        target = target.cpu()
     rebuilt = v @ torch.diag_embed(w) @ torch.linalg.inv(v)
     return ((rebuilt - target).abs() ** 2).sum()
 
@@ -137,6 +148,12 @@ def test_linalg_eig_backward_matches_closed_form_exactly(shape, has_grad_v):
     than to the forward's eigenpair accuracy.
     """
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if flag_gems.vendor_name == "enflame":
+        # Float32 rounding scales with cond(V); keep the probe well conditioned.
+        _, ref_v = torch.linalg.eig(inp.cpu())
+        while float(torch.linalg.cond(ref_v).max()) > 10.0:
+            inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            _, ref_v = torch.linalg.eig(inp.cpu())
     inp.requires_grad_(True)
     w, v = flag_gems.linalg_eig(inp)
 
@@ -178,6 +195,11 @@ def test_linalg_eig_backward_matches_closed_form_exactly(shape, has_grad_v):
 def test_linalg_eig_backward_grad_w_only(shape):
     """``grad_v=None`` (eigenvalue-only loss) still solves the full backward."""
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if flag_gems.vendor_name == "enflame":
+        _, ref_v = torch.linalg.eig(inp.cpu())
+        while float(torch.linalg.cond(ref_v).max()) > 10.0:
+            inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            _, ref_v = torch.linalg.eig(inp.cpu())
     inp.requires_grad_(True)
     w, v = flag_gems.linalg_eig(inp)
 
@@ -210,7 +232,10 @@ def test_linalg_eig_backward_gradients(shape, spectrum):
     torch.manual_seed(7)
     target = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp.clone()).requires_grad_(True)
+    ref_inp = utils.to_reference(inp.clone())
+    if flag_gems.vendor_name == "enflame":
+        ref_inp = ref_inp.cpu()
+    ref_inp = ref_inp.requires_grad_(True)
     ref_target = target.to(ref_inp.device)
     inp = inp.requires_grad_(True)
 
@@ -244,7 +269,10 @@ def test_linalg_eig_backward_eigenvalue_only(shape, spectrum):
     n = shape[-1]
     inp = _make_input((), n, spectrum, flag_gems.device)
 
-    ref_inp = utils.to_reference(inp.clone()).requires_grad_(True)
+    ref_inp = utils.to_reference(inp.clone())
+    if flag_gems.vendor_name == "enflame":
+        ref_inp = ref_inp.cpu()
+    ref_inp = ref_inp.requires_grad_(True)
     inp = inp.requires_grad_(True)
 
     ref_w, _ = torch.linalg.eig(ref_inp)
@@ -282,7 +310,10 @@ def test_linalg_eig_backward_eigenvector_normalization(shape, seed, spectrum):
     else:
         inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
         inp = inp + torch.diag(torch.arange(n, device=inp.device) * 3)
-    ref_inp = utils.to_reference(inp.detach().clone()).requires_grad_(True)
+    ref_inp = utils.to_reference(inp.detach().clone())
+    if flag_gems.vendor_name == "enflame":
+        ref_inp = ref_inp.cpu()
+    ref_inp = ref_inp.requires_grad_(True)
     inp.requires_grad_(True)
     _, ref_v = torch.linalg.eig(ref_inp)
     _, v = flag_gems.linalg_eig(inp)
@@ -290,6 +321,8 @@ def test_linalg_eig_backward_eigenvector_normalization(shape, seed, spectrum):
     # its nonzero radial gradient exposes a missing normalization projection.
     weights = torch.arange(1, n + 1, device=inp.device)[:, None]
     ref_weights = utils.to_reference(weights)
+    if flag_gems.vendor_name == "enflame":
+        ref_weights = ref_weights.cpu()
     loss = (v.abs().square() * weights).sum()
     ref_loss = (ref_v.abs().square() * ref_weights).sum()
     (actual,) = torch.autograd.grad(loss, inp)

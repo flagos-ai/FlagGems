@@ -156,7 +156,10 @@ def _bessel_k0e(w):
         # libdevice keeps the double-precision accuracy on CUDA-family targets.
         lg = _ld.log(half)
         small = _ld.exp(w) * (-(lg + _GAMMA) * i0 + s)
-        rs = _ld.rsqrt(w)
+        # T-Head PPU's libdevice rsqrt(float64) returns a float32-precision
+        # value (relative error ~2.7e-7 at sqrt(2)), which fails the fp64
+        # rtol=1e-7 edge check; a division by tl.sqrt is accurate to 1 ulp.
+        rs = 1.0 / tl.sqrt(w)
     else:
         # The Ascend backend does not implement the libdevice entry points used
         # above (they lower to None); the core language ops are portable and
