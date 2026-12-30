@@ -73,6 +73,7 @@ def _shift_reference_input(inp, dim):
     """
     if inp._nnz() == 0:
         return inp
+    dim = dim % inp.dim()
     values = inp._values()
     sparse_dim = inp.sparse_dim()
     if dim >= sparse_dim:
