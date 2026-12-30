@@ -366,7 +366,9 @@ def test_irshift_inplace_identity(shapes, dtype):
     assert ret is inp
     assert ret.data_ptr() == ptr_before
     assert tuple(ret.stride()) == stride_before
-    assert torch.equal(other, other_bytes)
+    # Route the snapshot through to_reference so under --ref=cpu both sides
+    # land on CPU; gems_assert_equal asserts bitwise equality (atol=rtol=0).
+    utils.gems_assert_equal(other, utils.to_reference(other_bytes))
 
 
 @pytest.mark.irshift

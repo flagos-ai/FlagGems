@@ -105,6 +105,11 @@ def hardtanh_kernel(A_ptr, n, lo, hi, BLOCK: tl.constexpr):
         # IEEE minNum/maxNum slow path (tl.minimum/tl.maximum) is avoided.
         y = tl.where(x > hi_c, hi_c, x)
         y = tl.where(y < lo_c, lo_c, y)
+        # ATen clamp propagates NaN *limits* too: a NaN min or max makes the
+        # whole output NaN, whereas the comparison chain above silently keeps
+        # the input when the limit is NaN.
+        y = tl.where(lo_c != lo_c, lo_c, y)
+        y = tl.where(hi_c != hi_c, hi_c, y)
 
         # Computed-value store: masked tl.store is the correct primitive.
         tl.store(A_ptr + offs, y, mask=offs < n32)
@@ -114,14 +119,21 @@ def hardtanh_(A, min_val=-1.0, max_val=1.0):
     logger.debug("GEMS_ASCEND HARDTANH_")
     if A.numel() == 0:
         return A
-    if not A.is_contiguous():
-        raise RuntimeError("hardtanh_ requires a contiguous input tensor")
 
     n = A.numel()
     lo = float(min_val)
     hi = float(max_val)
 
+    # ATen hardtanh_ accepts non-contiguous in-place tensors; run the kernel
+    # on a contiguous materialization and copy back so the caller's view
+    # mutates (mirrors the CUDA-path wrapper).
+    x_contig = A.contiguous()
+
     block = _block_for(A, n)
     grid = (min(triton.cdiv(n, block), _grid_width()),)
-    hardtanh_kernel[grid](A, n, lo, hi, block)
+    hardtanh_kernel[grid](x_contig, n, lo, hi, block)
+
+    if x_contig is not A:
+        A.copy_(x_contig)
+
     return A
