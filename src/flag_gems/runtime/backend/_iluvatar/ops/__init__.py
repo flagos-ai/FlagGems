@@ -59,7 +59,7 @@ from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
 from .expand_copy import expand_copy
 from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
-from .feature_dropout import feature_dropout
+from .feature_dropout import feature_dropout, feature_dropout_
 from .fft_ifftshift import fft_ifftshift
 from .float_power_scalar_tensor import (
     float_power_scalar_tensor,
@@ -243,6 +243,7 @@ __all__ = [
     "expand_copy",
     "fake_quantize_per_tensor_affine",
     "feature_dropout",
+    "feature_dropout_",
     "fft_ifftshift",
     "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",

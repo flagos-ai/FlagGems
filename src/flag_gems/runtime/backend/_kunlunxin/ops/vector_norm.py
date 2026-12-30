@@ -15,6 +15,7 @@
 import builtins
 import functools
 import logging
+import math
 import os
 
 import torch
@@ -70,6 +71,12 @@ def heur_block_n(args):
 def zero_workspace_kernel(X, BLOCK_SIZE: tl.constexpr):
     offsets = tl.arange(0, BLOCK_SIZE)
     tl.store(X + offsets, 0.0)
+
+
+@libentry()
+@triton.jit
+def zero_scalar_kernel(Out):
+    tl.store(Out, 0.0)
 
 
 @libentry()
@@ -1324,15 +1331,17 @@ def _tle_flat(x, out, dtype):
     if n < _DIM_MIN_WORK or n >= _DIM_MAX_INDEX:
         return False
     x1 = x if x.dim() == 1 else x.view(-1)
-    # phase-1 row width: pick so R = n // ncols lands in ~[1024, 8192] rows
+    # phase-1 row width: pick so R = n // ncols lands in ~[1024, 4096] rows
     # (measured: R < 1024 falls into the slow narrow-xb regime, and 2-4
     # iterations per tile already saturate the pipelined copy at ncols=512).
-    # At >=4M elements a wider row (8192) keeps xb=256 but halves the program
-    # count to ~8, which measured ~10% faster than ncols=4096 on 16M-element
-    # flat reductions ([4096,4096] / [64,512,512]); smaller tensors keep the
-    # narrower row (with ncols=8192 they would collapse to one program).
-    if n >= 4 * 1024 * 1024 and n % 8192 == 0:
-        ncols = 8192
+    # On 16M-element flat reductions ncols=4096 (R=4096, 32 row programs of
+    # 128 rows) measured faster than ncols=8192 (R=2048, 16 programs): the
+    # 16-program layout leaves 4 of the 12 clusters idle in its second wave,
+    # while 32 programs fill 32/36 slots.  Measured on 16M fp16/fp32/bf16
+    # [4096,4096]: 30.2/45.2/28.6us vs 34.7/52.6/31.7us with ncols=8192 and
+    # torch.norm at 28.0/44.3/28.2us.
+    if n >= 4 * 1024 * 1024 and n % 4096 == 0:
+        ncols = 4096
     else:
         ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
     R = n // ncols
@@ -1760,10 +1769,26 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
             if not x.is_contiguous():
                 x = dim_compress(x, dim)
             M = x.numel()
+            # Empty reductions: torch/generic semantics are a zero result for
+            # the defined norms and an error for the undefined ones (negative
+            # order or either infinity norm). Without this guard the legacy
+            # path computes next_power_of_2(0) == 0 and divides by zero.
+            if M == 0:
+                if math.isinf(ord) or ord < 0:
+                    raise RuntimeError(
+                        "linalg.vector_norm cannot compute the "
+                        f"{ord} norm on an empty tensor"
+                    )
+                out = torch.empty_strided(
+                    shape, [1] * len(shape), dtype=dtype, device=x.device
+                )
+                zero_scalar_kernel[(1,)](out)
+                if not keepdim:
+                    out = out.squeeze(dim=dim)
+                return out
             # Fast flat L2 (ord == 2, all dims, non-empty): mask-free 2D row
             # reduce + exact tail, avoiding the legacy multi-kernel path below.
-            # Empty tensors (M == 0) keep the legacy zero-sum semantics.
-            if ord == 2 and M > 0:
+            if ord == 2:
                 out = torch.empty_strided(
                     shape, [1] * len(shape), dtype=dtype, device=x.device
                 )
