@@ -1,7 +1,6 @@
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import base
 
@@ -69,6 +68,7 @@ def pack_awq_weight(
 
     scales = scale.squeeze(1).to(dtype)
     return qweight, scales, qzeros
+
 
 def torch_awq_gemm(x, qweight, qzeros, scales, group_size):
     """Naive baseline: dequantize the packed INT4 weight then torch matmul."""

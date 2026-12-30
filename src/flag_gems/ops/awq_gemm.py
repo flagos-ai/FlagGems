@@ -61,7 +61,9 @@ def _select_config(M: int, N: int, group_size: int, device: str) -> dict:
     if device != "cuda":
         # Non-NVIDIA backends (e.g. Ascend NPU) have a much smaller on-chip
         # buffer; a 64x64 tile with pipelining overflows the unified buffer.
-        # Keep the tile and pipeline small so the dequantized tiles fit.
+        # Keep the tile, K-tile and pipeline small so the dequantized tiles fit.
+        if block_size_k > 32 and group_size % 32 == 0:
+            block_size_k = 32
         return {
             "BLOCK_SIZE_M": 16,
             "BLOCK_SIZE_N": 32,
@@ -243,6 +245,7 @@ def awq_gemm(
         (M, N) tensor with `out[m, n] = sum_k input[m, k] * w[k, n]` where
         `w[k, n] = (code(k, n) - zero(g, n)) * scales[g, n]`, g = k // group_size.
     """
+    logger.debug("GEMS AWQ_GEMM")
     assert input.ndim == 2, "input must be 2D (M, K)"
     assert input.is_contiguous(), "input must be contiguous"
     M, K = input.shape

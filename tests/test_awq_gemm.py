@@ -1,7 +1,6 @@
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE, TO_CPU
@@ -78,6 +77,7 @@ def pack_awq_weight(
     scales = scale.squeeze(1).to(dtype)
     return qweight, scales, qzeros
 
+
 def awq_reference(x, qweight, qzeros, scales, group_size):
     """Exact dequantized reference: out = input @ ((code - zero) * scale)."""
     if TO_CPU:
@@ -144,7 +144,9 @@ def test_awq_gemm_fp32_input(M, N, K, group_size):
     )
 
     ref_out = awq_reference(x, qweight, qzeros, scales, group_size)
-    res_out = flag_gems.awq_gemm(x, qweight, qzeros, scales, group_size, out_dtype=torch.float32)
+    res_out = flag_gems.awq_gemm(
+        x, qweight, qzeros, scales, group_size, out_dtype=torch.float32
+    )
 
     assert res_out.dtype == torch.float32
     utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=K)
@@ -159,5 +161,7 @@ def test_awq_gemm_out_dtype(M, N, K, group_size):
     qweight, qzeros, scales = make_awq_weights(
         K, N, group_size, torch.float16, has_zeros=True
     )
-    res = flag_gems.awq_gemm(x, qweight, qzeros, scales, group_size, out_dtype=torch.float32)
+    res = flag_gems.awq_gemm(
+        x, qweight, qzeros, scales, group_size, out_dtype=torch.float32
+    )
     assert res.dtype == torch.float32
