@@ -685,6 +685,424 @@ def _launch_addmm(
     return out
 
 
+@libentry()
+@triton.jit(do_not_specialize=["alpha", "beta"])
+def addmm_backward_strided_kernel(
+    g_ptr,
+    a_ptr,
+    b_ptr,
+    gs_ptr,
+    da_ptr,
+    db_ptr,
+    alpha,
+    beta,
+    M,
+    N,
+    K,
+    sgm,
+    sgn,
+    sa0,
+    sa1,
+    sb0,
+    sb1,
+    sgs0,
+    sgs1,
+    sda0,
+    sda1,
+    sdb0,
+    sdb1,
+    NUM_SELF_TILES: tl.constexpr,
+    NUM_A_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    KB_N: tl.constexpr,
+    KB_M: tl.constexpr,
+    EVEN_SELF: tl.constexpr,
+    EVEN_A: tl.constexpr,
+    EVEN_B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid < NUM_SELF_TILES:
+        self_grid_n = tl.cdiv(N, BLOCK_N)
+        self_pid_m = pid // self_grid_n
+        self_pid_n = pid % self_grid_n
+        self_rm = self_pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        self_rn = self_pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        self_g_ptrs = g_ptr + self_rm[:, None] * sgm + self_rn[None, :] * sgn
+        self_o_ptrs = gs_ptr + self_rm[:, None] * sgs0 + self_rn[None, :] * sgs1
+        if EVEN_SELF:
+            self_g = tl.load(self_g_ptrs)
+            tl.store(
+                self_o_ptrs,
+                (self_g.to(tl.float32) * beta).to(gs_ptr.dtype.element_ty),
+            )
+        else:
+            self_mask = (self_rm[:, None] < M) & (self_rn[None, :] < N)
+            self_g = tl.load(self_g_ptrs, mask=self_mask, other=0.0)
+            tl.store(
+                self_o_ptrs,
+                (self_g.to(tl.float32) * beta).to(gs_ptr.dtype.element_ty),
+                mask=self_mask,
+            )
+    elif pid < NUM_SELF_TILES + NUM_A_TILES:
+        a_pid = pid - NUM_SELF_TILES
+        a_grid_m = tl.cdiv(M, BLOCK_M)
+        a_grid_k = tl.cdiv(K, BLOCK_N)
+        a_width = GROUP_M * a_grid_k
+        a_group_id = a_pid // a_width
+        a_group_size = min(a_grid_m - a_group_id * GROUP_M, GROUP_M)
+        a_pid_m = a_group_id * GROUP_M + (a_pid % a_group_size)
+        a_pid_k = (a_pid % a_width) // a_group_size
+
+        a_rm = a_pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        a_rk = a_pid_k * BLOCK_N + tl.arange(0, BLOCK_N)
+        a_rn = tl.arange(0, BLOCK_K)
+        a1_ptrs = g_ptr + a_rm[:, None] * sgm + a_rn[None, :] * sgn
+        b1_ptrs = b_ptr + a_rn[:, None] * sb1 + a_rk[None, :] * sb0
+        a_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for a_kk in tl.static_range(KB_N):
+            if EVEN_A:
+                a_val = tl.load(a1_ptrs)
+                b1_val = tl.load(b1_ptrs)
+            else:
+                a_koff = a_kk * BLOCK_K + a_rn
+                a_mask_a = (a_rm[:, None] < M) & (a_koff[None, :] < N)
+                a_mask_b = (a_koff[:, None] < N) & (a_rk[None, :] < K)
+                a_val = tl.load(a1_ptrs, mask=a_mask_a, other=0.0)
+                b1_val = tl.load(b1_ptrs, mask=a_mask_b, other=0.0)
+            a_acc += tl.dot(a_val, b1_val, allow_tf32=False)
+            a1_ptrs += BLOCK_K * sgn
+            b1_ptrs += BLOCK_K * sb1
+        a_out_ptrs = da_ptr + a_rm[:, None] * sda0 + a_rk[None, :] * sda1
+        a_out = (a_acc * alpha).to(da_ptr.dtype.element_ty)
+        if EVEN_A:
+            tl.store(a_out_ptrs, a_out)
+        else:
+            a_mask_o = (a_rm[:, None] < M) & (a_rk[None, :] < K)
+            tl.store(a_out_ptrs, a_out, mask=a_mask_o)
+    else:
+        b_pid = pid - NUM_SELF_TILES - NUM_A_TILES
+        b_grid_k = tl.cdiv(K, BLOCK_M)
+        b_grid_n = tl.cdiv(N, BLOCK_N)
+        b_width = GROUP_M * b_grid_n
+        b_group_id = b_pid // b_width
+        b_group_size = min(b_grid_k - b_group_id * GROUP_M, GROUP_M)
+        b_pid_k = b_group_id * GROUP_M + (b_pid % b_group_size)
+        b_pid_n = (b_pid % b_width) // b_group_size
+
+        b_rk = b_pid_k * BLOCK_M + tl.arange(0, BLOCK_M)
+        b_rn = b_pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        b_rm = tl.arange(0, BLOCK_K)
+        a2_ptrs = a_ptr + b_rk[:, None] * sa1 + b_rm[None, :] * sa0
+        b2_ptrs = g_ptr + b_rm[:, None] * sgm + b_rn[None, :] * sgn
+        b_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for b_kk in tl.static_range(KB_M):
+            if EVEN_B:
+                a2_val = tl.load(a2_ptrs)
+                b2_val = tl.load(b2_ptrs)
+            else:
+                b_moff = b_kk * BLOCK_K + b_rm
+                b_mask_a = (b_rk[:, None] < K) & (b_moff[None, :] < M)
+                b_mask_b = (b_moff[:, None] < M) & (b_rn[None, :] < N)
+                a2_val = tl.load(a2_ptrs, mask=b_mask_a, other=0.0)
+                b2_val = tl.load(b2_ptrs, mask=b_mask_b, other=0.0)
+            b_acc += tl.dot(a2_val, b2_val, allow_tf32=False)
+            a2_ptrs += BLOCK_K * sa0
+            b2_ptrs += BLOCK_K * sgm
+        b_out_ptrs = db_ptr + b_rk[:, None] * sdb0 + b_rn[None, :] * sdb1
+        b_out = (b_acc * alpha).to(db_ptr.dtype.element_ty)
+        if EVEN_B:
+            tl.store(b_out_ptrs, b_out)
+        else:
+            b_mask_o = (b_rk[:, None] < K) & (b_rn[None, :] < N)
+            tl.store(b_out_ptrs, b_out, mask=b_mask_o)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["alpha", "beta"])
+def addmm_backward_contig_kernel(
+    g_ptr,
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    alpha,
+    beta,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_self_tiles: tl.constexpr = ((M + BLOCK_M - 1) // BLOCK_M) * (
+        (N + BLOCK_N - 1) // BLOCK_N
+    )
+    num_a_tiles: tl.constexpr = ((M + BLOCK_M - 1) // BLOCK_M) * (
+        (K + BLOCK_N - 1) // BLOCK_N
+    )
+    kb_n: tl.constexpr = (N + BLOCK_K - 1) // BLOCK_K
+    kb_m: tl.constexpr = (M + BLOCK_K - 1) // BLOCK_K
+    even_self: tl.constexpr = (M % BLOCK_M == 0) and (N % BLOCK_N == 0)
+    even_a: tl.constexpr = (
+        (M % BLOCK_M == 0) and (K % BLOCK_N == 0) and (N % BLOCK_K == 0)
+    )
+    even_b: tl.constexpr = (
+        (K % BLOCK_M == 0) and (N % BLOCK_N == 0) and (M % BLOCK_K == 0)
+    )
+    if pid < num_self_tiles:
+        self_grid_n = tl.cdiv(N, BLOCK_N)
+        self_pid_m = pid // self_grid_n
+        self_pid_n = pid % self_grid_n
+        self_rm = self_pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        self_rn = self_pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        self_g_ptrs = g_ptr + self_rm[:, None] * N + self_rn[None, :]
+        self_o_ptrs = out_ptr + self_rm[:, None] * N + self_rn[None, :]
+        if even_self:
+            self_g = tl.load(self_g_ptrs)
+            tl.store(
+                self_o_ptrs,
+                (self_g.to(tl.float32) * beta).to(out_ptr.dtype.element_ty),
+            )
+        else:
+            self_mask = (self_rm[:, None] < M) & (self_rn[None, :] < N)
+            self_g = tl.load(self_g_ptrs, mask=self_mask, other=0.0)
+            tl.store(
+                self_o_ptrs,
+                (self_g.to(tl.float32) * beta).to(out_ptr.dtype.element_ty),
+                mask=self_mask,
+            )
+    elif pid < num_self_tiles + num_a_tiles:
+        a_pid = pid - num_self_tiles
+        a_grid_m = tl.cdiv(M, BLOCK_M)
+        a_grid_k = tl.cdiv(K, BLOCK_N)
+        a_width = 8 * a_grid_k
+        a_group_id = a_pid // a_width
+        a_group_size = min(a_grid_m - a_group_id * 8, 8)
+        a_pid_m = a_group_id * 8 + (a_pid % a_group_size)
+        a_pid_k = (a_pid % a_width) // a_group_size
+
+        a_rm = a_pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        a_rk = a_pid_k * BLOCK_N + tl.arange(0, BLOCK_N)
+        a_rn = tl.arange(0, BLOCK_K)
+        a1_ptrs = g_ptr + a_rm[:, None] * N + a_rn[None, :]
+        b1_ptrs = b_ptr + a_rn[:, None] + a_rk[None, :] * N
+        a_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for a_kk in tl.static_range(kb_n):
+            if even_a:
+                a_val = tl.load(a1_ptrs)
+                b1_val = tl.load(b1_ptrs)
+            else:
+                a_koff = a_kk * BLOCK_K + a_rn
+                a_mask_a = (a_rm[:, None] < M) & (a_koff[None, :] < N)
+                a_mask_b = (a_koff[:, None] < N) & (a_rk[None, :] < K)
+                a_val = tl.load(a1_ptrs, mask=a_mask_a, other=0.0)
+                b1_val = tl.load(b1_ptrs, mask=a_mask_b, other=0.0)
+            a_acc += tl.dot(a_val, b1_val, allow_tf32=False)
+            a1_ptrs += BLOCK_K
+            b1_ptrs += BLOCK_K
+        a_out_ptrs = out_ptr + M * N + a_rm[:, None] * K + a_rk[None, :]
+        a_out = (a_acc * alpha).to(out_ptr.dtype.element_ty)
+        if even_a:
+            tl.store(a_out_ptrs, a_out)
+        else:
+            a_mask_o = (a_rm[:, None] < M) & (a_rk[None, :] < K)
+            tl.store(a_out_ptrs, a_out, mask=a_mask_o)
+    else:
+        b_pid = pid - num_self_tiles - num_a_tiles
+        b_grid_k = tl.cdiv(K, BLOCK_M)
+        b_grid_n = tl.cdiv(N, BLOCK_N)
+        b_width = 8 * b_grid_n
+        b_group_id = b_pid // b_width
+        b_group_size = min(b_grid_k - b_group_id * 8, 8)
+        b_pid_k = b_group_id * 8 + (b_pid % b_group_size)
+        b_pid_n = (b_pid % b_width) // b_group_size
+
+        b_rk = b_pid_k * BLOCK_M + tl.arange(0, BLOCK_M)
+        b_rn = b_pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        b_rm = tl.arange(0, BLOCK_K)
+        a2_ptrs = a_ptr + b_rk[:, None] + b_rm[None, :] * K
+        b2_ptrs = g_ptr + b_rm[:, None] * N + b_rn[None, :]
+        b_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for b_kk in tl.static_range(kb_m):
+            if even_b:
+                a2_val = tl.load(a2_ptrs)
+                b2_val = tl.load(b2_ptrs)
+            else:
+                b_moff = b_kk * BLOCK_K + b_rm
+                b_mask_a = (b_rk[:, None] < K) & (b_moff[None, :] < M)
+                b_mask_b = (b_moff[:, None] < M) & (b_rn[None, :] < N)
+                a2_val = tl.load(a2_ptrs, mask=b_mask_a, other=0.0)
+                b2_val = tl.load(b2_ptrs, mask=b_mask_b, other=0.0)
+            b_acc += tl.dot(a2_val, b2_val, allow_tf32=False)
+            a2_ptrs += BLOCK_K * K
+            b2_ptrs += BLOCK_K * N
+        b_out_ptrs = out_ptr + M * N + M * K + b_rk[:, None] * N + b_rn[None, :]
+        b_out = (b_acc * alpha).to(out_ptr.dtype.element_ty)
+        if even_b:
+            tl.store(b_out_ptrs, b_out)
+        else:
+            b_mask_o = (b_rk[:, None] < K) & (b_rn[None, :] < N)
+            tl.store(b_out_ptrs, b_out, mask=b_mask_o)
+
+
+_ADDMM_BACKWARD_CONFIG_CACHE = {}
+
+
+def _select_addmm_backward_config(M, N, K, dtype):
+    """Tile selection for the fused backward GEMMs (same DSM budget as addmm)."""
+    key = (M, N, K, dtype)
+    config = _ADDMM_BACKWARD_CONFIG_CACHE.get(key)
+    if config is None:
+        config = _fit_dsm_budget(128, 128, 128, 2, 2, dtype)
+        _ADDMM_BACKWARD_CONFIG_CACHE[key] = config
+    return config
+
+
+def _addmm_backward_strided(grad_output, mat1, mat2, beta, alpha):
+    M, N = grad_output.shape
+    K = mat1.shape[1]
+    grad_self = torch.empty((M, N), device=grad_output.device, dtype=grad_output.dtype)
+    grad_mat1 = torch.empty((M, K), device=grad_output.device, dtype=grad_output.dtype)
+    grad_mat2 = torch.empty((K, N), device=grad_output.device, dtype=grad_output.dtype)
+    if M == 0 or N == 0:
+        if M == 0 and K > 0 and N > 0:
+            grad_mat2 = torch.zeros(
+                (K, N), device=grad_output.device, dtype=grad_output.dtype
+            )
+        if N == 0 and M > 0 and K > 0:
+            grad_mat1 = torch.zeros(
+                (M, K), device=grad_output.device, dtype=grad_output.dtype
+            )
+        return grad_self, grad_mat1, grad_mat2
+    block_m, block_n, block_k, num_warps, num_stages = _select_addmm_backward_config(
+        M, N, K, grad_output.dtype
+    )
+    kb_n = triton.cdiv(N, block_k)
+    kb_m = triton.cdiv(M, block_k)
+    if kb_n > 64 or kb_m > 64:
+        from flag_gems.ops.addmm import addmm_backward as _generic_addmm_backward
+
+        return _generic_addmm_backward(grad_output, mat1, mat2, beta=beta, alpha=alpha)
+    num_self = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    num_a = triton.cdiv(M, block_m) * triton.cdiv(K, block_n)
+    num_b = triton.cdiv(K, block_m) * triton.cdiv(N, block_n)
+    grid = (num_self + num_a + num_b,)
+    even_self = (M % block_m == 0) and (N % block_n == 0)
+    even_a = (M % block_m == 0) and (K % block_n == 0) and (N % block_k == 0)
+    even_b = (K % block_m == 0) and (N % block_n == 0) and (M % block_k == 0)
+    device_scope = (
+        _NULL_CONTEXT
+        if grad_output.device.index == torch_device_fn.current_device()
+        else torch_device_fn.device(grad_output.device)
+    )
+    with device_scope:
+        addmm_backward_strided_kernel[grid](
+            grad_output,
+            mat1,
+            mat2,
+            grad_self,
+            grad_mat1,
+            grad_mat2,
+            alpha,
+            beta,
+            M,
+            N,
+            K,
+            grad_output.stride(0),
+            grad_output.stride(1),
+            mat1.stride(0),
+            mat1.stride(1),
+            mat2.stride(0),
+            mat2.stride(1),
+            grad_self.stride(0),
+            grad_self.stride(1),
+            grad_mat1.stride(0),
+            grad_mat1.stride(1),
+            grad_mat2.stride(0),
+            grad_mat2.stride(1),
+            NUM_SELF_TILES=num_self,
+            NUM_A_TILES=num_a,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            GROUP_M=8,
+            KB_N=kb_n,
+            KB_M=kb_m,
+            EVEN_SELF=even_self,
+            EVEN_A=even_a,
+            EVEN_B=even_b,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    return grad_self, grad_mat1, grad_mat2
+
+
+def addmm_backward(grad_output, mat1, mat2, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_ENFLAME_GCU400 ADDMM_BACKWARD")
+    dtype = grad_output.dtype
+    if dtype == torch.float64:
+        from flag_gems.ops.addmm import addmm_backward as _generic_addmm_backward
+
+        return _generic_addmm_backward(grad_output, mat1, mat2, beta=beta, alpha=alpha)
+    M, N = grad_output.shape
+    K = mat1.shape[1]
+    if (
+        M == 0
+        or N == 0
+        or not grad_output.is_contiguous()
+        or not mat1.is_contiguous()
+        or not mat2.is_contiguous()
+    ):
+        return _addmm_backward_strided(grad_output, mat1, mat2, beta, alpha)
+    block_m, block_n, block_k, num_warps, num_stages = _select_addmm_backward_config(
+        M, N, K, dtype
+    )
+    kb_n = triton.cdiv(N, block_k)
+    kb_m = triton.cdiv(M, block_k)
+    if kb_n > 64 or kb_m > 64:
+        from flag_gems.ops.addmm import addmm_backward as _generic_addmm_backward
+
+        return _generic_addmm_backward(grad_output, mat1, mat2, beta=beta, alpha=alpha)
+    num_self = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    num_a = triton.cdiv(M, block_m) * triton.cdiv(K, block_n)
+    num_b = triton.cdiv(K, block_m) * triton.cdiv(N, block_n)
+    grid = (num_self + num_a + num_b,)
+    size_self = M * N
+    size_a = M * K
+    out_buf = torch.empty(
+        (size_self + size_a + K * N), device=grad_output.device, dtype=dtype
+    )
+    grad_self = out_buf.as_strided((M, N), (N, 1), 0)
+    grad_mat1 = out_buf.as_strided((M, K), (K, 1), size_self)
+    grad_mat2 = out_buf.as_strided((K, N), (N, 1), size_self + size_a)
+    device_scope = (
+        _NULL_CONTEXT
+        if grad_output.device.index == torch_device_fn.current_device()
+        else torch_device_fn.device(grad_output.device)
+    )
+    with device_scope:
+        addmm_backward_contig_kernel[grid](
+            grad_output,
+            mat1,
+            mat2,
+            out_buf,
+            alpha,
+            beta,
+            M=M,
+            N=N,
+            K=K,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    return grad_self, grad_mat1, grad_mat2
+
+
 def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
     logger.debug("GEMS_ENFLAME_GCU400 ADDMM")
     assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"

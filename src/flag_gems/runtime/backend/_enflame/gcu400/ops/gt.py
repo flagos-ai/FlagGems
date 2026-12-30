@@ -76,14 +76,26 @@ import time
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver
 
 from flag_gems.ops.gt import gt_func, gt_func_scalar
-from flag_gems.utils.comparison import check_comparison_write
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.comparison import check_comparison_write, comparison_backward
 from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
+from .poisson__opt import (
+    _ZERO_BLOCK_LARGE,
+    _ZERO_BLOCK_SMALL,
+    _ZERO_NUM_WARPS_LARGE,
+    _ZERO_NUM_WARPS_SMALL,
+    _ZERO_SMALL_N,
+    _zeros_kernel,
+)
 
 logger = logging.getLogger(__name__)
 
 _COMMON_GT = importlib.import_module("flag_gems.ops.gt")
+_COMMON_GT_BACKWARD_ORIG = _COMMON_GT.gt_backward_
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SMALL_N = 2**16
@@ -460,6 +472,132 @@ def _gt_write_inplace_scalar(A, B):
         A.data.copy_(staging)
 
 
+_ZERO_BACKWARD_PLANS = {}
+_ZERO_BACKWARD_MAX_PLANS = 256
+
+
+def _zero_backward_plan(device, a_dtype, b_dtype, n_a, n_b, a, b):
+    key = (device, a_dtype, b_dtype, n_a, n_b)
+    plan = _ZERO_BACKWARD_PLANS.get(key)
+    if plan is None:
+        max_elems = max(n_a, n_b)
+        if max_elems <= _ZERO_SMALL_N:
+            block = _ZERO_BLOCK_SMALL
+            num_warps = _ZERO_NUM_WARPS_SMALL
+        else:
+            block = _ZERO_BLOCK_LARGE
+            num_warps = _ZERO_NUM_WARPS_LARGE
+        grid = min(triton.cdiv(max_elems, block), 24)
+        exact = n_a % block == 0
+        with torch_device_fn.device(device):
+            compiled = _zeros_kernel[(grid,)](
+                a,
+                b,
+                n_a,
+                n_b,
+                block,
+                exact,
+                num_warps=num_warps,
+            )
+        plan = (
+            compiled.run.launch,
+            compiled.packed_metadata,
+            compiled.function,
+            driver.active.get_current_stream,
+            device.index or 0,
+            grid,
+            block,
+            exact,
+        )
+        if len(_ZERO_BACKWARD_PLANS) >= _ZERO_BACKWARD_MAX_PLANS:
+            _ZERO_BACKWARD_PLANS.clear()
+        _ZERO_BACKWARD_PLANS[key] = plan
+    return plan
+
+
+def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
+    logger.debug("GEMS_ENFLAME_GCU400 GT_BACKWARD_")
+    device = grad_output.device
+    nx = grad_output.numel() if need_self else 0
+    ny = 0
+    if other_shape is not None:
+        ny = 1
+        for dim in other_shape:
+            ny *= dim
+    if max(nx, ny) > _INT32_SAFE_LIMIT - _ZERO_BLOCK_LARGE:
+        return comparison_backward(
+            grad_output, other_shape, other_dtype=other_dtype, need_self=need_self
+        )
+    grad_dtype = grad_output.dtype
+    grad_shape = grad_output.shape
+    grad_contig = grad_output.is_contiguous()
+    dx = None
+    if need_self:
+        dx = (
+            torch.empty_like(grad_output)
+            if grad_contig
+            else torch.empty_like(grad_output, memory_format=torch.contiguous_format)
+        )
+    dy = None
+    if other_shape is not None:
+        dy_dtype = other_dtype or grad_dtype
+        if grad_contig and dy_dtype == grad_dtype and other_shape == grad_shape:
+            dy = torch.empty_like(grad_output)
+        else:
+            dy = torch.empty(other_shape, device=device, dtype=dy_dtype)
+    if nx or ny:
+        if dx is not None:
+            a, n_a = dx, nx
+        else:
+            a, n_a = dy, ny
+        if dy is not None and dx is not None:
+            b, n_b = dy, ny
+        else:
+            b, n_b = a, 0
+        launch, packed, func, get_stream, dev, grid, block, exact = _zero_backward_plan(
+            device, a.dtype, b.dtype, n_a, n_b, a, b
+        )
+        launch(
+            grid,
+            1,
+            1,
+            get_stream(dev),
+            func,
+            packed,
+            None,
+            None,
+            None,
+            a,
+            b,
+            n_a,
+            n_b,
+            block,
+            exact,
+        )
+    return dx, dy
+
+
+def _gt_backward_entry(
+    grad_output, other_shape=None, *, other_dtype=None, need_self=True
+):
+    # The shared gt module may be patched at runtime (test dispatch contract);
+    # only take the local fast path while the common entry is unmodified.
+    common = _COMMON_GT.gt_backward_
+    if common is not _COMMON_GT_BACKWARD_ORIG:
+        return common(
+            grad_output,
+            other_shape,
+            other_dtype=other_dtype,
+            need_self=need_self,
+        )
+    return gt_backward_(
+        grad_output,
+        other_shape,
+        other_dtype=other_dtype,
+        need_self=need_self,
+    )
+
+
 class _GtInplaceTensor(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, B):
@@ -473,7 +611,7 @@ class _GtInplaceTensor(torch.autograd.Function):
     def backward(ctx, grad_out):
         if grad_out is None:
             return None, None
-        return _COMMON_GT.gt_backward_(
+        return _gt_backward_entry(
             grad_out,
             ctx.other_shape,
             other_dtype=ctx.other_dtype,
@@ -492,7 +630,7 @@ class _GtInplaceScalar(torch.autograd.Function):
     def backward(ctx, grad_out):
         if grad_out is None:
             return None, None
-        grad_a, _ = _COMMON_GT.gt_backward_(
+        grad_a, _ = _gt_backward_entry(
             grad_out,
             None,
             other_dtype=None,

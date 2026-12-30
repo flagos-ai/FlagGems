@@ -1312,3 +1312,25 @@ def test_ascend_dense_forward_backward(
             rtol=rtol,
             msg=lambda msg: f"{name}: {msg}",
         )
+
+
+if vendor_name == "enflame":
+    # tools/run_tests.py selects tests by the operator-id marker.
+    _enflame_flash_attention_mark = pytest.mark.flash_attention.mark
+    for _test_fn in (
+        test__flash_attention_forward,
+        test_hygon_fp32_flash_attention_forward,
+        test_hygon_fp32_flash_attention_negative_logit_sentinel,
+        test_sparse_attention,
+        test_flash_attention_foward_nonsquare_qk,
+        test_flash_attention_forward_gqa_alibi_softcap,
+        test_flash_attention_foward_splitkv,
+        test_flash_attention_foward_swa,
+        test_flash_fwd_dropout,
+        test_splitkv_combine_output_layout,
+        test_splitkv_combine_graph_replay,
+        test_splitkv_mha_output_layout,
+        test_ascend_varlen_forward_backward_padded_heads,
+        test_ascend_dense_forward_backward,
+    ):
+        _test_fn.pytestmark.insert(0, _enflame_flash_attention_mark)

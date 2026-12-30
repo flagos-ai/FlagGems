@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import pytest
 import torch
 
@@ -326,3 +328,25 @@ def test_gt_tensor__same_value_extremes(dtype, value_range):
     assert res_out.dtype == ref_out.dtype
     utils.gems_assert_equal(res_out, ref_out)
     utils.gems_assert_equal(inp1, ref_inp1)
+
+
+@pytest.mark.inplace
+@pytest.mark.gt_
+@pytest.mark.gt_tensor_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend coreDim limit")
+def test_gt_tensor__ascend_large_grid(caplog):
+    rows, cols = 65537, 512
+    receiver_cpu = torch.arange(rows, dtype=torch.float32).remainder(3)
+    receiver_cpu = receiver_cpu[:, None].repeat(1, cols)
+    other_cpu = torch.arange(cols, dtype=torch.float32).remainder(3)
+    receiver = receiver_cpu.to(flag_gems.device)
+    other = other_cpu.to(flag_gems.device)
+    expected = receiver_cpu.gt_(other_cpu)
+
+    op = flag_gems.gt_tensor_
+    with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
+        result = op(receiver, other)
+
+    assert result is receiver
+    assert f"{utils.gems_log_prefix(op)} GT_TENSOR_" in caplog.messages
+    utils.gems_assert_equal(result.cpu(), expected)
