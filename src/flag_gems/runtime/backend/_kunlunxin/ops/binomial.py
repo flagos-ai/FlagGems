@@ -194,16 +194,11 @@ def binomial_kernel(
     u = uint_to_uniform_float(_fmix32(idx))
     u2f = uint_to_uniform_float(_fmix32(idx ^ 0x9E3779B9))
 
-    # One block-level reduction carries both branch predicates to avoid a
-    # second cross-block reduce: +1 for any rare upper-tail lane, +2 for any
-    # mixed-regime lane.  Decode arithmetically (`flags & 1` on a scalar int32
-    # is miscompiled on this backend).
+    # A normal lane and a rare inverse-CDF draw can coexist in one tile.
     rare_cond = (u > 0.9999) & (count >= ITERS) & (mean <= IMAX)
-    flags = tl.max(tl.where(rare_cond, 1.0, 0.0) + tl.where(mean > IMAX, 2.0, 0.0)).to(
-        tl.int32
-    )
-    any_rare = (flags - (flags // 2) * 2) != 0
-    if flags < 2:
+    any_rare = tl.max(rare_cond.to(tl.int32)) != 0
+    any_normal = tl.max((mean > IMAX).to(tl.int32)) != 0
+    if any_normal == 0:
         # Whole block is in the exact regime: one short CDF walk, no Gaussian.
         x, pmf16 = binomial_inverse(count, pe, u, ITERS)
     else:

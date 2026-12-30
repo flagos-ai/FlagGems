@@ -182,6 +182,14 @@ def test_binomial_inverse_cdf_upper_tail():
     # Expected ~19 tail samples; wide deterministic band catches gross drift.
     assert 3 <= tail_count <= 60
 
+    prob[::512] = 0.01
+    gen.manual_seed(20261221)
+    mixed = flag_gems.binomial(count, prob, generator=gen).cpu()
+    tail = res_cpu > 16
+    tail[::512] = False
+    assert tail.any()
+    utils.gems_assert_equal(mixed[tail], res_cpu[tail])
+
 
 @pytest.mark.binomial_out
 @pytest.mark.parametrize("shape", DISTRIBUTION_SHAPES)
