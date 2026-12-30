@@ -166,6 +166,14 @@ def _forward(a, b):
     out = torch.empty_like(x, dtype=dtype)
     if not x.numel():
         return out
+    if dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.fmod_fp64 import (
+            SIGNED_FP64_SOURCE_DTYPES,
+            scalar_forward,
+        )
+
+        if x.dtype == torch.float64 or x.dtype in SIGNED_FP64_SOURCE_DTYPES:
+            return scalar_forward(x, b, out)
     if dtype.is_floating_point:
         # Wrapped scalar semantics round the divisor to the promoted storage
         # dtype before the kernel widens it for FP32 arithmetic.  This is

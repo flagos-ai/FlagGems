@@ -109,6 +109,16 @@ def _fmod_impl(A, B, out=None):
             from flag_gems.runtime.backend._ascend.fmod_fp32 import fmod_low_tensor
 
             return fmod_low_tensor(A, B, compute, out0=output)
+        if result == output.dtype == torch.float64 and A.device.type == "npu":
+            from flag_gems.runtime.backend._ascend.fmod_fp64 import (
+                SIGNED_FP64_SOURCE_DTYPES,
+                tensor_forward,
+            )
+
+            if (A.dtype == torch.float64 or A.dtype in SIGNED_FP64_SOURCE_DTYPES) and (
+                B.dtype == torch.float64 or B.dtype in SIGNED_FP64_SOURCE_DTYPES
+            ):
+                return tensor_forward(A, B, output)
         return fmod_func(A, B, compute, out0=output)
     if result == output.dtype == torch.float64 and A.device.type == "npu":
         from flag_gems.runtime.backend._ascend.fmod_fp64 import (
