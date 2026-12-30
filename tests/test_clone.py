@@ -213,3 +213,80 @@ def test_clone_ascend_large_shapes(shape, dtype):
     res_out = flag_gems.clone(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.clone
+def test_clone_cpu_tensor_stays_on_native_path():
+    """Cloning a CPU tensor through FlagGems must stay on the native path.
+
+    Regression test for #10793: vLLM's ``torch.compile`` path clones the CPU
+    RNG state (``torch.clone(torch.random.get_rng_state())``) while FlagGems
+    is enabled. CPU tensors must never enter the Triton copy kernel, and the
+    result has to keep the requested dtype, layout and host device.
+    """
+    source = torch.arange(24, dtype=torch.int32).reshape(4, 6)
+    channels_last = torch.randn(2, 3, 4, 5).to(memory_format=torch.channels_last)
+    cases = [
+        (source, torch.preserve_format),
+        (source.t(), torch.preserve_format),
+        (source[:, ::2], torch.preserve_format),
+        (channels_last, torch.preserve_format),
+        (channels_last, torch.contiguous_format),
+        (source.to(torch.float32), torch.contiguous_format),
+    ]
+    for inp, memory_format in cases:
+        expected = torch.ops.aten.clone.default(inp, memory_format=memory_format)
+        actual = flag_gems.clone(inp, memory_format=memory_format)
+        assert actual.device.type == "cpu"
+        assert actual.data_ptr() != inp.data_ptr()
+        assert actual.shape == expected.shape
+        assert actual.dtype == expected.dtype
+        assert tuple(actual.stride()) == tuple(expected.stride())
+        assert torch.equal(actual, expected)
+
+    rng_state = torch.random.get_rng_state()
+    state_copy = flag_gems.clone(rng_state)
+    assert state_copy.device.type == "cpu"
+    assert torch.equal(state_copy, rng_state)
+
+    cpu_leaf = torch.randn(4, requires_grad=True)
+    leaf_copy = flag_gems.clone(cpu_leaf)
+    assert leaf_copy.device.type == "cpu"
+    assert leaf_copy.grad_fn is not None
+    (leaf_grad,) = torch.autograd.grad(leaf_copy.sum(), cpu_leaf)
+    assert torch.equal(leaf_grad, torch.ones_like(cpu_leaf))
+
+
+@pytest.mark.clone
+def test_clone_cpu_dispatch_isolation():
+    """Enabling ``clone`` must not hijack CPU ``torch.clone`` calls.
+
+    The Autograd fallthrough belongs to the backend's own Autograd key and
+    must be registered as a ``(key, impl)`` pair. When it was written as a
+    flat tuple, the Triton clone kernel was bound to the generic Autograd key
+    and CPU clones with grad enabled raised
+    ``Expected a cuda device, but got: cpu`` (#10793).
+    """
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["clone"])
+
+        rng_state = torch.random.get_rng_state()
+        assert torch.equal(torch.clone(rng_state), rng_state)
+
+        cpu_leaf = torch.randn(8, 8, requires_grad=True)
+        cpu_clone = torch.clone(cpu_leaf)
+        assert cpu_clone.device.type == "cpu"
+        assert cpu_clone.grad_fn is not None
+        (cpu_grad,) = torch.autograd.grad(cpu_clone.sum(), cpu_leaf)
+        assert torch.equal(cpu_grad, torch.ones_like(cpu_leaf))
+
+        dev_inp = torch.randn(16, 16, device=flag_gems.device)
+        dev_out = torch.clone(dev_inp)
+        assert dev_out.device == dev_inp.device
+        assert dev_out.data_ptr() != dev_inp.data_ptr()
+        assert torch.equal(dev_out, dev_inp)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar

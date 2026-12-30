@@ -1666,7 +1666,7 @@ _FULL_CONFIG = (
         "clone",
         clone,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("coalesce", coalesce, None, (AUTOGRAD_DISPATCH_KEY,)),
     # Autograd fallthrough: the Col2ImFunction wrapper owns the differentiable
@@ -2198,7 +2198,7 @@ _FULL_CONFIG = (
         "index_backward",
         index_backward,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "index_copy",
