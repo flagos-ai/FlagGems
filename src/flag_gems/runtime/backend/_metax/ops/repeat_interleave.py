@@ -156,10 +156,25 @@ def fused_repeat_and_index_select(inp, repeats, dim):
     return out
 
 
-def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
-    from flag_gems.ops.repeat_interleave import (
-        repeat_interleave_self_tensor as common_repeat,
-    )
+# DispatchKeySet to redispatch to the native ATen implementation,
+# bypassing our registered dispatch override (avoids recursion).
+_FALLBACK_KEYSET = torch._C.DispatchKeySet(
+    torch._C.DispatchKey.CompositeExplicitAutograd
+)
 
-    return common_repeat(inp, repeats, dim, output_size=output_size)
+
+def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
+    logger.debug("GEMS_METAX REPEAT_INTERLEAVE_SELF_TENSOR")
+    from flag_gems.ops.repeat_interleave import _needs_gather
+
+    if _needs_gather(inp) or dim is None:
+        from flag_gems.ops.repeat_interleave import (
+            repeat_interleave_self_tensor as common_repeat,
+        )
+
+        return common_repeat(inp, repeats, dim, output_size=output_size)
+    return (
+        torch.ops.aten.repeat_interleave.self_Tensor.redispatch(  # allow-torch-compute
+            _FALLBACK_KEYSET, inp, repeats, dim=dim, output_size=output_size
+        )
+    )
