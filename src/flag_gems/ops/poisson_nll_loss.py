@@ -290,16 +290,15 @@ def _divide_count(value, count):
 
 
 def _complex_parts(value, dtype):
-    real = torch.empty(value.shape, dtype=dtype, device=value.device)
     if value.is_complex():
         physical = value.conj() if value.is_conj() else value
         parts = torch.view_as_real(physical)
-        copy_(real, parts[..., 0])
-        imag = torch.empty_like(real)
-        copy_(imag, parts[..., 1])
+        real = parts[..., 0].to(dtype).contiguous()
+        imag = parts[..., 1].to(dtype).contiguous()
         if value.is_conj():
             imag = neg(imag)
     else:
+        real = torch.empty(value.shape, dtype=dtype, device=value.device)
         copy_(real, value)
         imag = zeros_like(real)
     return real, imag
@@ -315,11 +314,8 @@ def _complex_poisson(input, target, dtype, log_input, full, eps, reduction):
         real, imag = gems_sum(real), gems_sum(imag)
         if reduction == 1:
             real, imag = _divide_count(real, count), _divide_count(imag, count)
-    output = torch.empty(real.shape, dtype=dtype, device=input.device)
-    parts = torch.view_as_real(output)
-    copy_(parts[..., 0], real)
-    copy_(parts[..., 1], imag)
-    return output
+    parts = torch.cat((real.unsqueeze(-1), imag.unsqueeze(-1)), dim=-1)
+    return torch.view_as_complex(parts.contiguous())
 
 
 def _result_dtype(input, target):

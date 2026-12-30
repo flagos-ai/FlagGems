@@ -54,10 +54,11 @@ _BLOCK_R = 128
 # The complex forward/backward kernels hold four fp32 output tiles plus the
 # operand broadcasts live: on ascend the 64x64 / 64x128 tiles overflow the
 # 192 KiB unified buffer (BiShengIR: "ub overflow, requires 3211264 /
-# 4284416 bits"); 32x32 fits there.  The real paths keep the full-size tiles.
+# 4284416 bits"), and the 32x32 backward tile still needs 1884160 bits; 32x16
+# fits.  The real paths keep the full-size tiles.
 _BLOCK_C64_M = vendor_value(64, ascend=32)
 _BLOCK_C64_N = vendor_value(64, ascend=32)
-_BLOCK_BWD_C64 = vendor_value(128, ascend=32)
+_BLOCK_BWD_C64 = vendor_value(128, ascend=16)
 
 
 @triton.jit
