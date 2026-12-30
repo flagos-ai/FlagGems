@@ -41,6 +41,7 @@ import torch
 import flag_gems
 from flag_gems.dynamic_registry import DynamicOpOverride
 from flag_gems.runtime import common
+from flag_gems.runtime.op_registrar import OVERLOAD_PARENTS
 
 # Needed for TestPytestIntegration, which uses the `pytester` fixture to
 # run pytest itself as a subprocess and verify the --override/--override-config
@@ -875,6 +876,7 @@ def _load_registrar(device=None):
         if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
     )
     scope = {
+        "OVERLOAD_PARENTS": OVERLOAD_PARENTS,
         "DeviceDetector": lambda: device,
         "common": common,
         "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
