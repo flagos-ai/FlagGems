@@ -920,11 +920,18 @@ class Benchmark:
         orders of magnitude.  This helper profiles the baseline once per dtype
         and reports whether a real device kernel ran.
 
+        A benchmark that declares ``cpu_only_baseline`` is exempt: it compares
+        against a host-only upstream kernel by design (the baseline has no
+        device kernel at all), so a CPU baseline there is expected, not a
+        regression.  Such a case keeps its existing speedup.
+
         Cached per dtype because the fallback decision is dtype-dependent:
         e.g. an op may have a real kernel for fp32 but fall back to CPU for
         int64.  Exceptions are treated as "on device" so a profiling hiccup
         never skips a legitimate case.
         """
+        if self.cpu_only_baseline:
+            return True
         key = str(dtype)
         cache = getattr(self, "_base_device_verdict", None)
         if cache is None:
