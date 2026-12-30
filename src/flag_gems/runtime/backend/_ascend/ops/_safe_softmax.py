@@ -120,8 +120,9 @@ def _safe_softmax_wide_kernel(
             x = x.to(tl.float32)
             tile_max = tl.max(x, axis=0)
             new_max = tl.maximum(running_max, tile_max)
-            running_sum = running_sum * tl.exp(running_max - new_max) + tl.sum(
-                tl.exp(x - new_max), axis=0
+            safe_max = tl.where(new_max == neg_inf, 0.0, new_max)
+            running_sum = running_sum * tl.exp(running_max - safe_max) + tl.sum(
+                tl.exp(x - safe_max), axis=0
             )
             running_max = new_max
         all_neginf = running_max == neg_inf
