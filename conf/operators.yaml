@@ -201,6 +201,26 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: _fft_c2r
+  description: Computes the inverse real discrete Fourier transform (complex-to-real).
+  for:
+  - _fft_c2r
+  labels:
+  - aten
+  kind:
+  - Spectral
+  stages:
+  - alpha: '5.6'
+- id: _fft_r2c
+  description: Computes the real-to-complex discrete Fourier transform.
+  for:
+  - _fft_r2c
+  labels:
+  - aten
+  kind:
+  - Spectral
+  stages:
+  - alpha: '5.6'
 - id: _flash_attention_forward
   description: Run the canonical FlashAttention forward operator.
   for:
@@ -1836,6 +1856,20 @@ ops:
   - Math
   stages:
   - stable: '2.0'
+- id: apply_repetition_penalties
+  description: 'Modifies logit tensors in place to penalize tokens that have already
+    appeared in the generated sequence.
+
+    '
+  for:
+  - _C.apply_repetition_penalties_
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - stable: '5.0'
 - id: arange
   description: 'Returns a 1-D tensor of size `ceiling((end−start)/step)` with values
     from the interval `[start, end)`
@@ -5289,6 +5323,7 @@ ops:
   stages:
   - stable: '2.0'
   - removed: '3.0'
+  - stable: '5.6'
 - id: cross_out
   description: A variant of `cross` that allows the output to be assigned to `out`.
   for:
@@ -5934,6 +5969,18 @@ ops:
   - Reduction
   stages:
   - alpha: '5.4'
+- id: cutlass_scaled_mm
+  description: Multiplies quantized matrices with input scaling and optional bias,
+    writing the result into the provided output tensor.
+  for:
+  - cutlass_scaled_mm_sm_90
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.0'
 - id: deg2rad
   description: Converts angles from degrees to radians.
   for:
@@ -10622,6 +10669,23 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: get_scheduler_metadata
+  description: 'Computes scheduling metadata for attention work partitioning so that
+
+    CPU computations can be routed to ISA-specific kernel implmentations.
+
+    The metadata is stored in a tensor.
+
+    '
+  for:
+  - get_scheduler_metadata
+  labels:
+  - NoCPU
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - stable: '4.0'
 - id: glu
   description: Gated Linear Unit activation for modulating the output of a linear
     transformation with a gate.
@@ -10954,6 +11018,23 @@ ops:
   - BLAS
   stages:
   - alpha: '5.6'
+- id: grouped_topk
+  description: 'A specialized routing mechanism used in Mixture-of-Experts (MoE) models
+    (like DeepSeek-V3/R1)
+
+    to select top-k experts by first grouping them, rather than selecting globally.
+
+    '
+  for:
+  - _moe_C.grouped_topk
+  labels:
+  - fused
+  - NoCPU
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - stable: '5.0'
 - id: gru
   description: Gated recurrent unit (GRU). At each time step, computes a new hidden
     state from the input and the previous hidden state using a reset gate and an update
@@ -16107,6 +16188,18 @@ ops:
   - LinearAlg
   stages:
   - beta: '5.6'
+- id: moe_align_block_size
+  description: Aligns the token distribution across experts to be compatible with block size for matrix multiplication.
+  for:
+  - _moe_C.moe_align_block_size
+  labels:
+  - fused
+  - Reduction
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - alpha: '5.6'
 - id: moe_load_balance_loss
   description: 'Top-K Mixture-of-Experts load-balancing auxiliary loss L_ib = N_e
     * sum_i f_i P_i, where f_i is expert i''s Top-K assignment frequency and P_i its
@@ -18345,6 +18438,25 @@ ops:
   - Math
   stages:
   - beta: '5.6'
+- id: per_token_group_quant_fp8
+  description: 'Function to perform per-token-group quantization on an input tensor
+    `x`.
+
+    It converts the tensor values into signed float8 values and returns the
+
+    quantized tensor along with the scaling factor used for quantization.
+
+    '
+  for:
+  - _C.per_token_group_fp8_quant
+  labels:
+  - NoCPU
+  - vLLM
+  kind:
+  - Quantization
+  stages:
+  - alpha: '4.2'
+  - beta: '5.3'
 - id: permute_copy
   description: Creates and returns a copy of x with permuted dimensions.
   for:
@@ -21461,6 +21573,18 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.2'
+- id: silu_and_mul
+  description: A custom operator in vLLM as activation function for SwiGLU.
+  for:
+  - silu_and_mul
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - stable: '2.0'
 - id: silu_backward
   description: A variant of `silu()` for backward case.
   for:
@@ -21600,6 +21724,23 @@ ops:
   - Math
   stages:
   - alpha: 5.6.0
+- id: skip_layer_norm
+  description: 'An optimized operation used in Transformer models to improve performance
+
+    by combining residual connection (skip connection) addition and Layer Normalization
+
+    (LayerNorm) into a single kernel.
+
+    '
+  for:
+  - skip_layer_norm
+  labels:
+  - fused
+  - Transformer
+  kind:
+  - NeuralNetwork
+  stages:
+  - stable: '2.0'
 - id: slice_backward
   description: 'An automatic differentiation (autograd) function that computes the
     gradient of a tensor slicing operation
@@ -25467,6 +25608,22 @@ ops:
   - Tensor
   stages:
   - alpha: '5.6'
+- id: topk_softmax
+  description: 'Selects the k most likely next-token candicates, sets all others to
+    zero,
+
+    and renormalize the prbabilities of these top candidates.
+
+    '
+  for:
+  - _moe_C.topk_softmax
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - stable: '4.0'
 - id: topk_w8a16
   description: 'Returns the k largest (or smallest) elements of a group-wise FP8 E4M3FN/E5M2
     tensor along the last dimension, dequantizing with per-group scales.
