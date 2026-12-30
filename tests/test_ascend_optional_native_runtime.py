@@ -54,6 +54,8 @@ def test_ascend_registry_loads_native_only_exports_on_the_native_runtime(
             return SimpleNamespace(native_runtime=native_runtime)
         assert level == 1
         loaded.add(name)
+        if name == "_wide_pointwise":
+            return SimpleNamespace(apply=lambda: None)
         return SimpleNamespace(**dict.fromkeys(fromlist, object()))
 
     initializer = Path(native_runtime.__file__).with_name("ops") / "__init__.py"

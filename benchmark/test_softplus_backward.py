@@ -18,6 +18,10 @@ import torch
 
 import flag_gems
 
+if flag_gems.vendor_name == "enflame":
+    # torch_gcu loads triton_kernel_gcu (device aten::softplus_backward) lazily on torch.ops.TRITON_GCU access
+    import triton_kernel_gcu  # noqa: F401
+
 from . import base, consts
 
 

@@ -25,10 +25,6 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_tensor(value, shape, dtype):
     x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
     ref_x = utils.to_reference(x, False)
@@ -45,10 +41,6 @@ def test_fill_tensor(value, shape, dtype):
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_scalar(value, shape, dtype):
     x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
     ref_x = utils.to_reference(x, False)
@@ -63,10 +55,6 @@ def test_fill_scalar(value, shape, dtype):
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_tensor_out(value, shape, dtype):
     x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
     ref_x = utils.to_reference(x, False)
@@ -91,10 +79,6 @@ def test_fill_tensor_out(value, shape, dtype):
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_scalar_out(value, shape, dtype):
     x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
     ref_x = utils.to_reference(x, False)
@@ -113,10 +97,6 @@ def test_fill_scalar_out(value, shape, dtype):
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_scalar_(value, shape, dtype):
     # Test fill_.Scalar
     x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
@@ -210,7 +190,9 @@ def test_fill_tensor_value_gradient_mixed_dtype(value_device, inplace):
         dtype=torch.float32,
         requires_grad=True,
     )
-    ref_value = utils.to_reference(value.detach(), False).requires_grad_()
+    ref_value = (
+        utils.to_reference(value.detach(), False).to(ref.device).requires_grad_(True)
+    )
     native_input = ref.clone() if inplace else ref
     gems_input = actual.clone() if inplace else actual
     native_result = (
@@ -226,7 +208,7 @@ def test_fill_tensor_value_gradient_mixed_dtype(value_device, inplace):
     expected = torch.autograd.grad(native_result, (ref, ref_value), ref_grad)
     result = torch.autograd.grad(gems_result, (actual, value), grad)
     utils.gems_assert_equal(result[0], expected[0])
-    utils.gems_assert_equal(result[1], expected[1])
+    utils.gems_assert_equal(result[1].to(expected[1].device), expected[1])
 
 
 @pytest.mark.parametrize(
@@ -255,14 +237,18 @@ def test_fill_tensor_double_backward(value_device, inplace):
         inp.fill_(scalar) if inplace else torch.fill(inp, scalar)
     )
     gems = flag_gems.fill_tensor_ if inplace else flag_gems.fill_tensor
+    ref_x = utils.to_reference(x.detach(), False).requires_grad_()
+    ref_value = (
+        utils.to_reference(value.detach(), False).to(ref_x.device).requires_grad_(True)
+    )
     expected = gradient(
         native,
-        utils.to_reference(x.detach(), False).requires_grad_(),
-        utils.to_reference(value.detach(), False).requires_grad_(),
+        ref_x,
+        ref_value,
         utils.to_reference(dout.detach(), False).requires_grad_(),
     )
     actual = gradient(gems, x, value, dout)
-    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(actual.to(expected.device), expected)
 
 
 FILL_SLICE_CASES = [
@@ -278,10 +264,6 @@ FILL_SLICE_CASES = [
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.BOOL_TYPES)
 @pytest.mark.parametrize(
     "value", [0, 1, True, float("-inf")], ids=["zero", "one", "true", "neginf"]
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
 )
 def test_fill_scalar_sliced_view(shape, slc, dtype, value):
     if dtype == torch.bool and value == float("-inf"):
@@ -303,10 +285,6 @@ def test_fill_scalar_sliced_view(shape, slc, dtype, value):
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_(value, shape, dtype):
     x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
     ref_x = utils.to_reference(x.clone(), False)
@@ -327,10 +305,6 @@ def test_fill_(value, shape, dtype):
 @pytest.mark.parametrize("shape, slc", FILL_SLICE_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.BOOL_TYPES)
 @pytest.mark.parametrize("value", [0, 1, True], ids=["zero", "one", "true"])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_sliced_view_tensor(shape, slc, dtype, value):
     x = torch.randn(shape, device=flag_gems.device).to(dtype)
     ref_x = utils.to_reference(x, False)
@@ -355,10 +329,6 @@ FILL_STRIDED_VIEW_CASES = [
 @pytest.mark.fill_scalar_
 @pytest.mark.parametrize("shape, slc", FILL_STRIDED_VIEW_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_scalar_strided_view(shape, slc, dtype):
     """In-place fill must only touch the elements of a strided view (Issue #9914)."""
     x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
@@ -375,10 +345,6 @@ def test_fill_scalar_strided_view(shape, slc, dtype):
 @pytest.mark.fill_tensor_
 @pytest.mark.parametrize("shape, slc", FILL_STRIDED_VIEW_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
 def test_fill_tensor_strided_view(shape, slc, dtype):
     """Tensor-valued in-place fill must stay inside a strided view (Issue #9914)."""
     x = torch.ones(shape, device=flag_gems.device, dtype=dtype)

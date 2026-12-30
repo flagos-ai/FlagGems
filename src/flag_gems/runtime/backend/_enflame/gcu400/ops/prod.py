@@ -53,6 +53,9 @@ import triton.language as tl
 from flag_gems.ops.prod import linear_offset, reduction_plan
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.reduction_helpers import normalize_dims
+
+from ..utils import complex_reduction
 
 logger = logging.getLogger("flag_gems.ops.prod")
 
@@ -116,6 +119,80 @@ ROW_SPLIT_BN = 4096
 @triton.jit
 def _reduce_mul(a, b):
     return a * b
+
+
+@triton.jit
+def _complex_prod_mul(ar, ai, br, bi):
+    return ar * br - ai * bi, ar * bi + ai * br
+
+
+@triton.jit
+def _complex_prod_offset(index, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
+    offset = tl.full(index.shape, 0, tl.int64)
+    remaining = index
+    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+        coordinate = remaining % SHAPE[d]
+        remaining = remaining // SHAPE[d]
+        offset += coordinate * STRIDES[d]
+    return offset
+
+
+@libentry()
+@triton.jit
+def _complex_prod_dim_kernel(
+    source,
+    target,
+    M,
+    N,
+    ROW_SHAPE: tl.constexpr,
+    ROW_STRIDES: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDES: tl.constexpr,
+    INPUT_COMPLEX: tl.constexpr,
+    INPUT_CONJ: tl.constexpr,
+    INPUT_NEG: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    step = tl.num_programs(0)
+    num_tile = (M + BLOCK_M - 1) // BLOCK_M
+    row_base = tl.arange(0, BLOCK_M)
+    col_base = tl.arange(0, BLOCK_N)
+    for tile_id in tl.range(pid, num_tile, step):
+        rows = tile_id * BLOCK_M + row_base
+        row_valid = rows < M
+        row_off = _complex_prod_offset(rows, ROW_SHAPE, ROW_STRIDES)
+        acc_r = tl.full([BLOCK_M], 1.0, tl.float32)
+        acc_i = tl.full([BLOCK_M], 0.0, tl.float32)
+        for col_start in tl.range(0, N, BLOCK_N):
+            cols = col_start + col_base
+            col_valid = cols < N
+            col_off = _complex_prod_offset(cols, RED_SHAPE, RED_STRIDES)
+            offsets = row_off[:, None] + col_off[None, :]
+            valid = row_valid[:, None] & col_valid[None, :]
+            if INPUT_COMPLEX:
+                real = tl.load(source + 2 * offsets, mask=valid, other=0.0)
+                imag = tl.load(source + 2 * offsets + 1, mask=valid, other=0.0)
+                if INPUT_CONJ:
+                    imag = -imag
+            else:
+                real = tl.load(source + offsets, mask=valid, other=0.0)
+                imag = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
+            if INPUT_NEG:
+                real = -real
+                imag = -imag
+            real = tl.where(valid, real.to(tl.float32), 1.0)
+            imag = tl.where(valid, imag.to(tl.float32), 0.0)
+            tile_r, tile_i = tl.reduce(
+                (real, imag), axis=1, combine_fn=_complex_prod_mul
+            )
+            new_r = acc_r * tile_r - acc_i * tile_i
+            new_i = acc_r * tile_i + acc_i * tile_r
+            acc_r = new_r
+            acc_i = new_i
+        tl.store(target + 2 * rows, acc_r, mask=row_valid)
+        tl.store(target + 2 * rows + 1, acc_i, mask=row_valid)
 
 
 @libentry()
@@ -675,12 +752,11 @@ def _launch_dim_prod(inp, out, M, N, K):
 
 
 def _normalize_dtype(inp, dtype):
-    """Keep dtype normalization consistent with sum.py (bool goes through integer)."""
+    """Match aten output dtype inference: non-floating inputs accumulate as int64."""
     if dtype is None:
         dtype = inp.dtype
-        if dtype == torch.bool:
-            inp = inp.to(torch.int32)
-            dtype = torch.int32
+        if not (dtype.is_floating_point or dtype.is_complex):
+            dtype = torch.int64
     return inp, dtype
 
 
@@ -1169,8 +1245,67 @@ class _ProdFunction(torch.autograd.Function):
         return (_prod_backward(x, grad, y, ctx.dim, ctx.keepdim), None, None, None)
 
 
+def _complex_prod(inp, dim, keepdim, dtype):
+    if dtype is None:
+        dtype = inp.dtype
+    if dtype != torch.complex64:
+        return complex_reduction(inp, dim, keepdim, dtype=dtype, operation="prod")
+    dims = sorted(normalize_dims(inp, dim))
+    spectators = [d for d in range(inp.ndim) if d not in dims]
+    row_shape = tuple(inp.shape[d] for d in spectators)
+    row_strides = tuple(inp.stride(d) for d in spectators)
+    red_shape = tuple(inp.shape[d] for d in dims)
+    red_strides = tuple(inp.stride(d) for d in dims)
+    M = math.prod(row_shape) if row_shape else 1
+    N = math.prod(red_shape) if red_shape else 1
+    out_shape = (
+        tuple(1 if d in dims else inp.shape[d] for d in range(inp.ndim))
+        if keepdim
+        else row_shape
+    )
+    if M == 0:
+        return torch.empty(out_shape, dtype=dtype, device=inp.device)
+    if N == 0:
+        return torch.ones(out_shape, dtype=dtype, device=inp.device)
+    result = torch.empty(out_shape, dtype=dtype, device=inp.device)
+    input_complex = inp.is_complex()
+    if input_complex:
+        component_dtype = {
+            torch.complex32: tl.float16,
+            torch.complex64: tl.float32,
+            torch.complex128: tl.float64,
+        }[inp.dtype]
+        source = triton.reinterpret(inp, component_dtype)
+    else:
+        source = inp
+    target = torch.view_as_real(result)
+    block_m = 4
+    block_n = _min(triton.next_power_of_2(N), 256)
+    grid = _min(MAX_GRID, triton.cdiv(M, block_m))
+    with torch_device_fn.device(inp.device):
+        _complex_prod_dim_kernel[(grid,)](
+            source,
+            target,
+            M,
+            N,
+            row_shape,
+            row_strides,
+            red_shape,
+            red_strides,
+            INPUT_COMPLEX=input_complex,
+            INPUT_CONJ=input_complex and inp.is_conj(),
+            INPUT_NEG=inp.is_neg(),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=1,
+        )
+    return result
+
+
 def _prod_raw(inp, *, dtype=None):
     logger.debug("GEMS_ENFLAME_GCU400 PROD")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return _complex_prod(inp, None, False, dtype)
 
     inp, dtype = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
@@ -1194,6 +1329,8 @@ def prod(inp, *, dtype=None):
 
 def _prod_dim_raw(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_ENFLAME_GCU400 PROD_DIM")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return _complex_prod(inp, dim, keepdim, dtype)
 
     if not (-inp.ndim <= dim < inp.ndim):
         raise IndexError(
