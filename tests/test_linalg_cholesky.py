@@ -21,6 +21,18 @@ from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
 
+def _check_ascend_cholesky(shape, dtype, *, upper=False):
+    if dtype == torch.float64:
+        pytest.skip("Ascend does not support float64 Cholesky")
+    # Construct the matrix and reference on CPU to avoid native NPU Cholesky.
+    B = torch.randn(shape, dtype=dtype, device="cpu")
+    A = B @ B.transpose(-2, -1) + torch.eye(shape[-1], dtype=dtype, device="cpu") * 0.1
+    ref_out = torch.linalg.cholesky(A, upper=upper)
+    inp = A.to(flag_gems.device)
+    res_out = flag_gems.linalg_cholesky(inp, upper=upper)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
 @pytest.mark.linalg_cholesky
 @pytest.mark.parametrize("shape", [(2, 2), (4, 4), (8, 8), (16, 16), (32, 32)])
 # Cholesky only supports float32/float64; fp16/bf16 not supported by PyTorch.
@@ -29,6 +41,8 @@ from .accuracy_utils import _SKIP_FP64
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_linalg_cholesky(shape, dtype):
+    if flag_gems.vendor_name == "ascend":
+        return _check_ascend_cholesky(shape, dtype)
     # Create a positive-definite matrix: A = B @ B^T + I
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
@@ -58,6 +72,8 @@ def test_linalg_cholesky(shape, dtype):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_linalg_cholesky_upper(shape, dtype):
+    if flag_gems.vendor_name == "ascend":
+        return _check_ascend_cholesky(shape, dtype, upper=True)
     # Test with upper=True
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
@@ -87,6 +103,8 @@ def test_linalg_cholesky_upper(shape, dtype):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_linalg_cholesky_batch(shape, dtype):
+    if flag_gems.vendor_name == "ascend":
+        return _check_ascend_cholesky(shape, dtype)
     # Create positive-definite matrices for batched input: A = B @ B^T + I
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")

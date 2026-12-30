@@ -217,8 +217,12 @@ def fp8_paged_mqa_logits(
     max_model_len: int,
 ) -> torch.Tensor:
     logger.debug("GEMS FP8_PAGED_MQA_LOGITS")
-    assert q.is_cuda and kv_cache.is_cuda and weights.is_cuda
-    assert context_lens.is_cuda and block_tables.is_cuda
+    assert q.is_cuda or (
+        runtime.device.vendor_name == "ascend" and q.device.type == "npu"
+    )
+    assert all(
+        t.device == q.device for t in (kv_cache, weights, context_lens, block_tables)
+    )
 
     batch_size, next_n, heads, dim = q.size()
     num_blocks, block_size, one, dim_plus_4 = kv_cache.size()

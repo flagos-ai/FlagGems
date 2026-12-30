@@ -19,7 +19,11 @@ import flag_gems
 
 from .. import accuracy_utils as utils
 
-FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported else []
+HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
+    flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+)
+ASCEND_FP8 = flag_gems.vendor_name == "ascend" and HAS_NATIVE_FP8
+FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported or ASCEND_FP8 else []
 
 pytestmark = pytest.mark.skipif(
     not FP8_DTYPES or flag_gems.vendor_name == "enflame",
@@ -34,10 +38,6 @@ ROPE_DIM = 64
 NUM_HEADS = 8
 MAX_POS = 4096
 MXFP4_BLOCK_SIZE = 32
-
-HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
-    flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
-)
 
 
 def _supports_mxfp4_ptx():
@@ -123,7 +123,9 @@ def _reference_mxfp4(q_rot, weights, softmax_scale, head_scale):
 
 
 @pytest.mark.fused_indexer_q_rope_quant
-@pytest.mark.skipif(flag_gems.device != "cuda", reason="requires CUDA")
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" and not ASCEND_FP8, reason="requires CUDA or Ascend FP8"
+)
 @pytest.mark.skipif(not HAS_NATIVE_FP8, reason="requires native float8_e4m3fn support")
 @pytest.mark.parametrize("num_tokens", [1, 7, 32])
 @pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])

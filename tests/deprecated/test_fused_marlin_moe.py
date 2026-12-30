@@ -543,7 +543,7 @@ def test_fused_marlin_moe_w4a16_int4(config, dtype, apply_router_weight_on_input
         ti,
         apply_router_weight_on_input=apply_router_weight_on_input,
     )
-    torch.cuda.synchronize()
+    flag_gems.runtime.torch_device_fn.synchronize()
 
     max_diff = compute_max_diff(result.float(), ref)
     assert max_diff < 0.04, f"max_diff={max_diff:.4f}"
@@ -578,7 +578,7 @@ def test_fused_marlin_moe_w8a16_int8(config, dtype):
         quant_type_id=QUANT_TYPE_UINT8B128,
     )
     ref = _reference_swiglu_moe(hs, w1_ref, w2_ref, tw, ti)
-    torch.cuda.synchronize()
+    flag_gems.runtime.torch_device_fn.synchronize()
     # INT8 should be tighter than INT4; same vLLM Marlin metric.
     max_diff = compute_max_diff(result.float(), ref)
     assert max_diff < 0.04, f"max_diff={max_diff:.4f}"
@@ -622,7 +622,7 @@ def test_fused_marlin_moe_w4a16_mxfp4(config, dtype):
         group_size=MXFP4_GROUP_SIZE,
     )
     ref = _reference_swiglu_moe(hs, w1_ref, w2_ref, tw, ti)
-    torch.cuda.synchronize()
+    flag_gems.runtime.torch_device_fn.synchronize()
 
     max_diff = compute_max_diff(result.float(), ref)
     assert max_diff < 0.04, f"max_diff={max_diff:.4f}"

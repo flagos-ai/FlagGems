@@ -23,6 +23,7 @@ from .. import conftest as cfg
 
 random.seed(42)
 
+ASCEND_TEST_NUM_SMS = 80
 
 try:
     from vllm.utils.deep_gemm import get_num_sms, get_paged_mqa_logits_metadata
@@ -37,7 +38,8 @@ except Exception:
 # size).  Keep the native comparison to that one case; every other block size
 # is checked against the CPU mirror below.
 DEEPGEMM_REFERENCE = bool(
-    DEEPGEMM_AVAILABLE
+    flag_gems.vendor_name != "ascend"
+    and DEEPGEMM_AVAILABLE
     and torch.cuda.is_available()
     and torch.cuda.get_device_capability()[0] == 9
 )
@@ -93,11 +95,12 @@ def _reference(context_lens_2d, block_kv, num_sms):
     return _cpu_reference(context_lens_2d.cpu(), num_sms)
 
 
-# Without DeepGEMM the reference runs on CPU, which this kernel test reaches
-# through CUDA tensors; devices other than CUDA keep skipping as before.
+# On Ascend use the existing CPU reference and a fixed scheduling width.
 pytestmark = pytest.mark.skipif(
-    not DEEPGEMM_REFERENCE and not torch.cuda.is_available(),
-    reason="vllm with deep_gemm (or a CUDA device) is required.",
+    not DEEPGEMM_REFERENCE
+    and not torch.cuda.is_available()
+    and flag_gems.vendor_name != "ascend",
+    reason="vllm with deep_gemm (or a CUDA/Ascend device) is required.",
 )
 
 # Shape configs for QUICK_MODE
@@ -116,11 +119,13 @@ def test_get_paged_mqa_logits_metadata(batch_size, next_n, avg_ctx_len, block_kv
         torch.randint(
             int(0.8 * avg_ctx_len), int(1.2 * avg_ctx_len), (batch_size, next_n)
         )
-        .cuda()
+        .to(flag_gems.device)
         .to(torch.int32)
     )
 
-    if DEEPGEMM_REFERENCE:
+    if flag_gems.vendor_name == "ascend":
+        num_sms = ASCEND_TEST_NUM_SMS
+    elif DEEPGEMM_REFERENCE:
         num_sms = get_num_sms()
     else:
         num_sms = torch.cuda.get_device_properties(

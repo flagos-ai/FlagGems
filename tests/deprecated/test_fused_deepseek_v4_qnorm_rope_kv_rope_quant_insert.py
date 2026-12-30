@@ -22,6 +22,11 @@ from ..conftest import QUICK_MODE
 
 
 def is_support_fp8e4nv():
+    if flag_gems.vendor_name == "ascend":
+        return (
+            hasattr(torch, "float8_e4m3fn")
+            and flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+        )
     major, minor = get_device_capability()
     return major * 10 + minor >= 89
 
@@ -242,7 +247,7 @@ def k_cache_compare(
 
 
 def ref_impl(q, kv, k_cache, slot_mapping, positions, cos_sin_cache, eps, bs):
-    if VLLM_REF_AVAILABLE:
+    if VLLM_REF_AVAILABLE and flag_gems.vendor_name != "ascend":
         torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
             q, kv, k_cache, slot_mapping, positions, cos_sin_cache, eps, bs
         )
@@ -273,7 +278,7 @@ def fused_impl(q, kv, k_cache, slot_mapping, positions, cos_sin_cache, eps, bs):
 @pytest.mark.parametrize("n_heads", [8, 64])
 def test_q_path_matches_reference(num_tokens: int, n_heads: int):
     torch.manual_seed(0)
-    device = "cuda"
+    device = flag_gems.device
     dtype = torch.bfloat16
     eps = 1e-6
     max_pos = max(4096, num_tokens)
@@ -333,7 +338,7 @@ def _ue8m0_per_block_scales(kv_roped_nope_f32: torch.Tensor, qblock: int):
 @pytest.mark.parametrize("block_size", [16, 64])
 def test_kv_path_matches_reference(num_tokens: int, block_size: int):
     torch.manual_seed(1)
-    device = "cuda"
+    device = flag_gems.device
     dtype = torch.bfloat16
     eps = 1e-6
     max_pos = max(4096, num_tokens)
@@ -384,7 +389,7 @@ def test_kv_path_with_dp_padding(num_tokens: int, pad: int, block_size: int):
     """slot_mapping.size(0) < q.size(0): the kernel must skip padded
     tokens in the KV branch while still running Q-norm+RoPE on all rows."""
     torch.manual_seed(3)
-    device = "cuda"
+    device = flag_gems.device
     dtype = torch.bfloat16
     eps = 1e-6
     max_pos = max(4096, num_tokens)
@@ -442,11 +447,17 @@ def test_combined_q_and_kv(num_tokens: int, n_heads: int, block_size: int):
     # Peak memory is ~6x the bf16 q bytes, mostly the PyTorch reference holding q
     # in fp32 for rmsnorm; skip shapes that cannot fit on this device.
     q_bytes = num_tokens * n_heads * HEAD_DIM * 2
-    if 6.1 * q_bytes > torch.cuda.mem_get_info()[0]:
-        pytest.skip("not enough free device memory for this shape")
+    device_api = flag_gems.runtime.torch_device_fn
+    if hasattr(device_api, "mem_get_info"):
+        try:
+            free_mem, _ = device_api.mem_get_info()
+        except Exception:
+            free_mem = None
+        if free_mem is not None and 6.1 * q_bytes > free_mem:
+            pytest.skip("not enough free device memory for this shape")
 
     torch.manual_seed(2)
-    device = "cuda"
+    device = flag_gems.device
     dtype = torch.bfloat16
     eps = 1e-6
     max_pos = max(4096, num_tokens)

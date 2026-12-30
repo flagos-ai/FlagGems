@@ -902,7 +902,7 @@ def fft(x: torch.Tensor) -> torch.Tensor:
       decomposition with precomputed DFT/twiddle tables.
     """
     logger.debug("GEMS FFT")
-    assert x.is_cuda, "input must be on CUDA"
+    assert x.is_cuda or x.device.type == "npu", "input must be on CUDA or NPU"
     assert x.ndim == 2, "input must be 2D (M, N)"
     m, n = x.shape
     if not _is_power_of_two(n):

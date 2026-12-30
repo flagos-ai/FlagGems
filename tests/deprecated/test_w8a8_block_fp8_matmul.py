@@ -22,10 +22,9 @@ from ..conftest import QUICK_MODE
 
 FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported else []
 
-pytestmark = pytest.mark.skipif(
-    not FP8_DTYPES,
-    reason="the device does not support FP8 (no FP8 hardware)",
-)
+ASCEND_DTYPES = [torch.float32]
+if flag_gems.vendor_name == "ascend" and flag_gems.SUPPORTED_FP8_DTYPE != torch.float32:
+    ASCEND_DTYPES.append(flag_gems.SUPPORTED_FP8_DTYPE)
 
 if QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
@@ -42,6 +41,10 @@ FP8_MNK_SHAPES = [
 
 
 @pytest.mark.w8a8_block_fp8_matmul
+@pytest.mark.skipif(
+    not FP8_DTYPES,
+    reason="the device does not support FP8 (no FP8 hardware)",
+)
 @pytest.mark.parametrize("M,N,K", FP8_MNK_SHAPES)
 def test_w8a8_block_fp8_matmul(M, N, K):
     if flag_gems.vendor_name in {"mthreads", "enflame"}:
@@ -60,6 +63,18 @@ def test_w8a8_block_fp8_matmul(M, N, K):
         else:
             dtype = torch.float32
 
+    _check_w8a8_block_fp8_matmul(M, N, K, dtype)
+
+
+@pytest.mark.w8a8_block_fp8_matmul
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend test")
+@pytest.mark.parametrize("M,N,K", FP8_MNK_SHAPES)
+@pytest.mark.parametrize("dtype", ASCEND_DTYPES)
+def test_w8a8_block_fp8_matmul_ascend(M, N, K, dtype):
+    _check_w8a8_block_fp8_matmul(M, N, K, dtype)
+
+
+def _check_w8a8_block_fp8_matmul(M, N, K, dtype):
     device = flag_gems.device
     block_n = 128
     block_k = 128

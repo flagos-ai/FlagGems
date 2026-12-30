@@ -216,6 +216,11 @@ ADDITIONAL_CONV_TRANSPOSE2D_CASES = [
 
 def _skip_if_unsupported_test_device(dtype):
     if (
+        flag_gems.vendor_name == "ascend"
+        and torch.device(flag_gems.device).type == "npu"
+    ):
+        return
+    if (
         flag_gems.vendor_name != "enflame"
         and torch.device(flag_gems.device).type != "cuda"
     ):

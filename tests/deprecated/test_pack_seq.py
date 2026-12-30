@@ -22,11 +22,13 @@ from .. import accuracy_utils as utils
 from .. import conftest as cfg
 
 # =============================================================================
-# CUDA / Hopper check for FP8
+# FP8 test availability
 # =============================================================================
 
 
-def is_cuda_available():
+def _can_test_fp8():
+    if flag_gems.vendor_name == "ascend":
+        return flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
     if flag_gems.device != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -36,7 +38,7 @@ def is_cuda_available():
     return sm_version_num >= 90 and sm_version_num < 100
 
 
-CUDA_AVAILABLE = is_cuda_available()
+FP8_AVAILABLE = _can_test_fp8()
 
 
 def _ref_pack_seq(x, lengths, pad_value=-float("inf")):
@@ -232,8 +234,8 @@ def test_pack_seq_block_sizes(block_t, block_d):
 
 @pytest.mark.pack_seq_triton
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE,
-    reason="requires NVIDIA Hopper architecture for FP8",
+    not FP8_AVAILABLE,
+    reason="requires NVIDIA Hopper or Ascend with FP8 e4m3fn",
 )
 @pytest.mark.parametrize(
     "N, H, D, lengths_list",
@@ -259,8 +261,8 @@ def test_pack_seq_fp8_basic(N, H, D, lengths_list):
 
 @pytest.mark.pack_seq_triton
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE,
-    reason="requires NVIDIA Hopper architecture for FP8",
+    not FP8_AVAILABLE,
+    reason="requires NVIDIA Hopper or Ascend with FP8 e4m3fn",
 )
 def test_pack_seq_fp8_custom_padding():
     FP8 = torch.float8_e4m3fn
@@ -281,8 +283,8 @@ def test_pack_seq_fp8_custom_padding():
 
 @pytest.mark.pack_seq_triton
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE,
-    reason="requires NVIDIA Hopper architecture for FP8",
+    not FP8_AVAILABLE,
+    reason="requires NVIDIA Hopper or Ascend with FP8 e4m3fn",
 )
 def test_pack_seq_fp8_default_inf_padding():
     FP8 = torch.float8_e4m3fn
@@ -297,8 +299,8 @@ def test_pack_seq_fp8_default_inf_padding():
 
 @pytest.mark.pack_seq_triton
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE,
-    reason="requires NVIDIA Hopper architecture for FP8",
+    not FP8_AVAILABLE,
+    reason="requires NVIDIA Hopper or Ascend with FP8 e4m3fn",
 )
 @pytest.mark.parametrize("block_t, block_d", [(32, 32), (64, 64), (128, 128)])
 def test_pack_seq_fp8_block_sizes(block_t, block_d):

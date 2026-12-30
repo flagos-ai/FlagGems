@@ -21,7 +21,17 @@ from .. import accuracy_utils as utils
 from .. import conftest as cfg
 
 
-def _init_vllm():
+def _torch_ref(logits, prompt_mask, output_mask, penalties):
+    for i in range(logits.shape[0]):
+        m = prompt_mask[i] | output_mask[i]
+        logits[i][m] = torch.where(
+            logits[i][m] > 0, logits[i][m] / penalties[i], logits[i][m] * penalties[i]
+        )
+
+
+def _init_ref_fn():
+    if flag_gems.vendor_name == "ascend":
+        return _torch_ref, True
     if not torch.cuda.is_available():
         return None, False
     try:
@@ -39,18 +49,10 @@ def _init_vllm():
         torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
         return fn, True
     except (ImportError, RuntimeError, AttributeError):
-
-        def fallback(logits, pm, om, pens):
-            for i in range(logits.shape[0]):
-                m = pm[i] | om[i]
-                logits[i][m] = torch.where(
-                    logits[i][m] > 0, logits[i][m] / pens[i], logits[i][m] * pens[i]
-                )
-
-        return fallback, True
+        return _torch_ref, True
 
 
-_vllm_fn, _VLLM_OK = _init_vllm()
+_ref_fn, _REF_OK = _init_ref_fn()
 
 if cfg.QUICK_MODE:
     _REP_PENALTY_CFG = {
@@ -58,7 +60,7 @@ if cfg.QUICK_MODE:
             (1, 1024),
         ],
         "penalties": [1.0, 1.2],
-        "device": torch.device("cuda:0"),
+        "device": torch.device(flag_gems.device),
     }
 else:
     _REP_PENALTY_CFG = {
@@ -72,14 +74,12 @@ else:
             (8, 8192),
         ],
         "penalties": [1.0, 1.2, 1.5],
-        "device": torch.device("cuda:0"),
+        "device": torch.device(flag_gems.device),
     }
 
 
 @pytest.mark.apply_repetition_penalties
-@pytest.mark.skipif(
-    not _VLLM_OK or not torch.cuda.is_available(), reason="need VLLM+CUDA"
-)
+@pytest.mark.skipif(not _REF_OK, reason="CUDA or Ascend device required")
 @pytest.mark.parametrize("shape", _REP_PENALTY_CFG["shapes"])
 @pytest.mark.parametrize("penalty", _REP_PENALTY_CFG["penalties"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -99,9 +99,9 @@ def test_apply_repetition_penalty(shape, penalty, dtype, mask_mode):
 
     penalties = torch.full((shape[0],), penalty, dtype=dtype, device=device)
 
-    logits_vllm = logits.clone()
-    _vllm_fn(logits_vllm, prompt_mask.clone(), output_mask.clone(), penalties.clone())
-    ref = utils.to_reference(logits_vllm, True).to(dtype)
+    logits_ref = logits.clone()
+    _ref_fn(logits_ref, prompt_mask.clone(), output_mask.clone(), penalties.clone())
+    ref = utils.to_reference(logits_ref, True).to(dtype)
 
     flag_gems.apply_repetition_penalties(logits, prompt_mask, output_mask, penalties)
     res = utils.to_reference(logits, True).to(dtype)

@@ -129,6 +129,10 @@ def _fht_fused_7stage(
 # ============================================================
 
 
+@triton.autotune(
+    configs=[triton.Config({"multibuffer": mb}) for mb in (True, False)],
+    key=["ROWS_PER_PROGRAM", "DIM", "LOG_N"],
+)
 @triton.jit
 def _fht_fused_generic(
     IN_ptr,
@@ -160,7 +164,7 @@ def _fht_fused_generic(
             row_off = row_id * DIM
 
             for s in tl.static_range(LOG_N):
-                stride_s: tl.constexpr = 1 << s
+                stride_s = 1 << s
                 is_upper = (offsets & stride_s) == 0
 
                 if s == 0:
@@ -309,3 +313,52 @@ def hadamard_transform(x, scale=1.0):
     the next power of 2.
     """
     return HadamardTransformFn.apply(x, scale)
+
+
+# Signs for each output row of the column transform, in reduction order.
+_MN_SIGNS = {
+    3: ("+++", "+-+", "++-"),
+    5: ("+++++", "+-+-+", "++-+-", "+----", "+++--"),
+    7: ("+++++++", "+-+-+-+", "++-+-+-", "+------", "+++----", "+-++-++", "++--++-"),
+}
+
+
+def _launch_mn(x: torch.Tensor, M: int, scale: float) -> torch.Tensor:
+    """Apply the column transform in FP32, then use the Ascend row FHT."""
+    from .add import add
+    from .stack import stack
+
+    *leading, dim = x.shape
+    batch = x.numel() // dim
+    n_cols = dim // M
+    xm = x.reshape(batch, M, n_cols).contiguous().to(torch.float32)
+    cols = xm.unbind(dim=1)
+    rows = []
+    for signs in _MN_SIGNS[M]:
+        row = cols[0]
+        for sign, col in zip(signs[1:], cols[1:]):
+            row = add(row, col, alpha=1 if sign == "+" else -1)
+        rows.append(row)
+    ym = stack(rows, dim=1).reshape(batch * M, n_cols)
+    out = _hadamard_transform_fwd(ym, scale)
+    return out.to(x.dtype).reshape(*leading, dim)
+
+
+def hadamard_transform_12N(x, scale=1.0):
+    """Hadamard transform for dim = 3 * 2^k (e.g. 1536, 3072, 6144, 12288)."""
+    return _launch_mn(x, M=3, scale=scale)
+
+
+def hadamard_transform_20N(x, scale=1.0):
+    """Hadamard transform for dim = 5 * 2^k (e.g. 5120, 10240, 20480)."""
+    return _launch_mn(x, M=5, scale=scale)
+
+
+def hadamard_transform_28N(x, scale=1.0):
+    """Hadamard transform for dim = 7 * 2^k (e.g. 7168, 14336, 28672)."""
+    return _launch_mn(x, M=7, scale=scale)
+
+
+def hadamard_transform_40N(x, scale=1.0):
+    """Hadamard transform for dim = 5 * 2^k (e.g. 10240, 20480, 40960)."""
+    return _launch_mn(x, M=5, scale=scale)

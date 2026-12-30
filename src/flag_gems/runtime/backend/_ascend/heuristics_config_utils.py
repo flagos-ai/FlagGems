@@ -433,9 +433,29 @@ HEURISTICS_CONFIGS = {
         "BLOCK_SIZE": vdot_heur_block_size,
     },
     "mha_block_16": {
-        "BLOCK_M": lambda args: 16,  # 16
-        "BLOCK_N": lambda args: 16,  # 64
-        "num_warps": lambda args: 4,  # 4
-        "num_stages": lambda args: 3,  # 3
+        "BLOCK_M": lambda args: 16,
+        "BLOCK_N": lambda args: 16,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 1,
+    },
+    # args[33] is the head size in fwd_params.__slots__. For large heads,
+    # bound the paged K/V offset tiles to fit in the Ascend UB.
+    "mha_block_128": {
+        "BLOCK_M": lambda args: 128 if args[33] <= 128 else 32,
+        "BLOCK_N": lambda args: 32 if args[33] <= 128 else 16,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 1,
+    },
+    "mha_block_64": {
+        "BLOCK_M": lambda args: 32 if args[33] > 128 else 64,
+        "BLOCK_N": lambda args: 16 if args[33] > 128 else 32,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 1,
+    },
+    "mha_block_32": {
+        "BLOCK_M": lambda args: 32,
+        "BLOCK_N": lambda args: 16 if args[33] > 128 else 32,
+        "num_warps": lambda args: 4,
+        "num_stages": lambda args: 1,
     },
 }

@@ -49,8 +49,8 @@ else:
     NUM_ROWS_NONZERO = [1, 16]
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="CUDA device required",
+    flag_gems.vendor_name != "ascend" and not torch.cuda.is_available(),
+    reason="CUDA or Ascend device required",
 )
 
 # --- vLLM CUDA reference (optional) ---
@@ -62,7 +62,8 @@ else:
     vllm_top_k_per_row_prefill = getattr(torch.ops._C, "top_k_per_row_prefill", None)
 
 HAS_VLLM_TOP_K_PREFILL = (
-    vllm_top_k_per_row_prefill is not None
+    flag_gems.vendor_name != "ascend"
+    and vllm_top_k_per_row_prefill is not None
     and torch._C._dispatch_has_kernel_for_dispatch_key(
         "_C::top_k_per_row_prefill", "CUDA"
     )

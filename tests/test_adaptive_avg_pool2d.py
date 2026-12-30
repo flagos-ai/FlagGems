@@ -163,9 +163,17 @@ def test_accuracy_adaptive_avg_pool2d_out_layout(shape, output_size, out_layout,
             ..., ::2
         ]
     elif out_layout == "channels_last":
-        res_out = torch.empty(
-            out_shape, dtype=dtype, device=flag_gems.device
-        ).contiguous(memory_format=torch.channels_last)
+        if flag_gems.vendor_name == "ascend":
+            # torch_npu does not support contiguous(memory_format=channels_last);
+            # build the same NHWC-strided view via permute instead.
+            n, c, h, w = out_shape
+            res_out = torch.empty(
+                (n, h, w, c), dtype=dtype, device=flag_gems.device
+            ).permute(0, 3, 1, 2)
+        else:
+            res_out = torch.empty(
+                out_shape, dtype=dtype, device=flag_gems.device
+            ).contiguous(memory_format=torch.channels_last)
     else:
         res_out = torch.empty(out_shape, dtype=dtype, device=flag_gems.device)
 

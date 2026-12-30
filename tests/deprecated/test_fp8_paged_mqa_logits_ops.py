@@ -42,15 +42,25 @@ from ..accuracy_utils import gems_assert_close, to_reference
 # The vLLM/DeepGEMM reference kernel is CUDA Hopper only. Vendors listed here
 # are validated against the dequantized torch reference below so that the
 # accuracy cases still run instead of skipping the whole file.
-TORCH_REFERENCE_VENDORS = ("enflame",)
+ASCEND_FP8 = (
+    flag_gems.vendor_name == "ascend"
+    and hasattr(torch, "float8_e4m3fn")
+    and flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+)
+TORCH_REFERENCE_VENDORS = ("enflame", "ascend")
 USE_DEEPGEMM_REFERENCE = (
     VLLM_AVAILABLE and flag_gems.vendor_name not in TORCH_REFERENCE_VENDORS
 )
-_IS_ENFLAME = flag_gems.vendor_name in TORCH_REFERENCE_VENDORS
-_SKIP_VLLM = not _IS_ENFLAME and not VLLM_AVAILABLE
-_SKIP_CUDA = not _IS_ENFLAME and not torch.cuda.is_available()
-_SKIP_DEEPGEMM = not _IS_ENFLAME and not DEEPGEMM_AVAILABLE
-_SKIP_SM90 = not _IS_ENFLAME and not SM90_AVAILABLE
+_USE_TORCH_REF = flag_gems.vendor_name in TORCH_REFERENCE_VENDORS
+_SKIP_VLLM = not _USE_TORCH_REF and not VLLM_AVAILABLE
+_SKIP_CUDA = not _USE_TORCH_REF and not torch.cuda.is_available()
+_SKIP_DEEPGEMM = not _USE_TORCH_REF and not DEEPGEMM_AVAILABLE
+_SKIP_SM90 = not _USE_TORCH_REF and not SM90_AVAILABLE
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend" and not ASCEND_FP8,
+    reason="requires FP8 on Ascend",
+)
+
 # Shape configs for QUICK_MODE
 if cfg.QUICK_MODE:
     BATCH_NEXTN_SHAPES = [(4, 1)]
@@ -254,6 +264,11 @@ def test_accuracy_fp8_paged_mqa_logits(clean_logits: bool):
         max_model_len,
     )
 
+    if ASCEND_FP8:
+        # The torch reference also defines the -inf padding outside the causal window.
+        gems_assert_close(res_out, ref_out, torch.float32, atol=5e-2, reduce_dim=1)
+        return
+
     mask = _build_mask(
         context_lens, batch_size, next_n, max_model_len, flag_gems.device
     )
@@ -356,6 +371,11 @@ def test_accuracy_fp8_paged_mqa_logits_param(batch_size, next_n, heads, index_di
         block_tables,
         max_model_len,
     )
+
+    if ASCEND_FP8:
+        # The torch reference also defines the -inf padding outside the causal window.
+        gems_assert_close(res_out, ref_out, torch.float32, atol=5e-2, reduce_dim=1)
+        return
 
     mask = _build_mask(
         context_lens, batch_size, next_n, max_model_len, flag_gems.device

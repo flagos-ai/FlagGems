@@ -22,11 +22,13 @@ from .. import accuracy_utils as utils
 from .. import conftest as cfg
 
 # =============================================================================
-# CUDA available check for FP8
+# FP8 test availability
 # =============================================================================
 
 
-def _is_cuda_available():
+def _can_test_fp8():
+    if flag_gems.vendor_name == "ascend":
+        return flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
     if flag_gems.device != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -36,7 +38,7 @@ def _is_cuda_available():
     return sm_version_num >= 90 and sm_version_num < 100
 
 
-CUDA_AVAILABLE = _is_cuda_available()
+FP8_AVAILABLE = _can_test_fp8()
 
 
 def _ref_pack_seq(x, lengths, pad_value=-float("inf")):
@@ -210,8 +212,8 @@ def test_unpack_seq_3d_edge_cases(dtype):
 
 @pytest.mark.unpack_seq_triton
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE,
-    reason="requires NVIDIA Hopper architecture for FP8",
+    not FP8_AVAILABLE,
+    reason="requires NVIDIA Hopper or Ascend with FP8 e4m3fn",
 )
 def test_pack_unpack_fp8_roundtrip():
     FP8 = torch.float8_e4m3fn

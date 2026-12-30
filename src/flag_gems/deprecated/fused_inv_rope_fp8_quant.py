@@ -19,10 +19,12 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.device_info import get_device_capability
 
-if torch_device_fn.is_available() and get_device_capability() >= (9, 0):
+if torch_device_fn.is_available() and (
+    get_device_capability() >= (9, 0) or device.vendor_name == "ascend"
+):
     SUPPORTED_FP8_DTYPE = torch.float8_e4m3fn
 else:
     SUPPORTED_FP8_DTYPE = torch.float32

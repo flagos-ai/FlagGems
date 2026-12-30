@@ -297,6 +297,11 @@ def kron(A, B):
         out_batch1 = a_batch1 * b_batch1
         indice_tile_size = 256
         grid_for_indice = (triton.cdiv(batch_size, indice_tile_size),)
+        index_options = {}
+        if runtime.device.vendor_name == "ascend":
+            index_options["bisheng_options"] = (
+                "-mllvm --cce-enable-dynamic-misched=true"
+            )
         with torch_device_fn.device(A.device):
             calculate_batch_indices_kernel[grid_for_indice](
                 batch_indices,
@@ -307,6 +312,7 @@ def kron(A, B):
                 out_batch0,
                 out_batch1,
                 BLOCK_SIZE=indice_tile_size,
+                **index_options,
             )
             grid = lambda meta: (
                 batch_size
