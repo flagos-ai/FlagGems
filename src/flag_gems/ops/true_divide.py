@@ -20,10 +20,17 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.div import true_divide as _div_true_divide
+from flag_gems.runtime import device
 
 logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
+if device.vendor_name == "metax":
+    # The 4/5-D strided tile at BLOCK=4096 exceeds the C550 per-thread
+    # private-memory limit (kernel request 6-7 KB/thread vs the 4 KB system
+    # cap), so the launch fails with "memory size or pointer value too large
+    # to fit in 32 bit". 2048 fits with headroom for NDIM=8 stride math.
+    _BLOCK = 2048
 _NUM_WARPS = 1
 _MAX_DIMS = 8
 _MAX_GRID = 65535
