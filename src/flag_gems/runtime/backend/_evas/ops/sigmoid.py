@@ -2,22 +2,43 @@ import logging
 
 import triton
 import triton.language as tl
+from triton.language import core
 
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
-# exp2 = tl_extra_shim.exp2
+
+
+@core.extern
+def _evas_sigmoid(x, _semantic=None):
+    return core.extern_elementwise(
+        "evas",
+        "",
+        [x],
+        {
+            (core.dtype("fp16"),): ("__evas_sigmoid_f16", core.dtype("fp16")),
+            (core.dtype("fp32"),): ("__evas_sigmoid_f32", core.dtype("fp32")),
+            (core.dtype("bf16"),): ("__evas_sigmoid_bf16", core.dtype("bf16")),
+        },
+        is_pure=True,
+        _semantic=_semantic,
+    )
+
+
+# Older EVAS compilers do not lower the named sigmoid operation.
+_HAS_EVAS_SIGMOID = tl.constexpr(hasattr(tl_extra_shim, "sigmoid"))
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sigmoid_forward(x):
-    # log2e: tl.constexpr = math.log2(math.e)
-    # triton 3.0.0 disallow calling non-jitted function inside jitted function, even if it is in
-    # the rhs of an assignment to a constexpr, so we use numeric literal instead to work around this.
-    log2e: tl.constexpr = 1.4426950408889634
-    # return 1 / (1 + exp2(-x.to(tl.float32) * log2e))
-    return 1 / (1 + tl.exp2(-x.to(tl.float32) * log2e))
+    if _HAS_EVAS_SIGMOID:
+        if x.dtype != tl.float16 and x.dtype != tl.bfloat16 and x.dtype != tl.float32:
+            x = x.to(tl.float32)
+        return _evas_sigmoid(x)
+    else:
+        log2e: tl.constexpr = 1.4426950408889634
+        return 1 / (1 + tl.exp2(-x.to(tl.float32) * log2e))
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])

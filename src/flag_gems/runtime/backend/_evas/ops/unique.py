@@ -269,13 +269,15 @@ def global_cumsum_flat_kernel(
 def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
-    tile_size = min(8192, next_power_num_tasks)
+    # Target 32..64 CTAs across EVAS's 32 cores (16/die) so local_quick_unique
+    # runs in parallel while keeping global_quick_unique's tile_sum scan small.
+    target_ctas = 32 if num_tasks <= 65536 else 64
+    tile_size = max(
+        256,
+        min(8192, triton.next_power_of_2(triton.cdiv(num_tasks, target_ctas))),
+    )
+    tile_size = min(tile_size, next_power_num_tasks)
     global_ctas_num = triton.cdiv(num_tasks, tile_size)
-    if global_ctas_num <= 8192:
-        tile_size = max(
-            32, min(triton.next_power_of_2(global_ctas_num), next_power_num_tasks)
-        )
-        global_ctas_num = triton.cdiv(num_tasks, tile_size)
     next_power_global_ctas_num = triton.next_power_of_2(global_ctas_num)
     ctas_num = global_ctas_num if global_ctas_num < 65536 else 2048
     tiles_per_cta = triton.cdiv(num_tasks, tile_size * ctas_num)
@@ -517,19 +519,15 @@ def _unique2(
         )
     if in0.numel() == 0:
         return (
-            torch.empty((0,), dtype=in0.dtype, device=in0.device),
-            (
-                torch.empty(in0.shape, dtype=torch.int64, device=in0.device)
-                if return_inverse
-                else None
+            torch.empty(0, dtype=in0.dtype, device=in0.device),
+            torch.empty(
+                in0.shape if return_inverse else (0,),
+                dtype=torch.int64,
+                device=in0.device,
             ),
-            (
-                torch.empty((0,), dtype=torch.int64, device=in0.device)
-                if return_counts
-                else None
-            ),
+            torch.empty(0, dtype=torch.int64, device=in0.device),
         )
-    if in0.numel() <= 8192:
+    if in0.numel() <= 256 or (return_inverse and in0.numel() <= 1024):
         sorted_data, sorted_indices = torch.sort(in0.ravel())  # allow-torch-compute
         data_out, inverse_indices, counts = simple_unique_flat(
             sorted_data, sorted_indices, return_inverse, return_counts
@@ -546,8 +544,11 @@ def _unique2(
         data_out, inverse_indices, counts = sorted_quick_unique_flat(
             sorted_data, return_counts
         )
-    return (
-        data_out,
-        inverse_indices if inverse_indices is None else inverse_indices.view_as(in0),
-        counts,
-    )
+    # aten::_unique2 returns tensors even for unrequested outputs.
+    if inverse_indices is None:
+        inverse_indices = torch.empty(0, dtype=torch.int64, device=in0.device)
+    else:
+        inverse_indices = inverse_indices.view_as(in0)
+    if counts is None:
+        counts = torch.empty(0, dtype=torch.int64, device=in0.device)
+    return data_out, inverse_indices, counts

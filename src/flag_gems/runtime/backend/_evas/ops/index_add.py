@@ -231,9 +231,81 @@ def _index_add_groups(
         tl.store(out + output_offset, value, valid)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["alpha", "source_size", "inner"])
+def _index_add_dim0_contig(
+    out,
+    source,
+    index,
+    order,
+    source_size,
+    inner,
+    alpha,
+    SEARCH_STEPS: tl.constexpr,
+    BLOCK_INNER: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    p_base = tl.program_id(1) * BLOCK_P
+    cols = tl.program_id(0) * BLOCK_INNER + tl.arange(0, BLOCK_INNER)
+    valid = cols < inner
+    for pi in range(BLOCK_P):
+        position = p_base + pi
+        if position < source_size:
+            original = tl.load(order + position)
+            key = tl.load(index + original)
+            previous = tl.load(order + tl.maximum(position - 1, 0))
+            previous_key = tl.load(index + previous)
+            is_first = (position == 0).to(tl.int32)
+            is_different = ((key ^ previous_key) != 0).to(tl.int32)
+            if is_first + is_different != 0:
+                end = position + 1
+                if end < source_size:
+                    following = tl.load(order + end)
+                    following_key = tl.load(index + following)
+                    if (key ^ following_key) == 0:
+                        lower = end
+                        upper = source_size
+                        for _ in range(SEARCH_STEPS):
+                            if lower < upper:
+                                middle = lower + (upper - lower) // 2
+                                item = tl.load(order + middle)
+                                candidate_key = tl.load(index + item)
+                                zero = tl.full((), 0, tl.uint32)
+                                if compare_words(candidate_key, zero, key, zero, "le"):
+                                    lower = middle + 1
+                                else:
+                                    upper = middle
+                        end = lower
+                out_ptr = out + key * inner + cols
+                value = tl.load(out_ptr, mask=valid, other=0).to(tl.float32)
+                for item in range(position, end):
+                    source_position = tl.load(order + item)
+                    update = tl.load(
+                        source + source_position * inner + cols, mask=valid, other=0
+                    ).to(tl.float32)
+                    if out.dtype.element_ty == tl.float32:
+                        value = value + update * alpha
+                    else:
+                        scaled = (
+                            (update * alpha).to(out.dtype.element_ty).to(tl.float32)
+                        )
+                        value = (value + scaled).to(out.dtype.element_ty).to(tl.float32)
+                tl.store(out_ptr, value, mask=valid)
+
+
 _NATIVE_CLONE_KEY = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
 )
+
+
+def _native_clone(inp, inplace=False):
+    return (
+        inp
+        if inplace
+        else torch.ops.aten.clone.default.redispatch(  # allow-torch-compute: native non-recursive clone
+            _NATIVE_CLONE_KEY, inp
+        )
+    )
 
 
 def _index_add(inp, dim, index, source, alpha, inplace):
@@ -270,28 +342,94 @@ def _index_add(inp, dim, index, source, alpha, inplace):
             raise RuntimeError(
                 "index_add input and source have unsupported memory overlap"
             )
-    index = checked_indices(index, shape[dim], "index_add").reshape(-1)
-    out = (
-        inp
-        if inplace
-        else torch.ops.aten.clone.default.redispatch(  # allow-torch-compute: native non-recursive clone
-            _NATIVE_CLONE_KEY, inp
-        )
-    )
-    if not index.numel() or not out.numel():
-        return out
+    try:
+        index = checked_indices(index, shape[dim], "index_add").reshape(-1)
+    except RuntimeError as exc:
+        if "out of bounds" in str(exc):
+            raise AssertionError("0 <= index < self.size(dim)") from exc
+        raise
+    if not index.numel() or not inp.numel():
+        return inp if inplace else _native_clone(inp)
     alpha = float(alpha)
     if math.isfinite(alpha) and abs(alpha) > torch.finfo(inp.dtype).max:
         raise RuntimeError(
             "index_add alpha cannot be converted to the input dtype without overflow"
         )
     alpha = float(torch.tensor(alpha, dtype=inp.dtype, device="cpu").item())
-    rows = math.prod(shape[:dim] + shape[dim + 1 :])
+    outer = math.prod(shape[:dim])
+    inner = math.prod(shape[dim + 1 :])
+    K = index.numel()
+    # Fast contiguous dim=0 or transposed dim=rank-1 path using TE line_copy
+    if (
+        inp.ndim > 0
+        and inp.is_contiguous()
+        and source.is_contiguous()
+        and inp.storage_offset() == 0
+        and source.storage_offset() == 0
+        and inp.numel() < 2**31
+        and source.numel() < 2**31
+    ):
+        block_p = 16 if K >= 512 else (4 if K >= 128 else 1)
+        if outer == 1 and inner >= 32:
+            out = inp if inplace else _native_clone(inp)
+            block_inner = min(4096, max(64, triton.next_power_of_2(inner)))
+            with torch_device_fn.device(inp.device):
+                order = _sorted_source_positions(index, shape[dim])
+                _index_add_dim0_contig[
+                    (triton.cdiv(inner, block_inner), triton.cdiv(K, block_p))
+                ](
+                    out,
+                    source,
+                    index,
+                    order,
+                    K,
+                    inner,
+                    alpha,
+                    SEARCH_STEPS=K.bit_length(),
+                    BLOCK_INNER=block_inner,
+                    BLOCK_P=block_p,
+                    enable_fp_fusion=False,
+                    num_warps=1,
+                    num_stages=1,
+                )
+            return out
+        if inner == 1 and outer >= 32:
+            M, N = outer, shape[dim]
+            out_t = inp.reshape(M, N).transpose(0, 1).contiguous()
+            src_t = source.reshape(M, K).transpose(0, 1).contiguous()
+            block_inner = min(4096, max(64, triton.next_power_of_2(M)))
+            with torch_device_fn.device(inp.device):
+                order = _sorted_source_positions(index, N)
+                _index_add_dim0_contig[
+                    (triton.cdiv(M, block_inner), triton.cdiv(K, block_p))
+                ](
+                    out_t,
+                    src_t,
+                    index,
+                    order,
+                    K,
+                    M,
+                    alpha,
+                    SEARCH_STEPS=K.bit_length(),
+                    BLOCK_INNER=block_inner,
+                    BLOCK_P=block_p,
+                    enable_fp_fusion=False,
+                    num_warps=1,
+                    num_stages=1,
+                )
+            res = out_t.transpose(0, 1).contiguous().reshape(inp.shape)
+            if inplace:
+                inp.copy_(res)
+                return inp
+            return res
+    out = inp if inplace else _native_clone(inp)
+    rows = outer * inner
     source_view = source if source.ndim else source.reshape(1)
     output_view = out if out.ndim else out.reshape(1)
+    block_rows = min(512, max(64, triton.next_power_of_2(rows)))
     with torch_device_fn.device(inp.device):
         order = _sorted_source_positions(index, shape[dim])
-        _index_add_groups[(triton.cdiv(rows, 64), index.numel())](
+        _index_add_groups[(triton.cdiv(rows, block_rows), index.numel())](
             output_view,
             source_view,
             index,
@@ -306,7 +444,7 @@ def _index_add(inp, dim, index, source, alpha, inplace):
             OUTPUT_WIDE=not _offsets_fit_i32(output_view.shape, output_view.stride()),
             SOURCE_WIDE=not _offsets_fit_i32(source_view.shape, source_view.stride()),
             SEARCH_STEPS=index.numel().bit_length(),
-            BLOCK_ROWS=64,
+            BLOCK_ROWS=block_rows,
             enable_fp_fusion=False,
             num_warps=1,
         )

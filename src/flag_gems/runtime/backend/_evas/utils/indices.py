@@ -12,29 +12,38 @@ from .int64 import compare_words
 
 
 @libentry()
-@triton.jit(do_not_specialize=["size", "upper"])
-def _validate_index_bounds(
+@triton.jit(do_not_specialize=["size", "u0", "u1"])
+def _validate_index_bounds_fast(
     indices,
     flags,
     size,
-    upper,
+    u0,
+    u1,
     WIDE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = offsets < size
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    offs = tl.arange(0, BLOCK)
+    u0_u = u0.to(tl.uint32)
+    u1_u = u1.to(tl.uint32)
+    bad_vec = tl.zeros((BLOCK,), dtype=tl.int32)
     if WIDE:
-        low = tl.load(indices + 2 * offsets, valid, other=0)
-        high = tl.load(indices + 2 * offsets + 1, valid, other=0)
-    else:
-        low = tl.load(indices + offsets, valid, other=0)
-        high = tl.where(low < 0, -1, 0)
-    zero = tl.full((BLOCK,), 0, tl.uint32)
-    bound = tl.full((BLOCK,), upper, tl.uint32)
-    invalid = compare_words(low, high, zero, zero, "lt") | compare_words(
-        low, high, bound, zero, "ge"
-    )
-    tl.store(flags + tl.program_id(0), tl.sum((invalid & valid).to(tl.int32), 0))
+        is_high = (offs & 1) != 0
+    for start in range(pid * BLOCK, size, num_progs * BLOCK):
+        idx = start + offs
+        valid = idx < size
+        raw = tl.load(indices + idx, mask=valid, other=0)
+        raw_u = raw.to(tl.uint32)
+        r0 = raw_u & 65535
+        r1 = raw_u >> 16
+        ge_upper = (r1 > u1_u) | ((r1 == u1_u) & (r0 >= u0_u))
+        if WIDE:
+            invalid = tl.where(is_high, raw != 0, ge_upper)
+        else:
+            invalid = ge_upper
+        bad_vec = bad_vec | (invalid & valid).to(tl.int32)
+    tl.store(flags + pid, tl.sum(bad_vec, 0))
 
 
 @libentry()
@@ -98,29 +107,32 @@ def checked_indices(indices, upper, operation, *, check_bounds=None):
         return out
     if indices.numel():
         wide = indices.dtype == torch.int64
+        n_words = 2 * indices.numel() if wide else indices.numel()
         pointer = indices
         if wide:
             pointer = StridedBuffer(
                 indices,
-                shape=(2 * indices.numel(),),
+                shape=(n_words,),
                 strides=(1,),
                 dtype=torch.int32,
             )
-        blocks = triton.cdiv(indices.numel(), 1024)
-        flags = torch.empty((blocks,), dtype=torch.int32, device=indices.device)
-        _validate_index_bounds[(blocks,)](
+        block = 16384 if n_words >= 32768 else (4096 if n_words >= 4096 else 1024)
+        grid_n = min(triton.cdiv(n_words, block), 32)
+        flags = torch.empty((grid_n,), dtype=torch.int32, device=indices.device)
+        _validate_index_bounds_fast[(grid_n,)](
             pointer,
             flags,
-            indices.numel(),
-            upper,
+            n_words,
+            upper & 65535,
+            (upper >> 16) & 65535,
             WIDE=wide,
-            BLOCK=1024,
+            BLOCK=block,
             num_warps=1,
             num_stages=1,
         )
-        if flags.any().item():
+        if bool(flags.cpu().any().item()):
             raise RuntimeError(
                 f"{operation}: index out of bounds for dimension of size {upper}"
             )
     # The complete two-word validation proves this device cast is lossless.
-    return indices.to(torch.int32)
+    return indices if indices.dtype == torch.int32 else indices.to(torch.int32)

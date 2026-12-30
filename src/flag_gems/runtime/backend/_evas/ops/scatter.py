@@ -155,6 +155,55 @@ def _scatter_kernel(
         tl.store(out + output_offsets, result, valid_output)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["M", "N", "K", "src_row_stride"])
+def _scatter_last_dim_copy_kernel(
+    inp,
+    out,
+    index,
+    src,
+    M,
+    N,
+    K,
+    src_row_stride,
+    INPLACE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    base_m = pid * BLOCK_M
+    for i in range(BLOCK_M):
+        m = base_m + i
+        if m < M:
+            out_row = m * N
+            if not INPLACE:
+                for col_start in range(0, N, BLOCK_N):
+                    cols = col_start + tl.arange(0, BLOCK_N)
+                    valid_n = cols < N
+                    v = tl.load(inp + out_row + cols, mask=valid_n, other=0)
+                    tl.store(out + out_row + cols, v, mask=valid_n)
+            idx_row = m * K
+            src_row = m * src_row_stride
+            for k_start in range(0, K, BLOCK_K):
+                ks = k_start + tl.arange(0, BLOCK_K)
+                valid_k = ks < K
+                dst_cols = tl.load(index + idx_row + ks, mask=valid_k, other=0)
+                val = tl.load(src + src_row + ks, mask=valid_k, other=0)
+                dst_off = tl.where(valid_k, out_row + dst_cols, 0)
+                tl.store(out + dst_off, val, mask=valid_k)
+
+
+def _select_scatter_block_m(rows: int) -> int:
+    if rows >= 2048:
+        return 32
+    if rows >= 512:
+        return 16
+    if rows >= 128:
+        return 4
+    return 1
+
+
 def _scatter(inp, dim, index, src, reduce, include_self, inplace):
     rank = max(inp.ndim, 1)
     if not -rank <= dim < rank:
@@ -190,9 +239,51 @@ def _scatter(inp, dim, index, src, reduce, include_self, inplace):
         if torch._C._overlaps(inp, src):
             raise RuntimeError("scatter source and output overlap")
     index = checked_indices(index, input_shape[dim], "scatter")
+    words = max(inp.element_size() // 4, 1) if reduce == "copy" else 1
+    if (
+        reduce == "copy"
+        and dim == rank - 1
+        and words == 1
+        and index.numel() > 0
+        and inp.is_contiguous()
+        and src.is_contiguous()
+        and index.is_contiguous()
+        and inp.storage_offset() == 0
+        and src.storage_offset() == 0
+        and index.storage_offset() == 0
+        and shape[:-1] == input_shape[:-1]
+        and shape[:-1] == source_shape[:-1]
+        and inp.numel() <= 2**31 - 1
+        and src.numel() <= 2**31 - 1
+        and index.numel() <= 2**31 - 1
+    ):
+        out = inp if inplace else torch.empty_like(inp)
+        M = math.prod(shape[:-1])
+        N = input_shape[-1]
+        K = shape[-1]
+        src_row_stride = source_shape[-1]
+        block_m = _select_scatter_block_m(M)
+        block_n = min(8192, max(64, triton.next_power_of_2(N)))
+        block_k = min(2048, max(64, triton.next_power_of_2(K)))
+        _scatter_last_dim_copy_kernel[(triton.cdiv(M, block_m),)](
+            inp,
+            out,
+            index,
+            src,
+            M,
+            N,
+            K,
+            src_row_stride,
+            INPLACE=inplace,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=1,
+            num_stages=1,
+        )
+        return out
     out = inp if inplace else inp.clone()
     if index.numel():
-        words = max(inp.element_size() // 4, 1) if reduce == "copy" else 1
         _scatter_kernel[
             (
                 math.prod(shape[:dim] + shape[dim + 1 :]),

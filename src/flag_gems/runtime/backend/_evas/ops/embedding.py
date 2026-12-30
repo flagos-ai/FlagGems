@@ -20,18 +20,24 @@ def _embedding_kernel(
     weight,
     index,
     output,
+    num_indices,
     total_cols: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     col_blocks: tl.constexpr = tl.cdiv(total_cols, BLOCK)
-    tok = pid // col_blocks
+    m_blk = pid // col_blocks
     col_blk = pid % col_blocks
-    row = tl.load(index + tok)
     cols = col_blk * BLOCK + tl.arange(0, BLOCK)
     valid = cols < total_cols
-    value = tl.load(weight + row * total_cols + cols, mask=valid, other=0)
-    tl.store(output + tok * total_cols + cols, value, mask=valid)
+    base = m_blk * BLOCK_M
+    for i in range(BLOCK_M):
+        tok = base + i
+        if tok < num_indices:
+            row = tl.load(index + tok)
+            value = tl.load(weight + row * total_cols + cols, mask=valid, other=0)
+            tl.store(output + tok * total_cols + cols, value, mask=valid)
 
 
 @libentry()
@@ -40,24 +46,40 @@ def _embedding_shard_kernel(
     weight_shard,
     index,
     output,
+    num_indices,
     row_start,
     row_end,
     total_cols: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     col_blocks: tl.constexpr = tl.cdiv(total_cols, BLOCK)
-    tok = pid // col_blocks
+    m_blk = pid // col_blocks
     col_blk = pid % col_blocks
-    row = tl.load(index + tok)
-    if (row >= row_start) & (row < row_end):
-        local_row = row - row_start
-        cols = col_blk * BLOCK + tl.arange(0, BLOCK)
-        valid = cols < total_cols
-        value = tl.load(
-            weight_shard + local_row * total_cols + cols, mask=valid, other=0
-        )
-        tl.store(output + tok * total_cols + cols, value, mask=valid)
+    cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+    valid = cols < total_cols
+    base = m_blk * BLOCK_M
+    for i in range(BLOCK_M):
+        tok = base + i
+        if tok < num_indices:
+            row = tl.load(index + tok)
+            if (row >= row_start) & (row < row_end):
+                local_row = row - row_start
+                value = tl.load(
+                    weight_shard + local_row * total_cols + cols, mask=valid, other=0
+                )
+                tl.store(output + tok * total_cols + cols, value, mask=valid)
+
+
+def _select_embedding_block_m(num_indices: int) -> int:
+    if num_indices >= 1024:
+        return 64
+    if num_indices >= 256:
+        return 16
+    if num_indices >= 64:
+        return 4
+    return 1
 
 
 def _try_unzip_row_shards(weight):
@@ -113,7 +135,8 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
             return torch.empty(out_shape, dtype=weight.dtype, device=weight.device)
         words = max(weight.element_size() // 4, 1)
         total_cols = weight.shape[1] * words
-        block = min(1024, max(64, triton.next_power_of_2(total_cols)))
+        block = min(8192, max(64, triton.next_power_of_2(total_cols)))
+        block_m = _select_embedding_block_m(num_indices)
         idx_flat = indices.reshape(-1)
         if idx_flat.split_dim() != -1:
             idx_local = torch.ops.lpu.empty_with_format(
@@ -133,7 +156,7 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
             split_dim=None,
             die_affinity=0,
         )
-        grid = (num_indices * triton.cdiv(total_cols, block),)
+        grid = (triton.cdiv(num_indices, block_m) * triton.cdiv(total_cols, block),)
         split_rows = int(w0.shape[0])
         total_rows = int(weight.shape[0])
         out_buf = _word_buffer(out_local, words)
@@ -141,21 +164,27 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
             _word_buffer(w0, words),
             idx_local,
             out_buf,
+            num_indices,
             0,
             split_rows,
             total_cols,
+            BLOCK_M=block_m,
             BLOCK=block,
             num_warps=1,
+            num_stages=1,
         )
         _embedding_shard_kernel[grid](
             _word_buffer(w1, words),
             idx_local,
             out_buf,
+            num_indices,
             split_rows,
             total_rows,
             total_cols,
+            BLOCK_M=block_m,
             BLOCK=block,
             num_warps=1,
+            num_stages=1,
         )
         if len(out_shape) >= 2 and out_shape[0] > 1:
             output = torch.empty(out_shape, dtype=weight.dtype, device=weight.device)
@@ -170,15 +199,21 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
     if output.numel():
         words = max(weight.element_size() // 4, 1)
         total_cols = weight.shape[1] * words
-        block = min(1024, max(64, triton.next_power_of_2(total_cols)))
+        block = min(8192, max(64, triton.next_power_of_2(total_cols)))
         num_indices = indices.numel()
-        _embedding_kernel[(num_indices * triton.cdiv(total_cols, block),)](
+        block_m = _select_embedding_block_m(num_indices)
+        _embedding_kernel[
+            (triton.cdiv(num_indices, block_m) * triton.cdiv(total_cols, block),)
+        ](
             _word_buffer(weight, words),
             indices.reshape(-1),
             _word_buffer(output, words),
+            num_indices,
             total_cols,
+            BLOCK_M=block_m,
             BLOCK=block,
             num_warps=1,
+            num_stages=1,
         )
     return output
 

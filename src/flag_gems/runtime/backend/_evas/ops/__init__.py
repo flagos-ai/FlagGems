@@ -47,6 +47,7 @@ from .concatenation import (  # noqa: F401
     hstack,
     hstack_out,
     stack,
+    stack_backward,
     stack_out,
     vstack,
     vstack_out,
@@ -258,6 +259,10 @@ del _install_dim_coalesce
 if _NATIVE_COPY_OVERRIDE_AVAILABLE:
     from .copy_e8m0 import copy, copy_
     from .to_copy import to_copy
+
+# Also expose the operator IDs without changing the ATen dispatch names.
+scatter_reduce_two_ = scatter_reduce_
+unique2 = _unique2
 
 __all__ = [
     "_flash_attention_forward",
@@ -477,6 +482,7 @@ __all__ = [
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
+    "scatter_reduce_two_",
     "searchsorted",
     "searchsorted_out",
     "searchsorted_scalar",
@@ -495,6 +501,7 @@ __all__ = [
     "special_softmax",
     "split_with_sizes_copy",
     "stack",
+    "stack_backward",
     "std",
     "sub",
     "sub_",
@@ -517,6 +524,7 @@ __all__ = [
     "true_divide_out",
     "true_divide_tensor",
     "true_divide_tensor_",
+    "unique2",
     "unique_consecutive",
     "unique_dim",
     "upsample_linear1d",
