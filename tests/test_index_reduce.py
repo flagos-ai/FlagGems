@@ -416,7 +416,7 @@ def test_index_reduce_prod_source_only_grad():
     )
     grad = torch.tensor([0.5078125, 1.0, 1.0], dtype=dtype, device=device)
 
-    out = flag_gems.index_reduce(inp, 0, index, source, "prod")
+    out = flag_gems.index_reduce(inp, -1, index, source, "prod")
     (grad_source,) = torch.autograd.grad(out, source, grad)
 
     # Each derivative excludes its own factor, even when that factor is zero.

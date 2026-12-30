@@ -531,6 +531,7 @@ def _validate_args(inp, dim, index, source, reduce):
     assert reduce in ("prod", "mean", "amax", "amin"), f"Unsupported reduce: {reduce}"
     assert inp.ndim > 0, "Expected self to have at least one dimension"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+    dim = dim % inp.ndim
     assert index.ndim == 1, "Index is supposed to be a vector"
     assert index.dtype in (
         torch.int32,
