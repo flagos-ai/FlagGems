@@ -25,7 +25,7 @@ from flag_gems.ops.fill import fill_scalar_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.gemm_contract import matrix_contract
+from flag_gems.utils.gemm_contract import matrix_contract, prune_small_gemm_configs
 
 
 @triton.jit
@@ -375,6 +375,7 @@ logger = logging.getLogger(__name__)
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("bmm"),
+    prune_configs_by={"early_config_prune": prune_small_gemm_configs},
     key=["M", "N", "K", "stride_am", "stride_bk"],
     strategy=[
         "log",

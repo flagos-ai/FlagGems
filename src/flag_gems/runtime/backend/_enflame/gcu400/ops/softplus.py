@@ -123,8 +123,7 @@ def _softplus_backward_value(grad_output, self, beta, threshold):
     beta = tl.full((), beta, x.dtype)
     threshold = tl.full((), threshold, x.dtype)
     z = x * beta
-    ez = tl.exp(z)
-    return tl.where(z > threshold, g, g * ez / (ez + 1.0))
+    return tl.where(z > threshold, g, g * (1.0 / (1.0 + tl.exp(-z))))
 
 
 def _dense(tensor):
@@ -161,6 +160,16 @@ def _check_overlap(target, source):
         raise RuntimeError("input and output tensors partially overlap")
 
 
+def _common_dtype_code(grad, saved):
+    # ATen computes in the promoted operand dtype and casts to the destination after.
+    common = torch.promote_types(grad.dtype, saved.dtype)
+    if common == torch.float16:
+        return 1
+    if common == torch.bfloat16:
+        return 2
+    return 0
+
+
 def _run_into(grad, saved, beta, threshold, target):
     if grad.is_complex() or saved.is_complex():
         raise RuntimeError("backward requires real-valued inputs")
@@ -169,6 +178,7 @@ def _run_into(grad, saved, beta, threshold, target):
     if torch_device_fn.current_device() != saved.device.index:
         with torch_device_fn.device(saved.device):
             return _run_into(grad, saved, beta, threshold, target)
+    common_code = _common_dtype_code(grad, saved)
     if (
         grad.shape == saved.shape
         and grad.is_contiguous()
@@ -185,6 +195,7 @@ def _run_into(grad, saved, beta, threshold, target):
                 beta,
                 threshold,
                 1024,
+                common_code,
                 enable_fp_fusion=False,
             )
         return target
@@ -211,6 +222,7 @@ def _run_into(grad, saved, beta, threshold, target):
             beta,
             threshold,
             256,
+            common_code,
             enable_fp_fusion=False,
         )
     return target
@@ -255,6 +267,7 @@ def _pointwise_flat(
     BETA: tl.constexpr,
     THRESHOLD: tl.constexpr,
     B: tl.constexpr,
+    COMMON_CODE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
@@ -265,6 +278,10 @@ def _pointwise_flat(
         g = tl.load(G + i, live, other=0).to(tl.float32)
         x = tl.load(X + i, live, other=0).to(tl.float32)
         value = _softplus_backward_value(g, x, BETA, THRESHOLD)
+        if COMMON_CODE == 1:
+            value = value.to(tl.float16)
+        if COMMON_CODE == 2:
+            value = value.to(tl.bfloat16)
         tl.store(O + i, value.to(O.dtype.element_ty), live)
 
 
@@ -281,6 +298,7 @@ def _pointwise_strided(
     BETA: tl.constexpr,
     THRESHOLD: tl.constexpr,
     B: tl.constexpr,
+    COMMON_CODE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
@@ -300,8 +318,9 @@ def _pointwise_strided(
         live = i < N
         g = tl.load(G + go, live, other=0).to(tl.float32)
         x = tl.load(X + xo, live, other=0).to(tl.float32)
-        tl.store(
-            O + oo,
-            _softplus_backward_value(g, x, BETA, THRESHOLD).to(O.dtype.element_ty),
-            live,
-        )
+        value = _softplus_backward_value(g, x, BETA, THRESHOLD)
+        if COMMON_CODE == 1:
+            value = value.to(tl.float16)
+        if COMMON_CODE == 2:
+            value = value.to(tl.bfloat16)
+        tl.store(O + oo, value.to(O.dtype.element_ty), live)

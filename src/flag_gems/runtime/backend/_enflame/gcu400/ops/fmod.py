@@ -20,6 +20,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils.scalar_promotion import kernel_dtype
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -44,12 +46,13 @@ def fmod_kernel(
     EVEN: tl.constexpr,
     BLOCK: tl.constexpr,
     GRAD: tl.constexpr,
+    CAST_DTYPE: tl.constexpr,
 ):
     # fmod(x, y) = copysign(fmod(|x|, |y|), x) on positive magnitudes: the
-    # fp32 magic quotient is exact below 2^23, and larger quotients are
-    # stripped in 22-bit exponent chunks (13 passes cover the 276-bit fp32
-    # gap) with exact fma residuals. fmod(x, 0) and fmod(+-inf, y) are NaN,
-    # fmod(x, +-inf) = x, and the sign bit copies from x.
+    # fp32 magic quotient is exact below 2^21, and larger quotients use an
+    # exact 24-bit mantissa shift-subtract remainder loop.
+    # fmod(x, 0) and fmod(+-inf, y) are NaN, fmod(x, +-inf) = x, and the sign
+    # bit copies from x.
     #
     # EVEN is set by the host when N is an exact multiple of BLOCK: every block
     # the strided loop visits is then full, so the load/store masks (and their
@@ -88,115 +91,84 @@ def fmod_kernel(
                 tl.store(Out + off, r, mask=mask)
         else:
             if EVEN:
-                x = tl.load(X + off).to(tl.float32)
+                x = tl.load(X + off).to(CAST_DTYPE).to(tl.float32)
             else:
                 mask = off < N
-                x = tl.load(X + off, mask=mask, other=0.0).to(tl.float32)
+                x = tl.load(X + off, mask=mask, other=0.0).to(CAST_DTYPE).to(tl.float32)
             ax = tl.abs(x)
             if HAS_Y:
                 if EVEN:
-                    y = tl.load(Y + off).to(tl.float32)
+                    y = tl.load(Y + off).to(CAST_DTYPE).to(tl.float32)
                 else:
-                    y = tl.load(Y + off, mask=mask, other=1.0).to(tl.float32)
+                    y = (
+                        tl.load(Y + off, mask=mask, other=1.0)
+                        .to(CAST_DTYPE)
+                        .to(tl.float32)
+                    )
                 ay = tl.abs(y)
             else:
                 ay = tl.zeros([BLOCK], dtype=tl.float32) + Y_AY
-            valid = (ay > 0.0) & (ay < float("inf")) & (ax < float("inf"))
-            rem = tl.where(valid, ax, 0.0)
-            base = tl.where(valid, ay, 1.0)
-            base_raw = (base.to(tl.int32, bitcast=True) >> 23) & 0xFF
-            rem_raw = (rem.to(tl.int32, bitcast=True) >> 23) & 0xFF
-            use_fast = (
-                (tl.min(base_raw, axis=0) >= 1)
-                & (tl.max(base_raw, axis=0) <= 252)
-                & (tl.max(rem_raw - base_raw, axis=0) <= 15)
-            )
-            if use_fast:
-                z = rem / base
-                q = (z + 8388608.0) - 8388608.0
-                r = _fma(-q, base, rem)
-                r = tl.where(r < 0.0, r + base, r)
-                r = tl.where(r >= base, r - base, r)
-            else:
-                # GCU fp32 division is inexact and flushes quotients whose
-                # denominator exceeds 2^126, so the fallback normalizes both
-                # operands to [1, 2) with power-of-two bit scaling and
-                # refines the quotient by one fma residual step.
-                base_bits = base.to(tl.int32, bitcast=True)
-                base_exp = (base_bits >> 23) & 0xFF
-                base_sub = (base_exp == 0) & ((base_bits & 0x7FFFFF) != 0)
-                base_norm = tl.where(base_sub, base * 16777216.0, base)
-                base_nbits = base_norm.to(tl.int32, bitcast=True)
-                base_unb = ((base_nbits >> 23) & 0xFF) - 127
-                ebase = tl.where(base_sub, base_unb - 24, base_unb)
-                base_mant = ((base_nbits & 0x7FFFFF) | 0x3F800000).to(
-                    tl.float32, bitcast=True
-                )
-                for _ in range(13):
-                    rem_bits = rem.to(tl.int32, bitcast=True)
-                    rem_exp_raw = (rem_bits >> 23) & 0xFF
-                    rem_sub = (rem_exp_raw == 0) & ((rem_bits & 0x7FFFFF) != 0)
-                    rem_norm = tl.where(rem_sub, rem * 16777216.0, rem)
-                    rem_nbits = rem_norm.to(tl.int32, bitcast=True)
-                    rem_unb = ((rem_nbits >> 23) & 0xFF) - 127
-                    rem_exp = tl.where(rem_sub, rem_unb - 24, rem_unb)
-                    rem_mant = ((rem_nbits & 0x7FFFFF) | 0x3F800000).to(
-                        tl.float32, bitcast=True
-                    )
-                    active = (rem_exp - ebase) > 22
-                    u = rem_mant / base_mant
-                    r0 = _fma(-u, base_mant, rem_mant)
-                    u = u + r0 / base_mant
-                    z = u * 4194304.0
-                    q = (z + 8388608.0) - 8388608.0
-                    rn = _fma(-q, base_mant, rem_mant * 4194304.0)
-                    rn = tl.where(rn < 0.0, rn + base_mant, rn)
-                    rn = tl.where(rn >= base_mant, rn - base_mant, rn)
-                    t = rem_exp - 22
-                    t1 = tl.where(t < -126, -126, t)
-                    t2 = tl.where(t < -126, t + 126, 0)
-                    f1 = ((t1 + 127) << 23).to(tl.float32, bitcast=True)
-                    f2 = ((t2 + 127) << 23).to(tl.float32, bitcast=True)
-                    rem = tl.where(active, (rn * f1) * f2, rem)
-                rem_bits = rem.to(tl.int32, bitcast=True)
-                rem_exp_raw = (rem_bits >> 23) & 0xFF
-                rem_sub = (rem_exp_raw == 0) & ((rem_bits & 0x7FFFFF) != 0)
-                rem_norm = tl.where(rem_sub, rem * 16777216.0, rem)
-                rem_nbits = rem_norm.to(tl.int32, bitcast=True)
-                rem_unb = ((rem_nbits >> 23) & 0xFF) - 127
-                rem_exp = tl.where(rem_sub, rem_unb - 24, rem_unb)
-                rem_mant = ((rem_nbits & 0x7FFFFF) | 0x3F800000).to(
-                    tl.float32, bitcast=True
-                )
-                gap = rem_exp - ebase
-                gap_ok = tl.minimum(tl.maximum(gap, 0), 22)
-                powg = ((gap_ok + 127) << 23).to(tl.float32, bitcast=True)
-                u = rem_mant / base_mant
-                r0 = _fma(-u, base_mant, rem_mant)
-                u = u + r0 / base_mant
-                z = u * powg
-                q = (z + 8388608.0) - 8388608.0
-                rn = _fma(-q, base_mant, rem_mant * powg)
-                rn = tl.where(rn < 0.0, rn + base_mant, rn)
-                rn = tl.where(rn >= base_mant, rn - base_mant, rn)
-                e1 = tl.where(ebase < -126, -126, ebase)
-                e2 = tl.where(ebase < -126, ebase + 126, 0)
+            z = ax / ay
+            xb = x.to(tl.int32, bitcast=True)
+            axb = ax.to(tl.int32, bitcast=True)
+            ayb = ay.to(tl.int32, bitcast=True)
+            # tl.max ignores NaN lanes, so an all-NaN block stays on the fast
+            # path where the NaN propagates; ay == inf is fixed up there too.
+            if tl.max(z, axis=0) > 2097152.0:
+                # Magic-add subtraction is exact only while |x/y| < 2^21; the
+                # out-of-range lanes (and zero/inf/nan operands) take an exact
+                # 24-bit mantissa shift-subtract remainder instead.
+                valid = (ay > 0.0) & (ay < float("inf")) & (ax < float("inf"))
+                rem = tl.where(valid, ax, 0.0)
+                base = tl.where(valid, ay, 1.0)
+                bb = base.to(tl.int32, bitcast=True)
+                be0 = (bb >> 23) & 0xFF
+                bsub = (be0 == 0) & ((bb & 0x7FFFFF) != 0)
+                bn = tl.where(bsub, base * 16777216.0, base)
+                bnb = bn.to(tl.int32, bitcast=True)
+                eb = (((bnb >> 23) & 0xFF) - 127) - tl.where(bsub, 24, 0)
+                my = (bnb & 0x7FFFFF) | 0x800000
+                rb = rem.to(tl.int32, bitcast=True)
+                re0 = (rb >> 23) & 0xFF
+                rsub = (re0 == 0) & ((rb & 0x7FFFFF) != 0)
+                rn = tl.where(rsub, rem * 16777216.0, rem)
+                rnb = rn.to(tl.int32, bitcast=True)
+                ex = (((rnb >> 23) & 0xFF) - 127) - tl.where(rsub, 24, 0)
+                mx = (rnb & 0x7FFFFF) | 0x800000
+                d = ex - eb
+                dmax = tl.max(tl.maximum(d, 0), axis=0)
+                ri = tl.where(d < 0, 0, mx)
+                ri = tl.where(ri >= my, ri - my, ri)
+                for k in tl.range(0, dmax):
+                    act = k < d
+                    t2 = ri + ri
+                    t2 = tl.where(t2 >= my, t2 - my, t2)
+                    ri = tl.where(act, t2, ri)
+                rq = ri.to(tl.float32) * 1.1920928955078125e-07
+                e1 = tl.where(eb < -126, -126, eb)
+                e2 = tl.where(eb < -126, eb + 126, 0)
                 ef1 = ((e1 + 127) << 23).to(tl.float32, bitcast=True)
                 ef2 = ((e2 + 127) << 23).to(tl.float32, bitcast=True)
-                r = (rn * ef1) * ef2
-                r = tl.where(gap < 0, rem, r)
+                r = (rq * ef1) * ef2
+                r = tl.where(d < 0, rem, r)
                 r = tl.where(rem == 0.0, rem, r)
-            negative = x.to(tl.int32, bitcast=True) < 0
-            r = tl.where(negative, -r, r)
-            # Bit tests avoid float x != x, which miscompiles for a
-            # scalar-broadcast operand on this backend.
-            x_abs = x.to(tl.int32, bitcast=True) & 0x7FFFFFFF
-            y_abs = ay.to(tl.int32, bitcast=True) & 0x7FFFFFFF
-            is_nan = (x_abs > 0x7F800000) | (y_abs > 0x7F800000)
-            is_inf_x = x_abs == 0x7F800000
-            r = tl.where((y_abs == 0x7F800000) & (x_abs < 0x7F800000), x, r)
-            special = is_nan | is_inf_x | (y_abs == 0)
-            r = tl.where(special, float("nan"), r)
+                r = tl.where((ayb == 0x7F800000) & (axb < 0x7F800000), ax, r)
+                sbad = (
+                    (axb > 0x7F800000)
+                    | (ayb > 0x7F800000)
+                    | (axb == 0x7F800000)
+                    | (ayb == 0)
+                )
+                r = tl.where(sbad, float("nan"), r)
+            else:
+                q = (z + 8388608.0) - 8388608.0
+                r = _fma(-q, ay, ax)
+                r = tl.where(r < 0.0, r + ay, r)
+                r = tl.where(r >= ay, r - ay, r)
+                r = tl.where((ayb == 0x7F800000) & (axb < 0x7F800000), ax, r)
+            r = (r.to(tl.int32, bitcast=True) | (xb & -2147483648)).to(
+                tl.float32, bitcast=True
+            )
             if EVEN:
                 tl.store(Out + off, r)
             else:
@@ -208,11 +180,19 @@ def _choose_block(N, is_fp32):
         return 1024
     if N <= 8192:
         return 2048
-    if N <= 2097152:
+    # BLOCK=8192 with fp32 inputs halves occupancy on this backend; 16-bit
+    # inputs only win at that tile once enough blocks exist to fill the grid.
+    if is_fp32 or N < 1048576:
         return 4096
-    if N <= 134217728:
-        return 16384
-    return 16384
+    return 8192
+
+
+def _choose_warps(N, BLOCK, is_fp32):
+    # Mid-size 16-bit streams fill the 48-CTA grid and win with num_warps=4;
+    # both tiny and very large streams do better with num_warps=2.
+    if not is_fp32 and 3145728 <= N <= 20971520:
+        return 4
+    return 2
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -252,23 +232,28 @@ def _reject_bool(*operands):
             raise NotImplementedError("\"fmod_cuda\" not implemented for 'Bool'")
 
 
-def _launch(inp, other, out, has_y):
+def _launch(inp, other, out, has_y, cast_dtype=None):
+    if cast_dtype is None:
+        cast_dtype = inp.dtype
     N = inp.numel()
     is_fp32 = inp.dtype == torch.float32
     BLOCK = _choose_block(N, is_fp32)
     grid_size = min(triton.cdiv(N, BLOCK), NUM_SIPS * 2)
     # When every visited block is full the kernel drops its load/store masks
-    # (their per-lane predicate tax).  The unmasked body then tolerates wider
-    # occupancy: for fp32 inputs num_warps=4 is ~16% faster than the masked
-    # num_warps=2 path, while 16-bit dtypes (fp16/bf16) prefer num_warps=2.
+    # (their per-lane predicate tax).  Large 16-bit inputs use BLOCK=8192 with
+    # num_warps=2; fp32 stays at BLOCK=4096 to keep 48-way co-residency.
     even = (N % BLOCK) == 0
-    num_warps = 4 if (even and is_fp32) else 2
+    num_warps = _choose_warps(N, BLOCK, is_fp32)
     y_ptr = other if has_y else inp
     if has_y:
         ay_f = 1.0
         inv_f = 1.0
     else:
-        ay_f = abs(float(other))
+        scalar = float(other)
+        # ATen rounds a Python scalar to the input dtype before fmod opmath.
+        if inp.dtype in (torch.float16, torch.bfloat16):
+            scalar = torch.tensor(scalar, dtype=inp.dtype).item()
+        ay_f = abs(scalar)
         inv_f = 1.0 / ay_f if ay_f != 0.0 else float("inf")
     with torch_device_fn.device(inp.device):
         fmod_kernel[(grid_size,)](
@@ -283,6 +268,7 @@ def _launch(inp, other, out, has_y):
             EVEN=even,
             BLOCK=BLOCK,
             GRAD=False,
+            CAST_DTYPE=kernel_dtype(cast_dtype),
             num_warps=num_warps,
         )
     return out
@@ -307,6 +293,7 @@ def _launch_grad(grad, x, y):
             EVEN=even,
             BLOCK=BLOCK,
             GRAD=True,
+            CAST_DTYPE=kernel_dtype(x.dtype),
             num_warps=2,
         )
     return out
@@ -403,6 +390,9 @@ def fmod_scalar(A, B):
         y = torch.full((), _wrap_int_scalar(B, A.dtype), dtype=A.dtype, device=A.device)
         return _fmod_broadcast_func(A, y)
     inp = A if A.is_contiguous() else A.contiguous()
+    B = wrap_scalar_to_dtype(B, A.dtype)
+    if isinstance(B, float) and A.dtype in (torch.float16, torch.bfloat16):
+        B = torch.tensor(B, dtype=A.dtype).item()
     return _launch(inp, B, _new_like(inp), False)
 
 
@@ -439,6 +429,11 @@ def fmod_tensor(A, B):
         and not B.dtype.is_complex
     ):
         return _fmod_broadcast(A, B)
+    if A.dtype != B.dtype:
+        # Mixed dtypes cast operands to the promoted result dtype before fmod.
+        from flag_gems.ops.fmod import fmod_tensor as _common_fmod_tensor
+
+        return _common_fmod_tensor(A, B)
     if B.dim() == 0:
         # ATen treats a zero-dimensional operand as a scalar. The flat kernel
         # would walk it as a same-shape tensor and read past its storage, so
@@ -448,6 +443,10 @@ def fmod_tensor(A, B):
         return _fmod_broadcast(A, B)
     inp = A if A.is_contiguous() else A.contiguous()
     y = B if B.is_contiguous() else B.contiguous()
+    if A.dtype != B.dtype:
+        result_dtype = torch.result_type(A, B)
+        out = torch.empty_like(inp, dtype=result_dtype)
+        return _launch(inp, y, out, True, cast_dtype=result_dtype)
     return _launch(inp, y, _new_like(inp), True)
 
 
