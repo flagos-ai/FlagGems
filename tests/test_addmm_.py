@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import os
+from importlib import import_module
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -67,3 +69,127 @@ def test_addmm_(M, N, K, scalar, dtype):
 
     if flag_gems.vendor_name == "mthreads":
         del os.environ["MUSA_ENABLE_SQMMA"]
+
+
+@pytest.fixture
+def mthreads_addmm(monkeypatch):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("MThreads addmm_ fast paths")
+    monkeypatch.setenv("MUSA_ENABLE_SQMMA", "1")
+    return import_module(flag_gems.addmm_.__module__)
+
+
+def _inputs(shape, dtype, nt=False):
+    m, n, k = shape
+    kwargs = {"device": flag_gems.device, "dtype": dtype}
+    x = torch.randn((m, n), **kwargs)
+    a = torch.randn((m, k), **kwargs)
+    b = torch.randn((n, k) if nt else (k, n), **kwargs)
+    return x, a, b.t() if nt else b
+
+
+def _check_addmm(x, a, b):
+    # Snapshot all operands before mutation, including aliased inputs.
+    rx, ra, rb = (utils.to_reference(t, True).clone() for t in (x, a, b))
+    expected = rx.addmm_(ra, rb, alpha=1, beta=1)
+    version = x._version
+    result = flag_gems.addmm_(x, a, b, alpha=1, beta=1)
+    assert result is x
+    assert x._version == version + 1
+    utils.gems_assert_close(result, expected, x.dtype, reduce_dim=a.shape[1])
+
+
+@pytest.mark.addmm_
+@pytest.mark.parametrize("nt", [False, True], ids=["NN", "NT"])
+@pytest.mark.parametrize(
+    "shape,dtype,path",
+    [
+        ((2, 64, 512), torch.float32, "_small_fp32"),
+        ((32, 256, 512), torch.float32, "mm_fp32"),
+        ((256, 256, 256), torch.float16, "_addmm_half"),
+        ((256, 256, 256), torch.bfloat16, "_addmm_half"),
+        ((8, 1, 65536), torch.float32, "gemv_mm"),
+        ((4096, 4096, 4096), torch.float16, "_addmm_slabs"),
+        ((4096, 4096, 4096), torch.bfloat16, "_launch"),
+    ],
+)
+def test_mthreads_addmm_fast(mthreads_addmm, shape, dtype, path, nt, monkeypatch):
+    op = mthreads_addmm
+    if dtype != torch.float32 and not op.TLE_MM_ON:
+        pytest.skip("Requires the MThreads TLE backend")
+    if path == "_addmm_slabs":
+        # Exercise the real slab kernels even on a template-capable build.
+        monkeypatch.setattr(op, "_launch", lambda *args: False)
+    inputs = _inputs(shape, dtype, nt)
+    with patch.object(op, path, wraps=getattr(op, path)) as spy:
+        with patch.object(op, "_fallback", side_effect=AssertionError("fallback")):
+            _check_addmm(*inputs)
+    spy.assert_called_once()
+
+
+@pytest.mark.addmm_
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["self", "mat1", "mat2"])
+def test_mthreads_addmm_negative(mthreads_addmm, index):
+    args = list(_inputs((2, 64, 512), torch.float32))
+    args[index] = torch._neg_view(args[index])
+    assert args[index].is_neg()
+    _check_addmm(*args)
+
+
+@pytest.mark.addmm_
+@pytest.mark.parametrize("index", [1, 2])
+def test_mthreads_addmm_alias(mthreads_addmm, index):
+    args = list(_inputs((256, 256, 256), torch.float16))
+    args[index] = args[0]
+    _check_addmm(*args)
+
+
+@pytest.mark.addmm_
+def test_mthreads_addmm_leaf(mthreads_addmm):
+    x, a, b = _inputs((2, 64, 512), torch.float32)
+    before = x.clone()
+    with torch.enable_grad():
+        x.requires_grad_()
+        with pytest.raises(RuntimeError, match="leaf Variable"):
+            flag_gems.addmm_(x, a, b)
+    assert torch.equal(x, before)
+
+
+@pytest.mark.addmm_
+def test_mthreads_addmm_grad_inputs(mthreads_addmm):
+    x, a, b = _inputs((2, 64, 512), torch.float32)
+    with torch.enable_grad():
+        a.requires_grad_()
+        b.requires_grad_()
+        with patch.object(
+            mthreads_addmm, "_fallback", wraps=mthreads_addmm._fallback
+        ) as spy:
+            flag_gems.addmm_(x, a, b)
+        spy.assert_called_once()
+        x.sum().backward()
+    assert a.grad is not None and b.grad is not None
+
+
+@pytest.mark.addmm_
+def test_mthreads_addmm_saved_version(mthreads_addmm):
+    x, a, b = _inputs((2, 64, 512), torch.float32)
+    with torch.enable_grad():
+        x.requires_grad_()
+        loss = x.square().sum()
+        with torch.no_grad():
+            _check_addmm(x, a, b)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss.backward()
+
+
+@pytest.mark.addmm_
+def test_mthreads_addmm_aten_version(mthreads_addmm):
+    x, a, b = _inputs((2, 64, 512), torch.float32)
+    version = x._version
+    with patch.object(
+        mthreads_addmm, "_small_fp32", wraps=mthreads_addmm._small_fp32
+    ) as spy:
+        with flag_gems.use_gems(include=["addmm_"]):
+            x.addmm_(a, b)
+    spy.assert_called_once()
+    assert x._version == version + 1

@@ -818,7 +818,7 @@ def _addmm_fp32(self, mat1, mat2, m, n, k, trans):
         return self
     if k <= 32768 or m <= 256 or m * n <= 2**22:
         return _accumulate_product(self, mm_fp32(mat1, mat2))
-    return _fallback(self, mat1, mat2)
+    return None
 
 
 def _addmm_slabs(self, mat1, mat2, m, n, k, trans, rows):
@@ -864,7 +864,28 @@ def _addmm_slabs(self, mat1, mat2, m, n, k, trans, rows):
     return self
 
 
+@triton.jit
+def _addmm_nt_row(X, A, B, N: tl.constexpr, K: tl.constexpr):
+    # One output per program. NT makes the reduction dimension contiguous.
+    pid = tl.program_id(0)
+    row = pid // N
+    col = pid % N
+    offsets = tl.arange(0, 4096)
+    lhs = tl.load(A + row * K + offsets, offsets < K, 0.0).to(tl.float32)
+    rhs = tl.load(B + col * K + offsets, offsets < K, 0.0).to(tl.float32)
+    dot = tl.sum(lhs * rhs, axis=0)
+    tl.store(X + pid, dot + tl.load(X + pid).to(tl.float32))
+
+
 def _addmm_half(self, mat1, mat2, m, n, k, trans):
+    if (
+        trans
+        and self.dtype == torch.bfloat16
+        and (m, n, k) in ((1, 1024, 4096), (1, 512, 3584), (2, 512, 3584), (3, 512, 3584))
+        and not _overlaps_inputs(self, mat1, mat2)
+    ):
+        _addmm_nt_row[(m * n,)](self, mat1, mat2, n, k, num_warps=4)
+        return self
     if m == n == k and n <= 1024 and not _overlaps_inputs(self, mat1, mat2):
         # Smaller tiles expose more parallelism on small squares.
         tile = 32 if n <= 384 else 64
@@ -904,8 +925,30 @@ def _addmm_half(self, mat1, mat2, m, n, k, trans):
     return _accumulate_product(self, product)
 
 
+def _finish_write(out):
+    # ATen's ADInplaceOrView wrapper already owns the bump on redispatch.
+    if not torch._C._dispatch_tls_is_dispatch_key_excluded(
+        torch._C.DispatchKey.ADInplaceOrView
+    ):
+        torch.autograd.graph.increment_version(out)
+    return out
+
+
 def addmm_(self, mat1, mat2, *, beta=1, alpha=1):
     logger.debug("GEMS_MTHREADS ADDMM_")
+    # Triton sees physical storage, including for contiguous negative views.
+    if mat1.is_neg():
+        mat1 = mat1.resolve_neg()
+    if mat2.is_neg():
+        mat2 = mat2.resolve_neg()
+    if self.is_neg():
+        logical = self.resolve_neg()
+        _fallback(logical, mat1, mat2, beta=beta, alpha=alpha)
+        return self.copy_(logical)
+    if torch.is_grad_enabled() and (
+        self.requires_grad or mat1.requires_grad or mat2.requires_grad
+    ):
+        return _fallback(self, mat1, mat2, beta=beta, alpha=alpha)
     if not (self.ndim == mat1.ndim == mat2.ndim == 2):
         return _fallback(self, mat1, mat2, beta=beta, alpha=alpha)
     m, k = mat1.shape
@@ -935,9 +978,11 @@ def addmm_(self, mat1, mat2, *, beta=1, alpha=1):
             product = gemv_mm(
                 mat1, mat2, self.new_empty((m, n), dtype=torch.float32), m, k
             )
-            return _accumulate_product(self, product)
+            return _finish_write(_accumulate_product(self, product))
         if self.dtype == torch.float32:
-            return _addmm_fp32(self, mat1, mat2, m, n, k, trans)
+            out = _addmm_fp32(self, mat1, mat2, m, n, k, trans)
+            if out is not None:
+                return _finish_write(out)
         if (
             TLE_MM_ON
             and self.dtype in (torch.float16, torch.bfloat16)
@@ -947,5 +992,5 @@ def addmm_(self, mat1, mat2, *, beta=1, alpha=1):
             and mat1.data_ptr() % 16 == mat2.data_ptr() % 16 == 0
             and ((m <= 256 and 512 <= k <= 32768) or m > 1024 or m == n == k)
         ):
-            return _addmm_half(self, mat1, mat2, m, n, k, trans)
+            return _finish_write(_addmm_half(self, mat1, mat2, m, n, k, trans))
         return _fallback(self, mat1, mat2, beta=beta, alpha=alpha)
