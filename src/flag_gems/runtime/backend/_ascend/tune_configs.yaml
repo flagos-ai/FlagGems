@@ -938,6 +938,12 @@ batch_norm:
     num_stages: 1
 
 kron:
+# The wider tiles exceed the 910B unified buffer when compiling bool inputs.
+- META:
+    BLOCK_M: 1
+    BLOCK_N: 32
+  num_warps: 1
+  num_stages: 1
 - gen: true
   param_map:
     META:
