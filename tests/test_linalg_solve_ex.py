@@ -297,6 +297,12 @@ def test__linalg_solve_ex_singular(check_errors, dtype):
     utils.gems_assert_equal(res[2], ref[2])
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "thead",
+    reason="PPU vendor library has no complex LU/solve kernels "
+    "(cusolverDnCgetrf_bufferSize and cublasCtrsmBatched are not supported); "
+    "the native torch._linalg_solve_ex device path aborts on the same input",
+)
 @pytest.mark.underscore_linalg_solve_ex
 @pytest.mark.parametrize("n", [4, 8])
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)

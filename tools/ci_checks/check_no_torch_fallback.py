@@ -17,9 +17,11 @@
 """Static check for NO_TORCH_COMPUTE_FALLBACK in production operator code.
 
 Flags calls to torch compute APIs (torch.<op>, torch.nn.functional.*,
-torch.ops.aten.*) under src/flag_gems/{ops,fused,experimental_ops} and the
-vendor ops/fused/fla directories. Memory/creation/metadata helpers are allowed. A line may opt out
-with a trailing '# allow-torch-compute' comment, which reviewers should question.
+torch._refs.*, torch.ops.aten.*) under src/flag_gems/{ops,fused,experimental_ops}
+and the vendor ops/fused/fla directories. Memory/creation/metadata and view
+helpers are allowed, as is concatenation as a layout-copy exception. A line may
+opt out with a trailing '# allow-torch-compute' comment, except for any call
+under torch._refs.
 """
 
 from __future__ import annotations
@@ -65,6 +67,10 @@ ALLOWED_TORCH_CALLS = {
     "set_grad_enabled",
     # view ops: return aliases of the input storage, no kernel launch
     "adjoint",
+    "atleast_1d",
+    "atleast_2d",
+    "atleast_3d",
+    "broadcast_tensors",
     "broadcast_to",
     "chunk",
     "detach",
@@ -92,8 +98,10 @@ ALLOWED_TORCH_CALLS = {
     "unsqueeze",
     "view_as_complex",
     "view_as_real",
-    # may return a view or, for non-contiguous input, a copy (launching a copy
-    # kernel). Allowed on purpose: the copy is layout-only, not tensor compute.
+    # Layout operations may launch copy kernels without doing tensor arithmetic.
+    "cat",
+    "concat",
+    "concatenate",
     "reshape",
     "flatten",
     "ravel",
@@ -144,13 +152,28 @@ ALLOWED_TORCH_NAMESPACES = {
     "gcu",
     "ixuca",
 }
-# torch.ops.aten.* calls that only query tensor metadata (no device compute).
+# ATen-only metadata queries and view operations (no device compute).
 ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten._reshape_alias",
+    "torch.ops.aten.alias",
+    "torch.ops.aten.expand",
+    "torch.ops.aten.expand_as",
     "torch.ops.aten.is_non_overlapping_and_dense",
+    "torch.ops.aten.unfold",
+    "torch.ops.aten.view",
+    "torch.ops.aten.view_as",
 }
+ALLOWED_QUALIFIED_TORCH_CALLS = {
+    "torch.nested.nested_tensor_from_jagged",
+    # Bumps the autograd version counter after a direct device-kernel mutation;
+    # it does not perform tensor computation.
+    "torch.autograd.graph.increment_version",
+}
+TORCH_REFS_NAMESPACE = "torch._refs"
+FORBIDDEN_TORCH_NAMESPACES = ("torch.nn.functional", TORCH_REFS_NAMESPACE)
 PRAGMA = "allow-torch-compute"
-CORE_DIRS = ("ops", "deprecated", "experimental_ops")
-VENDOR_SUBDIRS = ("ops", "deprecated", "fla")
+CORE_DIRS = ("ops", "fused", "deprecated", "experimental_ops")
+VENDOR_SUBDIRS = ("ops", "fused", "deprecated", "fla")
 
 # Per-file exemptions for torch compute calls that dispatch to a vendor-native
 # kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
@@ -169,39 +192,47 @@ def dotted(node: ast.AST) -> str | None:
     return None
 
 
-def functional_aliases(tree: ast.AST) -> set[str]:
-    aliases: set[str] = set()
+def in_namespace(name: str, namespace: str) -> bool:
+    return name == namespace or name.startswith(f"{namespace}.")
+
+
+def is_forbidden_namespace(name: str) -> bool:
+    return any(
+        in_namespace(name, namespace) for namespace in FORBIDDEN_TORCH_NAMESPACES
+    )
+
+
+def compute_aliases(tree: ast.AST) -> dict[str, str]:
+    aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for item in node.names:
-                if item.name == "torch.nn.functional" and item.asname:
-                    aliases.add(item.asname)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "torch.nn":
-                for item in node.names:
-                    if item.name == "functional":
-                        aliases.add(item.asname or item.name)
+                if item.asname and (
+                    item.name == "torch" or is_forbidden_namespace(item.name)
+                ):
+                    aliases[item.asname] = item.name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for item in node.names:
+                name = f"{node.module}.{item.name}"
+                if item.name != "*" and is_forbidden_namespace(name):
+                    aliases[item.asname or item.name] = name
     return aliases
 
 
-def classify(name: str, aliases: set[str]) -> bool:
-    parts = name.split(".")
-    if parts[0] in aliases:
+def classify(name: str) -> bool:
+    if is_forbidden_namespace(name):
         return True
+    parts = name.split(".")
     if parts[0] != "torch" or len(parts) < 2:
         return False
-    if name.startswith("torch.nn.functional."):
-        return True
     if name.startswith("torch.ops.aten."):
-        # torch.ops.aten.<op>[.<overload>]: allowed if <op> is a metadata/creation
-        # helper from ALLOWED_TORCH_CALLS or an explicit aten-only entry.
+        # torch.ops.aten.<op>[.<overload>]: allowed if <op> is in
+        # ALLOWED_TORCH_CALLS or is an explicit ATen-only entry.
         op = parts[3] if len(parts) > 3 else ""
         if op in ALLOWED_TORCH_CALLS or f"torch.ops.aten.{op}" in ALLOWED_ATEN_CALLS:
             return False
         return True
-    # Bumps the autograd version counter after a direct device-kernel mutation;
-    # it does not perform tensor computation.
-    if name == "torch.autograd.graph.increment_version":
+    if name in ALLOWED_QUALIFIED_TORCH_CALLS:
         return False
     if parts[1] in ALLOWED_TORCH_NAMESPACES or parts[1] in ALLOWED_TORCH_CALLS:
         return False
@@ -235,23 +266,27 @@ def check_file(path: Path, only_lines: set[int] | None = None) -> list[str]:
     except SyntaxError as exc:
         return [f"{path}:{exc.lineno}: cannot parse ({exc.msg})"]
     lines = source.splitlines()
-    aliases = functional_aliases(tree)
+    aliases = compute_aliases(tree)
     posix = path.as_posix()
     file_allowed = next(
         (v for k, v in FILE_ALLOWLIST.items() if posix.endswith(k)), set()
     )
     found = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+        if not isinstance(node, ast.Call) or (
+            only_lines is not None and node.lineno not in only_lines
+        ):
             continue
         name = dotted(node.func)
-        if not name or not classify(name, aliases):
+        if not name:
             continue
-        if name in file_allowed:
+        root, separator, suffix = name.partition(".")
+        qualified = aliases.get(root, root) + separator + suffix
+        if not classify(qualified):
             continue
-        if PRAGMA in lines[node.lineno - 1]:
-            continue
-        if only_lines is not None and node.lineno not in only_lines:
+        if not in_namespace(qualified, TORCH_REFS_NAMESPACE) and (
+            name in file_allowed or PRAGMA in lines[node.lineno - 1]
+        ):
             continue
         found.append(f"{path}:{node.lineno}: forbidden torch compute call {name}()")
     return found
