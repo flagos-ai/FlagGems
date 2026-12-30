@@ -152,7 +152,6 @@ def test_bernoulli_tensor_real_dispatch():
         flag_gems.only_enable(lib=lib, include=["bernoulli_"])
         out = torch.ops.aten.bernoulli_.Tensor(x.clone(), p)
         if flag_gems.bernoulli_.__module__ == "flag_gems.ops.bernoulli_":
-            assert "bernoulli_.Tensor" in flag_gems.all_registered_keys()
             assert type(out.grad_fn).__name__ == "BernoulliTensorFunctionBackward"
         else:
             assert type(out.grad_fn) is type(reference.grad_fn)

@@ -340,7 +340,6 @@ def test_asinh_backward_registered_dispatch(monkeypatch):
     custom = flag_gems.vendor_name == "nvidia"
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=["asinh"])
-        assert "asinh" in flag_gems.all_registered_keys()
         out = torch.ops.aten.asinh.default(inp)
         if custom:
             assert type(out.grad_fn).__name__ == "AsinhFunctionBackward"

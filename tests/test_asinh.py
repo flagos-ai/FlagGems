@@ -139,3 +139,9 @@ def test_asinh__empty_tensor(transposed):
     utils.gems_assert_equal(res_out, ref_out)
     assert res_out is inp
     assert res_out.is_set_to(original)
+
+
+@pytest.mark.asinh
+def test_asinh_default_and_inplace_registration():
+    with flag_gems.use_gems(include=["asinh", "asinh_"]):
+        assert {"asinh", "asinh_"}.issubset(flag_gems.all_registered_keys())
