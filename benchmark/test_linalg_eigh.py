@@ -60,6 +60,18 @@ def test_linalg_eigh():
     bench.run()
 
 
+@pytest.mark.underscore_linalg_eigh
+def test_underscore_linalg_eigh():
+    bench = LinalgEighBenchmark(
+        op_name="_linalg_eigh",
+        torch_op=torch.ops.aten._linalg_eigh,
+        gems_op=flag_gems._linalg_eigh,
+        # Match the shared eigensolve benchmark's supported fp32 dtype.
+        dtypes=[torch.float32],
+    )
+    bench.run()
+
+
 class LinalgEighBackwardBenchmark(base.Benchmark):
     """Backward of ``linalg_eigh`` measured through the real autograd entry.
 

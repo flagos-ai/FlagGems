@@ -23,10 +23,6 @@ from flag_gems import runtime  # noqa: F401
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
-from flag_gems.utils.normalization_helpers import (
-    dense_norm_operand,
-    resolve_norm_operand,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +48,8 @@ def _fused_rms_norm_kernel(
     N: tl.constexpr,  # number of columns in X
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
+    X_NEG: tl.constexpr,
+    W_NEG: tl.constexpr,
 ):
     pid = tle.program_id(0)
     out_ptr += pid * y_stride_r
@@ -63,21 +61,28 @@ def _fused_rms_norm_kernel(
     # bounded (see MAX_BLOCK_SIZE). Masked (padding) lanes contribute zero, so
     # the accumulated variance matches the single-tile path. The variance is
     # always accumulated in float32 (matching the reference, which upcasts to
-    # float32 before squaring), regardless of the input dtype.
-    _var = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    # float32 before squaring), regardless of the input dtype. Scalar tile
+    # accumulation avoids the bf16 loop-carried vector rounding on this backend.
+    var_acc = tl.zeros([1], dtype=tl.float32)
     for off in range(0, N, BLOCK_SIZE):
         c = off + cols
         mask = c < N
         x = tl.load(in_ptr + c * x_stride_c, mask, other=0.0).to(tl.float32)
-        _var += x * x
-    var = tl.sum(_var, axis=0) / N
+        if X_NEG:
+            x = -x
+        var_acc += tl.sum(x * x, axis=0)
+    var = tl.sum(var_acc, axis=0) / N
     rrms = 1 / tl.sqrt(var + eps)
 
     for off in range(0, N, BLOCK_SIZE):
         c = off + cols
         mask = c < N
         x = tl.load(in_ptr + c * x_stride_c, mask, other=0.0).to(tl.float32)
+        if X_NEG:
+            x = -x
         w = tl.load(w_ptr + c, mask=mask, other=0.0)
+        if W_NEG:
+            w = -w
         y = (x * rrms).to(out_ptr.dtype.element_ty) * w
         tl.store(out_ptr + c * y_stride_c, y, mask=mask)
     tl.store(INV_RMS + pid, rrms)
@@ -96,6 +101,7 @@ def _fused_rms_norm_kernel_no_weight(
     N: tl.constexpr,  # number of columns in X
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
+    X_NEG: tl.constexpr,
 ):
     pid = tle.program_id(0)
     out_ptr += pid * y_stride_r
@@ -103,19 +109,23 @@ def _fused_rms_norm_kernel_no_weight(
 
     cols = tl.arange(0, BLOCK_SIZE)
 
-    _var = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    var_acc = tl.zeros([1], dtype=tl.float32)
     for off in range(0, N, BLOCK_SIZE):
         c = off + cols
         mask = c < N
         x = tl.load(in_ptr + c * x_stride_c, mask, other=0.0).to(tl.float32)
-        _var += x * x
-    var = tl.sum(_var, axis=0) / N
+        if X_NEG:
+            x = -x
+        var_acc += tl.sum(x * x, axis=0)
+    var = tl.sum(var_acc, axis=0) / N
     rrms = 1 / tl.sqrt(var + eps)
 
     for off in range(0, N, BLOCK_SIZE):
         c = off + cols
         mask = c < N
         x = tl.load(in_ptr + c * x_stride_c, mask, other=0.0).to(tl.float32)
+        if X_NEG:
+            x = -x
         y = (x * rrms).to(out_ptr.dtype.element_ty)
         tl.store(out_ptr + c * y_stride_c, y, mask=mask)
     tl.store(INV_RMS + pid, rrms)
@@ -150,6 +160,8 @@ def _fused_rms_norm_rows_kernel(
     BLOCK_N: tl.constexpr,
     ROWS: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
+    X_NEG: tl.constexpr,
+    W_NEG: tl.constexpr,
 ):
     pid = tle.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
@@ -160,12 +172,16 @@ def _fused_rms_norm_rows_kernel(
     tile_mask = row_mask[:, None] & col_mask[None, :]
     x_base = in_ptr + rows[:, None] * x_stride_r + cols[None, :] * x_stride_c
     x = tl.load(x_base, tile_mask, other=0.0).to(tl.float32)
+    if X_NEG:
+        x = -x
     var = tl.sum(x * x, axis=1) / N
     rrms = 1 / tl.sqrt(var + eps)
 
     y = (x * rrms[:, None]).to(out_ptr.dtype.element_ty)
     if HAS_WEIGHT:
         w = tl.load(w_ptr + cols, mask=col_mask, other=0.0)
+        if W_NEG:
+            w = -w
         y = y * w[None, :]
     tl.store(
         out_ptr + rows[:, None] * y_stride_r + cols[None, :] * y_stride_c,
@@ -196,26 +212,30 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
         tuple: (output, inv_rms) where inv_rms is 1/sqrt(mean(x^2) + eps)
     """
     logger.debug("GEMS_ENFLAME_GCU400 _FUSED_RMS_NORM_FORWARD")
-    if x.numel() == 0:
-        from flag_gems.ops._fused_rms_norm import (
-            _fused_rms_norm_forward as generic_forward,
-        )
-
-        return generic_forward(x, normalized_shape, weight, eps)
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = resolve_norm_operand(x).contiguous()
-    weight = resolve_norm_operand(weight)
+    x = x.contiguous()
     y = torch.empty_like(x)
+    if M == 0 or N == 0:
+        if N == 0 and M > 0:
+            inv_rms = torch.full(
+                (M,), float("nan"), device=x.device, dtype=torch.float32
+            )
+        else:
+            inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+        return y, inv_rms
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+
+    x_neg = x.is_neg()
+    if weight is not None:
+        weight = weight.contiguous()
+    w_neg = weight.is_neg() if weight is not None else False
 
     with torch_device_fn.device(x.device):
         if 0 < N <= _ROW_TILE_MAX_WIDTH and M > 1:
             rows, block_n = _choose_fused_rms_norm_rows(N)
-            if weight is not None:
-                weight = weight.contiguous()
             _fused_rms_norm_rows_kernel[(triton.cdiv(M, rows),)](
                 y,
                 inv_rms,
@@ -231,17 +251,40 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
                 BLOCK_N=block_n,
                 ROWS=rows,
                 HAS_WEIGHT=weight is not None,
+                X_NEG=x_neg,
+                W_NEG=w_neg,
             )
         else:
             BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_BLOCK_SIZE)
             if weight is not None:
-                weight = weight.contiguous()
                 _fused_rms_norm_kernel[M,](
-                    y, inv_rms, x, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+                    y,
+                    inv_rms,
+                    x,
+                    weight,
+                    N,
+                    1,
+                    N,
+                    1,
+                    N,
+                    eps,
+                    BLOCK_SIZE,
+                    X_NEG=x_neg,
+                    W_NEG=w_neg,
                 )
             else:
                 _fused_rms_norm_kernel_no_weight[M,](
-                    y, inv_rms, x, N, 1, N, 1, N, eps, BLOCK_SIZE
+                    y,
+                    inv_rms,
+                    x,
+                    N,
+                    1,
+                    N,
+                    1,
+                    N,
+                    eps,
+                    BLOCK_SIZE,
+                    X_NEG=x_neg,
                 )
 
     return y, inv_rms
@@ -323,6 +366,10 @@ def _fused_rms_norm_grad_kernel(
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
     WIDE_IDX: tl.constexpr,
+    X_NEG: tl.constexpr,
+    DY_NEG: tl.constexpr,
+    RSTD_NEG: tl.constexpr,
+    W_NEG: tl.constexpr,
 ):
     # Fused dx + dw-partial kernel, one persistent 1-D grid.
     #   dx[m,n] = (dy[m,n]*w[n] - x[m,n]*inv_rms[m]/N * row_sum[m]) * inv_rms[m]
@@ -340,6 +387,8 @@ def _fused_rms_norm_grad_kernel(
         cmask = cols < N
         if HAS_W:
             w = tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32)
+            if W_NEG:
+                w = -w
         dw_acc = tl.zeros([BLOCK], dtype=tl.float32)
         for batch in range(pid, num_batches, nprog):
             rows = batch * R + tl.arange(0, R)
@@ -350,8 +399,14 @@ def _fused_rms_norm_grad_kernel(
             else:
                 off = rows[:, None] * N + cols[None, :]
             x = tl.load(X + off, m2, other=0.0).to(tl.float32)
+            if X_NEG:
+                x = -x
             dy = tl.load(DY + off, m2, other=0.0).to(tl.float32)
+            if DY_NEG:
+                dy = -dy
             inv_rms = tl.load(INV_RMS + rows, rmask, other=0.0).to(tl.float32)
+            if RSTD_NEG:
+                inv_rms = -inv_rms
             a = x * inv_rms[:, None]
             if HAS_W:
                 b = dy * w[None, :]
@@ -372,6 +427,8 @@ def _fused_rms_norm_grad_kernel(
                 rows = batch * R + tl.arange(0, R)
                 rmask = rows < M
                 inv_rms = tl.load(INV_RMS + rows, rmask, other=0.0).to(tl.float32)
+                if RSTD_NEG:
+                    inv_rms = -inv_rms
                 rs = tl.zeros([R], dtype=tl.float32)
                 for t in range(0, num_tiles):
                     c = t * BLOCK + cols
@@ -382,9 +439,15 @@ def _fused_rms_norm_grad_kernel(
                     else:
                         off = rows[:, None] * N + c[None, :]
                     x = tl.load(X + off, m2, other=0.0).to(tl.float32)
+                    if X_NEG:
+                        x = -x
                     dy = tl.load(DY + off, m2, other=0.0).to(tl.float32)
+                    if DY_NEG:
+                        dy = -dy
                     if HAS_W:
                         w = tl.load(W + c, mask=cmask, other=0.0).to(tl.float32)
+                        if W_NEG:
+                            w = -w
                         b = dy * w[None, :]
                     else:
                         b = dy
@@ -395,6 +458,8 @@ def _fused_rms_norm_grad_kernel(
             cmask = c < N
             if HAS_W:
                 w = tl.load(W + c, mask=cmask, other=0.0).to(tl.float32)
+                if W_NEG:
+                    w = -w
             dw_acc = tl.zeros([BLOCK], dtype=tl.float32)
             for batch in range(pid, num_batches, nprog):
                 rows = batch * R + tl.arange(0, R)
@@ -405,8 +470,14 @@ def _fused_rms_norm_grad_kernel(
                 else:
                     off = rows[:, None] * N + c[None, :]
                 x = tl.load(X + off, m2, other=0.0).to(tl.float32)
+                if X_NEG:
+                    x = -x
                 dy = tl.load(DY + off, m2, other=0.0).to(tl.float32)
+                if DY_NEG:
+                    dy = -dy
                 inv_rms = tl.load(INV_RMS + rows, rmask, other=0.0).to(tl.float32)
+                if RSTD_NEG:
+                    inv_rms = -inv_rms
                 a = x * inv_rms[:, None]
                 if HAS_W:
                     b = dy * w[None, :]
@@ -440,6 +511,10 @@ def _fused_rms_norm_grad_kernel_1d(
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
     WIDE_IDX: tl.constexpr,
+    X_NEG: tl.constexpr,
+    DY_NEG: tl.constexpr,
+    RSTD_NEG: tl.constexpr,
+    W_NEG: tl.constexpr,
 ):
     # Flat 1-D-tile variant of _fused_rms_norm_grad_kernel for R == 1 (one row
     # per batch step). Two structural wins over the old degenerate [1, BLOCK]
@@ -464,14 +539,22 @@ def _fused_rms_norm_grad_kernel_1d(
             cmask = c < N
             if HAS_W:
                 w = tl.load(W + c, cmask, other=0.0).to(tl.float32)
+                if W_NEG:
+                    w = -w
             for batch in range(pid, M, nprog):
                 if WIDE_IDX:
                     base = batch.to(tl.int64) * N
                 else:
                     base = batch * N
                 x = tl.load(X + base + c, cmask, other=0.0).to(tl.float32)
+                if X_NEG:
+                    x = -x
                 dy = tl.load(DY + base + c, cmask, other=0.0).to(tl.float32)
+                if DY_NEG:
+                    dy = -dy
                 inv = tl.load(INV_RMS + batch).to(tl.float32)
+                if RSTD_NEG:
+                    inv = -inv
                 if HAS_W:
                     p = tl.sum(x * (dy * w), axis=0) * inv
                 else:
@@ -487,6 +570,8 @@ def _fused_rms_norm_grad_kernel_1d(
         cmask = c < N
         if HAS_W:
             w = tl.load(W + c, cmask, other=0.0).to(tl.float32)
+            if W_NEG:
+                w = -w
         dw_acc = tl.zeros([BLOCK], dtype=tl.float32)
         for batch in range(pid, M, nprog):
             if WIDE_IDX:
@@ -494,8 +579,14 @@ def _fused_rms_norm_grad_kernel_1d(
             else:
                 base = batch * N
             x = tl.load(X + base + c, cmask, other=0.0).to(tl.float32)
+            if X_NEG:
+                x = -x
             dy = tl.load(DY + base + c, cmask, other=0.0).to(tl.float32)
+            if DY_NEG:
+                dy = -dy
             inv = tl.load(INV_RMS + batch).to(tl.float32)
+            if RSTD_NEG:
+                inv = -inv
             a = x * inv
             if HAS_W:
                 dyw = dy * w
@@ -578,14 +669,6 @@ def _fused_rms_norm_backward(
         ``weight`` is ``None``).
     """
     logger.debug("GEMS_ENFLAME_GCU400 _FUSED_RMS_NORM_BACKWARD")
-    if input.numel() == 0:
-        from flag_gems.ops._fused_rms_norm import (
-            _fused_rms_norm_backward as generic_backward,
-        )
-
-        return generic_backward(
-            grad_out, input, normalized_shape, rstd, weight, output_mask
-        )
 
     if len(output_mask) != 2:
         raise ValueError("output_mask must contain two booleans")
@@ -600,12 +683,24 @@ def _fused_rms_norm_backward(
     want_dw = bool(output_mask[1]) and weight is not None
     has_w = weight is not None
 
-    x = resolve_norm_operand(input).contiguous()
-    dy = resolve_norm_operand(grad_out).contiguous()
-    weight = resolve_norm_operand(weight)
-    rstd = dense_norm_operand(rstd)
+    if M == 0 or N == 0:
+        dx = torch.empty_like(input) if want_dx else None
+        dw = (
+            torch.zeros(tuple(normalized_shape), dtype=input.dtype, device=input.device)
+            if want_dw
+            else None
+        )
+        return dx, dw
+
+    x = input.contiguous()
+    dy = grad_out.contiguous()
+    rstd = rstd.contiguous()
     if has_w:
         weight = weight.contiguous()
+    x_neg = x.is_neg()
+    dy_neg = dy.is_neg()
+    rstd_neg = rstd.is_neg()
+    w_neg = weight.is_neg() if has_w else False
 
     two_byte = x.dtype in (torch.float16, torch.bfloat16)
     np2_n = triton.next_power_of_2(N)
@@ -681,6 +776,10 @@ def _fused_rms_norm_backward(
                 COMPUTE_DX=want_dx,
                 COMPUTE_DW=want_dw,
                 WIDE_IDX=wide_idx,
+                X_NEG=x_neg,
+                DY_NEG=dy_neg,
+                RSTD_NEG=rstd_neg,
+                W_NEG=w_neg,
                 num_warps=num_warps,
             )
         else:
@@ -701,6 +800,10 @@ def _fused_rms_norm_backward(
                 COMPUTE_DX=want_dx,
                 COMPUTE_DW=want_dw,
                 WIDE_IDX=wide_idx,
+                X_NEG=x_neg,
+                DY_NEG=dy_neg,
+                RSTD_NEG=rstd_neg,
+                W_NEG=w_neg,
                 num_warps=num_warps,
             )
 

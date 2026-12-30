@@ -75,7 +75,14 @@ def _complex_inplace(A, B):
     else:
         return None
 
-    A_view = torch.view_as_real(A)
+    # For a conjugated destination write the conjugate product through
+    # the original storage. Resolving A would silently update a copy.
+    if A.is_conj():
+        A_view = torch.view_as_real(A.conj())
+        if B_is_complex:
+            B = B.conj()
+    else:
+        A_view = torch.view_as_real(A)
     out_r = A_view[..., 0]
     out_i = A_view[..., 1]
     upcast = out_r.dtype is torch.float16

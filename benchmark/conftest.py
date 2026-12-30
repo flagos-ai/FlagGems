@@ -103,6 +103,8 @@ class BenchConfig:
         self.bench_level = consts.BenchLevel.COMPREHENSIVE
         self.warm_up = consts.DEFAULT_WARMUP_TIME
         self.repetition = consts.DEFAULT_ITER_TIME
+        self.warm_up_times = consts.DEFAULT_WARMUP_TIMES
+        self.repet_times = consts.DEFAULT_REPET_TIMES
 
         # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         if vendor_name == "kunlunxin":
@@ -335,6 +337,20 @@ def pytest_addoption(parser):
         "--iter",
         default=consts.DEFAULT_ITER_TIME,
         help="Time(ms) of reps for each benchmark run.",
+    )
+
+    parser.addoption(
+        "--warmup-times",
+        type=int,
+        default=consts.DEFAULT_WARMUP_TIMES,
+        help="Number of warmup iterations (used on Ascend NPU).",
+    )
+
+    parser.addoption(
+        "--repet-times",
+        type=int,
+        default=consts.DEFAULT_REPET_TIMES,
+        help="Number of timed iterations (used on Ascend NPU).",
     )
 
     parser.addoption(
@@ -575,6 +591,13 @@ def pytest_configure(config):
 
     iter_value = config.getoption("--iter")
     Config.repetition = int(iter_value)
+
+    Config.warm_up_times = config.getoption("--warmup-times")
+    Config.repet_times = config.getoption("--repet-times")
+    if Config.warm_up_times < 0 or Config.repet_times < 1:
+        raise pytest.UsageError(
+            "warmup times must be non-negative and repet times positive"
+        )
 
     types_str = config.getoption("--dtypes")
     dtypes = [getattr(torch, dtype) for dtype in types_str] if types_str else types_str
