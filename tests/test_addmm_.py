@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import os
 
 import pytest
@@ -67,3 +68,22 @@ def test_addmm_(M, N, K, scalar, dtype):
 
     if flag_gems.vendor_name == "mthreads":
         del os.environ["MUSA_ENABLE_SQMMA"]
+
+
+@pytest.mark.addmm_
+@pytest.mark.skipif(flag_gems.vendor_name != "iluvatar", reason="Iluvatar addmm tuner")
+def test_addmm_inplace_autotune_preserves_bias(monkeypatch):
+    """A cold addmm_ must accumulate the product exactly once."""
+    libentry = importlib.import_module("flag_gems.utils.libentry")
+    kernel = importlib.import_module(flag_gems.addmm.__module__).addmm_kernel
+    monkeypatch.setattr(libentry.BenchmarkCache, "get", lambda self, config: None)
+
+    options = {"dtype": torch.float16, "device": flag_gems.device}
+    mat1 = torch.ones((5, 64), **options)
+    mat2 = torch.ones((128, 64), **options).t()
+    bias = torch.full((5, 128), 2.0, **options)
+    with kernel.fn.use_run_mode(libentry.LibTunerRunMode.FORCE_POLICY):
+        result = flag_gems.addmm_(bias, mat1, mat2)
+
+    assert result.data_ptr() == bias.data_ptr()
+    utils.gems_assert_equal(bias, torch.full_like(utils.to_reference(bias), 66.0))
