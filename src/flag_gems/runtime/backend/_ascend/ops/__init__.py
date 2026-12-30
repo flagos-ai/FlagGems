@@ -78,6 +78,7 @@ from .arcsin import arcsin
 from .arcsin_ import arcsin_
 from .arcsinh import arcsinh
 from .arcsinh_ import arcsinh_
+from .arcsinh_out import arcsinh_out
 from .arctan import arctan
 from .arctan2 import arctan2_
 from .arctan_ import arctan_
@@ -149,10 +150,15 @@ from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
 from .conv2d import conv2d
+from .conv_depthwise3d import conv_depthwise3d
 from .conv_tbc import conv_tbc, conv_tbc_out
 from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_backward_overrideable import (
+    convolution_backward_overrideable,
+    convolution_backward_overrideable_out,
+)
 from .convolution_overrideable import (
     convolution_overrideable,
     convolution_overrideable_out,
@@ -420,6 +426,7 @@ from .linalg_cholesky import linalg_cholesky
 from .linalg_cond import linalg_cond, linalg_cond_p_str
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_eig import linalg_eig
 from .linalg_lstsq import linalg_lstsq
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
@@ -603,6 +610,7 @@ from .silu_backward import silu_backward
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
 from .smm import smm
+from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_out
 from .smooth_l1_loss_backward import smooth_l1_loss_backward
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
@@ -788,6 +796,7 @@ __all__ = [
     "arcsin_",
     "arcsinh",
     "arcsinh_",
+    "arcsinh_out",
     "arctan",
     "arctan2_",
     "arctan_",
@@ -848,12 +857,15 @@ __all__ = [
     "concat",
     "concatenate",
     "conv2d",
+    "conv_depthwise3d",
     "conv_tbc",
     "conv_tbc_out",
     "conv_transpose3d",
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_backward_overrideable",
+    "convolution_backward_overrideable_out",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy",
@@ -1122,6 +1134,7 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eig",
     "linalg_lstsq",
     "linalg_lu",
     "linalg_lu_factor",
@@ -1333,7 +1346,9 @@ __all__ = [
     "slice_backward",
     "slice_scatter",
     "smm",
+    "smooth_l1_loss",
     "smooth_l1_loss_backward",
+    "smooth_l1_loss_out",
     "soft_margin_loss_backward",
     "softmax",
     "softmax_backward",
@@ -1441,3 +1456,12 @@ if native_runtime.get_torch_npu() is not None:
 else:
     for _name in ("rrelu_with_noise", "rrelu_with_noise_"):
         __all__.remove(_name)
+
+# Give the light-weight streaming pointwise kernels a wider tile than the
+# shared Ascend default (512); heavy kernels keep the conservative default.
+from ._wide_pointwise import apply as _apply_wide_pointwise  # noqa: E402
+
+# Simulated registry imports may expose placeholders for imported symbols;
+# only invoke the widening hook when a real callable was loaded.
+if callable(_apply_wide_pointwise):
+    _apply_wide_pointwise()

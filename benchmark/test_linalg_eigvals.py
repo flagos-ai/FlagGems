@@ -79,15 +79,24 @@ class LinalgEigvalsBenchmark(base.Benchmark):
                 yield x,
 
 
-# The same test also covers the ``_linalg_eigvals`` operator id, whose CI
-# marker is ``underscore_linalg_eigvals`` (mirrors tests/test_linalg_eigvals.py).
-@pytest.mark.underscore_linalg_eigvals
 @pytest.mark.linalg_eigvals
 def test_linalg_eigvals():
     bench = LinalgEigvalsBenchmark(
         op_name="linalg_eigvals",
         torch_op=torch.linalg.eigvals,
         # _linalg_eigvals requires float32 for cuSOLVER eigenvalue computation
+        dtypes=[torch.float32],
+    )
+    bench.run()
+
+
+@pytest.mark.underscore_linalg_eigvals
+def test_underscore_linalg_eigvals():
+    bench = LinalgEigvalsBenchmark(
+        op_name="_linalg_eigvals",
+        torch_op=torch.ops.aten._linalg_eigvals,
+        gems_op=flag_gems._linalg_eigvals,
+        # Match the shared eigensolve benchmark's supported fp32 dtype.
         dtypes=[torch.float32],
     )
     bench.run()
