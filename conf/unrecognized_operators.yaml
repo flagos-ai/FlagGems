@@ -4295,19 +4295,6 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
-- id: moe_align_block_size
-  description: Aligns the token distribution across experts to be compatible with block size for matrix multiplication.
-  for:
-  - _moe_C.moe_align_block_size
-  labels:
-  - fused
-  - Reduction
-  - vLLM
-  kind:
-  - MoE
-  stages:
-  - beta: '4.0'
-  - stable: '4.2'
 - id: mrope
   description: Multimodal rotary position embedding.
   for:

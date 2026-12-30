@@ -11,6 +11,13 @@ if [[ "$CONTAINERIZED" == false ]]; then
   set -u
 fi
 if [[ "$BACKEND" == kunlunxin-* ]]; then export XPU_EVENT_KL3_ENABLE=1; fi
+# Trust the mounted workspace for this process and its children only.
+workspace_dir=$(pwd -P)
+git_config_index=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_${git_config_index}=safe.directory"
+export "GIT_CONFIG_VALUE_${git_config_index}=$workspace_dir"
+export GIT_CONFIG_COUNT=$((git_config_index + 1))
+
 # A reused runner may still contain results from an earlier request.
 rm -rf results results_new results_old report.md
 # Resolve once, so a branch moving during the test cannot change the baseline.
@@ -21,7 +28,8 @@ if git grep -q -E "pytest\\.mark\\.${OPS}([^[:alnum:]_]|$)" "$baseline_sha" -- t
   existing=true
 fi
 
-tools/run_tests.py --ops "$OPS" --gpus "${AVAILABLE_GPUS}" --dump-output --output-dir results_new
+available_gpus=${AVAILABLE_GPUS:-0}
+tools/run_tests.py --ops "$OPS" --gpus "$available_gpus" --dump-output --output-dir results_new
 if [[ "$existing" == false ]]; then
   tools/psum_text --format markdown --output report.md --single results_new
   mv results_new results
@@ -29,7 +37,7 @@ else
   git checkout --detach "$baseline_sha"
   # Both native and container installs may be non-editable; test baseline code.
   pip install --no-deps .
-  tools/run_tests.py --ops "$OPS" --gpus "${AVAILABLE_GPUS}" --dump-output --output-dir results_old
+  tools/run_tests.py --ops "$OPS" --gpus "$available_gpus" --dump-output --output-dir results_old
   mkdir results
   mv results_old results/before
   mv results_new results/after
