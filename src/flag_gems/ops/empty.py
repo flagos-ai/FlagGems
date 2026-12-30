@@ -18,7 +18,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.shape_utils import volume
@@ -104,9 +103,7 @@ def empty(
     # store is fully masked out anyway, so skipping is semantically identical.
     if N == 0:
         return out
-    grid_fn = lambda meta: (
-        min(triton.cdiv(N, meta["BLOCK_SIZE"]), _MAX_GRID_SIZE),
-    )
+    grid_fn = lambda meta: (min(triton.cdiv(N, meta["BLOCK_SIZE"]), _MAX_GRID_SIZE),)
     with torch_device_fn.device(device):
         empty_kernel[grid_fn](out, N, BLOCK_SIZE=1024)
     return out

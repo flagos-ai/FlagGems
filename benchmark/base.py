@@ -20,12 +20,11 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any, Collection, Generator, List, Optional, Tuple
 
+import flag_gems
 import pytest
 import torch
 import triton
 import yaml
-
-import flag_gems
 from flag_gems.testing.reference import (
     ReferenceContractError,
     reference_execution,

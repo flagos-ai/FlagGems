@@ -19,12 +19,11 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
+import flag_gems
 import pytest
 import torch
 import triton
 import yaml
-
-import flag_gems
 from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 from flag_gems.runtime import torch_device_fn
 from flag_gems.testing.reference import validate_ref_as_candidate_options
