@@ -201,6 +201,26 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: _fft_c2r
+  description: Computes the inverse real discrete Fourier transform (complex-to-real).
+  for:
+  - _fft_c2r
+  labels:
+  - aten
+  kind:
+  - Spectral
+  stages:
+  - alpha: '5.6'
+- id: _fft_r2c
+  description: Computes the real-to-complex discrete Fourier transform.
+  for:
+  - _fft_r2c
+  labels:
+  - aten
+  kind:
+  - Spectral
+  stages:
+  - alpha: '5.6'
 - id: _flash_attention_forward
   description: Run the canonical FlashAttention forward operator.
   for:
@@ -263,6 +283,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: _index_put_impl_
+  description: An internal C++ function that handles the heavy lifting for placing
+    values into a tensor at specific indices. The same ATen operator was registered
+    as index_put_impl_ in beta 5.3; this canonical exported ID is registered in 5.6.
+  for:
+  - _index_put_impl_
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - beta: '5.6'
 - id: _indices
   description: Returns the coordinate (indices) tensor of a sparse COO tensor as a
     zero-copy alias of the internal indices storage, shaped (sparse_dim, nnz).
@@ -529,6 +561,18 @@ ops:
   - BLAS
   stages:
   - alpha: 5.5.0
+- id: _softmax
+  description: 'aten::_softmax. Thin wrapper around `softmax`: same reduction,
+    with `half_to_float` selecting a float32 result for fp16 and bf16 inputs.'
+  for:
+  - _softmax
+  labels:
+  - aten
+  - nn.functional
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: _stack
   description: 'Concatenates a sequence of tensors along a new dimension. This is
     the
@@ -1242,6 +1286,18 @@ ops:
   - BLAS
   stages:
   - alpha: '5.5'
+- id: addmm_backward
+  description: Computes all three addmm input gradients in one fused tiled Triton launch.
+  for:
+  - addmm
+  labels:
+  - aten
+  - KernelGen
+  - BLAS
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: addmm_dtype
   description: 'A variant of `addmm` that allows the dtype of the output tensor to
     be specified.
@@ -1660,6 +1716,17 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: aminmax_out
+  description: 'aten::aminmax.out. Writes the minimum and maximum of `aminmax`
+    into supplied tensors.'
+  for:
+  - aminmax.out
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: amp_foreach_non_finite_check_and_unscale_
   description: 'Checks gradient tensors for non-finite values (inf or nan) and
 
@@ -1789,6 +1856,20 @@ ops:
   - Math
   stages:
   - stable: '2.0'
+- id: apply_repetition_penalties
+  description: 'Modifies logit tensors in place to penalize tokens that have already
+    appeared in the generated sequence.
+
+    '
+  for:
+  - _C.apply_repetition_penalties_
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - stable: '5.0'
 - id: arange
   description: 'Returns a 1-D tensor of size `ceiling((end−start)/step)` with values
     from the interval `[start, end)`
@@ -5242,6 +5323,7 @@ ops:
   stages:
   - stable: '2.0'
   - removed: '3.0'
+  - stable: '5.6'
 - id: cross_out
   description: A variant of `cross` that allows the output to be assigned to `out`.
   for:
@@ -5344,6 +5426,7 @@ ops:
   - cudnn_affine_grid_generator_backward
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - Math
@@ -5356,6 +5439,7 @@ ops:
   - cudnn_affine_grid_generator_backward.out
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - Math
@@ -5368,6 +5452,7 @@ ops:
   - cudnn_affine_grid_generator.out
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
@@ -5650,6 +5735,7 @@ ops:
   - _cudnn_rnn_flatten_weight
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
@@ -5662,6 +5748,7 @@ ops:
   - _cudnn_rnn_flatten_weight.out
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - NeuralNetwork
@@ -5882,6 +5969,18 @@ ops:
   - Reduction
   stages:
   - alpha: '5.4'
+- id: cutlass_scaled_mm
+  description: Multiplies quantized matrices with input scaling and optional bias,
+    writing the result into the provided output tensor.
+  for:
+  - cutlass_scaled_mm_sm_90
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.0'
 - id: deg2rad
   description: Converts angles from degrees to radians.
   for:
@@ -6290,8 +6389,6 @@ ops:
 
     '
   for:
-  - div.Scalar_mode
-  - div.Tensor_mode
   - divide.Scalar_mode
   - divide.Tensor_mode
   labels:
@@ -6304,8 +6401,6 @@ ops:
 - id: div_mode_
   description: The in-place version of `div_mode()`.
   for:
-  - div_.Scalar_mode
-  - div_.Tensor_mode
   - divide_.Scalar_mode
   - divide_.Tensor_mode
   labels:
@@ -6349,6 +6444,29 @@ ops:
   - Math
   stages:
   - stable: '2.1'
+- id: div_scalar_mode
+  description: 'aten::div.Scalar_mode. Divides a tensor by a scalar with an optional
+    `rounding_mode`, reusing `div_mode`.'
+  for:
+  - div.Scalar_mode
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
+- id: div_scalar_mode_
+  description: The in-place version of `div_scalar_mode()`.
+  for:
+  - div_.Scalar_mode
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: div_tensor
   description: 'Divides each element of the input `input` by the corresponding element
     of `other`.
@@ -6378,6 +6496,29 @@ ops:
   - Math
   stages:
   - stable: '2.1'
+- id: div_tensor_mode
+  description: 'aten::div.Tensor_mode. Divides a tensor by another tensor with an
+    optional `rounding_mode`, reusing `div_mode`.'
+  for:
+  - div.Tensor_mode
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
+- id: div_tensor_mode_
+  description: The in-place version of `div_tensor_mode()`.
+  for:
+  - div_.Tensor_mode
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: divide
   description: An alias of `div()` for element-wise division.
   for:
@@ -10202,6 +10343,29 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: fused_moving_avg_obs_fq_helper_backward
+  description: |
+    Backward pass of `_fused_moving_avg_obs_fq_helper`: the input gradient is
+    `grad * mask`, where the mask marks elements whose
+    `round(x/scale)+zero_point` landed inside the `[quant_min, quant_max]`
+    range (range-masked straight-through estimator; clamped out-of-range
+    elements receive zero gradient). The mask is recomputed in the kernel from
+    the final quantization parameters, matching the historical ATen backward;
+    per-channel broadcast follows the ch_axis=0 layout of the FlagGems
+    forward. This Torch build has no standalone
+    `aten::_fused_moving_avg_obs_fq_helper_backward` schema, so the kernel is
+    exposed as an explicit entry point; the native gradient flows through the
+    FusedMovingAvgObsFqHelperBackward0 autograd node.
+  for:
+  - fused_moving_avg_obs_fq_helper_backward
+  labels:
+  - aten
+  - quantization
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: fused_sgd_
   description: 'The in-place version of `fused_sgd()`. Covers both the default overload
     and
@@ -10528,6 +10692,23 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: get_scheduler_metadata
+  description: 'Computes scheduling metadata for attention work partitioning so that
+
+    CPU computations can be routed to ISA-specific kernel implmentations.
+
+    The metadata is stored in a tensor.
+
+    '
+  for:
+  - get_scheduler_metadata
+  labels:
+  - NoCPU
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - stable: '4.0'
 - id: glu
   description: Gated Linear Unit activation for modulating the output of a linear
     transformation with a gate.
@@ -10860,6 +11041,23 @@ ops:
   - BLAS
   stages:
   - alpha: '5.6'
+- id: grouped_topk
+  description: 'A specialized routing mechanism used in Mixture-of-Experts (MoE) models
+    (like DeepSeek-V3/R1)
+
+    to select top-k experts by first grouping them, rather than selecting globally.
+
+    '
+  for:
+  - _moe_C.grouped_topk
+  labels:
+  - fused
+  - NoCPU
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - stable: '5.0'
 - id: gru
   description: Gated recurrent unit (GRU). At each time step, computes a new hidden
     state from the input and the previous hidden state using a reset gate and an update
@@ -11948,17 +12146,6 @@ ops:
   - Tensor
   stages:
   - alpha: '5.6'
-- id: index_put_impl_
-  description: An internal C++ function that handles the heavy lifting for placing
-    values into a tensor at specific indices.
-  for:
-  - _index_put_impl_
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - beta: '5.3'
 - id: index_put_impl_backward_
   description: |
     Backward pass of the internal `_index_put_impl_` (the implementation op behind
@@ -12072,6 +12259,7 @@ ops:
   - indices_copy
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - Sparse
@@ -12084,6 +12272,7 @@ ops:
   - indices_copy.out
   labels:
   - aten
+  - NoCPU
   - KernelGen
   kind:
   - Sparse
@@ -16022,6 +16211,18 @@ ops:
   - LinearAlg
   stages:
   - beta: '5.6'
+- id: moe_align_block_size
+  description: Aligns the token distribution across experts to be compatible with block size for matrix multiplication.
+  for:
+  - _moe_C.moe_align_block_size
+  labels:
+  - fused
+  - Reduction
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - alpha: '5.6'
 - id: moe_load_balance_loss
   description: 'Top-K Mixture-of-Experts load-balancing auxiliary loss L_ib = N_e
     * sum_i f_i P_i, where f_i is expert i''s Top-K assignment frequency and P_i its
@@ -16166,6 +16367,17 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: mul_scalar
+  description: 'aten::mul.Scalar. Multiplies a tensor by a scalar, reusing `mul`.'
+  for:
+  - mul.Scalar
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: multi_margin_loss
   description: Computes the multi-class margin loss with optional class weights.
   for:
@@ -18249,6 +18461,25 @@ ops:
   - Math
   stages:
   - beta: '5.6'
+- id: per_token_group_quant_fp8
+  description: 'Function to perform per-token-group quantization on an input tensor
+    `x`.
+
+    It converts the tensor values into signed float8 values and returns the
+
+    quantized tensor along with the scaling factor used for quantization.
+
+    '
+  for:
+  - _C.per_token_group_fp8_quant
+  labels:
+  - NoCPU
+  - vLLM
+  kind:
+  - Quantization
+  stages:
+  - alpha: '4.2'
+  - beta: '5.3'
 - id: permute_copy
   description: Creates and returns a copy of x with permuted dimensions.
   for:
@@ -20012,6 +20243,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: rot90_backward
+  description: Computes the input gradient of rot90 by rotating the output
+    gradient in the opposite direction.
+  for:
+  - rot90
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: round
   description: Rounds elements of input to the nearest integer.
   for:
@@ -21353,6 +21596,18 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.2'
+- id: silu_and_mul
+  description: A custom operator in vLLM as activation function for SwiGLU.
+  for:
+  - silu_and_mul
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - stable: '2.0'
 - id: silu_backward
   description: A variant of `silu()` for backward case.
   for:
@@ -21492,6 +21747,23 @@ ops:
   - Math
   stages:
   - alpha: 5.6.0
+- id: skip_layer_norm
+  description: 'An optimized operation used in Transformer models to improve performance
+
+    by combining residual connection (skip connection) addition and Layer Normalization
+
+    (LayerNorm) into a single kernel.
+
+    '
+  for:
+  - skip_layer_norm
+  labels:
+  - fused
+  - Transformer
+  kind:
+  - NeuralNetwork
+  stages:
+  - stable: '2.0'
 - id: slice_backward
   description: 'An automatic differentiation (autograd) function that computes the
     gradient of a tensor slicing operation
@@ -23156,6 +23428,17 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: special_entr_backward
+  description: First and second derivatives of torch.special.entr through autograd.
+  for:
+  - special_entr
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_erf
   description: 'Computes the error function of `input` element-wise.
 
@@ -23199,6 +23482,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: special_erfcx_backward
+  description: First and second derivatives of torch.special.erfcx through autograd.
+  for:
+  - special_erfcx
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_erfinv
   description: 'Computes the inverse error function element-wise.
 
@@ -23409,6 +23703,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: special_i0e_backward
+  description: First and second derivatives of torch.special.i0e through autograd.
+  for:
+  - special_i0e
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_i0e_out
   description: 'A variant of `special_i0e()` with output saved to provided `out`..
 
@@ -23442,6 +23747,17 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: special_i1_backward
+  description: First and second derivatives of torch.special.i1 through autograd.
+  for:
+  - special_i1
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_i1_out
   description: A variant of `special_i1` that allows the output to be assigned to
     another tensor.
@@ -23564,6 +23880,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: special_log_ndtr_backward
+  description: First and second derivatives of torch.special.log_ndtr through autograd.
+  for:
+  - special_log_ndtr
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_log_softmax
   description: 'Applies the log of the softmax function along a given dimension.
 
@@ -23779,6 +24106,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: special_ndtri_backward
+  description: First and second derivatives of torch.special.ndtri through autograd.
+  for:
+  - special_ndtri
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_psi
   description: 'Computes the digamma function (psi) of `input` element-wise, the logarithmic
     derivative of the gamma function.
@@ -25293,6 +25631,22 @@ ops:
   - Tensor
   stages:
   - alpha: '5.6'
+- id: topk_softmax
+  description: 'Selects the k most likely next-token candicates, sets all others to
+    zero,
+
+    and renormalize the prbabilities of these top candidates.
+
+    '
+  for:
+  - _moe_C.topk_softmax
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - stable: '4.0'
 - id: topk_w8a16
   description: 'Returns the k largest (or smallest) elements of a group-wise FP8 E4M3FN/E5M2
     tensor along the last dimension, dequantizing with per-group scales.

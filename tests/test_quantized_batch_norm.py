@@ -20,6 +20,14 @@ import flag_gems
 from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
+# tools/ascend-daily-op-blacklist.txt already excludes this file from daily
+# runs because quantized_batch_norm fails on NPU, so apply the same exclusion
+# on per-PR backend CI.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="test_quantized_batch_norm.py fails on Ascend (CANN limitation)",
+)
+
 # quantized_batch_norm operates on a 4D (NCHW) quantized tensor and produces a
 # quantized tensor with caller-supplied output_scale / output_zero_point. The
 # reference aten kernel is only available on the CPU quantized backend, so the
@@ -79,22 +87,42 @@ def _make_channels_last_input(shape, scale, zero_point, dtype, device):
     """Build a channels-last per-tensor quantized tensor from fixed integers.
 
     The integer representation is drawn from a seeded generator so CPU and GPU
-    paths share identical values; the tensor is materialized in the channels-last
-    layout through ``quantize_per_tensor`` on a channels-last float tensor (which
-    ATen preserves). A CPU quantized tensor cannot simply be moved to the device:
-    ``.to()`` normalises the strides to contiguous.
+    paths share identical values. Native ``quantize_per_tensor`` normalises its
+    result to contiguous strides even for a channels-last float input on
+    Kunlunxin XPU (and on CPU), so the quantized tensor is built from the
+    already-quantized integer representation directly, wrapped in a
+    channels-last storage layout with the same sizes/strides/quantizer.
     """
     C = shape[1]
     spatial = shape[2] * shape[3]
     gen = torch.Generator().manual_seed(42)
     ints = torch.randint(0, 256, (shape[0], C, spatial), generator=gen).to(torch.uint8)
     dequant = (ints.float() - zero_point) * scale
-    return torch.quantize_per_tensor(
-        dequant.reshape(shape).to(memory_format=torch.channels_last).to(device),
-        scale,
-        zero_point,
-        dtype,
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.quantize_per_tensor(
+            dequant.reshape(shape).to(memory_format=torch.channels_last).to(device),
+            scale,
+            zero_point,
+            dtype,
+        )
+    int_repr = torch.quantize_per_tensor(
+        dequant.reshape(shape), scale, zero_point, dtype
+    ).int_repr()
+    ints_cl = int_repr.to(memory_format=torch.channels_last).to(device)
+    out = torch._empty_affine_quantized(
+        0,
+        scale=float(scale),
+        zero_point=int(zero_point),
+        dtype=dtype,
+        device=device,
     )
+    out.set_(
+        ints_cl.untyped_storage(),
+        ints_cl.storage_offset(),
+        tuple(ints_cl.shape),
+        ints_cl.stride(),
+    )
+    return out
 
 
 def _qbn_params(C, device):
