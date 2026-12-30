@@ -200,13 +200,17 @@ def pow_func_tensor_scalar(x, exponent):
 
 def pow_tensor_scalar(A, exponent):
     logger.debug("GEMS_KUNLUNXIN POW_TENSOR_SCALAR")
-    if _use_generic_fallback(A):
+    # Keep fp16 training calls on the generic autograd wrapper so the parent
+    # graph is not lost; the raw fast kernel below has no autograd node.
+    if A.dtype == torch.float16 and torch.is_grad_enabled() and A.requires_grad:
         return _generic_pow().pow_tensor_scalar(A, exponent)
     e = float(exponent)
     if _pow_tensor_exponent_uses_fast_path(A, e):
         out = torch.empty_like(A)
         _launch_pow_tensor_scalar_fast(A, e, out=out)
         return out
+    if _use_generic_fallback(A):
+        return _generic_pow().pow_tensor_scalar(A, exponent)
     return pow_func_tensor_scalar(A, exponent)
 
 
@@ -297,12 +301,12 @@ def _launch_pow_tensor_scalar_fast(x, exp, out=None):
 
 def pow_tensor_scalar_(A, exponent):
     logger.debug("GEMS_KUNLUNXIN POW_TENSOR_SCALAR_")
-    if _use_generic_fallback(A):
-        return _generic_pow().pow_tensor_scalar_(A, exponent)
     e = float(exponent)
     if _pow_tensor_exponent_uses_fast_path(A, e):
         _launch_pow_tensor_scalar_fast(A, e)
         return A
+    if _use_generic_fallback(A):
+        return _generic_pow().pow_tensor_scalar_(A, exponent)
     return pow_func_tensor_scalar(A, exponent, out0=A)
 
 
