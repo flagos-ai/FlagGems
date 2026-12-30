@@ -392,6 +392,24 @@ def test_pow_repeated_vjp_with_changing_grad_layout(dtype):
 
 @pytest.mark.pow
 @pytest.mark.pow_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend scalar rounding")
+def test_bfloat16_scalar_backward_strided_rounding():
+    # Cover the full BF16 input range of the 257-element randomized case.
+    dtype = torch.bfloat16
+    values = torch.arange(257, dtype=torch.float32, device=flag_gems.device) / 256 + 0.5
+    storage = torch.empty((257, 2), dtype=dtype, device=flag_gems.device)
+    x = storage[:, 1].copy_(values).requires_grad_()
+    ref = x.detach().requires_grad_()
+    upstream = x.new_tensor(0.52734375).expand_as(x)
+    (actual,) = torch.autograd.grad(
+        flag_gems.ops.pow_tensor_scalar(x, 2.3), x, upstream
+    )
+    (expected,) = torch.autograd.grad(torch.pow(ref, 2.3), ref, upstream)
+    utils.gems_assert_close(actual, utils.to_reference(expected), dtype)
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape,strided,variant", list(accuracy_specs("pow_backward")))
 def test_backward(dtype, shape, strided, variant):

@@ -161,15 +161,11 @@ def tensor_scalar_gradient(x, exponent, g, multiplier, power_exponent):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a = x.to(compute)
-    if _ASCEND and dtype == tl.float16:
+    if _ASCEND and (dtype == tl.float16 or dtype == tl.bfloat16):
         e = power_exponent.to(compute)
     else:
         e = (exponent.to(compute) - 1).to(dtype).to(compute)
     power = libdevice.pow(a, e).to(dtype).to(compute)
-    # ATen multiplies the power tensor by a scalar of its element type.
-    # For 2.3 the BF16 multiplier is 2.296875 on the NPU.
-    if _ASCEND and dtype == tl.bfloat16:
-        multiplier = multiplier.to(tl.bfloat16)
     scale = (multiplier.to(compute) * power).to(dtype).to(compute)
     return tl.where(exponent == 0, 0, g.to(compute) * scale).to(dtype)
 
@@ -414,6 +410,17 @@ def _half_scalar(value):
         return math.copysign(math.inf, value)
 
 
+def _bfloat16_scalar(value):
+    if not math.isfinite(value):
+        return value
+    try:
+        bits = struct.unpack(">I", struct.pack(">f", value))[0]
+    except OverflowError:
+        return math.copysign(math.inf, value)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return struct.unpack(">f", struct.pack(">I", rounded))[0]
+
+
 class _PowTensorScalar(torch.autograd.Function):
 
     @staticmethod
@@ -432,6 +439,10 @@ class _PowTensorScalar(torch.autograd.Function):
         if x.device.type == "npu" and grad.dtype == torch.float16:
             multiplier = _half_scalar(ctx.exponent)
             power_exponent = _half_scalar(ctx.exponent - 1)
+        elif x.device.type == "npu" and grad.dtype == torch.bfloat16:
+            # aclnnPow converts its exponent to BF16, while aclnnMuls
+            # consumes an FP32 scalar. Keep these conversions independent.
+            power_exponent = _bfloat16_scalar(ctx.exponent - 1)
         return (
             tensor_scalar_gradient(x, ctx.exponent, grad, multiplier, power_exponent),
             None,
