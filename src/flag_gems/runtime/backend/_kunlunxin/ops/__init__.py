@@ -882,7 +882,7 @@ from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
 from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
-from .max import max, max_dim
+from .max import evenly_distribute_backward, max, max_backward, max_dim
 from .max_pool1d_with_indices import max_pool1d, max_pool1d_with_indices  # noqa: F401
 from .max_pool2d_with_indices import (
     max_pool2d_backward,
@@ -1051,6 +1051,7 @@ from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .rnn_relu import rnn_relu
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
+from .rnn_tanh import rnn_tanh
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .roll import roll
 from .rot90 import rot90
@@ -1942,6 +1943,7 @@ __all__ = [
     "erfc",
     "erfc_",
     "erfinv",
+    "evenly_distribute_backward",
     "exp",
     "exp2",
     "exp2_",
@@ -2241,6 +2243,7 @@ __all__ = [
     "matrix_power",
     "matrix_power_out",
     "max",
+    "max_backward",
     "max_dim",
     "max_pool1d",
     "max_pool1d_with_indices",
@@ -2425,6 +2428,7 @@ __all__ = [
     "rms_norm",
     "rnn_relu",
     "rnn_relu_cell",
+    "rnn_tanh",
     "rnn_tanh_cell",
     "roll",
     "rot90",
@@ -2948,6 +2952,44 @@ def _patch_cumsum_backward_ops_module():
 
 
 _patch_cumsum_backward_ops_module()
+
+
+# --- Route flag_gems.ops.remainder.* to the vendor kernels ----------------------
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.remainder`` /
+# ``flag_gems.remainder_``, while ``tests/test_remainder_nonfinite.py`` resolves
+# ``flag_gems.ops.remainder`` through ``importlib.import_module`` and calls the
+# module's ``remainder`` / ``remainder_`` / ``rem_tt`` / ``rem_ts`` / ``rem_st``
+# directly.  Without this patch those direct entries run the generic Triton
+# kernel, whose XPU float lowering loses the signed zero of fmod, flushes
+# subnormal dividends and returns NaN for finite/infinite divisors.  The vendor
+# kernels implement the full ATen contract (see ``_remainder_kunlunxin`` in
+# ``div.py``).  Same process-global, idempotent pattern as the cumsum_backward
+# patch above.
+_remainder_ops_patched = False
+
+
+def _patch_remainder_ops_module():
+    global _remainder_ops_patched
+    if _remainder_ops_patched:
+        return
+    _remainder_ops_patched = True
+
+    import importlib
+
+    try:
+        _remainder_module = importlib.import_module("flag_gems.ops.remainder")
+    except ImportError:
+        return
+    from .div import rem_st, rem_ts, rem_tt
+
+    _remainder_module.rem_tt = rem_tt
+    _remainder_module.rem_ts = rem_ts
+    _remainder_module.rem_st = rem_st
+    _remainder_module.remainder = remainder
+    _remainder_module.remainder_ = remainder_
+
+
+_patch_remainder_ops_module()
 
 
 # --- Route aten::upsample_bilinear2d_backward.grad_input to Gems ----------------
