@@ -20,6 +20,7 @@ import flag_gems
 from . import accuracy_utils as utils
 
 IS_ENFLAME = flag_gems.vendor_name == "enflame"
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 
 def _batch_norm_stats_reference(inp, eps):
@@ -46,6 +47,13 @@ def _batch_norm_stats_reference(inp, eps):
         (8, 32, 224, 224),
         (2050, 16, 32, 32),
         (8, 16, 3, 224, 224),
+        # Reduction axes that are not a multiple of a power-of-two tile:
+        # (17, 3) reduces over the outer axis in 17-long runs, (2, 4, 3, 5)
+        # has spatial=15 and (2, 4, 33, 33) has spatial=1089 = 1024 + 65, i.e.
+        # a full tile plus a column tail.
+        (17, 3),
+        (2, 4, 3, 5),
+        (2, 4, 33, 33),
     ],
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -77,3 +85,58 @@ def test_batch_norm_stats(shape, dtype):
     # batch_norm_stats always returns float32 regardless of input dtype
     utils.gems_assert_close(res_mean, ref_mean, torch.float32)
     utils.gems_assert_close(res_invstd, ref_invstd, torch.float32)
+
+
+@pytest.mark.batch_norm_stats
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_batch_norm_stats_non_contiguous(dtype):
+    # A strided input cannot be reduced in place on every backend: the operator
+    # must materialise it and still return the statistics of the same values.
+    eps = 1e-5
+    base = torch.randn((4, 8, 16, 16), dtype=dtype, device=flag_gems.device)
+    inp = base.transpose(2, 3)
+    assert not inp.is_contiguous()
+
+    ref_inp = utils.to_reference(inp, True)
+    reduce_dims = (0,) + tuple(range(2, ref_inp.dim()))
+    ref_mean = ref_inp.mean(dim=reduce_dims)
+    ref_var = ref_inp.var(dim=reduce_dims, correction=0)
+    ref_invstd = 1.0 / torch.sqrt(ref_var + eps)
+
+    res_mean, res_invstd = flag_gems.batch_norm_stats(inp, eps)
+
+    utils.gems_assert_close(res_mean, ref_mean, torch.float32)
+    utils.gems_assert_close(res_invstd, ref_invstd, torch.float32)
+
+
+@pytest.mark.batch_norm_stats
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason=(
+        "empty-reduction statistics (NaN for an empty batch, an empty channel "
+        "dimension) are asserted for the kunlunxin override only; other "
+        "backends do not promise that behaviour"
+    ),
+)
+@pytest.mark.parametrize("shape", [(0, 3, 4), (2, 0, 4)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_batch_norm_stats_empty(shape, dtype):
+    eps = 1e-5
+    inp = torch.empty(size=shape, dtype=dtype, device=flag_gems.device)
+
+    # Reference from the definition; on an empty reduction it is NaN (an empty
+    # batch) or an empty vector (empty channel dimension).
+    ref_inp = utils.to_reference(inp, True)
+    reduce_dims = (0,) + tuple(range(2, ref_inp.dim()))
+    ref_mean = ref_inp.mean(dim=reduce_dims)
+    ref_var = ref_inp.var(dim=reduce_dims, correction=0)
+    ref_invstd = 1.0 / torch.sqrt(ref_var + eps)
+
+    res_mean, res_invstd = flag_gems.batch_norm_stats(inp, eps)
+
+    assert res_mean.shape == (shape[1],)
+    assert res_invstd.shape == (shape[1],)
+    assert res_mean.dtype == torch.float32
+    assert res_invstd.dtype == torch.float32
+    utils.gems_assert_close(res_mean, ref_mean, torch.float32, equal_nan=True)
+    utils.gems_assert_close(res_invstd, ref_invstd, torch.float32, equal_nan=True)

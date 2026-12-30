@@ -14,14 +14,24 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    comparison_dtype,
+    comparison_payload,
+    kernel_dtype,
+    narrow_ascend_weak_fp64_tensors,
+    pointwise_output,
+)
 
 logger = logging.getLogger(__name__)
 
 
+# ne_ imports these two-argument kernels directly for its in-place stores.
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ne_func(x, y):
@@ -41,11 +51,6 @@ def ne_func(x, y):
     return result.to(tl.float32)
 
 
-def ne(A, B):
-    logger.debug("GEMS NE")
-    return ne_func(A, B)
-
-
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ne_func_scalar(x, y):
@@ -60,6 +65,44 @@ def ne_func_scalar(x, y):
     return result.to(tl.float32)
 
 
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
+@triton.jit
+def _ne_promoted(x, y, DTYPE: tl.constexpr):
+    return x.to(DTYPE) != y.to(DTYPE)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
+@triton.jit
+def _ne_promoted_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    return x.to(DTYPE) != cast_operand(y, DTYPE, Y_BITS)
+
+
+def ne(A, B):
+    logger.debug("GEMS NE")
+    dtype = comparison_dtype(A, B)
+    out = pointwise_output((A, B), torch.bool)
+    if A.device.type == "npu" and dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_tensor
+
+        return compare_tensor(A, B, out, "ne")
+    if A.device.type == "npu" and (
+        A.dtype == torch.float64 or B.dtype == torch.float64
+    ):
+        A, B = narrow_ascend_weak_fp64_tensors(A, B, dtype)
+    return _ne_promoted(A, B, kernel_dtype(dtype), out0=out)
+
+
 def ne_scalar(A, B):
     logger.debug("GEMS NE_SCALAR")
-    return ne_func_scalar(A, B)
+    dtype = comparison_dtype(A, B)
+    out = pointwise_output((A,), torch.bool)
+    value, is_bits = comparison_payload(B, dtype)
+    return _ne_promoted_scalar(A, value, kernel_dtype(dtype), is_bits, out0=out)

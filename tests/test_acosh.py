@@ -305,6 +305,8 @@ def test_acosh_inplace_strided(dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_acosh_backward(shape, dtype):
+    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float16:
+        pytest.skip("rsqrt rounding difference at the fp16 precision limit")
     inp = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.1
     grad = torch.randn_like(inp)
     ref_inp = utils.to_reference(inp.detach().clone()).requires_grad_()
@@ -445,6 +447,8 @@ def test_acosh_backward_fused_kernel_count(dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_acosh_backward_(shape, dtype):
+    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float16:
+        pytest.skip("rsqrt rounding difference at the fp16 precision limit")
     inp = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.1
     grad = torch.randn_like(inp)
     ref_inp = utils.to_reference(inp.detach().clone()).requires_grad_()

@@ -21,6 +21,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.ops.div import _trunc_divide_scalars as trunc_div_scalars
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.scalar_promotion import promoted_dtypes
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -812,6 +813,15 @@ def div_mode(A, B, rounding_mode=None):
 
 
 def div_mode_(A, B, rounding_mode=None):
+    if isinstance(A, torch.Tensor):
+        _, result = promoted_dtypes(
+            A,
+            B,
+            kind="INT_TO_FLOAT" if rounding_mode is None else "DEFAULT",
+            allow_fp8_storage=rounding_mode is None,
+        )
+        if not torch.can_cast(result, A.dtype):
+            raise RuntimeError(f"result type {result} cannot be cast to {A.dtype}")
     if rounding_mode is None:
         return true_divide_(A, B)
     elif rounding_mode == "trunc":
@@ -824,7 +834,42 @@ def div_mode_(A, B, rounding_mode=None):
 
 
 @triton.jit
+def _remainder_kunlunxin(x, y):
+    # XPU's compiler flushes fp32 subnormals in float arithmetic, folds
+    # ``x * 0.0`` to +0.0 under its fast-math lowering (losing the dividend
+    # sign of a zero fmod), and lowers Triton's ``%`` on floats to a truncated
+    # fmod (including NaN for a finite dividend and an infinite divisor).
+    # Classify the operands and detect zero remainders from raw fp32 bits so
+    # the remainder contract matches ATen on every value class.
+    xf = x.to(tl.float32)
+    yf = y.to(tl.float32)
+    xb = xf.to(tl.int32, bitcast=True)
+    yb = yf.to(tl.int32, bitcast=True)
+    axb = xb & 0x7FFFFFFF
+    ayb = yb & 0x7FFFFFFF
+    # For |x| < |y| (including a finite x and an infinite y, or a subnormal x)
+    # fmod is exactly x; XPU's ``%`` otherwise flushes subnormal dividends and
+    # returns NaN for infinite divisors.  Bit comparison also orders subnormals
+    # and infinities without the flush.
+    r = tl.where(axb < ayb, xf, xf % yf)
+    rb = r.to(tl.int32, bitcast=True)
+    arb = rb & 0x7FFFFFFF
+    c1 = arb != 0
+    # c2 uses bits because a subnormal x compares equal to zero under FTZ.
+    c2 = ((xb ^ yb) & -2147483648) != 0
+    # fmod carries the dividend sign when the result is zero.
+    rb = tl.where(arb == 0, xb & -2147483648, rb)
+    r = rb.to(tl.float32, bitcast=True)
+    adjusted = (r + yf).to(tl.int32, bitcast=True)
+    result = tl.where(c1 & c2, adjusted, rb).to(tl.float32, bitcast=True)
+    invalid = (axb > 0x7F800000) | (ayb > 0x7F800000) | (axb == 0x7F800000) | (ayb == 0)
+    return tl.where(invalid, float("nan"), result)
+
+
+@triton.jit
 def _remainder(x, y):
+    if x.dtype.is_floating() | y.dtype.is_floating():
+        return _remainder_kunlunxin(x, y)
     r = x % y
     c1 = r != 0
     c2 = (x < 0) ^ (y < 0)
