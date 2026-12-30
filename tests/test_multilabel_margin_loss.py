@@ -824,13 +824,11 @@ def test_multilabel_margin_loss_empty_batch(dtype, reduction):
     assert res_out.shape == (0,)
 
     if reduction != 0 and (
-        utils.TO_CPU
-        or flag_gems.vendor_name == "kunlunxin"
-        or flag_gems.vendor_name == "enflame"
+        utils.TO_CPU or flag_gems.vendor_name in ("kunlunxin", "enflame", "ascend")
     ):
-        # The CPU reference and the kunlunxin device aten reference both
-        # return a 0-dim (uninitialised) scalar for the empty-batch scalar
-        # reductions, not the (0,) shape the device contract requires.
+        # The CPU reference and the kunlunxin / enflame / ascend device aten
+        # references return a 0-dim (uninitialised) scalar for the empty-batch
+        # scalar reductions, not the (0,) shape the device contract requires.
         pytest.skip("aten reference returns a 0-dim uninitialised scalar")
 
     ref_out = _aten_ref(_ref_input(inp), utils.to_reference(target), reduction)
