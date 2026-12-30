@@ -195,6 +195,10 @@ def test_slow_conv_transpose2d_out_variant(dtype):
         ((1, 16, 17, 19), (16, 17, 3, 2), False, (2, 2), (0, 1), (0, 0)),
         ((1, 16, 32, 16), (16, 16, 3, 3), True, (1, 1), (5, 0), (0, 0)),
         ((2, 24, 14, 16), (24, 16, 3, 3), True, (1, 1), (0, 0), (0, 0)),
+        # Multi-row packing, a full-width strip, and padded input channels.
+        ((8, 64, 24, 32), (64, 32, 3, 3), False, (1, 1), (0, 0), (0, 0)),
+        ((1, 64, 80, 128), (64, 64, 3, 3), True, (1, 1), (1, 1), (0, 0)),
+        ((6, 16, 64, 64), (16, 16, 5, 5), True, (2, 2), (2, 2), (0, 1)),
     ],
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)

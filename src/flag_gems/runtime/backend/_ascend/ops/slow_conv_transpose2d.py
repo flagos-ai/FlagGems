@@ -103,6 +103,8 @@ def _pack_nhwc_kernel(
     BW_X: tl.constexpr,
     B_CT: tl.constexpr,
     ROW_PAD: tl.constexpr,
+    ROWS_X: tl.constexpr,
+    PAD_C: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -115,7 +117,7 @@ def _pack_nhwc_kernel(
     ci_local = tl.arange(0, 16)
     ct_total = Cout * taps
     zeros16 = tl.zeros((16, 16), dtype=pw_ptr.dtype.element_ty)
-    base_idx = co_local[:, None] * (taps * 16) + ci_local[None, :]
+    base_idx = co_local[:, None] * taps + ci_local[None, :] * B_CT
 
     for task in range(pid, w_tasks, nprog):
         tg = task % t_groups
@@ -139,10 +141,11 @@ def _pack_nhwc_kernel(
                 (1, 0),
             )
             val = tl.load(src_w, boundary_check=(0, 1), padding_option="zero")
-            vt_flat = tl.trans(val).reshape((B_CT * 16,))
+            # Gather directly from the original [Cin, Cout * taps] block.
+            w_flat = val.reshape((B_CT * 16,))
             for tap in range(t0, end):
-                idx = (base_idx + tap * 16).reshape((256,))
-                sl = tl.gather(vt_flat, idx, axis=0).reshape((16, 16))
+                idx = (base_idx + tap).reshape((256,))
+                sl = tl.gather(w_flat, idx, axis=0).reshape((16, 16))
                 dst = pw_ptr + (tap * PO + co0 + co_local[:, None]) * PC
                 tl.store(dst + ci0 + ci_local[None, :], sl)
 
@@ -170,9 +173,9 @@ def _pack_nhwc_kernel(
                     mask=(off + lo2048) < (tail_len * PC),
                 )
 
-    w_tiles = 1 if ROW_PAD else (WP + BW_X - 1) // BW_X
+    w_tiles = (WP - ROW_PAD + BW_X - 1) // BW_X
     ci_tiles_x = (PC + BK_X - 1) // BK_X
-    hw_tiles = Hin * w_tiles
+    hw_tiles = (Hin // ROWS_X) * w_tiles
     hwc_tiles = ci_tiles_x * hw_tiles
     pid_x = (pid + nprog - ((w_tasks + z_tasks) % nprog)) % nprog
     for xt in range(pid_x, N * hwc_tiles, nprog):
@@ -180,22 +183,40 @@ def _pack_nhwc_kernel(
         rem = xt % hwc_tiles
         ci0 = (rem // hw_tiles) * BK_X
         hw = rem % hw_tiles
-        r0 = hw // w_tiles
+        r0 = (hw // w_tiles) * ROWS_X
         c0 = (hw % w_tiles) * BW_X
         sb = x_ptr + (n_idx * Cin * Hin + r0) * Win
         db = px_ptr + (n_idx * SP + START + r0 * WP) * PC
         if ROW_PAD:
-            # One complete row fits in the tile. Transpose only the real
-            # columns and append the halo as a small contiguous store.
-            ci = tl.arange(0, BK_X)
-            col = tl.arange(0, BW_X)
-            data = tl.load(sb + ci[:, None] * (Hin * Win) + col[None, :])
-            tl.store(db + col[:, None] * BK_X + ci[None, :], tl.trans(data))
-            pad = tl.arange(0, ROW_PAD * BK_X)
+            # Treat adjacent complete rows as one contiguous read per
+            # channel. Only split rows when writing the interleaved halo.
+            if PAD_C:
+                src = tl.make_block_ptr(
+                    sb,
+                    (Cin, Win * ROWS_X),
+                    (Hin * Win, 1),
+                    (0, c0),
+                    (BK_X, BW_X * ROWS_X),
+                    (1, 0),
+                )
+                data = tl.load(src, boundary_check=(0,), padding_option="zero")
+            else:
+                ci = tl.arange(0, BK_X)
+                col = tl.arange(0, BW_X * ROWS_X)
+                data = tl.load(sb + c0 + ci[:, None] * (Hin * Win) + col[None, :])
+            rows = tl.arange(0, ROWS_X)[:, None]
+            body = tl.arange(0, BW_X * BK_X)[None, :]
+            dst = db + rows * WP * BK_X
             tl.store(
-                db + BW_X * BK_X + pad,
-                tl.full((ROW_PAD * BK_X,), 0, px_ptr.dtype.element_ty),
+                dst + c0 * BK_X + body,
+                tl.trans(data).reshape((ROWS_X, BW_X * BK_X)),
             )
+            if c0 + BW_X == Win:
+                pad = tl.arange(0, ROW_PAD * BK_X)[None, :]
+                tl.store(
+                    dst + Win * BK_X + pad,
+                    tl.full((ROWS_X, ROW_PAD * BK_X), 0, px_ptr.dtype.element_ty),
+                )
         else:
             src = tl.make_block_ptr(
                 sb, (Cin, Win), (Hin * Win, 1), (ci0, c0), (BK_X, BW_X), (1, 0)
@@ -269,7 +290,7 @@ def _cube_nhwc_to_nchw_kernel(
             first = 0
 
         # The packer zeroes a halo around the input. ORIGIN covers the
-        # largest backward shift, and SP includes the rounded last tile.
+        # largest backward shift. The final tile has storage up to BN.
         x_img = px_ptr + (image * SP + ORIGIN) * PC
         a0 = tl.load(pw_ptr + (first * PO + oc[:, None]) * PC + k_offs[None, :])
         b0 = tl.load(x_img + pos[:, None] * PC + k_offs[None, :])
@@ -341,7 +362,7 @@ def _store_or_direct_tle_kernel(
     total_nc = N * Cout
 
     if MODE == 0:
-        PO, PO_EFF, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
+        PO, batch_stride, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
             a0,
             a1,
             a2,
@@ -363,7 +384,7 @@ def _store_or_direct_tle_kernel(
             is_full = (first + OUT_BLK) <= plane_out
             for nc in tle.dsa.pipeline(nc_start, nc_end, 1, num_stages=2):
                 co = nc % Cout
-                src = raw_ptr + ((nc // Cout) * PO_EFF + co) * Q + offset
+                src = raw_ptr + (nc // Cout) * batch_stride + co * Q + offset
                 v = tl.load(src)
                 if HAS_BIAS:
                     bv = tl.load(b_ptr + co * bs)
@@ -378,7 +399,7 @@ def _store_or_direct_tle_kernel(
                 else:
                     tl.store(dst, v, mask=valid)
     elif MODE == 1:
-        PO, PO_EFF, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
+        PO, batch_stride, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
             a0,
             a1,
             a2,
@@ -406,7 +427,9 @@ def _store_or_direct_tle_kernel(
             local = tl.where(valid, ((c_first + lane) // Wout) * diff_w + lane, 0)
             for nc in tle.dsa.pipeline(nc_start, nc_end, 1, num_stages=2):
                 co = nc % Cout
-                data = tl.load(raw_ptr + ((nc // Cout) * PO_EFF + co) * Q + begin + ext)
+                data = tl.load(
+                    raw_ptr + (nc // Cout) * batch_stride + co * Q + begin + ext
+                )
                 val = tl.gather(data, local, axis=0)
                 if HAS_BIAS:
                     bv = tl.load(b_ptr + co * bs)
@@ -420,7 +443,7 @@ def _store_or_direct_tle_kernel(
                 else:
                     tl.store(o_ptr + nc * plane_out + offset, val, mask=valid)
     elif MODE == 2:
-        PO, PO_EFF, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
+        PO, batch_stride, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
             a0,
             a1,
             a2,
@@ -451,7 +474,7 @@ def _store_or_direct_tle_kernel(
             idx = tl.where(valid, phase * WIN_BLK + local_pos, 0)
             for nc in tle.dsa.pipeline(nc_start, nc_end, 1, num_stages=2):
                 co = nc % Cout
-                raw_nc = raw_ptr + ((nc // Cout) * PO_EFF + co) * Q + base_pos
+                raw_nc = raw_ptr + (nc // Cout) * batch_stride + co * Q + base_pos
                 data = tl.load(raw_nc + p_grid).reshape((4 * WIN_BLK,))
                 if CAST_BIAS_F32:
                     # Gather the 16-bit payload without promoting the full
@@ -680,12 +703,18 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
     elif elem_bytes == 4 and bm >= 64 and qh * wp <= 512:
         bn = 128
 
+    # With full 64-channel K blocks, trade larger fp32 spatial tiles
+    # for fewer trips through the tap loop. Keep a full wave of cores.
+    if not stack4 and elem_bytes == 4 and bk == 64 and bm in (32, 64):
+        wide_bn = 384 if bm == 64 else 400
+        if qh * wp >= 1024 and n * (po // bm) * triton.cdiv(qh * wp, wide_bn) >= n_ai:
+            bn = wide_bn
+
     start = pad_top * wp + pad_left
     origin = start + qh_min * wp + qw_min
     q_compute = triton.cdiv(qh * wp, bn) * bn
     q_stride = q_compute + raw_guard
     sp = max(origin + q_compute, start + hin * wp)
-    tail_len = sp - (start + hin * wp)
 
     per_n_bytes = (sp * pc + po_eff * q_stride) * elem_bytes
     if per_n_bytes > 2 * _MAX_WS_BYTES:
@@ -699,13 +728,26 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
     )
 
     n_chunk = max(1, min(n, _MAX_WS_BYTES // max(1, per_n_bytes)))
-    px = torch.empty((n_chunk, sp, pc), device=x.device, dtype=x.dtype)
+    # For long stride-two planes, round up once per batch instead of
+    # computing a mostly empty final tile for every image and phase.
+    # The halo remains private to each image. Gaps between images in
+    # the flattened plane are skipped when gathering the output.
+    compact_sp = max(origin + qh * wp, start + hin * wp)
+    flatten = stack4 and bn >= 512 and n_chunk > 1 and compact_sp < q_compute
+    if flatten:
+        sp = compact_sp
+        q_compute = triton.cdiv((n_chunk - 1) * sp + qh * wp, bn) * bn
+        q_stride = q_compute + raw_guard
+    tail_len = sp - (start + hin * wp)
+    batch_stride = sp if flatten else po_eff * q_stride
+    # Reserve the last rounded tile. Its extra columns are never selected.
+    px_size = max(n_chunk * sp, origin + q_compute)
+    px = torch.empty((px_size, pc), device=x.device, dtype=x.dtype)
     pw_buf = torch.empty((taps, po, pc), device=x.device, dtype=x.dtype)
-    raw = torch.empty((n_chunk, po_eff, q_stride), device=x.device, dtype=x.dtype)
+    raw_images = 1 if flatten else n_chunk
+    raw = torch.empty((raw_images, po_eff, q_stride), device=x.device, dtype=x.dtype)
 
-    b_ct = 16
-    while b_ct < 16 * taps:
-        b_ct *= 2
+    b_ct = 16 * taps
     bk_x = min(pc, 64)
     bw_x = (
         128
@@ -714,15 +756,25 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
     )
     if wp > bw_x and bw_x < 64:
         bw_x = 64
-    row_pad = 0
+    row_pad, rows_x = 0, 1
     if (
-        cin == pc == bk_x
-        and cin in (16, 32, 64)
-        and win in (16, 32, 64)
+        pc == bk_x
+        and pc in (16, 32, 64)
+        and win in (16, 32, 64, 128)
         and wp - win in (1, 2)
     ):
         row_pad = wp - win
-        bw_x = win
+        bw_x = min(win, 64)
+        # Stay within a 16 KiB input tile and leave enough vector jobs.
+        for rows in (4, 2):
+            if (
+                bw_x == win
+                and hin % rows == 0
+                and n_chunk * hin >= n_vec * rows
+                and rows * win * pc * elem_bytes <= 16384
+            ):
+                rows_x = rows
+                break
     w_tp, ci_tx = triton.cdiv(wp - row_pad, bw_x), triton.cdiv(pc, bk_x)
     z_per_n = triton.cdiv(start * pc, 2048) + triton.cdiv(tail_len * pc, 2048)
     ci_tw, co_tw = pc // 16, po // 16
@@ -743,7 +795,9 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
 
         pack_w = 1 if n0 == 0 else 0
         max_tasks = max(
-            w_tasks_full if pack_w else 0, cur_n * z_per_n, cur_n * ci_tx * hin * w_tp
+            w_tasks_full if pack_w else 0,
+            cur_n * z_per_n,
+            cur_n * ci_tx * (hin // rows_x) * w_tp,
         )
         _pack_nhwc_kernel[(min(max_tasks, n_vec),)](
             x_slice,
@@ -768,9 +822,13 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
             BW_X=bw_x,
             B_CT=b_ct,
             ROW_PAD=row_pad,
+            ROWS_X=rows_x,
+            PAD_C=bool(row_pad and cin < pc),
         )
 
-        total_tiles = cur_n * tiles_m * tiles_n
+        if flatten:
+            tiles_n = triton.cdiv((cur_n - 1) * sp + qh * wp, bn)
+        total_tiles = (1 if flatten else cur_n) * tiles_m * tiles_n
         _cube_nhwc_to_nchw_kernel[(min(total_tiles, n_ai),)](
             px,
             pw_buf,
@@ -810,7 +868,7 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
             pw,
             bs,
             po,
-            po_eff,
+            batch_stride,
             q_stride,
             wp,
             qh_min,
