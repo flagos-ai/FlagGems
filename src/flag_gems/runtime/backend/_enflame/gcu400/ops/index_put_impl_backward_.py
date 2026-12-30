@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+from flag_gems.utils.indexing_kernels import clone_strided
 
 logger = logging.getLogger(__name__)
 
@@ -482,14 +483,19 @@ def index_put_impl_backward_(
         processed.extend([None] * (grad_output.ndim - len(processed)))
     tensor_pos = [i for i, x in enumerate(processed) if x is not None]
     if not tensor_pos:
-        # No tensor index at all: the forward is an identity copy.
-        grad_values = values.reshape(())
-        return grad_output, grad_values.expand(values.shape)
+        # No tensor index at all: the gradient w.r.t. values is zero.
+        if values is None:
+            return grad_output, None
+        return grad_output, torch.zeros_like(values)
 
     tensor_indices = [processed[i] for i in tensor_pos]
     if len(tensor_indices) > 1:
         broadcasted = torch.broadcast_tensors(*tensor_indices)  # allow-torch-compute
         tensor_indices = list(broadcasted)
+    tensor_indices = [
+        tensor if tensor.is_contiguous() else clone_strided(tensor)
+        for tensor in tensor_indices
+    ]
 
     n = len(tensor_indices)
     if n > _MAX_NIDX:
@@ -499,12 +505,38 @@ def index_put_impl_backward_(
             if n > 1
             else grad_output[tensor_indices[0]]
         )
+        if values is not None:
+            grad_values = grad_values.sum_to_size(values.shape).to(
+                device=values.device, dtype=values.dtype
+            )
         return grad_self, grad_values
 
-    shp = grad_output.shape
+    # Transpose indexed dims to the front; ATen places broadcast dims at the
+    # first advanced axis only when the advanced axes are adjacent.
+    perm_order = None
+    post_order = None
+    if tensor_pos == list(range(n)):
+        grad_view = grad_output
+    else:
+        perm_order = tensor_pos + [
+            i for i in range(grad_output.ndim) if i not in tensor_pos
+        ]
+        grad_view = grad_output.permute(perm_order).contiguous()
+        if tensor_pos == list(range(tensor_pos[0], tensor_pos[0] + n)):
+            k = tensor_indices[0].ndim
+            lead = tensor_pos[0]
+            out_rank = k + grad_output.ndim - n
+            post_order = (
+                list(range(k, k + lead))
+                + list(range(k))
+                + list(range(k + lead, out_rank))
+            )
+
+    shp = grad_view.shape
     inner = _prod(shp[n:]) if n < len(shp) else 1
     sub = _prod(shp[:n])
     idx_len = tensor_indices[0].numel()
+    flat_indices = [idx.reshape(-1).contiguous() for idx in tensor_indices]
 
     # grad_values = grad_output[tuple(indices)]
     # ATen's ``grad.index(indices)`` returns the broadcast index shape plus
@@ -517,15 +549,16 @@ def index_put_impl_backward_(
 
     zero_self = False
     if accumulate:
+        grad_self_view = grad_view
         grad_self = grad_output.contiguous()
     else:
-        grad_self = torch.empty_like(grad_output)
+        grad_self_view = torch.empty_like(grad_view)
         if sub > 0 and inner > 0 and idx_len > 0:
             block_q, block_c, grid_c = _copy_zero_plan(sub, inner)
             _launch_cached(
                 _copy_zero_kernel,
                 grid_c,
-                (grad_output, grad_self, grad_self, sub, inner),
+                (grad_view, grad_self_view, grad_self_view, sub, inner),
                 ("COPY_ONLY", "BLOCK_Q", "BLOCK_C"),
                 (True, block_q, block_c),
                 _LAUNCH_NW1,
@@ -533,14 +566,19 @@ def index_put_impl_backward_(
             zero_self = True
         else:
             # Nothing is indexed: the whole gradient copies through.
-            grad_self.copy_(grad_output)
+            grad_self_view.copy_(grad_view)
+        if perm_order is None:
+            grad_self = grad_self_view
+        else:
+            inverse = [0] * len(perm_order)
+            for i, position in enumerate(perm_order):
+                inverse[position] = i
+            grad_self = grad_self_view.permute(inverse)
 
     if idx_len > 0 and inner > 0 and sub > 0:
-        gstrides = [grad_output.stride(d) for d in range(n)]
+        gstrides = [grad_view.stride(d) for d in range(n)]
         s_args = [gstrides[d] if d < n else 0 for d in range(_MAX_NIDX)]
-        idxs = [
-            tensor_indices[d] if d < n else tensor_indices[0] for d in range(_MAX_NIDX)
-        ]
+        idxs = [flat_indices[d] if d < n else flat_indices[0] for d in range(_MAX_NIDX)]
         dims = [shp[d] if d < n else 1 for d in range(_MAX_NIDX)]
         block_c = _gather_block_c(inner)
         block_i = _gather_block_i(idx_len, block_c)
@@ -554,9 +592,9 @@ def index_put_impl_backward_(
             _gather_kernel,
             grid_g,
             (
-                grad_output,
+                grad_view,
                 grad_values,
-                grad_self,
+                grad_self_view,
                 idxs[0],
                 idxs[1],
                 idxs[2],
@@ -577,6 +615,12 @@ def index_put_impl_backward_(
             _LAUNCH_NW1 if _gather_num_warps(block_i, block_c) == 1 else _LAUNCH_NW4,
         )
 
+    if post_order is not None:
+        grad_values = grad_values.permute(post_order)
+    if values is not None:
+        grad_values = grad_values.sum_to_size(values.shape).to(
+            device=values.device, dtype=values.dtype
+        )
     return grad_self, grad_values
 
 
@@ -613,7 +657,7 @@ class IndexPutImplBackwardFunction(torch.autograd.Function):
         from .index_put import _index_put_func, _prepare_index_put
 
         inp_view, tensors, values_k, unique_writer, perm_order, values_inv_perm = (
-            _prepare_index_put(inp, indices, values)
+            _prepare_index_put(inp, indices, values, accumulate)
         )
         _index_put_func(inp_view, tensors, values_k, accumulate, unique_writer)
         ctx.accumulate = accumulate

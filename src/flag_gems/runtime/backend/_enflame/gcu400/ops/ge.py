@@ -101,8 +101,12 @@ def _launch_with_retry(launch, attempts=4, delay=1.0):
 def ge_func(x, y):
     if x.dtype.is_fp64() or y.dtype.is_fp64():
         return x.to(tl.float64) >= y.to(tl.float64)
-    elif x.dtype.is_floating() or y.dtype.is_floating():
-        return x.to(tl.float32) >= y.to(tl.float32)
+    elif x.dtype.is_floating():
+        if y.dtype.is_floating():
+            return x.to(tl.float32) >= y.to(tl.float32)
+        return x >= y.to(x.dtype)
+    elif y.dtype.is_floating():
+        return x.to(y.dtype) >= y
     elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
         return x.to(tl.uint64) >= y.to(tl.uint64)
     else:
@@ -338,6 +342,10 @@ def ge(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         if _ge_cmp_run(A, B, out):
             return out
+    if A.dtype != B.dtype:
+        from flag_gems.ops.ge import ge as _common_ge
+
+        return _common_ge(A, B)
     out = torch.empty(
         torch.broadcast_shapes(A.shape, B.shape),
         dtype=torch.bool,
