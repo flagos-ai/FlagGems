@@ -882,12 +882,12 @@ def _foreach_rsqrt_impl(tensors, inplace):
 
 
 def _foreach_rsqrt(self):
-    logger.debug("GEMS _FOREACH_RSQRT")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_RSQRT")
     return _foreach_rsqrt_impl(self, inplace=False)
 
 
 def _foreach_rsqrt_(self):
-    logger.debug("GEMS _FOREACH_RSQRT_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_RSQRT_")
     _foreach_rsqrt_impl(self, inplace=True)
     # In-place schema returns ``()``; returning the list makes the dispatcher
     # reject the kernel.
