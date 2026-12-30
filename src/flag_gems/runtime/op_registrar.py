@@ -19,6 +19,16 @@ import torch
 from . import backend, common, error
 from .backend.device_finder import DeviceDetector
 
+# Preserve include/exclude selections made before overloads had their own names.
+OVERLOAD_PARENTS = {
+    "_softmax": "softmax",
+    "mul.Scalar": "mul",
+    "div.Scalar_mode": "div_mode",
+    "div.Tensor_mode": "div_mode",
+    "div_.Scalar_mode": "div_mode_",
+    "div_.Tensor_mode": "div_mode_",
+}
+
 
 class GeneralOpRegistrar:
     def __init__(
@@ -72,14 +82,16 @@ class GeneralOpRegistrar:
         self.include_config = []
 
         if self.full_config_by_func:
+            seen = set()
             for name in self.include_ops:
                 for config_item in self.full_config_by_func.get(name, []):
                     op_name, func = config_item[0], config_item[1]
                     # respect optional condition functions
                     if not self._config_enabled(config_item):
                         continue
-                    if op_name in self.cpp_patched_ops:
+                    if op_name in self.cpp_patched_ops or op_name in seen:
                         continue
+                    seen.add(op_name)
                     self.include_config.append(self._normalized_config(config_item))
         else:
             # fallback: scan provided config and match by func name or op name
@@ -89,6 +101,7 @@ class GeneralOpRegistrar:
                 if (
                     func_name not in self.include_ops
                     and op_name not in self.include_ops
+                    and OVERLOAD_PARENTS.get(op_name) not in self.include_ops
                 ):
                     continue
                 if not self._config_enabled(config_item):
@@ -155,7 +168,7 @@ class GeneralOpRegistrar:
         #
         # The dispatch key alone is ambiguous for naming purposes: several
         # overloads of one op (e.g. "_softmax" and "_softmax.out") share a
-        # dispatch-key prefix but are bound to distinct functions (softmax
+        # dispatch-key prefix but are bound to distinct functions (_softmax
         # vs. softmax_out). To avoid colliding those onto the same module
         # attribute, look the key up in the authoritative _FULL_CONFIG to
         # find its originally-bound function, and resolve by *that*
@@ -221,6 +234,7 @@ class GeneralOpRegistrar:
                 item[0],
                 item[0].split(".", 1)[0],
                 item[1].__name__,
+                OVERLOAD_PARENTS.get(item[0]),
             }.intersection(self.exclude_ops)
             and item[0] not in self.cpp_patched_ops
         ]
@@ -320,6 +334,16 @@ class GeneralOpRegistrar:
             from flag_gems.runtime.new_zeros_fake import register_new_zeros_out_fake
 
             register_new_zeros_out_fake(self.lib)
+
+        if self.device.vendor == common.vendors.KUNLUNXIN and key in (
+            "scatter.src",
+            "scatter.reduce",
+            "scatter_.src",
+            "scatter_.reduce",
+            "scatter_add",
+            "scatter_add_",
+        ):
+            self._register_kunlun_scatter_views(key, dispatch_impls)
 
         if (
             key in self._COMPLEX_REDUCTIONS
@@ -422,6 +446,72 @@ class GeneralOpRegistrar:
         native_handlers = [(bit, get_kernel(op, bit)) for bit in bits]
         for bit, native in native_handlers:
             self.lib.impl(key, handler(native), bit, with_keyset=True)
+
+    def _register_kunlun_scatter_views(self, key, dispatch_impls):
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin scatter view routing requires torch.library.get_kernel; "
+                "using native Negative dispatch."
+            )
+            return
+        name, _, overload = key.partition(".")
+        op = getattr(getattr(torch.ops.aten, name), overload or "default")
+        native = get_kernel(op, "Negative")
+        negative = torch._C.DispatchKey.Negative
+        device = self.device.name
+
+        def dispatch(keys, inp, dim, index, src, **kwargs):
+            # XPU's native Negative fallback can strip the sign while copying
+            # storage. The scatter kernels already consume the logical values.
+            # Negative is global, so keep native dispatch for all other inputs.
+            if (
+                inp.device.type == device
+                and index.device == src.device == inp.device
+                and inp.layout == index.layout == src.layout == torch.strided
+                and not inp.is_complex()
+                and not src.is_complex()
+            ):
+                return op.redispatch(
+                    keys.remove(negative), inp, dim, index, src, **kwargs
+                )
+            return native.call_boxed(keys, inp, dim, index, src, **kwargs)
+
+        self.lib.impl(key, dispatch, "Negative", with_keyset=True)
+
+        if key not in ("scatter.src", "scatter_add"):
+            return
+        grad_key = f"Autograd{self.reg_key}"
+        if any(k == grad_key for k, _ in dispatch_impls):
+            return
+        autograd = get_kernel(op, grad_key)
+
+        class LogicalGradient(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, grad):
+                from flag_gems.ops.resolve_neg import resolve_neg
+
+                return resolve_neg(grad)
+
+            @staticmethod
+            def backward(ctx, grad):
+                # Materializing the logical values is an identity on gradients.
+                return grad
+
+        def materialize(grad):
+            if grad.is_neg() and not grad.is_complex():
+                return LogicalGradient.apply(grad)
+
+        def with_grad(keys, inp, dim, index, src):
+            # Native scatter backward passes the incoming gradient to gather
+            # and scatter.value. XPU drops its negative bit in those calls.
+            # Keep both the native graph and the selected forward kernel.
+            out = autograd.call_boxed(keys, inp, dim, index, src)
+            if out.requires_grad and not out.is_complex():
+                out.register_hook(materialize)
+            return out
+
+        self.lib.impl(key, with_grad, grad_key, with_keyset=True)
 
     def for_each(self):
         for key, func, extra_dispatch_keys in self.config:

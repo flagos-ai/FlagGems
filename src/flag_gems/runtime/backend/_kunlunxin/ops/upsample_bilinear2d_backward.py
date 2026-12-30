@@ -580,9 +580,9 @@ def _klx_lean_h_kernel(
             else:
                 raw = (out_f + 0.5) * SCALE - 0.5
                 real = tl.where(raw > 0.0, raw, 0.0)
-            lower = real.to(tl.int32)
+            lower = tl.minimum(real, LIMIT * 1.0).to(tl.int32)
             upper = tl.where(lower < LIMIT, lower + 1, LIMIT)
-            frac = real - lower.to(tl.float32)
+            frac = tl.minimum(real - lower.to(tl.float32), 1.0)
             m0 = idx == lower
             m1 = idx == upper
             active = valid & (output < OW) & (m0 | m1)
@@ -642,9 +642,9 @@ def _klx_lean_v_kernel(
             else:
                 raw = (out_f + 0.5) * SCALE - 0.5
                 real = tl.where(raw > 0.0, raw, 0.0)
-            lower = real.to(tl.int32)
+            lower = tl.minimum(real, LIMIT * 1.0).to(tl.int32)
             upper = tl.where(lower < LIMIT, lower + 1, LIMIT)
-            frac = real - lower.to(tl.float32)
+            frac = tl.minimum(real - lower.to(tl.float32), 1.0)
             m0 = idx == lower
             m1 = idx == upper
             active = valid & (output < OH) & (m0 | m1)
@@ -696,7 +696,9 @@ def _klx_disjoint_gather_kernel(
         flx = tl.floor(lo_x)
         oy = (fly + (lo_y > fly).to(tl.int32)).to(tl.int32)
         ox = (flx + (lo_x > flx).to(tl.int32)).to(tl.int32)
+        oy = tl.maximum(oy, 0)
         oy_ok = oy < OH
+        ox = tl.maximum(ox, 0)
         ox_ok = ox < OW
         oy_safe = tl.where(oy_ok, oy, 0)
         ox_safe = tl.where(ox_ok, ox, 0)
@@ -706,8 +708,8 @@ def _klx_disjoint_gather_kernel(
             ry = oy_f * SH
             rx = ox_f * SW
         else:
-            ry = (oy_f + 0.5) * SH - 0.5
-            rx = (ox_f + 0.5) * SW - 0.5
+            ry = tl.maximum((oy_f + 0.5) * SH - 0.5, 0.0)
+            rx = tl.maximum((ox_f + 0.5) * SW - 0.5, 0.0)
         y0 = ry.to(tl.int32)
         x0 = rx.to(tl.int32)
         y1 = tl.where(y0 < IH - 1, y0 + 1, IH - 1)

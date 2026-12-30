@@ -740,3 +740,26 @@ def test_upsample_bilinear2d_backward_extreme_positive_scales(
             grad, output_size, input_size, align_corners, scale, scale
         )
     gems_assert_close(result.cpu(), reference, dtype)
+
+
+@pytest.mark.upsample_bilinear2d_backward
+@pytest.mark.upsample_bilinear2d_backward_grad_input
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX explicit scale kernels"
+)
+@pytest.mark.parametrize("ni,no,scale", [(2, 4, 1.0), (4, 1, 1.5)])
+@pytest.mark.parametrize("out_variant", [False, True])
+def test_klx_explicit_scale_edges(ni, no, scale, out_variant):
+    g = torch.ones((1, 1, no, no), device=flag_gems.device)
+    shape = (1, 1, ni, ni)
+    args = ((no, no), shape, False, scale, scale)
+    ref = torch.ops.aten.upsample_bilinear2d_backward.default(g.cpu(), *args)
+    if out_variant:
+        out = torch.empty(shape, device=g.device)
+        got = flag_gems.ops.upsample_bilinear2d_backward_grad_input(
+            g, *args, grad_input=out
+        )
+        assert got is out
+    else:
+        got = flag_gems.ops.upsample_bilinear2d_backward(g, *args)
+    gems_assert_close(got.cpu(), ref, g.dtype)
