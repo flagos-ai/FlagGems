@@ -74,7 +74,6 @@ def run_tag_to_date(run_tag):
     return None
 
 
-
 def merge_results(existing, new):
     """Merge per-test results from two test modes into one mapping.
 
@@ -141,8 +140,7 @@ def main():
     for results_path in result_paths:
         if not results_path.exists():
             print(
-                f"[record_failures] results file not found: {results_path}, "
-                "skipping"
+                f"[record_failures] results file not found: {results_path}, " "skipping"
             )
             continue
         try:
