@@ -10,9 +10,15 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
+
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import get_device_properties, libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from .mv import mv
 
@@ -155,13 +161,14 @@ def _prune_gemm(configs, named_args, **kwargs):
             # Masked edges make this layout spill heavily with deeper stages.
             continue
         if (
-            size == 4
+            args["C"].dtype == torch.float32
             and args.get("SPLIT_K", 1) > 1
             and k % (bk * args["SPLIT_K"]) != 0
             and meta["pipeline"].startswith("cpasync")
         ):
-            # This FlagTree backend's genSwiMask asserts on the masked FP32
-            # split-K async pipeline. The basic pipeline handles the same tail.
+            # genSwiMask rejects the masked async FP32 partial path, including
+            # FP16/BF16 inputs writing the same FP32 split-K workspace. The
+            # basic pipeline handles the tail; retain async complete panels.
             continue
         if meta["STATIC_K"] and bm != bn and size != 4:
             continue
@@ -325,8 +332,10 @@ def _keep_all(configs, _named_args, **_kwargs):
     prune_configs_by={"early_config_prune": _prune_gemm},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_gemm",
+    policy="flagtune",
     flagtune_op_id="flaggems/mm",
     flagtune_variant="metax_gemm",
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -448,8 +457,10 @@ def mm_kernel(
     prune_configs_by={"early_config_prune": _prune_nt_rows},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_nt_rows",
+    policy="flagtune",
     flagtune_op_id="flaggems/mm",
     flagtune_variant="metax_nt_rows",
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -564,8 +575,10 @@ def mm_kernel_nt_rows(
     prune_configs_by={"early_config_prune": _prune_wide},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_wide",
+    policy="flagtune",
     flagtune_op_id="flaggems/mm",
     flagtune_variant="metax_wide",
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -686,8 +699,10 @@ def mm_kernel_wide(
     prune_configs_by={"early_config_prune": _prune_dense},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_dense",
+    policy="flagtune",
     flagtune_op_id="flaggems/mm",
     flagtune_variant="metax_dense",
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -746,6 +761,7 @@ def mm_kernel_nn(
     prune_configs_by={"early_config_prune": _prune_syrk},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_syrk",
+    policy="flagtune",
     flagtune_op_id="flaggems/mm",
     flagtune_variant="metax_syrk",
     flagtune_dtype_resolver=lambda args: (
@@ -753,6 +769,7 @@ def mm_kernel_nn(
         args["A"].dtype,
         args["C"].dtype,
     ),
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -809,8 +826,10 @@ def _syrk_kernel(
     prune_configs_by={"early_config_prune": _prune_simt_row},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_simt_row",
+    policy="flagtune",
     flagtune_op_id="flaggems/mm",
     flagtune_variant="metax_simt_row",
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -863,8 +882,10 @@ def _simt_row_kernel(
     prune_configs_by={"early_config_prune": _prune_simt_column},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_simt_column",
+    policy="flagtune",
     flagtune_op_id="flaggems/mm",
     flagtune_variant="metax_simt_column",
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -917,6 +938,7 @@ def mm_kernel_small_n_partial(
     prune_configs_by={"early_config_prune": _keep_all},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_pack",
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -946,6 +968,7 @@ def _pack_rhs_kernel(
     prune_configs_by={"early_config_prune": _keep_all},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_reduce",
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=20,
 )
@@ -1075,8 +1098,10 @@ def _partial_tuner(kernel):
             prune_configs_by={"early_config_prune": tuner.early_config_prune},
             flagtune_op_name="mm",
             flagtune_expand_op_name=tuner._flagtune_expand_op_name,
+            policy="flagtune",
             flagtune_op_id="flaggems/mm",
             flagtune_variant=tuner._flagtune_variant + "_partial",
+            use_cuda_graph=True,
             flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
             rep=20,
         )(kernel.jit_function)
@@ -1256,8 +1281,510 @@ def _dispatch_mm(
     return mm_kernel, split, pack
 
 
+def _launch_mm_gemm(a, b, out, tuned, split_k):
+    m, k = a.shape
+    n = b.shape[1]
+    a_strides, b_strides, c_strides = a.stride(), b.stride(), out.stride()
+    target = out
+    target_strides = c_strides
+    if split_k > 1:
+        target = torch.empty((split_k, m, n), device=a.device, dtype=torch.float32)
+        target_strides = (n, 1)
+
+    if tuned is _simt_row_kernel:
+        grid = lambda cfg: (split_k * m * triton.cdiv(n, cfg["BN"]),)
+    elif tuned is mm_kernel_small_n_partial:
+        grid = lambda cfg: (split_k * n * triton.cdiv(m, cfg["BM"]),)
+    else:
+
+        def grid(cfg):
+            rows, columns = (n, m) if cfg["TRANSPOSE"] else (m, n)
+            return (
+                split_k
+                * triton.cdiv(rows, cfg["BM"])
+                * triton.cdiv(columns, cfg["BN"]),
+            )
+
+    if split_k > 1:
+        tuned = _PARTIAL_KERNELS[tuned]
+    tuned[grid](
+        a,
+        b,
+        target,
+        m,
+        n,
+        k,
+        *a_strides,
+        *b_strides,
+        *target_strides,
+        SPLIT_K=split_k,
+    )
+    if split_k > 1:
+        mm_kernel_splitk_reduce[lambda cfg: (triton.cdiv(m * n, cfg["BLOCK"]),)](
+            target, out, n, m * n, *c_strides, SPLIT_K=split_k
+        )
+
+
+@lru_cache(maxsize=1)
+def _metax_tle_mm_available() -> bool:
+    if tle is None:
+        return False
+    try:
+        from triton._common_ir import ENABLED as common_ir_enabled
+        from triton.experimental.tle.language.gpu.metax import (
+            DotOperandEncoding,
+            MmaEncoding,
+        )
+    except ImportError:
+        return False
+    if not common_ir_enabled:
+        return False
+    gpu = getattr(tle, "gpu", None)
+    metax = getattr(gpu, "metax", None)
+    required_gpu = (
+        "alloc",
+        "copy",
+        "async_commit_group",
+        "async_wait_group",
+        "set_layout",
+    )
+    required_metax = (
+        "barrier",
+        "barrier_shared",
+        "iglp",
+        "sched_bound",
+    )
+    return (
+        gpu is not None
+        and metax is not None
+        and DotOperandEncoding is not None
+        and MmaEncoding is not None
+        and all(hasattr(gpu, attr) for attr in required_gpu)
+        and all(hasattr(metax, attr) for attr in required_metax)
+    )
+
+
+if tle is not None:
+
+    @triton.jit
+    def _tle_join_columns(left, right):
+        return tl.permute(tl.join(left, right), (0, 2, 1)).reshape(
+            left.shape[0], 2 * left.shape[1]
+        )
+
+    @triton.jit
+    def _tle_join_rows(top, bottom):
+        return tl.permute(tl.join(top, bottom), (2, 0, 1)).reshape(
+            2 * top.shape[0], top.shape[1]
+        )
+
+    @triton.jit
+    def _tle_dot(
+        a,
+        b,
+        acc,
+        A_LAYOUT: tl.constexpr,
+        B_LAYOUT: tl.constexpr,
+        C_LAYOUT: tl.constexpr,
+    ):
+        a = tle.gpu.set_layout(a, A_LAYOUT)
+        b = tle.gpu.set_layout(b, B_LAYOUT)
+        return tle.gpu.set_layout(tl.dot(a, b, acc, input_precision="tf32"), C_LAYOUT)
+
+    @triton.jit
+    def _mm_tle_tn_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_cm,
+        stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+        A_LAYOUT: tl.constexpr,
+        B_LAYOUT: tl.constexpr,
+        C_LAYOUT: tl.constexpr,
+    ):
+        pid = tl.program_id(axis=0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        a_rows = pid_m * BLOCK_M + tl.arange(0, 32)
+        b_cols = pid_n * BLOCK_N + tl.arange(0, 32)
+        a_offsets = a_rows[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_offsets = offs_k[:, None] * stride_bk + b_cols[None, :] * stride_bn
+        a_ptrs = a_ptr + a_offsets
+        b_ptrs = b_ptr + b_offsets
+
+        tl.static_assert(BLOCK_M == 128 and BLOCK_N == 128 and BLOCK_K == 128)
+        a_smem = tle.gpu.alloc((4, 32, BLOCK_K), a_ptr.dtype.element_ty)
+        b_smem = tle.gpu.alloc((4, BLOCK_K, 32), b_ptr.dtype.element_ty)
+
+        num_k_tiles = tl.cdiv(K, BLOCK_K)
+        has_first = num_k_tiles > 0
+        a_load_mask = tl.full((32, BLOCK_K), has_first, tl.int1)
+        b_load_mask = tl.full((BLOCK_K, 32), has_first, tl.int1)
+
+        tle.gpu.copy(
+            a_ptrs, a_smem.slot(0), [32, BLOCK_K], mask=a_load_mask, is_async=True
+        )
+        tle.gpu.copy(
+            b_ptrs, b_smem.slot(0), [BLOCK_K, 32], mask=b_load_mask, is_async=True
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(
+            a_ptrs + 32 * stride_am,
+            a_smem.slot(1),
+            [32, BLOCK_K],
+            mask=a_load_mask,
+            is_async=True,
+        )
+        tle.gpu.copy(
+            b_ptrs + 32 * stride_bn,
+            b_smem.slot(1),
+            [BLOCK_K, 32],
+            mask=b_load_mask,
+            is_async=True,
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(
+            a_ptrs + 64 * stride_am,
+            a_smem.slot(2),
+            [32, BLOCK_K],
+            mask=a_load_mask,
+            is_async=True,
+        )
+        tle.gpu.copy(
+            b_ptrs + 64 * stride_bn,
+            b_smem.slot(2),
+            [BLOCK_K, 32],
+            mask=b_load_mask,
+            is_async=True,
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(
+            a_ptrs + 96 * stride_am,
+            a_smem.slot(3),
+            [32, BLOCK_K],
+            mask=a_load_mask,
+            is_async=True,
+        )
+        tle.gpu.copy(
+            b_ptrs + 96 * stride_bn,
+            b_smem.slot(3),
+            [BLOCK_K, 32],
+            mask=b_load_mask,
+            is_async=True,
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.async_wait_group(3)
+        tle.gpu.metax.barrier()
+
+        a_step = tl.full((32, BLOCK_K), BLOCK_K * stride_ak, tl.int32)
+        b_step = tl.full((BLOCK_K, 32), BLOCK_K * stride_bk, tl.int32)
+        a0 = a_smem.slot(0).load()
+        b0 = b_smem.slot(0).load()
+        tle.gpu.async_wait_group(2)
+        tle.gpu.metax.barrier_shared()
+        a1 = a_smem.slot(1).load()
+        b1 = b_smem.slot(1).load()
+
+        a_next_offsets = a_offsets + a_step
+        b_next_offsets = b_offsets + b_step
+        has_second = 1 < num_k_tiles
+        first_next_a_mask = tl.full((32, BLOCK_K), has_second, tl.int1)
+        tle.gpu.copy(
+            a_ptr + a_next_offsets,
+            a_smem.slot(0),
+            [32, BLOCK_K],
+            mask=first_next_a_mask,
+            is_async=True,
+        )
+
+        # Each accumulator owns one 32x32 output block throughout the K loop.
+        c00 = tl.full((32, 32), 0, tl.float32)
+        c01 = tl.full((32, 32), 0, tl.float32)
+        c02 = tl.full((32, 32), 0, tl.float32)
+        c03 = tl.full((32, 32), 0, tl.float32)
+        c10 = tl.full((32, 32), 0, tl.float32)
+        c11 = tl.full((32, 32), 0, tl.float32)
+        c12 = tl.full((32, 32), 0, tl.float32)
+        c13 = tl.full((32, 32), 0, tl.float32)
+        c20 = tl.full((32, 32), 0, tl.float32)
+        c21 = tl.full((32, 32), 0, tl.float32)
+        c22 = tl.full((32, 32), 0, tl.float32)
+        c23 = tl.full((32, 32), 0, tl.float32)
+        c30 = tl.full((32, 32), 0, tl.float32)
+        c31 = tl.full((32, 32), 0, tl.float32)
+        c32 = tl.full((32, 32), 0, tl.float32)
+        c33 = tl.full((32, 32), 0, tl.float32)
+        loop_a0 = a0
+        loop_b0 = b0
+        loop_a1 = a1
+        loop_b1 = b1
+        loop_a_next_offsets = a_next_offsets
+        loop_b_next_offsets = b_next_offsets
+        loop_counter = 0
+
+        for _ in range(0, num_k_tiles):
+            next_k = loop_counter + 1
+            has_next = next_k < num_k_tiles
+
+            a_next_ptrs = a_ptr + loop_a_next_offsets
+            b_next_ptrs = b_ptr + loop_b_next_offsets
+            a_next_next_offsets = loop_a_next_offsets + a_step
+            b_next_next_offsets = loop_b_next_offsets + b_step
+            next_a_mask = tl.full((32, BLOCK_K), has_next, tl.int1)
+            next_b_mask = tl.full((BLOCK_K, 32), has_next, tl.int1)
+
+            tle.gpu.copy(
+                b_next_ptrs,
+                b_smem.slot(0),
+                [BLOCK_K, 32],
+                mask=next_b_mask,
+                is_async=True,
+            )
+            tle.gpu.async_commit_group()
+
+            c00 = _tle_dot(loop_a0, loop_b0, c00, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=2)
+            tle.gpu.async_wait_group(2)
+            tle.gpu.metax.barrier_shared()
+
+            b2 = b_smem.slot(2).load()
+            a2 = a_smem.slot(2).load()
+
+            tle.gpu.copy(
+                a_next_ptrs + 32 * stride_am,
+                a_smem.slot(1),
+                [32, BLOCK_K],
+                mask=next_a_mask,
+                is_async=True,
+            )
+            tle.gpu.copy(
+                b_next_ptrs + 32 * stride_bn,
+                b_smem.slot(1),
+                [BLOCK_K, 32],
+                mask=next_b_mask,
+                is_async=True,
+            )
+            tle.gpu.async_commit_group()
+
+            c10 = _tle_dot(loop_a1, loop_b0, c10, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            c01 = _tle_dot(loop_a0, loop_b1, c01, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            c11 = _tle_dot(loop_a1, loop_b1, c11, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            tle.gpu.metax.iglp(
+                config_0=2, config_2=2, config_5=1, config_6=7, config_7=8
+            )
+            tle.gpu.async_wait_group(2)
+            tle.gpu.metax.barrier_shared()
+
+            a3 = a_smem.slot(3).load()
+            b3 = b_smem.slot(3).load()
+
+            tle.gpu.copy(
+                a_next_ptrs + 64 * stride_am,
+                a_smem.slot(2),
+                [32, BLOCK_K],
+                mask=next_a_mask,
+                is_async=True,
+            )
+            tle.gpu.copy(
+                b_next_ptrs + 64 * stride_bn,
+                b_smem.slot(2),
+                [BLOCK_K, 32],
+                mask=next_b_mask,
+                is_async=True,
+            )
+            tle.gpu.async_commit_group()
+
+            c20 = _tle_dot(a2, loop_b0, c20, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            c21 = _tle_dot(a2, loop_b1, c21, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            c02 = _tle_dot(loop_a0, b2, c02, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            c12 = _tle_dot(loop_a1, b2, c12, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            c22 = _tle_dot(a2, b2, c22, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+            tle.gpu.async_wait_group(2)
+            tle.gpu.metax.barrier_shared()
+            tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+
+            tle.gpu.copy(
+                a_next_ptrs + 96 * stride_am,
+                a_smem.slot(3),
+                [32, BLOCK_K],
+                mask=next_a_mask,
+                is_async=True,
+            )
+
+            c30 = _tle_dot(a3, loop_b0, c30, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            c03 = _tle_dot(loop_a0, b3, c03, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            tle.gpu.metax.sched_bound()
+            a0_next = a_smem.slot(0).load()
+            b0_next = b_smem.slot(0).load()
+            c31 = _tle_dot(a3, loop_b1, c31, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            c13 = _tle_dot(loop_a1, b3, c13, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+            tle.gpu.copy(
+                b_next_ptrs + 96 * stride_bn,
+                b_smem.slot(3),
+                [BLOCK_K, 32],
+                mask=next_b_mask,
+                is_async=True,
+            )
+            tle.gpu.async_commit_group()
+
+            c32 = _tle_dot(a3, b2, c32, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            tle.gpu.async_wait_group(2)
+            tle.gpu.metax.barrier_shared()
+            a1_next = a_smem.slot(1).load()
+            b1_next = b_smem.slot(1).load()
+
+            next_next_k = loop_counter + 2
+            has_next_next = next_next_k < num_k_tiles
+            next_next_a_mask = tl.full((32, BLOCK_K), has_next_next, tl.int1)
+            tle.gpu.copy(
+                a_ptr + a_next_next_offsets,
+                a_smem.slot(0),
+                [32, BLOCK_K],
+                mask=next_next_a_mask,
+                is_async=True,
+            )
+
+            c23 = _tle_dot(a2, b3, c23, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+            tle.gpu.metax.iglp(
+                config_0=2, config_2=2, config_5=1, config_6=5, config_7=0
+            )
+            c33 = _tle_dot(a3, b3, c33, A_LAYOUT, B_LAYOUT, C_LAYOUT)
+
+            loop_a0 = a0_next
+            loop_b0 = b0_next
+            loop_a1 = a1_next
+            loop_b1 = b1_next
+            loop_a_next_offsets = a_next_next_offsets
+            loop_b_next_offsets = b_next_next_offsets
+            loop_counter = next_k
+
+        tle.gpu.async_commit_group()
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier_shared()
+        # Assemble the 4x4 grid of accumulators for a single output store.
+        row0 = _tle_join_columns(
+            _tle_join_columns(c00, c01), _tle_join_columns(c02, c03)
+        )
+        row1 = _tle_join_columns(
+            _tle_join_columns(c10, c11), _tle_join_columns(c12, c13)
+        )
+        row2 = _tle_join_columns(
+            _tle_join_columns(c20, c21), _tle_join_columns(c22, c23)
+        )
+        row3 = _tle_join_columns(
+            _tle_join_columns(c30, c31), _tle_join_columns(c32, c33)
+        )
+        output_tile = _tle_join_rows(
+            _tle_join_rows(row0, row1), _tle_join_rows(row2, row3)
+        )
+        c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        c = output_tile.to(c_ptr.dtype.element_ty)
+        tl.store(c_ptrs, c, mask=c_mask)
+
+
+def _can_use_metax_tle_tn_mm(a, b, out, m, n, k, a_strides, b_strides, c_strides):
+    if not _metax_tle_mm_available():
+        return False
+    if a.dtype != b.dtype or a.dtype != out.dtype:
+        return False
+    if a.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if m % 128 != 0 or n % 128 != 0 or k % 128 != 0:
+        return False
+    if (m // 128) * (n // 128) < 64:
+        return False
+    if a_strides[1] != 1 or b_strides[0] != 1:
+        return False
+    if a_strides[0] <= 0 or b_strides[1] <= 0 or c_strides[0] <= 0 or c_strides[1] <= 0:
+        return False
+    if a_strides[0] % 8 != 0 or b_strides[1] % 8 != 0:
+        return False
+    if out.data_ptr() == a.data_ptr() or out.data_ptr() == b.data_ptr():
+        return False
+    if not all(t.data_ptr() % _VECTOR_ALIGNMENT_BYTES == 0 for t in (a, b, out)):
+        return False
+    int32_limit = 1 << 31
+    if (
+        m * a_strides[0] >= int32_limit
+        or n * b_strides[1] >= int32_limit
+        or m * c_strides[0] >= int32_limit
+        or n * c_strides[1] >= int32_limit
+    ):
+        return False
+    return True
+
+
+def _launch_mm_tle_tn(a, b, out):
+    from triton.experimental.tle.language.gpu.metax import (
+        DotOperandEncoding,
+        MmaEncoding,
+    )
+
+    m, k = a.shape
+    n = b.shape[1]
+    mma = MmaEncoding((2, 0), (2, 2), (1, 1, 8))
+    grid = (triton.cdiv(m, 128) * triton.cdiv(n, 128),)
+    _mm_tle_tn_kernel[grid](
+        a,
+        b,
+        out,
+        m,
+        n,
+        k,
+        *a.stride(),
+        *b.stride(),
+        *out.stride(),
+        128,
+        128,
+        128,
+        8,
+        DotOperandEncoding(0, mma),
+        DotOperandEncoding(1, mma),
+        mma,
+        num_warps=4,
+        num_stages=4,
+        pipeline="cpasync",
+    )
+
+
 def mm(a, b, *, out=None):
-    logger.debug("GEMS METAX MM")
+    logger.debug("GEMS_METAX MM")
+    if out is not None:
+        return mm_out(a, b, out=out)
+    return _mm_new(a, b)
+
+
+@matrix_contract(2)
+def _mm_new(a, b):
+    return _mm_impl(a, b, out=None)
+
+
+def _mm_impl(a, b, *, out):
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     m, k = a.shape
     n = b.shape[1]
@@ -1270,7 +1797,7 @@ def mm(a, b, *, out=None):
             out.zero_()
             return out
         if n == 1:
-            mv(a, b[:, 0], out=out[:, 0])
+            mv(a, b.squeeze(1), out=out.squeeze(1))
             return out
         if m == 1:
             mv(b.transpose(0, 1), a[0], out=out[0])
@@ -1315,47 +1842,22 @@ def mm(a, b, *, out=None):
             tuned[grid](a, out, m, k, *a_strides, *c_strides)
             return out
 
-        target = out
-        target_strides = c_strides
-        if split_k > 1:
-            target = torch.empty((split_k, m, n), device=a.device, dtype=torch.float32)
-            target_strides = (n, 1)
-
-        if tuned is _simt_row_kernel:
-            grid = lambda cfg: (split_k * m * triton.cdiv(n, cfg["BN"]),)
-        elif tuned is mm_kernel_small_n_partial:
-            grid = lambda cfg: (split_k * n * triton.cdiv(m, cfg["BM"]),)
-        else:
-
-            def grid(cfg):
-                rows, columns = (n, m) if cfg["TRANSPOSE"] else (m, n)
-                return (
-                    split_k
-                    * triton.cdiv(rows, cfg["BM"])
-                    * triton.cdiv(columns, cfg["BN"]),
-                )
-
-        if split_k > 1:
-            tuned = _PARTIAL_KERNELS[tuned]
-        tuned[grid](
-            a,
-            b,
-            target,
-            m,
-            n,
-            k,
-            *a_strides,
-            *b_strides,
-            *target_strides,
-            SPLIT_K=split_k,
-        )
-        if split_k > 1:
-            mm_kernel_splitk_reduce[lambda cfg: (triton.cdiv(m * n, cfg["BLOCK"]),)](
-                target, out, n, m * n, *c_strides, SPLIT_K=split_k
+        if (
+            split_k == 1
+            and tuned is mm_kernel
+            and _can_use_metax_tle_tn_mm(
+                a, b, out, m, n, k, a_strides, b_strides, c_strides
             )
+        ):
+            _launch_mm_tle_tn(a, b, out)
+            return out
+
+        _launch_mm_gemm(a, b, out, tuned, split_k)
     return out
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     # Registration filters use the function name, so keep a distinct out entry.
-    return mm(a, b, out=out)
+    logger.debug("GEMS_METAX MM_OUT")
+    return _mm_impl(a, b, out=out)

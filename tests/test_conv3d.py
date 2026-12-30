@@ -66,7 +66,8 @@ else:
 @pytest.mark.parametrize("dilation", DILATIONS)
 @pytest.mark.parametrize("bias", BIASES)
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+    flag_gems.vendor_name in ("tsingmicro"),
+    reason="Issue #4131 on tsingmicro",
 )
 def test_conv3d(
     monkeypatch, shape, kernel, stride, padding, groups, dtype, dilation, bias
@@ -111,7 +112,6 @@ def test_conv3d(
 
 
 @pytest.mark.conv3d_padding
-@pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #3023")
 @pytest.mark.parametrize("shape, kernel,groups", SHAPE_CONV3D)
 @pytest.mark.parametrize("stride", [1])
 @pytest.mark.parametrize("padding", STR_PADDINGS)
@@ -119,7 +119,8 @@ def test_conv3d(
 @pytest.mark.parametrize("dilation", DILATIONS)
 @pytest.mark.parametrize("bias", BIASES)
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+    flag_gems.vendor_name in ("tsingmicro"),
+    reason="Issue #4131 on tsingmicro",
 )
 def test_conv3d_padding(
     monkeypatch, shape, kernel, stride, padding, groups, dtype, dilation, bias

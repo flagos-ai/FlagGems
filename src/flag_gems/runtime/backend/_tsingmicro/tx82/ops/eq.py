@@ -34,7 +34,7 @@ def eq_func(x, y):
 
 
 def eq(A, B):
-    logger.debug("GEMS_TSINGMICRO EQ")
+    logger.debug("GEMS_TSINGMICRO_TX82 EQ")
     if A.device != B.device:
         if A.device.type == device:
             B = B.to(A.device)

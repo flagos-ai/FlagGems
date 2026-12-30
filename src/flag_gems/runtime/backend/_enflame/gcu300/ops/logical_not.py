@@ -29,5 +29,5 @@ def logical_not_func(x):
 
 
 def logical_not(A):
-    logger.debug("GEMS_ENFLAME LOGICAL_NOT")
+    logger.debug("GEMS_ENFLAME_GCU300 LOGICAL_NOT")
     return logical_not_func(A)
