@@ -13,10 +13,14 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -26,6 +30,42 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def copy_func(x):
     return x
+
+
+@triton.jit
+def _diag_embed_dense(
+    X,
+    Y,
+    COUNT,
+    SHAPE: tl.constexpr,
+    INPUT_STRIDES: tl.constexpr,
+    D1: tl.constexpr,
+    D2: tl.constexpr,
+    OFFSET: tl.constexpr,
+    WIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    remaining = pos
+    source = tl.full((BLOCK,), 0, pos.dtype)
+    row = tl.full((BLOCK,), 0, pos.dtype)
+    col = tl.full((BLOCK,), 0, pos.dtype)
+    for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
+        coord = remaining % SHAPE[dim]
+        remaining = remaining // SHAPE[dim]
+        if dim == D1:
+            row = coord
+        elif dim == D2:
+            col = coord
+        else:
+            source += coord * INPUT_STRIDES[dim - (dim > D1) - (dim > D2)]
+    diagonal = col - row == OFFSET
+    source += tl.minimum(row, col) * INPUT_STRIDES[-1]
+    value = tl.load(X + source, (pos < COUNT) & diagonal, 0)
+    tl.store(Y + pos, value, pos < COUNT)
 
 
 def diag_embed(x, offset=0, dim1=-2, dim2=-1):
@@ -67,6 +107,39 @@ def diag_embed(x, offset=0, dim1=-2, dim2=-1):
     y_shape.pop()
     y_shape.insert(dim1, last_dim)
     y_shape.insert(dim2, last_dim)
+
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and math.prod(y_shape) <= 2**22
+        and not (x.is_complex() or x.is_conj() or x.is_neg())
+    ):
+        y = torch.empty(y_shape, dtype=x.dtype, device=x.device)
+        count = y.numel()
+        if count:
+            # Strided source offsets are folded from the output coordinates.
+            wide = (
+                max(
+                    count,
+                    sum((n - 1) * stride for n, stride in zip(x.shape, x.stride())),
+                )
+                >= 2**31
+            )
+            block = 256 if count <= 65536 else 1024
+            with torch_device_fn.device(x.device):
+                _diag_embed_dense[(triton.cdiv(count, block),)](
+                    x,
+                    y,
+                    count,
+                    tuple(y_shape),
+                    x.stride(),
+                    dim1,
+                    dim2,
+                    offset,
+                    wide,
+                    block,
+                    num_warps=4,
+                )
+        return y
 
     y = torch.zeros(y_shape, dtype=x.dtype, device=x.device)
     y_diagonal_view = torch.diagonal(y, offset, dim1, dim2)

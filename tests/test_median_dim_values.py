@@ -125,6 +125,11 @@ MEDIAN_DIM_VALUES_SHAPES = [
 @pytest.mark.parametrize("shape, dim", MEDIAN_DIM_VALUES_SHAPES)
 @pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
 def test_median_dim_values_range_sweep(shape, dim, keepdim, dtype, value_range):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     torch.manual_seed(0)
     inp = utils.make_range_input(shape, dtype, value_range)
     _call_median_dim_values(inp, dim, keepdim, exact_indices=False)
@@ -137,6 +142,11 @@ def test_median_dim_values_range_sweep(shape, dim, keepdim, dtype, value_range):
 )
 def test_median_dim_values_negative_dim_sweep(keepdim, dtype):
     """Every negative dim index of a 3D tensor must fill the out buffers."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     torch.manual_seed(0)
     inp = utils.make_range_input((20, 320, 15), dtype, (-1, 1))
     for dim in (-1, -2, -3):

@@ -15,6 +15,7 @@
 import logging
 import math
 import os
+from functools import lru_cache
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -25,6 +26,11 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
 
@@ -466,13 +472,26 @@ def _ln_bwd_fused_columns(
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_HYGON LAYERNORM_FORWARD")
+    if input.dtype == torch.float64:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+
+        return generic_forward(input, normalized_shape, weight, bias, eps)
+    if input.numel() == 0:
+        from flag_gems.ops.layernorm import layer_norm as generic_forward
+
+        y, mean, rstd = generic_forward(input, normalized_shape, weight, bias, eps)
+        return (
+            y,
+            contiguous_cast(mean, torch.float32),
+            contiguous_cast(rstd, torch.float32),
+        )
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
 
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    input = resolve_norm_operand(input).contiguous()
+    weight = None if weight is None else resolve_norm_operand(weight).contiguous()
+    bias = None if bias is None else resolve_norm_operand(bias).contiguous()
     y = torch.empty_like(input)
 
     # NOTE: when the input is half-precision(either float16 or bfloat16)
@@ -482,8 +501,8 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
 
     with torch_device_fn.device(input.device):
         path = os.environ.get("FLAGGEMS_HYGON_RSQRT_TABLE")
-        if path:
-            from flag_gems.runtime.backend._hygon.ops.replay_layernorm import (
+        if path and input.dtype == torch.float32:
+            from flag_gems.runtime.backend._hygon.utils.replay_layernorm import (
                 replay_layer_norm,
             )
 
@@ -548,13 +567,23 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_HYGON LAYERNORM_BACKWARD")
+    if input.numel() == 0 or input.dtype == torch.float64:
+        from flag_gems.ops.layernorm import layer_norm_backward as generic_backward
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+        return generic_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
+
+    # Retain the dense kernel ABI, using the shared copy provider for
+    # strided inputs instead of dispatched native clone operations.
+    grad_out = dense_norm_operand(grad_out)
+    input = dense_norm_operand(input)
+    mean = dense_norm_operand(mean)
+    rstd = dense_norm_operand(rstd)
+    weight = dense_norm_operand(weight)
+    bias = dense_norm_operand(bias)
 
     N = math.prod(normalized_shape)
     M = input.numel() // N
@@ -676,6 +705,28 @@ def layer_norm_backward(
     return in_grad, weight_grad, bias_grad
 
 
+@lru_cache(maxsize=128)
+def small_row_launcher(device: int, dtype: torch.dtype, rows: int, width: int):
+    # Keep the launch plan independent of tensor lifetimes and the current stream.
+    grid = (rows, 1, 1)
+    with torch_device_fn.device(device):
+        kernel = layer_norm_persistent_kernel.jit_function.warmup(
+            dtype,
+            dtype,
+            dtype,
+            dtype,
+            torch.float32,
+            torch.float32,
+            rows,
+            width,
+            1e-5,
+            triton.next_power_of_2(width),
+            grid=grid,
+            num_warps=4,
+        )
+    return kernel[grid]
+
+
 def native_layer_norm(
     input: torch.Tensor,
     normalized_shape: Sequence[int],
@@ -684,6 +735,42 @@ def native_layer_norm(
     eps: float = 1e-5,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     logger.debug("GEMS_HYGON NATIVE_LAYER_NORM")
-    output, mean, rstd = layer_norm(input, normalized_shape, weight, bias, eps)
     stats_shape = input.shape[: -len(normalized_shape)] + (1,) * len(normalized_shape)
+    width = math.prod(normalized_shape)
+    rows = math.prod(stats_shape)
+    # The dtype-only warmup assumes aligned pointers and 32-bit tile offsets.
+    if (
+        128 < width <= 16384
+        and 0 < rows <= 32
+        and weight is not None
+        and bias is not None
+        and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and input.dtype == weight.dtype == bias.dtype
+        and input.device == weight.device == bias.device
+        and weight.numel() == bias.numel() == width
+        and input.numel() == rows * width
+        and input.is_contiguous()
+        and weight.is_contiguous()
+        and bias.is_contiguous()
+        and (input.data_ptr() | weight.data_ptr() | bias.data_ptr()) % 16 == 0
+        and input.get_device() == torch_device_fn.current_device()
+    ):
+        output = torch.empty_like(input)
+        mean = torch.empty(stats_shape, device=input.device, dtype=torch.float32)
+        rstd = torch.empty_like(mean)
+        launch = small_row_launcher(input.get_device(), input.dtype, rows, width)
+        launch(
+            input,
+            output,
+            weight,
+            bias,
+            mean,
+            rstd,
+            rows,
+            width,
+            float(eps),
+            triton.next_power_of_2(width),
+        )
+        return output, mean, rstd
+    output, mean, rstd = layer_norm(input, normalized_shape, weight, bias, eps)
     return output, mean.view(stats_shape), rstd.view(stats_shape)

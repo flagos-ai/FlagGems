@@ -434,6 +434,23 @@ def test_grouped_gemm_w8a8_fp8_partial_n_tile(
     assert_grouped_gemm_result(args, lengths, block_scaled=True, storage=storage)
 
 
+@pytest.mark.grouped_gemm_w8a8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads" or not BLOCK_SCALED_FP8,
+    reason="requires MThreads block-scaled FP8 grouped GEMM",
+)
+def test_grouped_gemm_w8a8_fp8_single_row_tail_expert(
+    grouped_gemm_operator, grouped_gemm_inputs
+):
+    # The last expert owns just one row in a tile shared with its neighbor.
+    lengths = [2047, 1]
+    args, storage = grouped_gemm_inputs(lengths, 4096, 6144)
+    grouped_gemm_operator(*args)
+    assert_grouped_gemm_result(
+        args, lengths, block_scaled=True, storage=storage, relative=True
+    )
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name not in ("ascend", "enflame", "thead")
     or "grouped_gemm_w8a8" not in vars(flag_gems),
@@ -724,6 +741,7 @@ class TestHygonGroupedGEMM:
             ([1, 2, 0, 3, 0, 0], 512, 6144),
             ([1, 2, 0, 3, 0, 0], 6144, 256),
             ([2, 1], 512, 6144),
+            ([0, 129, 144, 145, 257], 512, 6144),
             ([1, 1], 65, 256),
             ([3], 64, 128),
         ],

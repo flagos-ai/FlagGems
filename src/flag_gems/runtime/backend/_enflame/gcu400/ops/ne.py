@@ -52,13 +52,34 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ne_func(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) != y.to(tl.float64)
+    elif x.dtype.is_floating():
+        if y.dtype.is_floating():
+            result = x.to(tl.float32) != y.to(tl.float32)
+        else:
+            result = x != y.to(x.dtype)
+    elif y.dtype.is_floating():
+        result = x.to(y.dtype) != y
+    else:
+        result = x.to(tl.int64) != y.to(tl.int64)
+    return tl.where(result, 1.0, 0.0)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ne_func_scalar(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    # In-place ATen uses TensorIterator promotion: a floating self rounds the
+    # scalar to its own dtype (float16 0.1 -> 0.0999755859375, equal to a
+    # float16 tensor holding 0.1), while an integer self with a float scalar
+    # compares in fp32. Widening every operand to fp32 breaks the fp16 case.
+    if x.dtype.is_floating():
+        result = x != y.to(x.dtype)
+    elif y.dtype.is_floating():
+        result = x.to(tl.float32) != y.to(tl.float32)
+    else:
+        result = x != y.to(x.dtype)
+    return tl.where(result, 1.0, 0.0)
 
 
 @triton.jit
@@ -144,6 +165,10 @@ def ne(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         if _ne_cmp_run(A, B, out):
             return out
+    if isinstance(B, torch.Tensor) and A.dtype != B.dtype:
+        from flag_gems.ops.ne import ne as _common_ne
+
+        return _common_ne(A, B)
     return ne_func(A, B)
 
 
