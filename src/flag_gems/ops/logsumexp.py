@@ -173,6 +173,22 @@ def logsumexp_kernel_inner(
         tl.store(output_ptrs, out)
 
 
+@libentry()
+@triton.jit
+def _logsumexp_partial(X, Y, N, PARTS: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    part = tl.program_id(0)
+    col = part * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(X + row.to(tl.int64) * N + col, col < N, -float("inf")).to(
+        tl.float32
+    )
+    peak = tl.max(values, 0)
+    # Avoid inf - inf. An all-negative-infinity tile contributes zero mass.
+    shift = tl.where(tl.abs(peak) == float("inf"), 0.0, peak)
+    total = tl.sum(tl.exp(values - shift), 0)
+    tl.store(Y + row * PARTS + part, shift + tl.log(total))
+
+
 def logsumexp(inp, dim, keepdim=False):
     logger.debug("GEMS LOGSUMEXP")
 
@@ -236,6 +252,19 @@ def logsumexp(inp, dim, keepdim=False):
                 M,
                 N,
                 K,
+            )
+        elif (
+            runtime.device.vendor_name == "nvidia"
+            and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and 0 < M <= 128
+            and 65536 <= N <= 2**24
+        ):
+            tile = 2048
+            parts = triton.cdiv(N, tile)
+            partial = torch.empty((M, parts), dtype=torch.float32, device=inp.device)
+            _logsumexp_partial[(parts, M)](inp, partial, N, parts, tile)
+            _logsumexp_partial[(1, M)](
+                partial, out, parts, 1, triton.next_power_of_2(parts)
             )
         else:
             grid = (M, 1, 1)
