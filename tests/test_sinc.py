@@ -92,6 +92,11 @@ def test_sinc_spec_float(shape, dtype, value_range):
 @pytest.mark.parametrize("shape", SPEC_SHAPES)
 def test_sinc_spec_int_promote(shape, dtype, value_range):
     # Integer inputs promote to float32 exactly as ATen does.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int64 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten torch.sinc lacks an int64 kernel "
+            "(TOPSATEN_STATUS_NOT_SUPPORT); the FlagGems kernel matches CPU ATen"
+        )
     _, low, high = value_range
     inp = spec_int_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp)

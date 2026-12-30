@@ -249,10 +249,13 @@ def test_random_backward_uses_triton_kernel(monkeypatch):
     ref_dx = reference_grad(ref_leaf, ref_out, grad)
     out = gems_random(target)
 
-    if flag_gems.vendor_name == "ascend":
+    if flag_gems.vendor_name == "ascend" or flag_gems.vendor_name == "enflame":
         from importlib import import_module
 
-        backward = import_module("flag_gems.ops.random_backward_")
+        module_name = "flag_gems.ops.random_backward_"
+        if flag_gems.vendor_name == "enflame":
+            module_name = flag_gems.random_backward_.__module__
+        backward = import_module(module_name)
         kernel = backward.random_backward_kernel
         launches = []
 

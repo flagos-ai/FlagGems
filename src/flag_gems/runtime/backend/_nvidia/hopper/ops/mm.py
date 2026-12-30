@@ -27,6 +27,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.device_info import get_device_capability, get_sm_count
+from flag_gems.utils.gemm_contract import matrix_contract, prune_small_gemm_configs
 from flag_gems.utils.libentry import LibTuner
 from flag_gems.utils.triton_version_utils import HAS_TLE, HAS_TLE_DEVICE_MESH
 
@@ -196,6 +197,7 @@ def matmul_tma_set_block_size_hook(nargs):
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
+    prune_configs_by={"early_config_prune": prune_small_gemm_configs},
     # Add 'stride_am' and 'stride_bk' to trigger autotune for tensors with the same shape but different strides.
     key=["M", "N", "K", "stride_am", "stride_bk", "USE_TMA"],
     strategy=["default", "default", "default", "default", "default", "default"],
@@ -412,6 +414,7 @@ def matmul_get_configs(pre_hook=matmul_tma_set_block_size_hook):
 @libentry()
 @libtuner(
     configs=matmul_get_configs(),
+    prune_configs_by={"early_config_prune": prune_small_gemm_configs},
     key=["M", "N", "K", "stride_am", "stride_bk", "dtype"],
     strategy=["align32", "align32", "align32", "align32", "align32", "default"],
     warmup=5,
@@ -2764,6 +2767,7 @@ def cluster_remote_mm(a, b, c, M, N, K):
     return c
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_NVIDIA_HOPPER MM")
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
@@ -2826,6 +2830,7 @@ def mm(a, b):
     return general_mm(a, b, c, M, N, K)
 
 
+@matrix_contract(2, out=True, contiguous_out=False)
 def mm_out(a, b, *, out):
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
