@@ -255,11 +255,11 @@ def _ravel_copy_cplx_kernel(
     storage address is reinterpreted as its real float width and the real /
     imaginary halves are gathered separately (imaginary negated for conj)."""
     if WIDE:
-        in_ptr = in_addr.to(tl.pointer_type(tl.float64))
-        out_ptr = out_addr.to(tl.pointer_type(tl.float64))
+        in_ptr = in_addr.to(tl.int64).to(tl.pointer_type(tl.float64))
+        out_ptr = out_addr.to(tl.int64).to(tl.pointer_type(tl.float64))
     else:
-        in_ptr = in_addr.to(tl.pointer_type(tl.float32))
-        out_ptr = out_addr.to(tl.pointer_type(tl.float32))
+        in_ptr = in_addr.to(tl.int64).to(tl.pointer_type(tl.float32))
+        out_ptr = out_addr.to(tl.int64).to(tl.pointer_type(tl.float32))
 
     pid = tl.program_id(0)
     offs64 = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)

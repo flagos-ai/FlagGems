@@ -61,10 +61,6 @@ from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
-# DEBUG is off in production; resolving the level once keeps the per-call cost
-# of this launch-bound operator as low as possible.
-_DEBUG_ENABLED = logger.isEnabledFor(logging.DEBUG)
-
 # Flat-copy launch plan, keyed on the destination byte size (inclusive upper
 # bound; ``None`` = no upper bound):
 #   (max_payload_bytes, BLOCK, num_warps, bypass_l1)
@@ -379,12 +375,10 @@ def _row_indices_copy_impl(self: torch.Tensor, *, out=None):
 
 
 def row_indices_copy(self: torch.Tensor):
-    if _DEBUG_ENABLED:
-        logger.debug("GEMS_ENFLAME_GCU400 ROW_INDICES_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 ROW_INDICES_COPY")
     return _row_indices_copy_impl(self)
 
 
 def row_indices_copy_out(self: torch.Tensor, *, out: torch.Tensor):
-    if _DEBUG_ENABLED:
-        logger.debug("GEMS_ENFLAME_GCU400 ROW_INDICES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ROW_INDICES_COPY_OUT")
     return _row_indices_copy_impl(self, out=out)
