@@ -24,6 +24,16 @@ from flag_gems.ops.quantize_per_tensor import _quantize_per_tensor_impl
 from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+# tools/ascend-daily-op-blacklist.txt already excludes this file from daily
+# runs because quantize_per_tensor fails on NPU, so apply the same exclusion on
+# per-PR backend CI.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="test_quantize_per_tensor.py fails on Ascend (CANN limitation)",
+)
+
 # ``quantize_per_tensor`` only accepts float32 tensors on the quantized CUDA
 # backend (Half/BFloat16/Double raise "Quantize only works on Float Tensor"),
 # so there is no ``FLOAT_DTYPES`` parametrization here. The output is a
@@ -52,6 +62,18 @@ def _make_input(shape, device=None):
     # is exercised alongside ordinary in-range values.
     device = flag_gems.device if device is None else device
     return torch.randn(shape, dtype=torch.float32, device=device) * 3.0
+
+
+def _reference_tensor(inp):
+    """Reference input for the quantized out/metadata checks.
+
+    Native Kunlunxin ``quantize_per_tensor.out`` writes the integer payload but
+    leaves the destination quantizer unchanged, and its zero-point error wording
+    differs from ATen, so those checks use the CPU reference there (same
+    vendor-gated CPU-reference pattern as other Kunlunxin tests).
+    """
+    ref = utils.to_reference(inp)
+    return ref.cpu() if IS_KUNLUNXIN else ref
 
 
 def _assert_int_repr_matches(res, ref):
@@ -101,7 +123,7 @@ def test_quantize_per_tensor(shape, in_dtype, scale, zero_point):
 @pytest.mark.parametrize("zero_point", ZERO_POINTS)
 def test_quantize_per_tensor_out(shape, in_dtype, scale, zero_point):
     res_inp = _make_input(shape)
-    ref_inp = utils.to_reference(res_inp)
+    ref_inp = _reference_tensor(res_inp)
 
     # Pre-allocate a quantized `out` buffer with *different* scale/zero_point so
     # that we verify the kernel writes the passed parameters back onto it.
@@ -242,8 +264,16 @@ def test_quantize_per_tensor_memory_format(memory_format, shape):
     res_int_repr = flag_gems.quantize_per_tensor(inp, 0.1, 0, torch.qint8).int_repr()
 
     # The kernel allocates and fills the output in the suggested memory format,
-    # which is what this asserts (see `_quantize_per_tensor_impl`).
-    impl_int_repr = _quantize_per_tensor_impl(inp, 0.1, 0, torch.qint8)
+    # which is what this asserts (see `_quantize_per_tensor_impl`).  When a
+    # backend ships its own override module, exercise that module's helper
+    # (e.g. kunlunxin's native op always returns contiguous strides, so its
+    # backend impl mirrors that instead of the generic CUDA-style layout).
+    impl = _quantize_per_tensor_impl
+    if flag_gems.vendor_name == "kunlunxin":
+        impl = importlib.import_module(
+            flag_gems.quantize_per_tensor.__module__
+        )._quantize_per_tensor_impl
+    impl_int_repr = impl(inp, 0.1, 0, torch.qint8)
     assert impl_int_repr.stride() == ref_int_repr.stride(), (
         f"int_repr strides differ: got {tuple(impl_int_repr.stride())}, "
         f"expected {tuple(ref_int_repr.stride())}"
@@ -315,7 +345,7 @@ def test_quantize_per_tensor_zero_point_range(dtype, zp, word):
 
     ref_err = None
     try:
-        torch.quantize_per_tensor(utils.to_reference(inp), 0.1, zp, dtype)
+        torch.quantize_per_tensor(_reference_tensor(inp), 0.1, zp, dtype)
     except RuntimeError as e:
         ref_err = str(e)
 
@@ -391,7 +421,7 @@ def _native_out(inp, scale, zero_point, dtype, out):
     """Reference call, returning None when this build's native op rejects it."""
     try:
         return torch.ops.aten.quantize_per_tensor.out(
-            utils.to_reference(inp), scale, zero_point, dtype, out=out
+            _reference_tensor(inp), scale, zero_point, dtype, out=out
         )
     except (RuntimeError, NotImplementedError):
         return None
@@ -440,7 +470,7 @@ def test_quantize_per_tensor_out_matches_native_layout(in_dtype, layout):
             memory_format=torch.channels_last,
         )
 
-    ref_out = make_out(utils.to_reference(inp).device)
+    ref_out = make_out(_reference_tensor(inp).device)
     res_out = make_out(flag_gems.device)
     if layout == "channels_last":
         a4 = _device_input((2, 3, 4, 5))
@@ -506,10 +536,11 @@ def test_quantize_per_tensor_out_mismatched_qparams(in_dtype):
     """
     zero_point = 0 if in_dtype is not torch.quint8 else 10
     inp = _device_input((16, 32))
-    ref = torch.quantize_per_tensor(utils.to_reference(inp), 0.25, zero_point, in_dtype)
+    ref_inp = _reference_tensor(inp)
+    ref = torch.quantize_per_tensor(ref_inp, 0.25, zero_point, in_dtype)
 
     out = _qbuf((16, 32), 9.0, 1, in_dtype)
-    ref_out = _qbuf((16, 32), 9.0, 1, in_dtype, device=utils.to_reference(inp).device)
+    ref_out = _qbuf((16, 32), 9.0, 1, in_dtype, device=ref_inp.device)
     ref_r = _native_out(inp, 0.25, zero_point, in_dtype, ref_out)
     if ref_r is None:
         pytest.skip("native op does not support this case in this build")
@@ -549,7 +580,7 @@ def test_quantize_per_tensor_out_aliasing_input():
     read and write it at once; the integers are moved device-side afterwards.
     """
     inp = _device_input((64,))
-    ref_out = _qbuf((64,), device=utils.to_reference(inp).device)
+    ref_out = _qbuf((64,), device=_reference_tensor(inp).device)
     ref_r = _native_out(inp, 0.1, 7, torch.quint8, ref_out)
     if ref_r is None:
         pytest.skip("native op does not support this case in this build")

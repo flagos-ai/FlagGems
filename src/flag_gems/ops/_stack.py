@@ -45,23 +45,6 @@ def stack_copy_func_kernel_4(
     pid_x = tl.program_id(0)
     pid_y = tl.program_id(1)
 
-    if pid_y == 0:
-        in_ptr = in_ptr_a
-        dim_offset = dim_offset_a
-        total_elements = total_elements_a
-    elif pid_y == 1:
-        in_ptr = in_ptr_b
-        dim_offset = dim_offset_b
-        total_elements = total_elements_b
-    elif pid_y == 2:
-        in_ptr = in_ptr_c
-        dim_offset = dim_offset_c
-        total_elements = total_elements_c
-    else:
-        in_ptr = in_ptr_d
-        dim_offset = dim_offset_d
-        total_elements = total_elements_d
-
     block_start = pid_x.to(tl.int64) * BLOCK_X
     offsets = tl.arange(0, BLOCK_X).to(tl.int64)
     idx = block_start + offsets
@@ -69,20 +52,34 @@ def stack_copy_func_kernel_4(
 
     dim_size_out = dim_size_out + scalar_zero
     dim_prod_post = dim_prod_post + scalar_zero
-    dim_offset = dim_offset + scalar_zero
-    total_elements = total_elements + scalar_zero
-
-    mask = idx < total_elements
 
     pre_idx = idx // dim_prod_post
     post_idx = idx % dim_prod_post
+    base_idx = pre_idx * dim_size_out * dim_prod_post + post_idx
 
-    out_idx = (
-        pre_idx * dim_size_out * dim_prod_post + dim_offset * dim_prod_post + post_idx
-    )
-
-    data = tl.load(in_ptr + idx, mask=mask)
-    tl.store(out_ptr + out_idx, data, mask=mask)
+    # Keep each input pointer in its own branch: merging pointers from
+    # different pointer arguments in a Triton select/scf.if result is rejected
+    # by the Ascend MLIR pipeline ("ptr type from different source").
+    if pid_y == 0:
+        mask = idx < total_elements_a + scalar_zero
+        out_idx = base_idx + (dim_offset_a + scalar_zero) * dim_prod_post
+        data = tl.load(in_ptr_a + idx, mask=mask)
+        tl.store(out_ptr + out_idx, data, mask=mask)
+    elif pid_y == 1:
+        mask = idx < total_elements_b + scalar_zero
+        out_idx = base_idx + (dim_offset_b + scalar_zero) * dim_prod_post
+        data = tl.load(in_ptr_b + idx, mask=mask)
+        tl.store(out_ptr + out_idx, data, mask=mask)
+    elif pid_y == 2:
+        mask = idx < total_elements_c + scalar_zero
+        out_idx = base_idx + (dim_offset_c + scalar_zero) * dim_prod_post
+        data = tl.load(in_ptr_c + idx, mask=mask)
+        tl.store(out_ptr + out_idx, data, mask=mask)
+    else:
+        mask = idx < total_elements_d + scalar_zero
+        out_idx = base_idx + (dim_offset_d + scalar_zero) * dim_prod_post
+        data = tl.load(in_ptr_d + idx, mask=mask)
+        tl.store(out_ptr + out_idx, data, mask=mask)
 
 
 def _stack(

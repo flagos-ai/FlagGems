@@ -20,6 +20,16 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.reduction_helpers import (
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    variance_mean_from_shift,
+    variance_shift,
+)
 
 from ..utils.config_utils import MAX_GRID_DIM
 
@@ -55,25 +65,42 @@ def var_mean_kernel(
     pid_m = tl.program_id(0)
     step = tl.num_programs(0)
     num_tile = (M + BLOCK_M - 1) // BLOCK_M
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
     for tile_id in tl.range(pid_m, num_tile, step, num_stages=num_stages):
         m_offset = tile_id * BLOCK_M + tl.arange(0, BLOCK_M)
         row_mask = m_offset < M
+        safe_m = tl.minimum(m_offset, M - 1)
+        origin = tl.load(X + safe_m * N).to(cdtype)
+        origin = variance_shift(origin)
 
-        _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        _sum2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        for col_off in tl.range(0, N, BLOCK_N):
+        mean_res = tl.zeros([BLOCK_M], dtype=cdtype)
+        m2 = tl.zeros([BLOCK_M], dtype=cdtype)
+        count_acc = tl.zeros([BLOCK_M], dtype=cdtype)
+        direct_acc = tl.zeros([BLOCK_M], dtype=cdtype)
+        for col_off in tl.range(0, N, BLOCK_N, num_stages=num_stages):
             n_offset = col_off + tl.arange(0, BLOCK_N)
-            offset = m_offset[:, None] * N + n_offset[None, :]
-            mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
-            x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
-            _sum += x
-            _sum2 += x * x
+            col_mask = n_offset < N
+            offset = safe_m[:, None] * N + n_offset[None, :]
+            mask = row_mask[:, None] & col_mask[None, :]
+            x = tl.load(X + offset, mask=mask, other=0.0).to(cdtype)
+            centered = tl.where(mask, x - origin[:, None], 0.0)
+            cnt = tl.sum(col_mask.to(cdtype), axis=0)
+            chunk_mean = tl.sum(centered, axis=1) / cnt
+            delta = tl.where(mask, centered - chunk_mean[:, None], 0.0)
+            chunk_m2 = tl.sum(delta * delta, axis=1)
+            direct = tl.sum(tl.where(mask, x, 0.0), axis=1)
 
-        total_sum = tl.sum(_sum, axis=1)
-        total_sum2 = tl.sum(_sum2, axis=1)
-        mean = total_sum / N
-        var = (total_sum2 - total_sum * total_sum / N) / (N - correction)
-        var = tl.maximum(var, 0.0)
+            new_count = count_acc + cnt
+            diff = chunk_mean - mean_res
+            mean_res = mean_res + diff * cnt / new_count
+            m2 = m2 + chunk_m2 + diff * diff * count_acc * cnt / new_count
+            count_acc = new_count
+            direct_acc = direct_acc + direct
+
+        mean = variance_mean_from_shift(origin, mean_res, direct_acc / N)
+        var = m2 / tl.maximum(N - correction, 0.0)
 
         tl.store(Mean + m_offset, mean, row_mask)
         tl.store(Var + m_offset, var, row_mask)
@@ -83,8 +110,10 @@ def var_mean_kernel(
 @triton.jit
 def var_mean_global_kernel_1(
     X,
-    Mid_sum,
-    Mid_sum2,
+    Mid_mean,
+    Mid_m2,
+    Mid_count,
+    Mid_direct,
     M,
     BLOCK_SIZE: tl.constexpr,
     num_stages: tl.constexpr = 1,
@@ -92,21 +121,34 @@ def var_mean_global_kernel_1(
     pid = tl.program_id(0)
     num_prog = tl.num_programs(0)
     num_tile = (M + BLOCK_SIZE - 1) // BLOCK_SIZE
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    shift = variance_shift(tl.load(X).to(cdtype))
     for tile_id in tl.range(pid, num_tile, num_prog, num_stages=num_stages):
         offset = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offset < M
-        x = tl.load(X + offset, mask=mask, other=0.0).to(tl.float32)
-        sum_val = tl.sum(x, axis=0)
-        sum2_val = tl.sum(x * x, axis=0)
-        tl.store(Mid_sum + tile_id, sum_val)
-        tl.store(Mid_sum2 + tile_id, sum2_val)
+        x = tl.load(X + offset, mask=mask, other=0.0).to(cdtype)
+        centered = tl.where(mask, x - shift, 0.0)
+        count = tl.sum(mask.to(cdtype), axis=0)
+        average = tl.sum(centered, axis=0) / count
+        delta = tl.where(mask, centered - average, 0.0)
+        m2 = tl.sum(delta * delta, axis=0)
+        direct = tl.sum(tl.where(mask, x, 0.0), axis=0)
+        tl.store(Mid_mean + tile_id, average)
+        tl.store(Mid_m2 + tile_id, m2)
+        tl.store(Mid_count + tile_id, count)
+        tl.store(Mid_direct + tile_id, direct)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["correction"])
 def var_mean_global_kernel_2(
-    Mid_sum,
-    Mid_sum2,
+    X,
+    Mid_mean,
+    Mid_m2,
+    Mid_count,
+    Mid_direct,
     Var,
     Mean,
     N,
@@ -114,17 +156,23 @@ def var_mean_global_kernel_2(
     MID_SIZE,
     BLOCK_MID: tl.constexpr,
 ):
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
     offset = tl.arange(0, BLOCK_MID)
     mask = offset < MID_SIZE
-    partial_sum = tl.load(Mid_sum + offset, mask=mask, other=0.0).to(tl.float32)
-    partial_sum2 = tl.load(Mid_sum2 + offset, mask=mask, other=0.0).to(tl.float32)
+    average = tl.load(Mid_mean + offset, mask=mask, other=0.0).to(cdtype)
+    m2 = tl.load(Mid_m2 + offset, mask=mask, other=0.0).to(cdtype)
+    count = tl.load(Mid_count + offset, mask=mask, other=0.0).to(cdtype)
+    direct = tl.load(Mid_direct + offset, mask=mask, other=0.0).to(cdtype)
 
-    total_sum = tl.sum(partial_sum)
-    total_sum2 = tl.sum(partial_sum2)
-
-    mean = total_sum / N
-    var = (total_sum2 - total_sum * total_sum / N) / (N - correction)
-    var = tl.maximum(var, 0.0)
+    offset_mean = tl.sum(average * count, axis=0) / N
+    delta = average - offset_mean
+    nvar = tl.sum(m2 + count * delta * delta, axis=0)
+    direct_mean = tl.sum(direct, axis=0) / N
+    shift = variance_shift(tl.load(X).to(cdtype))
+    mean = variance_mean_from_shift(shift, offset_mean, direct_mean)
+    var = nvar / tl.maximum(N - correction, 0.0)
 
     tl.store(Mean, mean)
     tl.store(Var, var)
@@ -152,18 +200,72 @@ def _dim_path_geometry(reduction_len):
     return block_n, block_m
 
 
+def _var_mean_fwd_bridge(ctx, x, dim, correction, keepdim, forward_impl):
+    ctx.dim = dim
+    ctx.correction = correction
+    ctx.keepdim = keepdim
+    ctx.save_for_backward(x)
+    return forward_impl(x, dim, correction=correction, keepdim=keepdim)
+
+
+def _var_mean_bwd_bridge(ctx, grad_var, grad_mean):
+    from .var_mean_backward import var_mean_backward
+
+    (x,) = ctx.saved_tensors
+    return (
+        var_mean_backward(grad_var, grad_mean, x, ctx.dim, ctx.correction, ctx.keepdim),
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+class VarMeanFunction(torch.autograd.Function):
+    forward = staticmethod(_var_mean_fwd_bridge)
+    backward = staticmethod(_var_mean_bwd_bridge)
+
+
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 VAR_MEAN")
+    check_variance_dtype(x.dtype, "var_mean")
     if correction is None:
         correction = 1.0
+    if torch.is_grad_enabled() and x.requires_grad:
+        return VarMeanFunction.apply(x, dim, correction, keepdim, _var_mean_forward)
+    return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
 
-    if dim is None or len(dim) == x.ndim:
-        dim = list(range(x.ndim))
-        shape = [1] * x.ndim
-        N = x.numel()
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-        mean = torch.empty(shape, dtype=x.dtype, device=x.device)
 
+var_mean.attaches_autograd = True
+
+
+def _var_mean_forward(x, dim, *, correction, keepdim):
+    ndim = x.ndim
+    dims = normalize_dims(x, dim)
+    inner_shape = [1 if d in dims else s for d, s in enumerate(x.shape)]
+    if keepdim:
+        out_shape = inner_shape
+    else:
+        out_shape = [s for d, s in enumerate(inner_shape) if d not in dims]
+
+    N = 1
+    for d in dims:
+        N *= x.shape[d]
+
+    var = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    mean = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    if var.numel() == 0:
+        return var, mean
+    if N == 0:
+        with torch_device_fn.device(x.device):
+            fill_scalar_(var, float("nan"))
+            fill_scalar_(mean, float("nan"))
+        return var, mean
+
+    acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+
+    if len(dims) == ndim:
+        x = contiguous_cast(x)
         block_size = 32 * 64
         if N < 24 * 16 * 1024:
             block_size = 16 * 1024
@@ -178,24 +280,31 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
         if mid_size > 4 * 24:
             num_stages = 3
 
-        mid_sum = torch.empty([mid_size], dtype=torch.float32, device=x.device)
-        mid_sum2 = torch.empty([mid_size], dtype=torch.float32, device=x.device)
+        mid_mean = torch.empty([mid_size], dtype=acc_dtype, device=x.device)
+        mid_m2 = torch.empty([mid_size], dtype=acc_dtype, device=x.device)
+        mid_count = torch.empty([mid_size], dtype=acc_dtype, device=x.device)
+        mid_direct = torch.empty([mid_size], dtype=acc_dtype, device=x.device)
 
         grid_size = min(mid_size, 8)
 
         with torch_device_fn.device(x.device):
             var_mean_global_kernel_1[(grid_size, 1, 1)](
                 x,
-                mid_sum,
-                mid_sum2,
+                mid_mean,
+                mid_m2,
+                mid_count,
+                mid_direct,
                 N,
                 BLOCK_SIZE=block_size,
                 num_stages=num_stages,
                 num_warps=1,
             )
             var_mean_global_kernel_2[(1, 1, 1)](
-                mid_sum,
-                mid_sum2,
+                x,
+                mid_mean,
+                mid_m2,
+                mid_count,
+                mid_direct,
                 var,
                 mean,
                 N,
@@ -205,16 +314,8 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
                 num_warps=1,
             )
     else:
-        shape = list(x.shape)
-        dim = [d % x.ndim for d in dim]
-        x = dim_compress(x, dim)
-        N = 1
-        for i in dim:
-            N *= shape[i]
-            shape[i] = 1
-        M = x.numel() // N
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-        mean = torch.empty(shape, dtype=x.dtype, device=x.device)
+        M = var.numel()
+        x = dim_compress(x, dims)
 
         BLOCK_N, BLOCK_M = _dim_path_geometry(N)
 
@@ -236,9 +337,6 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
                 num_warps=_DIM_PATH_NUM_WARPS,
             )
 
-    if not keepdim:
-        var = var.squeeze(dim=dim)
-        mean = mean.squeeze(dim=dim)
     return var, mean
 
 

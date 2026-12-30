@@ -121,6 +121,7 @@ from .add import add, add_, add_backward
 from .addcmul import addcmul, addcmul_out
 from .addcmul_backward import addcmul_backward
 from .addmm import addmm, addmm_out
+from .addmm import addmm_backward
 from .addmm_dtype import addmm_dtype, addmm_dtype_out
 from .add_rms_norm import add_rms_norm
 from .addmv import addmv, addmv_out
@@ -785,7 +786,6 @@ from ._foreach_binary import (
     _foreach_clamp_min__Scalar,
     _foreach_clamp_min__ScalarList,
     _foreach_copy,
-    _foreach_copy_,
     _foreach_div_List,
     _foreach_div_Scalar,
     _foreach_div_ScalarList,
@@ -813,6 +813,7 @@ from ._foreach_binary import (
     _foreach_sub_List,
     _foreach_sub__List,
 )
+from .foreach_copy_ import _foreach_copy_
 from ._foreach_reduction import _foreach_max, _foreach_norm
 from ._foreach_unary import (
     _foreach_abs,
@@ -1544,6 +1545,7 @@ from .rand import rand
 from .rand_like import rand_like
 from .randint_like import randint_like
 from .random_ import random_, random_from_, random_to_
+from .random_backward_ import random_backward_
 from .range import range
 from .ravel import ravel
 from .real import real
@@ -1572,6 +1574,7 @@ from .rnn_tanh_cell import rnn_tanh_cell
 from .roll import roll
 from .roll import roll_backward
 from .rot90 import rot90
+from .rot90 import rot90_backward
 from .row_indices_copy import row_indices_copy, row_indices_copy_out
 from .row_stack import row_stack, row_stack_out
 from .rrelu import rrelu, rrelu_
@@ -1597,7 +1600,14 @@ from .shape_as_tensor import shape_as_tensor
 from .sign import sign, sign_, sign_out
 from .sign import sign_backward
 from .signbit import signbit_out
+
 from .sinc import sinc, sinc_
+from .sinc import (  # noqa: F401
+    _sinc_double_backward,
+    _sinc_mixed_backward,
+    sinc_backward,
+)
+
 from .sinh import sinh
 from .slice_copy import slice_copy, slice_copy_out
 from .slow_conv_dilated3d import slow_conv_dilated3d, slow_conv_dilated3d_out
@@ -2279,6 +2289,7 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_backward",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
@@ -2536,6 +2547,7 @@ __all__ = [
     "cross_out",
     "crow_indices",
     "crow_indices_copy",
+    "cslt_sparse_mm",
     "ctc_loss",
     "cudnn_affine_grid_generator",
     "cudnn_affine_grid_generator_backward",
@@ -3230,6 +3242,7 @@ __all__ = [
     "pow_tensor_tensor",
     "pow_tensor_tensor_",
     "prelu",
+    "prelu_kernel",
     "prod",
     "prod_dim",
     "put",
@@ -3262,6 +3275,7 @@ __all__ = [
     "randn",
     "randn_like",
     "random_",
+    "random_backward_",
     "random_from_",
     "random_to_",
     "randperm",
@@ -3322,6 +3336,7 @@ __all__ = [
     "roll",
     "roll_backward",
     "rot90",
+    "rot90_backward",
     "round",
     "round_",
     "round_backward",
@@ -3404,6 +3419,7 @@ __all__ = [
     "sin_",
     "sinc",
     "sinc_",
+    "sinc_backward",
     "sinh",
     "sinh_",
     "slice_backward",
@@ -3470,6 +3486,7 @@ __all__ = [
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
+    "sparse_semi_structured_apply",
     "sparse_sparse_matmul_backward",
     "spdiags",
     "special_airy_ai",
@@ -3486,9 +3503,11 @@ __all__ = [
     "special_chebyshev_polynomial_w_out",
     "special_digamma",
     "special_entr",
+    "special_entr_backward",
     "special_erf",
     "special_erfc",
     "special_erfcx",
+    "special_erfcx_backward",
     "special_erfinv",
     "special_erfinv_",
     "special_erfinv_out",
@@ -3504,8 +3523,10 @@ __all__ = [
     "special_i0",
     "special_i0_out",
     "special_i0e",
+    "special_i0e_backward",
     "special_i0e_out",
     "special_i1",
+    "special_i1_backward",
     "special_i1_out",
     "special_i1e",
     "special_i1e_out",
@@ -3515,6 +3536,7 @@ __all__ = [
     "special_log1p",
     "special_log1p_out",
     "special_log_ndtr",
+    "special_log_ndtr_backward",
     "special_log_softmax",
     "special_logit",
     "special_logit_out",
@@ -3530,6 +3552,7 @@ __all__ = [
     "special_multigammaln",
     "special_ndtr",
     "special_ndtri",
+    "special_ndtri_backward",
     "special_psi",
     "special_psi_out",
     "special_round",
@@ -3692,6 +3715,7 @@ __all__ = [
     "upsample_nearest3d_backward_grad_input",
     "upsample_trilinear3d",
     "upsample_trilinear3d_backward",
+    "validate_sparse_csr_tensor_args",
     "value_selecting_reduction_backward",
     "values",
     "values_backward",

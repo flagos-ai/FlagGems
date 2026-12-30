@@ -41,6 +41,23 @@ def test_sub_tensor_tensor(shape, alpha, dtype):
 
 @pytest.mark.sub
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_sub_alpha_one(shape, dtype):
+    # utils.SCALARS never contains 1, so without this case CI never executes
+    # the alpha == 1 fast path.
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = torch.sub(ref_inp1, ref_inp2, alpha=1)
+    res_out = flag_gems.sub(inp1, inp2, alpha=1)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.sub
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("alpha", utils.SCALARS)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -67,6 +84,21 @@ def test_sub_tensor_tensor_(shape, alpha, dtype):
 
     ref_out = ref_inp1.sub_(ref_inp2, alpha=alpha)
     res_out = flag_gems.sub_(inp1, inp2, alpha=alpha)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.sub_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_sub_alpha_one_(shape, dtype):
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1.clone(), True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = ref_inp1.sub_(ref_inp2, alpha=1)
+    res_out = flag_gems.sub_(inp1, inp2, alpha=1)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -134,6 +166,10 @@ def test_sub_scalar_scalar(dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_complex(shape, complex_dtype):
     inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
@@ -158,6 +194,10 @@ def test_sub_complex_complex(shape, complex_dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_float_tensor(shape, complex_dtype):
     inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
@@ -189,6 +229,10 @@ def test_sub_complex_float_tensor(shape, complex_dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_int_tensor(shape, complex_dtype):
     inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
@@ -213,6 +257,10 @@ def test_sub_complex_int_tensor(shape, complex_dtype):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 def test_sub_complex_int_scalar(shape, complex_dtype):
     inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
