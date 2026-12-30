@@ -116,6 +116,36 @@ def _flip_kernel(
         base += step
 
 
+@libentry()
+@triton.jit(do_not_specialize=["n_elements", "offset"])
+def _flip_high_rank_kernel(
+    in_ptr,
+    out_ptr,
+    n_elements,
+    offset,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    NDIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    step = tl.num_programs(0) * BLOCK
+    ar = tl.arange(0, BLOCK)
+    base = pid * BLOCK
+    while base < n_elements:
+        offs = base + ar
+        mask = offs < n_elements
+        rem = offs.to(tl.int64)
+        src = tl.zeros((BLOCK,), tl.int64) + offset
+        for axis in tl.static_range(NDIM - 1, -1, -1):
+            idx = rem % SHAPE[axis]
+            rem = rem // SHAPE[axis]
+            src += idx * STRIDES[axis]
+        val = tl.load(in_ptr + src, mask=mask)
+        tl.store(out_ptr + offs, val, mask=mask)
+        base += step
+
+
 class FlipFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, dims):
@@ -158,20 +188,32 @@ def _flip_impl(A: torch.Tensor, dims) -> torch.Tensor:
     if n == 0 or A.numel() <= 1:
         return A.clone()
     out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
-    shapes = list(A.shape) + [1] * (8 - A.ndim)
-    strides_p = strides + [0] * (8 - A.ndim)
     n_elements = out.numel()
     BLOCK = 1024
     grid = (min(triton.cdiv(n_elements, BLOCK), 65535),)
     with torch_device_fn.device(A.device):
-        _flip_kernel[grid](
-            A,
-            out,
-            n_elements,
-            *shapes[:8],
-            *strides_p[:8],
-            offset,
-            NDIM=A.ndim,
-            BLOCK=BLOCK,
-        )
+        if A.ndim > 8:
+            _flip_high_rank_kernel[grid](
+                A,
+                out,
+                n_elements,
+                offset,
+                SHAPE=tuple(A.shape),
+                STRIDES=tuple(strides),
+                NDIM=A.ndim,
+                BLOCK=BLOCK,
+            )
+        else:
+            shapes = list(A.shape) + [1] * (8 - A.ndim)
+            strides_p = strides + [0] * (8 - A.ndim)
+            _flip_kernel[grid](
+                A,
+                out,
+                n_elements,
+                *shapes[:8],
+                *strides_p[:8],
+                offset,
+                NDIM=A.ndim,
+                BLOCK=BLOCK,
+            )
     return out
