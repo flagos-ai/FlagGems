@@ -27,6 +27,11 @@ pytestmark = pytest.mark.skipif(
 
 def _make_sparse_coo(shape, dtype, density=0.3):
     """Build a coalesced sparse COO tensor on the device."""
+    if flag_gems.vendor_name == "enflame" and len(shape) > 8:
+        # GCU elementwise ops abort on tensors with more than 8 dims.
+        x = torch.randn(shape, dtype=dtype)
+        mask = torch.rand(shape) < density
+        return (x * mask).to_sparse().coalesce().to(flag_gems.device)
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     mask = torch.rand(shape, device=flag_gems.device) < density
     return (x * mask).to_sparse().coalesce()
@@ -54,7 +59,9 @@ def _assert_sparse_close(res_out, ref_out, dtype):
 
     res_dense = res_out.to_dense()
     ref_dense = ref_out.to_dense()
-    if not utils.TO_CPU:
+    if not utils.TO_CPU and not (
+        flag_gems.vendor_name == "enflame" and res_dense.dim() > 8
+    ):
         ref_dense = ref_dense.to(flag_gems.device)
     utils.gems_assert_close(res_dense, ref_dense, dtype)
 

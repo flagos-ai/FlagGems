@@ -59,7 +59,7 @@ def _lanczos_f32(x):
     ser += 9.9843695780195716e-6 / (x + 6.0)
     ser += 1.5056327351493116e-7 / (x + 7.0)
     t = x + 6.5
-    return 0.9189385332046727 + (x - 0.5) * tl.log(t) - t + tl.log(ser)
+    return 0.9189385332046727 + (x - 0.5) * (tl.log(t) - 1.0) - 7.0 + tl.log(ser)
 
 
 @triton.jit
@@ -84,6 +84,13 @@ def _lgamma_kernel(A_ptr, O_ptr, n_elements, BLOCK: tl.constexpr):
     y = tl.where(x < 0.0, lg_neg, L)
     # lnGamma(1) = lnGamma(2) = 0 exactly.
     y = tl.where((x == 1.0) | (x == 2.0), 0.0, y)
+    # P800 log(0) can saturate instead of returning -inf.
+    y = tl.where((x <= 0.0) & (d == 0.0), float("inf"), y)
+    # Use the mantissa directly when arithmetic flushes subnormals.
+    bits = x.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    tiny = (bits > 0) & (bits < 0x00800000)
+    y = tl.where(tiny, 103.27892990343185 - tl.log(bits.to(tl.float32)), y)
+    y = tl.where(bits == 0x7F800000, float("inf"), y)
     tl.store(O_ptr + offs, y.to(x0.dtype), mask=mask)
 
 
@@ -189,7 +196,8 @@ def _p80_lgamma_f32(x):
     sgn = tl.where(refl, -1.0, 1.0)
     res = sgn * (logst - logw)
 
-    res = tl.where(tl.abs(x) == float("inf"), float("inf"), res)
+    pole = (x <= 0.0) & (r == 0.0)
+    res = tl.where(pole | (tl.abs(x) == float("inf")), float("inf"), res)
     return res
 
 
