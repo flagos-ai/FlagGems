@@ -203,7 +203,7 @@ def _batch_levels(batch_shape, batch_strides):
 # ("requires 2107392 bits").  For these orders invert column by column through
 # the batched LU solver, which works on n-wide tiles.
 _IS_ASCEND = runtime_device.vendor_name == "ascend"
-_INV_SOLVE_MIN_N = 64
+_INV_SOLVE_MIN_BLOCK = 64
 
 
 def _inv_ex_via_solve(A, out, info, n, nn, B, *, check_errors=False):
@@ -251,7 +251,7 @@ def _linalg_inv_ex_forward(A, *, check_errors=False):
     if B == 0:
         return LinalgInvExResult(out, info)
 
-    if _IS_ASCEND and _block(n) >= _INV_SOLVE_MIN_N:
+    if _IS_ASCEND and _block(n) >= _INV_SOLVE_MIN_BLOCK:
         return _inv_ex_via_solve(A, out, info, n, nn, B, check_errors=check_errors)
 
     if A.is_contiguous():
