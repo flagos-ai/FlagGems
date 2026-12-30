@@ -296,6 +296,7 @@ from .special_shifted_chebyshev_polynomial_w import (
 from .standard_gamma_grad import standard_gamma_grad
 from .tanh import tanh
 from .to_copy import to_copy
+from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .triplet_margin_loss import triplet_margin_loss
@@ -617,6 +618,7 @@ __all__ = [
     "standard_gamma_grad",
     "tanh",
     "to_copy",
+    "topk",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",

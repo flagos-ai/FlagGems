@@ -484,7 +484,11 @@ def test_topk_nan_handling(shape, k, largest, dtype):
         x[0, 5] = float("nan")
         x[1, shape[1] - 1] = float("nan")
 
-    ref_val, ref_idx = torch.topk(utils.to_reference(x), k=k, largest=largest)
+    ref_x = utils.to_reference(x)
+    # Native MetaX topk can drop NaNs even when selecting the largest values.
+    if flag_gems.vendor_name == "metax":
+        ref_x = ref_x.cpu()
+    ref_val, _ = torch.topk(ref_x, k=k, largest=largest)
     res_val, res_idx = flag_gems.topk(x, k=k, largest=largest)
 
     assert torch.equal(res_val.isnan().cpu(), ref_val.isnan().cpu())
@@ -494,3 +498,32 @@ def test_topk_nan_handling(shape, k, largest, dtype):
     gathered = x.gather(-1, res_idx).cpu()
     assert torch.equal(gathered.isnan(), res_val.cpu().isnan())
     assert torch.equal(gathered[valid], res_val.cpu()[valid])
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax",
+    reason="MetaX large-vocabulary TopK regression (#9119)",
+)
+@pytest.mark.parametrize(
+    "width, k",
+    [(65536, 256), (130560, 16), (130560, 1024), (130560, 4096), (130560, 130559)],
+)
+@pytest.mark.parametrize("largest", [True, False])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_metax_topk_large_vocab(width, k, largest, dtype):
+    assert flag_gems.topk.__module__.endswith("_metax.ops.topk")
+    gen = torch.Generator().manual_seed(9119)
+    host = torch.randn((2, width), generator=gen, dtype=torch.float32).to(dtype)
+    host[0, -1] = float("inf") if largest else float("-inf")
+    x = host.to(flag_gems.device)
+    ref_x = utils.to_reference(x)
+    ref_val, _ = torch.topk(ref_x, k=k, dim=-1, largest=largest, sorted=True)
+
+    res_val, res_idx = flag_gems.topk(x, k=k, dim=-1, largest=largest, sorted=True)
+
+    utils.gems_assert_close(res_val, ref_val, dtype)
+    assert res_idx.dtype == torch.int64
+    assert bool(((res_idx >= 0) & (res_idx < width)).all())
+    assert bool((res_idx.sort(dim=-1).values.diff(dim=-1) > 0).all())
+    utils.gems_assert_equal(res_val, ref_x.gather(-1, utils.to_reference(res_idx)))
