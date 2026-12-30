@@ -20,8 +20,17 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.cumsum import cumsum_wrapper as generic_cumsum_wrapper
+from flag_gems.ops.cumsum import reduce_then_scan_row
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import get_device_properties, libentry
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    contiguous_cast,
+    copy_to,
+    normalize_dims,
+    prepare_out,
+    reduction_dtype,
+)
 
 from ..utils.config_utils import MAX_GRID_DIM
 
@@ -205,6 +214,108 @@ def _cumsum_add_base_kernel(
 
 
 _DOT_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+# Mirrors the shared wrapper's row tile limit that selects the integer word scan.
+_ROW_SCAN_TILE_LIMIT = 16384
+_WIDE_INT_DTYPES = (
+    torch.int8,
+    torch.uint8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
+
+def _needs_k1_wide_integer(inp, dim, dtype, out):
+    if inp.ndim == 0 or inp.numel() == 0 or not isinstance(dim, int):
+        return False
+    if dtype is None and out is not None:
+        dtype = out.dtype
+    try:
+        resolved = reduction_dtype(inp, dtype)
+    except NotImplementedError:
+        return False
+    if resolved not in _WIDE_INT_DTYPES:
+        return False
+    dims = normalize_dims(inp, dim)
+    d = dims[0]
+    n = inp.shape[d]
+    k = math.prod(inp.shape[d + 1 :])
+    return k == 1 and n > _ROW_SCAN_TILE_LIMIT
+
+
+def _enflame_cumsum_wide_k1(inp, dim, dtype, out):
+    dims = normalize_dims(inp, dim)
+    original_shape = inp.shape
+    if dtype is None and out is not None:
+        dtype = out.dtype
+    dtype = reduction_dtype(inp, dtype)
+    if out is not None and (out.dtype != dtype or out.device != inp.device):
+        raise RuntimeError("cumsum out must match the requested dtype and input device")
+    gcu_narrow = dtype in (torch.bool, torch.int8, torch.uint8, torch.int16)
+    loaded_widening = False
+    if gcu_narrow:
+        if inp.dtype == torch.int64 and dtype != torch.bool:
+            inp = contiguous_cast(inp, torch.int32)
+        inp = contiguous_cast(contiguous_cast(inp, dtype), torch.int32)
+        loaded_widening = True
+    elif dtype == torch.int64 and inp.dtype in (
+        torch.bool,
+        torch.int8,
+        torch.uint8,
+        torch.int16,
+        torch.int32,
+    ):
+        inp = contiguous_cast(inp, torch.int32)
+        loaded_widening = True
+    if not loaded_widening:
+        inp = contiguous_cast(inp, dtype)
+    dim = dims[0]
+    m = math.prod(inp.shape[:dim])
+    n = inp.shape[dim]
+    compute_dtype = torch.int64 if gcu_narrow else accumulation_dtype(dtype)
+    work_dtype = compute_dtype if n > 4096 else dtype
+    if gcu_narrow:
+        work_dtype = torch.int32
+    direct = (
+        out is not None
+        and out.is_contiguous()
+        and out.dtype == work_dtype
+        and not torch._C._is_alias_of(inp, out)
+    )
+    if direct:
+        work = prepare_out(out, original_shape, dtype, inp.device)
+    else:
+        work = torch.empty(original_shape, dtype=work_dtype, device=inp.device)
+    src_rows = inp.reshape(m, n)
+    dst_rows = work.reshape(m, n)
+    with torch_device_fn.device(inp.device):
+        for row_start in range(0, m, 65535):
+            rows = min(65535, m - row_start)
+            reduce_then_scan_row(
+                src_rows[row_start : row_start + rows],
+                dst_rows[row_start : row_start + rows],
+                rows,
+                n,
+                compute_dtype,
+            )
+    if out is not None:
+        if work is not out:
+            prepare_out(out, original_shape, dtype, inp.device)
+            copy_to(out, work)
+        return out
+    if work.dtype != dtype:
+        return copy_to(
+            torch.empty(original_shape, dtype=dtype, device=inp.device), work
+        )
+    return work
+
+
+def _general_cumsum_wrapper(inp, dim=1, dtype=None, out=None):
+    if _needs_k1_wide_integer(inp, dim, dtype, out):
+        return _enflame_cumsum_wide_k1(inp, dim, dtype, out)
+    return generic_cumsum_wrapper(inp, dim, dtype, out)
+
+
 _LONG_ROW_N = 8192
 _LONG_ROW_MAX_ROWS = 4096
 _LONG_V, _LONG_R, _LONG_C, _LONG_R3 = 128, 128, 8, 8
@@ -305,14 +416,17 @@ def scan_part_sum_kernel(
     mask = offset < n_elements
 
     inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
+    inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
     if (
         tl.constexpr(inp_vals.dtype.is_int64())
         | tl.constexpr(inp_vals.dtype.is_uint64())
     ) | tl.constexpr(inp_vals.dtype.is_fp64()):
         inp_vals = inp_vals
     elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
+        if tl.constexpr(out.dtype.element_ty.is_int64()):
+            inp_vals = inp_vals.to(tl.int32).to(tl.int64)
+        else:
+            inp_vals = inp_vals.to(tl.int32)
     else:
         inp_vals = inp_vals.to(tl.float32)
     result = tl.cumsum(inp_vals, axis=0)
@@ -364,41 +478,51 @@ def scan_part_sum_abc_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid_a = tl.program_id(0)
-    pid_b = tl.program_id(1)
-    pid_c = tl.program_id(2)
+    pid_b0 = tl.program_id(1)
+    pid_c0 = tl.program_id(2)
+    grid_b = tl.num_programs(1)
+    grid_c = tl.num_programs(2)
 
-    a_idx = pid_a
-    while a_idx < A:
-        b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        c_idx = pid_c
+    c_idx = pid_c0
+    while c_idx < C:
+        pid_b = pid_b0
+        while pid_b < part_num:
+            a_idx = pid_a
+            while a_idx < A:
+                b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
-        offset = a_idx * B * C + b_idx * C + c_idx
-        base_part_offset = a_idx * part_num * C + c_idx
-        part_offset = base_part_offset + pid_b * C
+                offset = a_idx * B * C + b_idx * C + c_idx
+                base_part_offset = a_idx * part_num * C + c_idx
+                part_offset = base_part_offset + pid_b * C
 
-        mask = b_idx < B
-        inp_ptrs = inp + offset
-        inp_vals = tl.load(inp_ptrs, mask=mask)
-        if (
-            tl.constexpr(inp_vals.dtype.is_int64())
-            | tl.constexpr(inp_vals.dtype.is_uint64())
-        ) | tl.constexpr(inp_vals.dtype.is_fp64()):
-            inp_vals = inp_vals
-        elif tl.constexpr(inp_vals.dtype.is_int()):
-            inp_vals = inp_vals.to(tl.int32)
-        else:
-            inp_vals = inp_vals.to(tl.float32)
-        result = tl.cumsum(inp_vals, axis=0)
+                mask = b_idx < B
+                inp_ptrs = inp + offset
+                inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
+                if (
+                    tl.constexpr(inp_vals.dtype.is_int64())
+                    | tl.constexpr(inp_vals.dtype.is_uint64())
+                ) | tl.constexpr(inp_vals.dtype.is_fp64()):
+                    inp_vals = inp_vals
+                elif tl.constexpr(inp_vals.dtype.is_int()):
+                    if tl.constexpr(out.dtype.element_ty.is_int64()):
+                        inp_vals = inp_vals.to(tl.int32).to(tl.int64)
+                    else:
+                        inp_vals = inp_vals.to(tl.int32)
+                else:
+                    inp_vals = inp_vals.to(tl.float32)
+                result = tl.cumsum(inp_vals, axis=0)
 
-        part_sum_via_sum = tl.sum(inp_vals)
+                part_sum_via_sum = tl.sum(inp_vals)
 
-        out_ptrs = out + offset
-        tl.store(out_ptrs, result, mask=mask)
+                out_ptrs = out + offset
+                tl.store(out_ptrs, result, mask=mask)
 
-        partial_sum_ptrs = partial_sum + part_offset
-        tl.store(partial_sum_ptrs, part_sum_via_sum)
+                partial_sum_ptrs = partial_sum + part_offset
+                tl.store(partial_sum_ptrs, part_sum_via_sum)
 
-        a_idx += grid_a
+                a_idx += grid_a
+            pid_b += grid_b
+        c_idx += grid_c
 
 
 @libentry()
@@ -414,31 +538,38 @@ def add_base_sum_abc_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid_a = tl.program_id(0)
-    pid_b = tl.program_id(1)
-    pid_c = tl.program_id(2)
+    pid_b0 = tl.program_id(1)
+    pid_c0 = tl.program_id(2)
+    grid_b = tl.num_programs(1)
+    grid_c = tl.num_programs(2)
 
-    a_idx = pid_a
-    while a_idx < A:
-        b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        c_idx = pid_c
+    c_idx = pid_c0
+    while c_idx < C:
+        pid_b = pid_b0
+        while pid_b < part_num:
+            a_idx = pid_a
+            while a_idx < A:
+                b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
-        base_offset = a_idx * B * C + c_idx
-        offset = base_offset + b_idx * C
-        base_part_offset = a_idx * part_num * C + c_idx
-        last_part_offset = base_part_offset + (pid_b - 1) * C
+                base_offset = a_idx * B * C + c_idx
+                offset = base_offset + b_idx * C
+                base_part_offset = a_idx * part_num * C + c_idx
+                last_part_offset = base_part_offset + (pid_b - 1) * C
 
-        mask = b_idx < B
-        out_ptrs = out + offset
-        out_vals = tl.load(out_ptrs, mask=mask)
+                mask = b_idx < B
+                out_ptrs = out + offset
+                out_vals = tl.load(out_ptrs, mask=mask)
 
-        if pid_b > 0:
-            partial_sum_ptrs = partial_sum + last_part_offset
-            last_part_sum_via_sum = tl.load(partial_sum_ptrs)
+                if pid_b > 0:
+                    partial_sum_ptrs = partial_sum + last_part_offset
+                    last_part_sum_via_sum = tl.load(partial_sum_ptrs)
 
-            final_vals = out_vals + last_part_sum_via_sum
-            tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
+                    final_vals = out_vals + last_part_sum_via_sum
+                    tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
 
-        a_idx += grid_a
+                a_idx += grid_a
+            pid_b += grid_b
+        c_idx += grid_c
 
 
 def scan_then_fan_col(inp, out, n_ele, dtype):
@@ -469,7 +600,9 @@ def scan_then_fan(inp, out, A, B, C, dtype):
     partial_sum = torch.empty(A, part_num, C, dtype=dtype, device=inp.device)
 
     grid_a = min(A, MAX_GRID_DIM)
-    grid = (grid_a, part_num, C)
+    grid_b = min(part_num, _GRID_CAP)
+    grid_c = min(C, _GRID_CAP)
+    grid = (grid_a, grid_b, grid_c)
     with torch_device_fn.device(inp.device):
         scan_part_sum_abc_kernel[grid](
             inp, out, partial_sum, A, B, C, grid_a, part_num, BLOCK_SIZE
@@ -483,45 +616,7 @@ def scan_then_fan(inp, out, A, B, C, dtype):
             )
 
 
-def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
-    # Preserve the native tuned floating scan only for its original metadata
-    # contract. Integer promotion, scalar axes, explicit conversion, resized or
-    # overlapping outputs use the shared validated scan and output contract.
-    if (
-        not inp.is_floating_point()
-        or not inp.ndim
-        or not isinstance(dim, int)
-        or not -inp.ndim <= dim < inp.ndim
-        or (dtype is not None and dtype != inp.dtype)
-        or (
-            out is not None
-            and (
-                out.dtype != inp.dtype
-                or out.device != inp.device
-                or out.shape != inp.shape
-                or (out is not inp and torch._C._is_alias_of(inp, out))
-            )
-        )
-    ):
-        return generic_cumsum_wrapper(inp, dim, dtype, out)
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-
-    dim = dim % inp.ndim
-    inp = inp.contiguous()
-
-    if dtype is None:
-        dtype = inp.dtype
-        if dtype is torch.bool:
-            dtype = torch.int32
-    if out is None:
-        out = torch.empty_like(inp, dtype=dtype)
-
-    if inp.numel() == 0:
-        # Empty tensors (scanned dim or a leading dim of size 0) must not
-        # reach the M/N/K decomposition: numel()==0 makes the K division
-        # raise ZeroDivisionError. Match the generic wrapper's early return.
-        return out
-
+def _cumsum_contiguous(inp, out, dim):
     shape = inp.shape
     M = 1
     N = shape[dim]
@@ -549,11 +644,6 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         out.copy_(scratch)
         return out
 
-    # The native scan_then_fan uses C as grid.z, whose actual limit is 255.
-    # The shared flattened-grid scan preserves wider column layouts.
-    if K > 255:
-        return generic_cumsum_wrapper(inp, dim, dtype, out)
-
     compute_dtype = out.dtype
     if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
         compute_dtype = torch.float32
@@ -571,6 +661,61 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     if scan_out is not out:
         out.copy_(scan_out)
     return out
+
+
+def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
+    # Wide integer scan for long k==1 rows (int64 accum across row tiles); only
+    # this special shape needs the shared generic path — every other int/empty
+    # input keeps the existing gcu400 wrapper semantics (input dtype preserved).
+    if _needs_k1_wide_integer(inp, dim, dtype, out):
+        return _enflame_cumsum_wide_k1(inp, dim, dtype, out)
+    original_shape = inp.shape
+    rank = max(inp.ndim, 1)
+    assert dim >= -rank and dim < rank, "Invalid dim"
+
+    dim = dim % rank
+    inp = inp.contiguous()
+
+    if dtype is None:
+        if out is not None:
+            dtype = out.dtype
+        elif inp.numel() == 0:
+            dtype = inp.dtype
+        elif inp.dtype == torch.bool:
+            dtype = torch.int32
+        elif inp.dtype.is_floating_point or inp.dtype.is_complex:
+            dtype = inp.dtype
+        else:
+            dtype = torch.int64
+    if dtype == torch.bool and inp.ndim > 0 and inp.numel() > 0:
+        raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
+    if out is None:
+        out = torch.empty_like(inp, dtype=dtype)
+    elif tuple(out.shape) != tuple(original_shape):
+        out.resize_(original_shape)
+
+    if inp.numel() == 0:
+        # Empty tensors (scanned dim or a leading dim of size 0) must not
+        # reach the M/N/K decomposition: numel()==0 makes the K division
+        # raise ZeroDivisionError. Match the generic wrapper's early return.
+        return out
+
+    if inp.ndim == 0:
+        inp = inp.reshape(1)
+        dim = 0
+
+    elem_bytes = max(inp.element_size(), out.element_size())
+    if dim > 0 and inp.numel() * elem_bytes > (1 << 31) - 1:
+        # Grid pointer offsets are signed 32-bit bytes on this backend; scan
+        # independent leading slices so every launch stays under that span.
+        row_bytes = (inp.numel() // inp.shape[0]) * elem_bytes
+        rows_per_chunk = max(1, (1 << 30) // row_bytes)
+        for start in range(0, inp.shape[0], rows_per_chunk):
+            end = min(start + rows_per_chunk, inp.shape[0])
+            _cumsum_contiguous(inp[start:end], out[start:end], dim)
+        return out
+
+    return _cumsum_contiguous(inp, out, dim)
 
 
 def cumsum(inp, dim=1, *, dtype=None):
