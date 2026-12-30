@@ -29,8 +29,12 @@ jobs:
         continue-on-error: true
       - uses: flagos-ai/FlagOps/actions/checkout-retry@main
       - uses: flagos-ai/FlagOps/actions/setup-project@main
+        # Match the H100 profile in .github/backends.json. The FlagTree wheel
+        # requires a newer glibc than this runner provides.
+        env:
+          COMPILER: triton
         with:
-          backend: nvidia-cuda133
+          backend: nvidia-cuda128
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_nvidia.sh
 
