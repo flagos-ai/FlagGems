@@ -1129,7 +1129,7 @@ class _NllLossForwardFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output, grad_total_weight):
         inp, target, total_weight, weight = ctx.saved_tensors
-        grad_input = nll_loss_backward(
+        grad_input = nll_loss_forward_backward(
             grad_output,
             inp,
             target,
@@ -1487,7 +1487,7 @@ class _NllLoss2dForwardFunction(torch.autograd.Function):
         if grad_output is None:
             return (None,) * 5
         inp, target, total_weight, weight = ctx.saved_tensors
-        grad_input = nll_loss2d_backward(
+        grad_input = nll_loss2d_forward_backward(
             grad_output,
             inp,
             target,
@@ -1658,3 +1658,11 @@ class _NllLoss2dAutograd(torch.autograd.Function):
 def nll_loss2d(self, target, weight=None, reduction=1, ignore_index=-100):
     logger.debug("GEMS_KUNLUNXIN NLL_LOSS2D")
     return _NllLoss2dAutograd.apply(self, target, weight, reduction, ignore_index)
+
+
+# Autograd and explicit ATen backward use the same KLX kernel.
+nll_loss_forward_backward = nll_loss_backward
+
+
+# Autograd and explicit ATen backward use the same KLX kernel.
+nll_loss2d_forward_backward = nll_loss2d_backward
