@@ -128,7 +128,7 @@ def linspace(
         pin_memory=pin_memory,
     )
     if steps == 1:
-        return torch.fill(out, start)
+        return torch.fill(out, start)  # allow-torch-compute
     else:
         if isinstance(start, torch.Tensor):
             start = start.item()
