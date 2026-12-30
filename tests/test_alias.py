@@ -18,6 +18,9 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .conftest import _profiler_reports_kernel_time
+
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 ALIAS_BACKWARD_SHAPES = [(), (0,), (4096,), (31, 47), (17, 29, 5)]
 
@@ -97,6 +100,8 @@ def test_alias_backward_single_kernel():
             "torch.profiler reports device_time_total=0 for every GCU event, "
             "so the kernel launch count is not observable on this backend"
         )
+    if IS_KUNLUNXIN and not _profiler_reports_kernel_time():
+        pytest.skip("device profiler reports no kernel device time on this platform")
     from torch.profiler import ProfilerActivity, profile
 
     grad = torch.randn((4096,), dtype=torch.float16, device=flag_gems.device)

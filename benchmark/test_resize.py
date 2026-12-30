@@ -34,5 +34,9 @@ def test_resize_():
         op_name="resize_",
         torch_op=lambda x: torch.ops.aten.resize_(x, [x.numel()]),
         dtypes=consts.FLOAT_DTYPES,
+        is_inplace=True,
     )
+    # Flattening in place preserves storage and only updates tensor metadata.
+    # Unlike resize, neither implementation launches a device kernel here.
+    bench.kernel_check_exempt = True
     bench.run()
