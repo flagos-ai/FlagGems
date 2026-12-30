@@ -185,7 +185,6 @@
 - pixel_shuffle_backward
 - pixel_unshuffle_backward
 - poisson_backward
-- polar_backward
 - polygamma_backward
 - polygamma_backward_
 - pow_backward
@@ -254,7 +253,6 @@
 - stack_backward
 - std_backward
 - std_mean_backward
-- sub_backward
 - sum_backward
 - take_backward
 - tan_backward

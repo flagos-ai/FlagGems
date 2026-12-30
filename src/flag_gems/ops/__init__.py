@@ -1528,7 +1528,7 @@ from flag_gems.ops.pixel_shuffle import pixel_shuffle
 from flag_gems.ops.pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
 from flag_gems.ops.poisson import poisson
 from flag_gems.ops.poisson_nll_loss import poisson_nll_loss
-from flag_gems.ops.polar import polar
+from flag_gems.ops.polar import polar, polar_backward
 from flag_gems.ops.polygamma import polygamma, polygamma_, polygamma_out
 from flag_gems.ops.pow import (
     pow_scalar,
@@ -1894,7 +1894,7 @@ from flag_gems.ops.std_mean import (
     std_mean_names_dim,
 )
 from flag_gems.ops.stft import stft, stft_center
-from flag_gems.ops.sub import sub, sub_
+from flag_gems.ops.sub import sub, sub_, sub_backward
 from flag_gems.ops.subtract_ import subtract, subtract_
 from flag_gems.ops.sum import sum, sum_dim, sum_dim_out, sum_out
 from flag_gems.ops.sum_to_size import sum_to_size
@@ -3523,6 +3523,7 @@ __all__ = [
     "poisson",
     "poisson_nll_loss",
     "polar",
+    "polar_backward",
     "polygamma",
     "polygamma_",
     "polygamma_out",
@@ -3900,6 +3901,7 @@ __all__ = [
     "stft_center",
     "sub",
     "sub_",
+    "sub_backward",
     "subtract",
     "subtract_",
     "sum",
