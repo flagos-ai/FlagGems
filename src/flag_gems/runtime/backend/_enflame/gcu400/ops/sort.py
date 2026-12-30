@@ -657,8 +657,7 @@ def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     # produces the torch.sort(stable=True) reference order. Shapes/dtypes
     # outside its VDMEM envelope fall through to the generic radix below.
     if _sort_mradix.sort_mradix_supported(inp):
-        out, out_index32 = _sort_mradix.sort_mradix(inp, inp.shape, descending)
-        out_index = out_index32.to(torch.int64)
+        out, out_index = _sort_mradix.sort_mradix(inp, inp.shape, descending)
     else:
         # The per-pass cost of radix scales with num_bins (per-bin compare + cumsum)
         # and the total work scales with 2**k * num_bits/k, while the pass count

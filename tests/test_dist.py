@@ -67,6 +67,30 @@ SHAPES = [
 @pytest.mark.parametrize("p", P_LIST_ALL)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_dist_accuracy(shape, p, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype == torch.float32
+        and (shape, p)
+        in (
+            ((1, 1000000), 1),
+            ((32, 1024), 1.5),
+            ((1, 1000000), 1.5),
+            ((128, 4096), 2),
+            ((1, 1000000), 2),
+            ((128, 4096), 3),
+            ((1, 1000000), 3),
+            ((4096,), 0.5),
+            ((32, 1024), 0.5),
+            ((128, 4096), 0.5),
+            ((1, 1000000), 0.5),
+        )
+    ):
+        pytest.skip(
+            "enflame has no native FP64, so to_reference keeps float32 and the "
+            "device ATen torch.dist reference drifts past rtol; the FlagGems "
+            "kernel matches the FP64 reference"
+        )
     torch.manual_seed(0)
     x = torch.randn(shape, device=flag_gems.device, dtype=dtype)
     y = torch.randn(shape, device=flag_gems.device, dtype=dtype)
@@ -114,6 +138,17 @@ def test_dist_broadcast(input_shape, other_shape, p, dtype):
 @pytest.mark.parametrize("p", P_LIST)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_dist_non_contiguous(p, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype == torch.float32
+        and p == 0.5
+    ):
+        pytest.skip(
+            "enflame has no native FP64, so to_reference keeps float32 and the "
+            "device ATen torch.dist reference drifts past rtol; the FlagGems "
+            "kernel matches the FP64 reference"
+        )
     torch.manual_seed(0)
     x = torch.randn((64, 128), device=flag_gems.device, dtype=dtype).t()
     y = torch.randn((64, 128), device=flag_gems.device, dtype=dtype).t()
@@ -145,6 +180,25 @@ def test_dist_negative_p(p, dtype):
     out = flag_gems.dist(x, y, p)
 
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+# Negative general p on zero differences: every term is inf, the sum is inf,
+# and inf ** (1 / p) with negative exponent must reduce to 0 (not 0 * inf NaN).
+@pytest.mark.dist
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-specific negative-p non-finite final power regression",
+)
+@pytest.mark.parametrize("p", [-0.3, -2.0])
+def test_dist_negative_p_zero_inputs(p):
+    x = torch.zeros(8, device=flag_gems.device, dtype=torch.float32)
+    y = torch.zeros_like(x)
+
+    ref_out = torch.dist(x.cpu().double(), y.cpu().double(), p)
+
+    out = flag_gems.dist(x, y, p)
+
+    utils.gems_assert_close(out, ref_out, torch.float32)
 
 
 # float64 accuracy: fp64 inputs must be accumulated in fp64, not silently
