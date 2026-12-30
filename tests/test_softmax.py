@@ -38,6 +38,27 @@ else:
 random.seed(time.time() // 100)
 
 
+@pytest.mark.softmax
+@pytest.mark.softmax_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP64")
+@pytest.mark.parametrize(
+    "shape, dim", [((5, 7), -1), ((4, 128, 32), 1), ((3, 8193), 1)]
+)
+def test_hygon_softmax_fp64_forward_backward(shape, dim):
+    # A double output alone does not guarantee double reduction precision (#8744).
+    gen = torch.Generator().manual_seed(8744)
+    x = torch.randn(shape, dtype=torch.float64, generator=gen)
+    grad = torch.randn(shape, dtype=x.dtype, generator=gen)
+    expected = torch.softmax(x, dim)
+    expected_grad = torch.ops.aten._softmax_backward_data(grad, expected, dim, x.dtype)
+    actual = flag_gems.softmax(x.to(flag_gems.device), dim)
+    actual_grad = flag_gems.softmax_backward(
+        grad.to(actual.device), actual, dim, x.dtype
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=1e-12, atol=1e-12)
+
+
 # Regression test for issue #6109: `softmax_heur_tile_n_inner` used to return
 # next_power_of_2(N) for every N up to 32768, so rows of 16385..32768 widened to
 # a 32768-element tile.  The ONE_TILE_PER_CTA branch of `softmax_kernel_inner`
@@ -80,6 +101,43 @@ def test_softmax(shape, dtype, dim, neg_inf):
     res_out = flag_gems.softmax(inp, dim)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+_SOFTMAX_CASES = [(shape, dim) for shape in SHAPES for dim in DIM_LIST]
+_SOFTMAX_CASES += [((), 0), ((256,), 0), ((256,), -1), ((256, 256, 16), -1)]
+
+
+@pytest.mark.underscore_softmax
+@pytest.mark.parametrize("shape,dim", _SOFTMAX_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_underscore_softmax(shape, dim, dtype, neg_inf, caplog):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    op = flag_gems._softmax
+    ref = torch.nn.functional.softmax(utils.to_reference(inp, True), dim=dim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        out = op(inp, dim, False)
+    assert f"{utils.gems_log_prefix(op)} _SOFTMAX" in caplog.messages
+    assert out.dtype == dtype
+    utils.gems_assert_close(out, ref, dtype, equal_nan=True)
+
+
+@pytest.mark.underscore_softmax
+@pytest.mark.parametrize(
+    "dtype", [dt for dt in utils.FLOAT_DTYPES if dt != torch.float32]
+)
+@pytest.mark.parametrize("shape", [(32, 256), (0, 256), (256, 256, 16)])
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_underscore_softmax_half_to_float(dtype, shape, neg_inf):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    out = flag_gems._softmax(inp, -1, True)
+    assert out.dtype == torch.float32
+    ref = torch.nn.functional.softmax(utils.to_reference(inp, True), dim=-1)
+    utils.gems_assert_close(out, ref, torch.float32, equal_nan=True)
 
 
 @pytest.mark.softmax_out
@@ -338,8 +396,8 @@ def test_softmax_backward_kernel_attribution(dtype):
         if activity not in activities:
             pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
 
-    flag_gems.softmax_backward(grad, saved_out, 0, dtype)
-    flag_gems.runtime.torch_device_fn.synchronize()
+        flag_gems.softmax_backward(grad, saved_out, 0, dtype)
+        flag_gems.runtime.torch_device_fn.synchronize()
     with profile(activities=[activity]) as prof:
         flag_gems.softmax_backward(grad, saved_out, 0, dtype)
         flag_gems.runtime.torch_device_fn.synchronize()
@@ -390,3 +448,49 @@ def test_softmax_backward_out_and_strided_grad(dtype):
     )
     assert result.data_ptr() == out.data_ptr()
     utils.gems_assert_close(result, ref, dtype, reduce_dim=shape[1], equal_nan=True)
+
+
+@pytest.mark.softmax
+@pytest.mark.parametrize("rows,width", [(8192, 2049), (8192, 4097), (128, 2049)])
+def test_hopper_single_tail(rows, width):
+    if flag_gems.vendor_name != "nvidia" or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires Hopper")
+    from flag_gems.runtime.backend._nvidia.hopper.ops.softmax import (
+        try_softmax_single_tail,
+    )
+
+    x = torch.randn(rows, width, device=flag_gems.device)
+    if rows < 8192:
+        assert try_softmax_single_tail(x) is None
+    x[0].fill_(-torch.inf)
+    x[1, -1] = 1000.0
+    x[2, -1] = -torch.inf
+    x.requires_grad_()
+    grad = torch.randn_like(x)
+    ref_x = utils.to_reference(x, True)
+    ref_grad = utils.to_reference(grad, True)
+    ref = torch.softmax(ref_x, dim=-1)
+    actual = flag_gems.softmax(x, -1)
+    utils.gems_assert_close(actual, ref, x.dtype, equal_nan=True)
+    dx = (
+        flag_gems.softmax_backward(grad, actual, -1, x.dtype)
+        if rows < 8192
+        else torch.autograd.grad(actual, x, grad)[0]
+    )
+    expected = torch.autograd.grad(ref, ref_x, ref_grad)[0]
+    utils.gems_assert_close(dx, expected, x.dtype, equal_nan=True)
+
+
+@pytest.mark.softmax_backward
+@pytest.mark.softmax_backward_data
+def test_split_grid_limit():
+    if flag_gems.vendor_name != "nvidia":
+        pytest.skip("CUDA grid boundary")
+    # One more than 65535 apply blocks. Avoid a second full-size reference.
+    n = 2048 * 65536
+    out = torch.full((n,), 0.5, device=flag_gems.device, dtype=torch.float16)
+    grad = torch.ones_like(out)
+    grad[::2] = -1
+    result = flag_gems.softmax_backward(grad, out, 0, out.dtype)
+    for r, g, x in zip(result.split(2**22), grad.split(2**22), out.split(2**22)):
+        assert torch.equal(r, g * x)

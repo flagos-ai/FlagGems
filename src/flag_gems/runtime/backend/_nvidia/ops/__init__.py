@@ -18,6 +18,9 @@ from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .embedding_bag_backward import _embedding_bag_backward
 from .kthvalue import kthvalue
 from .layernorm import layer_norm, native_layer_norm
+from .masked_scatter import masked_scatter
+from .nonzero import nonzero, nonzero_numpy
+from .topk import topk
 
 __all__ = [
     "_embedding_bag_backward",
@@ -26,6 +29,10 @@ __all__ = [
     "cudnn_batch_norm_out",
     "kthvalue",
     "layer_norm",
+    "masked_scatter",
     "native_layer_norm",
+    "nonzero",
+    "nonzero_numpy",
     "sort_stable",
+    "topk",
 ]
