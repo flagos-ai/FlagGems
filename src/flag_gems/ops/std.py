@@ -497,8 +497,10 @@ def _std_backward_block(
                     bits = numerator.to(tl.uint32, bitcast=True)
                     signed_zero = (bits & 0x80000000).to(tl.float32, bitcast=True)
                     finite = (bits & 0x7F800000) != 0x7F800000
+                    std_bits = std_value.to(tl.uint32, bitcast=True)
+                    std_is_zero = (std_bits & 0x7FFFFFFF) == 0
                     std_part = tl.where(
-                        (std_value == float("inf")) & finite,
+                        (std_bits == 0x7F800000) & finite,
                         signed_zero,
                         float("nan"),
                     )
@@ -517,8 +519,35 @@ def _std_backward_block(
                     ).to(compute_dtype)
                     current = x_value.to(compute_dtype)
                     if ENFLAME_PAIR:
-                        # Positive finite saved std proves both inputs finite.
-                        valid_pair = (std_value > 0) & (std_value < float("inf"))
+                        # The compiler can lower a vector float comparison to
+                        # unsupported isnormal/signbit library calls. Compare
+                        # IEEE FP32 encodings instead: normalize signed zeros,
+                        # exclude nonfinite inputs, then reverse negative keys.
+                        # This retains subnormals and the ordered finite result.
+                        current_bits = current.to(tl.uint32, bitcast=True)
+                        other_bits = other.to(tl.uint32, bitcast=True)
+                        current_abs = current_bits & 0x7FFFFFFF
+                        other_abs = other_bits & 0x7FFFFFFF
+                        current_bits = tl.where(current_abs == 0, 0, current_bits)
+                        other_bits = tl.where(other_abs == 0, 0, other_bits)
+                        valid_pair = (
+                            (std_bits > 0)
+                            & (std_bits < 0x7F800000)
+                            & (current_abs < 0x7F800000)
+                            & (other_abs < 0x7F800000)
+                        )
+                        current_key = tl.where(
+                            (current_bits & 0x80000000) != 0,
+                            current_bits ^ 0xFFFFFFFF,
+                            current_bits | 0x80000000,
+                        )
+                        other_key = tl.where(
+                            (other_bits & 0x80000000) != 0,
+                            other_bits ^ 0xFFFFFFFF,
+                            other_bits | 0x80000000,
+                        )
+                        greater = current_key > other_key
+                        unequal = current_bits != other_bits
                     else:
                         valid_pair = (
                             (tl.abs(current) < float("inf"))
@@ -526,16 +555,19 @@ def _std_backward_block(
                             & (std_value > 0)
                             & (std_value < float("inf"))
                         )
+                        greater = current > other
+                        unequal = current != other
                     # Use the exact pair VJP for finite unequal inputs.
                     # Preserve the existing zero/nonfinite saved-state branch.
-                    direction = tl.where(current > other, 1.0, -1.0)
+                    direction = tl.where(greater, 1.0, -1.0)
                     pair_part = (
                         grad_std_value.to(compute_dtype) * direction * pair_scale
                     )
-                    std_part = tl.where(
-                        valid_pair & (current != other), pair_part, std_part
-                    )
-                std_part = tl.where(std_value == 0, 0.0, std_part)
+                    std_part = tl.where(valid_pair & unequal, pair_part, std_part)
+                if ENFLAME_PAIR:
+                    std_part = tl.where(std_is_zero, 0.0, std_part)
+                else:
+                    std_part = tl.where(std_value == 0, 0.0, std_part)
         result += std_part
     tl.store(out + offsets, result, mask=mask)
 
