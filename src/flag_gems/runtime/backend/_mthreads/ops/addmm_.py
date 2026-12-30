@@ -881,7 +881,7 @@ def _addmm_half(self, mat1, mat2, m, n, k, trans):
     if (
         trans
         and self.dtype == torch.bfloat16
-        and (m, n, k) 
+        and (m, n, k)
         in ((1, 1024, 4096), (1, 512, 3584), (2, 512, 3584), (3, 512, 3584))
         and not _overlaps_inputs(self, mat1, mat2)
     ):
