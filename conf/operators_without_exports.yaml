@@ -5,8 +5,6 @@
 - add_relu
 - addmm_activation
 - addmm_activation_out
-- addmm_out_vector_bias
-- addmm_vector_bias
 - amp_foreach_non_finite_check_and_unscale_
 - amp_update_scale_
 - arange_start_step
@@ -195,7 +193,6 @@
 - remainder_scalar_tensor
 - remainder_tensor
 - remainder_tensor_
-- reshape_from_tensor
 - resize_output
 - resize_output_
 - rms_norm_w8a16

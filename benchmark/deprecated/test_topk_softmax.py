@@ -88,7 +88,6 @@ class TopKSoftmaxBenchmark(base.Benchmark):
 @pytest.mark.skipif(vendor_name == "metax", reason="#2857: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="#2880: Not working")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="#2881: Not working")
-@pytest.mark.skipif(vendor_name == "hygon", reason="#2882: RuntimeError")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="#2883: TypeError")
 def test_topk_softmax(monkeypatch):
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
