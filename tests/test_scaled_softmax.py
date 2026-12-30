@@ -112,8 +112,8 @@ def test_scaled_softmax_forward_leading_neg_inf_tile(
 
     assert torch.isfinite(p).all()
     row_sums = p.float().sum(dim=-1)
-    torch.testing.assert_close(
-        row_sums, torch.ones_like(row_sums), atol=1e-2, rtol=1e-2
+    utils.gems_assert_close(
+        row_sums, torch.ones_like(row_sums), torch.float32, atol=1e-2
     )
     utils.gems_assert_close(p, p_ref, dtype)
 

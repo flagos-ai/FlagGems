@@ -118,14 +118,14 @@ def scaled_softmax_forward_multipass_kernel(
             inp = inp.to(tl.float32) * scale
 
             m_new = tl.maximum(row_max, tl.max(inp, 1))
-            # When the entire row is -inf, keep the state to avoid NaN from -inf - (-inf).
-            all_neg_inf = m_new == float("-inf")
-            shifted = tl.sum(tl.exp2((inp - m_new[:, None]) * LOG2E), 1)
-            row_sum = tl.where(
-                all_neg_inf,
-                row_sum,
-                row_sum * tl.exp2((row_max - m_new) * LOG2E) + shifted,
-            )
+            # Same m_safe guard as the generic kernel: while every tile so
+            # far is -inf, the exponent subtractions use 0.0 in place of
+            # -inf, so exp evaluates to 0 instead of NaN. row_max itself
+            # stays -inf, so a row that is -inf across all tiles still
+            # produces a NaN row in pass 2, matching torch.softmax.
+            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+            shifted = tl.sum(tl.exp2((inp - m_safe[:, None]) * LOG2E), 1)
+            row_sum = row_sum * tl.exp2((row_max - m_safe) * LOG2E) + shifted
             row_max = m_new
 
         inv_sum = 1.0 / row_sum
