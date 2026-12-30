@@ -232,12 +232,11 @@ def _weight_int4pack_mm_with_scales_and_zeros(
     BLOCK_K = 64
     # On ascend the dequantization keeps ~10 fp32 tiles live; the (32, 64, 64)
     # tile needs ~3x the 192 KiB unified buffer (BiShengIR: "ub overflow,
-    # requires 3168000..4747264 bits").  (32, 32, 32) fits for 16-bit inputs;
-    # for fp32 inputs (32, 32, 32) compiles but miscomputes, and (16, 32, 32)
-    # is exact there.
+    # requires 3168000..4747264 bits"), (32, 32, 32) still needs 1974272 bits
+    # for 16-bit inputs and miscomputes for fp32, and (16, 32, 32) is exact.
     if runtime_device.vendor_name == "ascend":
-        BLOCK_M = 16 if A.dtype == torch.float32 else 32
-        BLOCK_N = 32
+        BLOCK_M = 16
+        BLOCK_N = 16
         BLOCK_K = 32
     grid = lambda META: (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
 
