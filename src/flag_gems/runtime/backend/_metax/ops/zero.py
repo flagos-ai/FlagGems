@@ -32,7 +32,6 @@ import torch
 import triton
 import triton.language as tl
 
-import flag_gems
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -89,45 +88,20 @@ def _launch_zero(tensor: torch.Tensor) -> torch.Tensor:
 
 def zero_(x: torch.Tensor) -> torch.Tensor:
     logger.debug("GEMS_METAX ZERO_")
-    assert x.is_contiguous(), "Tensor must be contiguous"
+    if not x.is_contiguous():
+        from flag_gems.ops.zeros import zero_ as generic_zero_
+
+        return generic_zero_(x)
     return _launch_zero(x)
 
 
-def zero(*args, **kwargs):
+def zero(self):
     logger.debug("GEMS_METAX ZERO")
-    target = None
-    if len(args) >= 1 and isinstance(args[0], torch.Tensor):
-        target = args[0]
-    elif "self" in kwargs:
-        target = kwargs["self"]
-    elif "input" in kwargs:
-        target = kwargs["input"]
-    elif "out" in kwargs:
-        target = kwargs["out"]
-    else:
-        raise ValueError(
-            "zero expects a Tensor as the first argument "
-            "or in kwargs as 'self', 'input', or 'out'"
-        )
-    if target.device.type != flag_gems.device:
-        raise ValueError(f"Tensor must be on {flag_gems.device} device")
-    assert target.is_contiguous(), "Tensor must be contiguous"
-    return _launch_zero(target)
+    return zero_(torch.empty_like(self))
 
 
-def zero_out(*args, **kwargs):
+def zero_out(self, *, out):
+    from flag_gems.ops.zero import _prepare_zero_out
+
     logger.debug("GEMS_METAX ZERO_OUT")
-    out = None
-    if "out" in kwargs and isinstance(kwargs["out"], torch.Tensor):
-        out = kwargs["out"]
-    elif len(args) >= 1 and isinstance(args[0], torch.Tensor):
-        out = args[0]
-    else:
-        raise ValueError(
-            "zero_out expects an output Tensor as the first "
-            "positional argument or 'out' kwarg"
-        )
-    if out.device.type != flag_gems.device:
-        raise ValueError(f"Tensor must be on {flag_gems.device} device")
-    assert out.is_contiguous(), "Tensor must be contiguous"
-    return _launch_zero(out)
+    return zero_(_prepare_zero_out(self, out))

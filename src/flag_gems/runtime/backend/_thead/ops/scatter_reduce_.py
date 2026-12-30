@@ -339,7 +339,7 @@ def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
 
 
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_THEAD SCATTER_REDUCE_TWO_")
+    logger.debug("GEMS_THEAD SCATTER_REDUCE_")
     if _can_use_contiguous_reduction(inp, dim, index, src, reduce, inp):
         if reduce == "amin":
             return _encoded_min(inp, index, src, include_self, inp)

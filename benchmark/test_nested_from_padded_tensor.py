@@ -55,9 +55,12 @@ class NestedFromPaddedTensorBenchmark(base.Benchmark):
         for B, T, D in self.shapes:
             np.random.seed(42)
             lengths = np.random.randint(1, T + 1, size=B)
+            # int64 offsets: the jagged backward materialises the dense grad via
+            # ``_jagged_to_padded_dense_forward``, which requires int64 offsets
+            # (int32 only works for the forward). Same lengths/shapes as before.
             offsets = torch.tensor(
                 [0] + np.cumsum(lengths).tolist(),
-                dtype=torch.int32,
+                dtype=torch.int64,
                 device=self.device,
             )
             padded = torch.randn(B, T, D, dtype=cur_dtype, device=self.device)
@@ -71,5 +74,19 @@ def test_nested_from_padded_tensor():
         torch_op=_native_op,
         gems_op=_gems_op,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.nested_from_padded_tensor_backward
+@pytest.mark.parametrize("dtype", consts.FLOAT_DTYPES)
+def test_nested_from_padded_tensor_backward(dtype):
+    """Time the autograd backward of the un-padding operator per dtype."""
+    bench = NestedFromPaddedTensorBenchmark(
+        op_name="nested_from_padded_tensor",
+        torch_op=_native_op,
+        gems_op=_gems_op,
+        dtypes=[dtype],
+        is_backward=True,
     )
     bench.run()

@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 BLOCK = 1024
 SLOTS = 16
@@ -87,6 +91,7 @@ def _fused_table(tbl, value, DTYPE: tl.constexpr, BLOCK: tl.constexpr):
 
 
 def foreach_addcmul_scalar_(self, tensor1, tensor2, value=1):
+    logger.debug("GEMS_METAX FOREACH_ADDCMUL_SCALAR_")
     n_slots = len(self)
     if n_slots == 0:
         return None
