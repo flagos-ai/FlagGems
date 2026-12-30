@@ -1,9 +1,8 @@
 from typing import Generator
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import base, consts, utils
 
