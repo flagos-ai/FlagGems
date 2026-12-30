@@ -14,6 +14,7 @@
 
 import math
 import random
+import sys
 import time
 
 import pytest
@@ -35,6 +36,27 @@ random.seed(time.time() // 100)
 
 
 @pytest.mark.index_select
+@pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
+def test_evas_index_select_long_row_grid(monkeypatch):
+    x = torch.arange(7 * 32).reshape(7, 32)
+    idx = torch.arange(65537) % 7
+    backend = sys.modules[flag_gems.index_select.__module__]
+    original = backend.launch_contiguous_index_select
+    used_fast_path = False
+
+    def track_path(*args, **kwargs):
+        nonlocal used_fast_path
+        result = original(*args, **kwargs)
+        used_fast_path = result is True
+        return result
+
+    monkeypatch.setattr(backend, "launch_contiguous_index_select", track_path)
+    actual = flag_gems.index_select(x.to(flag_gems.device), 0, idx.to(flag_gems.device))
+    utils.gems_assert_equal(actual, x.index_select(0, idx))
+    assert used_fast_path
+
+
+@pytest.mark.index_select
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dim", DIM_LIST)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -42,9 +64,7 @@ def test_index_select(shape, dim, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     index_size = inp.size(dim)
 
-    index = torch.randint(
-        0, index_size, [math.floor(index_size * 0.8)], device=flag_gems.device
-    )
+    index = utils.random_indices(index_size, [math.floor(index_size * 0.8)])
 
     ref_inp = utils.to_reference(inp)
     ref_index = utils.to_reference(index)
@@ -62,7 +82,7 @@ def test_index_select_non_contiguous_index(shape, dim, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     # Every other element of a longer random index: a valid stride-2 view that
     # still refers to the full index values.
-    index = torch.randint(0, shape[dim], [shape[dim] * 2], device=flag_gems.device)[::2]
+    index = utils.random_indices(shape[dim], [shape[dim] * 2])[::2]
     assert index.stride(0) == 2
 
     ref_inp = utils.to_reference(inp)
@@ -129,8 +149,10 @@ def test_index_select_ascend_trace_rows(width, dtype):
     # Non-zero storage offset, duplicate rows, a tail tile and a negative dim.
     ids[1] = ids[-1]
     for index in (ids[1:], ids[1::2], ids[3]):
-        expected = torch.index_select(x, -3, index)
-        assert torch.equal(flag_gems.index_select(x, -3, index), expected)
+        expected = torch.index_select(
+            utils.to_reference(x), -3, utils.to_reference(index)
+        )
+        utils.gems_assert_equal(flag_gems.index_select(x, -3, index), expected)
 
 
 @pytest.mark.index_select
@@ -145,7 +167,10 @@ def test_index_select_ascend_trace_vector(dtype, length):
     )
     ids = torch.randint(length, (1031,), device=x.device)
     ids[:4] = torch.arange(4, device=x.device)
-    assert torch.equal(flag_gems.index_select(x, 1, ids), torch.index_select(x, 1, ids))
+    utils.gems_assert_equal(
+        flag_gems.index_select(x, 1, ids),
+        torch.index_select(utils.to_reference(x), 1, utils.to_reference(ids)),
+    )
 
 
 @pytest.mark.index_select
@@ -153,7 +178,10 @@ def test_index_select_ascend_trace_vector(dtype, length):
 def test_index_select_ascend_trace_short():
     x = torch.arange(4 * 33, dtype=torch.int32, device=flag_gems.device).reshape(4, 33)
     ids = torch.tensor([3, 2, 0, 0], device=x.device)
-    assert torch.equal(flag_gems.index_select(x, 0, ids), torch.index_select(x, 0, ids))
+    utils.gems_assert_equal(
+        flag_gems.index_select(x, 0, ids),
+        torch.index_select(utils.to_reference(x), 0, utils.to_reference(ids)),
+    )
 
 
 @pytest.mark.index_select
@@ -164,6 +192,7 @@ def test_index_select_ascend_trace_grid_stride():
     v = torch.arange(257, device=x.device, dtype=torch.int32)
     ids = torch.randint(257, (32771,), device=x.device)
     for src in (x, v):
-        assert torch.equal(
-            flag_gems.index_select(src, 0, ids), torch.index_select(src, 0, ids)
+        utils.gems_assert_equal(
+            flag_gems.index_select(src, 0, ids),
+            torch.index_select(utils.to_reference(src), 0, utils.to_reference(ids)),
         )

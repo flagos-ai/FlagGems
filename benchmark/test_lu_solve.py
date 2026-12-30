@@ -17,7 +17,16 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
+
+# LU solve is LAPACK-backed in ATen: float16/bfloat16 are not supported.  The
+# float64 half is gated on the backend capability because devices without
+# float64 (Kunlunxin P800 maps the dtype back to float32) cannot measure it.
+LU_SOLVE_DTYPES = [torch.float32]
+if flag_gems.runtime.device.support_fp64:
+    LU_SOLVE_DTYPES.append(torch.float64)
 
 # (n, nrhs) pairs: n is the order of the LU-factored matrix and nrhs the number
 # of right-hand side columns.
@@ -37,6 +46,21 @@ class LuSolveBenchmark(base.Benchmark):
 
     def get_input_iter(self, cur_dtype):
         for n, nrhs in self.shapes:
+            if base.vendor_name == "kunlunxin":
+                # The XPU build hangs on a native matmul whose transposed
+                # operand aliases its source, on the device lu_factor at
+                # n = 512, and on host->device copies of the column-major
+                # (non-contiguous) LU that CPU lu_factor returns.  Build on
+                # the host and move contiguous tensors; this is outside the
+                # timed region.
+                M = torch.randn(n, n, dtype=cur_dtype)
+                A = M @ M.transpose(-2, -1) + torch.eye(n, dtype=cur_dtype) * n
+                LU, pivots = torch.linalg.lu_factor(A)
+                LU = LU.contiguous().to(self.device)
+                pivots = pivots.contiguous().to(self.device)
+                B = torch.randn(n, nrhs, dtype=cur_dtype, device=self.device)
+                yield (B, LU, pivots)
+                continue
             # A = M @ M^T + n * I keeps the factorization well conditioned.
             M = torch.randn(n, n, dtype=cur_dtype, device=self.device)
             A = M @ M.transpose(-2, -1) + torch.eye(
@@ -58,8 +82,7 @@ def test_lu_solve():
     bench = LuSolveBenchmark(
         op_name="lu_solve",
         torch_op=torch.ops.aten.lu_solve,
-        # LU solve is LAPACK-backed in ATen: float16/bfloat16 are not supported.
-        dtypes=[torch.float32, torch.float64],
+        dtypes=LU_SOLVE_DTYPES,
     )
     bench.run()
 
@@ -69,7 +92,6 @@ def test_lu_solve_out():
     bench = LuSolveOutBenchmark(
         op_name="lu_solve_out",
         torch_op=torch.ops.aten.lu_solve.out,
-        # LU solve is LAPACK-backed in ATen: float16/bfloat16 are not supported.
-        dtypes=[torch.float32, torch.float64],
+        dtypes=LU_SOLVE_DTYPES,
     )
     bench.run()

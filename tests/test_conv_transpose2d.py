@@ -237,6 +237,14 @@ def _assert_conv_transpose2d_matches(
     dtype,
 ):
     _skip_if_unsupported_test_device(dtype)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and output_padding not in (0, (0, 0))
+    ):
+        pytest.skip(
+            "enflame device aten conv_transpose2d reference aborts on non-zero output_padding"
+        )
     if flag_gems.vendor_name == "hygon":
         monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
 
@@ -250,6 +258,11 @@ def _assert_conv_transpose2d_matches(
     if use_bias:
         bias = torch.randn((out_channels,), dtype=dtype, device=flag_gems.device)
         ref_bias = utils.to_reference(bias, True)
+
+    if flag_gems.vendor_name == "kunlunxin" and dilation not in (1, (1, 1)):
+        ref_inp = ref_inp.cpu().double()
+        ref_weight = ref_weight.cpu().double()
+        ref_bias = None if ref_bias is None else ref_bias.cpu().double()
 
     torch.backends.cudnn.allow_tf32 = False
     ref_out = torch.nn.functional.conv_transpose2d(
@@ -470,6 +483,10 @@ def test_conv_transpose2d_noncontiguous_tensors_match_pytorch(
     monkeypatch, noncontiguous
 ):
     _skip_if_unsupported_test_device(torch.float32)
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten conv_transpose2d reference aborts on non-zero output_padding"
+        )
     if flag_gems.vendor_name == "hygon":
         monkeypatch.setenv("TRITON_HIP_USE_NEW_STREAM_PIPELINE", "0")
 

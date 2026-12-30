@@ -56,6 +56,11 @@ _MAX_GEMV_K = 256
 # GCU400 single-dimension grid limit; exceeding it causes OutOfResources at launch.
 _MAX_GRID_X = 65535
 
+# GCU400 has 24 SIPs; grids above one wave run two programs per SIP, where a
+# BM*BN*BK tile volume above 2^22 silently corrupts multi-iteration K loops.
+_NUM_SIPS = 24
+_MAX_MULTIWAVE_TILE_VOLUME = 1 << 22
+
 
 @libentry()
 @triton.jit
@@ -420,6 +425,19 @@ def _tile_config(m, n, k):
     # Balance the per-wave A/B working set: 2-row groups for small grids, 6 for moderate squares.
     grid_m = triton.cdiv(m, block_m)
     grid_n = triton.cdiv(n, block_n)
+    if (
+        grid_m * grid_n > _NUM_SIPS
+        and triton.cdiv(k, block_k) > 1
+        and block_m * block_n * block_k > _MAX_MULTIWAVE_TILE_VOLUME
+    ):
+        while block_m * block_n * block_k > _MAX_MULTIWAVE_TILE_VOLUME and block_k > 64:
+            block_k //= 2
+        while block_m * block_n * block_k > _MAX_MULTIWAVE_TILE_VOLUME and block_n > 32:
+            block_n //= 2
+        while block_m * block_n * block_k > _MAX_MULTIWAVE_TILE_VOLUME and block_m > 16:
+            block_m //= 2
+        grid_m = triton.cdiv(m, block_m)
+        grid_n = triton.cdiv(n, block_n)
     if grid_m <= 8:
         group_m = 2
     elif grid_m <= 16 and grid_n <= 32:
