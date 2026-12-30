@@ -20,8 +20,8 @@ import torch
 import flag_gems
 
 from . import base
-from .conftest import Config, emit_record_logger, update_result
-from .consts import BenchmarkMetrics, BenchmarkResult
+from .conftest import Config, emit_record_logger
+from .consts import BenchmarkMetrics
 
 # The skip_native marker below is the only deviation from the shared path; a
 # vendor whose native baseline is available keeps the original code path.
@@ -225,23 +225,8 @@ class WeightInt4PackMmBenchmark(base.Benchmark):
                 metrics.append(metric)
                 gc.collect()
 
-            if Config.skip_native:
-                # When the marker skips the native baseline, delegate the
-                # record emission to the framework helper: it stores the result
-                # as a dict (a JSON string here would break the report parser)
-                # and attaches the native-baseline skip reason.
-                self._emit_result(dtype, metrics)
-            else:
-                result = BenchmarkResult(
-                    level=Config.bench_level.value,
-                    op_name=self.op_name,
-                    dtype=str(dtype),
-                    mode=Config.mode.value,
-                    result=metrics,
-                )
-                print(result)
-                update_result(self.op_name, result.to_json())
-                emit_record_logger(result.to_json())
+            # Keep structured records for the runner and JSON text for the logger.
+            self._emit_result(dtype, metrics)
 
 
 @pytest.mark.skip_native(

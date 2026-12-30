@@ -914,6 +914,15 @@ def parse_perf_data(op, result_file):
     seen_reasons = set()
 
     for item in records:
+        # Older custom benchmarks stored a JSON string per dtype. A bad
+        # performance record must not discard the completed accuracy run.
+        if isinstance(item, str):
+            try:
+                item = json.loads(item)
+            except json.JSONDecodeError:
+                return {"status": "Error", "reason": f"Invalid detail in {result_file}"}
+        if not isinstance(item, dict) or "dtype" not in item:
+            return {"status": "Error", "reason": f"Missing dtype in {result_file}"}
         dtype = consts.DTYPE_MAP.get(item["dtype"], item["dtype"])
         # An operator may have several sub-tests emitting entries for the same
         # dtype (e.g. histogram.bin_ct and histogram.bins_tensor), so merge
