@@ -603,9 +603,7 @@ def test_slice_copy_out_mismatched_size(dtype):
 @pytest.mark.slice_copy_out
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 def test_slice_copy_out_non_contiguous(dtype):
-    # The kernels store at flat offsets, which is only valid for a contiguous
-    # out. A transposed / strided / permuted out must still be filled correctly
-    # and must not touch storage outside the view.
+    # Direct stores and staged copies must both preserve storage outside out.
     if flag_gems.vendor_name == "enflame" and dtype in (
         torch.complex32,
         torch.complex128,
@@ -752,6 +750,40 @@ def test_slice_copy_out_lazy_destination(dtype):
     res = flag_gems.slice_copy_out(inp, 0, 1, 35, 2, out=out)
     assert res is out
     utils.gems_assert_equal(out, ref)
+
+
+@pytest.mark.slice_copy_out
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA allocator stats")
+@pytest.mark.parametrize("spacing", [1, 2])
+def test_slice_copy_out_strided_reuse(spacing):
+    # Vary storage offsets independently without changing sizes or strides.
+    # Repeated layouts must still read and write the current tensors.
+    key = "allocated_bytes.all.allocated"
+    for src_off, dst_off in [(0, 0), (1, 0), (0, 1), (1, 1), (5, 5)]:
+        base = torch.randn((259, 144), device=flag_gems.device)
+        inp = base[:, src_off : src_off + 131].T
+        buf = base.new_full((259, 40 * spacing), -1)
+        columns = slice(dst_off, dst_off + 33 * spacing, spacing)
+        out = buf[:, columns].T
+        expected = buf.clone()
+        expected[:, columns] = inp[3:69:2].T
+        flag_gems.slice_copy_out(inp, 0, 3, 69, 2, out=out)
+        out.fill_(-1)
+        before = torch.cuda.memory_stats(inp.device)[key]
+        result = flag_gems.slice_copy_out(inp, 0, 3, 69, 2, out=out)
+        allocated = torch.cuda.memory_stats(inp.device)[key] - before
+        assert result is out
+        assert allocated == 0
+        utils.gems_assert_equal(buf, utils.to_reference(expected))
+
+
+@pytest.mark.slice_copy
+def test_slice_copy_strided_bounds():
+    inp = torch.arange(40, device=flag_gems.device).reshape(8, 5).T
+    for start, end, step in [(1, 4, 2), (-3, None, 2), (2, 3, 2**63 - 1)]:
+        ref = _aten_slice_copy(utils.to_reference(inp), -1, start, end, step)
+        result = flag_gems.slice_copy(inp, -1, start, end, step)
+        utils.gems_assert_equal(result, ref)
 
 
 @pytest.mark.slice_copy_out
