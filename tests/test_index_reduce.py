@@ -404,6 +404,28 @@ def test_index_reduce_backward(shape, dim, dtype, index_dtype, reduce, include_s
     utils.gems_assert_close(res_dsrc.to(dtype), ref_grads[1], dtype)
 
 
+@pytest.mark.index_reduce_backward
+def test_index_reduce_prod_source_only_grad():
+    # The first product rounds in fp16. The other two have one and two zeros.
+    dtype = torch.float16
+    device = flag_gems.device
+    inp = torch.tensor([0.515625, 2.0, 4.0], dtype=dtype, device=device)
+    index = torch.tensor([0, 1, 1, 2, 2], device=device)
+    source = torch.tensor(
+        [0.984375, 0.0, 3.0, 0.0, 0.0], dtype=dtype, device=device, requires_grad=True
+    )
+    grad = torch.tensor([0.5078125, 1.0, 1.0], dtype=dtype, device=device)
+
+    out = flag_gems.index_reduce(inp, 0, index, source, "prod")
+    (grad_source,) = torch.autograd.grad(out, source, grad)
+
+    # Each derivative excludes its own factor, even when that factor is zero.
+    expected = torch.tensor(
+        [0.515625 * 0.5078125, 6.0, 0.0, 0.0, 0.0], dtype=dtype, device=device
+    )
+    utils.gems_assert_close(grad_source, utils.to_reference(expected), dtype)
+
+
 @pytest.mark.index_reduce
 @pytest.mark.skipif(
     flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin validation regression"
