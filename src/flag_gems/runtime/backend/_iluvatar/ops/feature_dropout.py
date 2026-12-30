@@ -181,26 +181,24 @@ def _row_tile(S):
     return max(1, min(64, 1024 // block_s)), block_s
 
 
-def run(input, p, train=True):
-    logger.debug("GEMS_ILUVATAR FEATURE_DROPOUT")
-    """Host side of the timed path.
+def _launch_dropout(x, out, p, train):
+    """Run the dropout kernels from contiguous ``x`` into ``out``.
 
-    Kept deliberately lean: with 4 KB-8 MB tensors the fixed per-call cost is
-    what dominates ((64,64) is ~4.2 us for 32 KB), so this does one shape and
-    one size read, uses integer arithmetic for the grids instead of helper
-    calls, and touches the tensor interface as few times as possible.
+    ``out`` may alias ``x``: every program reads and writes one offset span and
+    the spans are disjoint, so an in-place launch (``out is x``) is safe and
+    lets ``feature_dropout_`` skip the extra full-tensor copy an out-of-place
+    pass would otherwise need.
     """
-    x = input if input.is_contiguous() else input.contiguous()
-    out = torch.empty_like(x)
     numel = x.numel()
     if numel == 0:
         return out
 
     pf = float(p)
     if (not bool(train)) or pf <= 0.0:
-        _feature_dropout_copy_kernel[((numel + _COPY_BLOCK - 1) // _COPY_BLOCK,)](
-            x, out, numel, BLOCK=_COPY_BLOCK
-        )
+        if out is not x:
+            _feature_dropout_copy_kernel[((numel + _COPY_BLOCK - 1) // _COPY_BLOCK,)](
+                x, out, numel, BLOCK=_COPY_BLOCK
+            )
         return out
     if pf >= 1.0:
         _feature_dropout_zero_kernel[((numel + _COPY_BLOCK - 1) // _COPY_BLOCK,)](
@@ -252,5 +250,42 @@ def run(input, p, train=True):
     return out
 
 
-# The Gems entry point is ``run``; keep the op name importable too.
-feature_dropout = run
+def feature_dropout(input, p, train=True):
+    """Out-of-place feature dropout: return a fresh tensor, leaving ``input`` as is.
+
+    Kept deliberately lean: with 4 KB-8 MB tensors the fixed per-call cost is
+    what dominates ((64,64) is ~4.2 us for 32 KB), so this does one shape and
+    one size read, uses integer arithmetic for the grids instead of helper
+    calls, and touches the tensor interface as few times as possible.
+    """
+    logger.debug("GEMS_ILUVATAR FEATURE_DROPOUT")
+    x = input if input.is_contiguous() else input.contiguous()
+    out = torch.empty_like(x)
+    return _launch_dropout(x, out, p, train)
+
+
+def feature_dropout_(input, p, train=True):
+    """In-place feature dropout: write the result back into ``input``.
+
+    Contiguous input is dropped out directly in its own buffer (``out is x``),
+    so no second full-tensor pass is needed.  Non-contiguous input cannot be
+    written at its own strides, so it falls back to one owned contiguous buffer
+    and a single copy back -- one temporary instead of a fresh output plus a
+    separate copy.
+    """
+    logger.debug("GEMS_ILUVATAR FEATURE_DROPOUT_")
+    pf = float(p)
+    if (not bool(train)) or pf <= 0.0:
+        return input
+    if pf >= 1.0:
+        input.zero_()
+        return input
+
+    if input.is_contiguous():
+        _launch_dropout(input, input, p, train)
+        return input
+
+    x = input.contiguous()
+    _launch_dropout(x, x, p, train)
+    input.copy_(x)
+    return input
