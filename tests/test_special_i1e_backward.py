@@ -86,6 +86,20 @@ def test_special_i1e_backward_strides(dtype):
 
 @pytest.mark.special_i1e_backward
 @needs_generic
+def test_special_i1e_backward_export():
+    x = torch.tensor([-1.25, 0.0, 0.25, 2.0], device=flag_gems.device)
+    grad = torch.tensor([0.5, -2.0, 1.0, 3.0], device=x.device)
+    ref = utils.to_reference(x.detach()).requires_grad_()
+    (expected,) = torch.autograd.grad(torch.special.i1e(ref), ref, grad.to(ref))
+    actual = flag_gems.special_i1e_backward(grad, x)
+    utils.gems_assert_close(actual, expected, x.dtype)
+
+    with pytest.raises(ValueError, match="same shape"):
+        flag_gems.special_i1e_backward(grad, x[:1])
+
+
+@pytest.mark.special_i1e_backward
+@needs_generic
 def test_special_i1e_backward_edges():
     x = torch.tensor(
         [

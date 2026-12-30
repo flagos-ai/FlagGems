@@ -37,6 +37,7 @@ _MAX_GRID = 65535
 # Limit per-lane register pressure to 16 elements with four warps.
 _BLOCK = 2048
 _NUM_WARPS = 4
+_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
 @triton.jit
@@ -225,12 +226,7 @@ def _run_special_i1e_kernel(x: torch.Tensor, out: torch.Tensor):
 def _run_special_i1e_kernel_impl(x: torch.Tensor, out: torch.Tensor):
     if x.device.type != flag_gems.device or out.device.type != flag_gems.device:
         raise ValueError(f"Tensors must be {flag_gems.device} tensors")
-    assert x.dtype in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
-        torch.float64,
-    ), "Unsupported dtype"
+    assert x.dtype in _SUPPORTED_DTYPES, "Unsupported dtype"
     assert out.dtype == x.dtype, "Output dtype must match input dtype"
 
     n_elements = out.numel()
@@ -448,6 +444,25 @@ class _SpecialI1EBackward(torch.autograd.Function):
         return dg, dx
 
 
+def special_i1e_backward(grad_output: torch.Tensor, x: torch.Tensor):
+    """Compute the input gradient of special_i1e, including double backward."""
+    logger.debug("GEMS SPECIAL_I1E_BACKWARD")
+    if x.device.type != flag_gems.device or grad_output.device != x.device:
+        raise ValueError(f"Both tensors must be on the same {flag_gems.device} device")
+    if grad_output.shape != x.shape:
+        raise ValueError("grad_output and x must have the same shape")
+    if grad_output.dtype != x.dtype or x.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            "grad_output and x must have the same supported floating dtype"
+        )
+
+    grad_output = grad_output.resolve_neg()
+    x = x.resolve_neg()
+    if torch.is_grad_enabled() and (grad_output.requires_grad or x.requires_grad):
+        return _SpecialI1EBackward.apply(grad_output, x)
+    return _special_i1e_backward(grad_output, x)
+
+
 class _SpecialI1EFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -457,10 +472,7 @@ class _SpecialI1EFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (x,) = ctx.saved_tensors
-        grad = grad.resolve_neg()
-        if torch.is_grad_enabled():
-            return _SpecialI1EBackward.apply(grad, x)
-        return _special_i1e_backward(grad, x)
+        return special_i1e_backward(grad, x)
 
 
 def _special_i1e_forward(x):
