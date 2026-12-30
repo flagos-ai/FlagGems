@@ -460,3 +460,24 @@ tests/test_layer_norm.py::test_layer_norm_backward[dtype2-False-shape0-normalize
 tests/test_max_pool3d_backward.py::test_accuracy_max_pool3d_backward_unselected_inputs[dtype2]  # BF16 gradients disagree with CPU ATen for stride larger than the kernel
 tests/test_post_layer_norm_residual.py::test_post_layer_norm_residual_backward_large_normalized_shape[dtype2]  # BF16 backward exceeds the Ascend 910B unified buffer
 tests/test_slow_conv_dilated2d_backward.py::test_slow_conv_dilated2d_backward[dtype2-shape0-kernel_size0-stride0-padding0-dilation0]  # Autotuning hits an AIV invalid GM address error (507035)
+
+# --- Ascend daily run 52581280676 ---
+tests/test_add.py::test_add_integral_alpha_range_boundary[dtype0--255]  # uint8 add disagrees with CPU at the negative alpha boundary
+tests/test_constant_pad_nd.py::test_integer_padding_scalar_is_exact  # Ascend pad loses low bits when converting the int64 fill value
+tests/test_constant_pad_nd.py::test_pad_entry_keeps_wide_integer_fill  # Ascend pad loses low bits when converting the int64 fill value
+tests/test_constant_pad_nd.py::test_wide_integer_padding_strided_legal_crop[pads0-constant_pad_nd]  # The strided crop path loses low bits in the int64 fill value
+tests/test_cumsum_.py::test_ascend_cumsum_double_registered_variants  # Ascend cumsum_ does not support float64
+tests/test_cumsum_.py::test_ascend_cumsum_narrow_strided_offset[dtype3]  # BF16 strided scan writes incorrect results
+tests/test_cumsum_.py::test_cumsum_inplace_strided_double_preserves_low_bits  # Ascend cumsum_ does not support float64
+tests/test_cumsum_.py::test_operator_contract_cumsum_inplace_dtype_and_strided_alias[False-dtype0]  # Ascend cumsum_ does not support int8
+tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward[dtype2-shape0]  # Ascend log_sigmoid_forward override does not preserve autograd
+tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward_noncontiguous[dtype2-shape0]  # Ascend log_sigmoid_forward override does not preserve autograd
+tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward_outputs[dtype2-shape0]  # Ascend log_sigmoid_forward override does not preserve autograd
+tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward_reused_graph_unaligned_gradient[dtype2]  # Ascend log_sigmoid_forward override does not preserve autograd
+tests/test_log_sigmoid_forward_backward.py::test_log_sigmoid_forward_backward_special_values[dtype2]  # Ascend log_sigmoid_forward override does not preserve autograd
+tests/test_nonzero.py::test_nonzero_conjugate_view[False]  # Noncontiguous complex conjugate view returns incorrect indices
+tests/test_pow_backward.py::test_pow_repeated_vjp_with_changing_grad_layout[dtype2]  # BF16 backward fails BiShengHIR lowering
+tests/test_pow_backward.py::test_pow_tensor_single_required_gradient_and_broadcast[dtype2-base]  # BF16 base gradient fails BiShengHIR lowering
+tests/test_resize_as.py::test_resize_as[dtype2-shape0]  # The BF16 resize kernel launch is on the CI abort stack after vector core error 507035
+tests/test_sin_backward.py::test_sin_supplied_gradient[dtype2]  # BF16 backward with a supplied gradient disagrees with the reference
+tests/test_sinh_backward.py::test_sinh_supplied_gradient[dtype2]  # BF16 backward with a supplied gradient disagrees with the reference

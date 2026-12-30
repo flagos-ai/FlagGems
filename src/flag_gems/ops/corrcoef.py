@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.device_info import pipeline_stages
+
 logger = logging.getLogger(__name__)
 
 
@@ -208,7 +210,7 @@ def corrcoef(input: torch.Tensor) -> torch.Tensor:
         BLOCK_M=BLOCK_M,
         # 4 pipeline stages overlap the column-reduction loads with the dot
         # product; critical for the wide-column (fp16) shapes.
-        num_stages=4,
+        num_stages=pipeline_stages(4, 2 * BLOCK_N * BLOCK_M * x.element_size()),
     )
 
     out = torch.empty(n_rows, n_rows, device=device, dtype=out_dtype)
