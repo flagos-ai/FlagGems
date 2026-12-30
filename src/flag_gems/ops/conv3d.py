@@ -18,7 +18,6 @@ import math
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems import runtime
 from flag_gems.ops.conv2d import conv2d_output_size
 from flag_gems.utils import libentry
@@ -139,9 +138,9 @@ def conv3d_forward_kernel(
         # 64-bit: with channel padding the row pitch can make
         # input_n_stride * in_n_point_value exceed INT32_MAX (e.g. N=522240,
         # padded pitch 6272 -> 3.27e9), wrapping the address. See Issue #6588.
-        ni_do_ho_wo_offset = pid.to(
-            tl.int64
-        ) * BLOCK_NI_DO_HO_WO + tl.arange(0, BLOCK_NI_DO_HO_WO)
+        ni_do_ho_wo_offset = pid.to(tl.int64) * BLOCK_NI_DO_HO_WO + tl.arange(
+            0, BLOCK_NI_DO_HO_WO
+        )
         ni_do_ho_offset = ni_do_ho_wo_offset // out_width
         ni_do_offset = ni_do_ho_offset // out_height
         in_n_point_value = ni_do_offset // out_depth
