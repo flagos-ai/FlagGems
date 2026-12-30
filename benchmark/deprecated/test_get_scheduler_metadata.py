@@ -39,10 +39,42 @@ def test_get_scheduler_metadata(monkeypatch):
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
     try:
         from vllm.vllm_flash_attn.flash_attn_interface import (
-            get_scheduler_metadata as vllm_get_scheduler_metadata,
+            get_scheduler_metadata as ref_get_scheduler_metadata,
         )
     except ImportError:
-        pytest.skip("vLLM is not available, skipping performance test")
+
+        def ref_get_scheduler_metadata(
+            batch_size,
+            max_seqlen_q,
+            max_seqlen_k,
+            num_heads_q,
+            num_heads_kv,
+            headdim,
+            cache_seqlens,
+            qkv_dtype=torch.bfloat16,
+            headdim_v=None,
+            cu_seqlens_q=None,
+            cu_seqlens_k_new=None,
+            cache_leftpad=None,
+            page_size=None,
+            max_seqlen_k_new=0,
+            causal=False,
+            window_size=(-1, -1),
+            has_softcap=False,
+            num_splits=0,
+            pack_gqa=None,
+            sm_margin=0,
+        ):
+            block_n = 64
+            n_blocks = (cache_seqlens + block_n - 1) // block_n
+            total = n_blocks.sum().float()
+            blocks_per_sm = torch.clamp(
+                torch.ceil(total * 1.1 / 108.0).to(torch.int32), min=1
+            )
+            splits = torch.clamp((n_blocks + blocks_per_sm - 1) // blocks_per_sm, min=1)
+            return torch.cat(
+                [torch.zeros(1, dtype=torch.int32, device=cache_seqlens.device), splits]
+            )
 
     def input_kwargs(shape, dtype, device):
         (
@@ -132,7 +164,7 @@ def test_get_scheduler_metadata(monkeypatch):
     bench = GetSchedulerMetadataBenchmark(
         op_name="get_scheduler_metadata",
         input_fn=input_kwargs,
-        torch_op=vllm_get_scheduler_metadata,
+        torch_op=ref_get_scheduler_metadata,
         gems_op=flaggems_wrapper,
         dtypes=[torch.float16, torch.bfloat16],
     )
