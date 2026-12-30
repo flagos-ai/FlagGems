@@ -118,13 +118,13 @@ def test_sparse_csr_prod_empty_input(dim):
 
     assert res_out._nnz() == ref_out._nnz() == 0
     if (
-        flag_gems.vendor_name in ("enflame", "kunlunxin")
+        flag_gems.vendor_name in ("enflame", "kunlunxin", "ascend")
         and ref_out.values().dim() == 0
     ):
         pytest.skip(
             f"{flag_gems.vendor_name}: the fully reduced empty descriptor "
             "(crow = [0, 0]) carries an uninitialized 0-d value buffer in ATen "
-            "itself -- the CPU reference was observed holding 5.67e-22 -- so "
+            "itself -- CPU and Ascend references can hold arbitrary values -- so "
             "this case compares two uninitialized buffers and cannot be "
             "deterministic. The descriptor shape and the zero stored-element "
             "count are still asserted above."

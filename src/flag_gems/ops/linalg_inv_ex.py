@@ -199,12 +199,11 @@ def _batch_levels(batch_shape, batch_strides):
 
 # Gauss-Jordan keeps the augmented (n, 2n) matrix in one unified buffer, so
 # n = 128 needs ~710 KiB against the 192 KiB limit on Ascend (BiShengIR:
-# "ub overflow, requires 5820416 bits").  For larger orders invert column by
-# column through the batched LU solver, which works on n-wide tiles.
+# "ub overflow, requires 5820416 bits") and n = 64 still needs ~264 KiB
+# ("requires 2107392 bits").  For these orders invert column by column through
+# the batched LU solver, which works on n-wide tiles.
 _IS_ASCEND = runtime_device.vendor_name == "ascend"
-# The kernel pads n to the next power of two, so n > 64 allocates a 128-wide
-# (128, 256) augmented tile.
-_INV_SOLVE_MIN_N = 65
+_INV_SOLVE_MIN_N = 64
 
 
 def _inv_ex_via_solve(A, out, info, n, nn, B, *, check_errors=False):
@@ -252,7 +251,7 @@ def _linalg_inv_ex_forward(A, *, check_errors=False):
     if B == 0:
         return LinalgInvExResult(out, info)
 
-    if _IS_ASCEND and _block(n) > 64:
+    if _IS_ASCEND and _block(n) >= _INV_SOLVE_MIN_N:
         return _inv_ex_via_solve(A, out, info, n, nn, B, check_errors=check_errors)
 
     if A.is_contiguous():

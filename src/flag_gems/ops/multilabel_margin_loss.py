@@ -153,6 +153,7 @@ def _row_loss_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK_J: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     """Partial (or final) ``sum_{j in A} sum_{d in NT} relu(1 - x[t[j]] + x[d])``.
 
@@ -191,8 +192,12 @@ def _row_loss_kernel(
             id0 = _safe_class_index(raw0, C)
             in_range0 = (raw0 >= 0) & (raw0 < C)
             xj = tl.load(x_ptr + bx + id0 * scs)
-            # Hinge in the input element type, exactly as the native CUDA kernel.
-            marg = (1.0 - xj) + xd
+            # Hinge in the input element type, exactly as the native CUDA kernel;
+            # Ascend's native kernel evaluates it in fp32.
+            if ASCEND:
+                marg = (1.0 - xj.to(tl.float32)) + xd.to(tl.float32)
+            else:
+                marg = (1.0 - xj) + xd
             # The non-target set excludes the raw id, so an out-of-range id
             # leaves the whole tile inactive exactly as it does below.
             keep = cm & in_range0 & (offs != raw0) & (marg > 0.0)
@@ -226,7 +231,13 @@ def _row_loss_kernel(
                     # Hinge in the input element type, exactly as the native CUDA
                     # kernel: rounding the margin back to the element type before
                     # the accumulation reproduces its saturating fp16 rows.
-                    marg = (1.0 - xj)[:, None] + xd[None, :]
+                    # Ascend's native kernel evaluates the margin in fp32.
+                    if ASCEND:
+                        marg = (1.0 - xj.to(tl.float32))[:, None] + xd.to(tl.float32)[
+                            None, :
+                        ]
+                    else:
+                        marg = (1.0 - xj)[:, None] + xd[None, :]
                     keep = jm[:, None] & nt[None, :]
                     if ACC64:
                         tot += tl.sum(
@@ -475,6 +486,7 @@ def _row_losses(self, target, dest):
                         BLOCK_T=_BLOCK_T,
                         BLOCK_C=_BLOCK_C,
                         BLOCK_J=_BLOCK_J,
+                        ASCEND=_IS_ASCEND,
                     )
                 return
             _row_loss_kernel[(rows, 1)](
@@ -494,6 +506,7 @@ def _row_losses(self, target, dest):
                 BLOCK_T=_BLOCK_T,
                 BLOCK_C=_BLOCK_C,
                 BLOCK_J=_BLOCK_J,
+                ASCEND=_IS_ASCEND,
             )
             return
         part = torch.empty((rows, n_ct), dtype=acc_dtype, device=self.device)
@@ -521,6 +534,7 @@ def _row_losses(self, target, dest):
                     BLOCK_T=_BLOCK_T,
                     BLOCK_C=_BLOCK_C,
                     BLOCK_J=_BLOCK_J,
+                    ASCEND=_IS_ASCEND,
                 )
                 _finish_kernel[(r1 - r0,)](
                     part[r0:r1],
@@ -548,6 +562,7 @@ def _row_losses(self, target, dest):
             BLOCK_T=_BLOCK_T,
             BLOCK_C=_BLOCK_C,
             BLOCK_J=_BLOCK_J,
+            ASCEND=_IS_ASCEND,
         )
         _finish_kernel[(rows,)](
             part,
@@ -598,6 +613,7 @@ def _launch_forward(self, target, reduction, dest):
                         BLOCK_T=_BLOCK_T,
                         BLOCK_C=triton.next_power_of_2(n_classes),
                         BLOCK_J=_BLOCK_J,
+                        ASCEND=_IS_ASCEND,
                     )
                 return
             _row_loss_kernel[(rows, 1)](
@@ -617,6 +633,7 @@ def _launch_forward(self, target, reduction, dest):
                 BLOCK_T=_BLOCK_T,
                 BLOCK_C=triton.next_power_of_2(n_classes),
                 BLOCK_J=_BLOCK_J,
+                ASCEND=_IS_ASCEND,
             )
         return
     if reduction == 0 and not (self.dim() <= 1):

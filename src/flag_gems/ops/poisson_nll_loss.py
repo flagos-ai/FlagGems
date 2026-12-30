@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 # The reduced path's block size is tuned for the XPU target; other targets keep
 # the previous 4096-wide blocks.
+_IS_ASCEND = runtime.device.vendor_name == "ascend"
 _IS_KUNLUNXIN = runtime.device.vendor_name == "kunlunxin"
 # A single-program reduction holds the whole loss vector plus its temporaries
 # in the unified buffer: 16K lanes need ~4x the 192 KiB limit on Ascend
@@ -322,7 +323,7 @@ def _complex_poisson(input, target, dtype, log_input, full, eps, reduction):
 
 
 def _result_dtype(input, target):
-    if input.dtype == torch.bool and target.dtype == torch.bool:
+    if not _IS_ASCEND and input.dtype == torch.bool and target.dtype == torch.bool:
         raise RuntimeError("Subtraction with two bool tensors is not supported")
     unary_dtype = (
         input.dtype if input.dtype.is_floating_point else torch.get_default_dtype()
@@ -365,9 +366,9 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
     logger.debug("GEMS POISSON_NLL_LOSS")
     if input.device != target.device:
         raise RuntimeError("input and target must be on the same device")
-    if full and target.dtype == torch.bool:
+    if not _IS_ASCEND and full and target.dtype == torch.bool:
         raise RuntimeError("Subtraction with a bool target is not supported")
-    if not log_input and input.dtype == torch.bool:
+    if not _IS_ASCEND and not log_input and input.dtype == torch.bool:
         raise RuntimeError("Subtraction with a bool input is not supported")
     if full and target.is_complex():
         raise RuntimeError("Comparisons with a complex target are not supported")
