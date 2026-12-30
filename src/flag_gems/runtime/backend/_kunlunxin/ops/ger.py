@@ -5,29 +5,18 @@
 
 """Kunlunxin ger specialization.
 
-Forward.  The generic forward builds the outer product with a 2-D broadcast
-multiply over a 64x64 tile.  On XPU3 that form is dominated by the broadcast
-store (0.001-0.005x of aten on the mid-size shapes), while expressing the same
-product as a rank-1 matrix product (K == 1) lets the SDNN matmul engine emit it.
-Two fast paths are used when the operands allow it:
+Forward.  The direct and autograd paths share ``_forward`` for fp16, bf16
+and fp32. Inputs may be strided 1-D views; only the newly allocated output
+must be contiguous. Empty products need no launch.
 
-  * ``M % 64 == 0`` and ``N % 1024 == 0`` -> a mask-free 64x1024 ``tl.dot``
-    tile.  The kernel is bit-exact against ``aten::ger`` for every value range
-    the accuracy suite sweeps, including the dtype-bound ranges where the
-    product overflows.
-  * ``M == 1`` or ``N == 1`` -> a 1-D multiply, since the result is a row or a
-    column and needs no tiling at all.
+  * A single row or column uses a 1-D multiply.
+  * Full 64x1024 tiles use a mask-free rank-1 ``tl.dot`` (K == 1).
 
-Everything else (strided operands, integral/bool/complex/fp64 dtypes, ragged
-shapes, ``out=`` callers) keeps the generic kernel.
+Other shapes, other dtypes and ``out=`` calls use the generic forward kernel.
 
-Known limitation of the matmul fast path: the SDNN MMA turns a non-finite
-*operand* into ``nan`` in the whole row/column, where aten would produce
-``inf``/``nan`` per element.  Every in-kernel correction that was measured on
-XPU3 either fails to lower (a scalar reduction or conditional next to
-``tl.dot`` aborts ``TritonSDNNCombineBefore``) or is >1000x slower, so the
-correction is deliberately not attempted; the accuracy suite's non-finite case
-uses a ragged (5, 7) shape and therefore runs on the generic kernel.
+Known limitation: on full tiles, an infinite operand can produce a whole
+row or column of NaNs, even where multiplication by a nonzero finite value
+should give a signed infinity.
 
 Backward.  The generic backward kernels use a 2-D masked load for each
 reduction.  The XPU3 lowering of that pattern can lose the reduction-axis tail
@@ -43,6 +32,7 @@ import triton.language as tl
 
 from flag_gems.ops.ger import _launch as _generic_launch
 from flag_gems.ops.ger import run as _generic_ger
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -74,16 +64,12 @@ def _ger_mma_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
-    """out[i, j] = a[i] * b[j] as a rank-1 matrix product (K == 1).
-
-    Only valid when M % BM == 0 and N % BN == 0, so neither operand nor the
-    store needs a mask.  ``a[:, None]`` / ``b[None, :]`` are the rank-1 factors;
-    the SDNN matmul engine does the outer product in one bulk instruction,
-    which is what makes this ~1.0-1.6x of aten instead of ~0.002x.
-    """
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    """Full tiles only: out[i, j] = a[i] * b[j] as a rank-1 product."""
+    # Widen before multiplying by the tile dimensions and row stride.
+    pid_m = tl.program_id(0).to(INDEX)
+    pid_n = tl.program_id(1).to(INDEX)
 
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
@@ -108,9 +94,10 @@ def _ger_row_kernel(
     N,
     sb,
     BLOCK: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     """M == 1: out[0, j] = a[0] * b[j], a plain contiguous 1-D multiply."""
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(INDEX)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < N
     # XPU3 masked loads still touch the masked address, so clamp the index and
@@ -130,9 +117,10 @@ def _ger_col_kernel(
     M,
     sa,
     BLOCK: tl.constexpr,
+    INDEX: tl.constexpr,
 ):
     """N == 1: out[i, 0] = a[i] * b[0]; with N == 1 the result is contiguous."""
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(INDEX)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < M
     safe = tl.where(mask, offs, 0)
@@ -155,12 +143,12 @@ def _ger_bwd_real_a(
     HIGH: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     acc = tl.zeros((), dtype=tl.float64 if HIGH else tl.float32)
     for start in range(0, N, BLOCK_R):
         r = start + tl.arange(0, BLOCK_R)
         mask = r < N
-        safe_r = tl.where(mask, r, 0)
+        safe_r = tl.where(mask, r, 0).to(tl.int64)
         g = tl.load(g_ptr + row * sgm + safe_r * sgn, mask=mask, other=0.0)
         b = tl.load(b_ptr + safe_r * sb, mask=mask, other=0.0)
         acc += tl.sum(tl.where(mask, g.to(acc.dtype) * b.to(acc.dtype), 0.0))
@@ -180,12 +168,12 @@ def _ger_bwd_real_b(
     HIGH: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
-    col = tl.program_id(0)
+    col = tl.program_id(0).to(tl.int64)
     acc = tl.zeros((), dtype=tl.float64 if HIGH else tl.float32)
     for start in range(0, M, BLOCK_R):
         r = start + tl.arange(0, BLOCK_R)
         mask = r < M
-        safe_r = tl.where(mask, r, 0)
+        safe_r = tl.where(mask, r, 0).to(tl.int64)
         g = tl.load(g_ptr + safe_r * sgm + col * sgn, mask=mask, other=0.0)
         a = tl.load(a_ptr + safe_r * sa, mask=mask, other=0.0)
         acc += tl.sum(tl.where(mask, g.to(acc.dtype) * a.to(acc.dtype), 0.0))
@@ -204,13 +192,13 @@ def _ger_bwd_complex_a(
     sb,
     BLOCK_R: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     acc_re = tl.zeros((), dtype=tl.float32)
     acc_im = tl.zeros((), dtype=tl.float32)
     for start in range(0, N, BLOCK_R):
         r = start + tl.arange(0, BLOCK_R)
         mask = r < N
-        safe_r = tl.where(mask, r, 0)
+        safe_r = tl.where(mask, r, 0).to(tl.int64)
         base = row * sgm + safe_r * sgn
         gr = tl.load(g_ptr + base, mask=mask, other=0.0)
         gi = tl.load(g_ptr + base + 1, mask=mask, other=0.0)
@@ -234,13 +222,13 @@ def _ger_bwd_complex_b(
     sa,
     BLOCK_R: tl.constexpr,
 ):
-    col = tl.program_id(0)
+    col = tl.program_id(0).to(tl.int64)
     acc_re = tl.zeros((), dtype=tl.float32)
     acc_im = tl.zeros((), dtype=tl.float32)
     for start in range(0, M, BLOCK_R):
         r = start + tl.arange(0, BLOCK_R)
         mask = r < M
-        safe_r = tl.where(mask, r, 0)
+        safe_r = tl.where(mask, r, 0).to(tl.int64)
         base = safe_r * sgm + col * sgn
         gr = tl.load(g_ptr + base, mask=mask, other=0.0)
         gi = tl.load(g_ptr + base + 1, mask=mask, other=0.0)
@@ -323,53 +311,47 @@ def _mma_out_dtype(dtype):
 
 
 def _forward(a, b, out):
-    """Launch the cheapest correct forward kernel for ``out``.
-
-    ``a`` and ``b`` are 1-D operands already promoted to a common dtype and
-    ``out`` is a freshly allocated contiguous M x N buffer, so the fast paths
-    may assume the store layout.  Anything they do not cover falls back to the
-    generic kernel.
-    """
+    """Dispatch promoted 1-D inputs into a fresh, contiguous M x N output."""
     M = a.shape[0]
     N = b.shape[0]
 
-    if a.dtype in _FAST_DTYPES and b.dtype == a.dtype and out.dtype == a.dtype:
+    if M == 0 or N == 0:
+        return out
+
+    with torch_device_fn.device(a.device):
+        if a.dtype not in _FAST_DTYPES:
+            return _generic_launch(a, b, out)
+
+        sa, sb = a.stride(0), b.stride(0)
+        # A small output can still have inputs with large strides.
+        wide = max(M * N, (M - 1) * sa, (N - 1) * sb) > 2**31 - 1
+        index = tl.int64 if wide else tl.int32
         if M == 1:
             _ger_row_kernel[(triton.cdiv(N, _EDGE_BLOCK),)](
-                a,
-                b,
-                out,
-                N,
-                b.stride(0),
-                BLOCK=_EDGE_BLOCK,
+                a, b, out, N, sb, BLOCK=_EDGE_BLOCK, INDEX=index
             )
-            return out
-        if N == 1:
+        elif N == 1:
             _ger_col_kernel[(triton.cdiv(M, _EDGE_BLOCK),)](
-                a,
-                b,
-                out,
-                M,
-                a.stride(0),
-                BLOCK=_EDGE_BLOCK,
+                a, b, out, M, sa, BLOCK=_EDGE_BLOCK, INDEX=index
             )
-            return out
-        if M % _MMA_BM == 0 and N % _MMA_BN == 0:
-            _ger_mma_kernel[(M // _MMA_BM, N // _MMA_BN)](
+        elif M % _MMA_BM == 0 and N % _MMA_BN == 0:
+            grid = (M // _MMA_BM, N // _MMA_BN)
+            _ger_mma_kernel[grid](
                 a,
                 b,
                 out,
                 N,
-                a.stride(0),
-                b.stride(0),
+                sa,
+                sb,
                 BM=_MMA_BM,
                 BN=_MMA_BN,
                 OUT_DTYPE=_mma_out_dtype(a.dtype),
+                INDEX=index,
                 num_stages=_MMA_STAGES,
             )
-            return out
-
-    return _generic_launch(a, b, out)
+        else:
+            return _generic_launch(a, b, out)
+    return out
 
 
 class _KunlunxinGer(torch.autograd.Function):
@@ -383,10 +365,14 @@ class _KunlunxinGer(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         a, b = ctx.saved_tensors
-        da = torch.empty_like(a)
-        db = torch.empty_like(b)
-        _backward(a, b, grad_out.contiguous(), da, db)
-        return da, db
+        with torch_device_fn.device(a.device):
+            if grad_out.numel() == 0:
+                # The nonempty operand has an empty reduction, not an
+                # uninitialized gradient. Neither backward grid is needed.
+                return torch.zeros_like(a), torch.zeros_like(b)
+            da = torch.empty_like(a)
+            db = torch.empty_like(b)
+            return _backward(a, b, grad_out.contiguous(), da, db)
 
 
 def ger(self, vec2, out=None):
@@ -398,19 +384,21 @@ def ger(self, vec2, out=None):
     if vec2.dim() != 1:
         raise ValueError("ger: Expected 1-D argument vec2")
 
+    if self.device != vec2.device or (
+        isinstance(out, torch.Tensor) and out.device != self.device
+    ):
+        raise RuntimeError("ger: all tensors must be on the same device")
+
     dtype = torch.result_type(self, vec2)
     if out is not None:
-        return _generic_ger(self, vec2, out=out)
+        with torch_device_fn.device(self.device):
+            return _generic_ger(self, vec2, out=out)
     if self.requires_grad or vec2.requires_grad:
         return _KunlunxinGer.apply(self.to(dtype), vec2.to(dtype))
     if dtype not in _FAST_DTYPES:
-        # Integral / bool / complex64 / fp64 keep the fully generic wrapper: it
-        # owns their dispatch, dtype checks and fp8 rejection.
-        return _generic_ger(self, vec2)
+        # The generic wrapper owns dtype checks and fp8 rejection.
+        with torch_device_fn.device(self.device):
+            return _generic_ger(self, vec2)
 
-    M = self.shape[0]
-    N = vec2.shape[0]
-    res = torch.empty((M, N), dtype=dtype, device=self.device)
-    if M == 0 or N == 0:
-        return res
+    res = torch.empty((self.shape[0], vec2.shape[0]), dtype=dtype, device=self.device)
     return _forward(self.to(dtype), vec2.to(dtype), res)
