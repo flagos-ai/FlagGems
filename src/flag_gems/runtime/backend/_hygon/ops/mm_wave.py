@@ -21,9 +21,15 @@ import triton
 import triton.language as tl
 
 try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
 except ImportError:
+    tle_api = None
     tle = None
+
+_SUPPORTS_WAVE_TLE = hasattr(tle_api, "is_tle_supported") and tle_api.is_tle_supported(
+    ("gpu.alloc", "gpu.local_ptr")
+)
 
 
 @lru_cache(None)
@@ -224,7 +230,7 @@ def launch_wave(a, b, c):
     # Smaller grids instead partition the reduction over four waves.
     waves = 1 if m * n >= 256 * 1024 else 4
     if (
-        tle is None
+        not _SUPPORTS_WAVE_TLE
         or not b.is_contiguous()
         or n % 64
         or k % (128 * waves)
