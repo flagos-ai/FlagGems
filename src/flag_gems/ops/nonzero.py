@@ -18,10 +18,14 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.copy import _copy_to_bool_kernel
+from flag_gems.ops.cumsum import cumsum
 from flag_gems.ops.logical_or import logical_or_func
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -68,9 +72,80 @@ def _nonzero_kernel(rank):
     return module.kernel
 
 
+@triton.jit
+def _nonzero_count(
+    X, Counts, N, STRIDE: tl.constexpr, WIDE: tl.constexpr, B: tl.constexpr
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * B + tl.arange(0, B)
+    present = tl.load(X + pos * STRIDE, pos < N, 0) != 0
+    tl.store(Counts + pid, tl.sum(present.to(tl.int32), 0))
+
+
+@triton.jit
+def _nonzero_write(
+    X,
+    Counts,
+    Out,
+    N,
+    NNZ,
+    SHAPE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    WIDE: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+    pos = pid * B + tl.arange(0, B)
+    present = tl.load(X + pos * STRIDE, pos < N, 0) != 0
+    base = tl.load(Counts + pid - 1, pid > 0, 0)
+    rank = base + tl.cumsum(present.to(tl.int32), 0) - 1
+    if WIDE or len(SHAPE) > 1:
+        rank = rank.to(tl.int64)
+    remaining = pos
+    for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
+        coordinate = remaining % SHAPE[dim]
+        remaining //= SHAPE[dim]
+        tl.store(Out + ext.column_offset(NNZ, dim) + rank, coordinate, present)
+
+
+def _nonzero_dense(inp, n, rank):
+    stride = inp.stride(0) if rank == 1 else 1
+    wide = max(n, n * stride) >= 2**31
+    # A single program counts a small input. Larger inputs use 1024 per tile.
+    block = triton.next_power_of_2(n) if n <= 4096 else 1024
+    tiles = triton.cdiv(n, block)
+    counts = torch.empty(tiles, dtype=torch.int32, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        _nonzero_count[(tiles,)](inp, counts, n, stride, wide, block, num_warps=4)
+        if tiles > 1:
+            counts = cumsum(counts, 0, dtype=torch.int64 if wide else torch.int32)
+        nnz = counts[-1].item()
+        # Match ATen's column-major strides and exact output allocation.
+        out = torch.empty_strided(
+            (nnz, rank), (1, nnz), dtype=torch.int64, device=inp.device
+        )
+        if rank and nnz:
+            _nonzero_write[(tiles,)](
+                inp,
+                counts,
+                out,
+                n,
+                nnz,
+                tuple(inp.shape),
+                stride,
+                wide,
+                block,
+                num_warps=4,
+            )
+    return out
+
+
 def nonzero(inp, *, as_tuple=False):
     logger.debug("GEMS NONZERO")
-    from flag_gems.ops.cumsum import cumsum
 
     # NumPy/as_tuple treats a scalar as a one-element vector.
     if as_tuple and inp.ndim == 0:
@@ -80,6 +155,24 @@ def nonzero(inp, *, as_tuple=False):
         out = torch.empty_strided(
             (0, rank), (1, 0), dtype=torch.int64, device=inp.device
         )
+    elif (
+        runtime.device.vendor_name == "nvidia"
+        and (rank <= 1 or inp.is_contiguous())
+        and inp.dtype
+        in (
+            torch.bool,
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        )
+    ):
+        out = _nonzero_dense(inp, n, rank)
     else:
         predicate = torch.empty(inp.shape, dtype=torch.bool, device=inp.device)
         # Negation and conjugation cannot change the zero predicate. Clear
