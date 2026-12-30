@@ -31,8 +31,12 @@ pytestmark = [
     pytest.mark.prod,
     pytest.mark.prod_dim,
     pytest.mark.skipif(
-        not utils.complex_is_supported,
-        reason="backend does not advertise complex tensor storage support",
+        not utils.complex_is_supported or flag_gems.vendor_name == "enflame",
+        reason=(
+            "backend does not advertise complex tensor storage support; "
+            "enflame GCU Triton frontend cannot lower complex dtypes and native "
+            "aten complex reductions abort on device"
+        ),
     ),
 ]
 
@@ -428,6 +432,11 @@ def test_complex_reduction_multiple_partial_stages(name, size, monkeypatch):
     ],
 )
 def test_complex_reduction_nonfinite_device_contract(name, values):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU native aten complex64 reduction is unsupported "
+            "(topsatenSum returns TOPSATEN_STATUS_NOT_SUPPORT and aborts)"
+        )
     # Prefer same-device ATen parity, without FlagGems registration.
     x = torch.tensor(values, dtype=torch.complex64, device=flag_gems.device)
     try:

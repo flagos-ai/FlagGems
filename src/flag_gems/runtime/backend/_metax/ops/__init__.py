@@ -69,7 +69,7 @@ from .foreach_clamp_min_scalar import foreach_clamp_min_scalar
 from .foreach_clamp_min_scalar_ import foreach_clamp_min_scalar_
 from .foreach_clamp_min_scalar_list import foreach_clamp_min_scalar_list
 from .foreach_clamp_min_scalar_list_ import foreach_clamp_min_scalar_list_
-from .foreach_copy_ import foreach_copy_
+from .foreach_copy_ import _foreach_copy_, foreach_copy_
 from .foreach_cos import foreach_cos
 from .foreach_cos_ import foreach_cos_
 from .foreach_cosh import foreach_cosh
@@ -235,6 +235,7 @@ from .mvlgamma_ import mvlgamma_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nanquantile import nanquantile
 from .nansum import nansum, nansum_out
+from .native_layer_norm import native_layer_norm
 from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
@@ -244,6 +245,7 @@ from .ones import ones
 from .ones_like import ones_like
 from .ormqr import ormqr
 from .outer import outer
+from .pad_sequence import pad_sequence
 from .polar import polar
 from .prod import prod, prod_dim
 from .renorm import renorm, renorm_
@@ -315,6 +317,7 @@ __all__ = [
     "_convolution_double_backward",
     "_embedding_bag",
     "_embedding_bag_forward_only",
+    "_foreach_copy_",
     "_nested_view_from_buffer_copy",
     "_scaled_dot_product_attention_math_for_mps",
     "_thnn_fused_lstm_cell_backward_impl",
@@ -557,6 +560,7 @@ __all__ = [
     "nanquantile",
     "nansum",
     "nansum_out",
+    "native_layer_norm",
     "new_ones",
     "nonzero",
     "nonzero_numpy",
@@ -566,6 +570,7 @@ __all__ = [
     "ones_like",
     "ormqr",
     "outer",
+    "pad_sequence",
     "polar",
     "prod",
     "prod_dim",

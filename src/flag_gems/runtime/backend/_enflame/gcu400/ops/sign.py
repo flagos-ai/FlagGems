@@ -111,8 +111,8 @@ def sign_i64_word_kernel(
 # 0.71 ms copy ceiling, while the same body on fp16 hits the ceiling.  bf16
 # +/-1/0 are fully described by the raw 16-bit word, so assemble the result
 # from bits instead of running float ALU:
-#   sign bit            -> word & 0x8000   (keeps -0.0 -> -0.0 like torch)
-#   magnitude != 0      -> ((word & 0x7FFF) >> 1 + 0x3FFF) >> 14
+#   sign bit            -> word & 0x8000   (kept only when nonzero; -0.0 -> +0.0)
+#   magnitude nonzero    -> 0 < (word & 0x7FFF) <= 0x7F80 (NaN yields 0)
 #   +1.0 word           -> 0x3F80
 # Measured 0.99 ms on the same shape (1.35x).  Two GCU400 backend details
 # force the shape of this kernel: an int16 -> bf16 bitcast feeding tl.store
@@ -145,9 +145,14 @@ def sign_bf16_bits_kernel(
         # complement value and let the bitwise op keep the sign lane.
         sign_part = word & (-32768)
         magnitude = word & 0x7FFF
-        nonzero = ((magnitude >> 1) + 0x3FFF) >> 14
+        nonzero = (magnitude != 0) & (magnitude <= 0x7F80)
+        nz = nonzero.to(tl.int16)
 
-        tl.store(out_ptr + offsets, sign_part | (nonzero * _BF16_ONE_BITS), mask=mask)
+        tl.store(
+            out_ptr + offsets,
+            (sign_part & (-nz)) | (nz * _BF16_ONE_BITS),
+            mask=mask,
+        )
 
 
 def _choose_block(n_total, itemsize):

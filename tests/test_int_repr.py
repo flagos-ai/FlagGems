@@ -203,6 +203,9 @@ def int_repr_snapshot(tensor):
     and after the candidate runs; both sides must live on the reference
     device for gems_assert_equal's TO_CPU handling.
     """
+    if flag_gems.vendor_name == "enflame" and not tensor.is_contiguous():
+        # torch_gcu's QuantizedPrivateUse1 int_repr fallback segfaults on non-contiguous quantized views.
+        tensor = tensor.contiguous()
     codes = torch.ops.aten.int_repr(tensor)
     return codes.cpu() if TO_CPU else codes
 
@@ -622,7 +625,12 @@ def test_int_repr_out_writes_into_shifted_buffer(qdtype):
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
     # The pad bytes stay untouched.
     utils.gems_assert_equal(flat[:2], ref_flat[:2], equal_nan=True)
-    utils.gems_assert_equal(torch.ops.aten.int_repr(inp), before, equal_nan=True)
+    after = (
+        int_repr_snapshot(inp)
+        if flag_gems.vendor_name == "enflame"
+        else torch.ops.aten.int_repr(inp)
+    )
+    utils.gems_assert_equal(after, before, equal_nan=True)
 
 
 @pytest.mark.int_repr

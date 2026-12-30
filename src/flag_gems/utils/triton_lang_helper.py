@@ -258,7 +258,9 @@ def _fallback_lgamma(x):
     angle2 = angle * angle
     sin_taylor = angle * (1.0 - angle2 / 6.0 + angle2 * angle2 / 120.0)
     sin_pi_x = tl.where(tl.abs(angle) < 0.01, sin_taylor, tl.sin(angle))
-    reflected = tl.log(pi) - tl.log(tl.abs(sin_pi_x)) - result
+    # Constant folding tl.log(pi) on XPU can produce log2(pi). Use ln(pi)
+    # directly, keeping the reflection formula in the natural log domain.
+    reflected = 1.1447298858494002 - tl.log(tl.abs(sin_pi_x)) - result
     result = tl.where(reflect, reflected, result)
 
     # The reflection formula's finite-precision sin(pi*x) is not exactly zero

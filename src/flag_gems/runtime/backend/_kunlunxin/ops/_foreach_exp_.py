@@ -36,7 +36,12 @@ import torch
 import triton
 import triton.language as tl
 
-from ..utils.foreach import check_tensor_list, has_internal_overlap
+from ..utils.foreach import (
+    check_tensor_list,
+    has_internal_overlap,
+    is_flat_addressable,
+    tl_dtype,
+)
 from ._foreach_unary import apply_unary
 
 logger = logging.getLogger(__name__)
@@ -50,6 +55,36 @@ _FUSED_MAX = 16
 _BLOCK_WIDE = 8192
 _BLOCK_NARROW = 4096
 _WARPS = 8
+
+# Large homogeneous lists use the unmasked 2D-grid kernel shared by the sibling
+# overrides (_foreach_tan_, _foreach_erf, _foreach_expm1): axis 0 selects the
+# tensor and axis 1 a chunk inside it, so the accesses lower to block-DMA
+# instead of the masked/branching path.  Below this size the branch-chain fused
+# launch wins because the call is launch-bound.
+_META_MIN_ELEMS = 1 << 18
+_META_BLOCK = 131_072
+_META_WARPS = 32
+
+
+@triton.jit
+def _exp_meta_kernel(
+    meta_ptr,
+    NT: tl.constexpr,
+    DT: tl.constexpr,
+    n,
+    BLOCK: tl.constexpr,
+):
+    t = tl.program_id(0)
+    chunk = tl.program_id(1)
+    ptr = tl.load(meta_ptr + t).to(tl.pointer_type(DT))
+    idx = chunk * BLOCK + tl.arange(0, BLOCK)
+    if (chunk + 1) * BLOCK <= n:
+        x = tl.load(ptr + idx)
+        tl.store(ptr + idx, tl.exp(x.to(tl.float32)).to(DT))
+    else:
+        mask = idx < n
+        x = tl.load(ptr + idx, mask=mask, other=0.0)
+        tl.store(ptr + idx, tl.exp(x.to(tl.float32)).to(DT), mask=mask)
 
 
 @triton.jit
@@ -167,6 +202,26 @@ def _is_fusable(tensors):
     return True
 
 
+def _launch_meta(tensors):
+    """One unmasked 2D-grid launch over an equal-size contiguous float list."""
+    n = tensors[0].numel()
+    meta = torch.tensor([t.data_ptr() for t in tensors], dtype=torch.int64).to(
+        tensors[0].device, non_blocking=True
+    )
+    grid = (len(tensors), triton.cdiv(n, _META_BLOCK))
+    _exp_meta_kernel[grid](
+        meta,
+        len(tensors),
+        tl_dtype(tensors[0].dtype),
+        n,
+        BLOCK=_META_BLOCK,
+        num_warps=_META_WARPS,
+        unroll_num=16,
+        buffer_size_limit=8192,
+        isCloseMemoryAsync=False,
+    )
+
+
 def _launch_fused(tensors):
     n = len(tensors)
     last = tensors[-1]
@@ -199,9 +254,25 @@ def _launch_fused(tensors):
 
 def _foreach_exp_(self):
     """In-place ``aten::_foreach_exp_`` over a TensorList."""
-    logger.debug("GEMS _FOREACH_EXP_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_EXP_")
     tensors = check_tensor_list(self)
     if _is_fusable(tensors):
-        _launch_fused(tensors)
-        return None
-    return apply_unary("exp", tensors, inplace=True)
+        if tensors[0].numel() >= _META_MIN_ELEMS:
+            _launch_meta(tensors)
+        else:
+            _launch_fused(tensors)
+        # The kernels write through raw pointers, so the dispatcher does not
+        # bump the version counters for the in-place schema.  Match ATen: one
+        # bump per list member (a shared counter for views) so saved tensors
+        # are invalidated.
+        torch.autograd.graph.increment_version(tensors)
+    else:
+        # The shared executor stages non-flat-addressable views through a
+        # contiguous copy and writes them back with ``copy_``, which already
+        # bumps their version.  Bump only the members it wrote through a raw
+        # pointer, so each list entry gets exactly one bump as in ATen.
+        direct = [t for t in tensors if is_flat_addressable(t)]
+        apply_unary("exp", tensors, inplace=True)
+        if direct:
+            torch.autograd.graph.increment_version(direct)
+    return None
