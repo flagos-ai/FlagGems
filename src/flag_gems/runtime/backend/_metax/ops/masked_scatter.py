@@ -296,10 +296,6 @@ def masked_scatter_(inp, mask, source):
         raise RuntimeError("masked_scatter_ cannot expand its destination")
     if not inp.numel():
         return inp
-    if not inp.is_contiguous():
-        raise RuntimeError(
-            "in-place operation currently requires contiguous input tensor."
-        )
     if torch._debug_has_internal_overlap(inp) == 1:
         raise RuntimeError("masked_scatter_ destination has internal overlap")
 
@@ -319,5 +315,13 @@ def masked_scatter_(inp, mask, source):
             source = source.clone()
         if torch._C._is_alias_of(dst, mask):
             mask = mask.clone()
-        masked_scatter_impl(dst, mask, source, dst.numel())
+        if dst.is_contiguous():
+            masked_scatter_impl(dst, mask, source, dst.numel())
+        else:
+            # The kernels address storage linearly; round-trip strided
+            # destinations through a dense buffer like the common impl does.
+            work = torch.empty(dst.shape, dtype=dst.dtype, device=dst.device)
+            work.copy_(dst)
+            masked_scatter_impl(work, mask, source, work.numel())
+            dst.copy_(work)
     return inp
