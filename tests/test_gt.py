@@ -29,7 +29,7 @@ def test_gt_sampler_threshold(caplog):
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.gt)):
         out = flag_gems.gt(values.to(flag_gems.device), threshold.to(flag_gems.device))
     assert f"{utils.gems_log_prefix(flag_gems.gt)} GT" in caplog.text
-    torch.testing.assert_close(out.cpu(), ref)
+    utils.gems_assert_close(out, ref, ref.dtype, rtol=0, atol=0)
 
 
 @pytest.mark.gt

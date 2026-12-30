@@ -2226,7 +2226,7 @@ def test_index_put__extra_leading_dimension(rows, tail, caplog):
         out = flag_gems.index_put_(inp, [index], values)
     assert f"{utils.gems_log_prefix(flag_gems.index_put_)} INDEX_PUT_" in caplog.text
     assert out is inp
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    utils.gems_assert_close(out, ref, ref.dtype, rtol=0, atol=0)
 
 
 @pytest.mark.index_put_
@@ -2265,4 +2265,4 @@ def test_index_put__sampler_cpu_scalar(value, accumulate, cpu_mask, caplog):
         out = flag_gems.index_put_(inp, [mask], scalar, accumulate)
     assert f"{utils.gems_log_prefix(flag_gems.index_put_)} INDEX_PUT_" in caplog.text
     assert out is inp
-    torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+    utils.gems_assert_close(out, ref, ref.dtype, rtol=0, atol=0)

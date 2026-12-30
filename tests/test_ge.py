@@ -31,7 +31,7 @@ def test_ge_sampler_threshold(offset, caplog):
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.ge)):
         out = flag_gems.ge(values.to(flag_gems.device), threshold.to(flag_gems.device))
     assert f"{utils.gems_log_prefix(flag_gems.ge)} GE" in caplog.text
-    torch.testing.assert_close(out.cpu(), ref)
+    utils.gems_assert_close(out, ref, ref.dtype, rtol=0, atol=0)
 
 
 @pytest.mark.ge
