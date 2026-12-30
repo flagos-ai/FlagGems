@@ -26,7 +26,9 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def le_func(x, y):
-    return x.to(tl.float32) <= y
+    # tl.where keeps the 0/1 result in float32 so a bfloat16 destination does
+    # not fold it into an int1 -> bfloat16 cast (invalid llvm.uitofp on MACA).
+    return tl.where(x.to(tl.float32) <= y.to(tl.float32), 1.0, 0.0)
 
 
 def le_(A, B):
@@ -38,7 +40,7 @@ def le_(A, B):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def le_func_scalar(x, y):
-    return x.to(tl.float32) <= y
+    return tl.where(x.to(tl.float32) <= y, 1.0, 0.0)
 
 
 def le_scalar_(A, B):
