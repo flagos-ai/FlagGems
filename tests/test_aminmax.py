@@ -247,6 +247,7 @@ def test__aminmax_scalar():
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
+@pytest.mark.underscore_aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.parametrize("shape", UNDERSCORE_AMINMAX_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -345,6 +346,7 @@ def test_underscore_aminmax_non_contiguous(view):
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
+@pytest.mark.underscore_aminmax_out
 @pytest.mark.aminmax_out
 def test_underscore_aminmax_out_resizes_and_aliases():
     """Mis-shaped outputs are resized to scalars and the caller's objects returned."""
@@ -361,6 +363,7 @@ def test_underscore_aminmax_out_resizes_and_aliases():
     utils.gems_assert_equal(out1, ref_max)
 
 
+@pytest.mark.underscore_aminmax_out
 @pytest.mark.aminmax_out
 @pytest.mark.parametrize("bad", ["dtype", "device"])
 def test_underscore_aminmax_out_rejects_mismatch(bad):

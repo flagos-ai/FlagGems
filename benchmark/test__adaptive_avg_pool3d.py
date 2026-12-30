@@ -92,12 +92,11 @@ class AdaptiveAvgPool3dOutBenchmark(base.GenericBenchmark):
             yield from self.input_fn(shape, cur_dtype, self.device)
 
 
-@pytest.mark.adaptive_avg_pool3d_out
 @pytest.mark.underscore_adaptive_avg_pool3d_out
-def test_perf_adaptive_avg_pool3d_out():
+def test__adaptive_avg_pool3d_out():
     bench = AdaptiveAvgPool3dOutBenchmark(
         input_fn=adaptive_avg_pool3d_out_input_fn,
-        op_name="adaptive_avg_pool3d_out",
+        op_name="_adaptive_avg_pool3d_out",
         torch_op=torch.ops.aten._adaptive_avg_pool3d.out,
         dtypes=consts.FLOAT_DTYPES,
     )
@@ -107,7 +106,6 @@ def test_perf_adaptive_avg_pool3d_out():
 # Measured against the public ``aten::adaptive_avg_pool3d.out`` overload, which
 # is a separate dispatch entry from the underscore one benchmarked above.
 @pytest.mark.adaptive_avg_pool3d_out
-@pytest.mark.underscore_adaptive_avg_pool3d_out
 def test_perf_adaptive_avg_pool3d_public_out_overload():
     bench = AdaptiveAvgPool3dOutBenchmark(
         input_fn=adaptive_avg_pool3d_out_input_fn,
