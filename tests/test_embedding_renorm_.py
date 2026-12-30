@@ -232,18 +232,36 @@ def test_embedding_renorm_edge_cases(case):
 
 @pytest.mark.embedding_renorm_
 def test_embedding_renorm_negative_indices_and_rejects_out_of_range():
-    inp = (
-        torch.arange(8, dtype=torch.float32, device=flag_gems.device).reshape(2, 4) + 1
-    )
-    indices = torch.tensor([-1, 0], dtype=torch.long, device=flag_gems.device)
-    ref = utils.to_reference(inp.clone(), True)
-    torch.ops.aten.embedding_renorm_(ref, utils.to_reference(indices), 1.0, 2.0)
-    result = flag_gems.embedding_renorm_(inp, indices, 1.0, 2.0)
-    utils.gems_assert_close(result, ref, torch.float32)
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend vendor override index-bounds regression test")
+    # Small table (general path) and dense table (2D pipelined path) both wrap
+    # negative indices and reject out-of-range indices before mutating weight.
+    # Evaluate the ATen reference on CPU because aclnnEmbeddingRenorm does not
+    # accept negative indices on NPU.
+    for shape, valid_idx, bad_indices in (
+        ((2, 4), [-1, 0], (2, -3, 99)),
+        ((16, 4), [0, -1, -16, 15], (16, -17, 99)),
+    ):
+        num_emb, dim = shape
+        inp = (
+            torch.arange(
+                num_emb * dim, dtype=torch.float32, device=flag_gems.device
+            ).reshape(num_emb, dim)
+            + 1
+        )
+        indices = torch.tensor(valid_idx, dtype=torch.long, device=flag_gems.device)
+        ref = inp.detach().cpu().clone()
+        torch.ops.aten.embedding_renorm_(ref, indices.cpu(), 1.0, 2.0)
+        result = flag_gems.embedding_renorm_(inp, indices, 1.0, 2.0)
+        assert result is inp
+        utils.gems_assert_close(result, ref, torch.float32)
 
-    bad = torch.tensor([2], dtype=torch.long, device=flag_gems.device)
-    with pytest.raises((IndexError, RuntimeError), match="out of range"):
-        flag_gems.embedding_renorm_(inp, bad, 1.0, 2.0)
+        for bad_val in bad_indices:
+            untouched = inp.detach().clone()
+            bad = torch.tensor([0, bad_val], dtype=torch.long, device=flag_gems.device)
+            with pytest.raises((IndexError, RuntimeError), match="out of range"):
+                flag_gems.embedding_renorm_(inp, bad, 1.0, 2.0)
+            assert torch.equal(inp, untouched)
 
 
 @pytest.mark.embedding_renorm_

@@ -72,12 +72,14 @@ def _classify_norm_mode(norm_type: float) -> int:
 def _mark_indices_tle_kernel(
     idx_ptr,
     flags_ptr,
+    norm_idx_ptr,
     num_idx,
     idx_stride,
     num_emb,
     CHUNK: tl.constexpr,
+    WRITE_NORM: tl.constexpr,
 ):
-    """Deduplicate indices into a zeroed int32 flag array using TLE UB staging."""
+    """Validate, wrap negative indices, and deduplicate into a zeroed int32 flag array."""
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     base = num_idx // nprog
@@ -99,19 +101,35 @@ def _mark_indices_tle_kernel(
             tle.dsa.copy(idx_ptr + base_i + offs0, ub, [CHUNK])
             idx_t = tle.dsa.to_tensor(ub)
             for k in range(0, CHUNK):
-                r = tle.dsa.extract_element(idx_t, [k]).to(tl.int64)
+                raw = tle.dsa.extract_element(idx_t, [k]).to(tl.int64)
+                r = tl.where(raw < 0, raw + num_emb, raw)
                 if (r >= 0) and (r < num_emb):
                     tl.store(flags_ptr + r, 1)
+                    if WRITE_NORM:
+                        tl.store(norm_idx_ptr + base_i + k, r)
+                else:
+                    tl.store(flags_ptr + num_emb, 1)
         tail_base = start + nfull * CHUNK
         for k in range(0, rem):
-            r = tl.load(idx_ptr + tail_base + k).to(tl.int64)
+            raw = tl.load(idx_ptr + tail_base + k).to(tl.int64)
+            r = tl.where(raw < 0, raw + num_emb, raw)
             if (r >= 0) and (r < num_emb):
                 tl.store(flags_ptr + r, 1)
+                if WRITE_NORM:
+                    tl.store(norm_idx_ptr + tail_base + k, r)
+            else:
+                tl.store(flags_ptr + num_emb, 1)
     else:
         for k in range(0, cnt):
-            r = tl.load(idx_ptr + (start + k).to(tl.int64) * idx_stride).to(tl.int64)
+            idx_pos = (start + k).to(tl.int64)
+            raw = tl.load(idx_ptr + idx_pos * idx_stride).to(tl.int64)
+            r = tl.where(raw < 0, raw + num_emb, raw)
             if (r >= 0) and (r < num_emb):
                 tl.store(flags_ptr + r, 1)
+                if WRITE_NORM:
+                    tl.store(norm_idx_ptr + idx_pos, r)
+            else:
+                tl.store(flags_ptr + num_emb, 1)
 
 
 @libentry()
@@ -150,55 +168,56 @@ def _renorm_2d_dense_tle_kernel(
     cmask = c_offs < N
     stride_row64 = stride_row.to(tl.int64)
 
-    for i in tle.dsa.pipeline(0, cnt, 1, num_stages=2):
-        rows = (b0 + i) * BM + r_offs
-        ptrs = w_ptr + rows[:, None].to(tl.int64) * stride_row64 + c_offs[None, :]
-        x = tl.load(ptrs, mask=cmask[None, :], other=0.0).to(tl.float32)
-        active = tl.load(flags_ptr + rows) != 0
+    if cnt > 0:
+        for i in tle.dsa.pipeline(0, cnt, 1, num_stages=2):
+            rows = (b0 + i) * BM + r_offs
+            ptrs = w_ptr + rows[:, None].to(tl.int64) * stride_row64 + c_offs[None, :]
+            x = tl.load(ptrs, mask=cmask[None, :], other=0.0).to(tl.float32)
+            active = tl.load(flags_ptr + rows) != 0
 
-        if NORM_MODE == 0:
-            norms = tl.sqrt(tl.sum(x * x, axis=1))
-        elif NORM_MODE == 1:
-            norms = tl.sum(tl.abs(x), axis=1)
-        elif NORM_MODE == 2:
-            norms = tl.sum((x != 0.0).to(tl.float32), axis=1)
-        elif NORM_MODE == 3:
-            norms = tl.max(tl.abs(x), axis=1)
-        elif NORM_MODE == 4:
-            abs_x = tl.where(cmask[None, :], tl.abs(x), float("inf"))
-            norms = tl.min(abs_x, axis=1)
-        else:
-            abs_x = tl.abs(x)
-            if norm_type > 0.0:
-                powed = tl.where(
-                    (abs_x > 0.0) & cmask[None, :],
-                    tl.exp(norm_type * tl.log(abs_x)),
-                    0.0,
-                )
-                sum_p = tl.sum(powed, axis=1)
-                norms = tl.where(
-                    sum_p > 0.0, tl.exp((1.0 / norm_type) * tl.log(sum_p)), 0.0
-                )
+            if NORM_MODE == 0:
+                norms = tl.sqrt(tl.sum(x * x, axis=1))
+            elif NORM_MODE == 1:
+                norms = tl.sum(tl.abs(x), axis=1)
+            elif NORM_MODE == 2:
+                norms = tl.sum((x != 0.0).to(tl.float32), axis=1)
+            elif NORM_MODE == 3:
+                norms = tl.max(tl.abs(x), axis=1)
+            elif NORM_MODE == 4:
+                abs_x = tl.where(cmask[None, :], tl.abs(x), float("inf"))
+                norms = tl.min(abs_x, axis=1)
             else:
-                powed = tl.where(
-                    cmask[None, :],
-                    tl.where(
-                        abs_x > 0.0,
+                abs_x = tl.abs(x)
+                if norm_type > 0.0:
+                    powed = tl.where(
+                        (abs_x > 0.0) & cmask[None, :],
                         tl.exp(norm_type * tl.log(abs_x)),
-                        float("inf"),
-                    ),
-                    0.0,
-                )
-                sum_p = tl.sum(powed, axis=1)
-                norms = tl.where(
-                    sum_p > 0.0, tl.exp((1.0 / norm_type) * tl.log(sum_p)), 0.0
-                )
+                        0.0,
+                    )
+                    sum_p = tl.sum(powed, axis=1)
+                    norms = tl.where(
+                        sum_p > 0.0, tl.exp((1.0 / norm_type) * tl.log(sum_p)), 0.0
+                    )
+                else:
+                    powed = tl.where(
+                        cmask[None, :],
+                        tl.where(
+                            abs_x > 0.0,
+                            tl.exp(norm_type * tl.log(abs_x)),
+                            float("inf"),
+                        ),
+                        0.0,
+                    )
+                    sum_p = tl.sum(powed, axis=1)
+                    norms = tl.where(
+                        sum_p > 0.0, tl.exp((1.0 / norm_type) * tl.log(sum_p)), 0.0
+                    )
 
-        need = active & (norms > max_norm)
-        if tl.sum(need.to(tl.int32), axis=0) > 0:
-            scale = max_norm / (norms + 1e-7)
-            y = (x * scale[:, None]).to(w_ptr.dtype.element_ty)
-            tl.store(ptrs, y, mask=need[:, None] & cmask[None, :])
+            need = active & (norms > max_norm)
+            if tl.sum(need.to(tl.int32), axis=0) > 0:
+                scale = max_norm / (norms + 1e-7)
+                y = (x * scale[:, None]).to(w_ptr.dtype.element_ty)
+                tl.store(ptrs, y, mask=need[:, None] & cmask[None, :])
 
     # Remainder rows outside the pipelined loop.
     rem_r = num_emb - nfull * BM
@@ -523,7 +542,9 @@ def _renorm_general_tle_kernel(
                                     )
 
 
-def _embedding_renorm_impl(weight, indices, max_norm, norm_type):
+def _embedding_renorm_impl(
+    weight, indices, max_norm, norm_type, *, return_normalized_indices=False
+):
     """In-place renormalization of indexed rows of a 2D embedding weight matrix."""
     logger.debug("GEMS_ASCEND EMBEDDING_RENORM_")
     assert weight.dim() == 2, "embedding_renorm_ expects a 2D weight matrix"
@@ -532,18 +553,13 @@ def _embedding_renorm_impl(weight, indices, max_norm, norm_type):
     flat_indices = indices.reshape(-1)
     num_idx = flat_indices.numel()
 
-    if num_idx == 0 or num_embeddings == 0 or N == 0:
+    if num_idx == 0:
+        if return_normalized_indices:
+            return weight, flat_indices
         return weight
 
-    # Match ATen indexing semantics before deduplication.  Negative indices
-    # wrap from the end, while values outside [-num_embeddings, num_embeddings)
-    # raise instead of being silently dropped by the marker kernel.
-    invalid = (flat_indices < -num_embeddings) | (flat_indices >= num_embeddings)
-    if bool(torch.any(invalid).item()):
+    if num_embeddings == 0:
         raise IndexError("embedding_renorm_ index is out of range")
-    flat_indices = torch.where(
-        flat_indices < 0, flat_indices + num_embeddings, flat_indices
-    )
 
     max_norm_f = float(max_norm)
     norm_type_f = float(norm_type)
@@ -553,21 +569,38 @@ def _embedding_renorm_impl(weight, indices, max_norm, norm_type):
     num_vcores = _get_num_vector_cores(weight.device)
 
     with torch_device_fn.device(weight.device):
-        # Stage 1: deduplicate indices into a compact int32 flag array (no torch.sort).
-        flags = torch.zeros(num_embeddings, dtype=torch.int32, device=weight.device)
+        # Stage 1: validate bounds, wrap negative indices, and deduplicate into
+        # a compact int32 flag array (flags[num_embeddings] records OOB status).
+        flags = torch.zeros(num_embeddings + 1, dtype=torch.int32, device=weight.device)
+        if return_normalized_indices:
+            norm_indices = torch.empty(num_idx, dtype=torch.int64, device=weight.device)
+        else:
+            norm_indices = flags
         mark_grid = (min(num_vcores, num_idx),)
         _mark_indices_tle_kernel[mark_grid](
             flat_indices,
             flags,
+            norm_indices,
             num_idx,
             idx_stride,
             num_embeddings,
             CHUNK=_MARK_CHUNK,
+            WRITE_NORM=return_normalized_indices,
         )
+        if int(flags[num_embeddings].item()) != 0:
+            raise IndexError("embedding_renorm_ index is out of range")
+
+        if N == 0:
+            if return_normalized_indices:
+                return weight, norm_indices.reshape(indices.shape)
+            return weight
 
         # Stage 2: dispatch strictly by hardware UB capacity, contiguity, and density.
         use_dense_2d = (
-            (stride_col == 1) and (N <= _MAX_2D_BN) and (num_idx * 8 >= num_embeddings)
+            (stride_col == 1)
+            and (N <= _MAX_2D_BN)
+            and (num_embeddings >= 8)
+            and (num_idx * 8 >= num_embeddings)
         )
         if use_dense_2d:
             BN = max(_MIN_BN, triton.next_power_of_2(N))
@@ -608,6 +641,8 @@ def _embedding_renorm_impl(weight, indices, max_norm, norm_type):
                 IS_ROW_CONTIG=(stride_col == 1),
             )
 
+    if return_normalized_indices:
+        return weight, norm_indices.reshape(indices.shape)
     return weight
 
 
@@ -616,11 +651,19 @@ class _AscendEmbeddingRenormFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, weight, indices, max_norm, norm_type):
-        # The backward VJP needs pre-mutation values.
-        ctx.save_for_backward(weight.clone(), indices)
+        # The backward VJP needs pre-mutation values and normalized indices.
+        pre_weight = weight.clone()
+        out, norm_indices = _embedding_renorm_impl(
+            weight,
+            indices,
+            max_norm,
+            norm_type,
+            return_normalized_indices=True,
+        )
+        ctx.save_for_backward(pre_weight, norm_indices)
         ctx.max_norm = max_norm
         ctx.norm_type = norm_type
-        return _embedding_renorm_impl(weight, indices, max_norm, norm_type)
+        return out
 
     @staticmethod
     def backward(ctx, grad_output):
