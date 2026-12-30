@@ -8,6 +8,7 @@ from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmv_ import addmv_
 from .alpha_dropout import alpha_dropout
 from .amax import amax
+from .any import any
 from .arange import arange, arange_start
 from .arccosh_ import arccosh_
 from .argmax import argmax
@@ -336,6 +337,7 @@ __all__ = [
     "addmv_",
     "alpha_dropout",
     "amax",
+    "any",
     "arange",
     "arange_start",
     "arccosh_",
