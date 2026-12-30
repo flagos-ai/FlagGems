@@ -28,7 +28,6 @@ class UpsampleBenchmark(base.GenericBenchmark):
         return []
 
 
-@pytest.mark.skip(reason="Benchmark fails: issue #2666")
 @pytest.mark.upsample_bicubic2d
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.skipif(
@@ -36,16 +35,21 @@ class UpsampleBenchmark(base.GenericBenchmark):
 )
 def test_upsample_bicubic2d(align_corners):
     def _input_fn(shape, dtype, device):
-        input = torch.randn(shape, device=device, dtype=dtype)
-        scale_factors = [2.0, 2.0]
-        output_size = None
+        batch, channel, height, width = shape
+        input = torch.randn(size=shape, device=device, dtype=dtype)
+        scale_factors = (2, 2)
+        output_size = (
+            int(height * scale_factors[0]),
+            int(width * scale_factors[1]),
+        )
 
         yield {
             "input": input,
             "output_size": output_size,
             "align_corners": align_corners,
-            "scale_factors": scale_factors,
-        }
+            "scales_h": None,
+            "scales_w": None,
+        },
 
     bench = UpsampleBenchmark(
         input_fn=_input_fn,
