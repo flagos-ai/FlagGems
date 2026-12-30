@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.scatter import (
+    _scatter_value,
     clear,
     gather,
     scalar_scatter_layout,
@@ -365,18 +366,26 @@ class ScatterFunction:
 _scatter_func = ScatterFunction()
 
 
+def _write_back(dst, src):
+    from .copy import _copy_kernel
+
+    _copy_kernel(src, out0=dst)
+    return dst
+
+
 def _reduce_needs_fp32_upcast(dtype, reduce):
     """Whether a reduce scatter must accumulate in fp32.
 
     The reduce kernels rely on 32-bit atomics, which have no bfloat16 form, so
     every bf16 reduce is staged through fp32 and rounded back afterwards. fp16
-    multiply needs the extra mantissa as well to stay inside the aten tolerance.
+    add/multiply needs the extra mantissa as well to stay inside the aten
+    tolerance and to round once after repeated contributions.
     """
     if reduce is None:
         return False
     if dtype == torch.bfloat16:
         return True
-    return reduce == "multiply" and dtype == torch.float16
+    return reduce in ("add", "multiply") and dtype == torch.float16
 
 
 def _scatter_forward_impl(inp, dim, index, src, reduce=None):
@@ -399,6 +408,13 @@ def _scatter_forward_impl(inp, dim, index, src, reduce=None):
 
 
 def _enflame_scatter_forward(inp, dim, index, src, reduce=None):
+    inp, src, index = (
+        _scatter_value(inp),
+        _scatter_value(src),
+        _scatter_value(index),
+    )
+    if index.numel() == 0:
+        return inp.clone()
     orig_dtype = inp.dtype
     needs_upcast = _reduce_needs_fp32_upcast(orig_dtype, reduce)
     if needs_upcast:
@@ -425,17 +441,17 @@ def _enflame_scatter_forward(inp, dim, index, src, reduce=None):
         if needs_upcast:
             out = out.to(orig_dtype)
         return out
-    inp_restrided = restride_dim(inp, dim, index.shape)
-    dim_size = inp.size(dim)
-    dim_stride = inp.stride(dim)
+    out_restrided = restride_dim(out, dim, index.shape)
+    dim_size = out.size(dim)
+    dim_stride = out.stride(dim)
     N = index.numel()
 
     int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
-    use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
+    use_int32_offset = all(map(int32_size_dim, (out, index, src)))
     _scatter_func(
         src_strided,
         index,
-        inp_restrided,
+        out_restrided,
         out,
         dim_size,
         dim_stride,
@@ -456,6 +472,8 @@ def _enflame_scatter_invoke(inputs, p):
 
 def _enflame_scatter_vjp(grad, inputs, p):
     dim, index = p["dim"], p["index"]
+    grad = _scatter_value(grad)
+    index = _scatter_value(index)
     dx = clear(grad, dim, index)
     if not p["need_src"]:
         return dx, None
@@ -499,6 +517,14 @@ def scatter(inp, dim, index, src, reduce=None):
 
 def scatter_(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_ENFLAME_GCU400 SCATTER_")
+    if index.numel() == 0:
+        return inp
+    if inp.is_neg():
+        values = src if reduce == "multiply" else src._neg_view()
+        scatter_(inp._neg_view(), dim, index, values, reduce)
+        return inp
+    src = _scatter_value(src)
+    index = _scatter_value(index)
 
     orig_dtype = inp.dtype
     needs_upcast = _reduce_needs_fp32_upcast(orig_dtype, reduce)
@@ -519,14 +545,14 @@ def scatter_(inp, dim, index, src, reduce=None):
         else:
             scatter_last_dim(out, dim, index, src_restrided, reduce == "add")
         if needs_upcast:
-            inp.copy_(out.to(orig_dtype))
+            _write_back(inp, out.to(orig_dtype))
         return inp
     if reduce == "multiply" and is_last_dim_flat(out, dim, index, src_restrided):
         scatter_last_dim_multiply(out, dim, index, src_restrided)
         if needs_upcast:
-            inp.copy_(out.to(orig_dtype))
+            _write_back(inp, out.to(orig_dtype))
         return inp
-    inp_restrided = restride_dim(out, dim, index.shape)
+    out_restrided = restride_dim(out, dim, index.shape)
     dim_size = out.size(dim)
     dim_stride = out.stride(dim)
     N = index.numel()
@@ -536,7 +562,7 @@ def scatter_(inp, dim, index, src, reduce=None):
     _scatter_func(
         src_restrided,
         index,
-        inp_restrided,
+        out_restrided,
         out,
         dim_size,
         dim_stride,
@@ -546,8 +572,62 @@ def scatter_(inp, dim, index, src, reduce=None):
     )
 
     if needs_upcast:
-        inp.copy_(out.to(orig_dtype))
+        _write_back(inp, out.to(orig_dtype))
     return inp
+
+
+def _install_scatter_autograd_shim():
+    get_kernel = getattr(torch.library, "get_kernel", None)
+    if get_kernel is None or not hasattr(torch.ops.aten, "scatter"):
+        return None
+    lib = torch.library.Library("aten", "IMPL")
+
+    def materialize(grad):
+        if grad.is_neg() and not grad.is_complex():
+            from flag_gems.ops.resolve_neg import resolve_neg
+
+            return resolve_neg(grad)
+        return grad
+
+    entries = (
+        ("scatter.src", torch.ops.aten.scatter.src),
+        ("scatter_add", torch.ops.aten.scatter_add.default),
+    )
+    # The same gcu400/ops/scatter.py can be loaded twice under different
+    # module names (_enflame.gcu400.ops.scatter and gcu400.ops.scatter), so
+    # this module-level shim runs more than once in one process.  Skip a
+    # (op, dispatch key) pair that Python has already registered: re-registering
+    # raises RuntimeError on torch builds whose Library.impl does not default to
+    # allow_override=True.  The existing registration already carries the same
+    # wrapper, so skipping loses nothing.
+    registered = getattr(torch.library, "_impls", ())
+    for key, op in entries:
+        if f"aten/{key}/AutogradPrivateUse1" in registered:
+            continue
+        native = get_kernel(op, "AutogradPrivateUse1")
+        if native is None:
+            continue
+
+        def with_grad(keys, inp, dim, index, src, native=native):
+            out = native.call_boxed(keys, inp, dim, index, src)
+            if out.requires_grad and not out.is_complex():
+                out.register_hook(materialize)
+            return out
+
+        try:
+            lib.impl(
+                key,
+                with_grad,
+                "AutogradPrivateUse1",
+                with_keyset=True,
+                allow_override=True,
+            )
+        except TypeError:
+            lib.impl(key, with_grad, "AutogradPrivateUse1", with_keyset=True)
+    return lib
+
+
+_SCATTER_AUTOGRAD_LIB = _install_scatter_autograd_shim()
 
 
 # ---------------------------------------------------------------------------

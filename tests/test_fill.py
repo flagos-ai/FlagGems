@@ -190,7 +190,9 @@ def test_fill_tensor_value_gradient_mixed_dtype(value_device, inplace):
         dtype=torch.float32,
         requires_grad=True,
     )
-    ref_value = utils.to_reference(value.detach(), False).requires_grad_()
+    ref_value = (
+        utils.to_reference(value.detach(), False).to(ref.device).requires_grad_(True)
+    )
     native_input = ref.clone() if inplace else ref
     gems_input = actual.clone() if inplace else actual
     native_result = (
@@ -206,7 +208,7 @@ def test_fill_tensor_value_gradient_mixed_dtype(value_device, inplace):
     expected = torch.autograd.grad(native_result, (ref, ref_value), ref_grad)
     result = torch.autograd.grad(gems_result, (actual, value), grad)
     utils.gems_assert_equal(result[0], expected[0])
-    utils.gems_assert_equal(result[1], expected[1])
+    utils.gems_assert_equal(result[1].to(expected[1].device), expected[1])
 
 
 @pytest.mark.parametrize(
@@ -235,14 +237,18 @@ def test_fill_tensor_double_backward(value_device, inplace):
         inp.fill_(scalar) if inplace else torch.fill(inp, scalar)
     )
     gems = flag_gems.fill_tensor_ if inplace else flag_gems.fill_tensor
+    ref_x = utils.to_reference(x.detach(), False).requires_grad_()
+    ref_value = (
+        utils.to_reference(value.detach(), False).to(ref_x.device).requires_grad_(True)
+    )
     expected = gradient(
         native,
-        utils.to_reference(x.detach(), False).requires_grad_(),
-        utils.to_reference(value.detach(), False).requires_grad_(),
+        ref_x,
+        ref_value,
         utils.to_reference(dout.detach(), False).requires_grad_(),
     )
     actual = gradient(gems, x, value, dout)
-    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(actual.to(expected.device), expected)
 
 
 @pytest.mark.fill_backward
