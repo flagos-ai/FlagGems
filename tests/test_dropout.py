@@ -95,6 +95,11 @@ def test_dropout(shape, p, dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnDropoutDoMask (error 161002) fails in the native "
+    "reference itself; the kernel under test never runs",
+)
 def test_native_dropout_backward(shape, p, dtype):
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
