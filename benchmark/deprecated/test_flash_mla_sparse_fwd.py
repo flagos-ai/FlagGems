@@ -14,7 +14,7 @@
 
 import dataclasses
 import random
-from typing import List
+from typing import List, Optional, Tuple
 
 import pytest
 import torch
@@ -23,14 +23,45 @@ import flag_gems
 
 from .. import base
 
-try:
-    from vllm.v1.attention.ops.flashmla import (
-        flash_mla_sparse_fwd as vllm_flash_mla_sparse_fwd,
-    )
 
-    HAS_VLLM_FLASHMLA_SPARSE = True
-except ImportError:
-    HAS_VLLM_FLASHMLA_SPARSE = False
+def _detect_vllm_flashmla_sparse() -> Tuple[bool, Optional[object], str]:
+    """Probe whether vLLM's compiled FlashMLA sparse C extension is usable."""
+    try:
+        from vllm.v1.attention.ops import flashmla as vllm_flashmla
+    except ImportError:
+        return False, None, "vLLM is not installed"
+
+    is_supported = getattr(vllm_flashmla, "is_flashmla_sparse_supported", None)
+    if callable(is_supported):
+        supported, reason = is_supported()
+        if not supported:
+            return (
+                False,
+                None,
+                reason or "vllm._flashmla_C is not available on this device",
+            )
+
+    try:
+        import vllm._flashmla_C  # noqa: F401
+    except ImportError:
+        return False, None, "vllm._flashmla_C is not available"
+
+    fn = getattr(vllm_flashmla, "flash_mla_sparse_fwd", None)
+    if not callable(fn) or getattr(fn, "__name__", "") == "_raise_flashmla_unavailable":
+        return (
+            False,
+            None,
+            "vllm._flashmla_C flash_mla_sparse_fwd entry point is not available",
+        )
+
+    return True, fn, ""
+
+
+(
+    HAS_VLLM_FLASHMLA_SPARSE,
+    vllm_flash_mla_sparse_fwd,
+    VLLM_FLASHMLA_SPARSE_REASON,
+) = _detect_vllm_flashmla_sparse()
 
 
 @dataclasses.dataclass
@@ -199,7 +230,10 @@ class FlashmlaSparseBenchmark(base.Benchmark):
 
 
 @pytest.mark.flash_mla_sparse_fwd
-@pytest.mark.skipif(not HAS_VLLM_FLASHMLA_SPARSE, reason="vLLM not installed")
+@pytest.mark.skipif(
+    not HAS_VLLM_FLASHMLA_SPARSE,
+    reason=VLLM_FLASHMLA_SPARSE_REASON or "vllm._flashmla_C is not available",
+)
 def test_flash_mla_sparse_fwd():
     bench = FlashmlaSparseBenchmark()
     bench.run()

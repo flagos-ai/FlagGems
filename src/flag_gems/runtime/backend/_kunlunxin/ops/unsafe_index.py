@@ -190,6 +190,149 @@ def _emit_flat_gather_wrapper(
     return code
 
 
+def _emit_bwd_kernel(
+    inp_rank, idx_dims, index_rank, bcast_pos, kernel_name: str, code: IndentedBuffer
+):
+    """Emit the atomic-free gather-reduce backward kernel.
+
+    Each program owns BLOCK consecutive elements of the contiguous gradient
+    w.r.t. the input.  A serial loop walks the broadcast index space; for
+    every broadcast position the scalar index values are wrapped/clamped with
+    pure integer arithmetic and compared against the input lane's coordinates.
+    The matching ``grad_output`` slice is loaded from a clamped (always legal)
+    address and gated in the payload with ``tl.where`` -- no data-dependent
+    store mask, no ``tl.where`` on addresses, and no atomics (cross-program
+    ``tl.atomic_add`` silently drops updates on this backend).
+    """
+    indices_len = len(idx_dims)
+    slice_dims = [d for d in range(inp_rank) if d not in idx_dims]
+    out_rank = index_rank + len(slice_dims)
+    bcast_out = list(range(bcast_pos, bcast_pos + index_rank))
+    rest = [p for p in range(out_rank) if p not in bcast_out]
+    slice_out = dict(zip(slice_dims, rest))
+
+    code.writeline("@triton.jit")
+    code.writeline(f"def {kernel_name}(")
+    with code.indent():
+        args = ["grad_ptr,"]
+        args += [f"indices{i}_ptr," for i in range(indices_len)]
+        args += ["out_ptr,"]
+        args += ["idx_numel,", "out_numel,"]
+        args += [f"inp_shape{d}," for d in range(inp_rank)]
+        args += [f"idx_shape{r}," for r in range(index_rank)]
+        args += [f"grad_stride{r}," for r in range(out_rank)]
+        for i in range(indices_len):
+            args += [f"indices{i}_stride{r}," for r in range(index_rank)]
+        args += ["BLOCK: tl.constexpr,"]
+        code.writelines(args)
+    code.writeline("):")
+
+    with code.indent():
+        code.writeline("pid = ext.program_id(axis=0)")
+        code.writeline("offs = pid * BLOCK + tl.arange(0, BLOCK)")
+        code.writeline("in_mask = offs < out_numel")
+        # Clamp before coordinate decomposition: every computed address is
+        # legal even for tail lanes (masking an address does not keep it off
+        # the bus on this backend).
+        code.writeline("safe_offs = tl.minimum(offs, out_numel - 1)")
+        code.writeline("cur = safe_offs")
+        for d in range(inp_rank - 1, -1, -1):
+            code.writeline(f"in_c{d} = cur % inp_shape{d}")
+            if d > 0:
+                code.writeline(f"cur = cur // inp_shape{d}")
+        code.newline()
+        if slice_dims:
+            comp = [f"in_c{d} * grad_stride{slice_out[d]}" for d in slice_dims]
+            code.writeline(f"slice_g_off = {' + '.join(comp)}")
+        else:
+            code.writeline("slice_g_off = tl.zeros((BLOCK,), dtype=tl.int64)")
+        code.newline()
+        code.writeline("acc = tl.zeros((BLOCK,), dtype=tl.float32)")
+        code.writeline("zero = tl.zeros((BLOCK,), dtype=tl.float32)")
+        code.writeline("for b in range(idx_numel):")
+        with code.indent():
+            code.writeline("rem = b")
+            for r in range(index_rank - 1, -1, -1):
+                code.writeline(f"bc{r} = rem % idx_shape{r}")
+                if r > 0:
+                    code.writeline(f"rem = rem // idx_shape{r}")
+            if index_rank:
+                comp = [
+                    f"bc{r} * grad_stride{bcast_pos + r}" for r in range(index_rank)
+                ]
+                code.writeline(f"g_off = slice_g_off + ({' + '.join(comp)})")
+            else:
+                code.writeline("g_off = slice_g_off")
+            code.writeline("g_val = tl.load(grad_ptr + g_off)")
+            for i in range(indices_len):
+                dim = idx_dims[i]
+                if index_rank:
+                    comp = [f"bc{r} * indices{i}_stride{r}" for r in range(index_rank)]
+                    code.writeline(
+                        f"iv{i} = tl.load(indices{i}_ptr + " f"({' + '.join(comp)}))"
+                    )
+                else:
+                    code.writeline(f"iv{i} = tl.load(indices{i}_ptr)")
+                code.writeline(f"iv{i} = iv{i}.to(tl.int64)")
+                # Clamp to [-size, size - 1] then wrap with pure arithmetic
+                # (no tl.where: it lowers to a branch on this backend).
+                code.writeline(
+                    f"iv{i} = tl.minimum(tl.maximum(iv{i}, -inp_shape{dim}), "
+                    f"inp_shape{dim} - 1)"
+                )
+                code.writeline(f"iv{i} = (iv{i} + inp_shape{dim}) % inp_shape{dim}")
+            cond = " & ".join(
+                f"(iv{i} == in_c{idx_dims[i]})" for i in range(indices_len)
+            )
+            code.writeline(f"g_val = tl.where({cond}, g_val.to(tl.float32), zero)")
+            code.writeline("acc = acc + g_val")
+        code.newline()
+        code.writeline(
+            "tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), "
+            "mask=in_mask)"
+        )
+    code.newline()
+    code.newline()
+    return code
+
+
+def _emit_bwd_wrapper(
+    inp_rank, idx_dims, index_rank, bcast_pos, wrapper_name, kernel_name, code
+):
+    indices_len = len(idx_dims)
+    out_rank = index_rank + inp_rank - indices_len
+    code.writeline(f"def {wrapper_name}(self_tensor, grad, indices, out):")
+    with code.indent():
+        code.writeline("inp_shape = self_tensor.shape")
+        code.writeline("grad_strides = grad.stride()")
+        code.writeline("out_numel = self_tensor.numel()")
+        code.writeline("idx_numel = indices[0].numel()")
+        code.writeline("idx_shape = indices[0].shape")
+        for i in range(indices_len):
+            code.writeline(f"indices{i}_stride = indices[{i}].stride()")
+        # The serial loop carries a vector accumulator; TritonXPUUnrollControl
+        # fails on this backend for any BLOCK > 64 (BLOCK <= 64 compiles).
+        code.writeline("BLOCK = min(64, max(1, 2 ** (out_numel - 1).bit_length()))")
+        code.writeline("grid = (triton.cdiv(out_numel, BLOCK),)")
+        code.writeline(f"{kernel_name}[grid](")
+        with code.indent():
+            args = ["grad,"]
+            args += [f"indices[{i}]," for i in range(indices_len)]
+            args += ["out,", "idx_numel,", "out_numel,"]
+            args += [f"inp_shape[{d}]," for d in range(inp_rank)]
+            args += [f"idx_shape[{r}]," for r in range(index_rank)]
+            args += [f"grad_strides[{r}]," for r in range(out_rank)]
+            for i in range(indices_len):
+                args += [f"indices{i}_stride[{r}]," for r in range(index_rank)]
+            args += ["BLOCK=BLOCK,"]
+            code.writelines(args)
+        code.writeline(")")
+        code.writeline("return out")
+    code.newline()
+    code.newline()
+    return code
+
+
 def generate_code(
     inputs: Tuple[Any],
     wrapper_name: str,
@@ -255,14 +398,157 @@ class FlatUnsafeIndexFunction:
 _unsafe_index_func = FlatUnsafeIndexFunction()
 
 
+def generate_backward_code(
+    inputs: Tuple[Any],
+    wrapper_name: str,
+    kernel_name: str,
+    code: IndentedBuffer,
+):
+    self_tensor, tensor_indices, idx_dims, bcast_pos = inputs
+    inp_rank = self_tensor.ndim
+    indices_len = len(idx_dims)
+    if indices_len == 0:
+        raise ValueError("At least one non-None index tensor is required")
+    index_rank = tensor_indices[0].ndim
+    code = generate_imports(code)
+    _emit_bwd_kernel(inp_rank, idx_dims, index_rank, bcast_pos, kernel_name, code)
+    _emit_bwd_wrapper(
+        inp_rank, idx_dims, index_rank, bcast_pos, wrapper_name, kernel_name, code
+    )
+    return code
+
+
+class BackwardUnsafeIndexFunction:
+    def __init__(self):
+        self.pid = os.getpid()
+        self.overloads: Mapping[str, Callable] = {}
+
+    def __call__(self, self_tensor, grad, tensor_indices, out, idx_dims, bcast_pos):
+        key = self.arg_key(self_tensor, tensor_indices, idx_dims, bcast_pos)
+        if key in self.overloads:
+            overload = self.overloads[key]
+        else:
+            code = IndentedBuffer()
+            code = generate_backward_code(
+                (self_tensor, tensor_indices, idx_dims, bcast_pos),
+                "_unsafe_index_bwd_flat_wrapper",
+                "_unsafe_index_bwd_flat_kernel",
+                code,
+            )
+
+            file_name = f"unsafe_index_bwd_flat_{key}.py"
+            file_path = code_cache_dir() / file_name
+            write_atomic(file_path, code.getvalue())
+
+            spec = importlib.util.spec_from_file_location(
+                f"_gen_module_unsafe_index_bwd_flat_{key}",
+                file_path,
+            )
+
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            overload = getattr(m, "_unsafe_index_bwd_flat_wrapper")
+            self.overloads[key] = overload
+
+        return overload(self_tensor, grad, tensor_indices, out)
+
+    def arg_key(self, self_tensor, tensor_indices, idx_dims, bcast_pos):
+        dims = "-".join(str(d) for d in idx_dims)
+        index_rank = tensor_indices[0].ndim
+        return f"r{self_tensor.ndim}_d{dims}_ir{index_rank}_bp{bcast_pos}"
+
+
+_unsafe_index_backward_func = BackwardUnsafeIndexFunction()
+
+
+class UnsafeIndexAutograd(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, indices):
+        ctx.indexed_axes = tuple(index is not None for index in indices)
+        ctx.input_spec = (tuple(inp.shape), inp.dtype, inp.device)
+        ctx.save_for_backward(*(index for index in indices if index is not None))
+        return _unsafe_index_forward_impl(inp, indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        shape, dtype, device = ctx.input_spec
+        # Shape/dtype/device are all the backward needs from ``self``; a
+        # zero-strided placeholder avoids holding the input alive.
+        self_tensor = torch.empty_strided(
+            shape, (0,) * len(shape), dtype=dtype, device=device
+        )
+        saved = iter(ctx.saved_tensors)
+        indices = [
+            next(saved) if indexed_axis else None for indexed_axis in ctx.indexed_axes
+        ]
+        grad_inp = unsafe_index_backward(grad_output, self_tensor, indices)
+        return grad_inp, None
+
+
+def unsafe_index_backward(grad_output, self, indices):
+    """Atomic-free Triton VJP of ``unsafe_index``.
+
+    Accumulates ``grad_output`` into a zero gradient of ``self`` at the
+    selected positions, matching ``aten._unsafe_index``'s autograd formula.
+    Out-of-range indices clamp to ``[-size, size - 1]`` and negative values
+    wrap, following the shared backward contract.  ``self`` only contributes
+    shape/dtype/device (it may be a strided or zero-strided placeholder).
+    """
+    logger.debug("GEMS_KUNLUNXIN UNSAFE_INDEX_BACKWARD")
+    if not indices:
+        raise ValueError("at least one index must be provided")
+    indices = _check_indices(self, list(indices))
+    if len(indices) > self.ndim:
+        raise IndexError(
+            f"too many indices for tensor of dimension {self.ndim} (got {len(indices)})"
+        )
+    if self.numel() == 0:
+        return torch.empty_like(self)
+    if grad_output.numel() == 0:
+        return torch.zeros(self.shape, dtype=self.dtype, device=self.device)
+
+    advanced_dims = [i for i, idx in enumerate(indices) if idx is not None]
+    subspace_split = bool(advanced_dims) and advanced_dims != list(
+        range(advanced_dims[0], advanced_dims[0] + len(advanced_dims))
+    )
+    indices = indices + [None] * (self.ndim - len(indices))
+    kernel_indices = [idx for idx in indices if idx is not None]
+    if not kernel_indices:
+        return grad_output
+    if len(kernel_indices) > 1:
+        kernel_indices = _broadcast_index_tensors(kernel_indices)
+
+    idx_dims = tuple(i for i, idx in enumerate(indices) if idx is not None)
+    bcast_pos = 0 if subspace_split else idx_dims[0]
+
+    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    _unsafe_index_backward_func(
+        self, grad_output, kernel_indices, out, idx_dims, bcast_pos
+    )
+    return out
+
+
 def unsafe_index(inp, indices):
     """``aten._unsafe_index`` with the flat, branch-free XPU gather kernel.
 
     Host side mirrors the generic implementation: validate index dtypes,
     resolve 0-d (scalar) indices, broadcast, compute ATen's subspace
-    placement, allocate the output, launch.
+    placement, allocate the output, launch.  When autograd is enabled and the
+    input requires grad, an autograd Function attaches the scatter-backward.
     """
     logger.debug("GEMS_KUNLUNXIN UNSAFE_INDEX")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        idx_list = list(indices)
+        if any(idx is not None for idx in idx_list):
+            return UnsafeIndexAutograd.apply(inp, tuple(idx_list))
+        return _unsafe_index_forward_impl(inp, idx_list)
+    return _unsafe_index_forward_impl(inp, indices)
+
+
+unsafe_index.attaches_autograd = True
+
+
+def _unsafe_index_forward_impl(inp, indices):
     if not indices:
         raise ValueError("at least one index must be provided")
     indices = _check_indices(inp, list(indices))
@@ -318,3 +604,6 @@ def unsafe_index(inp, indices):
     if out.numel() != 0:
         _unsafe_index_func(inp, kernel_indices, out, idx_dims, bcast_pos)
     return out
+
+
+__all__ = ["unsafe_index", "unsafe_index_backward"]
