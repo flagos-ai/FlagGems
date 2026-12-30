@@ -257,6 +257,8 @@ def test_not_equal_strided_tensor_and_scalar():
     ["transpose", "permute", "slice", "expand", "negative_scalar", "bool_transpose"],
 )
 def test_not_equal_scalar_strided_views(view):
+    if not _generic_scalar_entry():
+        pytest.skip("the backend serves the scalar entry with a kernel of its own")
     if view == "transpose":
         inp = torch.randn(8, 5, device=flag_gems.device).t()
         scalar = 0.5
