@@ -168,8 +168,10 @@ def ceil_registration(monkeypatch):
             flag_gems.ceil_out(x, out=out)
             flag_gems.ceil_(x)
 
+    # Every entry point of the generic implementation serves a tensor through _ceil_tensor, and so
+    # does a copy that hands its abstract inputs to it.
     _skip_unless_the_generic_implementation_is_reached(
-        ("ceil", "ceil_out", "ceil_"), traced
+        ("_ceil_tensor", "_ceil_tensor", "_ceil_tensor"), traced
     )
 
     def forbid_pointer(self):
