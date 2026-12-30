@@ -609,7 +609,7 @@ def renorm_backward_kernel(
 
 def renorm_backward(grad, self, p, dim, maxnorm):
     """Compute the renorm gradient with one fused Triton kernel launch."""
-    logger.debug("GEMS_ENFLAME RENORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 RENORM_BACKWARD")
     if dim < 0:
         dim += self.ndim
     grad_input = torch.empty(self.shape, dtype=self.dtype, device=self.device)

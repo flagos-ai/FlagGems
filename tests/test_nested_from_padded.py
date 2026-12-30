@@ -283,6 +283,13 @@ def test_nested_from_padded_backward(shape, size_rows, fuse, dtype):
 @pytest.mark.nested_from_padded_backward
 @pytest.mark.parametrize("shape,size_rows,fuse", BACKWARD_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "aten::is_same_size has no NestedTensorgcu backend kernel, so "
+        "torch.autograd.grad cannot validate a nested gradient on GCU"
+    ),
+)
 @requires_nested_autograd
 def test_nested_from_padded_backward_nested_grad(shape, size_rows, fuse, dtype):
     """The gradient also flows when the nested output itself receives the grad."""
@@ -308,7 +315,13 @@ def test_nested_from_padded_backward_nested_grad(shape, size_rows, fuse, dtype):
 
 @pytest.mark.nested_from_padded_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@requires_nested_autograd
+@pytest.mark.skipif(
+    cfg.TO_CPU and not (flag_gems.vendor_name == "enflame"),
+    reason=(
+        "legacy nested autograd is CUDA-only: the CPU reference produces no "
+        "grad_fn, so a backward comparison is not defined"
+    ),
+)
 def test_nested_from_padded_backward_empty_components(dtype):
     """Every component empty: the whole padded gradient is zero."""
     shape, size_rows = (2, 4, 3), [[0, 3], [0, 3]]
@@ -327,6 +340,13 @@ def test_nested_from_padded_backward_empty_components(dtype):
 
 @pytest.mark.nested_from_padded_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "GCU torch.profiler records runtime events (topsModuleLaunchKernelEx) "
+        "and exposes no Triton kernel names for the single-kernel assertion"
+    ),
+)
 @requires_nested_autograd
 def test_nested_from_padded_backward_single_kernel(dtype):
     """The backward launches one kernel, not a zero-fill plus one per component."""
@@ -386,7 +406,13 @@ def test_nested_from_padded_backward_matches_aten_bitwise(dtype):
 
 @pytest.mark.nested_from_padded_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@requires_nested_autograd
+@pytest.mark.skipif(
+    cfg.TO_CPU and not (flag_gems.vendor_name == "enflame"),
+    reason=(
+        "legacy nested autograd is CUDA-only: the CPU reference produces no "
+        "grad_fn, so a backward comparison is not defined"
+    ),
+)
 def test_nested_from_padded_backward_grad_fn(dtype):
     """The custom node is in the graph, and inference keeps the forward path."""
     sizes = _make_sizes([[3, 4], [2, 4]])

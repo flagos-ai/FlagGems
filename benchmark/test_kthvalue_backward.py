@@ -23,8 +23,14 @@ from . import base
 def _kthvalue_backward_input_fn(shape, dtype, device):
     x = torch.randn(shape, device=device, dtype=dtype)
     k = 2 if shape[-1] > 2 else shape[-1]
-    _, indices = torch.kthvalue(x, k, dim=-1)
-    grad = torch.randn_like(_)
+    if flag_gems.vendor_name == "enflame":
+        # device aten torch.kthvalue emits corrupted int64 indices on GCU
+        values, indices = torch.kthvalue(x.cpu(), k, dim=-1)
+        values = values.to(device)
+        indices = indices.to(device)
+    else:
+        values, indices = torch.kthvalue(x, k, dim=-1)
+    grad = torch.randn_like(values)
     yield grad, indices, list(shape), -1, False
 
 
@@ -41,10 +47,6 @@ class KthvalueBackwardBenchmark(base.GenericBenchmarkExcluse1D):
         ]
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.kthvalue_backward
 def test_kthvalue_backward():
     bench = KthvalueBackwardBenchmark(
