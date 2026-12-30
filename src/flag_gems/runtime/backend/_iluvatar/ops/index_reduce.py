@@ -63,9 +63,9 @@ def _combine(a, b, REDUCE: tl.constexpr):
     elif REDUCE == _MEAN:
         return a + b
     elif REDUCE == _AMAX:
-        return tl.maximum(a, b)
+        return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
     else:
-        return tl.minimum(a, b)
+        return tl.minimum(a, b, propagate_nan=tl.PropagateNan.ALL)
 
 
 @triton.jit

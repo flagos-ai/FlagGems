@@ -113,6 +113,39 @@ def test_index_reduce_duplicate_index_short_source(reduce, include_self):
 
 
 @pytest.mark.index_reduce_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar",
+    reason="Iluvatar linked-list index_reduce_ NaN regression",
+)
+@pytest.mark.parametrize("reduce", ["amax", "amin"])
+@pytest.mark.parametrize("include_self", [True, False])
+def test_index_reduce_iluvatar_nan(reduce, include_self):
+    dtype = torch.float32
+    device = flag_gems.device
+    inp = torch.tensor(
+        [[0.0, 0.0], [torch.nan, 5.0], [7.0, 8.0]], dtype=dtype, device=device
+    )
+    index = torch.tensor([0, 0, 1], dtype=torch.int64, device=device)
+    # The first two columns see NaN in opposite orders for either list order.
+    source = torch.tensor(
+        [[torch.nan, 2.0], [2.0, torch.nan], [3.0, 4.0]], dtype=dtype, device=device
+    )
+
+    # CoreX 4.4 native amin can drop NaNs at repeated indices.
+    ref_inp = utils.to_reference(inp.clone()).cpu()
+    ref_index = utils.to_reference(index).cpu()
+    ref_source = utils.to_reference(source).cpu()
+    ref_inp.index_reduce_(0, ref_index, ref_source, reduce, include_self=include_self)
+
+    res = flag_gems.index_reduce_(
+        inp, 0, index, source, reduce, include_self=include_self
+    )
+
+    assert res is inp
+    utils.gems_assert_close(inp, ref_inp, dtype=dtype, equal_nan=True)
+
+
+@pytest.mark.index_reduce_
 @pytest.mark.parametrize("reduce", REDUCE_MODES)
 @pytest.mark.parametrize("include_self", [True, False])
 def test_index_reduce_unique_index(reduce, include_self):
