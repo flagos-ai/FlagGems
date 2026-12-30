@@ -563,6 +563,10 @@ def _rank2_rows_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constex
     idx = tl.arange(0, L)
     a0 = tl.load(base + idx).to(tl.float32)
     a1 = tl.load(base + L + idx).to(tl.float32)
+    scale = tl.max(tl.maximum(tl.abs(a0), tl.abs(a1)), axis=0)
+    safe = tl.where(scale > 0.0, scale, 1.0)
+    a0 = a0 / safe
+    a1 = a1 / safe
     aa = tl.sum(a0 * a0, axis=0)
     bb = tl.sum(a1 * a1, axis=0)
     ab = tl.sum(a0 * a1, axis=0)
@@ -572,7 +576,7 @@ def _rank2_rows_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constex
     l1 = _rank2_small_sq(a0, a1, aa, bb, ab, l0)
     s0 = tl.sqrt(l0)
     s1 = tl.sqrt(l1)
-    tl.store(Out + b, W0 * s0 + W1 * s1)
+    tl.store(Out + b, (W0 * s0 + W1 * s1) * scale)
 
 
 @libentry()
@@ -584,6 +588,10 @@ def _rank2_cols_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constex
     idx = tl.arange(0, L)
     a0 = tl.load(base + idx * 2).to(tl.float32)
     a1 = tl.load(base + idx * 2 + 1).to(tl.float32)
+    scale = tl.max(tl.maximum(tl.abs(a0), tl.abs(a1)), axis=0)
+    safe = tl.where(scale > 0.0, scale, 1.0)
+    a0 = a0 / safe
+    a1 = a1 / safe
     aa = tl.sum(a0 * a0, axis=0)
     bb = tl.sum(a1 * a1, axis=0)
     ab = tl.sum(a0 * a1, axis=0)
@@ -593,7 +601,7 @@ def _rank2_cols_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constex
     l1 = _rank2_small_sq(a0, a1, aa, bb, ab, l0)
     s0 = tl.sqrt(l0)
     s1 = tl.sqrt(l1)
-    tl.store(Out + b, W0 * s0 + W1 * s1)
+    tl.store(Out + b, (W0 * s0 + W1 * s1) * scale)
 
 
 @libentry()
@@ -608,6 +616,10 @@ def _rank2_rows_pad_kernel(
     valid = idx < L
     a0 = tl.load(base + idx, mask=valid, other=0.0).to(tl.float32)
     a1 = tl.load(base + L + idx, mask=valid, other=0.0).to(tl.float32)
+    scale = tl.max(tl.maximum(tl.abs(a0), tl.abs(a1)), axis=0)
+    safe = tl.where(scale > 0.0, scale, 1.0)
+    a0 = a0 / safe
+    a1 = a1 / safe
     aa = tl.sum(a0 * a0, axis=0)
     bb = tl.sum(a1 * a1, axis=0)
     ab = tl.sum(a0 * a1, axis=0)
@@ -617,7 +629,7 @@ def _rank2_rows_pad_kernel(
     l1 = _rank2_small_sq(a0, a1, aa, bb, ab, l0)
     s0 = tl.sqrt(l0)
     s1 = tl.sqrt(l1)
-    tl.store(Out + b, W0 * s0 + W1 * s1)
+    tl.store(Out + b, (W0 * s0 + W1 * s1) * scale)
 
 
 @libentry()
@@ -632,6 +644,10 @@ def _rank2_cols_pad_kernel(
     valid = idx < L
     a0 = tl.load(base + idx * 2, mask=valid, other=0.0).to(tl.float32)
     a1 = tl.load(base + idx * 2 + 1, mask=valid, other=0.0).to(tl.float32)
+    scale = tl.max(tl.maximum(tl.abs(a0), tl.abs(a1)), axis=0)
+    safe = tl.where(scale > 0.0, scale, 1.0)
+    a0 = a0 / safe
+    a1 = a1 / safe
     aa = tl.sum(a0 * a0, axis=0)
     bb = tl.sum(a1 * a1, axis=0)
     ab = tl.sum(a0 * a1, axis=0)
@@ -641,7 +657,7 @@ def _rank2_cols_pad_kernel(
     l1 = _rank2_small_sq(a0, a1, aa, bb, ab, l0)
     s0 = tl.sqrt(l0)
     s1 = tl.sqrt(l1)
-    tl.store(Out + b, W0 * s0 + W1 * s1)
+    tl.store(Out + b, (W0 * s0 + W1 * s1) * scale)
 
 
 def _rank2_sigma_norm(Ab, B, M, N, mode):
@@ -661,7 +677,7 @@ def _rank2_sigma_norm(Ab, B, M, N, mode):
         L = max(M, N)
         w0, w1 = (1.0, 0.0) if mode == 0 else ((0.0, 1.0) if mode == 1 else (1.0, 1.0))
         out = torch.empty((B,), dtype=torch.float32, device=dev)
-        exact = _is_pow2(L)
+        exact = L >= 64 and _is_pow2(L)
         if M == 2:
             kern = _rank2_rows_kernel if exact else _rank2_rows_pad_kernel
         else:
@@ -674,7 +690,7 @@ def _rank2_sigma_norm(Ab, B, M, N, mode):
                     Ab,
                     out,
                     L=L,
-                    LP=_next_pow2(L),
+                    LP=max(64, _next_pow2(L)),
                     W0=w0,
                     W1=w1,
                     buffer_size_limit=2048,
@@ -1180,9 +1196,10 @@ def _svd_bidiag_sturm(Ab, B, M, N, mode):
         Wt = _native_contiguous(Ab.transpose(-2, -1))
     else:
         Wt = Ab
-    _bidiag_load_kernel[(triton.cdiv(K * R, 256), B)](
-        Wt, Wh, B, K * R, R, K * R, RP, PROW, BLOCK=256, buffer_size_limit=2048
-    )
+    with torch_device_fn.device(dev):
+        _bidiag_load_kernel[(triton.cdiv(K * R, 256), B)](
+            Wt, Wh, B, K * R, R, K * R, RP, PROW, BLOCK=256, buffer_size_limit=2048
+        )
 
     sc_h = torch.empty((B, _BD_L), dtype=torch.float32, device=dev)
     sc_l = torch.empty_like(sc_h)
@@ -1774,34 +1791,6 @@ def _fro_pack_kernel(X, Out, L: tl.constexpr, BG: tl.constexpr, BLOCK: tl.conste
     tl.store(Out + pid * BG + tl.arange(0, BG), res.to(Out.dtype.element_ty))
 
 
-@libentry()
-@triton.jit
-def _rowsum_tile_store_kernel(X, P, R: tl.constexpr, N: tl.constexpr, BN: tl.constexpr):
-    r = tl.arange(0, R)[:, None]
-    c = tl.arange(0, BN)[None, :]
-    acc = tl.zeros([R, BN], dtype=tl.float32)
-    for n0 in range(0, N, BN):
-        v = tl.load(X + r * N + (n0 + c)).to(tl.float32)
-        acc += tl.abs(v)
-    s = tl.sum(acc, axis=1)
-    tl.store(P + tl.arange(0, R), s)
-
-
-@libentry()
-@triton.jit
-def _group_reduce_kernel(
-    P, Out, B: tl.constexpr, M: tl.constexpr, IS_MIN: tl.constexpr
-):
-    b = tl.arange(0, B)[:, None]
-    m = tl.arange(0, M)[None, :]
-    v = tl.load(P + b * M + m)
-    if IS_MIN:
-        res = -tl.max(-v, axis=1)
-    else:
-        res = tl.max(v, axis=1)
-    tl.store(Out + tl.arange(0, B), res.to(Out.dtype.element_ty))
-
-
 def _is_pow2(n):
     return n > 0 and (n & (n - 1)) == 0
 
@@ -1981,39 +1970,77 @@ def _norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out_dtype):
         return out
     if _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
         return out
-    bn = min(_NM_BN, max(32, _next_pow2(N)))
-    pn = (N + bn - 1) // bn
-    sn_one = SN == 1
-    exact_n = sn_one and (N % bn == 0)
-    has_off = boff is not None
-    off = boff if has_off else A
-    work = M * pn
-    col_mode = mode == _MODE_COLMAX_P or mode == _MODE_COLMIN_P
-    if col_mode and B <= 64 and work <= _NM_SIMPLE_WORK:
-        _norm_simple_kernel[(B,)](
-            A,
-            off,
-            out,
-            B,
-            M,
-            N,
-            SB,
-            SM,
-            SN,
-            pn,
-            MODE=mode,
-            HAS_OFF=has_off,
-            EXACT=exact_n,
-            SN_ONE=sn_one,
-            BLOCK_N=bn,
-            buffer_size_limit=2048,
-        )
-        return out
+    with torch_device_fn.device(dev):
+        bn = min(_NM_BN, max(32, _next_pow2(N)))
+        pn = (N + bn - 1) // bn
+        sn_one = SN == 1
+        exact_n = sn_one and (N % bn == 0)
+        has_off = boff is not None
+        off = boff if has_off else A
+        work = M * pn
+        col_mode = mode == _MODE_COLMAX_P or mode == _MODE_COLMIN_P
+        if col_mode and B <= 64 and work <= _NM_SIMPLE_WORK:
+            _norm_simple_kernel[(B,)](
+                A,
+                off,
+                out,
+                B,
+                M,
+                N,
+                SB,
+                SM,
+                SN,
+                pn,
+                MODE=mode,
+                HAS_OFF=has_off,
+                EXACT=exact_n,
+                SN_ONE=sn_one,
+                BLOCK_N=bn,
+                buffer_size_limit=2048,
+            )
+            return out
 
-    if col_mode:
-        op = _NM_MAX_P if mode == _MODE_COLMAX_P else _NM_MIN_P
-        part = torch.empty((B * pn,), dtype=torch.float32, device=dev)
-        _colsum_part_kernel[(B * pn,)](
+        if col_mode:
+            op = _NM_MAX_P if mode == _MODE_COLMAX_P else _NM_MIN_P
+            part = torch.empty((B * pn,), dtype=torch.float32, device=dev)
+            _colsum_part_kernel[(B * pn,)](
+                A,
+                off,
+                part,
+                B,
+                M,
+                N,
+                SB,
+                SM,
+                SN,
+                pn,
+                OP=op,
+                HAS_OFF=has_off,
+                EXACT=exact_n,
+                SN_ONE=sn_one,
+                BLOCK_N=bn,
+                buffer_size_limit=2048,
+            )
+            _colsum_final_kernel[(B,)](
+                part,
+                out,
+                B,
+                pn,
+                OP=op,
+                BLOCK=64,
+                buffer_size_limit=2048,
+            )
+            return out
+
+        is_fro = mode == _MODE_FRO_P
+        op = _NM_MAX_P if mode == _MODE_ROWMAX_P else _NM_MIN_P
+        per = max(1, (_NM_TARGET_PROGS + B - 1) // B)
+        bm = min(64, max(1, _next_pow2((M + per - 1) // per)))
+        mb = (M + bm - 1) // bm
+        exact = exact_n and (M % bm == 0)
+        ntasks = B * mb
+        part = torch.empty((ntasks * bm,), dtype=torch.float32, device=dev)
+        _rowsum_part_kernel[(ntasks,)](
             A,
             off,
             part,
@@ -2023,65 +2050,28 @@ def _norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out_dtype):
             SB,
             SM,
             SN,
-            pn,
-            OP=op,
+            mb,
+            ntasks,
             HAS_OFF=has_off,
-            EXACT=exact_n,
+            FRO=is_fro,
+            EXACT=exact,
             SN_ONE=sn_one,
+            BLOCK_M=bm,
             BLOCK_N=bn,
             buffer_size_limit=2048,
         )
-        _colsum_final_kernel[(B,)](
+        _rowsum_final_kernel[(B,)](
             part,
             out,
             B,
-            pn,
+            M,
+            mb * bm,
             OP=op,
+            SUM=is_fro,
+            SQRT=is_fro,
             BLOCK=64,
             buffer_size_limit=2048,
         )
-        return out
-
-    is_fro = mode == _MODE_FRO_P
-    op = _NM_MAX_P if mode == _MODE_ROWMAX_P else _NM_MIN_P
-    per = max(1, (_NM_TARGET_PROGS + B - 1) // B)
-    bm = min(64, max(1, _next_pow2((M + per - 1) // per)))
-    mb = (M + bm - 1) // bm
-    exact = exact_n and (M % bm == 0)
-    ntasks = B * mb
-    part = torch.empty((ntasks * bm,), dtype=torch.float32, device=dev)
-    _rowsum_part_kernel[(ntasks,)](
-        A,
-        off,
-        part,
-        B,
-        M,
-        N,
-        SB,
-        SM,
-        SN,
-        mb,
-        ntasks,
-        HAS_OFF=has_off,
-        FRO=is_fro,
-        EXACT=exact,
-        SN_ONE=sn_one,
-        BLOCK_M=bm,
-        BLOCK_N=bn,
-        buffer_size_limit=2048,
-    )
-    _rowsum_final_kernel[(B,)](
-        part,
-        out,
-        B,
-        M,
-        mb * bm,
-        OP=op,
-        SUM=is_fro,
-        SQRT=is_fro,
-        BLOCK=64,
-        buffer_size_limit=2048,
-    )
     return out
 
 
@@ -2122,6 +2112,24 @@ def linalg_matrix_norm(
                 f"linalg_matrix_norm: Order {ord} not supported. "
                 "Use 1, -1, 2, -2, inf, -inf."
             )
+
+    m, n = (A.shape[d] for d in dim)
+    if not m or not n:
+        # Sum reductions have zero as identity; extrema over empty axes do not.
+        if (
+            abs(ord_val or 0) == 2
+            or (not n and abs(ord_val or 0) == 1)
+            or (not m and math.isinf(ord_val or 0))
+        ):
+            raise IndexError("matrix_norm: reduction over an empty dimension")
+        shape = [
+            1 if i in dim else v
+            for i, v in enumerate(A.shape)
+            if keepdim or i not in dim
+        ]
+        return _store_out(
+            torch.zeros(shape, device=A.device, dtype=dtype or A.dtype), out
+        )
 
     is_svd = (is_str and ord == "nuc") or (ord_val is not None and abs(ord_val) == 2.0)
     if is_svd:

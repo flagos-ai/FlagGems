@@ -597,3 +597,29 @@ def test_klx_small_singular_value(length, transpose):
     expected = torch.linalg.matrix_norm(a, ord=-2)
     result = flag_gems.linalg_matrix_norm(a.to(flag_gems.device), -2)
     utils.gems_assert_close(result.cpu(), expected, torch.float32)
+
+
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX rank-two and empty reductions"
+)
+@pytest.mark.parametrize("shape", [(2, 2), (2, 3), (3, 2), (4, 0), (0, 4), (0, 0)])
+@pytest.mark.parametrize(
+    "order", ["fro", "nuc", 1, -1, 2, -2, float("inf"), -float("inf")]
+)
+def test_klx_matrix_norm_scale_empty(shape, order):
+    x = torch.zeros((2, *shape))
+    if x.numel():
+        x[0, 0, 0] = 2e10
+        x[0, 1, 1] = 1e10
+    # Only singular-value orders exercise the rank-two kernels.
+    y = x.to(flag_gems.device)
+    try:
+        ref = torch.linalg.matrix_norm(x, ord=order)
+    except (IndexError, RuntimeError) as e:
+        with pytest.raises(type(e)):
+            flag_gems.linalg_matrix_norm(y, ord=order)
+    else:
+        utils.gems_assert_close(
+            flag_gems.linalg_matrix_norm(y, ord=order), ref, x.dtype
+        )
