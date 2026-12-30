@@ -594,6 +594,7 @@ from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
+from .embedding_bag_backward import _embedding_bag_backward, embedding_bag_backward
 from .embedding_renorm_ import embedding_renorm_
 from .embedding_spmdm import embedding_spmdm
 from .embedding_spmdm_grad import embedding_spmdm_grad
@@ -1507,6 +1508,7 @@ __all__ = [
     "_cummin_helper",
     "_dyn_quant_pack_4bit_weight",
     "_embedding_bag",
+    "_embedding_bag_backward",
     "_embedding_bag_dense_backward",
     "_embedding_bag_forward_only",
     "_euclidean_dist",
@@ -1966,6 +1968,7 @@ __all__ = [
     "embedding",
     "embedding_backward",
     "embedding_bag",
+    "embedding_bag_backward",
     "embedding_dense_backward",
     "embedding_renorm_",
     "embedding_spmdm",
