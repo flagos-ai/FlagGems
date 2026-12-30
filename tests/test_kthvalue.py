@@ -164,3 +164,38 @@ def test_kthvalue_backward(shape, dim, k, keepdim, dtype):
         out_grad, res_indices, shape, dim, keepdim
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
+
+
+@pytest.mark.kthvalue
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin radix and peel paths"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int16, torch.int32]
+)
+@pytest.mark.parametrize("k", [5, 9])
+def test_klx_kthvalue_radix_keys(dtype, k):
+    keys = [-7, 4, 0, -2, 3, -4, 0, 8, 1]
+    if dtype.is_floating_point:
+        keys[2] = -0.0
+        keys[7] = float("nan")
+    x = torch.tensor([keys, keys[::-1]], dtype=dtype)
+    v, i = flag_gems.kthvalue(x.to(flag_gems.device), k, dim=1)
+    # Signed zeros tie. Check that the returned index points at the selected value.
+    want = x.float().sort(dim=1).values[:, k - 1].to(dtype)
+    torch.testing.assert_close(v.cpu(), want, equal_nan=True, rtol=0, atol=0)
+    torch.testing.assert_close(
+        x.gather(1, i.cpu()[:, None])[:, 0], v.cpu(), equal_nan=True, rtol=0, atol=0
+    )
+
+
+@pytest.mark.kthvalue
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin multi-tile peel"
+)
+def test_klx_kthvalue_peel_tail():
+    x = torch.arange(520, -1, -1, dtype=torch.float32).view(1, -1)
+    v, i = flag_gems.kthvalue(x.to(flag_gems.device), 4, dim=1)
+    want = torch.kthvalue(x, 4, dim=1)
+    torch.testing.assert_close(v.cpu(), want.values)
+    torch.testing.assert_close(i.cpu(), want.indices)

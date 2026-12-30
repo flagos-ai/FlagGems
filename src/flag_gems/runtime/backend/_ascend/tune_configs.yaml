@@ -1416,3 +1416,9 @@ linear:
     BLOCK_M: 64
     BLOCK_N: 128
     BLOCK_K: 128
+
+conv3d_forward:
+- META:
+    BLOCK_NI_DO_HO_WO: 256
+    BLOCK_CO: 16
+    BLOCK_CI: 16

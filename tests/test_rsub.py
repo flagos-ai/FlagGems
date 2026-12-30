@@ -17,6 +17,7 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
 from .accuracy_utils import (
     FLOAT_DTYPES,
     POINTWISE_SHAPES,
@@ -251,3 +252,178 @@ def test_rsub_backward_mixed_dtype_broadcast(values):
     actual = torch.autograd.grad(flag_gems.rsub_tensor(*inputs), inputs, grad)
     for actual_grad, expected_grad in zip(actual, expected):
         gems_assert_equal(actual_grad, to_reference(expected_grad))
+
+
+@pytest.mark.rsub
+@pytest.mark.rsub_tensor
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Issues #3267: Ascend NPU does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.parametrize(
+    "shape_a, shape_b",
+    [((4, 6), (4, 6)), ((3, 1, 5), (1, 4, 5)), ((), ())],
+)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize(
+    "operand_types", ["complex_complex", "complex_real", "real_complex"]
+)
+@pytest.mark.parametrize("alpha", [1j, 0.5 + 0.5j])
+def test_rsub_tensor_complex_alpha(
+    shape_a, shape_b, dtype, operand_types, alpha, caplog
+):
+    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float16
+    if operand_types == "complex_complex":
+        inp = utils.randn(shape_a, dtype=dtype, device=flag_gems.device)
+        other = utils.randn(shape_b, dtype=dtype, device=flag_gems.device)
+    elif operand_types == "complex_real":
+        inp = utils.randn(shape_a, dtype=dtype, device=flag_gems.device)
+        other = torch.randn(shape_b, dtype=real_dtype, device=flag_gems.device)
+    else:
+        inp = torch.randn(shape_a, dtype=real_dtype, device=flag_gems.device)
+        other = utils.randn(shape_b, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    ref_other = utils.to_reference(other, True)
+
+    ref_out = torch.rsub(ref_inp, ref_other, alpha=alpha)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.rsub_tensor)):
+        res_out = flag_gems.rsub_tensor(inp, other, alpha=alpha)
+
+    assert f"{utils.gems_log_prefix(flag_gems.rsub_tensor)} RSUB_TENSOR" in caplog.text
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.rsub
+@pytest.mark.rsub_scalar
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.rsub_scalar is not flag_gems.ops.rsub_scalar,
+    reason="requires the generic rsub_scalar implementation",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Issues #3267: Ascend NPU does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize("other", [2, 2.5, 1.5 - 0.5j])
+@pytest.mark.parametrize("alpha", [1j, 0.5 + 0.5j])
+def test_rsub_scalar_complex_alpha(dtype, other, alpha, caplog):
+    inp = utils.randn((4, 6), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    expected_dtype = torch.result_type(torch.empty((), dtype=dtype), other)
+
+    ref_out = torch.rsub(ref_inp, other, alpha=alpha)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.rsub_scalar)):
+        res_out = flag_gems.rsub_scalar(inp, other, alpha=alpha)
+
+    assert f"{utils.gems_log_prefix(flag_gems.rsub_scalar)} RSUB_SCALAR" in caplog.text
+    utils.gems_assert_close(res_out, ref_out, expected_dtype)
+
+
+@pytest.mark.rsub
+@pytest.mark.rsub_tensor
+@pytest.mark.rsub_scalar
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor
+    or flag_gems.rsub_scalar is not flag_gems.ops.rsub_scalar,
+    reason="requires the generic rsub implementation",
+)
+def test_rsub_rejects_complex_alpha_for_real_tensors():
+    inp = torch.randn((4, 6), dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="alpha must not be complex"):
+        flag_gems.rsub_tensor(inp, inp, alpha=1j)
+    with pytest.raises(RuntimeError, match="alpha must not be complex"):
+        flag_gems.rsub_scalar(inp, 2.0, alpha=1j)
+
+
+@pytest.mark.rsub
+@pytest.mark.rsub_tensor
+@pytest.mark.rsub_scalar
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor
+    or flag_gems.rsub_scalar is not flag_gems.ops.rsub_scalar,
+    reason="requires the generic rsub implementation",
+)
+def test_rsub_rejects_boolean_alpha_for_complex_tensors():
+    inp = utils.randn((4, 6), dtype=torch.complex64, device=flag_gems.device)
+    with pytest.raises(
+        RuntimeError, match="Boolean alpha only supported for Boolean results"
+    ):
+        flag_gems.rsub_tensor(inp, inp, alpha=True)
+    with pytest.raises(
+        RuntimeError, match="Boolean alpha only supported for Boolean results"
+    ):
+        flag_gems.rsub_scalar(inp, 2.0, alpha=True)
+
+
+@pytest.mark.rsub_backward
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor
+    or flag_gems.rsub_scalar is not flag_gems.ops.rsub_scalar,
+    reason="requires the generic rsub implementation",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Issues #3267: Ascend NPU does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize("alpha", [1j, 0.5 + 0.5j])
+def test_rsub_backward_complex_alpha(dtype, alpha, caplog):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
+        pytest.skip(
+            "Native torch_gcu complex32 rsub autograd reference aborts on device"
+        )
+    inp = utils.randn((4, 6), dtype=dtype, device=flag_gems.device)
+    other = utils.randn((4, 6), dtype=dtype, device=flag_gems.device)
+    grad = utils.randn((4, 6), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().requires_grad_()
+
+    ref_grads = torch.autograd.grad(
+        torch.rsub(ref_inp, ref_other, alpha=alpha),
+        (ref_inp, ref_other),
+        utils.to_reference(grad),
+    )
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.rsub_tensor)):
+        res_out = flag_gems.rsub_tensor(res_inp, res_other, alpha=alpha)
+        res_grads = torch.autograd.grad(res_out, (res_inp, res_other), grad)
+
+    assert f"{utils.gems_log_prefix(flag_gems.rsub_tensor)} RSUB_TENSOR" in caplog.text
+    for res_grad, ref_grad in zip(res_grads, ref_grads):
+        utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+    scalar = 1.5 - 0.5j
+    ref_scalar_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_scalar_inp = inp.detach().requires_grad_()
+    (ref_grad,) = torch.autograd.grad(
+        torch.rsub(ref_scalar_inp, scalar, alpha=alpha),
+        ref_scalar_inp,
+        utils.to_reference(grad),
+    )
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.rsub_scalar)):
+        res_scalar_out = flag_gems.rsub_scalar(res_scalar_inp, scalar, alpha=alpha)
+        (res_grad,) = torch.autograd.grad(res_scalar_out, res_scalar_inp, grad)
+
+    assert f"{utils.gems_log_prefix(flag_gems.rsub_scalar)} RSUB_SCALAR" in caplog.text
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
