@@ -305,24 +305,29 @@ def test_ast_exec_without_torch_in_scope_still_resolves_non_autograd_keys():
     """Keep compatibility with host-only AST exec tests (test_dynamic_override.py)
     that instantiate GeneralOpRegistrar without torch in globals."""
     tree = ast.parse(OP_REGISTRAR_PATH.read_text())
-    cls = next(
+    body_nodes = [
         node
         for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
-    )
+        if isinstance(node, ast.Assign)
+        or (isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar")
+    ]
     scope = {
         "DeviceDetector": lambda: types.SimpleNamespace(
-            dispatch_key="CUDA", vendor="test", vendor_name="test"
+            dispatch_key="CUDA", vendor="test", vendor_name="test", name="cuda"
         ),
-        "common": types.SimpleNamespace(
-            vendors=types.SimpleNamespace(ASCEND="ascend", CAMBRICON="cambricon")
-        ),
+        "common": types.SimpleNamespace(vendors=op_registrar_mod.common.vendors),
         "backend": types.SimpleNamespace(get_unused_ops=lambda _vendor: []),
+        "error": types.SimpleNamespace(
+            register_error=lambda e: (_ for _ in ()).throw(e)
+        ),
     }
     exec(
-        compile(ast.Module(body=[cls], type_ignores=[]), "<registrar class>", "exec"),
+        compile(
+            ast.Module(body=body_nodes, type_ignores=[]), "<registrar class>", "exec"
+        ),
         scope,
     )
+    assert "torch" not in scope
     registered = []
     library = types.SimpleNamespace(
         impl=lambda key, fn, device: registered.append((key, fn, device))
