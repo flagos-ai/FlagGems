@@ -70,17 +70,6 @@ def sum_to_shape(grad, shape):
     dims = tuple(
         (i for i in range(grad.ndim) if expanded[i] == 1 and grad.shape[i] != 1)
     )
-    if (
-        device.vendor_name == "kunlunxin"
-        and dims
-        and grad.dtype in (torch.float16, torch.float32, torch.bfloat16)
-    ):
-        # The generic strided broadcast reduction loses columns on P800.
-        # Use the backend reduction and round only after FP32 accumulation.
-        from flag_gems import sum_dim
-
-        reduced = sum_dim(grad, list(dims), keepdim=True, dtype=torch.float32)
-        return reduced.to(grad.dtype).reshape(shape)
     outer = tuple((i for i in range(grad.ndim) if i not in dims))
     osh = tuple((grad.shape[i] for i in outer))
     rsh = tuple((grad.shape[i] for i in dims))
@@ -100,20 +89,6 @@ def sum_to_shape(grad, shape):
     return out
 
 
-_KLX = tl.constexpr(device.vendor_name == "kunlunxin")
-
-
-@triton.jit
-def _pow_round(x, dtype: tl.constexpr):
-    # Preserve the intermediate BF16 rounding of the individual ATen ops.
-    # XPU may otherwise elide a cast immediately followed by its inverse.
-    if _KLX and dtype == tl.bfloat16:
-        bits = x.to(tl.int32, bitcast=True)
-        rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
-        return tl.where(x != x, x, rounded.to(tl.float32, bitcast=True))
-    return x.to(dtype).to(x.dtype)
-
-
 @pointwise_dynamic(
     promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG"), (0, 1, 2, 3, "BOOL_TO_LONG")],
     # Both derivatives together exceed the Ascend 910B unified buffer at 512.
@@ -128,12 +103,12 @@ def tensor_tensor_gradient(x, exponent, result, g):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a, e = (x.to(compute), exponent.to(compute))
-    em1 = _pow_round(e - 1, dtype)
-    power = _pow_round(libdevice.pow(a, em1), dtype)
-    scale = _pow_round(e * power, dtype)
+    em1 = (e - 1).to(dtype).to(compute)
+    power = libdevice.pow(a, em1).to(dtype).to(compute)
+    scale = (e * power).to(dtype).to(compute)
     dx = tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
-    logx = _pow_round(libdevice.log(a), dtype)
-    logscale = _pow_round(result.to(compute) * logx, dtype)
+    logx = libdevice.log(a).to(dtype).to(compute)
+    logscale = (result.to(compute) * logx).to(dtype).to(compute)
     de = g.to(compute) * tl.where((a == 0) & (e >= 0), 0, logscale)
     return (dx, de.to(dtype))
 
@@ -144,9 +119,9 @@ def tensor_tensor_base_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a, e = x.to(compute), exponent.to(compute)
-    em1 = _pow_round(e - 1, dtype)
-    power = _pow_round(libdevice.pow(a, em1), dtype)
-    scale = _pow_round(e * power, dtype)
+    em1 = (e - 1).to(dtype).to(compute)
+    power = libdevice.pow(a, em1).to(dtype).to(compute)
+    scale = (e * power).to(dtype).to(compute)
     return tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
 
 
@@ -156,8 +131,8 @@ def tensor_tensor_exponent_gradient(x, exponent, result, g):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a, e = x.to(compute), exponent.to(compute)
-    logx = _pow_round(libdevice.log(a), dtype)
-    scale = _pow_round(result.to(compute) * logx, dtype)
+    logx = libdevice.log(a).to(dtype).to(compute)
+    scale = (result.to(compute) * logx).to(dtype).to(compute)
     return (g.to(compute) * tl.where((a == 0) & (e >= 0), 0, scale)).to(dtype)
 
 
@@ -372,7 +347,7 @@ class _PowTensorTensor(torch.autograd.Function):
         ctx.save_for_backward(x, exponent, result)
         ctx.dense_plan = None
         if (
-            device.vendor_name not in ("ascend", "kunlunxin")
+            device.vendor_name != "ascend"
             and all(ctx.needs_input_grad)
             and x.dtype in (torch.float16, torch.float32, torch.bfloat16)
             and x.dtype == exponent.dtype == result.dtype
@@ -390,6 +365,12 @@ class _PowTensorTensor(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, exponent, result = ctx.saved_tensors
+        if device.vendor_name == "kunlunxin":
+            from _kunlunxin.utils.pow_backward import _tensor_tensor_backward
+
+            return _tensor_tensor_backward(
+                x, exponent, result, grad, ctx.needs_input_grad
+            )
         # A frozen operand does not need its derivative, temporary buffer, or
         # broadcast reduction. Keep the established arithmetic/rounding order.
         need_x, need_exponent = ctx.needs_input_grad
