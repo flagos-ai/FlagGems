@@ -161,6 +161,79 @@ def test_safe_softmax_backward_empty(dtype):
 
 
 @pytest.mark.safe_softmax_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_safe_softmax_backward_input_dtype_differs(dtype):
+    """``input_dtype`` may differ from ``output.dtype`` (the forward may
+    convert via the ``dtype`` argument): the gradient must come back in the
+    input dtype while reading the output in its own storage dtype."""
+    shape, dim = (64, 32), 1
+    # fp16 input with an fp32 forward output: gradient returned in fp16.
+    if dtype == torch.float32:
+        input_dtype, output_dtype = torch.float16, torch.float32
+    else:
+        input_dtype, output_dtype = dtype, torch.float32
+    inp = torch.rand(shape, dtype=input_dtype, device=flag_gems.device) * 12.0 - 6.0
+    inp[7, :] = float("-inf")
+    output = torch.ops.aten._safe_softmax(
+        inp, dim, dtype=output_dtype if input_dtype != torch.float32 else None
+    )
+    assert output.dtype == output_dtype
+    grad_output = torch.randn(shape, dtype=output_dtype, device=flag_gems.device)
+
+    ref_grad_output = utils.to_reference(grad_output, True)
+    ref_output = utils.to_reference(output, True)
+    ref_grad_input = _reference_safe_softmax_backward(
+        ref_grad_output, ref_output, dim, ref_grad_output.dtype
+    ).to(input_dtype)
+
+    res_grad_input = flag_gems.safe_softmax_backward(
+        grad_output, output, dim, input_dtype
+    )
+    assert res_grad_input.dtype == input_dtype
+    utils.gems_assert_close(
+        res_grad_input, ref_grad_input, input_dtype, reduce_dim=shape[dim]
+    )
+
+
+@pytest.mark.safe_softmax_backward
+@utils._SKIP_FP64
+def test_safe_softmax_backward_fp64_accumulation():
+    """fp64 inputs keep native double accumulation: gradients beyond the fp32
+    dynamic range (e.g. 1e40) must not overflow to NaN."""
+    if not utils.fp64_is_supported:
+        pytest.skip("FP64 is not supported on this backend")
+    shape, dim = (64, 32), 1
+    inp = torch.rand(shape, dtype=torch.float64, device=flag_gems.device) * 12.0 - 6.0
+    inp[7, :] = float("-inf")
+    output = torch.ops.aten._safe_softmax(inp, dim)
+    # Upstream gradients spanning the fp32 range boundary: values above ~1e39
+    # overflow fp32 accumulation, values below it must stay exact.
+    grad_output = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    grad_output[0, :] *= 1e-45  # subnormal-fp32 scale
+    grad_output[1, :] *= 1e40  # overflows fp32 to inf
+    grad_output[2, :] *= 1e30  # large but inside fp32 range
+
+    ref_grad_output = utils.to_reference(grad_output, True)
+    ref_output = utils.to_reference(output, True)
+    ref_grad_input = _reference_safe_softmax_backward(
+        ref_grad_output, ref_output, dim, ref_grad_output.dtype
+    )
+
+    res_grad_input = flag_gems.safe_softmax_backward(
+        grad_output, output, dim, torch.float64
+    )
+    assert res_grad_input.dtype == torch.float64
+    # The overflowing row is the discriminating case: fp32 accumulation would
+    # produce NaN/inf where the fp64 kernel keeps a finite gradient.
+    assert torch.isfinite(
+        res_grad_input[1]
+    ).all(), "fp64 accumulation expected: gradient overflowed through fp32"
+    utils.gems_assert_close(
+        res_grad_input, ref_grad_input, torch.float64, reduce_dim=shape[dim]
+    )
+
+
+@pytest.mark.safe_softmax_backward
 @pytest.mark.parametrize("shape_dim", SAFE_SOFTMAX_BACKWARD_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_safe_softmax_backward_autograd(shape_dim, dtype):
@@ -202,6 +275,19 @@ def test_safe_softmax_backward_dispatch():
     global ``flag_gems.use_gems()`` context manager, a private Library tears
     the override down in ``finally`` and leaves the native chain measured
     above untouched."""
+    # Forward-only vendor overrides (``_cambricon`` / ``_kunlunxin`` /
+    # ``_sunrise``) replace ``flag_gems._safe_softmax`` with a forward-only
+    # kernel and intentionally omit the Autograd fallthrough from
+    # ``_FULL_CONFIG``, so the bridge asserted below cannot exist there.
+    # Ascend keeps the bridge via its backend-scoped registration.
+    bridge_expected = (
+        flag_gems._safe_softmax is flag_gems.ops._safe_softmax
+        or flag_gems.vendor_name == "ascend"
+    )
+    if not bridge_expected:
+        pytest.skip(
+            "forward-only vendor override does not register the autograd bridge"
+        )
     shape, dim = (64, 32), 1
     inp = torch.rand(shape, dtype=torch.float32, device=flag_gems.device) * 12.0 - 6.0
     inp[5, :] = float("-inf")
@@ -213,20 +299,24 @@ def test_safe_softmax_backward_dispatch():
     (ref_grad_input,) = torch.autograd.grad(ref_out, (ref_inp,), (ref_grad_output,))
 
     lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
         flag_gems.only_enable(lib=lib, include=["_safe_softmax"])
         # Route through the real ATen dispatch entry: calling
         # ``_SafeSoftmaxFunction.apply`` directly would hide a registration
         # failure of the Autograd fallthrough.
         assert (
-            flag_gems._safe_softmax is flag_gems.ops._safe_softmax
-            or flag_gems.vendor_name == "ascend"
+            bridge_expected
         ), "_SafeSoftmaxFunctionBackward registration expected on this backend"
         x = inp.clone().requires_grad_(True)
         out = torch.ops.aten._safe_softmax(x, dim)
         (res_grad_input,) = torch.autograd.grad(out, (x,), (grad_output,))
     finally:
         lib._destroy()
+        # ``only_enable`` overwrites the module-global registrar; restore it so
+        # a destroyed-library registrar does not leak into the rest of the
+        # session (see tests/test_mul.py).
+        flag_gems.current_work_registrar = previous_registrar
 
     utils.gems_assert_close(
         res_grad_input, ref_grad_input, torch.float32, reduce_dim=shape[dim]
@@ -238,6 +328,16 @@ def test_safe_softmax_backward_reaches_triton_kernel():
     """Structural proof that the FlagGems ``_safe_softmax`` forward runs the
     autograd bridge and the bridge calls this PR's Triton kernel (spy call
     count == 1)."""
+    # Same guard as the dispatch test: under forward-only vendor overrides the
+    # forward returns a tensor with ``grad_fn is None`` (no Autograd
+    # fallthrough), so the structural assertions below cannot hold.
+    if (
+        flag_gems._safe_softmax is not flag_gems.ops._safe_softmax
+        and flag_gems.vendor_name != "ascend"
+    ):
+        pytest.skip(
+            "forward-only vendor override does not register the autograd bridge"
+        )
     import sys
 
     from flag_gems.ops._safe_softmax import (  # noqa: flag_gems_dispatch
