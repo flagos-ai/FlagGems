@@ -5,6 +5,13 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# Ascend's aclnn special ops reject int8 input, so the reference call in the
+# small-int tests below would raise there (see tools/ascend-daily-op-blacklist.txt).
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aclnn special ops don't accept int8 input on Ascend",
+)
+
 
 @pytest.mark.special_logit
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -209,6 +216,7 @@ def test_special_logit_out_inf_input(dtype):
 # logit maps 0 -> -inf, 1 -> +inf and values outside [0, 1] -> NaN; the full
 # int grids cover all three regions, so the comparison uses NaN-mask equality.
 @pytest.mark.special_logit
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 def test_special_logit_small_int(shape, dtype):
@@ -226,11 +234,12 @@ def test_special_logit_small_int(shape, dtype):
     assert act_out.dtype == torch.float32
     ref_nan_mask = torch.isnan(ref_out)
     act_nan_mask = torch.isnan(act_out)
-    assert torch.equal(ref_nan_mask.cpu(), act_nan_mask.cpu())
+    utils.gems_assert_equal(ref_nan_mask.cpu(), act_nan_mask.cpu())
     utils.gems_assert_close(act_out, ref_out, torch.float32, equal_nan=True)
 
 
 @pytest.mark.special_logit_out
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 def test_special_logit_out_small_int(shape, dtype):
