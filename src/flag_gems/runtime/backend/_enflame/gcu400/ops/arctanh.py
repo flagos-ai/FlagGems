@@ -72,6 +72,8 @@ def arctanh_kernel(x_ptr, y_ptr, N_total, BLOCK: tl.constexpr):
         x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
         r = tl.rsqrt(1.0 - x)
         val = tl.log((1.0 + x) * r * r)
+        # Preserve the sign bit of +/-0.0; the identity yields +0.0 for x = -0.0.
+        val = tl.where(x == 0.0, x, val)
         y = val.to(y_ptr.dtype.element_ty) * 0.5
         tl.store(y_ptr + off, y, mask=mask)
 

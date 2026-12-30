@@ -27,6 +27,8 @@ from ._op_spec_utils import (
 
 # sinh promotes integral inputs to float in ATen, so 1-byte ints are accepted.
 
+# sinh promotes integral inputs to float in ATen, so 1-byte ints are accepted.
+
 
 @pytest.mark.sinh
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -107,6 +109,16 @@ def test_sinh_spec_float(shape, dtype, value_range):
 @pytest.mark.parametrize("dtype", SINH_INT_DTYPES)
 @pytest.mark.parametrize("shape", SPEC_SHAPES)
 def test_sinh_spec_int_promote(shape, dtype, value_range):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and value_range[0] in ("[0,max]", "[min,0]")
+    ):
+        pytest.skip(
+            "enflame device reference has no native FP64 (float64 degrades to "
+            "float32) so aten fp32 sinh drifts past the fp32 tolerance and "
+            "early-overflows over the full integer window; --ref cpu covers it"
+        )
     # Integer inputs promote to float32 exactly as ATen does. The kernel uses
     # libdevice.sinh (same primitive as ATen's ::sinh), so the full dtype
     # window including the [0,max]/[min,0] extremes compares at the standard
@@ -212,6 +224,11 @@ def test_sinh_scalar_params(dtype, scalar):
 @pytest.mark.parametrize("scalar", [0, 1, -1, 127, -128])
 @pytest.mark.parametrize("dtype", SINH_INT_DTYPES)
 def test_sinh_int_extreme_values(dtype, scalar):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int64 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten torch.sinh on int64 aborts RC=250; "
+            "--ref cpu covers the int64 path"
+        )
     # Small-range int tensors holding the dtype's own boundary values,
     # probing the promote-to-fp32 path at both ends of the window.
     inp = torch.tensor([scalar], dtype=dtype, device=flag_gems.device)
