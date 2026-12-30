@@ -387,6 +387,22 @@ def test_addbmm_backward_broadcast_bias(m, n, bias_shape):
 
 
 @pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend bias reduction")
+@pytest.mark.parametrize("shape", [(), (2,), (2, 1)])
+def test_addbmm_backward_scale_before_bias_reduction(shape):
+    # Two unscaled values exceed FP32 range, but the bias gradient is finite.
+    device = flag_gems.device
+    bias = torch.zeros(shape, device=device, requires_grad=True)
+    x = torch.ones((1, 2, 16), device=device)
+    y = torch.ones((1, 16, 2), device=device)
+    grad = torch.full((2, 2), 2.0**127, device=device)
+    out = flag_gems.addbmm(bias, x, y, beta=0.25)
+    (actual,) = torch.autograd.grad(out, bias, grad)
+    expected = (grad.cpu() * 0.25).sum_to_size(shape)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.addbmm_backward
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dtype promotion")
 def test_addbmm_backward_promoted_gradients():
     bias = torch.randn((4, 8), device=flag_gems.device, requires_grad=True)
@@ -470,3 +486,40 @@ def test_addbmm_backward_unused_expanded_input(target, promote):
     expected = (0.75, -0.5 * n, -0.5 * m)[target]
     actual = actual.cpu()
     torch.testing.assert_close(actual, torch.full_like(actual, expected))
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend cached launch")
+@pytest.mark.parametrize("m", [1, 32])
+def test_addbmm_backward_cached_scalars_and_stream(m, caplog):
+    device = flag_gems.device
+    grad = torch.ones((m, 64), device=device)
+    x = torch.ones((2, m, 128), device=device)
+    y = torch.ones((2, 128, 64), device=device)
+    flag_gems.addbmm_backward(grad, x, y)
+    stream = torch.npu.Stream(device=grad.device)
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream), caplog.at_level(logging.DEBUG):
+        result = flag_gems.addbmm_backward(grad * 2, x, y, alpha=-0.25, beta=0.75)
+        copies = [t.clone() for t in result]
+    stream.synchronize()
+    assert "GEMS_ASCEND ADDBMM_BACKWARD" in caplog.messages
+    for actual, value in zip(copies, (1.5, -32.0, -0.5 * m)):
+        actual = actual.cpu()
+        torch.testing.assert_close(actual, torch.full_like(actual, value))
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend Cube precision")
+@pytest.mark.parametrize("m,n", [(4, 8), (32, 64), (129, 131)])
+def test_addbmm_backward_fp32_cancellation(m, n):
+    # Rounding dot inputs to a 10-bit mantissa would erase this residual.
+    grad = torch.zeros((m, n))
+    grad[:2, :2] = torch.tensor([[1 + 2**-13, -1.0], [-1.0, 1.0]])
+    x = torch.full((2, m, 128), 128.0, device=flag_gems.device)
+    y = torch.full((2, 128, n), 128.0, device=flag_gems.device)
+    _, gx, gy = flag_gems.addbmm_backward(grad.to(flag_gems.device), x, y)
+    want_x = (grad.sum(1) * 128)[None, :, None].expand(x.shape)
+    want_y = (grad.sum(0) * 128)[None, None, :].expand(y.shape)
+    torch.testing.assert_close(gx.cpu(), want_x, rtol=0, atol=0)
+    torch.testing.assert_close(gy.cpu(), want_y, rtol=0, atol=0)

@@ -40,7 +40,8 @@ import triton.language as tl
 from flag_gems.ops.addbmm import addbmm_backward as _generic_addbmm_backward
 from flag_gems.ops.to import to_copy
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+
+from ..native_runtime import get_raw_stream_no_wait
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,6 @@ def _next_pow2(x, lo=16):
     return v
 
 
-@libentry()
 @triton.jit(
     do_not_specialize=["B", "N", "K", "alpha", "beta", "sB1_b", "sB2_b", "sB2_k"]
 )
@@ -228,7 +228,6 @@ def _addbmm_backward_m1_kernel(
                 )
 
 
-@libentry()
 @triton.jit(
     do_not_specialize=[
         "B",
@@ -348,6 +347,7 @@ def _addbmm_backward_cube_tle_kernel(
                         acc1 = tl.dot(
                             g_tile,
                             tl.trans(tle.dsa.to_tensor(b2_l1, writable=False)),
+                            input_precision="ieee",
                             out_dtype=tl.float32,
                         )
                         o1_bp = tl.make_block_ptr(
@@ -375,7 +375,9 @@ def _addbmm_backward_cube_tle_kernel(
                         b2t = tl.load(
                             b2_bp, boundary_check=(0, 1), padding_option="zero"
                         )
-                        acc1 = tl.dot(g_tile, b2t, out_dtype=tl.float32)
+                        acc1 = tl.dot(
+                            g_tile, b2t, input_precision="ieee", out_dtype=tl.float32
+                        )
                         o1_bp = tl.make_block_ptr(
                             g1_ptr + b.to(tl.int64) * M * K,
                             (M, K),
@@ -409,6 +411,7 @@ def _addbmm_backward_cube_tle_kernel(
                         acc2 = tl.dot(
                             tl.trans(tle.dsa.to_tensor(b1_l1, writable=False)),
                             g_tile,
+                            input_precision="ieee",
                             out_dtype=tl.float32,
                         )
                         o2_bp = tl.make_block_ptr(
@@ -436,7 +439,9 @@ def _addbmm_backward_cube_tle_kernel(
                         b1t = tl.load(
                             b1_bp, boundary_check=(0, 1), padding_option="zero"
                         )
-                        acc2 = tl.dot(b1t, g_tile, out_dtype=tl.float32)
+                        acc2 = tl.dot(
+                            b1t, g_tile, input_precision="ieee", out_dtype=tl.float32
+                        )
                         o2_bp = tl.make_block_ptr(
                             g2_ptr + b.to(tl.int64) * K * N,
                             (K, N),
@@ -489,7 +494,9 @@ def _addbmm_backward_cube_tle_kernel(
                             b2_base, (N, K), (1, sB2_k), (n0, k0), (BK1, BN1), (0, 1)
                         )
                     b2t = tl.load(b2_bp, boundary_check=(0, 1), padding_option="zero")
-                    acc1 = tl.dot(gt1, b2t, acc1, out_dtype=tl.float32)
+                    acc1 = tl.dot(
+                        gt1, b2t, acc1, input_precision="ieee", out_dtype=tl.float32
+                    )
                 o1_bp = tl.make_block_ptr(
                     g1_ptr + b.to(tl.int64) * M * K,
                     (M, K),
@@ -526,7 +533,9 @@ def _addbmm_backward_cube_tle_kernel(
                         boundary_check=(0, 1),
                         padding_option="zero",
                     )
-                    acc2 = tl.dot(b1t, gt2, acc2, out_dtype=tl.float32)
+                    acc2 = tl.dot(
+                        b1t, gt2, acc2, input_precision="ieee", out_dtype=tl.float32
+                    )
                 o2_bp = tl.make_block_ptr(
                     g2_ptr + b.to(tl.int64) * K * N,
                     (K, N),
@@ -555,18 +564,133 @@ def _select_cube_tiles(M, N, K, esize, b1_col, b2_col):
     return (bm1, bn1, min(bk_cap, n_p2), bm2, bn2, min(bk_cap, m_p2), False, False)
 
 
-def _strides_32byte_aligned(tensor):
-    """Whether all active matrix strides meet TLE's 32-byte DMA alignment."""
-    if tensor.stride(-1) != 1 or tensor.data_ptr() % 32:
-        return False
-    elem_bytes = tensor.element_size()
-    # Unit inner strides describe contiguous elements and need no 32-byte
-    # alignment.  TLE 2-D DMA requires alignment on the outer row/batch
-    # strides that are passed to make_block_ptr.
-    return all(
-        size <= 1 or (stride * elem_bytes) % 32 == 0
-        for size, stride in zip(tensor.shape[:-1], tensor.stride()[:-1])
-    )
+@lru_cache(maxsize=128)
+def _backward_launcher(
+    device, dtype, B, M, N, K, sg, sx, sy, b1_col, b2_col, aligned, needs
+):
+    """Cache the launch plan, never tensors, scaling factors or the active stream."""
+    num_aic, num_aiv = _device_cores(device)
+    esize = dtype.itemsize
+    _, run_b1, run_b2 = needs
+    if M == 1:
+        kernel = _addbmm_backward_m1_kernel
+        bn = min(128, _next_pow2(N))
+        bk = min(64, (2048 if b2_col else 4096) // bn)
+        full_row = (
+            aligned
+            and N == bn
+            and K >= bk
+            and sg[1] == 1
+            and sy[1:] == (N, 1)
+            and sy[0] * esize % 32 == 0
+        )
+        args = (
+            B,
+            N,
+            K,
+            sg[1],
+            sx[0],
+            sx[2],
+            *sy,
+            bk,
+            bn,
+            *needs,
+            full_row,
+            N <= bn,
+            b2_col,
+        )
+        blocks = num_aiv if run_b1 or run_b2 else 1
+        options = {}
+    else:
+        kernel = _addbmm_backward_cube_tle_kernel
+        bm1, bn1, bk1, bm2, bn2, bk2, resident, tle_l1 = _select_cube_tiles(
+            M, N, K, esize, b1_col, b2_col
+        )
+        # Unmasked TLE copies require complete tiles and 32-byte DMA strides.
+        use_tle = (
+            tle_l1
+            and aligned
+            and (run_b1 or run_b2)
+            and K % bn1 == 0
+            and K % bm2 == 0
+            and all(s * esize % 32 == 0 for s in (sg[0], *sx[:2], *sy[:2]))
+        )
+        args = (
+            B,
+            M,
+            N,
+            K,
+            *sg,
+            *sx,
+            *sy,
+            bm1,
+            bn1,
+            bk1,
+            bm2,
+            bn2,
+            bk2,
+            *needs,
+            resident,
+            use_tle,
+            b1_col,
+            b2_col,
+        )
+        blocks = num_aic
+        options = dict(multibuffer=True, unit_flag=False)
+
+    grid = (blocks, 1, 1)
+    if not aligned:
+        # Offset views may be less aligned than Triton's warmup pointers.
+        return lambda *inputs: kernel[grid](*inputs, *args, **options)
+
+    from triton.runtime import driver
+
+    stream = get_raw_stream_no_wait() or driver.active.get_current_stream
+    compiled = kernel.warmup(*([dtype] * 6), 1.0, 1.0, *args, grid=grid, **options)
+    run = compiled[grid]
+
+    # FlagTree exposes a low-overhead launcher. Keep the standard
+    # runner for instrumentation, debugging and other Triton backends.
+    launcher = compiled.run
+    direct = getattr(launcher, "launch", None)
+    hooks = getattr(getattr(triton, "knobs", None), "runtime", None)
+    if (
+        direct is not None
+        and hooks is not None
+        and not getattr(launcher, "compile_only", False)
+        and not getattr(launcher, "enable_msprof_register_tensor", False)
+        and not getattr(compiled.metadata, "debug_enabled", False)
+        and not getattr(compiled.metadata, "debug", False)
+    ):
+        function, packed = compiled.function, compiled.packed_metadata
+
+        def launch_direct(*inputs):
+            # Keep tensors intact. Ascend profiling can start after warmup
+            # and needs size/stride metadata even without Python hooks.
+            enter, leave = hooks.launch_enter_hook, hooks.launch_exit_hook
+            if getattr(enter, "calls", enter) or getattr(leave, "calls", leave):
+                run(*inputs, *args, stream=stream(device))
+                return
+            direct(
+                blocks,
+                1,
+                1,
+                stream(device),
+                function,
+                packed,
+                None,
+                None,
+                None,
+                *inputs,
+                *args,
+            )
+
+        return launch_direct
+
+    def launch(*inputs):
+        run(*inputs, *args, stream=stream(device))
+
+    return launch
 
 
 def _matrix_layout(x, allow_transpose=True):
@@ -591,6 +715,7 @@ def addbmm_backward(
     alpha=1.0,
     needs_input_grad=(True, True, True),
 ):
+    logger.debug("GEMS_ASCEND ADDBMM_BACKWARD")
     if grad_output.dtype != batch1.dtype or grad_output.dtype != batch2.dtype:
         raise ValueError("addbmm_backward inputs must have the same dtype")
     return _addbmm_backward_impl(
@@ -599,7 +724,6 @@ def addbmm_backward(
 
 
 def _addbmm_backward_impl(grad_output, batch1, batch2, beta, alpha, needs_input_grad):
-    logger.debug("GEMS_ASCEND ADDBMM_BACKWARD")
     if grad_output.device != batch1.device or grad_output.device != batch2.device:
         raise ValueError("addbmm_backward inputs must be on one device")
     if batch1.ndim != 3 or batch2.ndim != 3 or grad_output.ndim != 2:
@@ -657,98 +781,32 @@ def _addbmm_backward_impl(grad_output, batch1, batch2, beta, alpha, needs_input_
     dev_idx = (
         device.index if device.index is not None else torch_device_fn.current_device()
     )
-    num_aic, num_aiv = _device_cores(dev_idx)
-    dummy = grad_output
-
+    aligned = (grad_output.data_ptr() | batch1.data_ptr() | batch2.data_ptr()) % 32 == 0
     with torch_device_fn.device(device):
-        if M == 1:
-            bn = min(128, _next_pow2(N, lo=16))
-            bk = (2048 if b2_col else 4096) // bn
-            bk = min(64, bk)
-            full_row = (
-                N == bn
-                and K >= bk
-                and grad_output.stride(1) == 1
-                and batch2.stride(2) == 1
-                and batch2.stride(1) == N
-                and _strides_32byte_aligned(batch2)
-            )
-            grid_n = num_aiv if (run_b1 or run_b2) else 1
-            _addbmm_backward_m1_kernel[(grid_n,)](
-                grad_output,
-                batch1,
-                batch2,
-                grad_bias if run_bias else dummy,
-                grad_batch1 if run_b1 else dummy,
-                grad_batch2 if run_b2 else dummy,
-                alpha_f,
-                beta_f,
-                B,
-                N,
-                K,
-                int(grad_output.stride(1)),
-                int(batch1.stride(0)),
-                int(batch1.stride(2)),
-                int(batch2.stride(0)),
-                int(batch2.stride(1)),
-                int(batch2.stride(2)),
-                BK=bk,
-                BN=bn,
-                NEED_BIAS=run_bias,
-                NEED_B1=run_b1,
-                NEED_B2=run_b2,
-                FULL_ROW=full_row,
-                SINGLE_N_TILE=N <= bn,
-                B2_COL_MAJOR=b2_col,
-            )
-        else:
-            bm1, bn1, bk1, bm2, bn2, bk2, grad_res, use_tle_l1 = _select_cube_tiles(
-                M, N, K, grad_output.element_size(), b1_col, b2_col
-            )
-            if not (run_b1 or run_b2):
-                use_tle_l1 = False
-            if use_tle_l1:
-                aligned = all(
-                    _strides_32byte_aligned(t) for t in (grad_output, batch1, batch2)
-                )
-                # Only whole tiles can use unmasked DMA and disjoint stores.
-                use_tle_l1 = aligned and K % bn1 == 0 and K % bm2 == 0
-            _addbmm_backward_cube_tle_kernel[(num_aic,)](
-                grad_output,
-                batch1,
-                batch2,
-                grad_bias if run_bias else dummy,
-                grad_batch1 if run_b1 else dummy,
-                grad_batch2 if run_b2 else dummy,
-                alpha_f,
-                beta_f,
-                B,
-                M,
-                N,
-                K,
-                int(grad_output.stride(0)),
-                int(grad_output.stride(1)),
-                int(batch1.stride(0)),
-                int(batch1.stride(1)),
-                int(batch1.stride(2)),
-                int(batch2.stride(0)),
-                int(batch2.stride(1)),
-                int(batch2.stride(2)),
-                BM1=bm1,
-                BN1=bn1,
-                BK1=bk1,
-                BM2=bm2,
-                BN2=bn2,
-                BK2=bk2,
-                NEED_BIAS=run_bias,
-                NEED_B1=run_b1,
-                NEED_B2=run_b2,
-                GRAD_RESIDENT=grad_res,
-                USE_TLE_L1=use_tle_l1,
-                B1_COL_MAJOR=b1_col,
-                B2_COL_MAJOR=b2_col,
-                multibuffer=True,
-                unit_flag=False,
-            )
+        launch = _backward_launcher(
+            dev_idx,
+            dtype,
+            B,
+            M,
+            N,
+            K,
+            grad_output.stride(),
+            batch1.stride(),
+            batch2.stride(),
+            b1_col,
+            b2_col,
+            aligned,
+            (run_bias, run_b1, run_b2),
+        )
+        launch(
+            grad_output,
+            batch1 if run_b2 else grad_output,
+            batch2 if run_b1 else grad_output,
+            grad_bias if run_bias else grad_output,
+            grad_batch1 if run_b1 else grad_output,
+            grad_batch2 if run_b2 else grad_output,
+            alpha_f,
+            beta_f,
+        )
 
     return grad_bias, grad_batch1, grad_batch2
