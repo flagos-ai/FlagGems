@@ -26,6 +26,12 @@ from flag_gems.utils.shape_utils import volume
 logger = logging.getLogger(__name__)
 
 
+# Ascend rejects launches with more than 65535 programs in one dimension
+# (coreDim invalid, EE1003), so the grid is capped and the kernel walks the
+# tensor with a grid-stride loop.
+_MAX_GRID_SIZE = 65535
+
+
 @triton.jit
 def empty_kernel(
     output_ptr,
@@ -35,12 +41,16 @@ def empty_kernel(
     """Empty kernel that does nothing - just allocates uninitialized memory."""
     pid = tle.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    # Empty means uninitialized, so we don't write anything
-    # But we need at least one store to make the kernel valid
-    # Store a dummy value that the user will ignore anyway
-    tl.store(output_ptr + offsets, 0.0, mask=mask)
+    step = tle.num_programs(axis=0) * BLOCK_SIZE
+    arange = tl.arange(0, BLOCK_SIZE)
+    while block_start < n_elements:
+        offsets = block_start + arange
+        mask = offsets < n_elements
+        # Empty means uninitialized, so we don't write anything
+        # But we need at least one store to make the kernel valid
+        # Store a dummy value that the user will ignore anyway
+        tl.store(output_ptr + offsets, 0.0, mask=mask)
+        block_start += step
 
 
 def empty(
@@ -94,7 +104,9 @@ def empty(
     # store is fully masked out anyway, so skipping is semantically identical.
     if N == 0:
         return out
-    grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
+    grid_fn = lambda meta: (
+        min(triton.cdiv(N, meta["BLOCK_SIZE"]), _MAX_GRID_SIZE),
+    )
     with torch_device_fn.device(device):
         empty_kernel[grid_fn](out, N, BLOCK_SIZE=1024)
     return out
