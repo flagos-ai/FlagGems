@@ -22,7 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops import weight_norm_interface, weight_norm_interface_backward
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,7 @@ def weight_norm_except_dim_kernel(
     g,
     v_shape0,
     v_shape1,
-    v_shape2,
+    v_shape2: tl.constexpr,
     eps,
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
@@ -52,6 +52,20 @@ def weight_norm_except_dim_kernel(
     row_mask = row_offset < v_shape1
 
     tid_n = tl.arange(0, BLOCK_COL_SIZE)[None, :]
+    # Reuse the input when the reduction fits in one tile.
+    if v_shape0 * v_shape2 <= BLOCK_COL_SIZE:
+        mask = (tid_n < v_shape0 * v_shape2) & row_mask
+        v_offsets = (
+            tid_n // v_shape2 * v_shape1 + row_offset
+        ) * v_shape2 + tid_n % v_shape2
+        vals = tl.load(v + v_offsets, mask=mask, other=0.0).to(tl.float32)
+        sums = tl.sum(vals * vals, axis=1)[:, None] + eps
+        norms = tl.sqrt(sums)
+        tl.store(norm + row_offset, norms, mask=row_mask)
+        g_vals = tl.load(g + row_offset, mask=row_mask).to(tl.float32)
+        tl.store(output + v_offsets, vals * (g_vals * tl.rsqrt(sums)), mask=mask)
+        return
+
     v_block = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
     for base in range(0, v_shape0 * v_shape2, BLOCK_COL_SIZE):
         col_offset = base + tid_n
@@ -62,13 +76,14 @@ def weight_norm_except_dim_kernel(
         mask = m_idx < v_shape0 and row_mask
 
         v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
-        v_value = tl.load(v + v_offsets, mask=mask)
+        v_value = tl.load(v + v_offsets, mask=mask, other=0.0).to(tl.float32)
         v_block += v_value * v_value
     v_sum = tl.sum(v_block, axis=1) + eps
     v_norm = tl.sqrt(v_sum[:, None])
     tl.store(norm + row_offset, v_norm, mask=row_mask)
 
-    g_value = tl.load(g + row_offset, mask=row_mask)
+    g_value = tl.load(g + row_offset, mask=row_mask).to(tl.float32)
+    scale = g_value / v_norm
     for base in range(0, v_shape0 * v_shape2, BLOCK_COL_SIZE):
         col_offset = base + tid_n
         m_idx = col_offset // v_shape2
@@ -78,8 +93,8 @@ def weight_norm_except_dim_kernel(
         mask = m_idx < v_shape0 and row_mask
 
         v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
-        v_value = tl.load(v + v_offsets, mask=mask)
-        out = v_value * g_value / v_norm
+        v_value = tl.load(v + v_offsets, mask=mask).to(tl.float32)
+        out = v_value * scale
         tl.store(output + v_offsets, out, mask=mask)
 
 
@@ -98,7 +113,7 @@ def weight_norm_except_dim_bwd_kernel(
     norm,
     v_shape0,
     v_shape1,
-    v_shape2,
+    v_shape2: tl.constexpr,
     eps,
     BLOCK_ROW_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
@@ -113,9 +128,7 @@ def weight_norm_except_dim_bwd_kernel(
 
     tid_n = tl.arange(0, BLOCK_COL_SIZE)[None, :]
 
-    # norm_value is already sqrt(sum(v^2) + eps) from forward, safe to divide directly
-    norm_1 = 1 / norm_value
-    norm_cu = tl_extra_shim.pow(norm_value, 3)
+    inv_norm = 1 / norm_value
 
     v_block = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
     for base in range(0, v_shape0 * v_shape2, BLOCK_COL_SIZE):
@@ -127,10 +140,10 @@ def weight_norm_except_dim_bwd_kernel(
         mask = m_idx < v_shape0 and row_mask
 
         v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
-        v_value = tl.load(v + v_offsets, mask=mask).to(tl.float32)
-        grad_value = tl.load(grad + v_offsets, mask=mask).to(tl.float32)
+        v_value = tl.load(v + v_offsets, mask=mask, other=0.0).to(tl.float32)
+        grad_value = tl.load(grad + v_offsets, mask=mask, other=0.0).to(tl.float32)
         v_block += v_value * grad_value
-    vw_sum = tl.sum(v_block, axis=1)[:, None]
+    g_grad_value = tl.sum(v_block, axis=1)[:, None] * inv_norm
 
     for base in range(0, v_shape0 * v_shape2, BLOCK_COL_SIZE):
         col_offset = base + tid_n
@@ -143,12 +156,12 @@ def weight_norm_except_dim_bwd_kernel(
         v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
         v_value = tl.load(v + v_offsets, mask=mask).to(tl.float32)
         grad_value = tl.load(grad + v_offsets, mask=mask).to(tl.float32)
-        # v_grad = g * (grad / norm - v * <v, grad> / norm^3)
-        v_grad_value = g_value * (grad_value * norm_1 - v_value * vw_sum / norm_cu)
+        # The epsilon-stabilized norm is positive, but its cube can underflow.
+        v_grad_value = (g_value * inv_norm) * (
+            grad_value - (v_value * inv_norm) * g_grad_value
+        )
         tl.store(v_grad + v_offsets, v_grad_value, mask=mask)
 
-    # g_grad = <v, grad> / norm
-    g_grad_value = vw_sum * norm_1
     tl.store(g_grad + row_offset, g_grad_value, mask=row_mask)
 
 
