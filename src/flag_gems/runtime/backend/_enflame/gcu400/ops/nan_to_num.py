@@ -44,8 +44,10 @@ def nan_to_num_flat_kernel(
     posinf,
     neginf,
     N_total,
+    grad_ptr,
     BLOCK: tl.constexpr,
     CLAMPABLE: tl.constexpr,
+    BACKWARD: tl.constexpr,
 ):
     # GCU400 override of the generic pointwise_dynamic path: the codegen kernel
     # lowers nan detection through tl_extra_shim.isnan (libdevice call) and a
@@ -56,26 +58,38 @@ def nan_to_num_flat_kernel(
     # one clamp; NaN keeps the self-comparison test x != x.  Scalars are
     # narrowed to the element dtype so fp16 stays in native fp16 math (fp16 16M
     # bucket: 1.09x vs 0.89x with fp32 promotion).
+    # Backward keeps NaN through aten's grad * isfinite(x) without dtype promotion.
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     arange = tl.arange(0, BLOCK)
     num_blocks = (N_total + BLOCK - 1) // BLOCK
     et = out_ptr.dtype.element_ty
-    nan_t = nan.to(et)
-    posinf_t = posinf.to(et)
-    neginf_t = neginf.to(et)
-    for block_id in tl.range(pid, num_blocks, num_pids):
-        off = block_id * BLOCK + arange
-        mask = off < N_total
-        x = tl.load(x_ptr + off, mask=mask)
-        if CLAMPABLE:
-            y = tl.clamp(x, neginf_t, posinf_t)
-            y = tl.where(x != x, nan_t, y)
-        else:
-            y = tl.where(x != x, nan_t, x)
-            y = tl.where(x == float("inf"), posinf_t, y)
-            y = tl.where(x == -float("inf"), neginf_t, y)
-        tl.store(out_ptr + off, y, mask=mask)
+    if BACKWARD:
+        zero = tl.full([BLOCK], 0.0, et)
+        for block_id in tl.range(pid, num_blocks, num_pids):
+            off = block_id * BLOCK + arange
+            mask = off < N_total
+            x = tl.load(x_ptr + off, mask=mask)
+            g = tl.load(grad_ptr + off, mask=mask)
+            keep = (x - x) == zero
+            y = tl.where(keep, g, tl.where(g != g, g, zero))
+            tl.store(out_ptr + off, y, mask=mask)
+    else:
+        nan_t = nan.to(et)
+        posinf_t = posinf.to(et)
+        neginf_t = neginf.to(et)
+        for block_id in tl.range(pid, num_blocks, num_pids):
+            off = block_id * BLOCK + arange
+            mask = off < N_total
+            x = tl.load(x_ptr + off, mask=mask)
+            if CLAMPABLE:
+                y = tl.clamp(x, neginf_t, posinf_t)
+                y = tl.where(x != x, nan_t, y)
+            else:
+                y = tl.where(x != x, nan_t, x)
+                y = tl.where(x == float("inf"), posinf_t, y)
+                y = tl.where(x == -float("inf"), neginf_t, y)
+            tl.store(out_ptr + off, y, mask=mask)
 
 
 @libentry()
@@ -303,25 +317,106 @@ def _try_flat(A, nan, posinf, neginf, out=None):
                 posinf,
                 neginf,
                 N_total,
+                A,
                 BLOCK=BLOCK,
                 CLAMPABLE=clampable,
+                BACKWARD=False,
                 num_warps=2,
             )
     return out
 
 
+_BACKWARD_PLAN = {}
+
+
+def _nan_to_num_backward_flat(x, grad):
+    if x.dtype not in _FLAT_DTYPES:
+        return None
+    if not x.is_contiguous() or not grad.is_contiguous() or x.shape != grad.shape:
+        return None
+    N_total = x.numel()
+    if N_total == 0:
+        return None
+    out = torch.empty_like(x)
+    key = (
+        x.device,
+        x.dtype,
+        N_total,
+        x.data_ptr() & 15,
+        grad.data_ptr() & 15,
+        out.data_ptr() & 15,
+    )
+    plan = _BACKWARD_PLAN.get(key)
+    if plan is None:
+        BLOCK = _choose_block(N_total, x.element_size())
+        num_blocks = triton.cdiv(N_total, BLOCK)
+        if num_blocks * BLOCK > INT32_MAX:
+            return None
+        grid_size = min(num_blocks, NUM_SIPS * 2)
+        with torch_device_fn.device(x.device):
+            compiled = nan_to_num_flat_kernel[(grid_size,)](
+                x,
+                out,
+                0.0,
+                0.0,
+                0.0,
+                N_total,
+                grad,
+                BLOCK=BLOCK,
+                CLAMPABLE=False,
+                BACKWARD=True,
+                num_warps=2,
+            )
+        plan = (BLOCK, compiled[0][grid_size, 1, 1])
+        if len(_BACKWARD_PLAN) >= 256:
+            _BACKWARD_PLAN.clear()
+        _BACKWARD_PLAN[key] = plan
+        return out
+    BLOCK, launch = plan
+    launch(x, out, 0.0, 0.0, 0.0, N_total, grad, BLOCK, False, True)
+    return out
+
+
+def _nan_to_num_forward(A, nan, posinf, neginf):
+    result = _try_flat(A, nan, posinf, neginf)
+    if result is not None:
+        return result
+    return nan_to_num_func(A, nan, posinf, neginf)
+
+
+class NanToNumFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, nan, posinf, neginf):
+        ctx.save_for_backward(A)
+        return _nan_to_num_forward(A, nan, posinf, neginf)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (A,) = ctx.saved_tensors
+        grad_out = grad_out.resolve_neg()
+        result = _nan_to_num_backward_flat(A, grad_out)
+        if result is not None:
+            return result, None, None, None
+        from flag_gems.ops.nan_to_num import nan_to_num_backward_kernel
+
+        return nan_to_num_backward_kernel(A, grad_out), None, None, None
+
+
 def nan_to_num(A, nan=None, posinf=None, neginf=None):
     logger.debug("GEMS_ENFLAME_GCU400 NAN_TO_NUM")
+    if A.is_complex() and torch.is_grad_enabled() and A.requires_grad:
+        raise RuntimeError(
+            "nan_to_num does not support automatic differentiation for outputs with complex dtype."
+        )
     if posinf is None:
         posinf = torch.finfo(A.dtype).max
     if neginf is None:
         neginf = torch.finfo(A.dtype).min
     if nan is None:
         nan = 0.0
-    result = _try_flat(A, nan, posinf, neginf)
-    if result is not None:
-        return result
-    return nan_to_num_func(A, nan, posinf, neginf)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return NanToNumFunction.apply(A, nan, posinf, neginf)
+    return _nan_to_num_forward(A, nan, posinf, neginf)
 
 
 def nan_to_num_(A, nan=None, posinf=None, neginf=None):

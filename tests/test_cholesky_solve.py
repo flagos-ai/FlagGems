@@ -959,6 +959,11 @@ def test_cholesky_solve_function_factor_grad_shares_batch(dtype):
 @pytest.mark.cholesky_solve_backward
 @pytest.mark.parametrize("dtype", _REAL_DTYPES)
 def test_cholesky_solve_backward_alternating_broadcast(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen autograd aborts in sum_to_size for "
+            "alternating 5-D broadcast dims; covered under --ref cpu"
+        )
     # Alternating broadcast dims (neither operand is contiguous across them)
     # leave more than four stride groups for the four-index kernel. The kernel
     # must still match the ATen gradient instead of rejecting the shape.
@@ -971,11 +976,23 @@ def test_cholesky_solve_backward_alternating_broadcast(dtype):
     rhs = rhs.expand(2, 1, 2, 1, 2, n, 2).contiguous()
     out_grad = torch.randn(2, 3, 2, 3, 2, n, 2, dtype=dtype, device=flag_gems.device)
 
-    ref_rhs = utils.to_reference(rhs.detach()).requires_grad_(True)
-    ref_factor = utils.to_reference(factor.detach()).requires_grad_(True)
+    # The reference gradient runs the native CholeskySolveBackward0, whose
+    # internal matmul rejects more than 6 dimensions on the NPU ("The self
+    # tensor cannot be larger than 6 dimensions").  Compute that reference on
+    # the CPU for this shape; the device side runs this backend's own autograd
+    # node, which is what the comparison below is checking.
+    ref_on_cpu = flag_gems.vendor_name == "ascend" and not utils.TO_CPU
+    if ref_on_cpu:
+        ref_rhs = rhs.detach().cpu().requires_grad_(True)
+        ref_factor = factor.detach().cpu().requires_grad_(True)
+        ref_grad = out_grad.cpu()
+    else:
+        ref_rhs = utils.to_reference(rhs.detach()).requires_grad_(True)
+        ref_factor = utils.to_reference(factor.detach()).requires_grad_(True)
+        ref_grad = out_grad
     ref_out = _reference_cholesky_solve(ref_rhs, ref_factor, upper=False)
     ref_rhs_grad, ref_factor_grad = torch.autograd.grad(
-        ref_out, (ref_rhs, ref_factor), out_grad.to(ref_out.device)
+        ref_out, (ref_rhs, ref_factor), ref_grad.to(ref_out.device)
     )
 
     res_rhs = rhs.detach().requires_grad_(True)

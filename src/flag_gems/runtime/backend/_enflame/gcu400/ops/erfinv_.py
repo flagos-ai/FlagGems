@@ -30,17 +30,16 @@ NUM_SIPS = 24
 # B4096/c48 == B131072/c24 == B131072/c48, error <1%).
 NUM_CTAS = 24
 
-# Threshold for fp32 large shapes to use the deep-block streaming config: at 16M, measured B4096 211µs vs B131072 217µs;
-# deep blocks take over from 32M on (416→399µs) and the gap grows monotonically with N (512M: 6541→6036µs, -7.7%).
-# 16-bit triggers a compiler lowering cliff for any BLOCK > 4096 (+5~7x from B8192/c48 onward),
-# so keep B4096/w4 at all times.
-_FP32_DEEP_BLOCK_NUMEL = 1 << 25
+# Intermediate BLOCK sizes fall into a compiler lowering cliff for the long polynomial chain.
+_FP32_DEEP_BLOCK_NUMEL = 1 << 22
+_FP32_DEEPEST_BLOCK_NUMEL = 1 << 26
 _DEEP_BLOCK = 131072
+_MID_BLOCK = 65536
 
 
 @libentry()
 @triton.jit(do_not_specialize=["N"])
-def erfinv_kernel(x_ptr, out_ptr, N, BLOCK: tl.constexpr):
+def erfinv_kernel(x_ptr, out_ptr, N, BLOCK: tl.constexpr, MODE: tl.constexpr):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     num_blocks = (N + BLOCK - 1) // BLOCK
@@ -48,46 +47,107 @@ def erfinv_kernel(x_ptr, out_ptr, N, BLOCK: tl.constexpr):
         off = block_id * BLOCK + tl.arange(0, BLOCK)
         mask = off < N
         x = tl.load(x_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        q = 0.5 * x
-        t = q * q
-        p = 4.296451014e4
-        p = p * t - 1.876153977e4
-        p = p * t + 3.715949402e3
-        p = p * t - 3.111872501e2
-        p = p * t + 2.805659723e1
-        p = p * t + 3.683845979e0
-        p = p * t + 1.859579801e0
-        p = p * t + 1.772448984e0
-        y_center = q * p
-        abx = tl.math.abs(x)
-        u = 0.5 * (1.0 - abx)
-        v = tl.math.sqrt(-tl.math.log(u)) - 1.6
-        w = 7.645191756e-05
-        w = w * v - 8.727375877e-04
-        w = w * v + 4.518085617e-03
-        w = w * v - 1.479333944e-02
-        w = w * v + 3.740890474e-02
-        w = w * v - 8.644987914e-02
-        w = w * v + 1.207493122e0
-        w = w * v + 1.006524121e0
-        y_tail = tl.where(x < 0.0, -w, w)
-        y = tl.where(tl.math.abs(q) <= 0.425, y_center, y_tail)
+        if MODE == 4:
+            abx = tl.math.abs(x)
+            u = 0.5 * (1.0 - abx)
+            z = -tl.math.log(u)
+            v = tl.math.sqrt(z)
+            tt = v * 0.9748968154621348 - 1.8116548391159555
+            t2 = tt * tt
+            t4 = t2 * t2
+            b0 = -0.1109035462141037 + 0.046646587550640106 * tt
+            b1 = -0.02012546733021736 + 0.00948992557823658 * tt
+            b2 = -0.005542753729969263 + 0.00019430946849752218 * tt
+            b3 = -0.0002778346824925393 + 0.002206022385507822 * tt
+            q0 = b0 + b1 * t2
+            q1 = b2 + b3 * t2
+            g = q0 + q1 * t4
+            acc = 1.2802727222442627 + tt * g
+            w = (v - 0.8325546111576977) * acc
+            y = tl.where(x >= 0.0, w, -w)
+        else:
+            abx = tl.math.abs(x)
+            u = 0.5 * (1.0 - abx)
+            z = -tl.math.log(u)
+            if MODE == 0:
+                v = tl.where(z == float("inf"), z, z * tl.math.rsqrt(z))
+                tt = v * 0.6004481645 - 1.499905888
+                t2 = tt * tt
+                t4 = t2 * t2
+                p01 = 2.040848892e00 + 1.851455447e00 * tt
+                p23 = -9.051134931e-02 + 4.725725786e-02 * tt
+                p45 = -1.746840077e-02 + 7.378591337e-03 * tt
+                p67 = -1.622508408e-02 + 1.047169328e-02 * tt
+                w = (p01 + p23 * t2) + (p45 + p67 * t2) * t4
+            elif MODE == 1:
+                v = tl.math.sqrt(z)
+                tt = v * 0.9673774267 - 1.805394537
+                w = 1.359954743e-02
+                w = w * tt - 2.777434064e-02
+                w = w * tt + 4.513067609e-02
+                w = w * tt - 1.090645532e-01
+                w = w * tt + 1.279517525e00
+                w = (v - 0.8325546112) * w
+            elif MODE == 3:
+                v = tl.math.sqrt(z)
+                tt = v * 1.199439582 - 1.998598955
+                w = 4.753916004e-02
+                w = w * tt - 1.200104805e-01
+                w = w * tt + 1.301797273e00
+                w = (v - 0.8325546112) * w
+            else:
+                v = tl.math.sqrt(z)
+                tt = v * 0.6004481645 - 1.499905888
+                w = 3.014981385e-03
+                w = w * tt - 4.361546235e-03
+                w = w * tt - 1.166004082e-03
+                w = w * tt + 3.970006164e-04
+                w = w * tt + 7.963698093e-03
+                w = w * tt - 1.238079948e-02
+                w = w * tt + 1.784751846e-02
+                w = w * tt - 3.245365333e-02
+                w = w * tt + 6.018147675e-02
+                w = w * tt - 1.136264969e-01
+                w = w * tt + 1.225394294e00
+                w = (v - 0.8325546112) * w
+            y = tl.where(x < 0.0, -w, w)
         tl.store(out_ptr + off, y, mask=mask)
 
 
-def _choose_config(N, is_fp32):
+def _erfinv_mode(dtype, inplace=False):
+    if dtype == torch.float16:
+        return 4 if inplace else 1
+    if dtype == torch.bfloat16:
+        return 4 if inplace else 3
+    if dtype.is_floating_point and dtype.itemsize == 1:
+        return 2
+    return 0
+
+
+def _choose_config(N, mode):
     if N <= 1024:
         return 1024, 4
+    if mode == 4:
+        if N <= 32768:
+            return triton.next_power_of_2(N), 4
+        return 8192, 4
     if N <= 32768:
-        return triton.next_power_of_2(N), 4
-    if is_fp32 and N >= _FP32_DEEP_BLOCK_NUMEL:
-        return _DEEP_BLOCK, 2
+        return 1024, 2
+    if mode == 0:
+        if N >= _FP32_DEEPEST_BLOCK_NUMEL:
+            return _DEEP_BLOCK, 4
+        if N >= _FP32_DEEP_BLOCK_NUMEL:
+            return _MID_BLOCK, 4
+        return 8192, 4
+    if mode == 1 or mode == 3:
+        return 8192, 4
     return 4096, 4
 
 
-def _launch(inp, out):
+def _launch(inp, out, inplace=False):
     N = inp.numel()
-    block, warps = _choose_config(N, inp.dtype == torch.float32)
+    mode = _erfinv_mode(inp.dtype, inplace)
+    block, warps = _choose_config(N, mode)
     grid_size = min(triton.cdiv(N, block), NUM_CTAS)
     with torch_device_fn.device(inp.device):
         erfinv_kernel[(grid_size,)](
@@ -95,14 +155,16 @@ def _launch(inp, out):
             out,
             N,
             BLOCK=block,
+            MODE=mode,
             num_warps=warps,
         )
     return out
 
 
-def _erfinv_out(A):
+def _erfinv_out(A, inplace=False):
     inp = A if A.is_contiguous() else A.contiguous()
-    return _launch(inp, torch.empty_like(inp))
+    out_dtype = inp.dtype if inp.dtype.is_floating_point else torch.float32
+    return _launch(inp, torch.empty_like(inp, dtype=out_dtype), inplace=inplace)
 
 
 def erfinv(x):
@@ -113,6 +175,6 @@ def erfinv(x):
 def erfinv_(x):
     logger.debug("GEMS_ENFLAME_GCU400 ERFINV_")
     if not x.is_contiguous():
-        x.copy_(_erfinv_out(x))
+        x.copy_(_erfinv_out(x, inplace=True))
         return x
-    return _launch(x, x)
+    return _launch(x, x, inplace=True)

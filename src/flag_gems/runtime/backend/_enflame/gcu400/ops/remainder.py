@@ -279,8 +279,7 @@ def _public_remainder(A, B):
     return _public(A, B)
 
 
-def remainder(A, B):
-    logger.debug("GEMS_ENFLAME_GCU400 REMAINDER")
+def _remainder_forward(A, B):
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         inp_a = A if A.is_contiguous() else A.contiguous()
         inp_b = B if B.is_contiguous() else B.contiguous()
@@ -318,6 +317,41 @@ def remainder(A, B):
         return out
     else:
         return torch.tensor(A % B)
+
+
+class RemainderFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.other_is_tensor = isinstance(other, torch.Tensor)
+        if ctx.other_is_tensor:
+            ctx.save_for_backward(self, other)
+        return _remainder_forward(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.remainder import remainder_backward
+
+        if not ctx.other_is_tensor:
+            return grad_output if ctx.needs_input_grad[0] else None, None
+        self, other = ctx.saved_tensors
+        if not ctx.needs_input_grad[1]:
+            return grad_output if ctx.needs_input_grad[0] else None, None
+        grad_self, grad_other = remainder_backward(grad_output, self, other)
+        return grad_self if ctx.needs_input_grad[0] else None, grad_other
+
+
+def remainder(A, B):
+    logger.debug("GEMS_ENFLAME_GCU400 REMAINDER")
+    if (
+        torch.is_grad_enabled()
+        and isinstance(A, torch.Tensor)
+        and (A.requires_grad or (isinstance(B, torch.Tensor) and B.requires_grad))
+    ):
+        return RemainderFunction.apply(A, B)
+    return _remainder_forward(A, B)
+
+
+remainder.attaches_autograd = True
 
 
 def remainder_(A, B):

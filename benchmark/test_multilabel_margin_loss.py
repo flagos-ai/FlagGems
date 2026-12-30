@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from typing import Generator
 
 import pytest
@@ -72,6 +73,14 @@ if flag_gems.vendor_name == "enflame":
 
 
 class MultilabelMarginLossBenchmark(base.Benchmark):
+    def record_shapes(self, inp, target, reduction):
+        case = {
+            "shape": list(inp.shape),
+            "reduction": reduction,
+            "density": self.density,
+        }
+        return {**case, "baseline_key": json.dumps(case, sort_keys=True)}
+
     def __init__(self, *, reduction, density, **kwargs):
         super().__init__(**kwargs)
         self.reduction = reduction
