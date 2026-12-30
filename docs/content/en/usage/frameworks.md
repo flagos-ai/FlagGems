@@ -139,41 +139,46 @@ accelerations only for the forward and backward computation stages.
 
 ### 3.1 Recommended Integration Point
 
-The most reliable way to use FlagGems in Megatron-LM is by modifying the `train_step` function
-in [`megatron/training.py`](https://github.com/NVIDIA/Megatron-LM/blob/v2.6/megatron/training.py#L347).
-Specifically, wrap the block where `forward_backward_func` is invoked as shown below:
+In your checkout of Megatron-LM, find `train_step` and locate the call to
+`forward_backward_func` that assigns `losses_reduced`. Keep the arguments and
+the surrounding context managers from your version. The examples start with
+[only `add` enabled](selective.md).
 
-```python
-def train_step(forward_step_func, data_iterator,
-               model, optimizer, lr_scheduler):
-    """Single training step."""
-    args = get_args()
-    timers = get_timers()
+In [this revision of `megatron/training/training.py`](https://github.com/NVIDIA/Megatron-LM/blob/c9d54107881150a216deb1bdf54d0f3e1686aa56/megatron/training/training.py#L3450-L3469),
+the call has its own `with` block. Add the FlagGems context manager last
+so it exits before the optimizer step.
 
-    # Set grad to zero.
-    if args.DDP_impl == 'local' and args.use_contiguous_buffers_in_local_ddp:
-        for partition in model:
-            partition.zero_grad_buffer()
-    optimizer.zero_grad()
-
-    # Forward pass with flag_gems acceleration
-    import flag_gems
-    with flag_gems.use_gems():
-      forward_backward_func = get_forward_backward_func()
-      losses_reduced = forward_backward_func(
-          forward_step_func, data_iterator, model,
-          optimizer, timers, forward_only=False)
-      )
-
-    # Empty unused memory
-    if args.empty_unused_memory_level >= 1:
-        torch.cuda.empty_cache()
-    ...
+```diff
++        import flag_gems
++
+         with (
+             grad_context,
+             tensor_metric_context,
+             _fb_cm,
+             gradient_finalization_context,
+             seqlen_stats_context,
++            flag_gems.use_gems(include=["add"]),
+         ):
+             losses_reduced = forward_backward_func(
 ```
 
-This ensures that only the forward and backward computation logic are executed
-with *FlagGems* acceleration, while other components such as data loading
-and optimizer steps remain unchanged.
+If the call has no dedicated `with` block, wrap just the assignment, including
+all of its arguments. For example, [Megatron-LM v2.6](https://github.com/NVIDIA/Megatron-LM/blob/v2.6/megatron/training.py#L359-L362) selects the schedule
+inside `train_step`. Leave that selection outside the context.
+
+```python
+import flag_gems
+
+forward_backward_func = get_forward_backward_func()
+with flag_gems.use_gems(include=["add"]):
+    losses_reduced = forward_backward_func(
+        forward_step_func, data_iterator, model, optimizer, timers, forward_only=False
+    )
+```
+
+Compare the loss and gradients for one training step with and without FlagGems
+using the same model state, inputs and random seed. Repeat this check on your
+backend each time you add an operator to `include`.
 
 ### 3.2 Scope and Limitations
 

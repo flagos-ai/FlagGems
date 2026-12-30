@@ -115,41 +115,40 @@ print(outputs[0].outputs[0].text)
 
 ### 3.1 推荐集成方式：作用于前向与反向计算
 
-在 Megatron-LM 中，最稳健的做法是在 [`megatron/training.py`](https://github.com/NVIDIA/Megatron-LM/blob/v2.6/megatron/training.py#L347) 的 `train_step` 函数中，使用 `flag_gems.use_gems()` 仅包裹计算核心 `forward_backward_func`：
+在本地 Megatron-LM 源码中找到 `train_step`，再定位调用 `forward_backward_func` 并将结果赋给 `losses_reduced` 的语句。
+保留当前版本的调用参数和已有的上下文管理器。以下示例先[只启用 `add`](selective.md)。
 
-```python
-def train_step(forward_step_func, data_iterator, model, optimizer, lr_scheduler):
-    """单步分布式训练循环."""
-    args = get_args()
-    timers = get_timers()
+在[这个版本的 `megatron/training/training.py`](https://github.com/NVIDIA/Megatron-LM/blob/c9d54107881150a216deb1bdf54d0f3e1686aa56/megatron/training/training.py#L3450-L3469) 中，该调用独占一个 `with` 块。
+将 FlagGems 上下文管理器加到列表末尾，确保在执行优化器更新前退出该上下文。
 
-    # 梯度置零
-    if args.DDP_impl == "local" and args.use_contiguous_buffers_in_local_ddp:
-        for partition in model:
-            partition.zero_grad_buffer()
-    optimizer.zero_grad()
-
-    # 使用 FlagGems 加速前向与反向计算步骤
-    import flag_gems
-
-    with flag_gems.use_gems():
-        forward_backward_func = get_forward_backward_func()
-        losses_reduced = forward_backward_func(
-            forward_step_func,
-            data_iterator,
-            model,
-            optimizer,
-            timers,
-            forward_only=False,
-        )
-
-    # 释放未使用的显存碎片
-    if args.empty_unused_memory_level >= 1:
-        torch.cuda.empty_cache()
-    ...
+```diff
++        import flag_gems
++
+         with (
+             grad_context,
+             tensor_metric_context,
+             _fb_cm,
+             gradient_finalization_context,
+             seqlen_stats_context,
++            flag_gems.use_gems(include=["add"]),
+         ):
+             losses_reduced = forward_backward_func(
 ```
 
-此方案确保加速仅集中在最耗时的矩阵计算与模型层运算中，同时规避了对分布式数据迭代器与通讯初始化的潜在干扰。
+如果调用没有单独的 `with` 块，用 `with` 包裹整条赋值语句，包括所有调用参数。
+例如，[Megatron-LM v2.6](https://github.com/NVIDIA/Megatron-LM/blob/v2.6/megatron/training.py#L359-L362) 在 `train_step` 内选择调度函数。将这一步留在 `with` 块外。
+
+```python
+import flag_gems
+
+forward_backward_func = get_forward_backward_func()
+with flag_gems.use_gems(include=["add"]):
+    losses_reduced = forward_backward_func(
+        forward_step_func, data_iterator, model, optimizer, timers, forward_only=False
+    )
+```
+
+启动完整训练前，使用相同的模型状态、输入和随机种子，分别在启用和关闭 FlagGems 时运行一个训练步，对比损失和梯度。每次向 `include` 添加算子后，都要在目标后端重复检查。
 
 ### 3.2 适用范围与注意事项
 
