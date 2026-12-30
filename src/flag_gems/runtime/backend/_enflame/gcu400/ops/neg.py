@@ -292,9 +292,9 @@ def _needs_graph_op(inp):
 
 
 def neg(A):
-    if A.is_complex():
-        # The kernel is written for real values: a complex tensor takes the shared
-        # implementation, which negates the tensor of its two components.
+    if A.is_complex() or A.is_neg():
+        # The kernel reads the real values in the storage: a complex tensor, or a view
+        # that stands for the negation of its storage, takes the shared implementation.
         from flag_gems.ops.neg import neg as shared
 
         return shared(A)
@@ -307,9 +307,9 @@ def neg(A):
 
 
 def neg_(A):
-    if A.is_complex():
-        # The kernel is written for real values: a complex tensor takes the shared
-        # implementation, which negates the tensor of its two components.
+    if A.is_complex() or A.is_neg():
+        # The kernel reads the real values in the storage: a complex tensor, or a view
+        # that stands for the negation of its storage, takes the shared implementation.
         from flag_gems.ops.neg import neg_ as shared
 
         return shared(A)
@@ -337,6 +337,10 @@ class NegFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         if _needs_graph_op(grad_output) or ctx.backward_plan is None:
+            return torch.ops.flag_gems._neg_graph_v1.default(grad_output)
+        if grad_output.is_neg():
+            # The kernels read the storage: a view that stands for its negation takes
+            # the path of the forward.
             return torch.ops.flag_gems._neg_graph_v1.default(grad_output)
         if torch.is_grad_enabled() and grad_output.requires_grad:
             return NegFunction.apply(grad_output)
