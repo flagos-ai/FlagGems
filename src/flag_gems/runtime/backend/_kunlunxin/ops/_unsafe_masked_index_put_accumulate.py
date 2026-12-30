@@ -624,14 +624,14 @@ def _fixed_index_kernel(
         address += v * XSTRIDES[d]
     safe = tl.where(active, address, 0)
     if MODE == 0:
-        value = tl.load(G + safe)
+        value = tl.load(G + safe, mask=active, other=0)
         tl.store(O + i, tl.where(active, value, 0), live)
     else:
         gaddress = tl.full((B,), 0, tl.int64)
         for d in tl.static_range(len(QUERY)):
             gaddress += coords[d] * GSTRIDES[d]
         value = tl.load(G + gaddress, active, other=0)
-        tl.atomic_add(O + safe, tl.where(active, value, 0), live, sem="relaxed")
+        tl.atomic_add(O + safe, tl.where(active, value, 0), active, sem="relaxed")
 
 
 def _indexed(src, x, mask, indices, accumulate):
@@ -688,6 +688,25 @@ def unsafe_masked_index_put_accumulate_backward(
         return grad_output, reduce_values(dv, values.shape)
 
 
+class _GatherValues(torch.autograd.Function):
+    """The adjoint of a masked gather followed by sum-to is a masked scatter."""
+
+    @staticmethod
+    def forward(ctx, grad, mask, values, *indices):
+        ctx.save_for_backward(mask, *indices)
+        ctx.shape = grad.shape
+        return unsafe_masked_index_put_accumulate_backward(
+            grad, grad, mask, indices, values
+        )[1]
+
+    @staticmethod
+    def backward(ctx, upstream):
+        mask, *indices = ctx.saved_tensors
+        zeros = upstream.new_zeros(ctx.shape)
+        scattered = IndexBackwardFunction.apply(zeros, mask, upstream, *indices)
+        return (scattered, None, None) + (None,) * len(indices)
+
+
 class IndexBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, mask, values, *indices):
@@ -695,9 +714,11 @@ class IndexBackwardFunction(torch.autograd.Function):
         return _forward(x, mask, indices, values)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         x, mask, values, *indices = ctx.saved_tensors
+        if torch.is_grad_enabled() and grad.requires_grad:
+            dv = _GatherValues.apply(grad, mask, values, *indices)
+            return (grad, None, dv) + (None,) * len(indices)
         dx, dv = unsafe_masked_index_put_accumulate_backward(
             grad, x, mask, indices, values
         )

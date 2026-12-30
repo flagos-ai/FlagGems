@@ -456,3 +456,26 @@ def test_masked_empty_gradient():
         dx, dv = torch.autograd.grad(y, (x, v), grad)
     assert dx.shape == x.shape
     utils.gems_assert_equal(dv, utils.to_reference(torch.zeros_like(v)))
+
+
+@pytest.mark.unsafe_masked_index_put_accumulate
+@pytest.mark.unsafe_masked_index_put_accumulate_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX fixed index slots"
+)
+def test_klx_partial_index_second_grad():
+    dev = flag_gems.device
+    x = torch.zeros((3, 4), device=dev, requires_grad=True)
+    mask = torch.tensor([[True], [False], [True]], device=dev)
+    idx = torch.tensor([0, 2], device=dev)
+    v = torch.tensor(2.0, device=dev, requires_grad=True)
+    y = flag_gems._unsafe_masked_index_put_accumulate(x, mask, [None, idx], v)
+    expected = torch.tensor(
+        [[1.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 1.0, 0.0]]
+    )
+    utils.gems_assert_equal(y, 2 * expected)
+    g = torch.ones_like(x, requires_grad=True)
+    dx, dv = torch.autograd.grad(y, (x, v), g, create_graph=True)
+    utils.gems_assert_equal(dx, utils.to_reference(g))
+    utils.gems_assert_equal(dv, torch.tensor(4.0))
+    utils.gems_assert_equal(torch.autograd.grad(dv, g)[0], expected)
