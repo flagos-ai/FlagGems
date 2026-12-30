@@ -260,6 +260,7 @@ from ._sparse_softmax import (  # noqa: F401
     _sparse_softmax,
     _sparse_softmax_int,
     _sparse_softmax_out,
+    coalesce,
 )
 from ._sparse_softmax_backward_data import (  # noqa: F401
     _sparse_softmax_backward_data,
@@ -1471,6 +1472,7 @@ special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
 make_dual_copy = _make_dual_copy
 reshape_from_tensor = _reshape_from_tensor
+sparse_softmax = _sparse_softmax
 
 __all__ = [
     "__iand___scalar",
@@ -1888,6 +1890,7 @@ __all__ = [
     "clip",
     "clip_",
     "clone",
+    "coalesce",
     "col2im",
     "col_indices_copy",
     "col_indices_copy_out",
@@ -2571,6 +2574,7 @@ __all__ = [
     "sparse_coo_tensor_with_dims_and_tensors_out",
     "sparse_csr_prod",
     "sparse_csr_prod_out",
+    "sparse_softmax",
     "special_bessel_j0",
     "special_bessel_j1",
     "special_bessel_y0",
