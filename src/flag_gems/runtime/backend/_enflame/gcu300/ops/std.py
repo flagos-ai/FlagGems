@@ -364,7 +364,7 @@ def _std_backward_complex_contiguous_kernel(
         tl.store(out_block, result + 0.0, boundary_check=(0, 1))
 
 
-def _std_backward_complex_contiguous(x, mean, std, grad_std, keep_shape, denominator):
+def _std_backward_complex_contiguous(x, mean, std, grad_std, first, last, denominator):
     # This is a capability/stride guard, not a shape-specific fast path.
     # Discontiguous reduction axes and arbitrary upstream strides retain
     # the existing generic implementation. No fallback is attempted after
@@ -380,13 +380,9 @@ def _std_backward_complex_contiguous(x, mean, std, grad_std, keep_shape, denomin
         or mean.is_conj()
     ):
         return None
+    # The shared wrapper establishes the contiguous reduction span before
+    # importing this backend helper.
     shape = tuple(x.shape)
-    reduced = [i for i, size in enumerate(shape) if size != keep_shape[i]]
-    if not reduced:
-        return None
-    first, last = reduced[0], reduced[-1]
-    if any(keep_shape[i] != 1 for i in range(first, last + 1)):
-        return None
     m = math.prod(shape[:first])
     n = math.prod(shape[first : last + 1])
     k = math.prod(shape[last + 1 :])

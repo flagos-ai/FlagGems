@@ -368,10 +368,7 @@ def test_std_backward_gcu300_contiguous_complex(
     monkeypatch.setattr(vendor, "_std_backward_complex_contiguous", observe)
     (got,) = torch.autograd.grad(actual, inp, grad)
     (want,) = torch.autograd.grad(ref, ref_inp, grad_ref.double())
-    expected_hits = (
-        [] if not inp.is_contiguous() or not grad.is_contiguous() else [fast]
-    )
-    assert hits == expected_hits
+    assert hits == ([True] if fast else [])
     utils.gems_assert_close(
         actual.cpu(), ref.float(), torch.float32, rtol=2e-4, atol=2e-5, equal_nan=True
     )

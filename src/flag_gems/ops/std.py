@@ -700,15 +700,25 @@ def _std_backward_impl(
         and not global_complex_nan
         and pair_axis < 0
     ):
-        from flag_gems.runtime.backend._enflame.gcu300.ops.std import (
-            _std_backward_complex_contiguous,
-        )
+        reduced = [i for i, size in enumerate(shape) if size != keep_shape[i]]
+        if reduced and all(
+            size == 1 for size in keep_shape[reduced[0] : reduced[-1] + 1]
+        ):
+            from flag_gems.runtime.backend._enflame.gcu300.ops.std import (
+                _std_backward_complex_contiguous,
+            )
 
-        result = _std_backward_complex_contiguous(
-            x, mean, std, grad_std.reshape(keep_shape), keep_shape, denominator
-        )
-        if result is not None:
-            return result
+            result = _std_backward_complex_contiguous(
+                x,
+                mean,
+                std,
+                grad_std.reshape(keep_shape),
+                reduced[0],
+                reduced[-1],
+                denominator,
+            )
+            if result is not None:
+                return result
     if is_complex:
         x = torch.view_as_real(x)
         mean = torch.view_as_real(mean)
