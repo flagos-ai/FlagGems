@@ -17,7 +17,7 @@ on:
   workflow_call:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -37,7 +37,5 @@ jobs:
 
       - id: rebase
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git rebase origin/master
+          git rebase master
           git push -u origin gh-pages -f
