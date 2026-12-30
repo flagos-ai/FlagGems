@@ -27,6 +27,25 @@ from .. import accuracy_utils as utils
 random.seed(time.time() // 100)
 
 
+def _torch_topk_softmax(
+    topk_weights, topk_indices, token_expert_indices, gating_output, renormalize=False
+):
+    num_tokens = gating_output.size(0)
+    k = topk_weights.size(-1)
+    probs = torch.softmax(gating_output.float(), dim=-1)
+    idx = torch.argsort(gating_output.float(), dim=-1, descending=True, stable=True)[
+        :, :k
+    ]
+    vals = probs.gather(-1, idx)
+    if renormalize:
+        vals = vals / vals.sum(dim=-1, keepdim=True)
+    topk_weights.copy_(vals)
+    topk_indices.copy_(idx.to(topk_indices.dtype))
+    rows = torch.arange(num_tokens, device=gating_output.device, dtype=torch.int32)
+    ks = torch.arange(k, device=gating_output.device, dtype=torch.int32)
+    token_expert_indices.copy_(ks.unsqueeze(0) * num_tokens + rows.unsqueeze(1))
+
+
 def generate_test_params():
     params = [torch.int32, torch.int64]
     if utils.SkipVersion("torch", ">2.2"):
@@ -58,7 +77,7 @@ def test_topk_softmax(
     try:
         from vllm._custom_ops import topk_softmax as vllm_topk_softmax
     except (ImportError, AttributeError):
-        pytest.skip("vLLM topk_softmax not available")
+        vllm_topk_softmax = _torch_topk_softmax
 
     torch.manual_seed(42)
     device = flag_gems.device
