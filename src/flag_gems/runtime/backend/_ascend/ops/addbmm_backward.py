@@ -14,7 +14,8 @@
 
 """Fused dynamic ``addbmm_backward`` for Ascend NPU using FlagTree + TLE/DSA.
 
-Computes all requested ``aten::addbmm`` gradients in a single fused launch:
+Computes all requested ``aten::addbmm`` gradients in a fused compute kernel.
+On 910B, FP32 Cube operations also require a precision setup task.
 
     grad_bias[m, n]      = beta  * grad_output[m, n]
     grad_batch1[b, m, k] = alpha * sum_n grad_output[m, n] * batch2[b, k, n]
@@ -29,8 +30,16 @@ Two dynamic kernels (0 static shape/stride constexpr, 0 hardcoded core counts):
    for large ``(M, N)``.
 """
 
+import importlib.util
 import logging
+import os
+import platform
+import subprocess
+import tempfile
+import threading
 from functools import lru_cache
+from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import triton
@@ -548,7 +557,7 @@ def _addbmm_backward_cube_tle_kernel(
 
 
 def _select_cube_tiles(M, N, K, esize, b1_col, b2_col):
-    """Select continuous power-of-2 L1/L0C tiles purely from hardware capacities."""
+    """Keep resident operands within the L1 and L0C tile budgets."""
     m_p2, n_p2, k_p2 = _next_pow2(M, 16), _next_pow2(N, 16), _next_pow2(K, 16)
     if m_p2 <= 128 and n_p2 <= 256 and m_p2 * n_p2 <= 16384:
         bm1, bk1 = m_p2, n_p2
@@ -556,12 +565,91 @@ def _select_cube_tiles(M, N, K, esize, b1_col, b2_col):
         bn1_cap = 256 if (bm1 <= 64 and esize <= 2 and aligned_mn and K >= 256) else 128
         bn1, bm2 = min(bn1_cap, k_p2), min(128, k_p2)
         use_tle_l1 = aligned_mn and K >= max(bn1, bm2)
+        # Each resident row is reused for both matrix products. Round the
+        # masked 16-bit tile to Cube rows instead of padding up to twice M.
+        # Keep full-tile DSA eligibility and the K tile budget unchanged.
+        if esize == 2 and not aligned_mn:
+            bm1 = triton.cdiv(M, 16) * 16
         return (bm1, bn1, bk1, bm2, bk1, bm1, True, use_tle_l1)
 
     bm1, bn2 = min(128, m_p2), min(128, n_p2)
     bn1, bm2 = min(128, k_p2), min(128, k_p2)
     bk_cap = 128 if esize <= 2 else 64
     return (bm1, bn1, min(bk_cap, n_p2), bm2, bn2, min(bk_cap, m_p2), False, False)
+
+
+# CANN 9.0 can leave the Cube in HF32 mode after a native convolution,
+# even for a subsequent IEEE tl.dot. Select FP32 on the current stream
+# before running the fused kernel. Vector-only reductions need no setup.
+_FP32_SOURCE = r"""
+#include "asc_simd.h"
+
+extern "C" __global__ __aicore__ void addbmm_fp32() {
+  asc_set_fp32_mode();
+}
+"""
+
+
+@lru_cache(maxsize=1)
+def _fp32_binary():
+    flags = (
+        "-O2 -x cce -c --cce-auto-sync=off --cce-aicore-only "
+        "--cce-aicore-arch=dav-c220-cube -std=c++17"
+    )
+    # CANN installs the C API alongside the target headers.
+    home = os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")
+    sdk = Path(home) / f"{platform.machine()}-linux" / "asc"
+    includes = [
+        f"-I{sdk / subdir}"
+        for subdir in (".", "include", "impl", "include/c_api", "impl/c_api")
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "addbmm_fp32.o"
+        subprocess.run(
+            ["bisheng", *flags.split(), *includes, "-", "-o", str(out)],
+            input=_FP32_SOURCE.encode(),
+            check=True,
+        )
+        return out.read_bytes()
+
+
+@lru_cache(maxsize=32)
+def _fp32_setup(device):
+    if not torch.npu.get_device_name(device).startswith("Ascend910B"):
+        return None
+    from triton.backends.ascend.driver import NPULauncher
+    from triton.runtime import driver
+
+    # Use FlagTree's queue, stream selection and profiler reporting.
+    meta = SimpleNamespace(
+        mix_mode="aic",
+        shared=0,
+        shared_mem_dynamic_size=0,
+        compile_on_910_95=False,
+        force_simt_only=False,
+        parallel_mode="",
+        debug=False,
+        bs_task_type=0,
+        enable_auto_blockify=False,
+    )
+    name = "addbmm_fp32"
+    launcher = NPULauncher(SimpleNamespace(signature={}, constants={}), meta)
+    _, function, *_ = driver.active.utils.load_binary(
+        name, _fp32_binary(), 0, device, "aic"
+    )
+    if not function:
+        raise RuntimeError("Could not load the Ascend addbmm FP32 setup")
+    params = {"kernel_name": name, "tensor_kinds": []}
+    stream = get_raw_stream_no_wait() or driver.active.get_current_stream
+    # One wave of this short setup does not cover the Cube on 910B.
+    blocks = 2 * _device_cores(device)[0]
+
+    def setup():
+        launcher.launch(
+            blocks, 1, 1, stream(device), function, params, None, None, None
+        )
+
+    return setup
 
 
 @lru_cache(maxsize=128)
@@ -638,10 +726,20 @@ def _backward_launcher(
         blocks = num_aic
         options = dict(multibuffer=True, unit_flag=False)
 
+    setup = (
+        _fp32_setup(device)
+        if M > 1 and dtype == torch.float32 and (run_b1 or run_b2)
+        else None
+    )
     grid = (blocks, 1, 1)
     if not aligned:
         # Offset views may be less aligned than Triton's warmup pointers.
-        return lambda *inputs: kernel[grid](*inputs, *args, **options)
+        def launch_view(*inputs):
+            if setup is not None:
+                setup()
+            kernel[grid](*inputs, *args, **options)
+
+        return launch_view
 
     from triton.runtime import driver
 
@@ -665,10 +763,11 @@ def _backward_launcher(
         function, packed = compiled.function, compiled.packed_metadata
 
         def launch_direct(*inputs):
+            if setup is not None:
+                setup()
             # Keep tensors intact. Ascend profiling can start after warmup
             # and needs size/stride metadata even without Python hooks.
-            enter, leave = hooks.launch_enter_hook, hooks.launch_exit_hook
-            if getattr(enter, "calls", enter) or getattr(leave, "calls", leave):
+            if not can_launch_native():
                 run(*inputs, *args, stream=stream(device))
                 return
             direct(
@@ -685,9 +784,25 @@ def _backward_launcher(
                 *args,
             )
 
+        # Build only if the dense autograd node actually requests it.
+        @lru_cache(maxsize=1)
+        def native():
+            return _native_launch(compiled, blocks, args)
+
+        def can_launch_native():
+            enter, leave = hooks.launch_enter_hook, hooks.launch_exit_hook
+            return not (
+                getattr(enter, "calls", enter) or getattr(leave, "calls", leave)
+            )
+
+        launch_direct.setup = setup
+        launch_direct.native = native
+        launch_direct.can_launch_native = can_launch_native
         return launch_direct
 
     def launch(*inputs):
+        if setup is not None:
+            setup()
         run(*inputs, *args, stream=stream(device))
 
     return launch
@@ -810,3 +925,246 @@ def _addbmm_backward_impl(grad_output, batch1, batch2, beta, alpha, needs_input_
         )
 
     return grad_bias, grad_batch1, grad_batch2
+
+
+# Use the same FlagTree launcher for both Python and native autograd. Let the
+# backend generate its own argument packing, task queue and profiler support.
+# The typed entry receives tensors directly from the engine on the current
+# stream, without wrapping each one in a Python object on every invocation.
+_ENTRY_SOURCE = r"""
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+
+static void addbmm_call(const char* name,
+                        const void* fn,
+                        int grid,
+                        const int64_t* sizes,
+                        float alpha,
+                        float beta,
+                        const at::Tensor* const* t,
+                        std::vector<int>& kinds) {
+  auto stream = c10_npu::getCurrentNPUStream(t[0]->get_device()).stream(false);
+  std::vector<std::vector<int64_t>> shapes;
+  if (__MsprofFlagL1) {
+    for (int i = 0; i < 6; ++i) shapes.push_back(t[i]->sizes().vec());
+  }
+  _launch(name,
+          fn,
+          stream,
+          grid,
+          1,
+          1,
+          shapes,
+          kinds,
+          t[0]->data_ptr(),
+          t[1]->data_ptr(),
+          t[2]->data_ptr(),
+          t[3]->data_ptr(),
+          t[4]->data_ptr(),
+          t[5]->data_ptr(),
+          alpha,
+          beta,
+          ADD_BMM_SIZES);
+}
+
+PyMODINIT_FUNC PyInit__addbmm_launcher() {
+  auto m = PyInit___triton_launcher();
+  if (!m) return nullptr;
+  auto op = PyCapsule_New(reinterpret_cast<void*>(&addbmm_call), "flag_gems.addbmm", nullptr);
+  if (!op || PyModule_AddObject(m, "call", op) < 0) {
+    Py_XDECREF(op);
+    Py_DECREF(m);
+    return nullptr;
+  }
+  return m;
+}
+"""
+
+
+def _native_launch(compiled, blocks, args):
+    try:
+        from triton.backends.ascend import driver
+
+        src = compiled.src
+        sig = tuple(src.signature.values())
+        if not (
+            len(sig) == 8 + len(args)
+            and all(ty.startswith("*") for ty in sig[:6])
+            and sig[6:8] == ("fp32", "fp32")
+            and all(ty in ("i32", "i64", "constexpr") for ty in sig[8:])
+        ):
+            return None
+        sizes = [v for v, ty in zip(args, sig[8:]) if ty != "constexpr"]
+        params = ", ".join(f"sizes[{i}]" for i in range(len(sizes)))
+        source = driver.make_launcher(src.constants, src.signature, compiled.metadata)
+        path = driver.make_npu_launcher_stub(
+            driver.generate_npu_header_src(),
+            source + _ENTRY_SOURCE.replace("ADD_BMM_SIZES", params),
+        )
+        spec = importlib.util.spec_from_file_location("_addbmm_launcher", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        packed = compiled.packed_metadata
+        return (
+            module.call,
+            packed["kernel_name"],
+            compiled.function,
+            blocks,
+            sizes,
+            packed["tensor_kinds"],
+        )
+    except (
+        ImportError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        AttributeError,
+        KeyError,
+        subprocess.CalledProcessError,
+    ):
+        logger.debug("FlagTree native launch unavailable", exc_info=True)
+        return None
+
+
+_NODE_SOURCE = r"""
+#include <ATen/ops/empty.h>
+#include <c10/core/SafePyObject.h>
+#include <pybind11/stl.h>
+#include <torch/csrc/PyInterpreter.h>
+#include <torch/csrc/autograd/functions/utils.h>
+#include <torch/csrc/autograd/saved_variable.h>
+#include <torch/csrc/utils/pybind.h>
+
+namespace py = pybind11;
+namespace ag = torch::autograd;
+using at::Tensor;
+
+struct Launch {
+  using Entry = void (*)(
+      const char*, const void*, int, const int64_t*, float, float, const Tensor* const*, std::vector<int>&);
+  Entry entry = nullptr;
+  std::string name;
+  const void* kernel = nullptr;
+  int blocks = 0;
+  std::vector<int64_t> sizes;
+  std::vector<int> kinds;
+  float alpha = 0, beta = 0;
+
+  void init(const py::tuple& data) {
+    TORCH_CHECK(data.size() == 8);
+    name = data[1].cast<std::string>();
+    kernel = reinterpret_cast<const void*>(data[2].cast<uintptr_t>());
+    blocks = data[3].cast<int>();
+    sizes = data[4].cast<std::vector<int64_t>>();
+    kinds = data[5].cast<std::vector<int>>();
+    alpha = data[6].cast<float>();
+    beta = data[7].cast<float>();
+    TORCH_CHECK(kernel && blocks > 0 && !sizes.empty() && kinds.size() == 6);
+    entry = reinterpret_cast<Entry>(PyCapsule_GetPointer(data[0].ptr(), "flag_gems.addbmm"));
+    if (!entry) throw py::error_already_set();
+  }
+};
+
+// Keep saved-tensor hooks and version checks in the autograd engine.
+// The Python callback holds only layout metadata and scalar arguments.
+struct AddbmmFunctionBackward final : ag::Node {
+  Launch launch_;
+  ag::SavedVariable x_, y_;
+  const c10::Device device_;
+  const at::ScalarType dtype_;
+  const std::vector<int64_t> xs_, ys_, strides_;
+  const c10::SafePyObject callback_;
+
+  AddbmmFunctionBackward(const Tensor& x, const Tensor& y, py::object callback)
+      : x_(x, false),
+        y_(y, false),
+        device_(x.device()),
+        dtype_(x.scalar_type()),
+        xs_(x.sizes().vec()),
+        ys_(y.sizes().vec()),
+        strides_(y.strides().vec()),
+        callback_(callback.release().ptr(), getPyInterpreter()) {
+  }
+
+  void release_variables() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    x_.reset_data();
+    y_.reset_data();
+  }
+
+  ag::variable_list apply(ag::variable_list&& inputs) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto x = x_.unpack(), y = y_.unpack();
+    const auto& g = inputs.at(0);
+    const auto matches = [this](const Tensor& t) {
+      return t.device() == device_ && t.scalar_type() == dtype_ && t.layout() == at::kStrided &&
+             reinterpret_cast<uintptr_t>(t.data_ptr()) % 32 == 0;
+    };
+    if (matches(g) && matches(x) && matches(y) && g.is_contiguous() && x.is_contiguous() &&
+        x.sizes().equals(xs_) && y.sizes().equals(ys_) && y.strides().equals(strides_)) {
+      const auto options = g.options();
+      auto gb = at::empty(g.sizes(), options);
+      auto gx = at::empty(xs_, options);
+      auto gy = at::empty(ys_, options);
+      auto& p = launch_;
+      bool direct;
+      {
+        py::gil_scoped_acquire gil;
+        auto run = py::handle(callback_.ptr(getPyInterpreter()));
+        auto config = run();
+        direct = !config.is_none();
+        if (!direct) {
+          run(g, x, y, gb, gx, gy);
+        } else if (!p.entry) {
+          p.init(config.cast<py::tuple>());
+        }
+      }
+      if (direct) {
+        const Tensor* tensors[] = {&g, &x, &y, &gb, &gx, &gy};
+        p.entry(p.name.c_str(), p.kernel, p.blocks, p.sizes.data(), p.alpha, p.beta, tensors, p.kinds);
+      }
+      return {gb, gx, gy};
+    }
+    py::gil_scoped_acquire gil;
+    return py::handle(callback_.ptr(getPyInterpreter()))(g, x, y).cast<ag::variable_list>();
+  }
+};
+
+void attach(const Tensor& out, const Tensor& bias, const Tensor& x, const Tensor& y, py::object callback) {
+  auto fn = std::make_shared<AddbmmFunctionBackward>(x, y, std::move(callback));
+  fn->set_next_edges(ag::collect_next_edges(bias, x, y));
+  ag::set_history(out, fn);
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("attach", &attach);
+}
+"""
+
+
+_node_lock = threading.Lock()
+
+
+def _get_addbmm_node():
+    # Serialize the first build. A concurrent import must not see a partially
+    # built extension, when two threads share the same Python interpreter.
+    with _node_lock:
+        return _load_addbmm_node()
+
+
+@lru_cache(maxsize=1)
+def _load_addbmm_node():
+    try:
+        from torch.utils.cpp_extension import load_inline
+
+        return load_inline(
+            "flag_gems_ascend_addbmm",
+            cpp_sources=_NODE_SOURCE,
+            no_implicit_headers=True,
+            extra_cflags=["-O2", "-g0"],
+            with_cuda=False,
+        ).attach
+    except (ImportError, OSError, RuntimeError, TypeError):
+        # Older PyTorch versions and hosts without a compiler keep the
+        # Python autograd implementation with the same Triton kernels.
+        logger.debug("Ascend addbmm native node unavailable", exc_info=True)
+        return None

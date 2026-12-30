@@ -58,7 +58,12 @@ import triton.language as tl
 from flag_gems.ops.to import to_copy
 from flag_gems.runtime import torch_device_fn
 
-from .addbmm_backward import _addbmm_backward_impl, _backward_launcher
+from .addbmm_backward import (
+    _addbmm_backward_impl,
+    _backward_launcher,
+    _fp32_setup,
+    _get_addbmm_node,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -442,6 +447,10 @@ def _forward(self_t, b1, b2, beta_f, alpha_f, out):
     if dev_index is None:
         dev_index = torch.npu.current_device()
     ncores = _num_aicore(dev_index)
+    if b1.dtype == torch.float32 and nk and nb:
+        setup = _fp32_setup(dev_index)
+        if setup is not None:
+            setup()
 
     sA_r = int(b1.stride(-2))
     sA_c = int(b1.stride(-1))
@@ -571,6 +580,71 @@ def _grad_self(grad, self_t, beta_f):
     return out
 
 
+def _dense_plan(bias, x, y):
+    batch, m, k = x.shape
+    n = y.shape[-1]
+    if not (
+        bias is not None
+        and bias.shape == (m, n)
+        and x.numel()
+        and y.numel()
+        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and x.dtype == y.dtype == bias.dtype
+        and x.device == y.device == bias.device
+        and x.is_contiguous()
+        and (y.is_contiguous() or y.stride(1) == 1)
+        and min(y.stride()) > 0
+    ):
+        return None
+    return (
+        x.get_device(),
+        x.dtype,
+        batch,
+        m,
+        n,
+        k,
+        (n, 1),
+        (m * k, k, 1),
+        y.stride(),
+        False,
+        y.stride(2) != 1,
+        True,
+        (True, True, True),
+    )
+
+
+def _dense_backward(plan, beta, alpha):
+    launch = None
+    config = None
+
+    def run(g=None, x=None, y=None, gb=None, gx=None, gy=None):
+        nonlocal launch, config
+        if g is not None and gb is None:
+            return _addbmm_backward_impl(
+                g, x, y, beta=beta, alpha=alpha, needs_input_grad=(True, True, True)
+            )
+        if launch is None:
+            launch = _backward_launcher(*plan)
+        if g is not None:
+            return launch(g, x, y, gb, gx, gy, alpha, beta)
+
+        # The engine asks for the launch configuration on the first backward.
+        # Keep checking for instrumentation on subsequent retained-graph calls.
+        logger.debug("GEMS_ASCEND ADDBMM_BACKWARD")
+        if not hasattr(launch, "native") or not launch.can_launch_native():
+            return None
+        if config is None:
+            entry = launch.native()
+            if entry is None:
+                return None
+            config = (*entry, alpha, beta)
+        if launch.setup is not None:
+            launch.setup()
+        return config
+
+    return run
+
+
 class AddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, self_t, b1, b2, beta, alpha):
@@ -584,38 +658,9 @@ class AddbmmFunction(torch.autograd.Function):
         out = torch.empty((n, m), dtype=dtype, device=b1.device)
         if out.numel():
             _forward(self_t, b1, b2, beta, alpha, out)
-        # Record only layout metadata. Compile lazily in backward and
-        # validate the actual saved tensors after any unpack hooks.
-        ctx.plan = None
-        if (
-            all(ctx.needs_input_grad[:3])
-            and self_t is not None
-            and self_t.shape == out.shape
-            and b1.numel()
-            and b2.numel()
-            and dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and b1.dtype == b2.dtype == self_t.dtype
-            and b1.is_contiguous()
-            and (b2.is_contiguous() or b2.stride(1) == 1)
-            and min(b2.stride()) > 0
-        ):
-            batch, _, k = b1.shape
-            ctx.b2_stride = b2.stride()
-            ctx.plan = (
-                b1.get_device(),
-                dtype,
-                batch,
-                n,
-                m,
-                k,
-                (m, 1),
-                (n * k, k, 1),
-                ctx.b2_stride,
-                False,
-                b2.stride(2) != 1,
-                True,
-                (True, True, True),
-            )
+        ctx.plan = (
+            _dense_plan(self_t, b1, b2) if all(ctx.needs_input_grad[:3]) else None
+        )
         ctx.save_for_backward(self_t, b1, b2)
         ctx.beta = beta
         ctx.alpha = alpha
@@ -630,7 +675,7 @@ class AddbmmFunction(torch.autograd.Function):
             plan is not None
             and grad_out.is_contiguous()
             and b1.is_contiguous()
-            and b2.stride() == ctx.b2_stride
+            and b2.stride() == plan[8]
             and torch_device_fn.current_device()
             == plan[0]
             == b1.get_device()
@@ -707,6 +752,25 @@ def addbmm(self, batch1, batch2, beta=1, alpha=1):
         or b2.requires_grad
     )
     if needs_grad:
+        if (
+            self_t is not None
+            and self_t.requires_grad
+            and b1.requires_grad
+            and b2.requires_grad
+            and b1.device.type == "npu"
+            and not torch.compiler.is_compiling()
+            and not torch.jit.is_tracing()
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            plan = _dense_plan(self_t, b1, b2)
+            if plan is not None:
+                attach = _get_addbmm_node()
+                if attach is not None:
+                    with torch.no_grad():
+                        out = torch.empty((n, m), dtype=dtype, device=b1.device)
+                        _forward(self_t, b1, b2, beta_f, alpha_f, out)
+                    attach(out, self_t, b1, b2, _dense_backward(plan, beta_f, alpha_f))
+                    return out
         return AddbmmFunction.apply(self_t, b1, b2, beta_f, alpha_f)
 
     out = torch.empty((n, m), dtype=dtype, device=b1.device)
