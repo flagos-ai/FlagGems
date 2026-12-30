@@ -15,24 +15,29 @@
 """Kunlunxin backend override for ``inverse``.
 
 Implements matrix inversion with a partial-pivoted Gauss-Jordan elimination on
-an augmented ``[A | I]`` system, one program per matrix, driven by a host-side
-per-column loop (pivot scan + elimination step).  The generic kernel
-(``flag_gems/ops/inverse.py``) is rejected by the TritonXPU
-legalizer because it relies on ``tl.gather`` (see the previous fallback's
-docstring for the failed alternatives); this kernel follows the proven
-``linalg_det._det_elim_kernel`` pattern instead:
+an augmented ``[A | I]`` system, one program per matrix.  The generic kernel
+(``flag_gems/ops/inverse.py``) is not used on this backend; this kernel follows
+the proven ``linalg_det._det_elim_kernel`` pattern instead:
 
 * the working tile lives in a global-memory workspace (padded to
   ``ROWS x LDA`` lanes), double-buffered across elimination steps so no
-  iteration reads the buffer it writes (avoiding the backend's unsafe in-kernel
-  store->load reordering);
+  iteration reads the buffer it writes;
 * rows/columns are plain 1-D strided vector loads (``row * LDA + col``), never
   ``tl.gather``;
-* the pivot search is a masked 1-D ``tl.max``/``tl.min`` over ``ROWS`` lanes
-  (``tl.argmax`` is unreliable on this backend, so the smallest row attaining
-  the maximum is used, matching LAPACK first-strict-maximum order);
+* the pivot search is a masked 1-D ``tl.max``/``tl.min`` over ``LDA`` lanes and
+  picks the smallest row attaining the maximum (matching LAPACK
+  first-strict-maximum order);
 * the inverse accumulator ``X`` is updated by the exact same row operations
   (swap / normalise / eliminate) with the factors taken from ``A``.
+
+For ``n <= 32`` the whole elimination runs in a single launch (``BLK == TOT``,
+one tile chunk), with a ``tl.debug_barrier()`` after each step to order the
+double-buffered workspace updates.  The per-step divisions are hoisted to one
+scalar reciprocal, and singularity is read from the final reduced diagonal
+instead of a scalar loop-carried flag (keeping the hot loop free of
+scalar-carried state).  Larger matrices keep the host-driven per-column
+launches, where the extra launch latency is negligible relative to the tile
+work.
 """
 
 import logging
@@ -57,6 +62,19 @@ _ELIM_MIN_TOT = 1024
 
 def _plan_inv(n):
     rows = triton.next_power_of_2(n)
+    if n <= 32:
+        if n <= 8:
+            # Keep the small-n tile at least 1024 lanes; narrower single-launch
+            # tiles are slower.
+            lda = max(_MIN_LDA, rows)
+            while rows * lda < _ELIM_MIN_TOT:
+                lda *= 2
+            tot = rows * lda
+        else:
+            # 9..16 -> 16x32 (512 lanes); 17..32 -> 32x32 (1024 lanes).
+            lda = 32
+            tot = rows * lda
+        return rows, lda, tot, tot, 1
     if n >= 16 and n % 8 == 0 and n * n <= _MAX_BLK:
         lda = n
     else:
@@ -114,9 +132,7 @@ def _inv_unpack_kernel(
     col = e % N
     # Masked-out lanes address past the N x N block (N*N can be far below
     # TOT when small n is padded up to LDA); clamp their source/destination
-    # indices before addressing.  The older flagtree compiler computes the
-    # address before applying the mask, so an unmasked out-of-bounds index
-    # faults with err_code -714 (illegal memory access).
+    # indices to 0 before addressing.
     src_idx = tl.where(mask, row * LDA + col, 0)
     dst_idx = tl.where(mask, e, 0)
     xval = tl.load(X + b * TOT + src_idx, mask=mask, other=0.0)
@@ -141,20 +157,16 @@ def _inv_pivot_scan_kernel(
     The pivot row and signed pivot values are written to side buffers so the
     chunked update kernel (launched across ``(batch, nblk)`` programs) can
     share them without recomputing a reduction per chunk.  The reduction runs
-    over ``LDA`` lanes (the padded row stride) rather than ``ROWS``: a 1-D
-    ``tl.max``/``tl.min`` over a small ``ROWS`` tile is miscompiled by the
-    flagtree 0.7.0 compiler (illegal memory access for ROWS in 4..16), while
-    the ``LDA``-lane form matches the proven ``linalg_det._det_step_kernel``.
-    ``tl.argmax`` is unreliable on this backend, so the smallest row attaining
-    ``tl.max`` is used (LAPACK first-strict-maximum order).
+    over ``LDA`` lanes (the padded row stride) rather than ``ROWS``, matching
+    the proven ``linalg_det._det_step_kernel`` layout.  The smallest row
+    attaining ``tl.max`` is used (LAPACK first-strict-maximum order).
     """
     b = tl.program_id(0).to(tl.int64)
     base = b * (ROWS * LDA)
     ridx = tl.arange(0, LDA)
     # LDA exceeds ROWS once small n is padded up; clamp the load's row index so
     # the padding lanes read the last valid row instead of past the ROWS x LDA
-    # buffer.  The flagtree 0.7.0 compiler computes the address before the
-    # mask, so an unmasked out-of-bounds index would fault.
+    # buffer.
     sidx = tl.minimum(ridx, ROWS - 1)
     col_k_sp = tl.load(W + base + sidx * LDA + K)
     cand = tl.where((ridx >= K) & (ridx < N), tl.abs(col_k_sp), -1.0)
@@ -231,21 +243,119 @@ def _inv_elim_step_kernel(
     tl.store(DX + base + e, x_new)
 
 
+@triton.jit
+def _pivot_combine(va, sa, ra, aa, vb, sb, rb, ab):
+    """Single-pass pivot reduction: (|v|, signed v, row, aux sum).
+
+    Tie-breaks on the smallest row index (LAPACK first-strict-maximum order)
+    and accumulates the ``row == k`` auxiliary value in the same pass.
+    """
+    take_a = (va > vb) | ((va == vb) & (ra < rb))
+    return (
+        tl.where(take_a, va, vb),
+        tl.where(take_a, sa, sb),
+        tl.where(take_a, ra, rb),
+        aa + ab,
+    )
+
+
+@libentry()
+@triton.jit
+def _inv_gj_kernel(
+    W0,
+    W1,
+    X0,
+    X1,
+    SING,
+    N,
+    LDA: tl.constexpr,
+    ROWS: tl.constexpr,
+    TOT: tl.constexpr,
+    BLK: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    base = b * TOT
+    ridx = tl.arange(0, LDA)
+    sidx = tl.minimum(ridx, ROWS - 1)
+    e = tl.arange(0, BLK)
+    row = e // LDA
+    col = e % LDA
+
+    for k in range(0, N):
+        even = (k % 2) == 0
+        src = tl.where(even, W0, W1)
+        dst = tl.where(even, W1, W0)
+        xsrc = tl.where(even, X0, X1)
+        xdst = tl.where(even, X1, X0)
+
+        col_k_sp = tl.load(src + base + sidx * LDA + k)
+        elig = (ridx >= k) & (ridx < N)
+        va = tl.where(elig, tl.abs(col_k_sp), -1.0)
+        sa = tl.where(elig, col_k_sp, 0.0)
+        ra = tl.where(elig, ridx, LDA)
+        aa = tl.where(ridx == k, col_k_sp, 0.0)
+        # One fused reduction yields the max pivot magnitude, its signed value,
+        # the pivot row, and the k-th diagonal entry.
+        _, apk, prow, akk = tl.reduce((va, sa, ra, aa), 0, _pivot_combine)
+        safe = tl.where(apk == 0.0, 1.0, apk)
+        inv_safe = 1.0 / safe
+
+        w = tl.load(src + base + e)
+        row_k = tl.load(src + base + k * LDA + col)
+        row_p = tl.load(src + base + prow * LDA + col)
+        col_k = tl.load(src + base + row * LDA + k)
+
+        swapped = tl.where(row == k, row_p, tl.where(row == prow, row_k, w))
+        lcol = tl.where(row == k, apk, tl.where(row == prow, akk, col_k))
+        urow = row_p * inv_safe
+        mult = tl.where(row != k, lcol, 0.0)
+        a_new = tl.where(row == k, urow, swapped - mult * urow)
+
+        x = tl.load(xsrc + base + e)
+        xrow_k = tl.load(xsrc + base + k * LDA + col)
+        xrow_p = tl.load(xsrc + base + prow * LDA + col)
+        xswapped = tl.where(row == k, xrow_p, tl.where(row == prow, xrow_k, x))
+        xurow = xrow_p * inv_safe
+        x_new = tl.where(row == k, xurow, xswapped - mult * xurow)
+
+        tl.store(dst + base + e, a_new)
+        tl.store(xdst + base + e, x_new)
+        tl.debug_barrier()
+
+    # Detect a zero pivot from the final reduced matrix instead of carrying a
+    # scalar flag through the loop; keeping the loop free of scalar-carried
+    # state avoids a slowdown on batched inputs.  With partial pivoting, an
+    # invertible matrix reduces to I (diagonal 1.0), while a singular step
+    # leaves a zero diagonal entry.
+    final_w = tl.where((N % 2) == 0, W0, W1)
+    dr = tl.minimum(ridx, ROWS - 1)
+    wdiag = tl.load(final_w + base + dr * LDA + dr)
+    bad = tl.where((ridx < N) & (tl.abs(wdiag - 1.0) > 0.5), 1, 0)
+    tl.store(SING + b, tl.max(bad, axis=0))
+
+
 def _inverse_kernel_impl(A):
     n = A.shape[-1]
-    batch_shape = A.shape[:-2]
-    batch = 1
-    for dim in batch_shape:
-        batch *= dim
+    batch = A.numel() // (n * n)
 
     if batch == 0:
         return torch.empty_like(A)
 
-    A_work = A.reshape(batch, n, n).contiguous()
-    out_work = torch.empty((batch, n, n), dtype=A.dtype, device=A.device)
+    # The kernels address each matrix as b * n * n, so a contiguous input can
+    # be passed directly without reshaping.
+    A_work = A if A.is_contiguous() else A.reshape(batch, n, n).contiguous()
+    out_work = torch.empty(A.shape, dtype=A.dtype, device=A.device)
 
     rows, lda, tot, blk, nblk = _plan_inv(n)
     device = A.device
+    if n <= 32:
+        # Pack/unpack 512-lane tiles in four 128-lane chunks while the
+        # single-launch elimination still uses the full tile.
+        pack_blk = 128 if tot in (256, 512) else tot
+        pack_nblk = tot // pack_blk
+    else:
+        pack_blk = blk
+        pack_nblk = nblk
 
     w0 = torch.empty(batch * tot, dtype=A.dtype, device=device)
     w1 = torch.empty(batch * tot, dtype=A.dtype, device=device)
@@ -253,44 +363,55 @@ def _inverse_kernel_impl(A):
     x1 = torch.empty(batch * tot, dtype=A.dtype, device=device)
 
     with torch_device_fn.device(device):
-        _inv_pack_kernel[(batch, nblk)](
-            A_work, w0, x0, n, LDA=lda, TOT=tot, BLK=blk, num_warps=1
+        _inv_pack_kernel[(batch, pack_nblk)](
+            A_work, w0, x0, n, LDA=lda, TOT=tot, BLK=pack_blk, num_warps=4
         )
-        # One pivot scan + one elimination step per column, ping-ponging the
-        # double buffers on the host.  The single-launch in-kernel loop faults
-        # with an illegal memory access on the flagtree 0.7.0 CI compiler for
-        # small n, so this per-step form is used for every size.
-        prow = torch.empty(batch, dtype=torch.int32, device=device)
-        apk = torch.empty(batch, dtype=A.dtype, device=device)
-        akk = torch.empty(batch, dtype=A.dtype, device=device)
-        sing = torch.zeros(batch, dtype=torch.int32, device=device)
-        for k in range(n):
-            if k % 2 == 0:
-                sw, dw, sx, dx = w0, w1, x0, x1
-            else:
-                sw, dw, sx, dx = w1, w0, x1, x0
-            _inv_pivot_scan_kernel[(batch,)](
-                sw, prow, apk, akk, sing, n, k, LDA=lda, ROWS=rows, num_warps=1
-            )
-            _inv_elim_step_kernel[(batch, nblk)](
-                sw,
-                dw,
-                sx,
-                dx,
-                prow,
-                apk,
-                akk,
+        if n <= 32:
+            # All n <= 32 plans have a single tile chunk (BLK == TOT <= 1024).
+            sing = torch.empty(batch, dtype=torch.int32, device=device)
+            _inv_gj_kernel[(batch,)](
+                w0,
+                w1,
+                x0,
+                x1,
+                sing,
                 n,
-                k,
                 LDA=lda,
+                ROWS=rows,
                 TOT=tot,
                 BLK=blk,
-                num_warps=1,
+                num_warps=4,
             )
-        # A zero pivot at any step means at least one matrix is singular; raise
-        # LinAlgError (matching torch.inverse) instead of returning inf/NaN.
-        if sing.any().item():
-            raise LinAlgError("inverse: the input matrix is singular")
+        else:
+            # Larger sizes use one pivot scan + one elimination step per
+            # column, ping-ponging the double buffers on the host.
+            prow = torch.empty(batch, dtype=torch.int32, device=device)
+            apk = torch.empty(batch, dtype=A.dtype, device=device)
+            akk = torch.empty(batch, dtype=A.dtype, device=device)
+            sing = torch.zeros(batch, dtype=torch.int32, device=device)
+            for k in range(n):
+                if k % 2 == 0:
+                    sw, dw, sx, dx = w0, w1, x0, x1
+                else:
+                    sw, dw, sx, dx = w1, w0, x1, x0
+                _inv_pivot_scan_kernel[(batch,)](
+                    sw, prow, apk, akk, sing, n, k, LDA=lda, ROWS=rows, num_warps=1
+                )
+                _inv_elim_step_kernel[(batch, nblk)](
+                    sw,
+                    dw,
+                    sx,
+                    dx,
+                    prow,
+                    apk,
+                    akk,
+                    n,
+                    k,
+                    LDA=lda,
+                    TOT=tot,
+                    BLK=blk,
+                    num_warps=1,
+                )
         # After the loop the result lives in the buffer written by the last
         # iteration (k = n - 1).  Even k writes to X1 (xdst = X1 for even k),
         # odd k writes to X0, so the final buffer is X0 when n is even
@@ -299,11 +420,18 @@ def _inverse_kernel_impl(A):
             xfinal = x0
         else:
             xfinal = x1
-        _inv_unpack_kernel[(batch, nblk)](
-            xfinal, out_work, n, LDA=lda, TOT=tot, BLK=blk, num_warps=1
+        _inv_unpack_kernel[(batch, pack_nblk)](
+            xfinal, out_work, n, LDA=lda, TOT=tot, BLK=pack_blk, num_warps=4
         )
+        # A zero pivot at any step means at least one matrix is singular; raise
+        # LinAlgError (matching torch.inverse) instead of returning inf/NaN.
+        # The check is placed after the unpack launch so the single host sync
+        # does not leave an idle gap in the middle of the kernel stream.
+        singular = sing.item() if batch == 1 else sing.any().item()
+        if singular:
+            raise LinAlgError("inverse: the input matrix is singular")
 
-    return out_work.reshape(A.shape)
+    return out_work
 
 
 def inverse(A):

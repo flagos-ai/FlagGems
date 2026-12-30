@@ -200,7 +200,6 @@ def multiply(A, B):
     logger.debug("GEMS_ASCEND MULTIPLY")
     if not isinstance(B, torch.Tensor):
         return mul(A, B)
-
     out_dtype = torch.promote_types(A.dtype, B.dtype)
     bshape = torch.broadcast_shapes(A.shape, B.shape)
     out = torch.empty(bshape, dtype=out_dtype, device=A.device)
