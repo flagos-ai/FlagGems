@@ -366,6 +366,30 @@ def test_pow_tensor_single_required_gradient_and_broadcast(which, dtype):
 
 @pytest.mark.pow
 @pytest.mark.pow_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA FP16 reference")
+@pytest.mark.parametrize("transposed", [False, True])
+def test_tensor_pow_fp16_base_gradient_rounding(transposed):
+    # These powers approach FP16 rounding midpoints. Multiplication by the
+    # cotangent can amplify a one-ULP difference in the rounded power.
+    options = dict(device=flag_gems.device, dtype=torch.float16)
+    bases = [0.509765625, 1.1630859375, 0.548828125, 0.748046875]
+    x = torch.tensor(bases, **options).repeat(64, 1).requires_grad_()
+    e = torch.tensor(
+        [0.53955078125, 0.71435546875, 1.2578125, 1.3642578125], **options
+    ).requires_grad_()
+    grad = torch.tensor([1.3544921875, 2.6015625, -1.6875, 1.3544921875], **options)
+    grad = grad.repeat(x.shape[0], 1)
+    if transposed:
+        grad = grad.T.contiguous().T
+    rx = x.detach().requires_grad_()
+    re = e.detach().requires_grad_()
+    dx, _ = torch.autograd.grad(flag_gems.ops.pow_tensor_tensor(x, e), (x, e), grad)
+    reference, _ = torch.autograd.grad(torch.pow(rx, re), (rx, re), grad)
+    utils.gems_assert_close(dx, utils.to_reference(reference), x.dtype)
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_pow_repeated_vjp_with_changing_grad_layout(dtype):
     x = (
@@ -386,8 +410,21 @@ def test_pow_repeated_vjp_with_changing_grad_layout(dtype):
         rg = torch.autograd.grad(
             expected, (rx, re), utils.to_reference(grad), retain_graph=True
         )
-        for a, b in zip(ag, rg):
-            utils.gems_assert_close(a, b, dtype)
+        try:
+            utils.gems_assert_close(ag[0], rg[0], dtype)
+        except AssertionError as error:
+            # Report a replayable scalar from this randomized VJP.
+            actual_dx = ag[0].detach().cpu().float()
+            ref_dx = rg[0].detach().cpu().float()
+            tol = flag_gems.testing.RESOLUTION[dtype]
+            score = (actual_dx - ref_dx).abs() / (0.0001 + tol * ref_dx.abs())
+            row, col = divmod(int(score.argmax()), x.size(1))
+            raise AssertionError(
+                f"base={x[row, col].item()}, exponent={e[col].item()}, "
+                f"grad={grad[row, col].item()}, grad_stride={grad.stride()}, "
+                f"dx={actual_dx[row, col].item()}, ref_dx={ref_dx[row, col].item()}"
+            ) from error
+        utils.gems_assert_close(ag[1], rg[1], dtype)
 
 
 @pytest.mark.pow
