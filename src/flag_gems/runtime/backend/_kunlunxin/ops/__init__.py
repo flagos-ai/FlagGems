@@ -137,6 +137,7 @@ from ._foreach_mul_list_ import _foreach_mul__List
 from ._foreach_neg import _foreach_neg, _foreach_neg_
 from ._foreach_pow_list import _foreach_pow_List  # noqa: F401
 from ._foreach_pow_list_ import _foreach_pow__List  # noqa: F401
+from ._foreach_reciprocal_ import _foreach_reciprocal_
 from ._foreach_reduction import (  # noqa: F401
     _foreach_max,
     _foreach_norm,
@@ -181,7 +182,6 @@ from ._foreach_unary import (  # noqa: F401
     _foreach_exp,
     _foreach_log10,
     _foreach_log10_,
-    _foreach_reciprocal_,
     _foreach_rsqrt,
     _foreach_rsqrt_,
     _foreach_sqrt_,
