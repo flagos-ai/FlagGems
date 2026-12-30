@@ -44,6 +44,11 @@ def float_power_tensor_tensor_(A, exponent):
     return float_power_func(A, exponent, out0=A)
 
 
+# Bare alias for the float_power_ operator id: ATen's float_power_ is the
+# in-place variant, whose primary overload is float_power.Tensor -> this.
+float_power_ = float_power_tensor_tensor_
+
+
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def float_power_func_tensor_scalar(x, exponent):

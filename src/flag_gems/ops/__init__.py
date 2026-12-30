@@ -1008,6 +1008,7 @@ from flag_gems.ops.flip import flip
 from flag_gems.ops.fliplr import fliplr
 from flag_gems.ops.flipud import flipud
 from flag_gems.ops.float_power_ import (
+    float_power_,
     float_power_scalar_tensor,
     float_power_scalar_tensor_out,
     float_power_tensor_scalar,
@@ -2922,6 +2923,7 @@ __all__ = [
     "flip",
     "fliplr",
     "flipud",
+    "float_power_",
     "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",

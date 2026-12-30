@@ -76,7 +76,6 @@
 - fill_backward_
 - fill_mem_eff_dropout_mask_
 - flip_backward
-- float_power_
 - floor_backward
 - floor_divide_scalar
 - floor_divide_scalar_
