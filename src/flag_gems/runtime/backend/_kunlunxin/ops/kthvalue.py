@@ -762,14 +762,13 @@ class _Kthvalue(torch.autograd.Function):
 
 
 def kthvalue(inp, k, dim=-1, keepdim=False):
+    logger.debug("GEMS_KUNLUNXIN KTHVALUE")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _Kthvalue.apply(inp, k, dim, keepdim)
     return _kthvalue_forward(inp, k, dim, keepdim)
 
 
 def _kthvalue_forward(inp, k, dim=-1, keepdim=False):
-    logger.debug("GEMS_KUNLUNXIN KTHVALUE")
-
     ndim = inp.ndim
     if dim < -ndim or dim >= ndim:
         raise IndexError(
