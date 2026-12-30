@@ -12,6 +12,14 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+def _reference_on_cpu(tensors):
+    """Kunlunxin's native nll_loss kernels reject zero-length inputs on device."""
+    return flag_gems.vendor_name == "kunlunxin" and any(
+        isinstance(x, torch.Tensor) and x.numel() == 0 for x in tensors
+    )
+
+
 # Copyright 2026, The FlagOS Contributors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -218,6 +226,8 @@ def assert_tree(actual, expected, reduce_dim=1):
 
 def reference_inputs(op, case, differentiable):
     refs = clone_inputs(case, differentiable, reference=True)
+    if _reference_on_cpu(refs):
+        refs = tuple(x.cpu() if isinstance(x, torch.Tensor) else x for x in refs)
     return refs
 
 
@@ -258,10 +268,13 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             ).expand(expected.shape)
         if case.grad_nan and grad.numel():
             grad = torch.full_like(grad, float("nan"))
+        ref_grad = utils.to_reference(grad)
+        if _reference_on_cpu(refs):
+            ref_grad = ref_grad.cpu()
         expected_grad = torch.autograd.grad(
             expected,
             tuple((refs[i] for i in case.grad_inputs)),
-            utils.to_reference(grad),
+            ref_grad,
             allow_unused=True,
         )
     with (
@@ -366,6 +379,16 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("nll_loss2d_forward_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and (variant == 2 or (variant == 1 and shape[0] * shape[2] * shape[3] == 0))
+    ):
+        pytest.skip(
+            "enflame device-side aten::nll_loss2d_forward/backward aborts or "
+            "returns wrong values for empty inputs and all-ignored targets "
+            "with reduction=sum/mean"
+        )
     check_case("nll_loss2d_forward_backward", dtype, shape, strided, variant)
 
 

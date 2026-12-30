@@ -235,6 +235,7 @@ def test_addbmm_backward_noncontiguous(dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "ascend", reason="This test uses the CUDA profiler"
 )
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_addbmm_backward_fused_kernel_count():
     """All three gradients are emitted by one target Triton kernel."""
     if flag_gems.vendor_name == "enflame":

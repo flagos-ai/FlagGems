@@ -18,7 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
-from .accuracy_utils import FLOAT_DTYPES, TO_CPU, gems_assert_close, to_reference
+from .accuracy_utils import FLOAT_DTYPES, gems_assert_close, to_reference
 
 MAXPOOL3D_BACKWARD_CONFIGS = [
     # (shape, kernel_size, stride, padding, dilation, ceil_mode)
@@ -65,16 +65,11 @@ def _cpu_reference_on_kunlunxin(monkeypatch):
 )
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_accuracy_max_pool3d_with_indices_backward(
-    shape, kernel_size, stride, padding, dilation, ceil_mode, dtype
+    shape, kernel_size, stride, padding, dilation, ceil_mode, dtype, monkeypatch
 ):
-    ascend_dilated_forward = (
-        flag_gems.vendor_name == "ascend"
-        and dtype in (torch.float16, torch.float32, torch.bfloat16)
-        and tuple(shape) == (1, 1, 9, 9, 9)
-        and (kernel_size, stride, padding, dilation, ceil_mode) == (2, 1, 0, 2, False)
-    )
-    if ascend_dilated_forward and not TO_CPU:
-        pytest.skip("Ascend native max_pool3d forward only supports dilation=1")
+    if flag_gems.vendor_name == "ascend" and dilation != 1:
+        # Ascend native forward supports unit dilation only.
+        monkeypatch.setattr(utils, "TO_CPU", True)
 
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
     ref_inp = to_reference(inp, upcast=True)
@@ -89,10 +84,7 @@ def test_accuracy_max_pool3d_with_indices_backward(
         ceil_mode=ceil_mode,
     )
 
-    # Candidate forward supplies the indices consumed by the backward
-    # candidate, keeping the comparison flag_gems-vs-torch. The Ascend
-    # dilation=2 case is only covered in CPU-reference mode because the
-    # native on-device reference forward supports dilation=1 only.
+    # Keep the candidate forward and its INT64 indices in the test.
     res_out, res_indices = flag_gems.max_pool3d_with_indices(
         inp,
         kernel_size=kernel_size,
@@ -142,6 +134,12 @@ CHANNELS_LAST_3D_CONFIGS = [
 ]
 
 
+def _as_channels_last_3d(tensor):
+    if flag_gems.vendor_name == "ascend":
+        return tensor.permute(0, 2, 3, 4, 1).contiguous().permute(0, 4, 1, 2, 3)
+    return tensor.to(memory_format=torch.channels_last_3d)
+
+
 # The backward kernel addresses grad_output/grad_input storage linearly under
 # an NCDHW-contiguous assumption. A channels_last_3d input makes zeros_like
 # allocate the gradient in NDHWC order, so the scatter would land at wrong
@@ -154,16 +152,15 @@ CHANNELS_LAST_3D_CONFIGS = [
     CHANNELS_LAST_3D_CONFIGS,
 )
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="torch_npu does not support channels_last_3d memory format",
-)
 def test_accuracy_max_pool3d_with_indices_backward_channels_last_3d(
-    shape, kernel_size, stride, padding, dilation, ceil_mode, dtype
+    shape, kernel_size, stride, padding, dilation, ceil_mode, dtype, monkeypatch
 ):
-    inp = torch.randn(
-        shape, dtype=dtype, device=flag_gems.device, requires_grad=True
-    ).to(memory_format=torch.channels_last_3d)
+    if flag_gems.vendor_name == "ascend":
+        monkeypatch.setattr(utils, "TO_CPU", True)
+    inp = _as_channels_last_3d(
+        torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    )
+    assert inp.is_contiguous(memory_format=torch.channels_last_3d)
     inp.requires_grad_(True)
     ref_inp = to_reference(inp, upcast=True).contiguous()
 
@@ -202,3 +199,114 @@ def test_accuracy_max_pool3d_with_indices_backward_channels_last_3d(
     )
 
     gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.max_pool3d_with_indices_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "layout",
+    ("unbatched", "strided", "strided_grad", "strided_index", "channels_last", "empty"),
+)
+def test_accuracy_max_pool3d_with_indices_backward_ascend_dispatch(dtype, layout):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Tests the Ascend backend override and its supported input layouts")
+
+    shape = (2, 5, 7, 9) if layout == "unbatched" else (2, 3, 5, 7, 9)
+    if layout == "empty":
+        shape = (0, *shape[1:])
+    x_cpu = torch.randn(shape, dtype=dtype).double()
+    kernel, stride, padding, dilation = [2], [], [1], [2]
+    values, index_cpu = torch.ops.aten.max_pool3d_with_indices(
+        x_cpu, kernel, stride, padding, dilation, True
+    )
+    grad_cpu = torch.randn(values.shape, dtype=dtype).double()
+    if layout == "unbatched":
+        # ATen scatters according to the supplied spatial index, including when a
+        # direct caller routes multiple gradients to the same voxel.
+        index_cpu.zero_()
+
+    native = torch.ops.aten.max_pool3d_with_indices_backward.default
+    ref = native(grad_cpu, x_cpu, kernel, stride, padding, dilation, True, index_cpu)
+    x = x_cpu.to(device=flag_gems.device, dtype=dtype)
+    grad = grad_cpu.to(device=flag_gems.device, dtype=dtype)
+    index = index_cpu.to(device=flag_gems.device)
+    if layout == "channels_last":
+        x = _as_channels_last_3d(x)
+        index = _as_channels_last_3d(index)
+    if layout in ("strided", "strided_grad"):
+        grad = grad.transpose(-2, -1).contiguous().transpose(-2, -1)
+        assert not grad.is_contiguous()
+    if layout in ("strided", "strided_index"):
+        index = index.transpose(-3, -1).contiguous().transpose(-3, -1)
+        assert not index.is_contiguous()
+
+    assert "_ascend" in flag_gems.max_pool3d_with_indices_backward.__module__.split(".")
+    result = flag_gems.max_pool3d_with_indices_backward(
+        grad, x, kernel, stride, padding, dilation, True, index
+    )
+    assert (result.shape, result.device, result.dtype) == (x.shape, x.device, dtype)
+    if result.numel():
+        for tensor in (x, grad, index):
+            assert result.data_ptr() != tensor.data_ptr()
+    gems_assert_close(result, ref.to(dtype), dtype)
+    if layout == "channels_last":
+        assert result.is_contiguous(memory_format=torch.channels_last_3d)
+
+
+@pytest.mark.max_pool3d_with_indices_backward
+def test_accuracy_max_pool3d_with_indices_backward_ascend_autograd(caplog):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Tests the Ascend backend override in max_pool3d autograd")
+
+    x_cpu = torch.randn((2, 3, 4, 4, 4), dtype=torch.float32).double()
+    x_cpu.requires_grad_(True)
+    y_cpu = torch.nn.functional.max_pool3d(x_cpu, 2, 2)
+    grad = torch.randn(y_cpu.shape, dtype=torch.float32)
+    (expected,) = torch.autograd.grad(y_cpu, x_cpu, grad.double())
+    x = x_cpu.detach().to(device=flag_gems.device, dtype=torch.float32).requires_grad_()
+    y = flag_gems.max_pool3d(x, 2, 2)
+    with caplog.at_level(
+        "DEBUG",
+        logger=utils.gems_log_logger(flag_gems.max_pool3d_with_indices_backward),
+    ):
+        (actual,) = torch.autograd.grad(y, x, grad.to(y.device))
+    assert "GEMS_ASCEND MAX_POOL3D_WITH_INDICES_BACKWARD" in caplog.text
+    gems_assert_close(actual, expected.float(), torch.float32)
+
+
+@pytest.mark.max_pool3d_with_indices_backward
+@pytest.mark.parametrize(
+    "shape, kernel, stride, padding, repeat",
+    [
+        ((17, 17, 2, 3, 3), [2], [], [0], False),
+        ((3, 7, 4, 4, 17), [2], [], [0], False),
+        ((3, 7, 4, 4, 17), [2], [], [0], True),
+        ((3, 7, 3, 5, 65), [3], [2], [1], True),
+    ],
+)
+def test_accuracy_max_pool3d_with_indices_backward_ascend_tails(
+    shape, kernel, stride, padding, repeat
+):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Exercises the Ascend plane and row kernels")
+
+    dtype = torch.float16
+    x = torch.randn(shape, dtype=dtype).double()
+    args = (kernel, stride, padding, [1], False)
+    values, index = torch.ops.aten.max_pool3d_with_indices(x, *args)
+    grad = torch.randn(values.shape, dtype=dtype).double()
+    if repeat:
+        # A legal plane index can point outside the source window.
+        index[-1, -1].fill_(1)
+    expected = torch.ops.aten.max_pool3d_with_indices_backward(grad, x, *args, index)
+    x = x.to(device=flag_gems.device, dtype=dtype)
+    grad = grad.to(device=flag_gems.device, dtype=dtype)
+    index = index.to(device=flag_gems.device, dtype=torch.int32)
+    inputs = (grad, x, index)
+    saved = [t.cpu().clone() for t in inputs]
+    result = flag_gems.max_pool3d_with_indices_backward(grad, x, *args, index)
+    assert (result.shape, result.device, result.dtype) == (x.shape, x.device, dtype)
+    for tensor, original in zip(inputs, saved):
+        assert tensor.data_ptr() != result.data_ptr()
+        utils.gems_assert_equal(tensor, original)
+    gems_assert_close(result, expected.to(dtype), dtype)
