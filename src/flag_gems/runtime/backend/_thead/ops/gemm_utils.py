@@ -22,12 +22,17 @@ import triton
 import triton.language as tl
 
 try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
-
-    HAS_PPU_TLE = True
 except ImportError:
+    tle_api = None
     tle = None
-    HAS_PPU_TLE = False
+
+HAS_PPU_TLE = (
+    tle_api is not None
+    and hasattr(tle_api, "is_tle_supported")
+    and tle_api.is_tle_supported("load")
+)
 
 
 _LOAD_BOTH_AIU = 0
@@ -37,6 +42,7 @@ _LOAD_REGULAR = 3
 _AIU_LOAD_A = 1
 _AIU_LOAD_B = 2
 _SMALL_M_TILE = 16
+_MAX_MASKED_ROW_TILE_RATIO = 4
 _PPU_SMS = 64
 _PPU_GEMM_FLOPS_PER_US = 64_000_000
 _SPLIT_K_SETUP_US = 2
@@ -420,7 +426,7 @@ def _load_mode_supported(load_mode: int, aiu_load_mask: int) -> bool:
         return bool(aiu_load_mask & _AIU_LOAD_A)
     if load_mode == _LOAD_B_AIU:
         return bool(aiu_load_mask & _AIU_LOAD_B)
-    return True
+    return load_mode == _LOAD_REGULAR
 
 
 def _split_k_wave_plan(batch: int, M: int, N: int, K: int):
@@ -583,6 +589,8 @@ def _prune_split_k_configs(configs, named_args, **kwargs):
     only rejects candidates whose non-interleaved slices cannot be represented
     by the kernel or whose temporary workspace exceeds a generic bound.
     """
+    # Triton passes positional arguments and launch keywords separately.
+    named_args = {**named_args, **kwargs}
     K = named_args.get("K")
     if K is None:
         return configs
@@ -606,7 +614,7 @@ def _prune_split_k_configs(configs, named_args, **kwargs):
         if split_k * batch * max(M, 1) * max(N, 1) * 4 > 128 * 1024 * 1024:
             continue
         filtered.append(config)
-    return filtered or configs
+    return filtered
 
 
 def _prune_gemv_configs(configs, named_args, **kwargs):
@@ -676,7 +684,12 @@ def _prune_grouped_row_gemv_configs(configs, named_args, **kwargs):
     return filtered or configs
 
 
-def _prune_gemm_configs(configs, named_args, **kwargs):
+def _prune_small_m_configs(configs, named_args, **kwargs):
+    """Allow pointer-loaded A in the fixed BM16 kernel for very small M."""
+    return _prune_gemm_configs(configs, named_args, fixed_m_tile=True, **kwargs)
+
+
+def _prune_gemm_configs(configs, named_args, *, fixed_m_tile=False, **kwargs):
     """Apply only generic PPU legality checks to GEMM candidates.
 
     Candidate selection belongs to LibTuner.  In particular, do not encode
@@ -685,6 +698,8 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
     dispatch table and can regress a neighbouring shape.  The remaining
     checks describe addressability and compiler/resource limits only.
     """
+    # Triton passes positional arguments and launch keywords separately.
+    named_args = {**named_args, **kwargs}
     M = named_args.get("M")
     N = named_args.get("N")
     aiu_load_mask = named_args.get("aiu_load_mask", _AIU_LOAD_A | _AIU_LOAD_B)
@@ -707,8 +722,17 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
         # M=32). Such severely under-filled tiles are not useful GEMM
         # candidates and must be removed before benchmarking because a device
         # launch fault poisons the CUDA context instead of failing one config.
-        if M is not None and int(M) * 4 < bm:
-            continue
+        if M is not None and int(M) * _MAX_MASKED_ROW_TILE_RATIO < bm:
+            # The small-M kernel keeps a literal BM16 dot tile and can zero
+            # the unused rows with masked pointer loads of A. B's descriptor
+            # does not depend on M, so it remains usable when aligned.
+            if not (
+                fixed_m_tile
+                and int(M) > 0
+                and bm == _SMALL_M_TILE
+                and load_mode in (_LOAD_REGULAR, _LOAD_B_AIU)
+            ):
+                continue
 
         # Very tall launches exceed the PPU address/launch safety envelope
         # with narrow row tiles.  Keep BM128+ for M above 32K; for smaller
@@ -734,15 +758,13 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
             continue
         filtered.append(config)
 
-    # Never return an empty candidate list solely because an optional
-    # metadata field was unavailable.  LibTuner can then report/skip a
-    # compile-invalid candidate instead of silently selecting a hidden
-    # shape-specific fallback.
-    return filtered or configs
+    return filtered
 
 
 def _prune_narrow_n_configs(configs, named_args, **kwargs):
     """Keep narrow-N candidates based only on legality/resource checks."""
+    # Triton passes positional arguments and launch keywords separately.
+    named_args = {**named_args, **kwargs}
     aiu_load_mask = named_args.get("aiu_load_mask", _AIU_LOAD_A | _AIU_LOAD_B)
     filtered = []
     for config in configs:
@@ -760,7 +782,7 @@ def _prune_narrow_n_configs(configs, named_args, **kwargs):
         if stages * (bm + bn) * bk * 2 > 192 * 1024:
             continue
         filtered.append(config)
-    return filtered or configs
+    return filtered
 
 
 if HAS_PPU_TLE:

@@ -14,9 +14,13 @@
 
 from backend_utils import VendorDescriptor
 
+# Native FP8 scaling limits must not disable the generic scaled_mm candidate.
 vendor_info = VendorDescriptor(
     vendor_name="metax", device_name="cuda", device_query_cmd="mx-smi"
 )
+
+# MACA reports the product name in gcnArchName on C588.
+ARCH_MAP = {"MetaX C588": "xcore1089", "xcore1089": "xcore1089"}
 
 CUSTOMIZED_UNUSED_OPS = ()
 

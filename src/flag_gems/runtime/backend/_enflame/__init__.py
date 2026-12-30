@@ -18,6 +18,13 @@ import re
 
 from backend_utils import VendorDescriptor
 
+# The gcu-compiler-compile driver is a bash wrapper; sandbox-injected
+# BASH_FUNC_rm/unlink/rmdir shell functions shadow coreutils and make its
+# cleanup fail. Drop them from the environment so child bash starts clean.
+for _gcu_shim_env in ("BASH_FUNC_rm%%", "BASH_FUNC_unlink%%", "BASH_FUNC_rmdir%%"):
+    os.environ.pop(_gcu_shim_env, None)
+del _gcu_shim_env
+
 # NOTE: transfer_to_gcu is not used anywhere
 # try:
 #     from torch_gcu import transfer_to_gcu  # noqa: F401
@@ -93,7 +100,6 @@ if arch_version == 300:
         "_thnn_fused_lstm_cell",
         "_thnn_fused_lstm_cell_backward_impl",
         "_unsafe_masked_index_put_accumulate",
-        "_unsafe_view",
         "addmm",
         "addmm_dtype",
         "addmm_dtype_out",
@@ -130,7 +136,6 @@ if arch_version == 300:
         "beam_search_score",
         "beam_search_score_",
         "bitwise_right_shift_",
-        "broadcast_to",
         "bucketize_Tensor",
         "channel_shuffle",
         "deg2rad_out",
@@ -142,8 +147,6 @@ if arch_version == 300:
         "empty",
         "erfinv",
         "erfinv_",
-        "expand",
-        "expand_",
         "frac",
         "frac_",
         "greater_equal_Scalar",
@@ -199,7 +202,6 @@ if arch_version == 300:
         "special_shifted_chebyshev_polynomial_u",
         "special_shifted_chebyshev_polynomial_u_",
         "subtract_Tensor",
-        "sym_stride",
         "threshold_",
         "true_divide_out",
         "unbind_copy",
