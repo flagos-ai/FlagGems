@@ -209,3 +209,19 @@ def test_pow_scalar(scalar, shape, dtype):
     res_out = flag_gems.pow_scalar(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.pow_tensor_tensor
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX direct path")
+@pytest.mark.parametrize("gx,ge", [(True, True), (True, False), (False, True)])
+def test_klx_pow_direct_grad(gx, ge):
+    def run(fn, device):
+        a = torch.tensor([2.0], device=device, dtype=torch.float16, requires_grad=gx)
+        b = torch.tensor([3.0], device=device, dtype=torch.float16, requires_grad=ge)
+        y = fn(a, b)
+        return (y, *torch.autograd.grad(y, [x for x in (a, b) if x.requires_grad]))
+
+    for actual, ref in zip(
+        run(flag_gems.pow_tensor_tensor, flag_gems.device), run(torch.pow, "cpu")
+    ):
+        utils.gems_assert_close(actual, ref, torch.float16)

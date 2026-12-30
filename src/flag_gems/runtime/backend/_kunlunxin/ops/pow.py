@@ -74,6 +74,10 @@ def _pow_tensor_tensor_uses_fast_path(A, exponent):
 
 def pow_tensor_tensor(A, exponent):
     logger.debug("GEMS_KUNLUNXIN POW_TENSOR_TENSOR")
+    if torch.is_grad_enabled() and any(
+        isinstance(t, torch.Tensor) and t.requires_grad for t in (A, exponent)
+    ):
+        return _generic_pow().pow_tensor_tensor(A, exponent)
     if _pow_tensor_tensor_uses_fast_path(A, exponent):
         out = torch.empty_like(A)
         _launch_pow_tt_fast(A, exponent, out)
