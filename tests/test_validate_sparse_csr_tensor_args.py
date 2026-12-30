@@ -201,7 +201,11 @@ else:
 dev = flag_gems.device
 comp = comp.reshape(*batch_shape, cdim + 1).to(dev)
 col = col.reshape(*batch_shape, nnz).to(dev)
-values = torch.zeros(batch_shape + (nnz,), device=dev)
+if flag_gems.vendor_name == "enflame":
+    # GCU aten fill rejects tensors above eight dimensions.
+    values = torch.zeros(batch_shape + (nnz,)).to(dev)
+else:
+    values = torch.zeros(batch_shape + (nnz,), device=dev)
 flag_gems._validate_sparse_csr_tensor_args(
     comp, col, values, batch_shape + (cdim, dim)
 )

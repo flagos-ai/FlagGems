@@ -19,16 +19,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.normalization_helpers import (
-    dense_norm_operand,
-    resolve_norm_operand,
-    rms_norm_parameters,
-)
+from flag_gems.utils.normalization_helpers import rms_norm_parameters
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 from ..utils.config_utils import MAX_GRID_DIM
+from .resolve_neg import resolve_neg
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +211,7 @@ def rms_norm_kernel(
     SINGLE_BLOCK: tl.constexpr,
     SAVE_INV_RMS: tl.constexpr,
 ):
-    for pid in range(tl.program_id(0).to(tl.int64), total_programs, tl.num_programs(0)):
+    for pid in range(tl.program_id(0), total_programs, tl.num_programs(0)):
         _rms_norm_rows(
             Y,
             INV_RMS,
@@ -337,7 +334,7 @@ def rms_norm_rows_kernel(
     BLOCK 512/1024 with num_warps >= 2, while the 2-D form is verified correct across every
     trigger window of the fused_add_rms_norm row-batch kernel.
     """
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
     num_tiles = tl.cdiv(M, ROWS)
     cols = tl.arange(0, BLOCK_SIZE)
@@ -420,7 +417,7 @@ def rms_norm_grad_dx_kernel(
     BLOCK_SIZE_M: tl.constexpr,
 ):
     for i in range(BLOCK_SIZE_M):
-        pid = tl.program_id(0).to(tl.int64) * BLOCK_SIZE_M + i
+        pid = tl.program_id(0) * BLOCK_SIZE_M + i
         DX_cur = pid * dx_stride_r + DX
         X_cur = pid * x_stride_r + X
         DY_cur = pid * x_stride_r + DY
@@ -469,8 +466,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0).to(tl.int64)
-    col_pid = tl.program_id(1).to(tl.int64)
+    row_pid = tl.program_id(0)
+    col_pid = tl.program_id(1)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -516,13 +513,21 @@ class RmsNorm(torch.autograd.Function):
         M = math.prod(x.shape[:dim])
         N = math.prod(normalized_shape)
 
-        BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_BLOCK_SIZE)
-        single_block = triton.next_power_of_2(N) <= MAX_BLOCK_SIZE
         # Row-batch 2-D tile fast path: amortizes the per-row fixed cost of the per-row kernel.
         save_inv_rms = x.requires_grad or weight.requires_grad
-        x = resolve_norm_operand(x).contiguous()
-        weight = resolve_norm_operand(weight).contiguous()
+        x = resolve_neg(x).contiguous()
+        weight = resolve_neg(weight).contiguous()
         y = torch.empty_like(x)
+        if M == 0 or N == 0:
+            inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+            if N == 0:
+                fill_scalar_(inv_rms, float("nan"))
+            ctx.save_for_backward(x, inv_rms, weight)
+            ctx.normalized_shape = normalized_shape
+            ctx.eps = eps
+            return y
+        BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_BLOCK_SIZE)
+        single_block = triton.next_power_of_2(N) <= MAX_BLOCK_SIZE
         inv_rms = (
             torch.empty((M,), device=x.device, dtype=torch.float32)
             if save_inv_rms
@@ -628,10 +633,12 @@ class RmsNorm(torch.autograd.Function):
         N = math.prod(normalized_shape)
 
         BLOCK_SIZE = min(triton.next_power_of_2(N), MAX_BLOCK_SIZE)
-        dy = dense_norm_operand(dy)
-        x = x.contiguous()
-        weight = weight.contiguous()
+        x = resolve_neg(x).contiguous()
+        dy = resolve_neg(dy).contiguous()
+        weight = resolve_neg(weight).contiguous()
         dx = torch.empty_like(x)
+        if M == 0 or N == 0:
+            return dx, None, fill_scalar_(torch.empty_like(weight), 0), None
 
         grid_m = M
         BLOCK_SIZE_M = 1
@@ -677,8 +684,6 @@ class RmsNorm(torch.autograd.Function):
 
 def rms_norm(x, normalized_shape, weight=None, eps=None):
     logger.debug("GEMS_ENFLAME_GCU400 RMS_NORM")
-    if x.numel() == 0:
-        return default_rms_norm(x, normalized_shape, weight, eps)
     normalized_shape, weight, eps = rms_norm_parameters(
         x, normalized_shape, weight, eps
     )

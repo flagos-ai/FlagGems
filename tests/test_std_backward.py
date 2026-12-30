@@ -133,8 +133,15 @@ def test_std_backward_complex(dtype, dim, correction):
     try:
         flag_gems.only_enable(lib=lib, include=["std"])
         res = torch.std(inp, dim=dim, correction=correction)
+        with torch.no_grad():
+            inference = torch.std(inp, dim=dim, correction=correction)
     finally:
         lib._destroy()
+    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+    assert res.dtype == inference.dtype == real_dtype
+    expected_std = ref.detach().to(real_dtype)
+    utils.gems_assert_close(res.detach(), expected_std, real_dtype)
+    utils.gems_assert_close(inference, expected_std, real_dtype)
     grad = torch.randn_like(res)
     actual = torch.autograd.grad(res, inp, grad)[0]
     expected = torch.autograd.grad(ref, ref_inp, grad.to(ref))[0]
