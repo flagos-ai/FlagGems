@@ -49,7 +49,18 @@ def le_func(x, y):
     # Compare directly in the original dtype: <= is exact, no upcast to float32 needed;
     # after dropping one f16/bf16 -> f32 conversion, bandwidth utilization improves noticeably for small
     # tensors (e.g. [1024,16]) and medium tensors (GRID widened to 12 SIP * 4 CTA = 48 programs).
-    return x <= y
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        return x.to(tl.float64) <= y.to(tl.float64)
+    elif x.dtype.is_floating():
+        if y.dtype.is_floating():
+            return x <= y
+        return x <= y.to(x.dtype)
+    elif y.dtype.is_floating():
+        return x.to(y.dtype) <= y
+    elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
+        return x.to(tl.uint64) <= y.to(tl.uint64)
+    else:
+        return x.to(tl.int64) <= y.to(tl.int64)
 
 
 def le(A, B):
