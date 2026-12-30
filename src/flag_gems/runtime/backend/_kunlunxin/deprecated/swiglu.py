@@ -236,6 +236,21 @@ def dswiglu_row_kernel(
 
 @libentry()
 @triton.jit
+def _dswiglu_stripe(
+    G, X, DX, N: tl.constexpr, BLOCK: tl.constexpr, LOW: tl.constexpr, BF: tl.constexpr
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    a = i + (i // N) * N
+    x = tl.load(X + a).to(tl.float32)
+    y = tl.load(X + a + N).to(tl.float32)
+    g = tl.load(G + i).to(tl.float32)
+    da, db = _dswiglu_core(g, x, y, LOW, BF)
+    tl.store(DX + a, da)
+    tl.store(DX + a + N, db)
+
+
+@libentry()
+@triton.jit
 def dswiglu_pair_kernel(
     grad_output_ptr,
     input_ptr,
@@ -368,7 +383,20 @@ def dswiglu(
     low_prec = input_tensor.dtype in (torch.float16, torch.bfloat16)
     is_bf16 = input_tensor.dtype == torch.bfloat16
     kind, block, num_warps = _pick_dswiglu_plan(M, N)
-    if kind == "row":
+    # One lane per gradient. Map complete rows into the two halves of
+    # the input, reusing sigmoid for both outputs. Bound the largest
+    # index and grid, and leave partial tiles on the existing paths.
+    tile = 16384
+    if (
+        128 <= N <= 2048
+        and (N & (N - 1)) == 0
+        and 65536 <= M * N <= 65535 * tile
+        and M * N % tile == 0
+    ):
+        _dswiglu_stripe[(M * N // tile,)](
+            grad_output_2d, input_2d, grad_input, N, tile, low_prec, is_bf16
+        )
+    elif kind == "row":
         dswiglu_row_kernel[(M,)](
             grad_output_2d,
             input_2d,
