@@ -15,6 +15,7 @@
 import json
 import logging
 import math
+from functools import lru_cache
 from importlib.metadata import version
 
 import pytest
@@ -52,8 +53,29 @@ def _ascend_missing_flash_kernel(op):
     )
 
 
+@lru_cache(None)
+def _metax_flash_unavailable():
+    # MACA can register the ATen symbol even in builds without FlashAttention.
+    q = torch.zeros((1, 128, 4, 64), dtype=torch.float16, device=flag_gems.device)
+    try:
+        torch.ops.aten._flash_attention_forward.default(
+            q, q, q, None, None, 128, 128, 0.0, False, False
+        )
+    except RuntimeError as exc:
+        if "USE_FLASH_ATTENTION was not enabled for build" not in str(exc):
+            raise
+        return str(exc)
+    return None
+
+
 @pytest.fixture
 def flash_backward_baseline(monkeypatch):
+    if flag_gems.vendor_name == "metax" and _metax_flash_unavailable():
+        monkeypatch.setattr(base.Config, "skip_native", True)
+        monkeypatch.setattr(
+            base.Config, "native_baseline_skip_reason", _metax_flash_unavailable()
+        )
+        return
     if flag_gems.vendor_name == "enflame":
         monkeypatch.setattr(base.Config, "skip_native", True)
         monkeypatch.setattr(
@@ -75,7 +97,102 @@ def flash_backward_baseline(monkeypatch):
             break
 
 
+if flag_gems.vendor_name == "metax":
+    import triton
+    import triton.language as tl
+
+    from flag_gems.runtime.backend._metax.ops.flash_attention_backward import (
+        _metax_keep,
+    )
+    from flag_gems.utils.random_utils import philox_backend_seed_offset
+
+    @triton.jit
+    def _metax_dropout_mask(rng, dst, b, sq, sk, heads: tl.constexpr, threshold):
+        h = tl.program_id(0)
+        m = tl.program_id(1) * 32 + tl.arange(0, 32)
+        n = tl.program_id(2) * 32 + tl.arange(0, 32)
+        keep = _metax_keep(rng, b, h, m, n, sk, heads, threshold)
+        tl.store(
+            dst + (h * sq + m[:, None]) * sk + n[None, :],
+            keep,
+            (m[:, None] < sq) & (n[None, :] < sk),
+        )
+
+
+def _metax_saved_state(
+    q,
+    k,
+    v,
+    cu_q,
+    cu_k,
+    max_q,
+    max_k,
+    dropout,
+    causal,
+    debug,
+    *,
+    scale,
+    window_size_left=None,
+    window_size_right=None,
+):
+    # Build the state on device before entering the backward timer.
+    heads = q.shape[-2]
+    batch = q.shape[0] if cu_q is None else cu_q.numel() - 1
+    rng = torch.tensor(
+        philox_backend_seed_offset(batch * heads * 32 if dropout else 0),
+        device=q.device,
+        dtype=torch.int64,
+    )
+    unused = torch.empty((), dtype=torch.int64, device=q.device)
+    if cu_q is None:
+        parts = zip(q, k, v)
+    else:
+        qlens, klens = (cu.diff().tolist() for cu in (cu_q, cu_k))
+        parts = zip(q.split(qlens), k.split(klens), v.split(klens))
+    outputs, stats = [], []
+    for b, (qb, kb, vb) in enumerate(parts):
+        sq, sk = len(qb), len(kb)
+        group = heads // kb.shape[1]
+        keys, values = (
+            x.transpose(0, 1).float().repeat_interleave(group, 0) for x in (kb, vb)
+        )
+        if dropout:
+            keep = torch.empty((heads, sq, sk), device=q.device, dtype=torch.float32)
+            _metax_dropout_mask[(heads, triton.cdiv(sq, 32), triton.cdiv(sk, 32))](
+                rng, keep, b, sq, sk, heads, math.floor((1 - dropout) * 255)
+            )
+        # Bound temporary score storage for S8192. Keep probabilities in
+        # FP32 through the value product, including BF16 cancellation cases.
+        rows = torch.arange(sq, device=q.device) + sk - sq
+        cols = torch.arange(sk, device=q.device)
+        out_parts, lse_parts = [], []
+        for start in range(0, sq, 512):
+            block = slice(start, start + 512)
+            scores = qb[block].transpose(0, 1).float() @ keys.transpose(1, 2) * scale
+            if window_size_left is not None:
+                scores.masked_fill_(
+                    cols < rows[block, None] - window_size_left, -torch.inf
+                )
+            if causal or window_size_right is not None:
+                right = 0 if causal else window_size_right
+                scores.masked_fill_(cols > rows[block, None] + right, -torch.inf)
+            lse = torch.logsumexp(scores, -1)
+            lse.masked_fill_(lse == -torch.inf, torch.inf)
+            probs = torch.exp(scores - lse.unsqueeze(-1))
+            if dropout:
+                probs *= keep[:, block] / (1 - dropout)
+            out_parts.append((probs @ values).transpose(0, 1).to(q.dtype))
+            lse_parts.append(lse)
+        outputs.append(torch.cat(out_parts))
+        stats.append(torch.cat(lse_parts, 1))
+    if cu_q is None:
+        return torch.stack(outputs), torch.stack(stats), rng, unused, None
+    return torch.cat(outputs), torch.cat(stats, 1), rng, unused, None
+
+
 def _flash_backward_saved_forward(*args, **kwargs):
+    if flag_gems.vendor_name == "metax" and _metax_flash_unavailable():
+        return _metax_saved_state(*args, **kwargs)
     if _ascend_missing_flash_kernel("flash_attention_forward"):
         return flag_gems.flash_attention_forward(*args, **kwargs)
     return torch.ops.aten._flash_attention_forward.default(*args, **kwargs)

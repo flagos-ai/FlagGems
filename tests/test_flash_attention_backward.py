@@ -698,11 +698,13 @@ def _probe(case, forward_family=None):
     vendor = flag_gems.vendor_name
     if vendor == "hygon" and case.packed:
         return _Route(False, False, "DTK packed FlashAttention can fault")
-    mudnn3400 = False
+    mudnn3400 = mudnn3500 = False
     if case.op == _FLASH and vendor == "mthreads":
         from torch_musa.core import mudnn
 
-        mudnn3400 = mudnn.version() == 3400 and "S5000" in torch.musa.get_device_name()
+        s5000 = "S5000" in torch.musa.get_device_name()
+        mudnn3400 = mudnn.version() == 3400 and s5000
+        mudnn3500 = mudnn.version() == 3500 and s5000
         if mudnn3400 and case.dropout and (case.packed or case.hq != case.hk):
             return _Route(False, False, "MuDNN GQA/packed dropout reference can fault")
     source = case._replace(op=forward_family or case.op)
@@ -768,14 +770,21 @@ def _probe(case, forward_family=None):
         # for masks without dV).
         return _Route(False, False, why_f or "native forward unavailable", lse_to_ln)
     if (
-        mudnn3400
+        (
+            mudnn3400
+            and case.dim in (224, 256)
+            or mudnn3500
+            and not case.dropout
+            and case.dim in (192, 224, 256)
+        )
         and case.causal
-        and case.dim in (224, 256)
         and case.q_lengths == (17,)
         and case.k_lengths == (33,)
         and (case.hq, case.hk) == (4, 2)
     ):
-        backward = False  # ragged GQA tail can return finite garbage
+        # S5000 ragged GQA. Use the saved native O/LSE with the existing
+        # FP64 oracle. The 3500 native gradients also diverge at D192.
+        backward = False
     if not backward:
         return _Route(forward, False, why_f or "no eligible native backward", lse_to_ln)
     if state is None:

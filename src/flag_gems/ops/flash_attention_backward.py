@@ -2058,16 +2058,25 @@ def _aten_flash_backward(
         keep32 = struct.unpack("f", struct.pack("f", 1.0 - p32))[0]
         threshold = int(keep32 * 255.0)
         drop_scale = struct.unpack("f", struct.pack("f", 1.0 / keep32))[0]
-        if device.vendor_name not in ("nvidia", "thead") or torch.version.cuda is None:
-            raise NotImplementedError(
-                "native dropout ABI is only implemented for NVIDIA CUDA and PPU"
-            )
-        schema = torch.ops.aten._flash_attention_backward.default._schema
-        if schema.arguments[12].name != "rng_state":
-            raise NotImplementedError(
-                "legacy seed/offset dropout ABI is not implemented"
-            )
-        rng_dtype = torch.int64 if device.vendor_name == "thead" else torch.uint64
+        if device.vendor_name == "metax" and _kernel_override is not None:
+            # The MetaX kernels replay the Gems forward, which saves two
+            # signed words and quantizes the keep probability before casting.
+            rng_dtype = torch.int64
+            threshold = math.floor((1.0 - dropout_p) * 255.0)
+        else:
+            if (
+                device.vendor_name not in ("nvidia", "thead")
+                or torch.version.cuda is None
+            ):
+                raise NotImplementedError(
+                    "native dropout ABI is only implemented for NVIDIA CUDA and PPU"
+                )
+            schema = torch.ops.aten._flash_attention_backward.default._schema
+            if schema.arguments[12].name != "rng_state":
+                raise NotImplementedError(
+                    "legacy seed/offset dropout ABI is not implemented"
+                )
+            rng_dtype = torch.int64 if device.vendor_name == "thead" else torch.uint64
         if (
             rng_state is None
             or rng_state.dtype != rng_dtype

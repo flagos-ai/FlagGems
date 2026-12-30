@@ -199,6 +199,7 @@ def _musa_flash_probability(
     WR: tl.constexpr,
     TOP_LEFT_CAUSAL: tl.constexpr,
     FULL_TILES: tl.constexpr = False,
+    MUDNN3500: tl.constexpr = False,
 ):
     scores = tl.dot(q, tl.trans(k))
     offset = 0 if TOP_LEFT_CAUSAL else sk - sq
@@ -218,9 +219,11 @@ def _musa_flash_probability(
     valid &= (lse[:, None] != float("inf")) & (lse[:, None] != -float("inf"))
     if scale_log2 is None:
         probability = tl.exp(scores * scale - lse[:, None])
+    elif MUDNN3500:
+        # MuDNN 3500 dropout rounds the two products separately. Fusing
+        # them can change the subsequent low-precision rounding of P.
+        probability = tl.exp2(scores * scale_log2 - lse[:, None] * LSE_SCALE)
     else:
-        # MuDNN probabilities require the score term to be fused with the
-        # rounded LSE term before the base-two exponential.
         probability = tl.exp2(tl.fma(scores, scale_log2, -lse[:, None] * LSE_SCALE))
     return tl.where(valid, probability, 0.0)
 
@@ -300,12 +303,13 @@ def _musa_flash_bwd_dq(
     DROP_P: tl.constexpr = 0.0,
     DROP_KEEP: tl.constexpr = 1.0,
     DROP_GROUP4: tl.constexpr = False,
+    MUDNN3500: tl.constexpr = False,
     offset_intragraph=0,
     RNG_DEVICE: tl.constexpr = False,
     OUT_HEADS: tl.constexpr = 0,
     ALIGNED_S: tl.constexpr = 0,
 ):
-    math_dropout: tl.constexpr = DROP_P > 0 and HQ != HK
+    math_dropout: tl.constexpr = DROP_P > 0 and HQ != HK and not MUDNN3500
     drop_scale: tl.constexpr = 0.0 if DROP_KEEP == 0.0 else 1.0 / DROP_KEEP
     if DROP_P > 0 and RNG_DEVICE:
         seed = tl.load(tl.cast(seed, tl.pointer_type(tl.uint64)))
@@ -422,6 +426,7 @@ def _musa_flash_bwd_dq(
             WR,
             TOP_LEFT_CAUSAL,
             FULL_TILES=ALIGNED_S,
+            MUDNN3500=MUDNN3500,
         )
         dp = tl.dot(do, tl.trans(v))
         # Some NPU dot lowerings leave out-of-bounds tile lanes undefined.
@@ -442,11 +447,12 @@ def _musa_flash_bwd_dq(
             p = _musa_round_probability(p, q.dtype)
         # In the mathematical dropout path, delay the reciprocal until
         # after accumulation to avoid widening the dot operands' range.
-        ds = p * (dp - delta[:, None] * (DROP_KEEP if math_dropout else 1.0))
+        # MuDNN 3500 subtracts dot(O,dO) only once. Its saved output
+        # already includes the reciprocal keep probability.
+        ds = p * (
+            dp - delta[:, None] * (DROP_KEEP if math_dropout or MUDNN3500 else 1.0)
+        )
         if DROP_P > 0 and not math_dropout:
-            # Match measured MuDNN backward saved-state semantics: forward O
-            # already includes dropout scaling, while backward scales the
-            # entire masked-dP minus dot(O,dO) difference once more.
             if DROP_KEEP == 0.0:
                 ds *= 0.0
             else:
@@ -531,11 +537,12 @@ def _musa_flash_bwd_dkv(
     DROP_P: tl.constexpr = 0.0,
     DROP_KEEP: tl.constexpr = 1.0,
     DROP_GROUP4: tl.constexpr = False,
+    MUDNN3500: tl.constexpr = False,
     offset_intragraph=0,
     RNG_DEVICE: tl.constexpr = False,
     ALIGNED_S: tl.constexpr = 0,
 ):
-    math_dropout: tl.constexpr = DROP_P > 0 and HQ != HK
+    math_dropout: tl.constexpr = DROP_P > 0 and HQ != HK and not MUDNN3500
     drop_scale: tl.constexpr = 0.0 if DROP_KEEP == 0.0 else 1.0 / DROP_KEEP
     if DROP_P > 0 and RNG_DEVICE:
         seed = tl.load(tl.cast(seed, tl.pointer_type(tl.uint64)))
@@ -654,6 +661,7 @@ def _musa_flash_bwd_dkv(
                 WR,
                 TOP_LEFT_CAUSAL,
                 FULL_TILES=ALIGNED_S,
+                MUDNN3500=MUDNN3500,
             )
             dp = tl.dot(do, tl.trans(v))
             if not ALIGNED_S:
@@ -684,7 +692,9 @@ def _musa_flash_bwd_dkv(
                 p = _musa_round_probability(p, q.dtype)
             # In the mathematical dropout path, delay the reciprocal until
             # after accumulation to avoid widening the dot operands' range.
-            ds = p * (dp - delta[:, None] * (DROP_KEEP if math_dropout else 1.0))
+            ds = p * (
+                dp - delta[:, None] * (DROP_KEEP if math_dropout or MUDNN3500 else 1.0)
+            )
             if DROP_P > 0 and not math_dropout:
                 if DROP_KEEP == 0.0:
                     ds *= 0.0
@@ -1320,24 +1330,32 @@ def flash_attention_backward(
             raise NotImplementedError("native MUSA dropout dimension is not validated")
         if not musa_dense:
             raise NotImplementedError("native MUSA dropout requires dense inputs")
-        if hq != hk:
-            from torch_musa.core import mudnn
+        from torch_musa.core import mudnn
 
+        mudnn_version = mudnn.version()
+        s5000 = "S5000" in torch.musa.get_device_name(query.device)
+        mudnn3500 = s5000 and mudnn_version == 3500
+        if hq != hk:
             sq, sk = query.shape[1], key.shape[1]
-            # The native forward mask has been verified for aligned causal D80
-            # GQA on S5000 with MuDNN 3400. Compute its mathematical backward.
-            if not (
-                is_causal
-                and (scale is None or scale >= 0.0)
-                and dim == 80
-                and 0 < sq <= sk
+            # S5000/3500 uses the same Philox draw for ragged rows as for
+            # MHA. The scalar helper preserves each unaligned row start.
+            causal_d80 = is_causal and dim == 80 and 0 < sq <= sk
+            aligned_3400 = (
+                s5000
+                and mudnn_version == 3400
+                and causal_d80
                 and sq % 128 == 0
                 and sk % 128 == 0
-                and mudnn.version() == 3400
-                and "S5000" in torch.musa.get_device_name(query.device)
+            )
+            supported_3500 = mudnn3500 and (
+                causal_d80 or (not is_causal and dim == 128 and min(sq, sk) > 0)
+            )
+            if not (
+                (aligned_3400 or supported_3500) and (scale is None or scale >= 0.0)
             ):
                 raise NotImplementedError(
-                    "MUSA GQA dropout requires aligned causal D80 on S5000/MuDNN 3400 and nonnegative scale"
+                    "MUSA GQA dropout requires S5000, nonnegative scale and aligned "
+                    "causal D80 on MuDNN 3400 or causal D80/noncausal D128 on 3500"
                 )
         if not (
             isinstance(rng_state, torch.Tensor)
@@ -1462,6 +1480,7 @@ def flash_attention_backward(
             DROP_P=dropout_p,
             DROP_KEEP=dropout_keep,
             DROP_GROUP4=max_k % 4 == 0,
+            MUDNN3500=mudnn3500,
             offset_intragraph=offset_intragraph,
             RNG_DEVICE=rng_device,
         )
@@ -1894,8 +1913,11 @@ def _d128_toolchain(mcc, cxx, sdk):
     env = _d128_compiler_env()
     common = dict(env=env, stderr=subprocess.STDOUT, timeout=15)
     version = subprocess.check_output([mcc, "--version"], **common)
-    if b"mcc version 5.2.0" not in version:
-        raise OSError("D128 SDK path is qualified for mcc 5.2.0")
+    if (
+        b"mcc version 5.2.0" not in version
+        and b"mcc version 5.3.0" not in version.splitlines()
+    ):
+        raise OSError("MP31 SDK path requires mcc 5.2.0 or 5.3.0")
     cxx_version = subprocess.check_output([cxx, "--version"], **common)
     gcc_major = subprocess.check_output([cxx, "-dumpversion"], **common)
     gcc_major = gcc_major.decode().strip().split(".", 1)[0]
