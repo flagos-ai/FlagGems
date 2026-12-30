@@ -21,8 +21,8 @@ tensors with unit dilation and stride (1, 1) or (2, 2):
 2. ``_cube_nhwc_to_nchw_kernel``: Cube GEMM with peeled step 0
    writing ``W_T @ X_nhwc^T`` directly in NCHW ``raw`` layout.
 3. ``_store_or_direct_tle_kernel``: TLE-pipelined output extraction & bias
-   epilogue (``MODE`` 0/1/2), plus a dynamic direct FMA path (``MODE`` 3) for
-   fp64, dilation > 1, general strides, or strided tensors.
+   epilogue (``MODE`` 0/1/2). Nonfinite weights, fp64, dilation > 1, general
+   strides and strided inputs use the masked direct FMA path.
 """
 
 import logging
@@ -45,9 +45,13 @@ _MAX_WS_BYTES = 128 * 1024 * 1024
 
 _PACK_DNS = ("N Cin Hin Win Cout KH KW PC PO START WP SP t_groups pack_w").split()
 _CUBE_DNS = ("total_tiles PC PO SP Q ORIGIN WP KH KW tiles_m tiles_n").split()
-_STORE_DNS = (
-    "N Cout Hout Wout ph pw bs a0 a1 a2 a3 a4 a5 a6 a7 a8 "
+_FMA_DNS = (
+    "N Cout Hout Wout ph pw bs Cin Hin Win KH KW sh sw dh dw "
     "xs0 xs1 xs2 xs3 ws0 ws1 ws2 ws3 os0 os1 os2 os3"
+).split()
+_STORE_DNS = (
+    "N Cout Hout Wout ph pw bs PO batch_stride Q WP qh_min qw_min "
+    "strips nc_chunks chunk_size num_flags Cin Hin Win KH KW"
 ).split()
 
 
@@ -85,6 +89,7 @@ def _pack_nhwc_kernel(
     w_ptr,
     px_ptr,
     pw_ptr,
+    flags_ptr,
     N,
     Cin,
     Hin,
@@ -124,10 +129,12 @@ def _pack_nhwc_kernel(
         cc = task // t_groups
         ci0 = (cc % ci_tw) * 16
         co0 = (cc // ci_tw) * 16
-        tap_per_g = tl.cdiv(taps, t_groups)
-        t0 = tg * tap_per_g
-        end = tl.minimum(t0 + tap_per_g, taps)
+        # Divide real taps evenly. The first group also checks the weight tile.
+        t0 = tg * taps // t_groups
+        end = (tg + 1) * taps // t_groups
         if ci0 >= Cin:
+            if tg == 0:
+                tl.store(flags_ptr + cc, 0)
             for tap in range(t0, end):
                 dst = pw_ptr + (tap * PO + co0 + co_local[:, None]) * PC
                 tl.store(dst + ci0 + ci_local[None, :], zeros16)
@@ -143,6 +150,10 @@ def _pack_nhwc_kernel(
             val = tl.load(src_w, boundary_check=(0, 1), padding_option="zero")
             # Gather directly from the original [Cin, Cout * taps] block.
             w_flat = val.reshape((B_CT * 16,))
+            if tg == 0:
+                # Integer magnitudes preserve NaNs through the max reduction.
+                bits = w_flat.to(tl.float32).to(tl.int32, bitcast=True)
+                tl.store(flags_ptr + cc, tl.max(bits & 0x7FFFFFFF, 0))
             for tap in range(t0, end):
                 idx = (base_idx + tap).reshape((256,))
                 sl = tl.gather(w_flat, idx, axis=0).reshape((16, 16))
@@ -313,6 +324,96 @@ def _cube_nhwc_to_nchw_kernel(
         )
 
 
+@triton.jit(do_not_specialize=_FMA_DNS)
+def _masked_fma_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    o_ptr,
+    N,
+    Cout,
+    Hout,
+    Wout,
+    ph,
+    pw,
+    bs,
+    Cin,
+    Hin,
+    Win,
+    KH,
+    KW,
+    sh,
+    sw,
+    dh,
+    dw,
+    xs0,
+    xs1,
+    xs2,
+    xs3,
+    ws0,
+    ws1,
+    ws2,
+    ws3,
+    os0,
+    os1,
+    os2,
+    os3,
+    HAS_BIAS: tl.constexpr,
+    OUT_BLK: tl.constexpr,
+    ACC64: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    out_ty = o_ptr.dtype.element_ty
+    plane_out = Hout * Wout
+    lane = tl.arange(0, OUT_BLK)
+    per_n = Cout * plane_out
+    blk_per_n = (per_n + OUT_BLK - 1) // OUT_BLK
+    for blk in range(pid, N * blk_per_n, nprog):
+        n_idx = blk // blk_per_n
+        loc = (blk % blk_per_n) * OUT_BLK + lane
+        valid = loc < per_n
+        safe_loc = tl.where(valid, loc, 0)
+        ow = safe_loc % Wout
+        t = safe_loc // Wout
+        oh = t % Hout
+        co = t // Hout
+        acc = tl.zeros((OUT_BLK,), dtype=tl.float64 if ACC64 else tl.float32)
+        x_n = x_ptr + n_idx * xs0
+        for ci in range(0, Cin):
+            xbase = x_n + ci * xs1
+            wbase = w_ptr + ci * ws0 + co * ws1
+            for kh in range(0, KH):
+                nh = oh + ph - kh * dh
+                nh_nn = nh >= 0
+                nh_s = tl.where(nh_nn, nh, 0)
+                qh = nh_s // sh
+                vh = nh_nn & (qh * sh == nh_s) & (qh < Hin)
+                ih = tl.where(vh, qh, 0)
+                for kw in range(0, KW):
+                    nw = ow + pw - kw * dw
+                    nw_nn = nw >= 0
+                    nw_s = tl.where(nw_nn, nw, 0)
+                    qw = nw_s // sw
+                    vw = nw_nn & (qw * sw == nw_s) & (qw < Win)
+                    iw = tl.where(vw, qw, 0)
+                    ok = valid & vh & vw
+                    xv = tl.load(xbase + ih * xs2 + iw * xs3, mask=ok, other=0.0)
+                    wv = tl.load(wbase + kh * ws2 + kw * ws3, mask=ok, other=0.0)
+                    if ACC64:
+                        acc = acc + xv.to(tl.float64) * wv.to(tl.float64)
+                    else:
+                        acc = acc + xv.to(tl.float32) * wv.to(tl.float32)
+        if HAS_BIAS:
+            bv = tl.load(b_ptr + co * bs, mask=valid, other=0.0)
+            acc = acc + (bv.to(tl.float64) if ACC64 else bv.to(tl.float32))
+        tl.store(
+            o_ptr + n_idx * os0 + co * os1 + oh * os2 + ow * os3,
+            acc.to(out_ty),
+            mask=valid,
+        )
+
+
 @triton.jit(do_not_specialize=_STORE_DNS)
 def _store_or_direct_tle_kernel(
     raw_ptr,
@@ -327,33 +428,28 @@ def _store_or_direct_tle_kernel(
     ph,
     pw,
     bs,
-    a0,
-    a1,
-    a2,
-    a3,
-    a4,
-    a5,
-    a6,
-    a7,
-    a8,
-    xs0,
-    xs1,
-    xs2,
-    xs3,
-    ws0,
-    ws1,
-    ws2,
-    ws3,
-    os0,
-    os1,
-    os2,
-    os3,
+    PO,
+    batch_stride,
+    Q,
+    WP,
+    qh_min,
+    qw_min,
+    strips,
+    nc_chunks,
+    chunk_size,
+    flags_ptr,
+    num_flags,
+    Cin,
+    Hin,
+    Win,
+    KH,
+    KW,
+    FLAG_BLOCK: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     MODE: tl.constexpr,
     OUT_BLK: tl.constexpr,
     WIN_BLK: tl.constexpr,
     CAST_BIAS_F32: tl.constexpr,
-    ACC64: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -361,18 +457,60 @@ def _store_or_direct_tle_kernel(
     plane_out = Hout * Wout
     total_nc = N * Cout
 
-    if MODE == 0:
-        PO, batch_stride, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
-            a0,
-            a1,
-            a2,
-            a3,
-            a4,
-            a5,
-            a6,
-            a7,
-            a8,
+    # One integer summary per 16 x 16 channel tile, shared by every
+    # batch chunk. Bound scratch use for large or irregular channel counts.
+    if FLAG_BLOCK:
+        flags = tl.load(flags_ptr + tl.arange(0, FLAG_BLOCK))
+        max_bits = tl.max(flags, 0)
+    else:
+        max_bits = 0
+        for start in range(0, num_flags, 256):
+            offsets = start + tl.arange(0, 256)
+            flags = tl.load(flags_ptr + offsets, mask=offsets < num_flags, other=0)
+            max_bits = tl.maximum(max_bits, tl.max(flags, 0))
+    # Zero padding cannot represent an absent product with a nonfinite
+    # weight. Only in that case, recompute with explicit spatial masks.
+    if max_bits >= 0x7F800000:
+        stride: tl.constexpr = 2 if MODE == 2 else 1
+        _masked_fma_kernel(
+            x_ptr,
+            w_ptr,
+            b_ptr,
+            o_ptr,
+            N,
+            Cout,
+            Hout,
+            Wout,
+            ph,
+            pw,
+            bs,
+            Cin,
+            Hin,
+            Win,
+            KH,
+            KW,
+            stride,
+            stride,
+            1,
+            1,
+            Cin * Hin * Win,
+            Hin * Win,
+            Win,
+            1,
+            Cout * KH * KW,
+            KH * KW,
+            KW,
+            1,
+            Cout * plane_out,
+            plane_out,
+            Wout,
+            1,
+            HAS_BIAS,
+            256,
+            False,
         )
+        return
+    if MODE == 0:
         total_jobs = strips * nc_chunks
         lane = tl.arange(0, OUT_BLK)
         for job in range(pid, total_jobs, nprog):
@@ -399,17 +537,6 @@ def _store_or_direct_tle_kernel(
                 else:
                     tl.store(dst, v, mask=valid)
     elif MODE == 1:
-        PO, batch_stride, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
-            a0,
-            a1,
-            a2,
-            a3,
-            a4,
-            a5,
-            a6,
-            a7,
-            a8,
-        )
         total_jobs = strips * nc_chunks
         lane = tl.arange(0, OUT_BLK)
         ext = tl.arange(0, WIN_BLK)
@@ -443,17 +570,6 @@ def _store_or_direct_tle_kernel(
                 else:
                     tl.store(o_ptr + nc * plane_out + offset, val, mask=valid)
     elif MODE == 2:
-        PO, batch_stride, Q, WP, qh_min, qw_min, strips, nc_chunks, chunk_size = (
-            a0,
-            a1,
-            a2,
-            a3,
-            a4,
-            a5,
-            a6,
-            a7,
-            a8,
-        )
         total_jobs = strips * nc_chunks
         lane = tl.arange(0, OUT_BLK)
         p_grid = tl.arange(0, 4)[:, None] * (PO * Q) + tl.arange(0, WIN_BLK)[None, :]
@@ -494,54 +610,6 @@ def _store_or_direct_tle_kernel(
                     tl.store(o_ptr + nc * plane_out + offset, val)
                 else:
                     tl.store(o_ptr + nc * plane_out + offset, val, mask=valid)
-    else:
-        Cin, Hin, Win, KH, KW, sh, sw, dh, dw = a0, a1, a2, a3, a4, a5, a6, a7, a8
-        lane = tl.arange(0, OUT_BLK)
-        per_n = Cout * plane_out
-        blk_per_n = (per_n + OUT_BLK - 1) // OUT_BLK
-        for blk in range(pid, N * blk_per_n, nprog):
-            n_idx = blk // blk_per_n
-            loc = (blk % blk_per_n) * OUT_BLK + lane
-            valid = loc < per_n
-            safe_loc = tl.where(valid, loc, 0)
-            ow = safe_loc % Wout
-            t = safe_loc // Wout
-            oh = t % Hout
-            co = t // Hout
-            acc = tl.zeros((OUT_BLK,), dtype=tl.float64 if ACC64 else tl.float32)
-            x_n = x_ptr + n_idx * xs0
-            for ci in range(0, Cin):
-                xbase = x_n + ci * xs1
-                wbase = w_ptr + ci * ws0 + co * ws1
-                for kh in range(0, KH):
-                    nh = oh + ph - kh * dh
-                    nh_nn = nh >= 0
-                    nh_s = tl.where(nh_nn, nh, 0)
-                    qh = nh_s // sh
-                    vh = nh_nn & (qh * sh == nh_s) & (qh < Hin)
-                    ih = tl.where(vh, qh, 0)
-                    for kw in range(0, KW):
-                        nw = ow + pw - kw * dw
-                        nw_nn = nw >= 0
-                        nw_s = tl.where(nw_nn, nw, 0)
-                        qw = nw_s // sw
-                        vw = nw_nn & (qw * sw == nw_s) & (qw < Win)
-                        iw = tl.where(vw, qw, 0)
-                        ok = valid & vh & vw
-                        xv = tl.load(xbase + ih * xs2 + iw * xs3, mask=ok, other=0.0)
-                        wv = tl.load(wbase + kh * ws2 + kw * ws3, mask=ok, other=0.0)
-                        if ACC64:
-                            acc = acc + xv.to(tl.float64) * wv.to(tl.float64)
-                        else:
-                            acc = acc + xv.to(tl.float32) * wv.to(tl.float32)
-            if HAS_BIAS:
-                bv = tl.load(b_ptr + co * bs, mask=valid, other=0.0)
-                acc = acc + (bv.to(tl.float64) if ACC64 else bv.to(tl.float32))
-            tl.store(
-                o_ptr + n_idx * os0 + co * os1 + oh * os2 + ow * os3,
-                acc.to(out_ty),
-                mask=valid,
-            )
 
 
 def _select_store_mode(stack4, wp, hout, wout):
@@ -591,8 +659,7 @@ def _run_direct_fma(x, weight, bias, out, st, pd, dl, aliased):
     b_ptr = bias if has_bias else x
     bs = bias.stride(0) if has_bias else 0
 
-    _store_or_direct_tle_kernel[(min(total_blks, n_vec),)](
-        x,
+    _masked_fma_kernel[(min(total_blks, n_vec),)](
         x,
         weight,
         b_ptr,
@@ -617,10 +684,7 @@ def _run_direct_fma(x, weight, bias, out, st, pd, dl, aliased):
         *ws,
         *os_,
         HAS_BIAS=has_bias,
-        MODE=3,
         OUT_BLK=out_blk,
-        WIN_BLK=1,
-        CAST_BIAS_F32=False,
         ACC64=acc64,
     )
     if aliased:
@@ -786,7 +850,11 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
     b_ptr = bias if has_bias else x
     bs = bias.stride(0) if has_bias else 0
     cast_bias = x.dtype == torch.bfloat16
-    z12 = (0,) * 12
+    num_flags = ci_tw * co_tw
+    flag_block = (
+        num_flags if num_flags <= 256 and num_flags & (num_flags - 1) == 0 else 0
+    )
+    flags = torch.empty((num_flags,), device=x.device, dtype=torch.int32)
 
     for n0 in range(0, n, n_chunk):
         cur_n = min(n_chunk, n - n0)
@@ -804,6 +872,7 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
             weight,
             px,
             pw_buf,
+            flags,
             cur_n,
             cin,
             hin,
@@ -876,13 +945,19 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
             strips,
             nc_chunks,
             chunk_size,
-            *z12,
+            flags,
+            num_flags,
+            cin,
+            hin,
+            win,
+            kh,
+            kw,
+            FLAG_BLOCK=flag_block,
             HAS_BIAS=has_bias,
             MODE=mode,
             OUT_BLK=out_blk,
             WIN_BLK=win_blk,
             CAST_BIAS_F32=cast_bias,
-            ACC64=False,
         )
 
     if need_out_copy:
@@ -949,6 +1024,8 @@ def slow_conv_transpose2d(
         raise RuntimeError("slow_conv_transpose2d(): only floating point is supported")
 
     for tensor in (weight, bias, out):
+        if tensor is not None and not isinstance(tensor, torch.Tensor):
+            raise TypeError("slow_conv_transpose2d(): expected Tensor or None")
         if tensor is not None and (
             tensor.device != input.device or tensor.dtype != input.dtype
         ):
@@ -999,7 +1076,15 @@ def slow_conv_transpose2d(
         if bias.numel() != cout:
             raise RuntimeError("slow_conv_transpose2d(): bias size mismatch")
 
+    needs_grad = torch.is_grad_enabled() and (
+        x.requires_grad or weight.requires_grad or (has_bias and bias.requires_grad)
+    )
     if out is not None:
+        if needs_grad or (torch.is_grad_enabled() and out.requires_grad):
+            raise RuntimeError(
+                "slow_conv_transpose2d(): functions with out=... arguments "
+                "don't support automatic differentiation"
+            )
         if tuple(out.shape) != (n, cout, hout, wout):
             raise RuntimeError(
                 "slow_conv_transpose2d(): out shape %s does not match expected %s"
@@ -1008,9 +1093,6 @@ def slow_conv_transpose2d(
         _forward(x, weight, bias, out, st, pd, dl)
         return out
 
-    needs_grad = torch.is_grad_enabled() and (
-        x.requires_grad or weight.requires_grad or (has_bias and bias.requires_grad)
-    )
     if needs_grad:
         return _SlowConvTranspose2dAscend.apply(
             x, weight, bias, st, pd, op, dl, kh, kw, has_bias

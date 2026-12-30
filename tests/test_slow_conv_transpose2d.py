@@ -48,9 +48,8 @@ CONV_TRANSPOSE2D_CASES = [
     ((1, 4, 4, 4), (4, 8, 3, 3), False, 1, 0, 0, 1),
 ]
 
-# The fp16/bf16 forward path is a tf32 tl.dot with an fp32 accumulator, so the
-# absolute tolerance has to cover the reduced multiply precision; the fp32 path
-# runs with `input_precision="ieee"` and keeps the default tolerance.
+# Keep the original low-precision tolerances for randomized comparisons.
+# Explicit propagation and boundary tests below use zero tolerance.
 CONV_TRANSPOSE2D_ATOL = {torch.float16: 2e-2, torch.bfloat16: 2e-2}
 
 
@@ -255,6 +254,85 @@ def test_slow_conv_transpose2d_invalid_tap_does_not_propagate_nan(
     out = flag_gems.slow_conv_transpose2d(
         x, weight, kernel_size, stride=(2, 2), output_padding=output_padding
     )
+    torch.testing.assert_close(out.cpu(), ref, equal_nan=True, rtol=0, atol=0)
+
+
+@pytest.mark.slow_conv_transpose2d
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_slow_conv_transpose2d_nonfinite_weight(dtype, value):
+    # A tap at (2, 2) never contributes to the first two rows or columns.
+    # Multiplying that tap by zero in the halo would create spurious NaNs.
+    x = torch.ones((1, 16, 7, 8), dtype=dtype, device=flag_gems.device)
+    weight = x.new_ones((16, 16, 3, 3))
+    weight[0, 0, 2, 2] = value
+    ref = _reference(
+        x.cpu().float(),
+        weight.cpu().float(),
+        None,
+        (3, 3),
+        (2, 2),
+        (0, 0),
+        (1, 1),
+        (1, 1),
+    )
+    out = flag_gems.slow_conv_transpose2d(
+        x, weight, (3, 3), stride=(2, 2), output_padding=(1, 1)
+    )
+    torch.testing.assert_close(out.cpu(), ref.to(dtype), equal_nan=True, rtol=0, atol=0)
+
+
+@pytest.mark.slow_conv_transpose2d
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_slow_conv_transpose2d_batch_boundary(dtype):
+    x = torch.ones((6, 16, 64, 64), dtype=dtype, device=flag_gems.device)
+    x[0, 0, -1, -1] = float("nan")
+    x[-1, 0, 0, 0] = float("nan")
+    weight = x.new_ones((16, 16, 5, 5))
+    params = ((5, 5), (2, 2), (2, 2), (0, 1), (1, 1))
+    ref = _reference(x.cpu().float(), weight.cpu().float(), None, *params)
+    out = flag_gems.slow_conv_transpose2d(x, weight, params[0], None, *params[1:])
+    torch.testing.assert_close(out.cpu(), ref.to(dtype), equal_nan=True, rtol=0, atol=0)
+
+
+@pytest.mark.slow_conv_transpose2d
+@pytest.mark.parametrize("grad_arg", ["input", "out"])
+def test_slow_conv_transpose2d_out_autograd(grad_arg):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend out variant")
+    x = torch.ones(
+        (1, 2, 3, 4), device=flag_gems.device, requires_grad=grad_arg == "input"
+    )
+    weight = x.new_ones((2, 3, 1, 1))
+    out = x.new_empty((1, 3, 3, 4), requires_grad=grad_arg == "out")
+    with pytest.raises(RuntimeError, match="automatic differentiation"):
+        flag_gems.slow_conv_transpose2d(x, weight, (1, 1), out=out)
+    with torch.no_grad():
+        assert flag_gems.slow_conv_transpose2d(x, weight, (1, 1), out=out) is out
+    torch.testing.assert_close(out.cpu(), torch.full(out.shape, 2.0))
+
+
+@pytest.mark.slow_conv_transpose2d
+def test_slow_conv_transpose2d_empty_batch():
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("torch_npu accepts zero batch size on Ascend")
+    x = torch.empty((0, 16, 16, 16), device=flag_gems.device)
+    weight = x.new_ones((16, 16, 3, 3))
+    result = flag_gems.slow_conv_transpose2d(
+        x, weight, (3, 3), stride=(2, 2), output_padding=(1, 1)
+    )
+    assert result.shape == (0, 16, 34, 34)
+    assert result.device == x.device and result.dtype == x.dtype
+
+
+@pytest.mark.slow_conv_transpose2d
+def test_slow_conv_transpose2d_nonfinite_weight_tail():
+    # A nonfinite weight in the final, incomplete channel tile at stride one.
+    x = torch.ones((1, 17, 6, 6), device=flag_gems.device)
+    weight = x.new_ones((17, 33, 3, 3))
+    weight[-1, -1, -1, -1] = float("nan")
+    ref = torch.ops.aten.slow_conv_transpose2d(x.cpu(), weight.cpu(), [3, 3])
+    out = flag_gems.slow_conv_transpose2d(x, weight, (3, 3))
     torch.testing.assert_close(out.cpu(), ref, equal_nan=True, rtol=0, atol=0)
 
 
