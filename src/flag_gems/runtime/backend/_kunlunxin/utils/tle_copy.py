@@ -657,8 +657,21 @@ def tle_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
             # ("data type not matched"); the caller's pointwise fallback is
             # correct for converting copies.
             return False
-        col_blocks = triton.cdiv(cols, DSA_TRANS_TILE)
-        grid = (col_blocks * outer_numel, triton.cdiv(rows, DSA_TRANS_TILE))
+        # Avoid padding a small dense transpose to a full tile. Check the
+        # original rank and dtype before relying on the collapsed layout.
+        tile = DSA_TRANS_TILE
+        if (
+            rank == 2
+            and src.ndim == 2
+            and max(rows, cols) <= 128
+            and s_col == rows
+            and t_row == cols
+            and dst.is_contiguous()
+            and src.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            tile = min(tile, max(64, triton.next_power_of_2(max(rows, cols))))
+        col_blocks = triton.cdiv(cols, tile)
+        grid = (col_blocks * outer_numel, triton.cdiv(rows, tile))
         to_bool = dst.dtype == torch.bool
         inner = (
             rows,
@@ -678,7 +691,7 @@ def tle_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
                 *inner,
                 grid=grid,
                 OUTER_RANK=outer_rank,
-                TILE=DSA_TRANS_TILE,
+                TILE=tile,
                 SRC_DTYPE=src_ty,
                 DST_DTYPE=dst_ty,
                 CONVERT=convert,
@@ -694,7 +707,7 @@ def tle_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
             "convert=%s",
             rows,
             cols,
-            DSA_TRANS_TILE,
+            tile,
             rank,
             convert,
         )

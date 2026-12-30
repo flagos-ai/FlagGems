@@ -460,9 +460,8 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
         inp = inp.contiguous()
         if dtype is None:
             dtype = inp.dtype
-        # torch_npu reduces a flattened input when dim is None, including
-        # the retained dimension. Explicit scalar dimensions remain scalar.
-        out_shape = [1] if keepdim else []
+        # Global reduction keeps one singleton axis per input dimension.
+        out_shape = [1] * inp.ndim if keepdim else []
         if M >= 4096 and dtype == inp.dtype:
             out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
             with torch_device_fn.device(inp.device):

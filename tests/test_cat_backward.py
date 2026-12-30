@@ -74,6 +74,25 @@ def test_cat_backward(dtype, shapes, strided):
     compare_gradients(flag_gems.cat(inputs), torch.cat(refs), inputs, refs, dtype)
 
 
+@pytest.mark.cat_backward
+@pytest.mark.cat
+@pytest.mark.parametrize("dim", [None, 0, 1, -1])
+def test_cat_graph_backward_matches_dispatched_input_arity(dim):
+    dtype = torch.float32
+    inp_a = torch.ones((2, 3), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    inp_b = torch.ones_like(inp_a, requires_grad=True)
+    refs = [x.detach().clone().requires_grad_() for x in (inp_a, inp_b)]
+    graph_cat = torch.ops.flag_gems._cat_graph_v1.default
+    dims = () if dim is None else (dim,)
+    compare_gradients(
+        graph_cat([inp_a, inp_b], *dims),
+        torch.cat(refs, *dims),
+        [inp_a, inp_b],
+        refs,
+        dtype,
+    )
+
+
 OPERATORS = ["cat"]
 
 
