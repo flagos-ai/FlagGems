@@ -194,14 +194,14 @@ def test_special_i1e_forward_only_override(monkeypatch):
 @needs_generic
 @utils._SKIP_FP64
 def test_special_i1e_backward_fp64_near_zero():
-    # At 1e-8 the fp32 epsilon would incorrectly select the limit of 0.5.
+    # At 1e-7 the fp32 cutoff gives 0.5, outside the fp64 test tolerance.
     ref = torch.tensor(
-        [-0.01, -1e-8, 0.0, 1e-8, 0.01], dtype=torch.float64, requires_grad=True
+        [-0.01, -1e-7, 0.0, 1e-7, 0.01], dtype=torch.float64, requires_grad=True
     )
     x = ref.detach().to(flag_gems.device).requires_grad_()
     (expected,) = torch.autograd.grad(torch.special.i1e(ref).sum(), ref)
     (actual,) = torch.autograd.grad(flag_gems.special_i1e(x).sum(), x)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=1e-12)
+    utils.gems_assert_close(actual, expected, torch.float64, atol=1e-12)
 
 
 @pytest.mark.special_i1e_backward
