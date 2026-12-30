@@ -44,14 +44,30 @@ def _same_padding(input, weight, dilation):
     return constant_pad_nd(input, pad)
 
 
+_ROW_BLOCK_MAX_MACS = 8_000_000_000
+
+
 def _conv2d_dispatch(input, weight, bias, stride, padding, dilation, groups):
     needs_grad = input.requires_grad or weight.requires_grad
     if bias is not None and bias.requires_grad:
         needs_grad = True
     if not needs_grad:
-        out = conv2d_forward_opt(input, weight, bias, stride, padding, dilation, groups)
-        if out is not None:
-            return out
+        dilated = any(d != 1 for d in dilation)
+        macs = (
+            input.shape[0]
+            * input.shape[2]
+            * input.shape[3]
+            * weight.shape[0]
+            * weight.shape[1]
+            * weight.shape[2]
+            * weight.shape[3]
+        )
+        if dilated or macs < _ROW_BLOCK_MAX_MACS:
+            out = conv2d_forward_opt(
+                input, weight, bias, stride, padding, dilation, groups
+            )
+            if out is not None:
+                return out
     return conv2d(input, weight, bias, stride, padding, dilation, groups)
 
 

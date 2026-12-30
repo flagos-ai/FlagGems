@@ -10,6 +10,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 from flag_gems.utils import libentry
+from flag_gems.utils.memory_overlap import assert_no_overlap
 
 try:
     from triton.language.extra.cann import extension as _al
@@ -310,25 +311,6 @@ def _cat_fill_triton(out, A, dim):
             cat_offset += input_cat_size
 
 
-class _CatFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, dim, *tensors):
-        from flag_gems.ops.cat import _cat_graph_setup_context
-
-        out = _cat_impl(tensors, dim)
-        _cat_graph_setup_context(ctx, (tensors, dim), out)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad):
-        from flag_gems.ops.cat import _cat_graph_backward
-
-        # The shared backward returns a list for the tensor sequence.
-        # Function.apply takes one argument per tensor so each gets a view.
-        grads, _ = _cat_graph_backward(ctx, grad)
-        return (None, *grads)
-
-
 def cat(
     A: Union[
         Tuple[torch.Tensor, ...],
@@ -342,8 +324,18 @@ def cat(
 
     if _needs_graph_op(tuple(A)):
         return _generic_cat(A, dim)
-    if torch.is_grad_enabled() and any(t.requires_grad for t in A):
-        return _CatFunction.apply(dim, *A)
+    # The raw Triton copy has no autograd history. Reuse the shared CatFunction
+    # for gradient-tracked inputs and keep the tuned copy path for inference.
+    grad_enabled = torch.is_grad_enabled()
+    if any(
+        (grad_enabled and t.requires_grad)
+        or t.ndim == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        return _generic_cat(A, dim)
     return _cat_impl(A, dim)
 
 
@@ -378,10 +370,31 @@ def cat_out(
     out: torch.Tensor,
 ):
     from flag_gems.ops.cat import _needs_graph_op
-    from flag_gems.ops.cat import cat_out as _generic_cat_out
 
-    if _needs_graph_op(list(A), out):
-        return _generic_cat_out(A, dim, out=out)
+    if (
+        _needs_graph_op(list(A), out)
+        or not out.is_contiguous()
+        or any(
+            t.ndim == 0
+            or not t.is_contiguous()
+            or t.numel() > 2**31 - 1
+            or t.device != out.device
+            or t.dtype != out.dtype
+            or t.dtype != A[0].dtype
+            for t in A
+        )
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    if any(t.shape != torch.Size([0]) for t in A):
+        output_numel = sum(t.numel() for t in A)
+        for tensor in A:
+            assert_no_overlap(out, tensor)
+            if output_numel != out.numel():
+                assert_no_overlap(out, tensor, destination_numel=output_numel)
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if not torch.can_cast(dtype, out.dtype):

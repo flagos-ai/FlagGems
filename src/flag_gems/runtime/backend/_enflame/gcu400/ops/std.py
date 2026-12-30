@@ -25,6 +25,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.shape_utils import can_use_int32_index
+from flag_gems.utils.variance import check_variance_dtype
 
 from .std_mean import _normalize_dims, std_mean_correction
 
@@ -59,6 +60,13 @@ def _launch_retry(launch):
             if attempt == _COMPILE_RETRY_ATTEMPTS - 1:
                 raise
             time.sleep(_COMPILE_RETRY_DELAY_S)
+
+
+def _normalize_std_dims(dim, ndim):
+    if ndim != 0:
+        return _normalize_dims(dim, ndim)
+    _normalize_dims(dim, 1)
+    return []
 
 
 @triton.jit
@@ -109,7 +117,7 @@ def _std_reduce_kernel(
     total_sum_sq = tl.sum(total_sum_sq_acc, axis=0)
     mean = total_sum / N
     var = (total_sum_sq / N) - (mean * mean)
-    var = var * N / tl.maximum(N - correction, 1.0)
+    var = var * N / tl.maximum(N - correction, 0.0)
     safe_var = tl.maximum(var, 0.0)
     std_dev = tl.sqrt(safe_var)
     tl.store(Out, std_dev.to(Out.dtype.element_ty))
@@ -144,7 +152,6 @@ def _std_global_row_kernel(X, Out, N, denominator, BLOCK_SIZE: tl.constexpr):
         deviation = values - mean
         squared_deviation_sum += tl.where(mask, deviation * deviation, 0.0)
     m2 = tl.sum(squared_deviation_sum)
-    m2 = tl.where(m2 < 0.0, 0.0, m2)
     std_dev = tl.sqrt(m2 / denominator)
     tl.store(Out, std_dev.to(Out.dtype.element_ty))
 
@@ -184,7 +191,6 @@ def _std_global_map_kernel(X, Scratch, N, BLOCK_SIZE: tl.constexpr):
         deviation = values - mean
         squared_deviation_sum += tl.where(mask, deviation * deviation, 0.0)
     m2 = tl.sum(squared_deviation_sum)
-    m2 = tl.where(m2 < 0.0, 0.0, m2)
     tl.store(Scratch + pid, mean)
     tl.store(Scratch + num_programs + pid, m2)
     tl.store(Scratch + 2 * num_programs + pid, count)
@@ -223,7 +229,6 @@ def _std_global_finish_kernel(
             0.0,
         )
     )
-    m2 = tl.where(m2 < 0.0, 0.0, m2)
     std_dev = tl.sqrt(m2 / denominator)
     tl.store(Out, std_dev.to(Out.dtype.element_ty))
 
@@ -298,7 +303,6 @@ def _std_row_vec_kernel(
                 deviation = values - mean[:, None]
                 m2_acc += tl.where(block_mask, deviation * deviation, 0.0)
             m2 = tl.sum(m2_acc, axis=1)
-        m2 = tl.where(m2 < 0.0, 0.0, m2)
         std_dev = tl.sqrt(m2 / denominator)
         tl.store(Out + rows, std_dev.to(Out.dtype.element_ty), mask=row_mask)
 
@@ -363,7 +367,8 @@ def _std_dim_kernel_non_inner_welford(
         # merge an exact pick-up of the tile moments.
         delta = t_mean - mean_acc
         total = count_acc + TILE_N
-        m2_acc += t_m2 + delta * delta * count_acc * (TILE_N / total)
+        delta_sq = tl.where(count_acc > 0.0, delta * delta, 0.0)
+        m2_acc += t_m2 + delta_sq * count_acc * (TILE_N / total)
         mean_acc += delta * (TILE_N / total)
         count_acc = total
 
@@ -384,12 +389,13 @@ def _std_dim_kernel_non_inner_welford(
         total = count_acc + t_count
         safe_total = total > 0.0
         frac = tl.where(safe_total, t_count / tl.where(safe_total, total, 1.0), 0.0)
-        m2_acc += t_m2 + delta * delta * count_acc * frac
+        delta_sq = tl.where(count_acc > 0.0, delta * delta, 0.0)
+        m2_acc += t_m2 + delta_sq * count_acc * frac
         mean_acc += delta * frac
         count_acc = total
 
-    var = m2_acc / tl.maximum(N - correction, 1e-12)
-    std_dev = tl.sqrt(tl.maximum(var, 0.0))
+    var = m2_acc / tl.maximum(N - correction, 0.0)
+    std_dev = tl.sqrt(var)
     out_off = pid_m * K + k_off
     tl.store(Out + out_off, std_dev.to(Out.dtype.element_ty), mask=k_mask)
 
@@ -417,6 +423,8 @@ def _std_fused_dim_kernel(
 
     mean_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     x_row_ptrs = X + row_offsets[:, None] * stride_x_row
+    origin = tl.load(x_row_ptrs, mask=row_mask[:, None], other=0.0).to(tl.float32)
+    origin = tl.where(tl.abs(origin) <= 2.0**100, origin, 0.0)
 
     for off in range(0, N, BLOCK_N):
         col_offsets = off + tl.arange(0, BLOCK_N)
@@ -424,7 +432,7 @@ def _std_fused_dim_kernel(
         x_ptrs = x_row_ptrs + col_offsets[None, :] * stride_x_col
         final_mask = row_mask[:, None] & col_mask[None, :]
         x = tl.load(x_ptrs, mask=final_mask, other=0.0)
-        mean_acc += x.to(tl.float32)
+        mean_acc += tl.where(final_mask, x.to(tl.float32) - origin, 0.0)
 
     mean = tl.sum(mean_acc, axis=1) / N
 
@@ -435,15 +443,14 @@ def _std_fused_dim_kernel(
         x_ptrs = x_row_ptrs + col_offsets[None, :] * stride_x_col
         final_mask = row_mask[:, None] & col_mask[None, :]
         x = tl.load(x_ptrs, mask=final_mask, other=0.0)
-        diff = x.to(tl.float32) - mean[:, None]
+        diff = (x.to(tl.float32) - origin) - mean[:, None]
         var_acc += tl.where(final_mask, diff * diff, 0.0)
 
     var = tl.sum(var_acc, axis=1)
 
     denom = N - correction
-    var = var / tl.maximum(denom, 1e-12)
-    safe_var = tl.maximum(var, 0.0)
-    std_dev = tl.sqrt(safe_var)
+    var = var / tl.maximum(denom, 0.0)
+    std_dev = tl.sqrt(var)
 
     out_ptrs = Out + row_offsets
     tl.store(out_ptrs, std_dev.to(Out.dtype.element_ty), mask=row_mask)
@@ -496,8 +503,8 @@ def _std_dim_kernel_inner(
         sq_sum = tl.sum(sq_acc, axis=0)
 
     denom = N - correction
-    var = sq_sum / tl.maximum(denom, 1e-12)
-    std_dev = tl.sqrt(tl.maximum(var, 0.0))
+    var = sq_sum / tl.maximum(denom, 0.0)
+    std_dev = tl.sqrt(var)
     tl.store(Out + pid_m, std_dev.to(Out.dtype.element_ty), mask=pid_m < M)
 
 
@@ -556,8 +563,8 @@ def _std_dim_kernel_non_inner(
         sq_sum = tl.sum(sq_acc, axis=0, keep_dims=True)
 
     denom = N - correction
-    var = sq_sum / tl.maximum(denom, 1e-12)
-    std_dev = tl.sqrt(tl.maximum(var, 0.0))
+    var = sq_sum / tl.maximum(denom, 0.0)
+    std_dev = tl.sqrt(var)
     out_offsets = pid_m * K + k_offsets
     tl.store(Out + out_offsets, std_dev.to(Out.dtype.element_ty), mask=k_offsets < K)
 
@@ -583,6 +590,7 @@ def _std_backward_kernel(
     HAS_GRAD_STD: tl.constexpr,
     HAS_GRAD_MEAN: tl.constexpr,
     NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
+    PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
     ZERO_STD_GRAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -613,8 +621,14 @@ def _std_backward_kernel(
             grad_std_value = tl.load(grad_std + grad_std_offset, mask=mask, other=0)
             delta = x_value.to(compute_dtype) - mean_value.to(compute_dtype)
             if NATIVE_EMPTY_DIM_CORRECTION_ONE:
+                invalid_delta = delta == 0
+                if PROPAGATE_EMPTY_DIM_NAN:
+                    std_value = tl.load(std + std_offset, mask=mask, other=0)
+                    invalid_delta = (
+                        invalid_delta | (delta != delta) | (std_value != std_value)
+                    )
                 std_part = tl.where(
-                    delta == 0,
+                    invalid_delta,
                     float("nan"),
                     tl.where(delta > 0, float("inf"), -float("inf"))
                     * grad_std_value.to(compute_dtype),
@@ -704,6 +718,7 @@ def _std_backward_impl(
             HAS_GRAD_STD=grad_std is not None,
             HAS_GRAD_MEAN=grad_mean is not None,
             NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
+            PROPAGATE_EMPTY_DIM_NAN=native_empty_dim_correction_one and not is_complex,
             ZERO_STD_GRAD=zero_std_grad,
             BLOCK=256,
         )
@@ -715,30 +730,31 @@ def _std_backward_impl(
 class _Std(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dim, correction, keepdim):
-        dims = _normalize_dims(dim, x.ndim)
+        dims = _normalize_std_dims(dim, x.ndim)
         n = 1
         for d in dims:
             n *= x.shape[d]
-        effective_correction = 1.0 if correction is None else correction
-        ctx.denominator = max(0.0, n - effective_correction)
-        # ATen's empty-dim backward uses 1 - correction as the denominator
-        # (with correction=0 treated as 1), rather than N - correction.
-        if isinstance(dim, (tuple, list)) and len(dim) == 0:
+        effective_correction = 1.0 if correction is None else float(correction)
+        dof = n - effective_correction
+        empty_dims = x.ndim != 0 and isinstance(dim, (tuple, list)) and len(dim) == 0
+        explicit_dims = x.ndim != 0 and dim is not None and not empty_dims
+        if empty_dims:
             ctx.denominator = (
                 1.0 if effective_correction == 0 else 1.0 - effective_correction
             )
-        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
-        ctx.native_empty_dim_correction_one = (
-            isinstance(dim, (tuple, list))
-            and len(dim) == 0
-            and effective_correction == 1.0
-        )
+        elif explicit_dims and not x.is_complex() and dof < 0:
+            ctx.denominator = dof
+        else:
+            ctx.denominator = max(0.0, dof)
+        ctx.native_empty_dim_correction_one = empty_dims and effective_correction == 1.0
         ctx.zero_std_grad = (
-            dim is not None
-            and not (isinstance(dim, (tuple, list)) and len(dim) == 0)
+            x.is_complex()
+            and explicit_dims
+            and bool(dims)
             and dims[-1] == x.ndim - 1
-            and n - effective_correction <= 0
+            and dof <= 0
         )
+        ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
         std, mean = std_mean_correction(x, dims, correction=correction, keepdim=keepdim)
         ctx.save_for_backward(x, mean, std)
         return std
@@ -763,6 +779,8 @@ class _Std(torch.autograd.Function):
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 STD")
+    if not x.dtype.is_complex:
+        check_variance_dtype(x.dtype, "std")
     if torch.is_grad_enabled() and x.requires_grad:
         return _Std.apply(x, dim, correction, keepdim)
     return _std_impl(x, dim=dim, correction=correction, keepdim=keepdim)
@@ -772,17 +790,25 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim
+    dims = _normalize_std_dims(dim, input_ndim)
+
+    if input_ndim == 0:
+        out = torch.empty([], device=x.device, dtype=x.dtype)
+        denominator = max(0.0, 1.0 - effective_correction)
+        with torch_device_fn.device(x.device):
+            _std_global_row_kernel[(1,)](
+                x.reshape(1).contiguous(), out, 1, denominator, BLOCK_SIZE=1
+            )
+        return out
 
     if dim is None:
         N = x.numel()
-        if N == 0 or N - effective_correction <= 0:
-            return torch.full([], float("nan"), device=x.device, dtype=x.dtype)
-        if N == 1 and effective_correction == 0.0:
-            out = torch.zeros([], device=x.device, dtype=x.dtype)
+        if N == 0:
+            out = torch.full([], float("nan"), device=x.device, dtype=x.dtype)
             return out.view([1] * input_ndim) if keepdim else out
 
         out = torch.empty([], device=x.device, dtype=x.dtype)
-        denominator = N - effective_correction
+        denominator = max(0.0, N - effective_correction)
         with torch_device_fn.device(x.device):
             if x.is_complex():
                 BLOCK_N_MAP = 1024
@@ -836,14 +862,8 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
         return out.view([1] * input_ndim) if keepdim else out
 
     else:
-        if isinstance(dim, int):
-            dim_list = [dim]
-        else:
-            dim_list = list(dim)
-        dim_list_normalized = [d % input_ndim for d in dim_list]
-
-        if len(dim_list_normalized) == 1:
-            dim0 = dim_list_normalized[0]
+        if len(dims) == 1:
+            dim0 = dims[0]
             shape = list(original_shape)
             N = shape[dim0]
             M = 1
@@ -853,9 +873,11 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
             for size in shape[dim0 + 1 :]:
                 K *= size
             shape[dim0] = 1
+            final_shape = shape if keepdim else shape[:dim0] + shape[dim0 + 1 :]
 
-            if M * N * K > 0 and (N - effective_correction <= 0):
-                final_shape = shape if keepdim else shape[:dim0] + shape[dim0 + 1 :]
+            if M * K == 0:
+                return torch.empty(final_shape, device=x.device, dtype=x.dtype)
+            if N == 0:
                 return torch.full(
                     final_shape,
                     float("nan"),
@@ -863,14 +885,7 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
                     dtype=x.dtype,
                 )
 
-            if N == 1 and effective_correction == 0.0:
-                final_shape = shape if keepdim else shape[:dim0] + shape[dim0 + 1 :]
-                return torch.zeros(final_shape, device=x.device, dtype=x.dtype)
-
             out = torch.empty(shape, device=x.device, dtype=x.dtype)
-            if M * N * K == 0:
-                return out.squeeze(dim=dim0) if not keepdim else out
-
             x_contiguous = x.contiguous()
             with torch_device_fn.device(x.device):
                 if K > 1:
@@ -951,7 +966,7 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
                                 out,
                                 M,
                                 N,
-                                N - effective_correction,
+                                max(0.0, N - effective_correction),
                                 ROWS=vec_rows,
                                 BLOCK_N=block_n,
                                 num_warps=4,
@@ -969,38 +984,46 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
 
             return out.squeeze(dim=dim0) if not keepdim else out
 
-        x_view = dim_compress(x, dim_list_normalized)
-
         N = 1
-        for d in dim_list_normalized:
+        for d in dims:
             N *= original_shape[d]
-        M = x.numel() // N
-
-        stride_x_row, stride_x_col = N, 1
-
         output_shape_kept = list(original_shape)
-        for d in dim_list_normalized:
+        for d in dims:
             output_shape_kept[d] = 1
+        final_shape = (
+            output_shape_kept
+            if keepdim
+            else [s for i, s in enumerate(original_shape) if i not in dims]
+        )
+        M = 1
+        for i, s in enumerate(original_shape):
+            if i not in dims:
+                M *= s
 
-        if M * N > 0 and (N - effective_correction <= 0):
-            final_shape = [
-                s for i, s in enumerate(original_shape) if i not in dim_list_normalized
-            ]
+        if M == 0:
+            return torch.empty(final_shape, device=x.device, dtype=x.dtype)
+        if N == 0:
             return torch.full(
-                final_shape if not keepdim else output_shape_kept,
+                final_shape,
                 float("nan"),
                 device=x.device,
                 dtype=x.dtype,
             )
 
+        x_view = dim_compress(x, dims)
+        stride_x_row, stride_x_col = N, 1
         out = torch.empty(output_shape_kept, device=x.device, dtype=x.dtype)
-        if M * N == 0:
-            return out.squeeze(dim=tuple(dim_list_normalized)) if not keepdim else out
-
         grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
 
-        _std_fused_dim_kernel[grid](
-            x_view, out.view(M), stride_x_row, stride_x_col, M, N, effective_correction
-        )
+        with torch_device_fn.device(x.device):
+            _std_fused_dim_kernel[grid](
+                x_view,
+                out.view(M),
+                stride_x_row,
+                stride_x_col,
+                M,
+                N,
+                effective_correction,
+            )
 
-        return out.squeeze(dim=tuple(dim_list_normalized)) if not keepdim else out
+        return out.squeeze(dim=tuple(dims)) if not keepdim else out

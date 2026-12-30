@@ -208,8 +208,8 @@ def test_gather_ascend_trace_tile_tail(rows, width, k, dtype):
         src = src * (2**24 + 1)
     src = src.to(dtype)
     idx = torch.randint(0, width, (rows, k), device=src.device)
-    expected = torch.gather(src, -1, idx)
-    out = torch.empty_like(expected)
+    expected = torch.gather(utils.to_reference(src), -1, utils.to_reference(idx))
+    out = torch.empty_like(expected, device=flag_gems.device)
     result = flag_gems.gather(src, -1, idx, out=out)
     assert result is out
-    assert torch.equal(result, expected)
+    utils.gems_assert_equal(result, expected)

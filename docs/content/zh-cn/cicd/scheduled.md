@@ -161,11 +161,19 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
-## 由评论触发的 PR 命令
+## `pr-patrol.yaml` —— PR 分流与无活动生命周期
 
-`command.yaml`（`/test <算子名>:<runner>`）和 `fix-sort.yaml`（`/fix-sort`）
-是通过在 PR 下评论启动的，而非 `workflow_dispatch` 或定时触发，因此它们与各自
-配合的检查一并记录在[拉取请求检查](pull-request.md)中。
+`pr-patrol.yaml` 每天 **北京时间 20:13 / UTC 12:13** 定时运行，也支持手动运行。
+该工作流负责对 PR 进行分类、批准待审批的 CI 运行、更新分流看板并执行无活动生命周期管理。
+等待评审或可合并的 PR 在 60 天无人工活动后标记为 `status/stale`；六类待处理问题 PR
+在首次扫描发送提醒后，若 30 天内无人工活动也会标记为 `status/stale`。标记为 stale
+后再过 30 天仍无人工活动，PR 将被自动关闭。具体类别、重置规则及只读预览见 [PR 巡检](pr-patrol.md)。
+
+## 评论触发的 PR 命令
+
+- `command.yaml`（`/test <算子名>:<runner>`）和 `fix-sort.yaml`（`/fix-sort`）
+  是通过在 PR 下评论启动的，而非 `workflow_dispatch` 或定时触发，因此它们与各自
+  配合的检查一并记录在[拉取请求检查](pull-request.md)中。
 
 ## 飞书与监控集成
 

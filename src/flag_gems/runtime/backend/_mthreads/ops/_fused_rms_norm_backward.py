@@ -735,6 +735,7 @@ def _fused_rms_norm_backward(
             not isinstance(t, torch.Tensor)
             or t.device.type != "musa"
             or t.dtype not in _SUPPORTED_DTYPES
+            or t.is_neg()
             or not t.is_contiguous()
             or t.device != input.device
             for t in operands
