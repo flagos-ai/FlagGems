@@ -28,6 +28,19 @@ from flag_gems.utils import tl_extra_shim
 from flag_gems.utils import tl_extra_shim as libdevice
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
+_KLX = tl.constexpr(device.vendor_name == "kunlunxin")
+
+
+@triton.jit
+def _pow_round(x, dtype: tl.constexpr, compute: tl.constexpr):
+    # XPU can fold away BF16 round trips inside fused gradients. Preserve
+    # the individual native rounding steps before reducing broadcast axes.
+    if _KLX and dtype == tl.bfloat16:
+        bits = x.to(tl.int32, bitcast=True)
+        rounded = (bits + 32767 + ((bits >> 16) & 1)) & -65536
+        return tl.where(x == x, rounded.to(tl.float32, bitcast=True), x)
+    return x.to(dtype).to(compute)
+
 
 @triton.jit
 def linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
@@ -58,6 +71,9 @@ def _sum_broadcast(
         col = start * B + tl.arange(0, B)
         off = linear_offset(row, OSH, OSTR) + linear_offset(col, RSH, RSTR)
         value = tl.load(G + off, col < N, other=0).to(dtype)
+        if _KLX:
+            # KLX may fill masked gather lanes with the final valid element.
+            value = tl.where(col < N, value, 0.0)
         acc += value
     tl.store(OUT + row, tl.sum(acc, 0))
 
@@ -103,12 +119,12 @@ def tensor_tensor_gradient(x, exponent, result, g):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a, e = (x.to(compute), exponent.to(compute))
-    em1 = (e - 1).to(dtype).to(compute)
-    power = libdevice.pow(a, em1).to(dtype).to(compute)
-    scale = (e * power).to(dtype).to(compute)
+    em1 = _pow_round((e - 1), dtype, compute)
+    power = _pow_round(libdevice.pow(a, em1), dtype, compute)
+    scale = _pow_round((e * power), dtype, compute)
     dx = tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
-    logx = libdevice.log(a).to(dtype).to(compute)
-    logscale = (result.to(compute) * logx).to(dtype).to(compute)
+    logx = _pow_round(libdevice.log(a), dtype, compute)
+    logscale = _pow_round((result.to(compute) * logx), dtype, compute)
     de = g.to(compute) * tl.where((a == 0) & (e >= 0), 0, logscale)
     return (dx, de.to(dtype))
 
@@ -119,9 +135,9 @@ def tensor_tensor_base_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a, e = x.to(compute), exponent.to(compute)
-    em1 = (e - 1).to(dtype).to(compute)
-    power = libdevice.pow(a, em1).to(dtype).to(compute)
-    scale = (e * power).to(dtype).to(compute)
+    em1 = _pow_round((e - 1), dtype, compute)
+    power = _pow_round(libdevice.pow(a, em1), dtype, compute)
+    scale = _pow_round((e * power), dtype, compute)
     return tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
 
 
@@ -131,8 +147,8 @@ def tensor_tensor_exponent_gradient(x, exponent, result, g):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a, e = x.to(compute), exponent.to(compute)
-    logx = libdevice.log(a).to(dtype).to(compute)
-    scale = (result.to(compute) * logx).to(dtype).to(compute)
+    logx = _pow_round(libdevice.log(a), dtype, compute)
+    scale = _pow_round((result.to(compute) * logx), dtype, compute)
     return (g.to(compute) * tl.where((a == 0) & (e >= 0), 0, scale)).to(dtype)
 
 
@@ -253,12 +269,12 @@ def _dense_pow_tensor_gradients(
     exponent = tl.load(E + exponent_index, live, other=1).to(tl.float32)
     result = tl.load(R + i, live, other=1).to(tl.float32)
     grad = tl.load(G + i, live, other=0).to(tl.float32)
-    em1 = (exponent - 1).to(dtype).to(tl.float32)
-    power = libdevice.pow(a, em1).to(dtype).to(tl.float32)
-    scale = (exponent * power).to(dtype).to(tl.float32)
+    em1 = _pow_round((exponent - 1), dtype, tl.float32)
+    power = _pow_round(libdevice.pow(a, em1), dtype, tl.float32)
+    scale = _pow_round((exponent * power), dtype, tl.float32)
     dx = tl.where(exponent == 0, 0, grad * scale).to(dtype)
-    logx = libdevice.log(a).to(dtype).to(tl.float32)
-    logscale = (result * logx).to(dtype).to(tl.float32)
+    logx = _pow_round(libdevice.log(a), dtype, tl.float32)
+    logscale = _pow_round((result * logx), dtype, tl.float32)
     de = (grad * tl.where((a == 0) & (exponent >= 0), 0, logscale)).to(dtype)
     tl.store(DX + i, dx, live)
     tl.store(DE + i, de, live)
