@@ -22,9 +22,36 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
-def _skip_behind_a_backend_kernel():
-    """The tests of the generic implementation would report a kernel of a backend instead."""
-    if flag_gems.ceil is not import_module("flag_gems.ops.ceil").ceil:
+def _skip_unless_the_generic_implementation_is_reached(calls, run):
+    """Behind a copy of a backend, skip unless `run` reaches exactly these names of the generic module.
+
+    `calls` lists them in the order of the calls. A copy may hand some of its inputs to the generic
+    implementation, and those inputs keep the checks of the tests. Each name is replaced by a function
+    that only records the call, so nothing is launched.
+    """
+    module = import_module("flag_gems.ops.ceil")
+    if flag_gems.ceil is module.ceil:
+        return
+    reached = []
+    originals = {name: getattr(module, name) for name in set(calls)}
+
+    def recording(name):
+        def record(*args, **kwargs):
+            reached.append(name)
+
+        return record
+
+    for name in originals:
+        setattr(module, name, recording(name))
+    try:
+        run()
+    except Exception:
+        # The copy cannot serve the input, or not through the generic implementation.
+        pass
+    finally:
+        for name, original in originals.items():
+            setattr(module, name, original)
+    if reached != list(calls):
         pytest.skip("the backend serves ceil with a kernel of its own")
 
 
@@ -131,7 +158,19 @@ def test_ceil_out_integer_input():
 def ceil_registration(monkeypatch):
     from torch._subclasses.fake_tensor import FakeTensor
 
-    _skip_behind_a_backend_kernel()
+    def traced():
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            x = torch.empty((3, 5), device=flag_gems.device)
+            out = torch.empty_like(x)
+            flag_gems.ceil(x)
+            flag_gems.ceil_out(x, out=out)
+            flag_gems.ceil_(x)
+
+    _skip_unless_the_generic_implementation_is_reached(
+        ("ceil", "ceil_out", "ceil_"), traced
+    )
 
     def forbid_pointer(self):
         raise AssertionError("ceil tracing must not access FakeTensor.data_ptr()")
@@ -222,7 +261,17 @@ def test_ceil_fake_backward_never_launches(ceil_registration, monkeypatch, direc
 def test_ceil_real_tensors_keep_triton(monkeypatch, dtype):
     import torch._refs
 
-    _skip_behind_a_backend_kernel()
+    def served():
+        x = torch.randn((5, 7), device=flag_gems.device, dtype=dtype).t()
+        out = torch.empty_like(x)
+        flag_gems.ceil(x)
+        flag_gems.ceil_out(x, out=out)
+        flag_gems.ceil_(x)
+
+    _skip_unless_the_generic_implementation_is_reached(
+        ("ceil_func", "ceil_func", "ceil_func"), served
+    )
+
     module = import_module("flag_gems.ops.ceil")
     x = torch.randn((5, 7), device=flag_gems.device, dtype=dtype).t()
     expected = torch.ceil(x)
