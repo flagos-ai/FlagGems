@@ -18,6 +18,11 @@
 
 namespace flag_gems::hygon_fp8::jit {
 
+// The Python binding owns package discovery. Standalone library loads have no validator.
+using WheelCheck = void (*)();
+void set_wheel_check(WheelCheck check);
+void require_wheels();
+
 // Prepare all supported signatures before graph capture. Returns their unique count.
 int prepare(int device);
 

@@ -2531,29 +2531,92 @@ def test_mm_w8a8_fp8_hygon_fill_missing_buckets(tmp_path, monkeypatch):
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
-def test_mm_w8a8_fp8_hygon_optional_jit(monkeypatch):
+def test_mm_w8a8_fp8_hygon_preload_requires_wheels(monkeypatch):
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
     monkeypatch.setattr(op._fp8_host, "operators", None)
-    monkeypatch.setattr(op._fp8_host, "_extension", lambda: SimpleNamespace())
-    assert op.prepare_jit() == op.prepare_aot() == 0
-    assert op._fp8_host.operators is None
+    for ext in (None, SimpleNamespace(prepare_jit=lambda device: 1)):
+        monkeypatch.setattr(op._fp8_host, "_extension", lambda: ext)
+        for prepare in (op.prepare_jit, op.prepare_aot):
+            with pytest.raises(RuntimeError, match="flag-gems-cpp-hcu"):
+                prepare()
+        assert op._fp8_host.operators is None
+
+    # An ordinary Python call still reaches tensor validation without wheels.
+    dummy = torch.empty(1)
+    with pytest.raises(ValueError, match="two-dimensional"):
+        op.mm_w8a8_fp8(dummy, dummy, dummy, dummy)
 
     def fail(*args, **kwargs):
         raise RuntimeError("preload failure")
 
     monkeypatch.setattr(op, "_instrumented", lambda: False)
-    monkeypatch.setattr(
-        op._fp8_host, "_extension", lambda: SimpleNamespace(prepare_jit=fail)
-    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    ext = SimpleNamespace(require_wheels=lambda: None, prepare_jit=fail)
+    monkeypatch.setattr(op._fp8_host, "_extension", lambda: ext)
     with pytest.raises(RuntimeError, match="preload failure"):
+        op.prepare_jit()
+    ext.prepare_jit = lambda device: 0
+    with pytest.raises(RuntimeError, match="no signatures"):
         op.prepare_jit()
     assert op._fp8_host.operators is None
     monkeypatch.setattr(
         op._fp8_host, "operators", SimpleNamespace(mm_w8a8_fp8_out=fail)
     )
-    dummy = torch.empty(1)
     with pytest.raises(RuntimeError, match="preload failure"):
         op.mm_w8a8_fp8_out(dummy, dummy, dummy, dummy, out=dummy)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_wheel_pair(monkeypatch):
+    from importlib import metadata
+
+    from flag_gems import config
+    from flag_gems.runtime.backend._hygon import _fp8_host as host
+
+    monkeypatch.setattr(config, "use_c_extension", True)
+    monkeypatch.setattr(
+        metadata, "distribution", lambda name: SimpleNamespace(version=name)
+    )
+    with pytest.raises(RuntimeError, match="Found flag-gems and flag-gems-cpp-hcu"):
+        host._check_wheels("liboperators.so")
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "distribution", missing)
+    with pytest.raises(RuntimeError, match="flag-gems-cpp-hcu"):
+        host._check_wheels("liboperators.so")
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_wheel_files(tmp_path):
+    from importlib import metadata
+
+    from flag_gems.runtime.backend._hygon import _fp8_host as host
+
+    info = tmp_path / "example-1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: example\nVersion: 1\n")
+    (info / "WHEEL").write_text("Wheel-Version: 1.0\n")
+    (info / "RECORD").write_text(
+        "liboperators.so,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0\n"
+    )
+    dist = metadata.Distribution.at(info)
+    library = tmp_path / "liboperators.so"
+    library.touch()
+    host._verify_files(dist, [library])
+    library.write_bytes(b"replaced")
+    with pytest.raises(RuntimeError, match="differs"):
+        host._verify_files(dist, [library])
+    other = tmp_path / "untracked.so"
+    other.touch()
+    with pytest.raises(RuntimeError, match="missing from"):
+        host._verify_files(dist, [other])
+    (info / "WHEEL").unlink()
+    with pytest.raises(RuntimeError, match="Missing WHEEL"):
+        host._verify_files(dist, [library])
 
 
 @pytest.mark.mm_w8a8

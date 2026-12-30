@@ -45,7 +45,16 @@ This fallback requires importing FlagGems with the HCU extension enabled.
 It calls the original kernel selection routine directly to avoid recursion.
 The private helper contains preparation and test controls only.
 
-## Build
+## Build and install the wheel pair
+
+Ordinary Python GEMM calls work without the C++ extension. For the HCU
+GEMM C++ entry points (pybind and Torch dispatcher) and worker preload,
+install **both** `flag-gems` and `flag-gems-cpp-hcu` wheels from the same
+build. Give each build a distinct version. The first native use checks
+the installed distribution versions and verifies the loaded files against
+their wheel records. Editable Python installs, source trees on `PYTHONPATH`
+and manually copied libraries can shadow these files and fail validation.
+No vLLM extension is needed for this operator.
 
 Use a checkout containing both `cpp/` and `src/`. Install PyYAML in the
 build environment. The HCU runtime needs Torch, DTK and FlagTree with HCU TLE
@@ -53,11 +62,12 @@ and 10/12-wave scalar assembly support. Use the HCU LibTritonJIT revision
 pinned in CMake or an equivalent build with `prepare` and `ScopedFreeze`.
 
 ```sh
+wheel_dir=$(mktemp -d)
 bash tools/set_cpp_vendor.sh hcu
 export FLAGTREE_BACKEND=hcu FLAGTREE_COMMON_IR=0
 export CMAKE_ARGS="-DFLAGGEMS_BACKEND=HCU -DFLAGGEMS_BUILD_CTESTS=OFF"
-python -m pip wheel --no-build-isolation --no-deps . ./cpp -w dist-hcu
-python -m pip install --no-deps dist-hcu/*.whl
+python -m pip wheel --no-build-isolation --no-deps . ./cpp -w "$wheel_dir"
+python -m pip install --no-deps --force-reinstall "$wheel_dir"/*.whl
 ```
 
 The native wheel installs `triton_src/hygon_fp8_kernels.py` beside
@@ -81,11 +91,12 @@ call as an alias for the same JIT preparation.
 ```python
 from flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8 import prepare_jit
 
-if not prepare_jit():
-    raise RuntimeError("The HCU FP8 JIT extension is unavailable")
+signature_count = prepare_jit()
 ```
 
-The returned count covers unique function signatures and compiler options.
+Both preload names raise an error for a missing, disabled or mismatched
+extension. The returned count covers unique function signatures and
+compiler options.
 Preparation compiles disk misses and loads kernels into the current process.
 Repeated calls on the same device reuse the prepared table. Preparation
 errors propagate before publishing a new table.

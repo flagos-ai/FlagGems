@@ -4252,18 +4252,21 @@ def prepare_jit():
     """Prepare the built-in gfx938 inference policy on the current worker.
 
     Call after selecting the device and before graph capture. Returns the
-    unique signature count, or zero without the HCU JIT extension. Cold
-    caches require a working compiler. Publish only after complete success.
+    unique signature count. Requires matching Python and HCU C++ wheels.
+    Cold caches require a working compiler. Publish only after complete success.
     """
     ext = _fp8_host._extension()
-    if not hasattr(ext, "prepare_jit"):
-        return 0
+    if not hasattr(ext, "require_wheels") or not hasattr(ext, "prepare_jit"):
+        raise RuntimeError(_fp8_host._WHEEL_ERROR)
+    ext.require_wheels()
     if _instrumented():
         raise RuntimeError("Cannot prepare HCU FP8 while instrumentation is active")
     from flag_gems import config
 
     with _LOCK:
         count = ext.prepare_jit(torch.cuda.current_device())
+        if count <= 0:
+            raise RuntimeError("HCU FP8 preload returned no signatures")
         _fp8_host.operators = config.c_operators
         return count
 

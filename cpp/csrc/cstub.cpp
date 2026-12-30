@@ -20,6 +20,7 @@
 #ifdef FLAGGEMS_USE_HCU
 #include <torch/csrc/Exceptions.h>
 #include "flag_gems/hygon_fp8_jit.h"
+#include "flag_gems/utils.h"
 #include "triton_jit/freeze.h"
 #endif
 
@@ -52,6 +53,12 @@ PYBIND11_MODULE(c_operators, m) {
         py::kw_only(),
         py::arg("out"));
   auto fp8 = m.def_submodule("_hygon_fp8_host");
+  flag_gems::hygon_fp8::jit::set_wheel_check([] {
+    py::gil_scoped_acquire gil;
+    py::module_::import("flag_gems.runtime.backend._hygon._fp8_host")
+        .attr("_check_wheels")(flag_gems::utils::get_path_of_this_library().string());
+  });
+  fp8.def("require_wheels", &flag_gems::hygon_fp8::jit::require_wheels);
   fp8.def("prepare_jit", &flag_gems::hygon_fp8::jit::prepare, py::arg("device"));
   fp8.def("try_jit", &flag_gems::hygon_fp8::jit::try_run);
   py::class_<triton_jit::ScopedFreeze>(fp8, "_Freeze", py::module_local()).def(py::init<>());

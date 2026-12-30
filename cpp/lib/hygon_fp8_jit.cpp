@@ -284,6 +284,7 @@ namespace {
 
   // prepare() owns the process-lifetime table. An unprepared worker uses the original path.
   std::atomic<const Table*> active {nullptr};
+  std::atomic<WheelCheck> wheel_check {nullptr};
 
   bool inference_mode() {
     const char* wide = std::getenv("FLAGGEMS_HYGON_FP8_WS_WIDE");
@@ -324,7 +325,18 @@ namespace {
 
 }  // namespace
 
+void set_wheel_check(WheelCheck check) {
+  wheel_check.store(check, std::memory_order_release);
+}
+
+void require_wheels() {
+  auto check = wheel_check.load(std::memory_order_acquire);
+  TORCH_CHECK(check, "HCU FP8 requires the flag-gems and flag-gems-cpp-hcu wheels");
+  check();
+}
+
 int prepare(int device) {
+  require_wheels();
   TORCH_CHECK(device >= 0 && Hcu::get_device_index() == device, "Wrong HCU FP8 worker device");
   TORCH_CHECK(inference_mode(), "HCU FP8 preload requires the built-in inference policy");
   auto stream = backend::getRawStream(backend::getCurrentStream());
@@ -343,7 +355,13 @@ bool try_run(const at::Tensor& a,
              const at::Tensor& sb,
              const at::Tensor& out) {
   const auto* table = active.load(std::memory_order_acquire);
-  if (!table || !inference_mode() || !a.is_cuda() || !sa.is_contiguous() || !sb.is_contiguous()) return false;
+  // A published table already passed validation. Guard direct pybind and
+  // dispatcher calls before allowing the unprepared Python fallback.
+  if (!table) {
+    if (a.is_cuda()) require_wheels();
+    return false;
+  }
+  if (!inference_mode() || !a.is_cuda() || !sa.is_contiguous() || !sb.is_contiguous()) return false;
   // Validate orientation before flattening. Equal element counts are not sufficient.
   if (sa.dim() != 1 && !(sa.dim() == 2 && sa.size(1) == 1)) return false;
   if (sb.dim() != 1 && !(sb.dim() == 2 && sb.size(0) == 1)) return false;

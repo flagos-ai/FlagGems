@@ -30,5 +30,6 @@ add_custom_command(
 target_sources(operators PRIVATE "${dispatch}")
 target_include_directories(operators PRIVATE "${output_dir}")
 if(FLAGGEMS_INSTALL)
+  include(GNUInstallDirs)
   install(FILES "${kernels}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/triton_src")
 endif()

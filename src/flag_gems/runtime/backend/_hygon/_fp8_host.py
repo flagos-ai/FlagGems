@@ -14,6 +14,8 @@
 
 """Shared preload state for both public and vendor imports of gfx938 FP8 GEMM."""
 
+from functools import lru_cache
+
 import torch
 import triton
 
@@ -39,6 +41,72 @@ def _extension():
     if not config.use_c_extension:
         return None
     return getattr(config.c_operators, "_hygon_fp8_host", None)
+
+
+_WHEEL_ERROR = (
+    "HCU FP8 C++ requires matching flag-gems and flag-gems-cpp-hcu wheels. "
+    "Install both from the same build and set USE_C_EXTENSION=1 before import."
+)
+
+
+def _verify_files(dist, paths):
+    # Editable installs and source trees can shadow a valid distribution.
+    # Check RECORD digests as well as paths, since a copied .so can replace
+    # an installed file without changing its name.
+    import base64
+    import hashlib
+    from pathlib import Path
+
+    if not dist.read_text("WHEEL"):
+        raise RuntimeError(f"{_WHEEL_ERROR} Missing WHEEL metadata for {dist.name}.")
+    root = Path(dist.locate_file("")).resolve()
+    records = {str(f): f.hash for f in dist.files or ()}
+    for path in paths:
+        path = Path(path).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise RuntimeError(f"{_WHEEL_ERROR} Unexpected file path {path}.")
+        digest = records.get(path.relative_to(root).as_posix())
+        if digest is None:
+            raise RuntimeError(
+                f"{_WHEEL_ERROR} {path} is missing from {dist.name} RECORD."
+            )
+        hasher = hashlib.new(digest.mode)
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        actual = base64.urlsafe_b64encode(hasher.digest()).rstrip(b"=").decode()
+        if actual != digest.value:
+            raise RuntimeError(
+                f"{_WHEEL_ERROR} {path} differs from {dist.name} RECORD."
+            )
+
+
+@lru_cache(maxsize=1)
+def _check_wheels(library):
+    """Validate once, including direct native calls before worker preload."""
+    from importlib import metadata
+    from pathlib import Path
+
+    import flag_gems
+    from flag_gems import config
+
+    if not config.use_c_extension:
+        raise RuntimeError(_WHEEL_ERROR)
+    try:
+        python = metadata.distribution("flag-gems")
+        native = metadata.distribution("flag-gems-cpp-hcu")
+    except metadata.PackageNotFoundError as exc:
+        raise RuntimeError(_WHEEL_ERROR) from exc
+    if not python.version or python.version != native.version:
+        raise RuntimeError(
+            f"{_WHEEL_ERROR} Found {python.version} and {native.version}."
+        )
+    backend = Path(__file__).parent
+    _verify_files(
+        python, [flag_gems.__file__, __file__, backend / "ops/mm_w8a8_fp8.py"]
+    )
+    kernels = Path(library).parent / "triton_src/hygon_fp8_kernels.py"
+    _verify_files(native, [config.c_operators.__file__, library, kernels])
 
 
 def hooks_active():
