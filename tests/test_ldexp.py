@@ -34,9 +34,12 @@ _skip_if_kunlunxin_no_fp64 = pytest.mark.skipif(
 # Kunlunxin's eager ldexp is the implementation this backend override
 # replaces: it loses the sign of zero, flushes subnormal scales, overflows
 # extreme integral exponents, and its real->complex / fp16 ``out=`` overloads
-# are missing or write garbage.  Compute the reference on CPU there (the same
-# path ``--ref cpu`` takes); other vendors keep their on-device reference.
-_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "enflame")
+# are missing or write garbage.  Iluvatar's device ldexp is also inaccurate
+# for negative/subnormal exponents (4.0 * 2**-3 comes back 1 ULP low) and
+# saturates 1.0 * 2**128 to FLT_MAX, and its fp64 device tensors read as zero,
+# so compute the reference on CPU there too (the same path ``--ref cpu``
+# takes); other vendors keep their on-device reference.
+_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "enflame", "iluvatar")
 
 
 def _to_reference(inp, upcast=False):
@@ -133,8 +136,8 @@ def test_ldexp_real_operands_complex_out(dtype):
     "conj_input,conj_other", [(True, False), (False, True), (True, True)]
 )
 def test_ldexp_lazy_conjugation(conj_input, conj_other):
-    inp = torch.randn(17, dtype=torch.complex64, device=flag_gems.device)
-    other = torch.randn_like(inp)
+    inp = utils.randn(17, dtype=torch.complex64, device=flag_gems.device)
+    other = utils.randn_like(inp)
     if conj_input:
         inp = inp.conj()
     if conj_other:
@@ -232,8 +235,8 @@ def test_ldexp_zero_dim_promotion(self_dtype, other_dtype, expected_dtype):
         pytest.skip("enflame/GCU does not support FP64/FP4/COMPLEX128")
     if self_dtype.is_complex and flag_gems.vendor_name in ("ascend", "tsingmicro"):
         pytest.skip("The backend does not support complex tensors")
-    self = torch.randn((17,), dtype=self_dtype, device=flag_gems.device)
-    other = torch.randn((), dtype=other_dtype, device=flag_gems.device)
+    self = utils.randn((17,), dtype=self_dtype, device=flag_gems.device)
+    other = utils.randn((), dtype=other_dtype, device=flag_gems.device)
 
     ref_out = _promotion_reference(self, other)
     res_out = flag_gems.ldexp(self, other)
@@ -305,8 +308,8 @@ def test_ldexp_special_values(dtype):
     reason="The backend does not support complex tensors",
 )
 def test_ldexp_complex():
-    self = torch.randn((19, 7), dtype=torch.complex64, device=flag_gems.device)
-    other = torch.randn((7,), dtype=torch.complex64, device=flag_gems.device)
+    self = utils.randn((19, 7), dtype=torch.complex64, device=flag_gems.device)
+    other = utils.randn((7,), dtype=torch.complex64, device=flag_gems.device)
     ref_self = _to_reference(self, True)
     ref_other = _to_reference(other, True)
     ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
@@ -449,11 +452,11 @@ def test_ldexp_backward_int_exponent(dtype):
     out_grad = torch.randn_like(res_out)
     (res_dself,) = torch.autograd.grad(res_out, self, out_grad)
 
-    ref_self = utils.to_reference(self, False).double().requires_grad_(True)
-    ref_other = utils.to_reference(other, False)
+    ref_self = _to_reference(self, False).double().requires_grad_(True)
+    ref_other = _to_reference(other, False)
     ref_out = torch.ldexp(ref_self, ref_other)
     (ref_dself,) = torch.autograd.grad(
-        ref_out, ref_self, utils.to_reference(out_grad, True).double()
+        ref_out, ref_self, _to_reference(out_grad, True).double()
     )
     utils.gems_assert_close(res_dself, ref_dself, dtype)
 
@@ -474,13 +477,13 @@ def test_ldexp_backward_float_exponent(dtype):
     out_grad = torch.randn_like(res_out)
     res_dself, res_dother = torch.autograd.grad(res_out, (self, other), out_grad)
 
-    ref_self = utils.to_reference(self, False).double().requires_grad_(True)
-    ref_other = utils.to_reference(other, False).double().requires_grad_(True)
+    ref_self = _to_reference(self, False).double().requires_grad_(True)
+    ref_other = _to_reference(other, False).double().requires_grad_(True)
     ref_out = torch.ldexp(ref_self, ref_other)
     ref_dself, ref_dother = torch.autograd.grad(
         ref_out,
         (ref_self, ref_other),
-        utils.to_reference(out_grad, True).double(),
+        _to_reference(out_grad, True).double(),
     )
     utils.gems_assert_close(res_dself, ref_dself, dtype)
     utils.gems_assert_close(res_dother, ref_dother, dtype)

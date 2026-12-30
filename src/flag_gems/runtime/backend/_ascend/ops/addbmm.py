@@ -781,7 +781,7 @@ def _bmm_grad(
     return out
 
 
-class _AddbmmFn(torch.autograd.Function):
+class AddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, self_t, b1, b2, beta, alpha):
         n = int(b1.shape[-2])
@@ -881,7 +881,7 @@ def addbmm(self, batch1, batch2, beta=1, alpha=1):
         or b2.requires_grad
     )
     if needs_grad:
-        return _AddbmmFn.apply(self_t, b1, b2, beta_f, alpha_f)
+        return AddbmmFunction.apply(self_t, b1, b2, beta_f, alpha_f)
 
     out = torch.empty((n, m), dtype=dtype, device=b1.device)
     if out.numel() == 0:

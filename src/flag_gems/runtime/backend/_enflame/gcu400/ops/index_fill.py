@@ -643,7 +643,7 @@ def index_fill_backward(grad_output, dim, index, value_is_tensor):
     The filled positions are cut out of the ``inp`` gradient, and the ``value``
     gradient sums the output gradient over the filled positions.
     """
-    logger.debug("GEMS_ENFLAME INDEX_FILL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_FILL_BACKWARD")
     if index.numel() == 0:
         grad_value = None
         if value_is_tensor:

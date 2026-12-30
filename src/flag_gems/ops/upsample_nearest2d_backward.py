@@ -25,6 +25,7 @@ import triton.language as tl
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.cann_version import get_cann_version
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +46,6 @@ _CEIL_BACKWARD = runtime_device.vendor_name in (
 # explicit scales; 9.0.0 honors them. This is independent of torch-npu version.
 _ASCEND_SIZE_ONLY = False
 if runtime_device.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
-
     _ASCEND_SIZE_ONLY = get_cann_version() == "8.5.0"
 
 

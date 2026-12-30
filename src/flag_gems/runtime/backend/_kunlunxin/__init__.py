@@ -21,6 +21,7 @@ vendor_info = VendorDescriptor(
     triton_extra_name="xpu",
     fp64_enabled=False,
     fp8_enabled=False,
+    preserve_zerotensor_device_index=True,
 )
 
 CUSTOMIZED_UNUSED_OPS = (

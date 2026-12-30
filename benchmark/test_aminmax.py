@@ -20,21 +20,29 @@ import flag_gems
 from . import base, consts, utils
 
 
-def aminmax_input_fn(shape, cur_dtype, device):
-    inp = utils.generate_tensor_input(shape, cur_dtype, device)
-    # Test dim=None (whole tensor reduction)
-    yield inp,
-    # Test dim=-1 (last dimension)
-    yield inp, {"dim": -1}
-    # Test dim=0 (first dimension)
-    if len(shape) > 1:
-        yield inp, {"dim": 0}
-
-
 class AminmaxBenchmark(base.UnaryReductionBenchmark):
-    def get_input_iter(self, dtype):
-        for shape in self.shapes:
-            yield from aminmax_input_fn(shape, dtype, self.device)
+    def get_case_iter(self, dtype):
+        workloads = (
+            (shape, dim)
+            for shape in self.shapes
+            for dim in ((None, -1, 0) if len(shape) > 1 else (None, -1))
+        )
+        for ordinal, (shape, dim) in enumerate(workloads):
+            params = {} if dim is None else {"dim": dim}
+            yield self._case_from_plan(
+                dtype,
+                ordinal,
+                base.BenchmarkCasePlan(
+                    shape={"input": shape},
+                    params=params,
+                    builder_args=(shape, params),
+                ),
+            )
+
+    def build_inputs(self, case):
+        shape, params = case.builder_args[0].builder_args
+        inp = utils.generate_tensor_input(shape, case.dtype, self.device)
+        return inp, params
 
 
 @pytest.mark.aminmax
@@ -55,7 +63,7 @@ def test_aminmax():
 # aten::_aminmax / aten::_aminmax.out
 #
 # Operator ids stay `_aminmax` / `_aminmax_out`; the pytest markers are spelled
-# `underscore_aminmax` / `underscore_aminmax_out` because pytest will not build a
+# `underscore_aminmax` / `aminmax_out` because pytest will not build a
 # marker from an attribute beginning with an underscore.
 # ---------------------------------------------------------------------------
 
@@ -96,7 +104,7 @@ def test__aminmax():
     bench.run()
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 def test__aminmax_out():
     bench = AminmaxOutBenchmark(
         op_name="_aminmax_out",
