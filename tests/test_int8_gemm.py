@@ -4,6 +4,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 # CI runners (Ampere A100) enable TF32 for fp32 matmul by default, which
 # pollutes an fp32 reference matmul by ~1e-1 absolute error. Compute the
 # reference in fp64 (immune to TF32) when the device supports it.
@@ -143,7 +145,7 @@ def test_accuracy_int8_gemm(M, N, K, out_dtype, w_scale_mode, bias_mode):
     else:
         atol, rtol = 2e-2, 2e-2
 
-    torch.testing.assert_close(out, ref_out, atol=atol, rtol=rtol)
+    utils.gems_assert_close(out, ref_out, out_dtype, atol=atol, rtol=rtol)
 
 
 @pytest.mark.int8_gemm
@@ -193,4 +195,4 @@ def test_accuracy_int8_gemm_noncontiguous_inputs(out_dtype):
     else:
         atol, rtol = 2e-2, 2e-2
 
-    torch.testing.assert_close(out, ref_out, atol=atol, rtol=rtol)
+    utils.gems_assert_close(out, ref_out, out_dtype, atol=atol, rtol=rtol)

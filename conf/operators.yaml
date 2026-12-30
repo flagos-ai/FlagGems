@@ -10900,6 +10900,16 @@ primal value saved by `fw_primal` into the caller-supplied `out` buffer.
   - stable: '2.2'
   - removed: '3.0'
   - beta: '5.3'
+- id: int8_gemm
+  description: Quantized INT8 GEMM with per-tensor or per-channel weight scales and an optional bias, producing an fp16 or fp32 output.
+  for:
+  - int8_gemm
+  labels:
+  - BLAS
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: int_mm
   description: Performs matrix multiplication of two two-dimensional int8 tensors
     and returns a contiguous int32 tensor.
