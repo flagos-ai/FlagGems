@@ -239,6 +239,7 @@ from .native_layer_norm import native_layer_norm
 from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
+from .normal import normal_
 from .nuclear_norm import nuclear_norm
 from .one_hot import one_hot
 from .ones import ones
@@ -565,6 +566,7 @@ __all__ = [
     "new_ones",
     "nonzero",
     "nonzero_numpy",
+    "normal_",
     "nuclear_norm",
     "one_hot",
     "ones",
