@@ -1433,7 +1433,17 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("asin_", asin_),
+    (
+        ("asinh", asinh, None, (f"Autograd{backend_info.dispatch_key}",))
+        if vendor_name == "nvidia"
+        else ("asinh", asinh)
+    ),
     ("asinh.out", asinh_out),
+    (
+        ("asinh_", asinh_, None, (f"Autograd{backend_info.dispatch_key}",))
+        if vendor_name == "nvidia"
+        else ("asinh_", asinh_)
+    ),
     ("atan", atan, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2", atan2, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2.out", atan2_out),
@@ -1471,6 +1481,24 @@ _FULL_CONFIG = (
             if bernoulli.__module__ == "flag_gems.ops.bernoulli"
             else ()
         ),
+    ),
+    *(
+        (
+            (
+                "bernoulli_.float",
+                bernoulli_,
+                None,
+                (f"Autograd{backend_info.dispatch_key}",),
+            ),
+            (
+                "bernoulli_.Tensor",
+                bernoulli_,
+                None,
+                (f"Autograd{backend_info.dispatch_key}",),
+            ),
+        )
+        if bernoulli_.__module__ == "flag_gems.ops.bernoulli_"
+        else (("bernoulli_.float", bernoulli_),)
     ),
     ("bilinear", bilinear),
     ("binary_cross_entropy", binary_cross_entropy),
@@ -2880,6 +2908,7 @@ _FULL_CONFIG = (
     ),
     ("put.out", put_out),
     ("put_", put_),
+    *_quantile_config,
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
     (
