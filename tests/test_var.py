@@ -156,3 +156,25 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     _assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.var
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2048, 32),
+        (4096, 64),
+        (2048, 129),
+        (1024, 512),
+        (256, 4096),
+        (4, 65536),
+        (16, 40000),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("correction", [0, 1])
+def test_var_short_batch_and_wide_split(shape, dtype, correction):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.var(utils.to_reference(inp, True), dim=-1, correction=correction)
+    res_out = flag_gems.var(inp, dim=[-1], correction=correction)
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[-1])
