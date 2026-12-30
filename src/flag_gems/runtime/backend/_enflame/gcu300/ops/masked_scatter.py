@@ -17,7 +17,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable, libentry
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
@@ -218,7 +217,7 @@ def masked_scatter_impl(inp, mask, source, N):
 
 
 def masked_scatter(inp, mask, source):
-    logger.debug("GEMS_ENFLAME MASKED_SCATTER")
+    logger.debug("GEMS_ENFLAME_GCU300 MASKED_SCATTER")
 
     assert broadcastable(
         inp.shape, mask.shape
@@ -242,7 +241,7 @@ def masked_scatter(inp, mask, source):
 
 
 def masked_scatter_(inp, mask, source):
-    logger.debug("GEMS_ENFLAME MASKED_SCATTER_")
+    logger.debug("GEMS_ENFLAME_GCU300 MASKED_SCATTER_")
 
     assert broadcastable(inp.shape, mask.shape)
     mask = mask.expand_as(inp)
