@@ -41,6 +41,7 @@ from typing import Callable, Dict, Optional
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver as _triton_driver
 
 from flag_gems.ops._foreach_complex_math import (
     _hypot_fn,
@@ -77,16 +78,14 @@ from flag_gems.ops.frac_ import frac_func
 from flag_gems.ops.log import log_func
 from flag_gems.ops.log10 import log10_func
 from flag_gems.ops.neg import neg_func
-from flag_gems.ops.reciprocal import reciprocal_func
 from flag_gems.ops.sin import sin_func
-from flag_gems.ops.sinh import sinh_kernel
 from flag_gems.ops.sqrt import sqrt_func
 from flag_gems.ops.tan import tan_func
 from flag_gems.ops.trunc_ import trunc_func
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils.foreach import (
     _device_meta,
-    _launch_executor_kernel,
+    _hooks_absent,
     foreach_unary,
     foreach_unary_kernel,
     int_to_float,
@@ -465,6 +464,17 @@ def _round_func(x):
 
 
 @triton.jit
+def _reciprocal_func(x):
+    # ``ops/reciprocal.py``'s scalar body takes a separate ``DTYPE`` constexpr
+    # argument, which the foreach executor's single-argument ``fn(x)`` ABI
+    # cannot supply.  Inline the promotion the single-tensor path performs
+    # (fp16/bf16 compute in fp32, wider floats in their own dtype).
+    if x.dtype == tl.float64:
+        return 1.0 / x
+    return 1.0 / x.to(tl.float32)
+
+
+@triton.jit
 def _rsqrt_func(x):
     # ``tl.rsqrt`` measured bitwise identical to ``torch.rsqrt`` on fp32, fp16
     # and bf16 over the suite's sample range and on grids near 1e-6 and 1.0;
@@ -652,6 +662,15 @@ def _tanh_fast_func(x):
 
 
 @triton.jit
+def _sinh_func(x):
+    is_fp32 = x.dtype == tl.float32
+    x = x.to(tl.float32)
+    if is_fp32:
+        return 0.5 * (tl.exp(x) - tl.exp(-x))
+    return tl_extra_shim.fma(tl.exp(x), 0.5, tl.exp(-x) * -0.5)
+
+
+@triton.jit
 def _sigmoid_fast_func(x):
     x = x.to(tl.float32)
     return 0.5 * tl_extra_shim.fast_tanhf(0.5 * x) + 0.5
@@ -820,7 +839,7 @@ UNARY_OPS: Dict[str, UnaryOp] = {
         UnaryOp("neg", _scalar_fn(neg_func), same_dtype, NO_BOOL, c_neg),
         UnaryOp(
             "reciprocal",
-            _scalar_fn(reciprocal_func),
+            _reciprocal_func,
             int_to_float,
             NO_COMPLEX32,
             c_reciprocal,
@@ -843,7 +862,7 @@ UNARY_OPS: Dict[str, UnaryOp] = {
             c_sin,
             fn16=_fast_sin_func,
         ),
-        UnaryOp("sinh", _scalar_fn(sinh_kernel), int_to_float, NO_COMPLEX32, c_sinh),
+        UnaryOp("sinh", _sinh_func, int_to_float, NO_COMPLEX32, c_sinh),
         UnaryOp("sqrt", _scalar_fn(sqrt_func), int_to_float, NO_COMPLEX32, c_sqrt),
         UnaryOp(
             "tan",
@@ -924,6 +943,35 @@ EXTERN16_ROWS = frozenset(("asin", "acos", "tan", "erf"))
 _GCU_FN16_OK = frozenset(("tan", "atan"))
 
 
+_UNARY_LAUNCH_CACHE = {}
+
+
+def _launch_unary_kernel(grid, nt, meta, fn, dt_in, dt_out, block):
+    """Launch the shared executor kernel, replaying the GCU launcher when cached."""
+    device_index = meta.device.index
+    key = (
+        nt,
+        fn,
+        dt_in,
+        dt_out,
+        block,
+        device_index,
+        not (meta.data_ptr() & 15),
+    )
+    prebound = _UNARY_LAUNCH_CACHE.get(key)
+    if prebound is not None and _hooks_absent():
+        stream = _triton_driver.active.get_current_stream(device_index)
+        prebound(grid[0], grid[1], 1, stream, meta, fn, nt, dt_in, dt_out, block)
+        return
+    compiled = foreach_unary_kernel[grid](meta, fn, nt, dt_in, dt_out, block)
+    if compiled is not None and _hooks_absent():
+        make = getattr(compiled.run, "make_prebound_launcher", None)
+        if make is not None:
+            prebound = make(compiled.function, compiled.packed_metadata)
+            if prebound is not None:
+                _UNARY_LAUNCH_CACHE[key] = prebound
+
+
 def _uniform_outputs(tensors, dtype):
     """Allocate all outputs with one ``torch.empty`` when every input shares a shape.
 
@@ -984,6 +1032,12 @@ def _launch_large_block_group(op, tensors, inplace: bool):
         block = FOREACH_HEAVY_BLOCK
     elif op.name in EXTERN16_ROWS and dtype.itemsize == 2:
         block = FOREACH_EXTERN16_BLOCK
+    elif op.name == "sinh":
+        # Smaller tiles expose enough CTAs to fill the 48 GCU400 SMs for the exp-based sinh body.
+        if dtype.itemsize == 2:
+            block = 65536 if max_numel <= 262144 else 262144
+        else:
+            block = 32768 if max_numel <= 262144 else 131072
     elif dtype.itemsize == 2:
         block = FOREACH_LIGHT_BLOCK_16
     else:
@@ -1004,8 +1058,7 @@ def _launch_large_block_group(op, tensors, inplace: bool):
     pointer_values += numels
     meta = _device_meta(pointer_values, tensors[0].device)
     grid = (tensor_count, -(-max_numel // block))
-    _launch_executor_kernel(
-        foreach_unary_kernel,
+    _launch_unary_kernel(
         grid,
         tensor_count,
         meta,

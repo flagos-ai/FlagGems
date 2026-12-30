@@ -10,13 +10,14 @@ rule-check.yaml (GitHub Actions workflow)
     ├── pre-commit / code style     [blocking]  changed files on PR, all files on push
     ├── check-operators-yaml       [blocking]  schema + duplicate ID
     ├── check-init-exports         [blocking]  __all__ + registry
-    ├── check-exported-symbols     [blocking]  __all__ names must be ids in operator yaml (incl. unrecognized_operators.yaml)
+    ├── check-exported-symbols     [blocking]  operator yaml IDs and __all__ exports
     ├── check-backend-imports      [blocking]  vendor backends' imports against shared code
     ├── check-direct-ops-imports   [blocking]  tests/benchmarks dispatch via flag_gems.<name>
     ├── check-kernelgen-tests      [blocking]  use_gems() prohibition
     ├── check-operator-markers     [blocking]  test file + marker
     ├── check-aten-operators       [blocking]  aten name format
     ├── check-no-torch-fallback    [blocking]  no torch compute calls on added lines
+    ├── check-operator-paths       [blocking]  backend operator files under ops/ or deprecated/
     ├── check-api-logs             [blocking]  logger.debug convention
     └── check-benchmark-coverage   [warning]   benchmark file existence
 ```
@@ -61,11 +62,19 @@ python tools/ci_checks/check_performance_reference.py --operators '["my_new_op"]
 # Check all (for __init__.py)
 python tools/ci_checks/check_init_exports.py
 
+# Audit all active operator IDs and exported symbols
+python tools/ci_checks/check_exported_symbols.py
+
 # Check entries in both operator inventories
 python tools/ci_checks/check_operators_yaml.py --all
 ```
 
 ## Pre-commit Integration
+
+The no-Torch-compute check rejects calls to all `torch._refs` APIs and their
+submodules in operator code, including calls through imports or aliases.
+Neither `# allow-torch-compute` nor per-file exemptions allow these calls.
+The PR check applies to added lines.
 
 Two checks run as local pre-commit hooks:
 
@@ -90,6 +99,12 @@ pre-commit install
 
 - `__all__` must be sorted alphabetically
 - `_FULL_CONFIG` must not have duplicate keys (known exceptions in allowlist)
+
+### check_exported_symbols.py (blocking)
+
+- Operator package `__all__` entries must be declared as IDs in an operator inventory, including `conf/unrecognized_operators.yaml`.
+- Each ID in `conf/operators.yaml` must match a literal `__all__` export in FlagGems or a backend operator package. The full audit reports all missing exports, including those tracked in `conf/operators_without_exports.yaml`.
+- PRs fail on any unlisted missing export. Listed IDs also fail when the PR changes their metadata or implementation, or removes their last matching export. Remove an ID from the list when it gains an exact export or leaves `conf/operators.yaml`.
 
 ### check_kernelgen_tests.py (blocking)
 
@@ -118,6 +133,11 @@ pre-commit install
 - Tests and benchmarks must reach dispatchable ops via `flag_gems.<name>` so vendor overrides are not bypassed
 - Flags any direct import of `flag_gems.ops.*` in `tests/` or `benchmark/`
 - Opt out per line with `# noqa: flag_gems_dispatch`
+
+### check_operator_paths.py (blocking)
+
+- Checks changed `.py` files under `src/flag_gems/runtime/backend/` against `--base` and `--head`
+- Rejects files outside `ops/` or `deprecated/` (including grouped subpackages such as `ops/fla/`) that declare a top-level function matching an `id` in `conf/operators.yaml` or `conf/deprecated_operators.yaml`
 
 ### check_api_logs.py (blocking)
 

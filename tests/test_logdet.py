@@ -183,8 +183,11 @@ def test_logdet_tiny_nonzero_pivots(dtype):
     tiny = 1e-20 if dtype == torch.float32 else 1e-200
     diagonal = torch.tensor([tiny, 2.0, 3.0], dtype=dtype, device=flag_gems.device)
     inp = torch.diag(diagonal)
-    ref_inp = utils.to_reference(inp)
-    reference = _reference_logdet(ref_inp)
+    if flag_gems.vendor_name == "ascend":
+        # Independent analytic reference, without a native NPU determinant.
+        reference = torch.tensor(math.log(tiny) + math.log(6.0), dtype=dtype)
+    else:
+        reference = _reference_logdet(utils.to_reference(inp))
 
     result = flag_gems.logdet(inp)
     assert result.device == inp.device
@@ -213,13 +216,29 @@ def test_logdet_noncontiguous_and_exported_api(dtype):
 def test_logdet_empty(dtype):
     for shape in ((0, 0), (3, 0, 0), (0, 4, 4)):
         inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
-        ref_inp = utils.to_reference(inp)
-        reference = _reference_logdet(ref_inp)
+        if flag_gems.vendor_name == "ascend":
+            reference = torch.zeros(shape[:-2], dtype=dtype)
+        else:
+            reference = _reference_logdet(utils.to_reference(inp))
 
         result = flag_gems.logdet(inp)
         assert result.device == inp.device
 
         utils.gems_assert_equal(result, reference)
+        if flag_gems.vendor_name == "ascend":
+            assert not torch.signbit(result.cpu()).any()
+
+
+@pytest.mark.logdet
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend pivot selection")
+def test_logdet_ascend_pivot_signs():
+    diag = torch.tensor([1e-20, -1e-20, 0.0, float("nan")], dtype=torch.float32)
+    inp = torch.diag_embed(torch.stack((diag, torch.ones_like(diag)), dim=1))
+    # Swapping rows reverses the sign without changing the log magnitude.
+    inp = torch.cat((inp, inp.flip(1)))
+    reference = torch.logdet(inp.double())
+    result = flag_gems.logdet(inp.to(flag_gems.device))
+    utils.gems_assert_close(result, reference, torch.float32, equal_nan=True)
 
 
 @pytest.mark.logdet

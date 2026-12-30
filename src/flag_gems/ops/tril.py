@@ -918,12 +918,45 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
     )
 
 
+class TrilFunction(torch.autograd.Function):
+    """Autograd node for ``tril``.
+
+    ``aten::tril`` has no standalone ``tril_backward`` schema, so the gradient
+    cannot be registered as its own dispatcher entry. The FlagGems backward is
+    reached by owning the differentiable path here: the ``_FULL_CONFIG`` entry
+    for ``tril`` also installs an Autograd fallthrough, so this wrapper runs
+    instead of ATen's ``TrilBackward0`` and its ``backward`` dispatches to the
+    Triton ``tril_backward`` kernel.
+    """
+
+    @staticmethod
+    def forward(ctx, input, diagonal):
+        ctx.diagonal = diagonal
+        return _tril_impl(input, diagonal)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.tril_backward import tril_backward
+
+        return tril_backward(grad_output, None, ctx.diagonal), None
+
+
+def _tril_impl(input: torch.Tensor, diagonal: int):
+    _check_input(input)
+    out = _empty_contiguous_like(input)
+    return _launch_tril(input, out, int(diagonal))
+
+
 def tril(input: torch.Tensor, diagonal: int = 0):
     logger.debug("GEMS TRIL")
     _check_input(input)
 
-    out = _empty_contiguous_like(input)
-    return _launch_tril(input, out, int(diagonal))
+    if torch.is_grad_enabled() and input.requires_grad:
+        return TrilFunction.apply(input, int(diagonal))
+    return _tril_impl(input, diagonal)
+
+
+tril.attaches_autograd = True
 
 
 def tril_(input: torch.Tensor, diagonal: int = 0):

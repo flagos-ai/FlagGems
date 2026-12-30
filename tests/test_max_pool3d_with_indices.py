@@ -235,7 +235,9 @@ def test_max_pool3d_with_indices_ascend_edge_contracts(dtype):
 def test_max_pool3d_with_indices_large_axis_branches(shape, kernel_size, stride):
     """Exercise inner-slice and fp32 intermediate-index branches."""
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.cpu() if flag_gems.vendor_name == "ascend" else inp)
+    ref_inp = utils.to_reference(
+        inp.cpu() if flag_gems.vendor_name == "ascend" else inp
+    )
     ref_out, ref_indices = torch.ops.aten.max_pool3d_with_indices(
         ref_inp, kernel_size, stride, 0, 1, False
     )

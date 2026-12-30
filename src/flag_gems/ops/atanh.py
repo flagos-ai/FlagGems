@@ -25,6 +25,15 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.kernel_utils import PreparedLaunch, copy_tensor, strided_offset
 
+if hasattr(tl_extra_shim, "mul_rn"):
+    _mul_rn = tl_extra_shim.mul_rn
+else:
+
+    @triton.jit
+    def _mul_rn(x, y):
+        # CANN lacks mul_rn. Round the square before the subtraction.
+        return tl.math.fma(x, y, 0.0)
+
 
 @triton.jit
 def _atanh_derivative(x, g):
@@ -35,7 +44,7 @@ def _atanh_derivative(x, g):
     else:
         value = x.to(tl.float32)
         grad = g.to(tl.float32)
-    square = tl_extra_shim.mul_rn(value, value).to(dtype).to(value.dtype)
+    square = _mul_rn(value, value).to(dtype).to(value.dtype)
     denominator = (1.0 - square).to(dtype).to(value.dtype)
     result = grad / denominator
     return result
