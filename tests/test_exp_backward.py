@@ -99,6 +99,38 @@ def test_exp_backward_autograd(dtype):
 
 
 @pytest.mark.exp_backward
+@utils._SKIP_FP64
+def test_exp_backward_fp64():
+    """fp64 keeps native double-precision math end to end.
+
+    The kernel used to upcast every input to fp32, silently computing and
+    storing the fp64 gradient through fp32; gradients beyond the fp32
+    dynamic range (e.g. 1e40) overflowed to inf/NaN. ``flag_gems.exp``
+    routes differentiable fp64 inputs through the bridge, so the backward
+    must keep the double width.
+    """
+    torch.manual_seed(0)
+    inp = torch.randn((1024,), dtype=torch.float64, device=flag_gems.device) * 2
+    # Gradients spanning the fp32 boundary: subnormal-fp32, inside fp32
+    # range, and beyond it (1e40 overflows fp32 to inf).
+    grad_output = torch.randn((1024,), dtype=torch.float64, device=flag_gems.device)
+    grad_output[0:256] *= 1e-320
+    grad_output[256:512] *= 1e30
+    grad_output[512:] *= 1e40
+
+    ref_grad = _exp_backward_reference(
+        utils.to_reference(grad_output), utils.to_reference(inp)
+    )
+    res_grad = flag_gems.exp_backward(grad_output, inp)
+    assert res_grad.dtype == torch.float64
+    # Discriminating rows: fp32-accumulated math would overflow these to inf.
+    assert torch.isfinite(
+        res_grad[512:]
+    ).all(), "fp64 math expected: gradient overflowed through fp32"
+    assert torch.equal(res_grad, ref_grad)
+
+
+@pytest.mark.exp_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_exp_backward_non_contiguous(dtype):
     torch.manual_seed(0)
@@ -142,8 +174,12 @@ def test_exp_backward_dispatch():
 
     ``flag_gems.only_enable`` installs the same registration the public enable
     path uses, so the forward that runs here is the FlagGems ``exp`` kernel.
-    Comparing its gradient against the fp64 autograd reference taken before
-    the registration proves the bridge is reachable from a dispatched forward.
+    The gradient is taken through the real dispatched forward -- not by
+    calling ``ExpFunction.apply`` directly -- proving the
+    ``flag_gems.exp`` -> ``ExpFunction`` bridge (ops/exp.py) is reachable
+    from a dispatched forward and its backward runs this Triton kernel.
+    Comparing against the fp64 autograd reference taken before the
+    registration also proves the gradient is numerically the right one.
     """
     x = (torch.randn((32, 48), dtype=torch.float32, device=flag_gems.device) * 2).to(
         torch.float32
@@ -155,6 +191,7 @@ def test_exp_backward_dispatch():
     (ref_grad_in,) = torch.autograd.grad(torch.exp(ref_inp), (ref_inp,), (ref_grad,))
 
     lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
         # Scoped registration: unlike the global ``flag_gems.use_gems()``
         # context manager, a private Library tears the override down in
@@ -162,9 +199,18 @@ def test_exp_backward_dispatch():
         # untouched elsewhere.
         flag_gems.only_enable(lib=lib, include=["exp"])
         inp = x.clone().requires_grad_(True)
-        out = ExpFunction.apply(inp)
+        # The dispatched forward: with grad enabled and requires_grad set,
+        # ``flag_gems.exp`` must route through the ExpFunction bridge.
+        out = flag_gems.exp(inp)
+        assert (
+            type(out.grad_fn).__name__ == "ExpFunctionBackward"
+        ), "dispatched forward did not reach the FlagGems autograd bridge"
         (res_grad,) = torch.autograd.grad(out, (inp,), (grad_output,))
     finally:
         lib._destroy()
+        # ``only_enable`` overwrites the module-global registrar; restore it
+        # so a destroyed-library registrar does not leak into the rest of the
+        # session (see tests/test_mul.py).
+        flag_gems.current_work_registrar = previous_registrar
 
     utils.gems_assert_close(res_grad, ref_grad_in, torch.float32)

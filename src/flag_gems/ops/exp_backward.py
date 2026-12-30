@@ -27,7 +27,9 @@ the gradient multiply) into a single launch while keeping ATen's
 per-op rounding boundaries: the recomputed ``exp(x)`` is rounded to
 the storage dtype before the multiply, and the product is rounded
 again on store, so fp32/fp16/bf16 gradients are bit-exact against
-native autograd.
+native autograd. fp64 keeps the native double width end to end (no
+fp32 round-trip), so gradients beyond the fp32 dynamic range stay
+finite.
 """
 
 import logging
@@ -36,6 +38,7 @@ import torch
 import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
+from triton.compiler.compiler import CompiledKernel
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -60,10 +63,70 @@ _SMALL_BLOCK = 256
 _LARGE_BLOCK = 1024
 _NUM_WARPS = 4
 
+# Up to this element count the fused kernel runs through the cached
+# single-binary launch (see _FastLauncher): the ATen chain submits two
+# kernels per call, and past ~4M elements the generic value-specialized
+# binary regains the edge from per-size codegen (measured on H100:
+# specialized 37 us vs dns 38.75 us at 16M fp16, while at <=4M the dns
+# binary with BLOCK=1024/8 warps is ahead, e.g. 16.8 us vs 21.3 us at 4M).
+_FAST_LAUNCH_MAX_NUMEL = 1 << 22
 
-@libentry()
+
 @triton.jit
 def _exp_backward_kernel(
+    grad_output_ptr,
+    x_ptr,
+    grad_input_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    LOWP: tl.constexpr,  # 0 = fp32, 1 = fp16, 2 = bf16
+    FP64: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
+
+    grad = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+
+    if FP64:
+        # fp64 keeps the native double width end to end: downcasting the
+        # input (or the accumulator) to fp32 would push gradients beyond
+        # ~1e38 to inf/NaN.
+        y = libdevice.exp(x)
+        out = grad * y
+    else:
+        # All math runs in fp32 and every step is rounded back to the storage
+        # dtype, exactly like ATen's sequence of elementwise kernels does.
+        xf = x.to(tl.float32)
+        gf = grad.to(tl.float32)
+
+        # Step 1: y = exp(x). ATen recomputes exp inside the backward graph;
+        # libdevice.exp matches its `expf` for every storage dtype (fp16/bf16
+        # included -- tl.exp lowers to ex2.approx and is not bit-exact there).
+        # Ascend has no libdevice.exp lowering; tl.exp is the same primitive
+        # the vendor exp forward uses there.
+        if _IS_ASCEND:
+            y = tl.exp(xf)
+        else:
+            y = libdevice.exp(xf)
+        if LOWP == 1:
+            y = y.to(tl.float16).to(tl.float32)
+        elif LOWP == 2:
+            y = y.to(tl.bfloat16).to(tl.float32)
+
+        # Step 2: grad_input = grad_output * y  (binary mul, rounded)
+        out = gf * y
+        if LOWP == 1:
+            out = out.to(tl.float16)
+        elif LOWP == 2:
+            out = out.to(tl.bfloat16)
+
+    tl.store(grad_input_ptr + offsets, out, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _exp_backward_fast_kernel(
     grad_output_ptr,
     x_ptr,
     grad_input_ptr,
@@ -78,16 +141,12 @@ def _exp_backward_kernel(
     grad = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
-    # All math runs in fp32 and every step is rounded back to the storage
-    # dtype, exactly like ATen's sequence of elementwise kernels does.
+    # Same math as the non-fp64 branch of _exp_backward_kernel: fp32 compute
+    # with the ATen per-op rounding boundaries. Served by the cached-launch
+    # path below, which is launch-bound only.
     xf = x.to(tl.float32)
     gf = grad.to(tl.float32)
 
-    # Step 1: y = exp(x). ATen recomputes exp inside the backward graph;
-    # libdevice.exp matches its `expf` for every storage dtype (fp16/bf16
-    # included -- tl.exp lowers to ex2.approx and is not bit-exact there).
-    # Ascend has no libdevice.exp lowering; tl.exp is the same primitive the
-    # vendor exp forward uses there.
     if _IS_ASCEND:
         y = tl.exp(xf)
     else:
@@ -97,7 +156,6 @@ def _exp_backward_kernel(
     elif LOWP == 2:
         y = y.to(tl.bfloat16).to(tl.float32)
 
-    # Step 2: grad_input = grad_output * y  (binary mul, rounded)
     out = gf * y
     if LOWP == 1:
         out = out.to(tl.float16)
@@ -113,6 +171,91 @@ def _lowp_code(dtype: torch.dtype) -> int:
     if dtype == torch.bfloat16:
         return 2
     return 0
+
+
+class _FastLauncher:
+    """Pre-built single-binary launch path for the launch-bound regime.
+
+    ``n_elements`` is ``do_not_specialize`` in
+    :data:`_exp_backward_fast_kernel`, so one compiled binary serves every
+    size and the launcher caches the compiled kernel plus its packed
+    metadata; each call only recomputes the grid and fetches the current
+    stream. This strips the per-launch Python cost of the generic LibEntry
+    path (argument re-assembly, cache-key building) that dominates when the
+    GPU work itself is shorter than the launch.
+    """
+
+    def __init__(self, block: int, lowp: int, device_index: int):
+        self.block = block
+        self.lowp = lowp
+        # BLOCK=1024 with 8 warps is the measured optimum from 64K up on
+        # H100 (16.8 us vs 25.1 us at 4M fp16 under do_bench); the small
+        # BLOCK=256 tile keeps 4 warps (1.49x vs 1.46x at 4K).
+        self.num_warps = _NUM_WARPS if block <= _SMALL_BLOCK else 8
+        self.device_index = device_index
+        # One LibEntry per (BLOCK, LOWP) configuration: its kernel cache then
+        # holds exactly the binary compiled for these constexprs, so the warm
+        # step below can pick it unambiguously.
+        self._entry = libentry(cache_binding=True)(_exp_backward_fast_kernel)
+        self.ready = False
+
+    def _warm(self, grad, x, out, n_elements):
+        grid0 = (n_elements + self.block - 1) // self.block
+        self._entry[(grid0, 1, 1)](
+            grad,
+            x,
+            out,
+            n_elements,
+            BLOCK=self.block,
+            LOWP=self.lowp,
+            num_warps=self.num_warps,
+        )
+        compiled = next(iter(self._entry.kernel_cache[self.device_index].values()))[0]
+        compiled._init_handles()
+        self._run = compiled.run
+        self._function = compiled.function
+        self._metadata = compiled.packed_metadata
+        self._enter_hook = CompiledKernel.launch_enter_hook
+        self._exit_hook = CompiledKernel.launch_exit_hook
+        self.ready = True
+
+    def __call__(self, grad, x, out, n_elements):
+        if not self.ready:
+            self._warm(grad, x, out, n_elements)
+        stream = torch.cuda.current_stream(self.device_index).cuda_stream
+        grid0 = (n_elements + self.block - 1) // self.block
+        self._run(
+            grid0,
+            1,
+            1,
+            stream,
+            self._function,
+            self._metadata,
+            None,  # launch_metadata: only read when a launch hook is installed
+            self._enter_hook,
+            self._exit_hook,
+            grad,
+            x,
+            out,
+            n_elements,
+        )
+
+
+# Keyed by (device index, storage dtype, block): one launcher per compile-time
+# configuration, each holding its own LibEntry so the cached binary always
+# matches its (BLOCK, LOWP) constexprs.
+_fast_launchers: dict = {}
+
+
+def _fast_launch(grad, x, out, n_elements, dtype, device_index):
+    block = _SMALL_BLOCK if n_elements <= _SMALL_NUMEL else _LARGE_BLOCK
+    lowp = _lowp_code(dtype)
+    key = (device_index, dtype, block)
+    launcher = _fast_launchers.get(key)
+    if launcher is None:
+        launcher = _FastLauncher(block, lowp, device_index)
+        _fast_launchers[key] = launcher
+    launcher(grad, x, out, n_elements)
 
 
 def exp_backward(grad_output: torch.Tensor, x: torch.Tensor):
@@ -137,6 +280,23 @@ def exp_backward(grad_output: torch.Tensor, x: torch.Tensor):
         grad_contig.shape, dtype=x.dtype, device=grad_contig.device
     )
     n_elements = grad_contig.numel()
+    if (
+        not _IS_ASCEND.value
+        and x.dtype != torch.float64
+        and n_elements <= _FAST_LAUNCH_MAX_NUMEL
+    ):
+        device_index = grad_contig.device.index
+        if device_index is None:
+            device_index = torch.cuda.current_device()
+        _fast_launch(
+            grad_contig,
+            x_contig,
+            grad_input,
+            n_elements,
+            x.dtype,
+            device_index,
+        )
+        return grad_input
     block = _SMALL_BLOCK if n_elements <= _SMALL_NUMEL else _LARGE_BLOCK
     grid = ((n_elements + block - 1) // block,)
     with torch_device_fn.device(grad_output.device):
@@ -147,6 +307,7 @@ def exp_backward(grad_output: torch.Tensor, x: torch.Tensor):
             n_elements,
             BLOCK=block,
             LOWP=_lowp_code(x.dtype),
+            FP64=x.dtype == torch.float64,
             num_warps=_NUM_WARPS,
         )
     return grad_input
