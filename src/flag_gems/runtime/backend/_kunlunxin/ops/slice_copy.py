@@ -74,8 +74,11 @@ from flag_gems.ops.slice_copy import (
     slice_copy_kernel_inner1,
     slice_copy_kernel_step1,
 )
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+
+from ._conj import _conj_materialize
 
 logger = logging.getLogger(__name__)
 
@@ -213,13 +216,17 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
             if _launch_leading_rows(inp, out, numel, inner, slice_len, start):
                 return
 
-    grid = (triton.cdiv(numel, _BLOCK_SIZE),)
+    num_blocks = triton.cdiv(numel, _BLOCK_SIZE)
+    # Backends cap the program count (65535 on Ascend); the fallback kernels
+    # walk the blocks grid-stride.
+    grid = (min(num_blocks, 65535),)
     int64_index = max(numel, inp.numel()) > _INT32_MAX
     if inner == 1:
         slice_copy_kernel_inner1[grid](
             inp,
             out,
             numel,
+            num_blocks,
             slice_len,
             dim_size,
             start,
@@ -232,6 +239,7 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
             inp,
             out,
             numel,
+            num_blocks,
             inner,
             slice_len,
             dim_size,
@@ -244,6 +252,7 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
             inp,
             out,
             numel,
+            num_blocks,
             inner,
             slice_len,
             dim_size,
@@ -397,11 +406,13 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
     # copy_ (which also raises ATen's overlap diagnostic for the last case).
     needs_staging = (
         not out.is_contiguous()
+        or out.is_neg()
+        or out.is_conj()
         or torch._C._is_alias_of(inp, out)
         or has_internal_overlapping(out) != MemOverlap.No
     )
 
-    if inp.device.type != "cuda":
+    if inp.device.type == "cpu":
         view = _slice_view(inp, dim, start, slice_len, step)
         if needs_staging:
             view = view.clone(memory_format=torch.contiguous_format)
@@ -413,9 +424,20 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
         if needs_staging
         else out
     )
-    _launch_slice_copy(inp, dst, dim, start, slice_len, step)
+    with torch_device_fn.device(inp.device):
+        _launch_slice_copy(inp, dst, dim, start, slice_len, step)
     if needs_staging:
-        _native_copy_(out, dst)
+        copy_out = out
+        if out.is_conj():
+            # The vendor copy_ writes raw storage without resolving a
+            # destination's lazy conjugate bit; copy the pre-conjugated staged
+            # data into an unflagged alias of ``out``.
+            dst = _conj_materialize(dst)
+            copy_out = out.conj()
+        if copy_out.device.type == "cuda":
+            _native_copy_(copy_out, dst)
+        else:
+            copy_out.copy_(dst)
     return out
 
 
