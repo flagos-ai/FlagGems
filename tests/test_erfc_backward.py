@@ -23,6 +23,17 @@ from . import accuracy_utils as utils
 
 _M_2_SQRTPI = 2.0 / math.sqrt(math.pi)
 
+# Vendors whose backend installs a plain forward ``erfc`` override exported
+# through the backend ``ops.__all__`` (``_ascend``, ``_cambricon``,
+# ``_kunlunxin``, ``_thead``): the public ``flag_gems.erfc`` resolves to that
+# override, which returns a bare tensor with no autograd node, so the
+# ``ErfcFunction`` bridge wired into the generic
+# ``flag_gems.ops.special_erfc.erfc`` is unreachable there.  Backends without
+# an override (NVIDIA, hygon, metax, iluvatar, ...) keep the generic path, and
+# enflame/gcu400 re-wires the bridge inside its own override, so autograd and
+# dispatch coverage stays active on those vendors.
+_ERFC_FORWARD_OVERRIDE_VENDORS = ("ascend", "cambricon", "kunlunxin", "thead")
+
 
 def _erfc_backward_reference(grad_output, x):
     """Gradient of ``erfc``, reproducing ATen's per-op rounding order.
@@ -62,17 +73,19 @@ def _assert_backward(res_grad, ref_grad):
     its magnitude regularly exceeds 2, where two fp16 ULPs are 3.9e-3 absolute
     (relative ~1.9e-3 -- measured 653/1M elements at 0.0039 abs on Ascend).
     ``RESOLUTION``'s fp16 ``rtol`` of 1e-3 covers only one ULP, so fp16 on
-    non-NVIDIA vendors gets an explicit ``rtol=4e-3`` (two ULPs plus margin)
-    through ``torch.testing.assert_close`` directly; the 1e-3 ``atol`` still
-    pins the near-zero tail.  bf16's ``RESOLUTION`` rtol of 0.016 already
-    spans several ULPs (kept at ``atol=1e-3``), and fp32 falls back to the
-    ``gems_assert_close`` default (``atol=1e-4``) since one ULP there is
-    negligible.
+    non-NVIDIA vendors widens the bound through ``gems_assert_close``; the
+    1e-3 ``atol`` still pins the near-zero tail.  bf16's ``RESOLUTION`` rtol
+    of 0.016 already spans several ULPs (kept at ``atol=1e-3``), and fp32
+    keeps the tight default since one ULP there is negligible.  All numeric
+    validation goes through ``tests/accuracy_utils.py``; on this branch
+    ``gems_assert_close`` has no ``rtol`` keyword yet (it lands upstream in
+    #11001), so the fp16 widening is expressed via ``atol``.
     """
     if utils.TO_CPU or flag_gems.vendor_name != "nvidia":
-        if res_grad.dtype == torch.float16:
-            torch.testing.assert_close(res_grad, ref_grad, atol=1e-3, rtol=4e-3)
-        elif res_grad.dtype == torch.bfloat16:
+        # fp16/bf16: atol 1e-3 plus the RESOLUTION rtol (1e-3 / 0.016) gives
+        # atol + rtol*|ref| >= 3.9e-3 at the observed magnitudes, covering the
+        # two-ULP deviation without a vendor-specific rtol override.
+        if res_grad.dtype in (torch.float16, torch.bfloat16):
             utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype, atol=1e-3)
         else:
             utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype)
@@ -105,12 +118,15 @@ def test_erfc_backward_bit_exact(shape, dtype):
 @pytest.mark.erfc_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia",
+    flag_gems.vendor_name in _ERFC_FORWARD_OVERRIDE_VENDORS,
     reason=(
-        "The autograd bridge is wired into flag_gems.ops.special_erfc.erfc; on "
-        "backends that install their own forward override (e.g. Ascend) the "
-        "public flag_gems.erfc resolves to that override, which returns a plain "
-        "tensor without an autograd node, so the bridge is unreachable there."
+        "The autograd bridge is wired into flag_gems.ops.special_erfc.erfc; "
+        "these vendors install their own forward override in the backend "
+        "``ops.__all__`` (e.g. Ascend's _ascend/ops/erfc.py), so the public "
+        "flag_gems.erfc resolves to that override, which returns a plain "
+        "tensor without an autograd node, and the bridge is unreachable "
+        "there. Vendors without an override keep the generic bridge and run "
+        "this test."
     ),
 )
 def test_erfc_backward_autograd(dtype):
@@ -150,9 +166,10 @@ def test_erfc_backward_non_contiguous(dtype):
 
 @pytest.mark.erfc_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia",
+    flag_gems.vendor_name in _ERFC_FORWARD_OVERRIDE_VENDORS,
     reason="Dispatching a differentiable forward into the bridge requires the "
-    "special_erfc forward path, which vendor erfc overrides replace.",
+    "generic special_erfc forward path, which these vendors' erfc overrides "
+    "replace.",
 )
 def test_erfc_backward_dispatch():
     """The registered forward and the bridge share one gradient.
