@@ -229,7 +229,9 @@ def _fake_quantize_learnable_per_tensor_affine_backward_xpu_kernel(
 
 _G = 256
 _WORK_PER_PROG = 262144
-_TINY_BLOCK = 4096
+# Ascend's tiny kernel keeps an extra fp32 load live per lane; 4096 lanes are
+# just over the 192 KiB UB (requires 1577472 bits vs 1572864 available).
+_TINY_BLOCK = vendor_value(4096, ascend=2048)
 _TINY_LIMIT = 2 * _TINY_BLOCK
 # Static launch geometry instead of a triton.autotune sweep (whose per-call
 # dispatch is not free and which picked BLOCK=8192/num_warps=8, i.e. 137ms on
@@ -242,9 +244,9 @@ _TINY_LIMIT = 2 * _TINY_BLOCK
 #   CTA.
 # * ascend: the kernel keeps two fp32 accumulators and a fp32 load live per
 #   lane; 32768 lanes need ~5x the 192 KiB unified buffer (BiShengIR: "ub
-#   overflow, requires 8421888 bits").  4096 lanes compile and still give a
-#   grid of 256 programs for 1M elements.
-_MAIN_BLOCK = vendor_value(32768, metax=8192, ascend=4096)
+#   overflow, requires 8421888 bits") and 4096 lanes are still just over it
+#   (requires 1577472 bits while 1572864 bits are available).  2048 lanes fit.
+_MAIN_BLOCK = vendor_value(32768, metax=8192, ascend=2048)
 _MAIN_WARPS = vendor_value(4, metax=8, ascend=4)
 
 
