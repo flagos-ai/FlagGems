@@ -741,7 +741,33 @@ def _radix_kthvalue(inp, k, dim, keepdim):
     return values.reshape(out_shape), indices.reshape(out_shape)
 
 
+class _Kthvalue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, k, dim, keepdim):
+        values, indices = _kthvalue_forward(inp, k, dim, keepdim)
+        ctx.save_for_backward(indices)
+        ctx.shape, ctx.dim, ctx.keepdim = tuple(inp.shape), dim, keepdim
+        ctx.mark_non_differentiable(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        from flag_gems.ops.kthvalue import kthvalue_backward
+
+        (indices,) = ctx.saved_tensors
+        grad_input = kthvalue_backward(
+            grad_values, indices, ctx.shape, ctx.dim, ctx.keepdim
+        )
+        return grad_input, None, None, None
+
+
 def kthvalue(inp, k, dim=-1, keepdim=False):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _Kthvalue.apply(inp, k, dim, keepdim)
+    return _kthvalue_forward(inp, k, dim, keepdim)
+
+
+def _kthvalue_forward(inp, k, dim=-1, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN KTHVALUE")
 
     ndim = inp.ndim
