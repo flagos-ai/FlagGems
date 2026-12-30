@@ -203,7 +203,8 @@ def _launch_reflection_pad3d_backward(
     if isinstance(padding, int):
         pad_d0 = pad_d1 = pad_h0 = pad_h1 = pad_w0 = pad_w1 = padding
     else:
-        pad_d0, pad_d1, pad_h0, pad_h1, pad_w0, pad_w1 = padding
+        # ATen order: left, right, top, bottom, front, back.
+        pad_w0, pad_w1, pad_h0, pad_h1, pad_d0, pad_d1 = padding
 
     N, C, D_in, H_in, W_in = self.shape
     D_out = D_in + pad_d0 + pad_d1

@@ -256,7 +256,8 @@ def _check_padding(padding, d_in, h_in, w_in):
     else:
         if len(padding) != 6:
             raise ValueError("padding must contain 6 integers")
-        pad_d0, pad_d1, pad_h0, pad_h1, pad_w0, pad_w1 = padding
+        # ATen order: left, right, top, bottom, front, back.
+        pad_w0, pad_w1, pad_h0, pad_h1, pad_d0, pad_d1 = padding
 
     pads = (pad_d0, pad_d1, pad_h0, pad_h1, pad_w0, pad_w1)
     if any(pad < 0 for pad in pads):
