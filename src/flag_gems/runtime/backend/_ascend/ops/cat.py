@@ -213,6 +213,15 @@ def _cat_fill_triton(out, A, dim):
             # Batch two or three consecutive inputs per launch, leaving no
             # single-input tail. Flattening is only valid along the first axis.
             block = min(32768 // element_size, 1 << (out.numel() - 1).bit_length())
+            # Half-size transfers spread medium int64 copies across the
+            # cores more evenly when a short second input ends the batch.
+            if (
+                out.dtype == torch.int64
+                and len(A) == 2
+                and A[1].numel() < block * 2
+                and out.numel() >= block * CORE_NUM
+            ):
+                block //= 2
             if out.numel() // block + 3 <= _ASCEND_MAX_CORE_DIM:
                 start = offset = 0
                 while start < len(A):
@@ -246,6 +255,15 @@ def _cat_fill_triton(out, A, dim):
                 tile = min(
                     limit, 1 << ((budget // (width * element_size)).bit_length() - 1)
                 )
+                # Shorten wide full tiles once there is another wave of
+                # work, avoiding an oversized double buffer for each core.
+                if (
+                    budget == 65536
+                    and rows >= 2 * CORE_NUM * tile
+                    and width * element_size == 4096
+                    and tile > 1
+                ):
+                    tile //= 2
                 if rows % tile and budget > 32768:
                     tile //= 2
                 if rows <= 8:
@@ -335,6 +353,19 @@ def cat(
         or t.dtype != A[0].dtype
         for t in A
     ):
+        # Ascend 3.5 can miscopy a strided source with a nonzero storage
+        # offset in the shared copy kernel. Materialize such views before
+        # CatFunction so autograd still follows the original inputs.
+        A = [
+            (
+                t.contiguous()
+                if t.layout == torch.strided
+                and not t.is_contiguous()
+                and t.storage_offset()
+                else t
+            )
+            for t in A
+        ]
         return _generic_cat(A, dim)
     return _cat_impl(A, dim)
 
