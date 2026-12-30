@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -58,6 +60,87 @@ def test_std_backward():
         torch_op=torch.std,
         gems_op=flag_gems.std,
         dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()
+
+
+class ComplexStdBenchmark(base.UnaryReductionBenchmark):
+    """Complex64 forward/VJP cases with bounded memory and CPU sampling."""
+
+    MAX_COMPLEX_ELEMENTS = 2**24
+
+    def set_shapes(self, shape_file_path=None):
+        super().set_shapes(shape_file_path)
+        # Complex64 input and the saved/gradient buffers can be much larger
+        # than the real-dtype workload. Keep the representative core cases
+        # while avoiding the stock billion-element allocation.
+        self.shapes = [
+            shape
+            for shape in self.shapes
+            if math.prod(shape) <= self.MAX_COMPLEX_ELEMENTS
+        ]
+        if not self.shapes:
+            pytest.skip("No complex64 std benchmark shape fits the memory budget")
+
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            inp = self._complex_input(shape, dtype)
+            yield (inp, 1) if len(shape) > 1 else (inp,)
+
+    def get_case_iter(self, dtype):
+        yield from super().get_case_iter(dtype)
+
+    def build_inputs(self, case):
+        shape, dim = case.builder_args[0].builder_args
+        inp = self._complex_input(shape, case.dtype)
+        return (inp, dim) if dim is not None else (inp,)
+
+    def _complex_input(self, shape, dtype):
+        # Some vendor generators have no complex randn device kernel. The
+        # sampling/transfer is outside the timed operator on every vendor.
+        cpu = torch.randn(shape, dtype=dtype, device="cpu")
+        inp = torch.view_as_complex(torch.view_as_real(cpu).to(self.device))
+        return inp.requires_grad_(self.is_backward)
+
+    def _kernel_check_subject(self):
+        if base.Config.skip_native:
+            return self.gems_op, "candidate"
+        return super()._kernel_check_subject()
+
+
+@pytest.mark.std
+@pytest.mark.skip_native(
+    vendors=["kunlunxin", "enflame"],
+    reason=(
+        "Native ATen complex64 std is unimplemented on Kunlunxin and "
+        "rejects the dtype with TOPSATEN_STATUS_BAD_PARAM on Enflame"
+    ),
+)
+def test_std_complex64_forward():
+    bench = ComplexStdBenchmark(
+        op_name="std",
+        torch_op=torch.std,
+        gems_op=flag_gems.std,
+        dtypes=consts.COMPLEX_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.std_backward
+@pytest.mark.skip_native(
+    vendors=["kunlunxin", "enflame"],
+    reason=(
+        "Native ATen complex64 std is unimplemented on Kunlunxin and "
+        "rejects the dtype with TOPSATEN_STATUS_BAD_PARAM on Enflame"
+    ),
+)
+def test_std_complex64_backward():
+    bench = ComplexStdBenchmark(
+        op_name="std",
+        torch_op=torch.std,
+        gems_op=flag_gems.std,
+        dtypes=consts.COMPLEX_DTYPES,
         is_backward=True,
     )
     bench.run()
