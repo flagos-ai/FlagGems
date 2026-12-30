@@ -227,6 +227,55 @@ def _maybe_scalar(v):
     return None
 
 
+_NUMPY_POW_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+def _numpy_pow(A, exponent):
+    """Compute ``A ** exponent`` for a small CPU tensor with numpy.
+
+    The result follows torch's type promotion: numpy has no bfloat16 and
+    promotes integer inputs differently from torch (``int ** 2.0`` stays int64,
+    ``int ** 0.5`` becomes float64, and a 0-dim float64 exponent turns a
+    float32 base into float64), so the operands are cast to the torch result
+    dtype (float32 for bfloat16) first and the result is cast back.
+    Returns None when the fast path does not apply.
+    """
+    if not (
+        isinstance(A, torch.Tensor)
+        and A.device.type == "cpu"
+        and A.numel() < _POW_NATIVE_THRESHOLD
+        and A.is_contiguous()
+    ):
+        return None
+    if isinstance(exponent, torch.Tensor):
+        if exponent.device.type != "cpu":
+            return None
+    elif not isinstance(exponent, (bool, int, float)):
+        return None
+    result_dtype = torch.result_type(A, exponent)
+    if result_dtype in _NUMPY_POW_FLOAT_DTYPES:
+        compute_dtype = (
+            torch.float32 if result_dtype == torch.bfloat16 else result_dtype
+        )
+    elif result_dtype == A.dtype and result_dtype != torch.bool:
+        # integer ** integer: numpy keeps the integer dtype, as torch does.
+        compute_dtype = result_dtype
+    else:
+        return None
+
+    base = A.detach().to(compute_dtype).numpy()
+    if isinstance(exponent, torch.Tensor):
+        exp = exponent.detach().to(compute_dtype).numpy()
+    else:
+        exp = exponent
+    if not isinstance(exp, np.ndarray) and exp == 2 and result_dtype.is_floating_point:
+        out = np.multiply(base, base)
+    else:
+        out = np.power(base, exp)
+    out = torch.from_numpy(np.asarray(out))
+    return out if out.dtype == result_dtype else out.to(result_dtype)
+
+
 def _is_supported_tensor(t):
     return (
         isinstance(t, torch.Tensor)
@@ -445,21 +494,9 @@ def _maybe_prewarm_pow_kernels():
 
 def pow_tensor_tensor(A, exponent):
     logger.debug("GEMS_ARM POW_TENSOR_TENSOR")
-    if (
-        isinstance(A, torch.Tensor)
-        and A.numel() < _POW_NATIVE_THRESHOLD
-        and A.is_contiguous()
-    ):
-        return torch.from_numpy(
-            np.power(
-                A.detach().numpy(),
-                (
-                    float(exponent)
-                    if not isinstance(exponent, torch.Tensor)
-                    else exponent.detach().numpy()
-                ),
-            )
-        )
+    out = _numpy_pow(A, exponent)
+    if out is not None:
+        return out
     _maybe_prewarm_pow_kernels()
     scalar_exp = _maybe_scalar(exponent)
     if scalar_exp is not None:
@@ -484,20 +521,9 @@ def pow_tensor_tensor_(A, exponent):
 
 def pow_tensor_scalar(A, exponent):
     logger.debug("GEMS_ARM POW_TENSOR_SCALAR")
-    if (
-        isinstance(A, torch.Tensor)
-        and A.numel() < _POW_NATIVE_THRESHOLD
-        and A.is_contiguous()
-    ):
-        exp = (
-            float(exponent)
-            if not isinstance(exponent, torch.Tensor)
-            else exponent.item()
-        )
-        if exp == 2.0:
-            an = A.detach().numpy()
-            return torch.from_numpy(np.multiply(an, an))
-        return torch.from_numpy(np.power(A.detach().numpy(), exp))
+    out = _numpy_pow(A, exponent)
+    if out is not None:
+        return out
     _maybe_prewarm_pow_kernels()
     scalar_exp = _maybe_scalar(exponent)
     if scalar_exp is not None:
