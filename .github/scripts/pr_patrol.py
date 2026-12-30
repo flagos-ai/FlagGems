@@ -59,6 +59,7 @@ PROBLEM_STATUSES = {
 REVIEW_STATUSES = {
     "status/needs-review",
     "status/needs-rereview",
+    "status/approved-unstable",
     "status/ready-to-merge",
 }
 PR_PAGE_SIZE = 10
@@ -83,6 +84,10 @@ STATUS_LABELS = {
     "status/needs-cla": (
         "fbca04",
         "CLA check has not passed; contributor action required",
+    ),
+    "status/approved-unstable": (
+        "fbca04",
+        "Review approved. GitHub reports an unstable merge state. See the Checks tab.",
     ),
     "status/ready-to-merge": (
         "0e8a16",
@@ -461,7 +466,8 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
     merge_state = (pr.get("mergeStateStatus") or "UNKNOWN").upper()
     review_decision = (pr.get("reviewDecision") or "NONE").upper()
     author_assoc = (pr.get("authorAssociation") or "").upper()
-    threads = (pr.get("reviewThreads") or {}).get("nodes") or []
+    review_threads = pr.get("reviewThreads") or {}
+    threads = review_threads.get("nodes") or []
     unresolved_count = sum(1 for t in threads if not t.get("isResolved"))
 
     ci_state, req_state, test_failed_checks, infra_failed_checks = (
@@ -568,6 +574,15 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
         )
 
     if req_state == "SUCCESS" and body_ok:
+        if (
+            review_decision == "APPROVED"
+            and unresolved_count == 0
+            and not (review_threads.get("pageInfo") or {}).get("hasNextPage")
+            and mergeable == "MERGEABLE"
+            and merge_state == "UNSTABLE"
+        ):
+            label = "status/approved-unstable"
+            return label, STATUS_LABELS[label][1], []
         if has_human_review(pr) or review_decision == "CHANGES_REQUESTED":
             return (
                 "status/needs-rereview",
@@ -732,6 +747,10 @@ def build_comment(label: str, reason: str, updated_str: str) -> str:
         f"- **Status label**: `{label}`\n"
         f"- **Reason**: {reason}\n"
         f"- **Status updated at**: {updated_str} (UTC)\n\n"
+    )
+    if label == "status/approved-unstable":
+        return base + "> This card updates when the status or reason changes."
+    base += (
         "> To update this status, address the items above or edit the PR description; "
         "this card updates when the status or reason changes."
     )
