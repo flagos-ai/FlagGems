@@ -1519,7 +1519,12 @@ def _mul_flat(a, b, mode):
         b = a
     else:
         value = 0
-    block = min(8192, max(256, 1 << ((n - 1) // 32).bit_length()))
+    # Tiny transfers cost more to schedule than to multiply. Keep at
+    # least one substantial DMA per program, including BF16 host scalars.
+    minimum = 2048
+    if a.dtype == torch.bfloat16:
+        minimum = 8192 if n >= 32768 else 4096
+    block = min(8192, max(minimum, 1 << ((n - 1) // 32).bit_length()))
     grid = (n + block - 1) // block
     if grid > 65535:
         return None
@@ -1599,6 +1604,9 @@ def _mul_i64(a, b):
     else:
         return None
     tile = (1024 if m == 1 else 256) // (k * m)
+    if m == 1 and rows <= 1024:
+        # Limit masked partial products for short scalar-vector inputs.
+        tile = min(64, max(8, 1 << ((rows - 1) // 8).bit_length()))
     grid = (rows + tile - 1) // tile
     if grid > 65535:
         return None
