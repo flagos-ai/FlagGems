@@ -126,7 +126,7 @@ To make the C++ wrapper **fully effective** you need both of the following:
 
    Other useful options:
 
-   - `-DFLAGGEMS_BACKEND=<CUDA|IX|MUSA|NPU>`: select the target backend (default `CUDA`);
+   - `-DFLAGGEMS_BACKEND=<CUDA|IX|MUSA|NPU|HCU>`: select the target backend (default `CUDA`);
    - `-DFLAGGEMS_BUILD_POINTWISE_DYNAMIC_CPP=ON`: build the pointwise-dynamic
      operators (`add`, `div`, `fill`);
    - `-DFLAGGEMS_BUILD_CTESTS=ON`: build the `cpp/ctests/` GTest suite
@@ -150,6 +150,12 @@ To make the C++ wrapper **fully effective** you need both of the following:
    | §3.2 ATen direct replacement (`aten_patch`)          | ❌                    | ✅                             |
    | C++ branch in `flag_gems.enable()`                   | ❌                    | ✅                             |
    | C++ branch in `GemsRMSNorm` and other `nn.Module`s   | ❌                    | ✅                             |
+
+   On Hygon gfx938, build with `ENABLE_CPP=1 COMPILER=flagtree ./setup.sh hygon-dtk2604`
+   and set `USE_C_EXTENSION=1` before importing FlagGems. The HCU extension
+   provides the internal launch adapter for eligible single-kernel
+   `mm_w8a8_fp8` plans. Without it, cached plans use LibEntry.
+   Graph capture and multi-kernel plans keep their existing dispatch.
 
    So for normal use:
 

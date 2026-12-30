@@ -70,7 +70,7 @@ namespace backend {
 #include <hip/hip_runtime.h>
 namespace flag_gems {
 namespace backend {
-  using StreamType = c10::hip::HIPStream;
+  using StreamType = decltype(c10::hip::getCurrentHIPStream());
   using RawStreamType = hipStream_t;
 }  // namespace backend
 }  // namespace flag_gems

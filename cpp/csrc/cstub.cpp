@@ -17,12 +17,52 @@
 #include "torch/python.h"
 
 #include "flag_gems/operators.h"
+#ifdef FLAGGEMS_USE_HCU
+#include <torch/csrc/Exceptions.h>
+#include "flag_gems/hygon_fp8_jit.h"
+#include "flag_gems/utils.h"
+#include "triton_jit/freeze.h"
+#endif
 
 namespace py = pybind11;
 
 // TODO: use pytorch's argparse utilities to generate CPython bindings, since it is more efficient than
 // bindings provided by torch library, since it is in a boxed fashion
 PYBIND11_MODULE(c_operators, m) {
+#ifdef FLAGGEMS_USE_HCU
+  m.def("mm_w8a8_fp8",
+        torch::wrap_pybind_function(&flag_gems::mm_w8a8_fp8),
+        py::arg("input"),
+        py::arg("mat2"),
+        py::arg("scale_a"),
+        py::arg("scale_b"),
+        py::arg("bias") = py::none(),
+        py::arg("scale_result") = py::none(),
+        py::arg("out_dtype") = py::none(),
+        py::arg("use_fast_accum") = false);
+  m.def("mm_w8a8_fp8_out",
+        torch::wrap_pybind_function(&flag_gems::mm_w8a8_fp8_out),
+        py::arg("input"),
+        py::arg("mat2"),
+        py::arg("scale_a"),
+        py::arg("scale_b"),
+        py::arg("bias") = py::none(),
+        py::arg("scale_result") = py::none(),
+        py::arg("out_dtype") = py::none(),
+        py::arg("use_fast_accum") = false,
+        py::kw_only(),
+        py::arg("out"));
+  auto fp8 = m.def_submodule("_hygon_fp8_host");
+  flag_gems::hygon_fp8::jit::set_wheel_check([] {
+    py::gil_scoped_acquire gil;
+    py::module_::import("flag_gems.runtime.backend._hygon._fp8_host")
+        .attr("_check_wheels")(flag_gems::utils::get_path_of_this_library().string());
+  });
+  fp8.def("require_wheels", &flag_gems::hygon_fp8::jit::require_wheels);
+  fp8.def("prepare_jit", &flag_gems::hygon_fp8::jit::prepare, py::arg("device"));
+  fp8.def("try_jit", &flag_gems::hygon_fp8::jit::try_run);
+  py::class_<triton_jit::ScopedFreeze>(fp8, "_Freeze", py::module_local()).def(py::init<>());
+#endif
 #ifdef FLAGGEMS_POINTWISE_DYNAMIC
   // add
   m.def(
@@ -184,6 +224,16 @@ PYBIND11_MODULE(c_operators, m) {
 }
 namespace flag_gems {
 TORCH_LIBRARY(flag_gems, m) {
+#ifdef FLAGGEMS_USE_HCU
+  m.def(
+      "mm_w8a8_fp8(Tensor input, Tensor mat2, Tensor scale_a, Tensor scale_b, Tensor? bias=None, "
+      "Tensor? scale_result=None, ScalarType? out_dtype=None, bool use_fast_accum=False) -> Tensor");
+  m.def(
+      "mm_w8a8_fp8_out(Tensor input, Tensor mat2, Tensor scale_a, Tensor scale_b, Tensor? bias=None, "
+      "Tensor? scale_result=None, ScalarType? out_dtype=None, bool use_fast_accum=False, "
+      "*, Tensor(a!) out) -> Tensor(a!)");
+  m.def("_hygon_fp8_fallback(Tensor a, Tensor b, Tensor sa, Tensor sb, Tensor(a!) out) -> ()");
+#endif
 #ifdef FLAGGEMS_POINTWISE_DYNAMIC
   // add
   m.def("add_tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor", {at::Tag::pt2_compliant_tag});
@@ -323,6 +373,10 @@ TORCH_LIBRARY(flag_gems, m) {
 #endif
 
 TORCH_LIBRARY_IMPL(flag_gems, FLAGGEMS_DISPATCH_KEY, m) {
+#ifdef FLAGGEMS_USE_HCU
+  m.impl("mm_w8a8_fp8", TORCH_FN(mm_w8a8_fp8));
+  m.impl("mm_w8a8_fp8_out", TORCH_FN(mm_w8a8_fp8_out));
+#endif
 #ifdef FLAGGEMS_POINTWISE_DYNAMIC
   // add
   m.impl("add_tensor", TORCH_FN(add_tensor));

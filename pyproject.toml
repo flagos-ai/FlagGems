@@ -391,6 +391,7 @@ cpp-musa = ["flag-gems-cpp-musa"]
 cpp-npu = ["flag-gems-cpp-npu"]
 cpp-gcu = ["flag-gems-cpp-gcu"]
 cpp-ix = ["flag-gems-cpp-ix"]
+cpp-hcu = ["flag-gems-cpp-hcu"]
 
 [project.urls]
 

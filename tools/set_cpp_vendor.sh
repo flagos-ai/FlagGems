@@ -7,7 +7,7 @@
 # by rewriting the placeholder at build time.
 #
 # Usage: tools/set_cpp_vendor.sh <vendor>
-#   <vendor>  one of: cuda musa npu gcu ix (lowercase FLAGGEMS_BACKEND)
+#   <vendor>  one of: cuda musa npu gcu ix hcu (lowercase FLAGGEMS_BACKEND)
 #
 # Idempotent: re-running with a different vendor rewrites the name again.
 
@@ -15,7 +15,7 @@ set -euo pipefail
 
 vendor="${1:-}"
 if [ -z "${vendor}" ]; then
-  echo "Usage: $0 <vendor>  (cuda|musa|npu|gcu|ix)" >&2
+  echo "Usage: $0 <vendor>  (cuda|musa|npu|gcu|ix|hcu)" >&2
   exit 1
 fi
 

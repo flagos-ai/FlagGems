@@ -124,12 +124,17 @@ if(FLAGGEMS_USE_EXTERNAL_TRITON_JIT)
 else()
   set(TRITON_JIT_INSTALL ON) # install triton jit
   set(BACKEND ${FLAGGEMS_BACKEND} CACHE STRING "Backend for TritonJIT" FORCE)
-  FetchContent_Declare(TritonJIT
-    URL https://resource.flagos.net/repository/flagos-filestore/libtriton_jit/libtriton_jit-0.2.0-rc0.1.tar.gz
-    # GIT_REPOSITORY https://github.com/flagos-ai/libtriton_jit
-    # GIT_TAG master
-    # SOURCE_DIR <your local source dir of libtriton_jit>
-  )
+  if(FLAGGEMS_BACKEND STREQUAL "HCU")
+    # The default rc0.1 archive rejects HCU during configuration.
+    FetchContent_Declare(TritonJIT
+      URL https://codeload.github.com/flagos-ai/libtriton_jit/tar.gz/d9bce336139e8ce9e4b7d6f4eb02ecb41b938fe8
+      URL_HASH SHA256=a9b9bac5996bfcdd7040b8f9606d4fe4a603e46c9fe505e5c142bd7db9b5cb5e
+    )
+  else()
+    FetchContent_Declare(TritonJIT
+      URL https://resource.flagos.net/repository/flagos-filestore/libtriton_jit/libtriton_jit-0.2.0-rc0.1.tar.gz
+    )
+  endif()
   FetchContent_MakeAvailable(TritonJIT)
 endif()
 

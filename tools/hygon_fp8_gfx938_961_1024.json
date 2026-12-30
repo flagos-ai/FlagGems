@@ -1,0 +1,15 @@
+{
+  "16,4608,5120": [
+    {
+      "BLOCK_K": 128,
+      "BLOCK_M": 192,
+      "BLOCK_N": 256,
+      "FAMILY": 12,
+      "GROUP_M": 1,
+      "SPLIT_K": 1,
+      "num_ctas": 1,
+      "num_stages": 1,
+      "num_warps": 12
+    }
+  ]
+}

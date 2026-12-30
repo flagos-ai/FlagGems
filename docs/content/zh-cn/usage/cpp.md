@@ -112,7 +112,7 @@ Triton JIT 运行时逻辑（参数特化、内核缓存和发射），
 
    其他可选参数：
 
-   - `-DFLAGGEMS_BACKEND=<CUDA|IX|MUSA|NPU>`：选择目标后端（默认 `CUDA`）；
+   - `-DFLAGGEMS_BACKEND=<CUDA|IX|MUSA|NPU|HCU>`：选择目标后端（默认 `CUDA`）；
    - `-DFLAGGEMS_BUILD_POINTWISE_DYNAMIC_CPP=ON`：编译 `add`/`div`/`fill`
      这几个 pointwise dynamic 算子；
    - `-DFLAGGEMS_BUILD_CTESTS=ON`：编译 `cpp/ctests/` 下的 GTest 用例
@@ -135,6 +135,12 @@ Triton JIT 运行时逻辑（参数特化、内核缓存和发射），
    | §3.2 ATen 直接替换（`aten_patch`）         | ❌           | ✅                       |
    | `flag_gems.enable()` 的 C++ 分支           | ❌           | ✅                       |
    | `GemsRMSNorm` 等 `nn.Module` 的 C++ 分支   | ❌           | ✅                       |
+
+   海光 gfx938 环境可用 `ENABLE_CPP=1 COMPILER=flagtree ./setup.sh hygon-dtk2604`
+   构建扩展，并在导入 FlagGems 前设置 `USE_C_EXTENSION=1`。
+   HCU 扩展为符合条件的 `mm_w8a8_fp8` 单核计划提供内部启动接口。
+   扩展未启用或不可用时，缓存计划通过 LibEntry 启动。
+   Graph 捕获和多核计划沿用原有分派流程。
 
    所以正常使用请：
 

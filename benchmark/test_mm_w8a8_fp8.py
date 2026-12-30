@@ -53,6 +53,15 @@ def mm_w8a8_fp8_input_fn(b, m, n, k, cur_dtype, device, b_column_major):
         weight = torch.randn([n, k], dtype=torch.float32, device=device).t()
     else:
         weight = torch.randn([k, n], dtype=torch.float32, device=device)
+    if flag_gems.vendor_name == "hygon":
+        # Match the installed Hygon deepgemm.fp8_gemm dense contract.
+        fp8_max = torch.finfo(cur_dtype).max
+        scale_a = a.abs().amax(dim=1).clamp_min(1e-12) / fp8_max
+        scale_b = weight.abs().amax(dim=0).clamp_min(1e-12) / fp8_max
+        yield (a / scale_a[:, None]).to(cur_dtype), (weight / scale_b[None, :]).to(
+            cur_dtype
+        ), scale_a, scale_b
+        return
     # Quantization and scale preparation stay outside the timed calls.
     scale_a = torch.full(
         (1,),
@@ -132,7 +141,20 @@ def test_mm_w8a8_fp8(monkeypatch):
         elif flag_gems.vendor_name == "nvidia":
             monkeypatch.setenv("USE_FLAGTUNE", "1")
 
+    vendor_outputs = {}
+
     def torch_fp8_mm(a, b, scale_a, scale_b):
+        if flag_gems.vendor_name == "hygon":
+            import deepgemm
+
+            key = (a.device, a.shape[0], b.shape[1])
+            if key not in vendor_outputs:
+                vendor_outputs[key] = torch.empty(
+                    (a.shape[0], b.shape[1]), device=a.device, dtype=torch.bfloat16
+                )
+            out = vendor_outputs[key]
+            deepgemm.fp8_gemm((a, scale_a), (b.T, scale_b), out)
+            return out
         return torch._scaled_mm(
             a,
             b,

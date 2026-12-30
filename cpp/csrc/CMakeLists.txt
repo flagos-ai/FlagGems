@@ -13,6 +13,9 @@
 # limitations under the License.
 
 pybind11_add_module(c_operators cstub.cpp)
+if(FLAGGEMS_BACKEND STREQUAL HCU)
+  target_link_libraries(c_operators PRIVATE TritonJIT::triton_jit)
+endif()
 target_link_libraries(c_operators PUBLIC Torch::Torch_Python PRIVATE operators)
 set_target_properties(c_operators PROPERTIES
   INSTALL_RPATH "${_rpath_portable_origin}/${CMAKE_INSTALL_LIBDIR}"
