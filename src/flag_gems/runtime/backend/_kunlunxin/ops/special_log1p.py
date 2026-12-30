@@ -16,10 +16,18 @@
 #
 # The generic codegen emits no XPU launch tuning and leaves the memory-bound
 # log1p kernel slow; this override moves the op onto the vendor
-# pointwise_dynamic with a tuned CodeGenConfig (unroll_num=16,
-# kunlunAutoGrid=False). isCloseVectorization=True is required: with
-# vectorization open the vectorized log miscompiles bf16 (~1.6% of elements
-# off by exactly +ln(2)).
+# pointwise_dynamic with tuned CodeGenConfigs (unroll_num=16,
+# kunlunAutoGrid=True). Two wrappers are kept:
+#   * closed vectorization (isCloseVectorization=True) for bf16 and the
+#     remaining dtypes: with vectorization open the typed-bf16 load + tl.log
+#     miscompiles (~1.6% of elements off by exactly +ln(2) on some tile
+#     geometries), and closing it is required for correctness.
+#   * open vectorization for fp16 (out stays fp16): the vectorized fp16 log
+#     matches the CPU reference on the shape/value-range matrix and cuts the
+#     16.7M-element kernel from ~196us to ~155us (P800).
+# kunlunAutoGrid=True picks 1 CTA for small tensors (<=131072 elements): the
+# 64x64 core case drops from ~7.3us (12 CTAs of tile 512) to ~5.5us, while
+# above the threshold it still launches the 12-CTA geometry.
 import logging
 import math
 
@@ -32,7 +40,7 @@ from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
-config_ = CodeGenConfig(
+config_closed_ = CodeGenConfig(
     512,
     (65536, 65536, 65536),
     32,
@@ -40,20 +48,47 @@ config_ = CodeGenConfig(
     prefer_1d_tile=True,
     buffer_size_limit=4096,
     isCloseVectorization=True,
-    kunlunAutoGrid=False,
+    kunlunAutoGrid=True,
+    unroll_num=16,
+)
+
+config_open_ = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=4096,
+    isCloseVectorization=False,
+    kunlunAutoGrid=True,
     unroll_num=16,
 )
 
 
-@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")], config=config_)
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")], config=config_closed_)
 @triton.jit
 def special_log1p_func(x):
-    return tl.log(1.0 + x.to(tl.float32)).to(x.dtype)
+    # No trailing .to(x.dtype): INT_TO_FLOAT promotes only the *output* tensor,
+    # while the loaded x keeps the input dtype. Casting back to x.dtype would
+    # truncate the fp32 result to int8/uint8 before the store widens it to the
+    # promoted float output (log1p(44) -> 3.0 instead of 3.8067). For float
+    # inputs the store performs the same final rounding as an explicit cast.
+    return tl.log(1.0 + x.to(tl.float32))
+
+
+# Distinct name/source keeps the generated code-cache keys separate from
+# special_log1p_func inside one process.
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")], config=config_open_)
+@triton.jit
+def special_log1p_func_fp16(x):
+    return tl.log(1.0 + x.to(tl.float32))
 
 
 def special_log1p(A):
     logger.debug("GEMS_KUNLUNXIN SPECIAL_LOG1P")
     if isinstance(A, torch.Tensor):
+        if A.dtype == torch.float16:
+            return special_log1p_func_fp16(A)
         return special_log1p_func(A)
     # aten::special_log1p has no scalar overload (a float raises TypeError), but the
     # flag_gems Python API does accept one, and the generic implementation returns a
@@ -69,4 +104,10 @@ def special_log1p(A):
 
 def special_log1p_out(A, out):
     logger.debug("GEMS_KUNLUNXIN SPECIAL_LOG1P_OUT")
+    if (
+        isinstance(A, torch.Tensor)
+        and A.dtype == torch.float16
+        and out.dtype == torch.float16
+    ):
+        return special_log1p_func_fp16(A, out0=out)
     return special_log1p_func(A, out0=out)

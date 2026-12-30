@@ -161,22 +161,44 @@ def test_upsample_nearest1d_backward_wide_window(dtype):
     utils.gems_assert_close(result, reference, dtype)
 
 
+# Outputs past input_w * scale clamp onto the last input index in the forward
+# pass. (4, 9) leaves one such output, which still fits in ceil(scale) + 1
+# contributors; the other cases need a longer loop for the last input index.
+# Batch 33 takes the kernel path that does not loop over the batch.
 @pytest.mark.upsample_nearest1d_backward
-@pytest.mark.skipif(not IS_KUNLUNXIN, reason="trailing-tail window is vendor specific")
+@pytest.mark.parametrize("batch", [2, 33])
+@pytest.mark.parametrize(
+    "input_w,output_w,scale",
+    [
+        (4, 9, 2.0),
+        (4, 12, 2.0),
+        (3, 40, 1.5),
+        (1, 9, 2.0),
+        (4, 7, 0.5),
+        (300, 700, 2.0),
+        (1025, 3, 1 / 1024),
+    ],
+)
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_upsample_nearest1d_backward_scale_gap(dtype):
-    grad_output = torch.randn((2, 3, 9), dtype=dtype, device=flag_gems.device)
-    ref_grad_output = utils.to_reference(grad_output)
-    output_size = (9,)
-    input_size = (2, 3, 4)
+def test_upsample_nearest1d_backward_scale_gap(
+    input_w, output_w, scale, batch, dtype, caplog
+):
+    grad_output = torch.randn(
+        (batch, 3, output_w), dtype=dtype, device=flag_gems.device
+    )
+    output_size = (output_w,)
+    input_size = (batch, 3, input_w)
 
+    # Native CUDA drops the trailing outputs, so only the CPU kernel is a valid
+    # reference here.
     reference = torch.ops.aten.upsample_nearest1d_backward.default(
-        ref_grad_output.cpu(), output_size, input_size, 2.0
+        grad_output.cpu(), output_size, input_size, scale
     )
-    result = flag_gems.upsample_nearest1d_backward(
-        grad_output, output_size, input_size, 2.0
-    )
+    op = flag_gems.upsample_nearest1d_backward
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        result = op(grad_output, output_size, input_size, scale)
 
+    assert f"{utils.gems_log_prefix(op)} UPSAMPLE_NEAREST1D_BACKWARD" in caplog.text
     utils.gems_assert_close(result, reference, dtype)
 
 

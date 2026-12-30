@@ -128,39 +128,15 @@ def group_idx_and_topk_triton(
     if_proceed = max_group_score != neg_inf
 
     value = group_scores_f32
-    target_num_min = BLOCK_GROUP - n_group + topk_group
-    count_equal_to_top_value = BLOCK_GROUP - n_group
-    pre_count_equal_to_top_value = 0
-    topk_group_value = neg_inf
+    group_selected = tl.zeros([BLOCK_GROUP], dtype=tl.int1)
 
     for _ in range(TOPK_GROUP):
-        need = count_equal_to_top_value < target_num_min
         max_val = tl.max(value, axis=0)
-
-        is_max = need & (value == max_val)
-        value = tl.where(is_max, neg_inf, value)
-
-        newly = tl.sum(is_max.to(tl.int32), axis=0)
-
-        pre_count_equal_to_top_value = tl.where(
-            need, count_equal_to_top_value, pre_count_equal_to_top_value
-        )
-        count_equal_to_top_value = tl.where(
-            need, count_equal_to_top_value + newly, count_equal_to_top_value
-        )
-        topk_group_value = tl.where(need, max_val, topk_group_value)
-
-    num_equalto_topkth_group = target_num_min - pre_count_equal_to_top_value
-
-    group_gt = group_scores_f32 > topk_group_value
-    group_eq = group_scores_f32 == topk_group_value
-
-    eq_i = group_eq.to(tl.int32)
-    prefix_eq = tl.cumsum(eq_i, axis=0) - eq_i
-
-    group_selected = (
-        group_gt | (group_eq & (prefix_eq < num_equalto_topkth_group))
-    ) & valid_group
+        is_max = (value == max_val) & valid_group
+        cand = tl.where(is_max, group_offsets, BLOCK_GROUP + 1)
+        chosen = tl.min(cand, axis=0)
+        group_selected = group_selected | ((group_offsets == chosen) & valid_group)
+        value = tl.where(group_offsets == chosen, neg_inf, value)
 
     expert_offsets = tl.arange(0, BLOCK_EXPERT)
     valid_expert = expert_offsets < num_experts
