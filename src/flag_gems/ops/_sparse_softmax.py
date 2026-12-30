@@ -105,107 +105,101 @@ def _sparse_contig_kernel(
     once per element and its result stored, so the final pass only divides.
     """
     pid = tl.program_id(0)
-    if pid >= nnz:
-        return
     gval = tl.load(gid_ptr + pid)
-    if pid > 0:
-        # Ascend's TritonToLinalg lowering rejects `ptr - 1` even when the
-        # branch guards pid > 0 ("expected offsets to be non-negative, but
-        # got -1"); clamp and keep the guard.
-        if tl.load(gid_ptr + tl.maximum(pid - 1, 0)) == gval:
-            return
+    # Ascend's TritonToLinalg lowering rejects `ptr - 1` even when guarded
+    # ("expected offsets to be non-negative, but got -1"); clamp the
+    # predecessor offset and combine the head test instead of early returns
+    # (an early return inside a conditional leaves an empty scf.if block).
+    prev_g = tl.load(gid_ptr + tl.maximum(pid - 1, 0))
+    next_g = tl.load(gid_ptr + tl.minimum(pid + 1, nnz - 1))
+    is_head = (pid == 0) | (prev_g != gval)
+    singleton = (pid + 1 >= nnz) | (next_g != gval)
 
-    off = tl.arange(0, B_D)
-    dmask = off < m
-    singleton = True
-    if pid + 1 < nnz:
-        singleton = tl.load(gid_ptr + pid + 1) != gval
-
-    if singleton:
-        # one member in the group: max == v, so exp(v-max) == 1 and the result is
-        # 1.0 for every finite value.  A non-finite value makes exp(inf-inf) and
-        # sum both NaN, so those entries must stay NaN.
-        base = pid * stride_r + off
-        v = tl.load(v_ptr + base, mask=dmask, other=0.0)
-        bad = (v * 0.0) != 0.0
-        one = (
-            tl.full([B_D], 1.0, dtype=tl.float64)
-            if ACC64
-            else tl.full([B_D], 1.0, dtype=tl.float32)
-        )
-        if ACC64:
+    if is_head:
+        off = tl.arange(0, B_D)
+        dmask = off < m
+        if singleton:
+            # one member in the group: max == v, so exp(v-max) == 1 and the
+            # result is 1.0 for every finite value.  A non-finite value makes
+            # exp(inf-inf) and sum both NaN, so those entries must stay NaN.
+            base = pid * stride_r + off
+            v = tl.load(v_ptr + base, mask=dmask, other=0.0)
+            bad = (v * 0.0) != 0.0
+            if ACC64:
+                one = tl.full([B_D], 1.0, dtype=tl.float64)
+            else:
+                one = tl.full([B_D], 1.0, dtype=tl.float32)
             tl.store(o_ptr + base, tl.where(bad, float("nan"), one), mask=dmask)
         else:
-            tl.store(o_ptr + base, tl.where(bad, float("nan"), one), mask=dmask)
-        return
+            if ACC64:
+                mx = tl.full([B_D], NEGINF, dtype=tl.float64)
+            else:
+                mx = tl.full([B_D], NEGINF, dtype=tl.float32)
 
-    if ACC64:
-        mx = tl.full([B_D], NEGINF, dtype=tl.float64)
-    else:
-        mx = tl.full([B_D], NEGINF, dtype=tl.float32)
+            # Locate the end of the run once (gid only, 8 bytes per entry) so
+            # the value passes below need neither the key array nor a
+            # per-iteration block reduction.
+            run_len = 0
+            r = pid
+            more = True
+            while more:
+                rr = r + tl.arange(0, B_R)
+                gg = tl.load(gid_ptr + rr, mask=rr < nnz, other=-1)
+                c = tl.sum(tl.where((rr < nnz) & (gg == gval), 1, 0), axis=0)
+                run_len = run_len + c
+                more = c == B_R
+                r = r + B_R
+            run_end = pid + run_len
 
-    # Locate the end of the run once (gid only, 8 bytes per entry) so the value
-    # passes below need neither the key array nor a per-iteration block
-    # reduction.
-    run_len = 0
-    r = pid
-    more = True
-    while more:
-        rr = r + tl.arange(0, B_R)
-        gg = tl.load(gid_ptr + rr, mask=rr < nnz, other=-1)
-        c = tl.sum(tl.where((rr < nnz) & (gg == gval), 1, 0), axis=0)
-        run_len = run_len + c
-        more = c == B_R
-        r = r + B_R
-    run_end = pid + run_len
+            r = pid
+            while r < run_end:
+                rr = r + tl.arange(0, B_R)
+                base = rr[:, None] * stride_r + off[None, :]
+                mk = (rr < run_end)[:, None] & dmask[None, :]
+                raw = tl.load(v_ptr + base, mask=mk, other=0)
+                vf = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+                # an integer load cannot default to -inf, so dead lanes are
+                # neutralised after the conversion
+                mx = tl.maximum(mx, tl.max(tl.where(mk, vf, NEGINF), axis=0))
+                r = r + B_R
 
-    r = pid
-    while r < run_end:
-        rr = r + tl.arange(0, B_R)
-        base = rr[:, None] * stride_r + off[None, :]
-        mk = (rr < run_end)[:, None] & dmask[None, :]
-        raw = tl.load(v_ptr + base, mask=mk, other=0)
-        vf = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-        # an integer load cannot default to -inf, so dead lanes are neutralised
-        # after the conversion
-        mx = tl.maximum(mx, tl.max(tl.where(mk, vf, NEGINF), axis=0))
-        r = r + B_R
+            if ACC64:
+                sm = tl.zeros([B_D], dtype=tl.float64)
+            else:
+                sm = tl.zeros([B_D], dtype=tl.float32)
+            r = pid
+            while r < run_end:
+                rr = r + tl.arange(0, B_R)
+                base = rr[:, None] * stride_r + off[None, :]
+                mk = (rr < run_end)[:, None] & dmask[None, :]
+                raw = tl.load(v_ptr + base, mask=mk, other=0)
+                vf = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+                if ACC64:
+                    # fp64 exp is a long libdevice sequence on a 64:1 fp32:fp64
+                    # device; the fp32 rounding (~1e-7 relative) is far inside
+                    # the fp64 tolerance the pytest uses, and the argument is
+                    # still guarded so dead lanes keep exp(-inf) == 0
+                    e = tl.exp2(
+                        tl.where(mk, (vf - mx[None, :]).to(tl.float32) * LOG2E, NEGINF)
+                    )
+                    e = tl.where(mk, e, 0.0).to(tl.float64)
+                else:
+                    e = tl.exp2(tl.where(mk, (vf - mx[None, :]) * LOG2E, NEGINF))
+                    e = tl.where(mk, e, 0.0)
+                tl.store(o_ptr + base, e, mask=mk)
+                sm += tl.sum(e, axis=0)
+                r = r + B_R
 
-    if ACC64:
-        sm = tl.zeros([B_D], dtype=tl.float64)
-    else:
-        sm = tl.zeros([B_D], dtype=tl.float32)
-    r = pid
-    while r < run_end:
-        rr = r + tl.arange(0, B_R)
-        base = rr[:, None] * stride_r + off[None, :]
-        mk = (rr < run_end)[:, None] & dmask[None, :]
-        raw = tl.load(v_ptr + base, mask=mk, other=0)
-        vf = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-        if ACC64:
-            # fp64 exp is a long libdevice sequence on a 64:1 fp32:fp64 device;
-            # the fp32 rounding (~1e-7 relative) is far inside the fp64
-            # tolerance the pytest uses, and the argument is still guarded so
-            # dead lanes keep exp(-inf) == 0
-            e = tl.exp2(tl.where(mk, (vf - mx[None, :]).to(tl.float32) * LOG2E, NEGINF))
-            e = tl.where(mk, e, 0.0).to(tl.float64)
-        else:
-            e = tl.exp2(tl.where(mk, (vf - mx[None, :]) * LOG2E, NEGINF))
-            e = tl.where(mk, e, 0.0)
-        tl.store(o_ptr + base, e, mask=mk)
-        sm += tl.sum(e, axis=0)
-        r = r + B_R
-
-    # one reciprocal per lane instead of one division per element
-    inv = 1.0 / sm
-    r = pid
-    while r < run_end:
-        rr = r + tl.arange(0, B_R)
-        base = rr[:, None] * stride_r + off[None, :]
-        mk = (rr < run_end)[:, None] & dmask[None, :]
-        e = tl.load(o_ptr + base, mask=mk, other=0.0)
-        tl.store(o_ptr + base, e * inv[None, :], mask=mk)
-        r = r + B_R
+            # one reciprocal per lane instead of one division per element
+            inv = 1.0 / sm
+            r = pid
+            while r < run_end:
+                rr = r + tl.arange(0, B_R)
+                base = rr[:, None] * stride_r + off[None, :]
+                mk = (rr < run_end)[:, None] & dmask[None, :]
+                e = tl.load(o_ptr + base, mask=mk, other=0.0)
+                tl.store(o_ptr + base, e * inv[None, :], mask=mk)
+                r = r + B_R
 
 
 @triton.jit
