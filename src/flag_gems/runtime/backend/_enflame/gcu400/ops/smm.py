@@ -63,6 +63,7 @@ Enflame (gcu400) adaptations:
 """
 
 import logging
+import weakref
 from collections import OrderedDict
 
 import torch
@@ -114,10 +115,12 @@ def _attach_coo_origin(tensor, origin):
         return tensor
     try:
         setattr(tensor, _ORIGIN_TAG, origin)
-        native_to_dense = tensor.to_dense
+        native_to_dense = type(tensor).to_dense
+        # Weak reference keeps the per-instance shim out of a tensor -> closure -> tensor cycle.
+        tensor_ref = weakref.ref(tensor)
 
         def _origin_to_dense(*args, **kwargs):
-            return native_to_dense(*args, **kwargs).to(origin)
+            return native_to_dense(tensor_ref(), *args, **kwargs).to(origin)
 
         tensor.to_dense = _origin_to_dense
     except (AttributeError, TypeError):
@@ -126,7 +129,7 @@ def _attach_coo_origin(tensor, origin):
 
 
 def _install_gcu_coo_origin_shims():
-    if getattr(torch.Tensor.to_sparse, _SHIM_MARKER, False):
+    if getattr(torch, _SHIM_MARKER, False):
         return
     device_type = runtime_device.name
 
@@ -175,6 +178,7 @@ def _install_gcu_coo_origin_shims():
     sparse_coo_tensor.__doc__ = factory.__doc__
     setattr(sparse_coo_tensor, _SHIM_MARKER, True)
     torch.sparse_coo_tensor = sparse_coo_tensor
+    setattr(torch, _SHIM_MARKER, True)
 
 
 _install_gcu_coo_origin_shims()

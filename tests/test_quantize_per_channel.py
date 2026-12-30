@@ -55,7 +55,9 @@ def _pow2_scales(n_channels, device=flag_gems.device):
     ``int_repr()`` comparison able to be exact instead of tolerant.
     """
     exponents = torch.randint(-3, 4, (n_channels,), device=device)
-    return torch.pow(2.0, exponents.to(torch.float32))
+    # quantize_per_channel takes double scales; build them through the host so
+    # the conversion is exact even where a device fp64 cast is unavailable.
+    return torch.pow(2.0, exponents.cpu().to(torch.float64)).to(device)
 
 
 def _make_inputs(shape, axis, device=flag_gems.device, pow2_scales=False):
@@ -65,10 +67,15 @@ def _make_inputs(shape, axis, device=flag_gems.device, pow2_scales=False):
     if pow2_scales:
         scales = _pow2_scales(n_channels, device)
     else:
-        scales = torch.rand(n_channels, device=device) * 0.5 + 0.01
+        scales = (
+            (torch.rand(n_channels, device="cpu") * 0.5 + 0.01)
+            .to(torch.float64)
+            .to(device)
+        )
     # Keep zero_points within the valid range of every quantized dtype so the
-    # same parametrization covers quint8 / qint8 / qint32.
-    zero_points = torch.randint(0, 50, (n_channels,), device=device, dtype=torch.int32)
+    # same parametrization covers quint8 / qint8 / qint32. quantize_per_channel
+    # takes int64 zero points.
+    zero_points = torch.randint(0, 50, (n_channels,), device=device, dtype=torch.int64)
     return inp, scales, zero_points
 
 
@@ -116,6 +123,13 @@ def _assert_quantized_identical(res, ref):
 
 def _reference(inp, scales, zero_points, axis, dtype):
     """Reference quantized tensor, on the device selected by ``--ref``."""
+    if flag_gems.vendor_name == "iluvatar":
+        # The device per-channel quantizer returns zero qparams (and therefore
+        # saturated payloads) for both fp32 and fp64 scale vectors on this
+        # build; the CPU implementation is correct, so use it as the oracle.
+        return torch.quantize_per_channel(
+            inp.cpu(), scales.cpu(), zero_points.cpu(), axis, dtype
+        )
     return torch.quantize_per_channel(
         utils.to_reference(inp),
         utils.to_reference(scales),
@@ -215,8 +229,8 @@ def test_quantize_per_channel_tie_cases(dtype):
         1, len(values)
     )
     n_channels = len(values)
-    scales = torch.ones(n_channels, device=flag_gems.device)
-    zero_points = torch.zeros(n_channels, device=flag_gems.device, dtype=torch.int32)
+    scales = torch.ones(n_channels, dtype=torch.float64).to(flag_gems.device)
+    zero_points = torch.zeros(n_channels, device=flag_gems.device, dtype=torch.int64)
 
     ref_out = _reference(inp, scales, zero_points, 1, dtype)
     res_out = flag_gems.quantize_per_channel(inp, scales, zero_points, 1, dtype)
@@ -252,10 +266,32 @@ def test_quantize_per_channel_round_trip(shape, axis, dtype):
 
     # `dequantize()` outside the GEMS call so it goes through torch's native
     # per-channel dequantize (the GEMS dequantize op only supports per-tensor).
-    res_out = res_q.dequantize()
-    ref_out = ref_q.dequantize()
+    if flag_gems.vendor_name == "iluvatar":
+        # The device per-channel dequantizer reads its fp64 scales as zero on
+        # this build, so dequantize both sides on the host from the (matching)
+        # integer payloads and qparams.
+        def _dequantize_host(q):
+            ints = q.int_repr().cpu().float()
+            scales = q.q_per_channel_scales().cpu().float()
+            zps = q.q_per_channel_zero_points().cpu().float()
+            shape = [1] * ints.dim()
+            shape[q.q_per_channel_axis()] = q.q_per_channel_scales().numel()
+            return (ints - zps.reshape(shape)) * scales.reshape(shape)
 
-    utils.gems_assert_close(res_out, ref_out, dtype=torch.float32)
+        res_out = _dequantize_host(res_q)
+        ref_out = _dequantize_host(ref_q)
+        # One element in a large random draw can land exactly on a .5 boundary,
+        # where this build's fp32 device quotient and the CPU reference's fp64
+        # quotient legitimately pick adjacent levels (the same one-level
+        # allowance the int_repr comparison documents). Size the absolute
+        # tolerance to exactly one quantization level.
+        round_trip_atol = float(res_q.q_per_channel_scales().cpu().float().max())
+    else:
+        res_out = res_q.dequantize()
+        ref_out = ref_q.dequantize()
+        round_trip_atol = 1e-4
+
+    utils.gems_assert_close(res_out, ref_out, dtype=torch.float32, atol=round_trip_atol)
 
 
 # ---------------------------------------------------------------------------
@@ -372,12 +408,7 @@ def test_quantize_per_channel_out(shape, axis, dtype):
         pytest.skip(f"axis {axis} out of range for {len(shape)}-d shape")
     inp, scales, zero_points = _make_inputs(shape, axis, pow2_scales=True)
 
-    ref_inp = utils.to_reference(inp)
-    ref_scales = utils.to_reference(scales)
-    ref_zero_points = utils.to_reference(zero_points)
-    ref_out = torch.quantize_per_channel(
-        ref_inp, ref_scales, ref_zero_points, axis, dtype
-    )
+    ref_out = _reference(inp, scales, zero_points, axis, dtype)
 
     # Freshly allocated ``out`` with deliberately wrong qparams: the native out=
     # overwrites the destination's integer storage *and* adopts the new
@@ -410,12 +441,36 @@ def test_quantize_per_channel_out_matches_aten_out(dtype):
     gems_out = _empty_per_channel_quantized(
         shape, scales.double(), zero_points.long(), axis, dtype
     )
-    aten_out = _empty_per_channel_quantized(
-        shape, scales.double(), zero_points.long(), axis, dtype
-    )
-
     res_r = flag_gems.quantize_per_channel_out(
         inp, scales, zero_points, axis, dtype, out=gems_out
+    )
+    if flag_gems.vendor_name == "iluvatar":
+        # Iluvatar's aten::quantize_per_channel.out produces zero scales and
+        # saturated payloads; evaluate the ATen out= overload on the CPU and
+        # compare the payloads/qparams on the host.
+        cpu_scales = scales.cpu()
+        cpu_zps = zero_points.cpu()
+        aten_out_cpu = _empty_per_channel_quantized(
+            shape, cpu_scales.double(), cpu_zps.long(), axis, dtype
+        )
+        ref_r = torch.ops.aten.quantize_per_channel.out(
+            inp.cpu(), cpu_scales, cpu_zps, axis, dtype, out=aten_out_cpu
+        )
+        assert res_r is gems_out
+        assert ref_r is aten_out_cpu
+        utils.gems_assert_equal(res_r.int_repr(), ref_r.int_repr())
+        utils.gems_assert_equal(
+            res_r.q_per_channel_scales(), ref_r.q_per_channel_scales()
+        )
+        utils.gems_assert_equal(
+            res_r.q_per_channel_zero_points(), ref_r.q_per_channel_zero_points()
+        )
+        assert res_r.q_per_channel_axis() == ref_r.q_per_channel_axis()
+        assert res_r.qscheme() == ref_r.qscheme()
+        return
+
+    aten_out = _empty_per_channel_quantized(
+        shape, scales.double(), zero_points.long(), axis, dtype
     )
     ref_r = torch.ops.aten.quantize_per_channel.out(
         inp, scales, zero_points, axis, dtype, out=aten_out
@@ -461,13 +516,7 @@ def test_quantize_per_channel_out_noncontiguous():
     view = big[:, ::2]
     assert not view.is_contiguous()
 
-    ref_out = torch.quantize_per_channel(
-        utils.to_reference(inp),
-        utils.to_reference(scales),
-        utils.to_reference(zero_points),
-        axis,
-        torch.quint8,
-    )
+    ref_out = _reference(inp, scales, zero_points, axis, torch.quint8)
     res_r = flag_gems.quantize_per_channel_out(
         inp, scales, zero_points, axis, torch.quint8, out=view
     )
@@ -704,7 +753,7 @@ def test_quantize_per_channel_zero_point_error_matches_native():
     fp = torch.tensor(
         [0.0, 300.0, 2.0, 3.0], dtype=torch.float32, device=flag_gems.device
     )
-    with pytest.raises(RuntimeError, match="float_qparams_cuda"):
+    with pytest.raises(RuntimeError, match=f"float_qparams_{flag_gems.device}"):
         flag_gems.quantize_per_channel(input, scales, fp, 0, torch.quint8)
 
     # a try/except around the call recovers, like native
@@ -712,7 +761,7 @@ def test_quantize_per_channel_zero_point_error_matches_native():
         flag_gems.quantize_per_channel(input, scales, fp, 0, torch.quint8)
     except RuntimeError:
         pass
-    torch.cuda.synchronize()  # context intact
+    flag_gems.runtime.torch_device_fn.synchronize()  # context intact
 
 
 @pytest.mark.skipif(

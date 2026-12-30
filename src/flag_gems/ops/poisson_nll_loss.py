@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 # The reduced path's block size is tuned for the XPU target; other targets keep
 # the previous 4096-wide blocks.
 _IS_KUNLUNXIN = runtime.device.vendor_name == "kunlunxin"
+# MUSA's Triton backend miscompiles the single-program reduction for blocks
+# wider than 4096 (wrong sum / NaN); route larger reductions to the multi-block
+# partial path.
+_IS_MTHREADS = runtime.device.vendor_name == "mthreads"
 
 
 @triton.jit
@@ -426,7 +430,7 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
                 IS_FP64=is_fp64,
                 BLOCK_SIZE=1024,
             )
-        elif n_elements <= 65536:
+        elif n_elements <= (4096 if _IS_MTHREADS else 65536):
             block_size = triton.next_power_of_2(n_elements)
             _poisson_nll_loss_reduce_kernel[(1,)](
                 input,

@@ -493,7 +493,7 @@ def test__conj_physical_out_resizes(dtype):
 )
 def test__conj_physical_out_rejects_wrong_dtype():
     """Mismatched ``out`` dtype raises with ATen's exact message."""
-    inp = torch.randn((3, 4), dtype=torch.complex64, device=flag_gems.device)
+    inp = utils.randn((3, 4), dtype=torch.complex64, device=flag_gems.device)
     bad_out = torch.empty((3, 4), dtype=torch.complex128, device=flag_gems.device)
 
     try:

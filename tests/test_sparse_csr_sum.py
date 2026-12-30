@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .accuracy_utils import _SKIP_FP64
 
 
 def _make_csr(shape, dtype, density=0.5, seed=0, device=None):
@@ -144,7 +145,10 @@ def test_sparse_csr_sum_empty_input(dim):
 
 @pytest.mark.sparse_csr_sum
 @pytest.mark.parametrize("dim", [[0], [1], [0, 1]])
-@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.float16])
+@pytest.mark.parametrize(
+    "dtype",
+    [pytest.param(torch.float64, marks=_SKIP_FP64), torch.float32, torch.float16],
+)
 def test_sparse_csr_sum_dtype(dim, dtype):
     """An explicit dtype casts both the payload and the accumulator."""
     sp = _make_csr((32, 32), torch.float32, device=flag_gems.device)

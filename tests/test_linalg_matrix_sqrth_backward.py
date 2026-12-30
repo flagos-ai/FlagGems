@@ -20,7 +20,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
-from .conftest import QUICK_MODE
+from .conftest import QUICK_MODE, TO_CPU
 
 _HAS_ATEN_SQRTH = hasattr(torch.ops.aten, "linalg_matrix_sqrth")
 
@@ -133,6 +133,11 @@ def _compare_gradients(inp, out_grad, reduce_dim):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", SHAPES)
 def test_linalg_matrix_sqrth_backward(dtype, shape):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU and dtype.is_complex:
+        pytest.skip(
+            "enflame GCU aten mm has no complex kernel; the eigh-based "
+            "reference aborts on device, so only the CPU reference is executable"
+        )
     inp = _make_hpd(shape, dtype, flag_gems.device)
     out_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
@@ -142,6 +147,11 @@ def test_linalg_matrix_sqrth_backward(dtype, shape):
 @pytest.mark.linalg_matrix_sqrth_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_linalg_matrix_sqrth_backward_noncontiguous_lower_triangle(dtype):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU and dtype.is_complex:
+        pytest.skip(
+            "enflame GCU aten mm has no complex kernel; the eigh-based "
+            "reference aborts on device, so only the CPU reference is executable"
+        )
     # The lower triangle carries the Hermitian positive-definite matrix, while
     # the upper triangle is unrelated noise because, like ATen, the op reads
     # only the lower triangle.  Materializing it through a strided slice keeps
@@ -161,6 +171,11 @@ def test_linalg_matrix_sqrth_backward_noncontiguous_lower_triangle(dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", [(4, 4), (2, 8, 8)])
 def test_linalg_matrix_sqrth_backward_strided_grad_output(dtype, shape):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU and dtype.is_complex:
+        pytest.skip(
+            "enflame GCU aten mm has no complex kernel; the eigh-based "
+            "reference aborts on device, so only the CPU reference is executable"
+        )
     inp = _make_hpd(shape, dtype, flag_gems.device)
     storage = torch.randn((*shape, 3), dtype=dtype, device=flag_gems.device)
     out_grad = storage[..., 1]
@@ -172,6 +187,11 @@ def test_linalg_matrix_sqrth_backward_strided_grad_output(dtype, shape):
 @pytest.mark.linalg_matrix_sqrth_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_linalg_matrix_sqrth_backward_large_batch(dtype):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU and dtype.is_complex:
+        pytest.skip(
+            "enflame GCU aten mm has no complex kernel; the eigh-based "
+            "reference aborts on device, so only the CPU reference is executable"
+        )
     inp = _make_hpd((4, 32, 32), dtype, flag_gems.device)
     out_grad = torch.randn((4, 32, 32), dtype=dtype, device=flag_gems.device)
 
@@ -181,6 +201,11 @@ def test_linalg_matrix_sqrth_backward_large_batch(dtype):
 @pytest.mark.linalg_matrix_sqrth_backward
 @pytest.mark.parametrize("dtype", [dtype for dtype in DTYPES if dtype.is_complex])
 def test_linalg_matrix_sqrth_backward_large_complex(dtype):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU and dtype.is_complex:
+        pytest.skip(
+            "enflame GCU aten mm has no complex kernel; the eigh-based "
+            "reference aborts on device, so only the CPU reference is executable"
+        )
     # A 128-order complex matrix has a 256-order real embedding, exceeding
     # the full-tile gather's shared-memory budget in both precisions.
     shape = (128, 128)
