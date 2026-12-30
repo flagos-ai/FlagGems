@@ -32,6 +32,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vendor_utils import vendor_value
+
 logger = logging.getLogger(__name__)
 
 
@@ -539,16 +541,30 @@ def _layout_mid(v, d):
     return P, Q, sP, sN, sQ, (ok_p and ok_q)
 
 
+# Ascend's unified buffer is 192 KiB: the (BLOCK_S, BLOCK_Q) fp32 tile plus
+# its temporaries overflows for the generic (1024, 256) shape (BiShengIR:
+# "ub overflow, requires 21004288..25165824 bits"), so the per-program tile
+# budget is capped there.  The wide-Q branch also shrinks its Q tile.
+_FIRST_TILE_BUDGET = vendor_value(262144, ascend=4096)
+_FIRST_WIDE_BUDGET = vendor_value(65536, ascend=4096)
+_FIRST_WIDE_BLOCKQ = vendor_value(512, ascend=256)
+# The split last-axis path keeps [BLOCK_M, BLOCK_K] fp32 tiles live; on ascend
+# 512x256 needs ~5.2 Mbit of the 1.57 Mbit buffer (BiShengIR: "ub overflow,
+# requires 5251072 bits"), so every dimension is capped at 64 there.
+_SPLIT_LAST_KCAP = vendor_value(256, ascend=64)
+_SPLIT_LAST_MCAP = vendor_value(512, ascend=64)
+
+
 def _first_cfg(S, Q):
     # Per-program launch cost dominates this op on Enflame: (4096, 256) fp16
     # costs 0.49 ms with 512 programs of 8 rows but 0.033 ms with 4 programs of
     # 1024 rows, so aim for ~256K elements per program.
     if Q <= 1024:
         bq = _p2(Q)
-        bs = max(1, min(262144 // bq, _p2(S), 1024))
+        bs = max(1, min(_FIRST_TILE_BUDGET // bq, _p2(S), 1024))
         return bs, bq, True
-    bq = 512
-    bs = max(1, min(65536 // bq, _p2(S), 128))
+    bq = _FIRST_WIDE_BLOCKQ
+    bs = max(1, min(_FIRST_WIDE_BUDGET // bq, _p2(S), 128))
     return bs, bq, False
 
 
@@ -635,9 +651,11 @@ def _forward(v, g, dim, need_norm):
             # kernel works on fully contiguous [BLOCK_M, K] tiles; the tuning
             # column strips only reach a few percent of the memory rate.
             bk, bm, chunk, nchunk = _last_split_cfg(M, K)
-            bks = min(_p2(K), 256)
-            bms = min(_p2(M), 512)
-            bkf = min(_p2(K), 256)
+            bks = min(_p2(K), _SPLIT_LAST_KCAP)
+            bms = min(_p2(M), _SPLIT_LAST_MCAP)
+            bkf = min(_p2(K), _SPLIT_LAST_KCAP)
+            bk = min(bk, _SPLIT_LAST_KCAP)
+            bm = min(bm, _SPLIT_LAST_MCAP)
             part = torch.empty(nchunk * K, dtype=torch.float32, device=v.device)
             dsc = torch.empty(K, dtype=torch.float32, device=v.device)
             _wn_fwd_last_part_kernel[(nchunk, triton.cdiv(K, bk))](

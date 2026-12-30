@@ -37,6 +37,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vendor_utils import vendor_value
+
 logger = logging.getLogger(__name__)
 
 _FP8_DTYPES = (
@@ -49,6 +51,13 @@ _FP8_DTYPES = (
 _BLOCK_M = 64
 _BLOCK_N = 64
 _BLOCK_R = 128
+# The complex forward/backward kernels hold four fp32 output tiles plus the
+# operand broadcasts live: on ascend the 64x64 / 64x128 tiles overflow the
+# 192 KiB unified buffer (BiShengIR: "ub overflow, requires 3211264 /
+# 4284416 bits"); 32x32 fits there.  The real paths keep the full-size tiles.
+_BLOCK_C64_M = vendor_value(64, ascend=32)
+_BLOCK_C64_N = vendor_value(64, ascend=32)
+_BLOCK_BWD_C64 = vendor_value(128, ascend=32)
 
 
 @triton.jit
@@ -300,7 +309,9 @@ def _launch(a, b, out):
     M = a.shape[0]
     N = b.shape[0]
     if out.is_complex():
-        grid = (triton.cdiv(M, _BLOCK_M), triton.cdiv(N, _BLOCK_N))
+        cm = _BLOCK_C64_M
+        cn = _BLOCK_C64_N
+        grid = (triton.cdiv(M, cm), triton.cdiv(N, cn))
         av = torch.view_as_real(a)
         bv = torch.view_as_real(b)
         ov = torch.view_as_real(out)
@@ -314,12 +325,21 @@ def _launch(a, b, out):
             bv.stride(0),
             ov.stride(0),
             ov.stride(1),
-            BLOCK_M=_BLOCK_M,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_M=cm,
+            BLOCK_N=cn,
         )
     else:
         bm, bn, nw = _forward_config(a.element_size(), M, N)
         no_mask = (M % bm == 0) and (N % bn == 0)
+        if (
+            vendor_value(False, ascend=True)
+            and a.dtype == torch.bfloat16
+            and not no_mask
+        ):
+            # The masked bf16 path keeps the fp32-upcast mask temporaries
+            # live: on ascend 64x64 needs 2048 kbit against the 1572 kbit
+            # limit; the 32-wide tile fits.
+            bn = _BLOCK_C64_N
         swizzle = M * N >= (1 << 22)
         if swizzle:
             grid = (triton.cdiv(N, bn), triton.cdiv(M, bm))
@@ -349,12 +369,14 @@ def _backward(a, b, grad_out, da, db):
     N = b.shape[0]
     high = a.dtype == torch.float64
     if a.is_complex():
+        bm = _BLOCK_C64_M
+        br = _BLOCK_BWD_C64
         gv = torch.view_as_real(grad_out)
         av = torch.view_as_real(a)
         bv = torch.view_as_real(b)
         dav = torch.view_as_real(da)
         dbv = torch.view_as_real(db)
-        _ger_bwd_a_c64[(triton.cdiv(M, _BLOCK_M),)](
+        _ger_bwd_a_c64[(triton.cdiv(M, bm),)](
             gv,
             bv,
             dav,
@@ -363,10 +385,10 @@ def _backward(a, b, grad_out, da, db):
             gv.stride(0),
             gv.stride(1),
             bv.stride(0),
-            BLOCK_M=_BLOCK_M,
-            BLOCK_R=_BLOCK_R,
+            BLOCK_M=bm,
+            BLOCK_R=br,
         )
-        _ger_bwd_b_c64[(triton.cdiv(N, _BLOCK_M),)](
+        _ger_bwd_b_c64[(triton.cdiv(N, bm),)](
             gv,
             av,
             dbv,
@@ -375,8 +397,8 @@ def _backward(a, b, grad_out, da, db):
             gv.stride(0),
             gv.stride(1),
             av.stride(0),
-            BLOCK_N=_BLOCK_M,
-            BLOCK_R=_BLOCK_R,
+            BLOCK_N=bm,
+            BLOCK_R=br,
         )
     else:
         _ger_bwd_a[(triton.cdiv(M, _BLOCK_M),)](

@@ -27,12 +27,19 @@ from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.ops.zeros_like import zeros_like
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
 # The reduced path's block size is tuned for the XPU target; other targets keep
 # the previous 4096-wide blocks.
 _IS_KUNLUNXIN = runtime.device.vendor_name == "kunlunxin"
+# A single-program reduction holds the whole loss vector plus its temporaries
+# in the unified buffer: 16K lanes need ~4x the 192 KiB limit on Ascend
+# (BiShengIR: "ub overflow, requires 6291456 bits").  Keep the one-program
+# path only for short inputs there; larger ones use the 4096-wide partial
+# reduction.
+_SINGLE_REDUCE_MAX = vendor_value(65536, ascend=4096)
 # MUSA's Triton backend miscompiles the single-program reduction for blocks
 # wider than 4096 (wrong sum / NaN); route larger reductions to the multi-block
 # partial path.
@@ -430,7 +437,7 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
                 IS_FP64=is_fp64,
                 BLOCK_SIZE=1024,
             )
-        elif n_elements <= (4096 if _IS_MTHREADS else 65536):
+        elif n_elements <= (4096 if _IS_MTHREADS else _SINGLE_REDUCE_MAX):
             block_size = triton.next_power_of_2(n_elements)
             _poisson_nll_loss_reduce_kernel[(1,)](
                 input,

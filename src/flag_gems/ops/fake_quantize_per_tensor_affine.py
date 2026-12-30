@@ -45,11 +45,15 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
 _MAGIC_C = tl.constexpr(8388608.0)  # 2**23
-_BLOCK_MAX = 131072  # grid.x stays far below 65535 for any real tensor
+# grid.x stays far below 65535 for any real tensor.  On ascend a 131072-lane
+# fp32 tile needs ~2.5 MiB of unified buffer (BiShengIR: "ub overflow,
+# requires 20971520 bits while 1572864 bits available"); 8192 lanes fit.
+_BLOCK_MAX = vendor_value(131072, ascend=8192)
 
 
 # Only XPU needs the extern-free rounding below; every other backend keeps its

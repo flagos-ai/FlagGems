@@ -37,7 +37,19 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice as _ld
 
-from flag_gems.ops.sort import sort
+
+def _vendor_sort(*args, **kwargs):
+    """Resolve ``sort`` through the vendor-aware ``flag_gems`` namespace.
+
+    ``flag_gems.ops.sort`` is the generic CUDA-oriented radix sorter; on
+    backends that override ``sort`` (e.g. Ascend), the override is bound onto
+    ``flag_gems.sort`` at package import.  Calling the generic module directly
+    bypasses that override and fails to compile there.
+    """
+    import flag_gems
+
+    return flag_gems.sort(*args, **kwargs)
+
 
 logger = logging.getLogger(__name__)
 
@@ -613,7 +625,11 @@ def _seg_scan_kernel(
         p = start + tl.arange(0, BLOCK)
         m = p < n
         key = tl.load(sorted_keys + p, mask=m, other=-1)
-        prev = tl.load(sorted_keys + p - 1, mask=m & (p > 0), other=-1)
+        # Ascend's TritonToLinalg lowering rejects the negative base offset
+        # `p - 1` even when masked ("expected offsets to be non-negative, but
+        # got -1"); clamp the address and select with `p > 0` instead.
+        p_prev = tl.maximum(p - 1, 0)
+        prev = tl.load(sorted_keys + p_prev, mask=m & (p > 0), other=-1)
         first = (p == 0) | (key != prev)
         f32 = first.to(tl.int32)
         cs = tl.cumsum(f32, 0)
@@ -645,7 +661,7 @@ def _compact_slots(keys):
     n = int(keys.numel())
     if n == 0:
         return torch.empty(0, dtype=torch.int64, device=keys.device), 0
-    sorted_keys, perm = sort(keys.contiguous())
+    sorted_keys, perm = _vendor_sort(keys.contiguous())
     slots_sorted = torch.empty(n, dtype=torch.int64, device=keys.device)
     gstart = torch.empty(n + 1, dtype=torch.int64, device=keys.device)
     total = torch.empty(1, dtype=torch.int32, device=keys.device)
@@ -844,7 +860,7 @@ def _forward_core(self, dim, out_dtype):
             # order, replacing the dense histogram + scan + placement with an
             # O(nnz) boundary scan.
             keys = _pool_key(self, dim, indices)
-            sorted_keys, perm = sort(keys)
+            sorted_keys, perm = _vendor_sort(keys)
             _, gstart, ngroups = _seg_boundaries(sorted_keys)
             _group_lse[(ngroups, triton.cdiv(dnumel, _BLOCK_D))](
                 vals, result, gstart, perm, dnumel, f64, via32, BLOCK_D=_BLOCK_D
@@ -1514,7 +1530,7 @@ def sparse_log_softmax_backward(grad_output, output, dim, input_dtype=None):
         ginfo = None
         if dim < sparse_dim:
             keys = _pool_key(output, dim, indices)
-            sorted_keys, order = sort(keys)
+            sorted_keys, order = _vendor_sort(keys)
             _, starts, _ = _seg_boundaries(sorted_keys)
             ginfo = (starts, order)
         if grad_output.is_coalesced():

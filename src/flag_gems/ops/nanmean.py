@@ -10,8 +10,22 @@ from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, pointwise_dynamic
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
+_IS_ASCEND = vendor_value(False, ascend=True)
+# nanmean_kernel_1 stages the input load plus its fp32 sum and count mask per
+# lane; on ascend with multibuffering a 32K-lane tile needs ~5.2 Mbit of
+# unified buffer (BiShengIR: "ub overflow, requires 5242880 bits"), and the
+# two-array reduction needs ~80 bits/lane, so 4K lanes is the block_mid cap.
+_GLOBAL_BLOCK_MAX = vendor_value(65536, ascend=8192)
+_GLOBAL_BLOCK_MIN = 1024
+_BLOCK_MID_MAX = vendor_value(65536, ascend=4096)
+_DIM_K_LIMIT = vendor_value(8192, ascend=1024)
+# Two accumulators (fp32 + int32) are live per lane and the kernel is
+# auto-multi-buffered, so on ascend a 4096-lane tile needs ~2.6 Mbit of the
+# 1.57 Mbit unified buffer; 1024 lanes fit.
+_DIM_TILE_BUDGET = vendor_value(4096, ascend=1024)
 
 
 @libentry()
@@ -143,14 +157,36 @@ def _nanmean_global(inp, *, dtype=None):
         return out
 
     compute_dtype = _compute_dtype(dtype)
-    block_size = max(triton.next_power_of_2(math.ceil(math.sqrt(M))), 4096)
+    sqrt_block = triton.next_power_of_2(math.ceil(math.sqrt(M)))
+    block_size = max(min(sqrt_block, _GLOBAL_BLOCK_MAX), _GLOBAL_BLOCK_MIN)
     mid_size = triton.cdiv(M, block_size)
     mid_sum = torch.empty(mid_size, dtype=compute_dtype, device=inp.device)
     mid_cnt = torch.empty(mid_size, dtype=compute_dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
-        nanmean_kernel_1[(mid_size, 1, 1)](inp, mid_sum, mid_cnt, out, M, block_size)
-        block_mid = triton.next_power_of_2(mid_size)
+        if _IS_ASCEND and mid_size > 65535:
+            # Ascend maps grid dim 0 onto the hardware coreDim (max 65535),
+            # so slice the input and let each launch cover <= 65535 programs.
+            flat_inp = inp.reshape(-1)
+            pid0 = 0
+            while pid0 < mid_size:
+                npid = min(65535, mid_size - pid0)
+                start = pid0 * block_size
+                stop = min(M, start + npid * block_size)
+                nanmean_kernel_1[(npid, 1, 1)](
+                    flat_inp[start:stop],
+                    mid_sum[pid0 : pid0 + npid],
+                    mid_cnt[pid0 : pid0 + npid],
+                    out,
+                    stop - start,
+                    block_size,
+                )
+                pid0 += npid
+        else:
+            nanmean_kernel_1[(mid_size, 1, 1)](
+                inp, mid_sum, mid_cnt, out, M, block_size
+            )
+        block_mid = min(triton.next_power_of_2(mid_size), _BLOCK_MID_MAX)
         nanmean_kernel_2[(1,)](mid_sum, mid_cnt, out, mid_size, BLOCK_SIZE=block_mid)
 
     return out
@@ -169,14 +205,15 @@ def _dim_block_k(M, K):
     target_waves = 4 if M <= 4 else 2
     target_blocks = target_waves * num_sms
     ideal = max(1, triton.cdiv(M * K, target_blocks))
-    return min(8192, triton.next_power_of_2(K), triton.next_power_of_2(ideal))
+    return min(_DIM_K_LIMIT, triton.next_power_of_2(K), triton.next_power_of_2(ideal))
 
 
 @libentry()
 @triton.heuristics(
     values={
         "BLOCK_N": lambda args: max(
-            1, triton.next_power_of_2(min(args["N"], 4096 // args["BLOCK_K"]))
+            1,
+            triton.next_power_of_2(min(args["N"], _DIM_TILE_BUDGET // args["BLOCK_K"])),
         )
     }
 )

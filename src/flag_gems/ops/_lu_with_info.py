@@ -20,7 +20,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.linalg_lu_factor import _linalg_lu_factor_impl
+from flag_gems.ops.linalg_lu_factor import (
+    _linalg_lu_factor_impl as _generic_lu_factor_impl,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -102,7 +104,17 @@ def _lu_with_info_impl(input, pivot=True, check_errors=True):
     # ``linalg_lu_factor`` (panel-blocked partial-pivoting LU). It produces
     # the compact LU storage and int32 pivots; we then derive the ``info``
     # tensor with a dedicated Triton kernel that scans the U diagonal.
-    lu, pivots = _linalg_lu_factor_impl(input, pivot=pivot)
+    # Resolve through the vendor-aware ``flag_gems`` namespace: backends that
+    # override ``linalg_lu_factor`` (e.g. Ascend, whose blocked Lu path uses
+    # smaller UB tiles) must be honoured here too rather than calling the
+    # generic module directly.
+    import flag_gems
+
+    lu_fn = getattr(flag_gems, "linalg_lu_factor", None)
+    if getattr(lu_fn, "__module__", None) in (None, "flag_gems.ops.linalg_lu_factor"):
+        lu, pivots = _generic_lu_factor_impl(input, pivot=pivot)
+    else:
+        lu, pivots = lu_fn(input, pivot=pivot)
 
     batch = lu.numel() // (m * n)
     info = torch.zeros(batch_shape, device=lu.device, dtype=torch.int32)

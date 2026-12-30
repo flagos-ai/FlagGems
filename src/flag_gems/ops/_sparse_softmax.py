@@ -53,6 +53,7 @@ from flag_gems.ops._sparse_log_softmax import (
     _triton_cast,
     triton_coalesce,
 )
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,10 @@ def _sparse_contig_kernel(
         return
     gval = tl.load(gid_ptr + pid)
     if pid > 0:
-        if tl.load(gid_ptr + pid - 1) == gval:
+        # Ascend's TritonToLinalg lowering rejects `ptr - 1` even when the
+        # branch guards pid > 0 ("expected offsets to be non-negative, but
+        # got -1"); clamp and keep the guard.
+        if tl.load(gid_ptr + tl.maximum(pid - 1, 0)) == gval:
             return
 
     off = tl.arange(0, B_D)
@@ -604,9 +608,19 @@ def _runlen_kernel(gid_ptr, cnt_ptr, nnz, B_E: tl.constexpr):
     e = pid * B_E + tl.arange(0, B_E)
     msk = e < nnz
     g = tl.load(gid_ptr + e, mask=msk, other=0)
-    gp = tl.load(gid_ptr + e - 1, mask=msk & (e > 0), other=-1)
+    # Clamp the predecessor offset for the same Ascend lowering reason as in
+    # _sparse_contig_kernel; the mask keeps the value unused at e == 0.
+    gp = tl.load(gid_ptr + tl.maximum(e - 1, 0), mask=msk & (e > 0), other=-1)
     chg = tl.sum(tl.where(msk & (g != gp), 1, 0), axis=0)
     tl.store(cnt_ptr + pid, chg)
+
+
+# Enter-per-tile for ``_runlen_kernel``: an int64 key vector, an int64
+# previous-key vector and the mask/compare temporaries must fit in Ascend's
+# 192 KiB unified buffer.  16384 lanes need ~3 Mbit there (BiShengIR: "ub
+# overflow, requires 3145728 bits while 1572864 bits available"), 4096 lanes
+# fit comfortably and only make the host scan loop four times longer.
+_B_E = vendor_value(16384, ascend=4096)
 
 
 def _run_profile(gid):
@@ -621,7 +635,7 @@ def _run_profile(gid):
     n = int(gid.numel())
     if n < 2:
         return n, n == 1
-    B_E = 16384
+    B_E = _B_E
     ntile = triton.cdiv(n, B_E)
     counts = torch.empty(ntile, dtype=torch.int32, device=gid.device)
     _runlen_kernel[(ntile,)](gid, counts, n, B_E=B_E)

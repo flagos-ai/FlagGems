@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
@@ -235,13 +236,16 @@ _TINY_LIMIT = 2 * _TINY_BLOCK
 # 1G fp32).  Measured on gcu:1 at n=2**30 fp32 (12GB of traffic):
 # BLOCK=32768/nw=4 -> 35.0ms, BLOCK=65536/nw=2 -> 34.6-39.3ms,
 # BLOCK=8192/nw=4 -> 54.9ms (the old autotuned pick).
-_MAIN_BLOCK = 32768
-_MAIN_WARPS = 4
-if runtime.device.vendor_name == "metax":
-    # 32768 elements per program with 4 warps is 128 values/thread; the fp32
-    # working set spills past 4 KiB/thread. Use a smaller tile and wider CTA.
-    _MAIN_BLOCK = 8192
-    _MAIN_WARPS = 8
+# Per-vendor main tile:
+# * metax: 32768 elements per program with 4 warps is 128 values/thread; the
+#   fp32 working set spills past 4 KiB/thread, so use a smaller tile and wider
+#   CTA.
+# * ascend: the kernel keeps two fp32 accumulators and a fp32 load live per
+#   lane; 32768 lanes need ~5x the 192 KiB unified buffer (BiShengIR: "ub
+#   overflow, requires 8421888 bits").  4096 lanes compile and still give a
+#   grid of 256 programs for 1M elements.
+_MAIN_BLOCK = vendor_value(32768, metax=8192, ascend=4096)
+_MAIN_WARPS = vendor_value(4, metax=8, ascend=4)
 
 
 def _fake_quantize_learnable_per_tensor_affine_backward(
