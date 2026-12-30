@@ -20,6 +20,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from packaging.version import InvalidVersion, Version
 
 from flag_gems.ops.flash_attention_backward import (
     _aten_flash_backward,
@@ -28,8 +29,16 @@ from flag_gems.ops.flash_attention_backward import (
     _aten_flash_dropout,
 )
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.cann_version import get_cann_version
 
 logger = logging.getLogger(__name__)
+
+# CANN 9.1 and 9.2.1 both report Triton 3.5.1. On 9.1 the fused kernel
+# produces nonfinite gradients and the two-pass 128-row kernel overflows UB.
+try:
+    _USE_128_ROW_TILES = Version(str(get_cann_version())) >= Version("9.2.1")
+except InvalidVersion:
+    _USE_128_ROW_TILES = False
 
 
 @triton.jit(do_not_specialize=["seq", "heads"])
@@ -916,13 +925,16 @@ def flash_attention_backward(
     # Use complete tiles for unwindowed MHA. Retain the masked causal
     # kernels for tails and bound the int32 offsets and launch dimensions.
     full_tiles = (
-        dense_inputs and query.shape[1] % 128 == 0 and window_size_right is None
+        _USE_128_ROW_TILES
+        and dense_inputs
+        and query.shape[1] % 128 == 0
+        and window_size_right is None
     )
     if (
         dense_inputs
         and query.shape == key.shape
         and 512 <= query.shape[1] <= 8192
-        and query.shape[-1] in (64, 128)
+        and (query.shape[-1] == 128 or (_USE_128_ROW_TILES and query.shape[-1] == 64))
         and max_q == max_k == query.shape[1]
         and query.numel() < 2**31
         and query.shape[0] * query.shape[2] <= 65535
