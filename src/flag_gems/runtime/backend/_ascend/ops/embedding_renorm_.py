@@ -638,5 +638,7 @@ class _AscendEmbeddingRenormFunction(torch.autograd.Function):
 def embedding_renorm_(weight, indices, max_norm, norm_type):
     logger.debug("GEMS_ASCEND EMBEDDING_RENORM_")
     if weight.requires_grad and torch.is_grad_enabled():
-        return _AscendEmbeddingRenormFunction.apply(weight, indices, max_norm, norm_type)
+        return _AscendEmbeddingRenormFunction.apply(
+            weight, indices, max_norm, norm_type
+        )
     return _embedding_renorm_impl(weight, indices, max_norm, norm_type)
