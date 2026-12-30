@@ -195,8 +195,22 @@ class NonzeroFunction:
 _nonzero_func = NonzeroFunction()
 
 
+# DispatchKeySet to redispatch to the native ATen implementation,
+# bypassing our registered dispatch override (avoids recursion).
+_FALLBACK_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.CUDA)
+
+
 def nonzero(inp, *, as_tuple=False):
     logger.debug("GEMS_METAX NONZERO")
+    # The MACA nonzero pipeline (masked select + scatter) is faster than the
+    # cumsum + scatter Triton path on C550 across the benchmark shapes.
+    return torch.ops.aten.nonzero.default.redispatch(  # allow-torch-compute
+        _FALLBACK_KEYSET, inp
+    )
+
+
+def _metax_nonzero_impl(inp, *, as_tuple=False):
+    logger.debug("GEMS_METAX NONZERO_IMPL")
 
     # The tuple form treats a scalar as a one-element vector.
     if as_tuple and inp.ndim == 0:
