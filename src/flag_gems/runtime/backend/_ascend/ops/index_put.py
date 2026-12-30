@@ -980,9 +980,58 @@ def _row_copy_without_padded_tile(inp, rows, values, inplace):
 
 
 @triton.jit
+def _row_bounds_kernel(idx, flags, size, count, BLOCK: tl.constexpr):
+    # Negative indices are legal. Validate the raw signed values before the
+    # scatter, without materialising normalized indices or sharing an atomic.
+    pid = tl.program_id(0)
+    valid = tl.full((), 1, tl.int32)
+    for start in range(pid * BLOCK, count, tl.num_programs(0) * BLOCK):
+        offsets = start + tl.arange(0, BLOCK)
+        rows = tl.load(idx + offsets, offsets < count, other=0)
+        legal = (rows >= -size) & (rows < size)
+        valid = tl.minimum(valid, tl.min(legal.to(tl.int32), 0))
+    tl.store(flags + pid, valid)
+
+
+def _validate_put_rows(idx, size):
+    # Return device flags during capture. Each replay rechecks every row
+    # before any program writes. Eager callers need a synchronous IndexError.
+    with torch_device_fn.device(idx.device):
+        capture = torch_device_fn.is_current_stream_capturing()
+        count = idx.numel()
+        # A single small readback avoids launching a separate reduction.
+        if count <= 32 and not capture:
+            if not all(-size <= i < size for i in idx.reshape(-1).cpu().tolist()):
+                raise IndexError("index_put_ index out of bounds")
+            return None
+        block = 1024
+        grid = min(CORE_NUM, 64, triton.cdiv(count, block))
+        flags = torch.empty(grid, dtype=torch.int32, device=idx.device)
+        launch(_row_bounds_kernel, grid, (idx, flags), (size, count, block))
+        if capture:
+            return flags
+        if not all(flags.cpu().tolist()):
+            raise IndexError("index_put_ index out of bounds")
+        return None
+
+
+@triton.jit
 def _put_rows_kernel(
-    dst, idx, src, size, count, WIDTH: tl.constexpr, BLOCK: tl.constexpr
+    dst,
+    idx,
+    src,
+    flags,
+    size,
+    count,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHECKS: tl.constexpr,
 ):
+    if CHECKS:
+        lanes = tl.arange(0, 64)
+        valid_flags = tl.load(flags + lanes, lanes < CHECKS, other=1)
+        if tl.min(valid_flags, 0) == 0:
+            return
     # Each iteration writes one contiguous row. A vector of unrelated destination
     # addresses would turn a single row DMA into element-wise stores.
     for row in range(tl.program_id(0), count, tl.num_programs(0)):
@@ -1032,14 +1081,20 @@ def _index_put_forward(inp, indices, values, accumulate, *, inplace=False):
             width = inp.numel() // inp.size(0)
             if width <= 4096:
                 count = idx.numel()
-                _check_index_put_bounds(_normalized_rows(inp, idx), inp.size(0))
+                flags = _validate_put_rows(idx, inp.size(0))
                 # Bound the physical grid even when the compiler does not
                 # automatically map multiple logical rows to each core.
                 launch(
                     _put_rows_kernel,
                     min(count, CORE_NUM),
-                    (inp, idx, values),
-                    (inp.size(0), count, width, 1 << (width - 1).bit_length()),
+                    (inp, idx, values, flags if flags is not None else idx),
+                    (
+                        inp.size(0),
+                        count,
+                        width,
+                        1 << (width - 1).bit_length(),
+                        0 if flags is None else flags.numel(),
+                    ),
                 )
                 return inp
     if _full_mask_accumulate_eligible(inp, indices, values, accumulate):

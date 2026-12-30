@@ -2252,3 +2252,18 @@ def test_index_put_ascend_trace_bf16_grid_stride():
     )
     flag_gems.index_put_(x, [ids], values)
     utils.gems_assert_equal(x, expected)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend row scatter")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("invalid", [-4098, 4097, 2**31 - 1, -(2**31)])
+def test_index_put_ascend_trace_bounds_before_write(dtype, invalid):
+    x = torch.zeros((4097, 32), device=flag_gems.device)
+    ids = torch.arange(2049, dtype=dtype, device=x.device)
+    ids[-1] = invalid
+    values = torch.ones((ids.numel(), 32), device=x.device)
+    before = utils.to_reference(x).clone()
+    with pytest.raises(IndexError):
+        flag_gems.index_put_(x, [ids], values)
+    utils.gems_assert_equal(x, before)
