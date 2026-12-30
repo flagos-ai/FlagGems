@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+
 import pytest
 import torch
 
@@ -90,6 +92,15 @@ class SparseSoftmaxBackwardDataBenchmark(OperatorBenchmark):
     # _sparse_softmax_backward_data takes sparse operands, so the dense shapes in
     # core_shapes.yaml do not apply; benchmark the (shape, nnz, sparse_dim, dim)
     # descriptors above unless the caller supplies a shape file entry.
+    def record_shapes(self, grad, output, dim, self_tensor):
+        case = {
+            "shape": list(grad.shape),
+            "nnz": grad._nnz(),
+            "sparse_dim": grad.sparse_dim(),
+            "dim": dim,
+        }
+        return {**case, "baseline_key": json.dumps(case, sort_keys=True)}
+
     def set_shapes(self, shape_file_path=None):
         super().set_shapes(shape_file_path, default_shapes=_SSBD_SHAPES)
 
