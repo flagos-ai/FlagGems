@@ -23,7 +23,7 @@ from . import accuracy_utils as utils
 def _randn(shape, dtype, device):
     # Ascend's aclnnInplaceNormal has no complex64 kernel; build complex
     # samples from real random components instead.
-    if dtype.is_complex:
+    if flag_gems.vendor_name == "ascend" and dtype.is_complex:
         real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
         return torch.view_as_complex(
             torch.randn((*shape, 2), dtype=real_dtype, device=device)
