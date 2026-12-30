@@ -362,3 +362,18 @@ def test_var_mean_host_rejects_unsupported_dtype(dtype, error, message):
         with pytest.raises(RuntimeError) as native:
             torch.var_mean(source)
         assert str(caught.value) == str(native.value)
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("correction", [0, 1])
+def test_var_mean_wide_rows(dtype, correction):
+    x = torch.randn((2, 3, 65537), dtype=dtype, device=flag_gems.device)
+    if dtype == torch.float32:
+        x[0, 1] += 1e6
+    x[0, 0].fill_(17)
+    x[1, 2, -1] = 42
+    ref = torch.var_mean(x.cpu().double(), -1, correction=correction, keepdim=True)
+    result = flag_gems.var_mean(x, [-1], correction=correction, keepdim=True)
+    for actual, expected in zip(result, ref):
+        torch.testing.assert_close(actual.cpu(), expected.to(dtype))
