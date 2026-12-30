@@ -23,6 +23,7 @@ import triton.language as tl
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.indexing_kernels import clone_strided, copy_strided
 
 from .clone import _clone_flat_kernel
 from .index_put_impl_backward_ import (
@@ -133,8 +134,26 @@ def generate_index_put_kernel(
     code: IndentedBuffer,
     block_size0: int,
 ):
+    # Shapes and strides vary across calls; specializing them compiles one
+    # device kernel per divisibility pattern, which multiplied build time.
+    runtime_args = (
+        [f"input_shape{i}" for i in range(inp_rank)]
+        + [
+            f"indices{i}_shape{j}"
+            for i in range(indices_len)
+            for j in range(index_rank)
+        ]
+        + [f"input_stride{i}" for i in range(inp_rank)]
+        + [
+            f"indices{i}_stride{j}"
+            for i in range(indices_len)
+            for j in range(index_rank)
+        ]
+        + [f"values_stride{i}" for i in range(index_rank + inp_rank - indices_len)]
+        + ["M", "N", "GRID_X"]
+    )
     code.writeline("@libentry()")
-    code.writeline("@triton.jit")
+    code.writeline(f"@triton.jit(do_not_specialize={runtime_args!r})")
     code.writeline(f"def {kernel_name}(")
     with code.indent():
         args = ["input_ptr,"]
@@ -405,6 +424,8 @@ class IndexPutFunction:
         inp, tensor_indices, values, accumulate = args[:4]
         # Other entry points (index_put / index_put_) still pass 4 arguments and use the atomic path by default
         unique_writer = args[4] if len(args) > 4 else False
+        if inp.numel() == 0 or not tensor_indices or tensor_indices[0].numel() == 0:
+            return inp
         full_args = (inp, tensor_indices, values)
 
         key = self.arg_key(*full_args, unique_writer=unique_writer)
@@ -581,6 +602,8 @@ def _try_fast_index_put_1d(inp, indices, values, accumulate):
         return None
     if idx.device != inp.device or values.device != inp.device:
         return None
+    if inp.is_neg() or idx.is_neg() or values.is_neg():
+        return None
     if not (inp.is_contiguous() and idx.is_contiguous() and values.is_contiguous()):
         return None
     M = idx.numel()
@@ -739,7 +762,7 @@ def index_put(inp, indices, values, accumulate=False):
     return index_put_(out, indices, values, accumulate)
 
 
-def _prepare_index_put(inp, indices, values):
+def _prepare_index_put(inp, indices, values, accumulate=False):
     """Normalize ``(indices, values)`` into the layout the kernel expects.
 
     Returns ``(inp_view, tensor_indices, values, unique_writer, perm_order,
@@ -749,80 +772,56 @@ def _prepare_index_put(inp, indices, values):
     ``values_inv_perm`` maps a kernel-orientation ``values`` gradient back to its
     natural (user-facing) orientation (``None`` when no reorder is required).
     """
+    from flag_gems.ops.index_put import (
+        _canonicalize_mask_slices,
+        _validate_index_put_values,
+        normalize_indices,
+    )
+
     indices = list(indices)
 
     if not indices:
         raise ValueError("At least one index tensor is required")
 
-    indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
-    ]
-    # step 1: index preprocessing
-    processed_indices = []
-    bool_mask_count = 0
-    other_tensor_count = 0
-    for idx in indices:
-        if idx is None:
-            processed_indices.append(None)
-        elif idx.dtype in (torch.bool, torch.int8):
-            # Expand bool masks into explicit integer indices
-            processed_indices.extend(idx.nonzero(as_tuple=True))
-            bool_mask_count += 1
-        elif torch.is_tensor(idx):
-            processed_indices.append(idx)
-            other_tensor_count += 1
-        else:
-            raise TypeError(
-                "tensors used as indices must be long, int, byte or bool tensors"
-            )
+    indices = list(_canonicalize_mask_slices(inp, indices, values, accumulate))
+    values = _validate_index_put_values(inp, values, indices, accumulate)
 
-    indices = processed_indices
-    # Pad missing None indices to match input dimension
-    if len(indices) < inp.ndim:
-        indices.extend([None] * (inp.ndim - len(indices)))
+    bool_mask_count = sum(
+        1
+        for idx in indices
+        if isinstance(idx, torch.Tensor) and idx.dtype in (torch.bool, torch.uint8)
+    )
+    other_tensor_count = sum(
+        1
+        for idx in indices
+        if isinstance(idx, torch.Tensor) and idx.dtype not in (torch.bool, torch.uint8)
+    )
 
-    if len(indices) > inp.ndim:
-        raise IndexError("too many indices for tensor of dimension {}".format(inp.ndim))
-
-    # Step 2: Broadcast tensor indices
-    tensor_pos = [i for i, x in enumerate(indices) if x is not None]
-    if not tensor_pos:
+    view, axes, tensors, _ = normalize_indices(inp, indices)
+    if not axes:
         raise ValueError("At least one non-None index tensor is required")
 
-    tensor_indices = [indices[i] for i in tensor_pos]
-    if len(tensor_indices) > 1:
-        broadcasted = torch.broadcast_tensors(*tensor_indices)
-        for i, pos in enumerate(tensor_pos):
-            indices[pos] = broadcasted[i]
+    tensor_pos = list(axes)
+    broadcast_shape = list(tensors[0].shape)
+    if not broadcast_shape:
+        # The kernel generator needs rank >= 1 for scalar tensor indices.
+        tensors = [tensor.reshape(1) for tensor in tensors]
+        broadcast_shape = [1]
+    slice_shape = [view.shape[i] for i in range(view.ndim) if i not in axes]
+    target_shape = broadcast_shape + slice_shape
 
-    # Step 3: Transpose
     is_contiguous = (tensor_pos[-1] - tensor_pos[0] + 1) == len(tensor_pos)
-    starts_with_none = indices[0] is None
+    starts_with_none = tensor_pos[0] != 0
     need_transpose = not is_contiguous or starts_with_none
 
     if need_transpose:
-        perm_order = tensor_pos + [i for i, x in enumerate(indices) if x is None]
-        inp_view = inp.permute(perm_order)
-        final_indices = [indices[i] for i in tensor_pos] + [None] * (
-            len(indices) - len(tensor_pos)
-        )
+        perm_order = tensor_pos + [i for i in range(view.ndim) if i not in axes]
+        inp_view = view.permute(perm_order)
     else:
         perm_order = None
-        inp_view = inp
-        final_indices = indices
+        inp_view = view
 
-    # Step 4: Handle Values shape and broadcasting
-    tensors = [x for x in final_indices if x is not None]
-    broadcast_shape = list(tensors[0].shape)
-    slice_shape = [inp_view.shape[i] for i, x in enumerate(final_indices) if x is None]
-
-    target_shape = broadcast_shape + slice_shape
-    values = values.to(inp.device)
+    values = values.to(view.device)
     values_inv_perm = None
     if need_transpose and is_contiguous:
         num_before = tensor_pos[0]
@@ -888,25 +887,51 @@ def _cast_copy_flat(src, dst):
     )
 
 
+def _accumulate_wide_index_put_(inp, indices, values):
+    from flag_gems.ops.index_put import _prepare
+    from flag_gems.utils import indexing_kernels
+
+    view, axes, tensors, values = _prepare(inp, indices, values, True)
+    if inp.numel() == 0 or values.numel() == 0:
+        return inp
+    if inp.device.type == "meta":
+        # Meta tensors carry no storage; only the host-side planner runs.
+        work = torch.empty_like(view, dtype=torch.float32)
+        indexing_kernels.launch_index(work, axes, tensors, values, mode="add")
+    elif view.is_contiguous() and not view.is_neg():
+        work = torch.empty_like(view, dtype=torch.float32)
+        _cast_copy_flat(view, work)
+        indexing_kernels.launch_index(work, axes, tensors, values, mode="add")
+        _cast_copy_flat(work, view)
+    else:
+        work = clone_strided(view, dtype=torch.float32)
+        indexing_kernels.launch_index(work, axes, tensors, values, mode="add")
+        copy_strided(work, view)
+    return inp
+
+
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT_")
 
+    from flag_gems.ops.index_put import _check_index_put_write_operands
+
+    indices = list(indices)
+    _check_index_put_write_operands(inp, indices, values, accumulate)
+    if accumulate and inp.dtype in (torch.float16, torch.bfloat16):
+        return _accumulate_wide_index_put_(inp, indices, values)
     inp_view, tensors, values, unique_writer, _, _ = _prepare_index_put(
-        inp, indices, values
+        inp, indices, values, accumulate
     )
     if inp_view.numel() == 0 or tensors[0].numel() == 0:
         return inp
-    if (
-        accumulate
-        and inp_view.dtype in (torch.float16, torch.bfloat16)
-        and inp_view.is_contiguous()
-    ):
-        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
-        _cast_copy_flat(inp_view, work)
-        _index_put_func(work, tensors, values, accumulate, unique_writer)
-        _cast_copy_flat(work, inp_view)
-    else:
-        _index_put_func(inp_view, tensors, values, accumulate, unique_writer)
+    tensors = [clone_strided(t) if t.is_neg() else t for t in tensors]
+    if values.is_neg():
+        values = clone_strided(values)
+    inp_neg = inp_view.is_neg() or inp.is_neg()
+    target_view = clone_strided(inp_view) if inp_neg else inp_view
+    _index_put_func(target_view, tensors, values, accumulate, unique_writer)
+    if inp_neg:
+        copy_strided(target_view, inp_view)
 
     return inp
 
@@ -918,92 +943,3 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     # Our implementation always performs bounds checking, so we ignore this parameter.
     # This is consistent with how PyTorch handles it internally.
     return index_put_(inp, indices, values, accumulate=accumulate)
-
-
-def _install_torch_index_put_shims() -> None:
-    """Make the plain-aten ``torch.index_put`` / ``torch.index_put_`` entries
-    usable on gcu400 for ``accumulate=True``.
-
-    torch_gcu's native topsaten index_put path is pathological for
-    accumulate=True: a single ``torch.index_put(x, [idx], v, True)`` call with
-    int64 indices takes ~277s on a 2**28 tensor (measured 2026-11-18; second
-    signature of compiler_issues/gcu_aten_index_put_int64_env_abort.md). That
-    kills accuracy reference legs and benchmark baseline legs, which call the
-    aten entry directly, and is what made test_index_put_acc_true /
-    test_index_put__acc_true time out at 3600s in QA.
-
-    Dispatch-context aware python shim (same mechanism as the bucketize shim
-    in this directory), scoped to the pathological case only:
-
-    - non-gcu tensors and accumulate=False pass through to the native entry
-      unchanged (the non-atomic native path is healthy);
-    - while FlagGems dispatch is active (``current_work_registrar`` holds the
-      op key) the native entry already routes to this backend's kernel, so
-      benchmark candidate legs keep measuring the device kernel;
-    - otherwise (plain aten caller: accuracy/benchmark reference legs) compute
-      on the CPU reference implementation and move the result back.
-    """
-    native_put = getattr(torch, "index_put", None)
-    if native_put is None or getattr(
-        native_put, "_flaggems_gcu400_index_put_shim", False
-    ):
-        return
-
-    def _cpu_entries(input, indices, values):
-        cpu_indices = [
-            entry.cpu() if torch.is_tensor(entry) else entry for entry in indices
-        ]
-        cpu_values = values.cpu() if torch.is_tensor(values) else values
-        return cpu_indices, cpu_values
-
-    def _flaggems_dispatch_active(op_key):
-        import flag_gems
-
-        registrar = getattr(flag_gems, "current_work_registrar", None)
-        return registrar is not None and op_key in getattr(registrar, "all_keys", ())
-
-    def _index_put_shim(input, indices, values, accumulate=False):
-        if not torch.is_tensor(input) or input.device.type != "gcu":
-            return native_put(input, indices, values, accumulate)
-        if _flaggems_dispatch_active("index_put"):
-            # Reuse the fused FlagGems backward kernel instead of ATen's four-kernel formula.
-            if torch.is_grad_enabled() and (
-                input.requires_grad
-                or (torch.is_tensor(values) and values.requires_grad)
-            ):
-                from .index_put_impl_backward_ import IndexPutImplBackwardFunction
-
-                idx_list = (
-                    list(indices) if isinstance(indices, (list, tuple)) else [indices]
-                )
-                out = input.clone()
-                return IndexPutImplBackwardFunction.apply(
-                    out, idx_list, values, accumulate
-                )
-            return native_put(input, indices, values, accumulate)
-        if not accumulate:
-            return native_put(input, indices, values, accumulate)
-        cpu_indices, cpu_values = _cpu_entries(input, indices, values)
-        out = native_put(input.cpu(), cpu_indices, cpu_values, accumulate)
-        return out.to(input.device)
-
-    def _index_put__shim(input, indices, values, accumulate=False):
-        if not accumulate or not torch.is_tensor(input) or input.device.type != "gcu":
-            return native_put_(input, indices, values, accumulate)
-        if _flaggems_dispatch_active("index_put_"):
-            return native_put_(input, indices, values, accumulate)
-        cpu_indices, cpu_values = _cpu_entries(input, indices, values)
-        input_cpu = input.cpu()
-        native_put_(input_cpu, cpu_indices, cpu_values, accumulate)
-        input.copy_(input_cpu)
-        return input
-
-    _index_put_shim._flaggems_gcu400_index_put_shim = True
-    _index_put__shim._flaggems_gcu400_index_put_shim = True
-    native_put_ = getattr(torch, "index_put_", None)
-    torch.index_put = _index_put_shim
-    if native_put_ is not None:
-        torch.index_put_ = _index_put__shim
-
-
-_install_torch_index_put_shims()

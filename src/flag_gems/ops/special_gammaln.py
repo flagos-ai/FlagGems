@@ -81,12 +81,16 @@ def _lgamma_f32(xf):
     return tl.where(pos, lg, refl)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+# INT_TO_FLOAT matches ATen: torch.special.gammaln promotes integral inputs to
+# the default float dtype; keeping the integer dtype truncates lgamma results
+# into garbage (e.g. gammaln(uint8 127) would wrap to 230 instead of 486.7).
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def special_gammaln_func(x):
-    # gammaln(x) = ln(|Γ(x)|)
+    # gammaln(x) = ln(|Γ(x)|); the kernel computes at float32 and stores at the
+    # promoted output dtype (integral inputs upcast to float32 via INT_TO_FLOAT)
     xf = x.to(tl.float32)
-    return _lgamma_f32(xf).to(x.dtype)
+    return _lgamma_f32(xf)
 
 
 def special_gammaln(A):
