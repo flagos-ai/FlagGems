@@ -248,6 +248,7 @@ from .outer import outer
 from .pad_sequence import pad_sequence
 from .polar import polar
 from .prod import prod, prod_dim
+from .randperm import randperm
 from .renorm import renorm, renorm_
 from .repeat import repeat
 from .repeat_interleave import repeat_interleave_self_tensor
@@ -574,6 +575,7 @@ __all__ = [
     "polar",
     "prod",
     "prod_dim",
+    "randperm",
     "renorm",
     "renorm_",
     "repeat",
