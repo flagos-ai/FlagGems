@@ -99,6 +99,13 @@ class CodeGenConfig:
     def __post_init__(self):
         if self.prefer_1d_tile:
             self.prefer_block_pointer = False
+        if getattr(device, "vendor", None) == vendors.KUNLUNXIN:
+            # The Triton XPU legalize pass rejects the ND-tile codegen (its
+            # 64-bit tile-id arithmetic mixes scalar i64 with tensor i32 and
+            # fails with an arith.addi type mismatch), so the 1D-tile
+            # lowering is the only path that compiles on Kunlunxin.
+            self.prefer_1d_tile = True
+            self.prefer_block_pointer = False
         # Triton >= 3.9 removed block pointers in favor of the tensor descriptor API:
         # tl.make_block_ptr only raises NotImplementedError, so fall back to the
         # masked-pointer codegen.

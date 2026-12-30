@@ -26,9 +26,6 @@ from flag_gems.utils.pointwise_dynamic import (
     pointwise_dynamic as common_pointwise_dynamic,
 )
 
-if flag_gems.vendor_name == "kunlunxin":
-    pytestmark = pytest.mark.skip("Issue #2836: not working")
-
 
 @pytest.mark.parametrize(
     "num_tiles,max_grid,want",
