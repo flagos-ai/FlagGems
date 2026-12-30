@@ -72,5 +72,12 @@ def resize_(inp: torch.Tensor, size, memory_format=None):
     if not isinstance(size, tuple):
         size = tuple(size)
 
-    inp.set_(inp.untyped_storage(), 0, size)
-    return inp
+    # A same-size resize is a no-op unless a layout was requested. In
+    # particular, out= operators may pass a slice with gaps between rows.
+    if memory_format is None and inp.shape == size:
+        return inp
+
+    stride = ()
+    if memory_format is not None:
+        stride = torch.empty(size, device="meta", memory_format=memory_format).stride()
+    return inp.set_(inp.untyped_storage(), inp.storage_offset(), size, stride)

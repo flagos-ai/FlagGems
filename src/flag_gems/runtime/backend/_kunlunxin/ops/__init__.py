@@ -239,6 +239,7 @@ from ._pdist_backward import _pdist_backward
 from ._pdist_forward import _pdist_forward, pdist
 from ._prelu_kernel import _prelu_kernel  # noqa: F401
 from ._prelu_kernel_backward import _prelu_kernel_backward  # noqa: F401
+from ._reshape_from_tensor import _reshape_from_tensor  # noqa: F401
 from ._rowwise_prune import _rowwise_prune  # noqa: F401
 from ._scaled_dot_product_efficient_attention import (
     _scaled_dot_product_efficient_attention,
@@ -845,6 +846,7 @@ from .linalg_svd import linalg_svd
 from .linalg_svd_backward import _linalg_svd, linalg_svd_backward
 from .linalg_svdvals import linalg_svdvals
 from .linalg_tensorinv import linalg_tensorinv, linalg_tensorinv_out
+from .linalg_tensorsolve import linalg_tensorsolve
 from .linalg_vander import linalg_vander
 from .linear import linear
 from .linear_backward import linear_backward
@@ -1268,6 +1270,7 @@ from .to_dense_backward import to_dense_backward  # noqa: F401
 from .topk import topk
 from .trace import trace
 from .trapezoid import trapezoid_x  # noqa: F401
+from .trapz import trapz  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out  # noqa: F401
 from .tril import tril, tril_, tril_out
 from .tril_indices import tril_indices  # noqa: F401
@@ -1466,6 +1469,7 @@ _patch_lu_unpack_ops_module()
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
 make_dual_copy = _make_dual_copy
+reshape_from_tensor = _reshape_from_tensor
 
 __all__ = [
     "__iand___scalar",
@@ -1663,6 +1667,7 @@ __all__ = [
     "_padded_dense_to_jagged_forward",
     "_pdist_backward",
     "_pdist_forward",
+    "_reshape_from_tensor",
     "_resize_output",
     "_resize_output_",
     "_rowwise_prune",
@@ -2217,6 +2222,7 @@ __all__ = [
     "linalg_svdvals",
     "linalg_tensorinv",
     "linalg_tensorinv_out",
+    "linalg_tensorsolve",
     "linalg_vander",
     "linear",
     "linear_backward",
@@ -2464,6 +2470,7 @@ __all__ = [
     "replication_pad2d_backward",
     "replication_pad2d_backward_grad_input",
     "replication_pad2d_out",
+    "reshape_from_tensor",
     "resize",
     "resize_",
     "resize_as",
@@ -2671,6 +2678,7 @@ __all__ = [
     "topk",
     "trace",
     "trapezoid_x",
+    "trapz",
     "triangular_solve",
     "triangular_solve_out",
     "tril",
