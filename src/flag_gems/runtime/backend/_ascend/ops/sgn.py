@@ -302,6 +302,15 @@ def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
         return out
 
     if x.is_complex():
+        if (
+            x.is_neg()
+            or x.is_conj()
+            or not x.is_contiguous()
+            or not out.is_contiguous()
+        ):
+            from flag_gems.ops.sgn import _sgn_impl as _generic_sgn_impl
+
+            return _generic_sgn_impl(x, out)
         x_contig = x.contiguous()
         if out.is_contiguous():
             out_contig = out

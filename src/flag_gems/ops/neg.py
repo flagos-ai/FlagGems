@@ -31,6 +31,7 @@ _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
 # path ("Cannot bitcast data-type of size 32 to data-type of size 16"). Flip
 # the bf16 sign bit at fp32 register width instead, which is exact for bf16.
 _XPU_WIDENS_BF16 = tl.constexpr(runtime_device.vendor_name == "kunlunxin")
+_HYGON_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "hygon")
 _MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
 
 
@@ -70,6 +71,12 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint64, 64)
     elif x.dtype == tl.float32:
         return _flip_sign_bit(x, tl.uint32, 32)
+    elif x.dtype == tl.bfloat16 and _HYGON_BF16_NEG:
+        # Hygon's native neg canonicalizes both signs of bf16 NaN to 0x7fc0.
+        # Work on the encoding to avoid re-canonicalization during conversion.
+        bits = x.to(tl.uint16, bitcast=True)
+        result = tl.where((bits & 0x7FFF) > 0x7F80, 0x7FC0, bits ^ 0x8000)
+        return result.to(tl.uint16).to(tl.bfloat16, bitcast=True)
     elif x.dtype == tl.bfloat16 and _MTHREADS_BF16_NEG:
         # MUSA LLVM on mp_31 cannot select scalar bf16 fneg, and it folds the
         # sign-bit XOR into fneg even on the non-NaN path (#11955). bf16 is
