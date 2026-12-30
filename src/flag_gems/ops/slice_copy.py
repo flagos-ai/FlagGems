@@ -202,6 +202,36 @@ def slice_copy_strided_kernel(
     tl.store(out + dst, values, mask=mask)
 
 
+@libentry(cache_binding=True)
+@triton.jit
+def slice_copy_strided_2d_kernel(
+    inp,
+    out,
+    nrows,
+    ncols,
+    row_stride,
+    col_stride,
+    col_tiles,
+    TRANSPOSE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    # Scalar strides keep the common matrix case on LibEntry's cached binder.
+    pid = tl.program_id(0)
+    rows = (pid // col_tiles).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = (pid % col_tiles).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (rows[:, None] < nrows) & (cols[None, :] < ncols)
+    if TRANSPOSE:
+        # Rows are contiguous: coalesce the reads as well as the writes.
+        src = rows[None, :] + cols[:, None] * col_stride
+        values = tl.trans(tl.load(inp + src, mask=tl.trans(mask)))
+    else:
+        src = rows[:, None] * row_stride + cols[None, :] * col_stride
+        values = tl.load(inp + src, mask=mask)
+    dst = rows[:, None] * ncols + cols[None, :]
+    tl.store(out + dst, values, mask=mask)
+
+
 def _dtype_name(dtype: torch.dtype) -> str:
     return _CPP_DTYPE_NAMES.get(dtype, str(dtype).replace("torch.", ""))
 
@@ -269,27 +299,50 @@ def _launch_strided_slice_copy(view, out):
     view, out, _ = _reinterpret_for_triton(view, out, 1)
     ncols = view.size(-1)
     nrows = view.numel() // ncols
-    # Read across rows as well as columns for transposes. For row-major
-    # views, prefer a wide tile to keep neighboring loads together.
-    block_n = min(triton.next_power_of_2(ncols), _BLOCK_SIZE)
-    if nrows > 1 and view.stride(-2) < view.stride(-1):
-        block_n = min(block_n, 16)
-    block_m = _BLOCK_SIZE // block_n
+    matrix = view.ndim == 2
+    transpose = matrix and nrows >= 16 and ncols >= 128 and view.stride(0) == 1
+    if transpose:
+        # Bound the shared-memory tile to 32 KiB, including fp64 inputs.
+        block_n = 128
+        block_m = min(1 << (nrows - 1).bit_length(), 64, 256 // view.element_size())
+    elif matrix and view.stride(0) < view.stride(1):
+        # For short slices don't spend most of a tile on masked rows.
+        block_n = min(1 << (ncols - 1).bit_length(), 64)
+        block_m = min(1 << (nrows - 1).bit_length(), 2048 // block_n)
+    else:
+        block_n = min(triton.next_power_of_2(ncols), _BLOCK_SIZE)
+        if nrows > 1 and view.stride(-2) < view.stride(-1):
+            block_n = min(block_n, 16)
+        block_m = _BLOCK_SIZE // block_n
     col_tiles = triton.cdiv(ncols, block_n)
     grid = (triton.cdiv(nrows, block_m) * col_tiles,)
     with runtime.torch_device_fn.device(view.device):
-        slice_copy_strided_kernel[grid](
-            view,
-            out,
-            nrows,
-            ncols,
-            tuple(view.shape[:-1]),
-            view.stride()[:-1],
-            view.stride(-1),
-            col_tiles,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-        )
+        if matrix:
+            slice_copy_strided_2d_kernel[grid](
+                view,
+                out,
+                nrows,
+                ncols,
+                view.stride(0),
+                view.stride(1),
+                col_tiles,
+                TRANSPOSE=transpose,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+            )
+        else:
+            slice_copy_strided_kernel[grid](
+                view,
+                out,
+                nrows,
+                ncols,
+                tuple(view.shape[:-1]),
+                view.stride()[:-1],
+                view.stride(-1),
+                col_tiles,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+            )
 
 
 def _launch_slice_copy(inp, out, dim, start, slice_len, step):
@@ -392,7 +445,8 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
     target_shape = list(inp.shape)
     target_shape[dim] = slice_len
 
-    if out is None:
+    fresh_out = out is None
+    if fresh_out:
         out = torch.empty(target_shape, dtype=inp.dtype, device=inp.device)
     else:
         # ATen resizes a mismatched out before reporting a dtype/device
@@ -420,7 +474,7 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
     # native strided copy_ place it. For an internally overlapping out that
     # copy_ raises ATen's "more than one element of the written-to tensor refers
     # to a single memory location" error, matching aten::slice_copy.Tensor_out.
-    needs_staging = (
+    needs_staging = not fresh_out and (
         not out.is_contiguous()
         or torch._C._is_alias_of(inp, out)
         or has_internal_overlapping(out) != MemOverlap.No
@@ -439,7 +493,8 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
 
     # A raw store would ignore a lazy destination's logical sign/conjugation.
     is_cuda = inp.device.type == "cuda"
-    needs_staging = needs_staging or (is_cuda and (out.is_conj() or out.is_neg()))
+    if not fresh_out and is_cuda and (out.is_conj() or out.is_neg()):
+        needs_staging = True
     dst = (
         torch.empty(target_shape, dtype=out.dtype, device=out.device)
         if needs_staging

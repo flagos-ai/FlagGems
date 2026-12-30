@@ -399,6 +399,35 @@ def test_slice_copy_non_contiguous_input(dtype):
 
 
 @pytest.mark.slice_copy
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "view, end, step",
+    [
+        pytest.param(lambda t: t.T, 11, 1, id="short"),
+        pytest.param(lambda t: t.T, 74, 1, id="transpose-tail"),
+        pytest.param(lambda t: t.T, 69, 2, id="step"),
+        pytest.param(lambda t: t[::2], 81, 1, id="row-stride"),
+    ],
+)
+def test_slice_copy_2d_strided_views(dtype, view, end, step):
+    # Odd dimensions exercise both masked axes of the transposed tile.
+    base = torch.randn((259, 131), dtype=dtype, device=flag_gems.device)
+    inp = view(base)
+    args = (0, 3, end, step)
+    ref = _aten_slice_copy(view(utils.to_reference(base)), *args)
+    result = flag_gems.slice_copy(inp, *args)
+    assert result.is_contiguous()
+    utils.gems_assert_equal(result, ref)
+
+    for out in (
+        inp.new_empty(ref.shape),
+        inp.new_empty(ref.shape[::-1]).T,
+    ):
+        assert flag_gems.slice_copy_out(inp, *args, out=out) is out
+        utils.gems_assert_equal(out, ref)
+
+
+@pytest.mark.slice_copy
 @pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA allocator stats")
 def test_slice_copy_small_transposed_slice():
     inp = torch.randn((1024, 1024), device=flag_gems.device).T
