@@ -470,6 +470,27 @@ def pytest_runtest_logreport(report):
     result.update(getattr(report, "reference_candidate", {}))
 
 
+def _merge_result_maps(existing, new):
+    """Merge per-test results without letting a later pass hide a failure.
+
+    The regular and quick CPU suites write the same node IDs to
+    accuracy_result.json in separate pytest processes. A pass from the second
+    mode must not overwrite a failure recorded by the first one.
+    """
+    merged = dict(existing)
+    for nodeid, result in new.items():
+        old = merged.get(nodeid)
+        if (
+            isinstance(old, dict)
+            and old.get("result") == "failed"
+            and isinstance(result, dict)
+            and result.get("result") != "failed"
+        ):
+            continue
+        merged[nodeid] = result
+    return merged
+
+
 def pytest_terminal_summary(terminalreporter):
     data = TEST_RESULTS
     with open(REPORT_FILE, "a+") as json_file:
@@ -478,8 +499,7 @@ def pytest_terminal_summary(terminalreporter):
         content = json_file.read()
         if content:
             existing_data = json.loads(content)
-            existing_data.update(TEST_RESULTS)
-            data = existing_data
+            data = _merge_result_maps(existing_data, TEST_RESULTS)
         json_file.seek(0)
         json_file.truncate()
         json.dump(_json_safe(data), json_file, indent=2, default=str, allow_nan=False)
