@@ -6,7 +6,6 @@ import torch
 import triton
 import triton.language as tl
 
-
 from flag_gems.ops.linalg_matrix_norm import _nuc_norm as _generic_nuc_norm
 from flag_gems.ops.linalg_matrix_norm import _ord2_norm as _generic_ord2_norm
 from flag_gems.runtime import torch_device_fn
