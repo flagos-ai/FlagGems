@@ -24,6 +24,8 @@ from flag_gems.utils.indexing import contiguous_strides
 from flag_gems.utils.shape_utils import computeStride
 
 logger = logging.getLogger(__name__)
+_as_strided = torch.as_strided
+_is_grad_enabled = torch.is_grad_enabled
 
 
 @triton.jit
@@ -101,11 +103,7 @@ def unsafe_view_backward(grad_output, input_shape):
     input_shape = tuple(input_shape)
     if math.prod(input_shape) != grad_output.numel():
         raise RuntimeError("invalid backward view shape")
-    if (
-        grad_output.is_contiguous()
-        and not grad_output.is_neg()
-        and not grad_output.is_conj()
-    ):
+    if grad_output.is_contiguous():
         return torch.as_strided(
             grad_output, input_shape, contiguous_strides(input_shape)
         )
@@ -142,19 +140,25 @@ def _view_forward(x, size):
 class IndexBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, size):
-        ctx.input_shape = tuple(x.shape)
+        ctx.input_shape = x.shape
+        ctx.input_strides = contiguous_strides(tuple(x.shape))
         return _view_forward(x, size)
 
     @staticmethod
-    def backward(ctx, grad, *unused):
-        if torch.is_grad_enabled():
-            return _once_backward(ctx, grad, *unused)
-        return unsafe_view_backward(grad, ctx.input_shape), None
+    def backward(ctx, grad):
+        if _is_grad_enabled():
+            return _once_backward(ctx, grad)
+        input_shape = ctx.input_shape
+        if grad.shape == input_shape:
+            return grad, None
+        if not grad.is_contiguous():
+            return unsafe_view_backward(grad, input_shape), None
+        return _as_strided(grad, input_shape, ctx.input_strides), None
 
 
 @torch.autograd.function.once_differentiable
-def _once_backward(ctx, grad, *unused):
-    return IndexBackwardFunction.backward(ctx, grad, *unused)
+def _once_backward(ctx, grad):
+    return IndexBackwardFunction.backward(ctx, grad)
 
 
 def unsafe_view(self, size):

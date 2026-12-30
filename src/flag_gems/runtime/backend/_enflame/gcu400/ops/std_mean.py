@@ -158,7 +158,6 @@ def _std_mean_row_kernel(
         deviation = values - mean
         squared_deviation_sum += tl.where(mask, deviation * deviation, 0.0)
     m2 = tl.sum(squared_deviation_sum)
-    m2 = tl.where(m2 < 0.0, 0.0, m2)
     std = tl.sqrt(m2 / denominator)
     tl.store(out_std + pid, std)
     tl.store(out_mean + pid, mean)
@@ -2358,7 +2357,6 @@ def _std_backward_impl(
     count,
     native_empty_dim_correction_one=False,
     zero_std_grad=False,
-    explicit_negative_dof=False,
 ):
     mean = mean.reshape(keep_shape)
     std = std.reshape(keep_shape)
@@ -2391,7 +2389,7 @@ def _std_backward_impl(
             tuple(keep_shape),
             is_complex,
             x.is_contiguous(),
-            native_empty_dim_correction_one or explicit_negative_dof,
+            native_empty_dim_correction_one,
             zero_std_grad,
             denominator,
             count,
@@ -2446,15 +2444,14 @@ class _StdMean(torch.autograd.Function):
         ctx.set_materialize_grads(False)
         dims = _normalize_dims(dim, inp.ndim)
         if inp.ndim == 0:
-            # A valid 0/-1 is a virtual axis. Validate it, but never index a
-            # nonexistent physical shape/stride or apply non-scalar rules.
+            # A 0-d tensor accepts a virtual axis 0/-1 but has no physical dims to index.
             dims = []
         ctx.count = math.prod(inp.shape[d] for d in dims)
         (
             ctx.denominator,
             ctx.native_empty_dim_correction_one,
             ctx.zero_std_grad,
-            ctx.explicit_negative_dof,
+            _,
         ) = std_backward_contract(
             ctx.count, inp.ndim, dim, dims, correction, inp.is_complex()
         )
@@ -2477,7 +2474,6 @@ class _StdMean(torch.autograd.Function):
             ctx.count,
             native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
             zero_std_grad=ctx.zero_std_grad,
-            explicit_negative_dof=ctx.explicit_negative_dof,
         )
         return grad, None, None, None
 
