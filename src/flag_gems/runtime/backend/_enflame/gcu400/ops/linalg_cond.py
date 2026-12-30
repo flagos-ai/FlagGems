@@ -196,10 +196,12 @@ def _cond_fused_kernel(
         lmin = 0.5 * (lo_s + hi_s)
         smax = tl.sqrt(tl.maximum(lmax, 0.0))
         smin = tl.sqrt(tl.maximum(lmin, 0.0))
+        # GCU float division use approximate reciprocal; keep equal singular values exact.
+        eq_sigma = smin == smax
         if p_mode == 0:
-            cond = smax / smin
+            cond = tl.where(eq_sigma, 1.0, smax / smin)
         else:
-            cond = smin / smax
+            cond = tl.where(eq_sigma, 1.0, smin / smax)
         cond = tl.where(hi_raw > 0.0, cond, float("nan"))
         tl.store(out_ptr + pid * stride_ob, cond)
 
@@ -398,10 +400,11 @@ def _cond_from_eigvals_kernel(
         lmin = 0.5 * (lo_s + hi_s)
         smax = tl.sqrt(tl.maximum(lmax, 0.0))
         smin = tl.sqrt(tl.maximum(lmin, 0.0))
+        eq_sigma = smin == smax
         if p_mode == 0:
-            cond = smax / smin
+            cond = tl.where(eq_sigma, 1.0, smax / smin)
         else:
-            cond = smin / smax
+            cond = tl.where(eq_sigma, 1.0, smin / smax)
         cond = tl.where(hi_raw > 0.0, cond, float("nan"))
         tl.store(out_ptr + pid * stride_ob, cond)
 
