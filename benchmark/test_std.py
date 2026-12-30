@@ -109,12 +109,23 @@ class ComplexStdBenchmark(base.UnaryReductionBenchmark):
         return super()._kernel_check_subject()
 
 
+# GCU300's native complex std aborts instead of raising a Python exception.
+# Do not extend that observed restriction to GCU400, which has a distinct
+# capability descriptor. The Kunlunxin native complex std is unimplemented.
+NATIVE_COMPLEX_STD_UNAVAILABLE_VENDORS = ["kunlunxin"]
+if (
+    flag_gems.vendor_name == "enflame"
+    and flag_gems.runtime.backend.BackendArchEvent().arch == "gcu300"
+):
+    NATIVE_COMPLEX_STD_UNAVAILABLE_VENDORS.append("enflame")
+
+
 @pytest.mark.std
 @pytest.mark.skip_native(
-    vendors=["kunlunxin", "enflame"],
+    vendors=NATIVE_COMPLEX_STD_UNAVAILABLE_VENDORS,
     reason=(
         "Native ATen complex64 std is unimplemented on Kunlunxin and "
-        "rejects the dtype with TOPSATEN_STATUS_BAD_PARAM on Enflame"
+        "rejects the dtype with TOPSATEN_STATUS_BAD_PARAM on Enflame GCU300"
     ),
 )
 def test_std_complex64_forward():
@@ -129,10 +140,10 @@ def test_std_complex64_forward():
 
 @pytest.mark.std_backward
 @pytest.mark.skip_native(
-    vendors=["kunlunxin", "enflame"],
+    vendors=NATIVE_COMPLEX_STD_UNAVAILABLE_VENDORS,
     reason=(
         "Native ATen complex64 std is unimplemented on Kunlunxin and "
-        "rejects the dtype with TOPSATEN_STATUS_BAD_PARAM on Enflame"
+        "rejects the dtype with TOPSATEN_STATUS_BAD_PARAM on Enflame GCU300"
     ),
 )
 def test_std_complex64_backward():
