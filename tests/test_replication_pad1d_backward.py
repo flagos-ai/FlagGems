@@ -251,5 +251,7 @@ def test_replication_pad1d_backward_conjugated_grad(padding):
         materialized.cpu(), inp.cpu(), padding
     )
 
-    utils.gems_assert_close(res_lazy, res_materialized, torch.complex64)
+    # Compare on the CPU so the assertion works under both ``--ref cpu`` and
+    # the device-reference path used by the shared benchmark runner.
+    utils.gems_assert_close(res_lazy, res_materialized.cpu(), torch.complex64)
     utils.gems_assert_close(res_lazy, ref_out, torch.complex64)
