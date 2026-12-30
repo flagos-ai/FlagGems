@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 
 def _vendor_sort(*args, **kwargs):
     """Resolve ``sort`` through the vendor-aware ``flag_gems`` namespace.
@@ -191,6 +193,7 @@ def _lse_dense(
     NP2R: tl.constexpr,
     SMALL: tl.constexpr,
     BLOCK_CI: tl.constexpr,
+    USE_BFLY: tl.constexpr,
 ):
     """Case A: per stored row, log-sum-exp over the dense reduce axis.
 
@@ -217,7 +220,10 @@ def _lse_dense(
             x = raw.to(tl.float32)
         mx = tl.max(tl.where(rmask, x, float("-inf")), axis=0)
         e = tl.where(rmask, tl.exp(x - mx[None, :]), 0.0)
-        s = _bfly(e, NP2R, BLOCK_CI)
+        if USE_BFLY:
+            s = _bfly(e, NP2R, BLOCK_CI)
+        else:
+            s = tl.sum(e, axis=0)
         ls = tl.log(s)
         tl.store(OUT + ptr, (tl.where(rmask, x, 0.0) - mx[None, :]) - ls, mask=rmask)
     else:
@@ -838,6 +844,10 @@ def _forward_core(self, dim, out_dtype):
                 bci = 32
             elif red > 32:
                 bci = 64
+            is_ascend = runtime_device.vendor_name == "ascend"
+            if is_ascend:
+                # Keep the live [NP2R, BLOCK_CI] tile within the 192 KiB UB.
+                bci = min(bci, max(1, 512 // np2r))
             if inner == 1:
                 _lse_wide[(nnz, outer)](vals, result, red, np2r, outer, f64, via32)
             else:
@@ -852,6 +862,7 @@ def _forward_core(self, dim, out_dtype):
                     NP2R=np2r,
                     SMALL=small,
                     BLOCK_CI=bci,
+                    USE_BFLY=not is_ascend,
                 )
         else:
             # The pool keys of the coalesced entries are compacted with the

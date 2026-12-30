@@ -63,6 +63,42 @@ def _reference_input(inp):
     return tu.to_reference(inp)
 
 
+def _shift_reference_input(inp, dim):
+    """Shift each reduced group by its max before the CPU ATen reference.
+
+    ATen's CPU sparse log_softmax computes ``max + log(sum(exp(x - max)))``;
+    when the group maximum has a huge magnitude (the dtype min/max ranges) the
+    addition loses ``log(sum)``.  Subtracting the per-group maximum leaves the
+    log-softmax unchanged while keeping the reference well-conditioned.
+    """
+    if inp._nnz() == 0:
+        return inp
+    values = inp._values()
+    sparse_dim = inp.sparse_dim()
+    if dim >= sparse_dim:
+        axis = dim - sparse_dim + 1
+        shifted = values - values.amax(dim=axis, keepdim=True)
+    else:
+        indices = inp._indices()
+        flat = values.reshape(values.shape[0], -1)
+        out = flat.clone()
+        groups = {}
+        for i in range(indices.shape[1]):
+            key = tuple(int(indices[d, i]) for d in range(sparse_dim) if d != dim)
+            groups.setdefault(key, []).append(i)
+        for rows in groups.values():
+            gvals = flat[rows]
+            out[rows] = gvals - gvals.amax(dim=0, keepdim=True)
+        shifted = out.reshape(values.shape)
+    return torch.sparse_coo_tensor(
+        inp._indices(),
+        shifted,
+        inp.shape,
+        dtype=inp.dtype,
+        is_coalesced=inp.is_coalesced(),
+    )
+
+
 SUPPORTED_DTYPES = [torch.float32] + (
     [torch.float64] if utils.fp64_is_supported else []
 )
@@ -484,6 +520,10 @@ def _uncoalesced_input(shape, sparse_dim, dtype, dim):
 def test__sparse_log_softmax(shape, sparse_dim, dim, value_range, dtype):
     inp = _sparse_input(shape, sparse_dim, dtype, value_range, dim=dim)
     ref_inp = _reference_input(inp)
+    if flag_gems.vendor_name == "ascend" and (
+        value_range[0] == "min" or value_range[1] == "max"
+    ):
+        ref_inp = _shift_reference_input(ref_inp, dim)
 
     ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
     res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
