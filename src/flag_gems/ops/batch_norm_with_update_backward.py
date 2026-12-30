@@ -233,6 +233,36 @@ def batch_norm_with_update_backward(
     if not (need_gi or need_gw or need_gb):
         return (None, None, None)
 
+    # Empty input guard: with a zero-sized batch or spatial axis ATen's
+    # ``native_batch_norm_backward`` reduces over zero elements and returns
+    # zero-filled parameter gradients (grad_input is empty either way).
+    # Mimic that instead of hitting ``1.0 / M`` -> ZeroDivisionError on the
+    # host before any kernel launch.
+    if Ns == 0:
+        grad_input = (
+            torch.zeros_like(grad_out) if need_gi else None
+        )
+        grad_weight = (
+            torch.zeros((C,), dtype=weight.dtype, device=dev)
+            if need_gw
+            else None
+        )
+        grad_bias = (
+            torch.zeros((C,), dtype=gb_dtype, device=dev)
+            if need_gb
+            else None
+        )
+        return (grad_input, grad_weight, grad_bias)
+
+    # ATen computes both parameter gradients in the affine weight dtype;
+    # grad_bias must therefore carry ``weight.dtype`` whenever a weight
+    # exists - independently of whether grad_weight itself is requested
+    # (output_mask[1] == False) - because the reference output of
+    # ``native_batch_norm_backward`` types both parameter grads in the
+    # weight dtype. Only when there is no weight at all does the bias grad
+    # fall back to grad_out's dtype.
+    gb_dtype = weight.dtype if weight is not None else grad_out.dtype
+
     # The kernels index a contiguous (N, C*s) layout; make the 3D views
     # contiguous when the caller passed strided tensors. Saved statistics are
     # accumulated in fp32 like the ATen training-mode backward on CUDA.
@@ -260,9 +290,6 @@ def batch_norm_with_update_backward(
     if need_gw:
         grad_weight = torch.empty((C,), dtype=weight.dtype, device=dev)
     if need_gb:
-        # ATen computes both parameter gradients in the weight dtype; fall
-        # back to grad_out only when there is no affine weight at all.
-        gb_dtype = grad_weight.dtype if grad_weight is not None else grad_out.dtype
         grad_bias = torch.empty((C,), dtype=gb_dtype, device=dev)
 
     # Small-shape fused path: one launch covers stats + grad_input when each

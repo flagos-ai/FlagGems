@@ -54,10 +54,13 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("affine", [True, False])
 def test_batch_norm_with_update_backward(shape, dtype, affine):
-    # The op is dispatched through the ATen registration, so the test calls
-    # flag_gems.batch_norm_with_update_backward directly; flag_gems.use_gems()
-    # would reroute the reference comparison instead of the kernel under
-    # test, so the test stays in the upstream no-context style.
+    # The op is an explicit entry point only: there is no ATen registration
+    # for ``batch_norm_with_update_backward`` (ATen exposes no such operator;
+    # the training-mode forward is ``aten::_batch_norm_with_update``), so the
+    # test calls flag_gems.batch_norm_with_update_backward directly;
+    # flag_gems.use_gems() would reroute the reference comparison instead of
+    # the kernel under test, so the test stays in the upstream no-context
+    # style.
     C = shape[1]
     inp = torch.randn(size=shape, dtype=dtype, device=flag_gems.device)
     weight = (
@@ -162,6 +165,109 @@ def test_batch_norm_with_update_backward(shape, dtype, affine):
         utils.gems_assert_close(
             res_bias_grad, ref_bias_grad, dtype, reduce_dim=reduce_dim
         )
+
+
+@pytest.mark.batch_norm_with_update_backward
+def test_batch_norm_with_update_backward_empty_input():
+    # Zero-sized batch: Ns == 0. ATen's native_batch_norm_backward reduces over
+    # zero elements and returns zero-filled parameter gradients instead of
+    # raising; the empty-input guard must mimic that rather than hit
+    # ``1.0 / M`` -> ZeroDivisionError on the host.
+    C = 4
+    shape = (0, C, 8)
+    dtype = torch.float32
+    inp = torch.randn(size=shape, dtype=dtype, device=flag_gems.device)
+    grad_out = torch.randn(size=shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+    running_mean = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+    running_var = (
+        torch.abs(torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)) + 0.1
+    )
+
+    momentum = 0.1
+    eps = 1e-5
+    output_mask = [True, True, True]
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    ref_bias = utils.to_reference(bias, True)
+    ref_grad_out = utils.to_reference(grad_out, True)
+    ref_running_mean = utils.to_reference(running_mean.clone(), True)
+    ref_running_var = utils.to_reference(running_var.clone(), True)
+
+    (
+        _,
+        ref_save_mean,
+        ref_save_invstd,
+        _,
+    ) = torch.ops.aten._batch_norm_with_update(
+        ref_inp,
+        ref_weight,
+        ref_bias,
+        ref_running_mean,
+        ref_running_var,
+        momentum,
+        eps,
+    )
+
+    (
+        ref_in_grad,
+        ref_weight_grad,
+        ref_bias_grad,
+    ) = torch.ops.aten.native_batch_norm_backward(
+        ref_grad_out,
+        ref_inp,
+        ref_weight,
+        ref_running_mean,
+        ref_running_var,
+        ref_save_mean,
+        ref_save_invstd,
+        True,
+        eps,
+        output_mask,
+    )
+
+    (
+        _,
+        res_save_mean,
+        res_save_invstd,
+        _,
+    ) = flag_gems._batch_norm_with_update(
+        inp,
+        weight,
+        bias,
+        running_mean.clone(),
+        running_var.clone(),
+        momentum,
+        eps,
+    )
+
+    (
+        res_in_grad,
+        res_weight_grad,
+        res_bias_grad,
+    ) = flag_gems.batch_norm_with_update_backward(
+        grad_out,
+        inp,
+        weight,
+        running_mean,
+        running_var,
+        res_save_mean,
+        res_save_invstd,
+        True,
+        eps,
+        output_mask,
+    )
+
+    assert res_in_grad.shape == ref_in_grad.shape
+    assert res_weight_grad.shape == ref_weight_grad.shape
+    assert res_weight_grad.dtype == ref_weight_grad.dtype
+    assert res_bias_grad.shape == ref_bias_grad.shape
+    assert res_bias_grad.dtype == ref_bias_grad.dtype
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+    utils.gems_assert_close(res_weight_grad, ref_weight_grad, weight.dtype)
+    utils.gems_assert_close(res_bias_grad, ref_bias_grad, bias.dtype)
 
 
 @pytest.mark.batch_norm_with_update_backward
