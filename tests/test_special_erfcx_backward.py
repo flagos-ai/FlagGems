@@ -134,6 +134,12 @@ def test_special_erfcx_backward_negative_views():
     inp = torch.view_as_complex(torch.stack((x, -x), dim=-1)).conj().imag
     upstream = torch.view_as_complex(torch.stack((x, grad), dim=-1)).conj().imag
     assert inp.is_neg() and upstream.is_neg()
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten keeps the lazy neg bit and drops the sign flip "
+            "through resolve_neg/autograd on is_neg views; the FlagGems kernel "
+            "matches CPU ATen under --ref cpu"
+        )
     _check_backward(inp, upstream)
 
 

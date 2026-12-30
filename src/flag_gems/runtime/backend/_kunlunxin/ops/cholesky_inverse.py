@@ -753,24 +753,28 @@ class CholeskyInverseFunction(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad):
         L, inverse = ctx.saved_tensors
-        if L.numel() == 0:
-            return torch.empty_like(L), None
-        if grad.is_neg():
-            grad = grad.resolve_neg()
-        shape = L.shape
-        n = shape[-1]
-        batch_size = L.numel() // (n * n)
-        factor = L if L.is_contiguous() else L.contiguous()
-        factor = factor.view(batch_size, n, n)
-        g = grad if grad.is_contiguous() else grad.contiguous()
-        g = g.view(batch_size, n, n)
-        inv = inverse if inverse.is_contiguous() else inverse.contiguous()
-        inv = inv.view(batch_size, n, n)
-        if n <= 64:
-            output = _bwd_small(factor, inv, g, n, ctx.upper)
-        else:
-            output = _bwd_large(factor, inv, g, n, ctx.upper)
-        return output.view(shape), None
+        return cholesky_inverse_backward(grad, L, inverse, ctx.upper), None
+
+
+def cholesky_inverse_backward(grad, L, inverse, upper=False):
+    if L.numel() == 0:
+        return torch.empty_like(L)
+    if grad.is_neg():
+        grad = grad.resolve_neg()
+    shape = L.shape
+    n = shape[-1]
+    batch_size = L.numel() // (n * n)
+    factor = L if L.is_contiguous() else L.contiguous()
+    factor = factor.view(batch_size, n, n)
+    g = grad if grad.is_contiguous() else grad.contiguous()
+    g = g.view(batch_size, n, n)
+    inv = inverse if inverse.is_contiguous() else inverse.contiguous()
+    inv = inv.view(batch_size, n, n)
+    if n <= 64:
+        output = _bwd_small(factor, inv, g, n, upper)
+    else:
+        output = _bwd_large(factor, inv, g, n, upper)
+    return output.view(shape)
 
 
 def cholesky_inverse(a, upper=False):

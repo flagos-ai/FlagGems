@@ -955,7 +955,6 @@ softplus_backward_out:
     - [16, 16, 64, 64]
     - [32, 64, 64, 128]
   shape_desc: "N, C, H, W (backward input shape)"
-
 # log_softmax_out benchmark uses GenericBenchmarkExcluse1D; the platform file
 # replaces the generic one wholesale, so pin the same shape set explicitly.
 log_softmax_out:
@@ -965,3 +964,14 @@ log_softmax_out:
     - [4096, 4096]
     - [64, 512, 512]
   shape_desc: "(B), M, N"
+
+# max_pool2d_with_indices benchmark shapes (N, C, H, W), same as the
+# _MAX_POOL2D_SHAPES_4D list in benchmark/test_max_pool2d.py.
+max_pool2d_with_indices:
+  shapes:
+    - [4, 3, 224, 224]
+    - [16, 64, 56, 56]
+    - [32, 128, 28, 28]
+    - [64, 256, 14, 14]
+    - [128, 512, 7, 7]
+  shape_desc: "N, C, H, W"
