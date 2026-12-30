@@ -624,11 +624,9 @@ def _min_flat(inp, out, device):
     pad_val = _pad_value(inp.dtype)
     is_fp = inp.dtype.is_floating_point
     if numel == 0:
-        buf = torch.full((block,), pad_val, dtype=inp.dtype, device=device)
-        min_kernel_1[(1, 1)](
-            buf, out, 0, block, False, IS_FP=is_fp, buffer_size_limit=2048
+        raise RuntimeError(
+            "min(): Expected reduction dim to be specified for input.numel() == 0."
         )
-        return
     if numel <= block:
         buf = torch.full((block,), pad_val, dtype=inp.dtype, device=device)
         buf[:numel].copy_(flat)
@@ -838,6 +836,8 @@ def min_dim_triton_kernel(
     else:
         min_val = tl.min(x, axis=1)
     eq = (x == min_val[:, None]) & ncmask[None, :]
+    if IS_FP:
+        eq = eq & ~is_nan
     min_idx = tl.min(tl.where(eq, ncols[None, :], N), axis=1)
     # Keep the argmin in the logical dimension even when no logical element
     # matched (e.g. an all-NaN row); the fallback is the first logical index.
@@ -1256,20 +1256,19 @@ def _min_backward_global(grad_output, inp, result):
     return out
 
 
-def _min_backward_dim(grad_output, inp, indices, dim):
+def _min_backward_dim(grad_output, shape, dtype, device, indices, dim):
     """Adjoint of `min.dim`: scatter the upstream gradient at the argmin."""
     if dim < 0:
-        dim += inp.ndim
-    shape = inp.shape
+        dim += len(shape)
     n_reduce = shape[dim]
     inner = 1
     for size in shape[dim + 1 :]:
         inner *= size
-    n_elements = inp.numel()
+    n_elements = shape.numel()
     # One scattered gradient per (outer, inner) pair: n_elements // n_reduce
     # is already outer * inner, the flattened output value count.
     n_values = n_elements // n_reduce if n_reduce else 0
-    out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    out = torch.empty(shape, dtype=dtype, device=device)
     if n_elements == 0:
         return out
     grad = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
@@ -1277,9 +1276,10 @@ def _min_backward_dim(grad_output, inp, indices, dim):
     out.zero_()
     if n_values == 0:
         return out
-    grid, block, need_mask, wide = _scatter_plan(n_values)
+    grid, block, need_mask, _ = _scatter_plan(n_values)
+    wide = n_elements >= 2**31
     step = grid[0] * block
-    with torch_device_fn.device(inp.device):
+    with torch_device_fn.device(device):
         base = 0
         while base < n_values:
             count = builtins.min(grid[0], triton.cdiv(n_values - base, block))
@@ -1319,7 +1319,8 @@ class _MinDimFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, keepdim):
         values, indices = _min_dim_impl(inp, dim, keepdim)
-        ctx.save_for_backward(inp, indices)
+        ctx.save_for_backward(indices)
+        ctx.meta = (inp.shape, inp.dtype, inp.device)
         ctx.dim = dim
         ctx.mark_non_differentiable(indices)
         return values, indices
@@ -1328,8 +1329,8 @@ class _MinDimFunction(torch.autograd.Function):
     def backward(ctx, grad_values, grad_indices):
         if grad_values is None:
             return None, None, None
-        inp, indices = ctx.saved_tensors
-        return _min_backward_dim(grad_values, inp, indices, ctx.dim), None, None
+        (indices,) = ctx.saved_tensors
+        return _min_backward_dim(grad_values, *ctx.meta, indices, ctx.dim), None, None
 
 
 def min_dim(inp, dim=None, keepdim=False):

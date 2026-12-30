@@ -342,13 +342,7 @@ def test_min_backward_all_nan(shape, dtype):
     assert bool(torch.isnan(ref_out))
     utils.gems_assert_close(res_dx, ref_dx, dtype)
     assert int(torch.count_nonzero(res_dx.detach().cpu())) == inp.numel()
-    expected = torch.full(shape, 1.0 / inp.numel())
-    torch.testing.assert_close(
-        res_dx.detach().cpu().float(),
-        expected,
-        atol=1e-4,
-        rtol=flag_gems.testing.RESOLUTION[dtype],
-    )
+    utils.gems_assert_equal(res_dx, ref_dx)
 
 
 @pytest.mark.min_backward
@@ -400,3 +394,27 @@ def test_min_backward_grid_stride_and_large_grid_limit(monkeypatch):
     (grad,) = torch.autograd.grad(flag_gems.min(inp), inp)
     (ref_grad,) = torch.autograd.grad(torch.min(ref_inp), ref_inp)
     torch.testing.assert_close(grad, ref_grad, rtol=0, atol=0)
+
+
+@pytest.mark.min_dim
+@pytest.mark.min_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX padded reduction")
+def test_klx_min_nan_inf_index():
+    x = torch.tensor(
+        [[float("nan")] * 2, [float("inf")] * 2, [float("nan")] * 2],
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    val, idx = flag_gems.min_dim(x, dim=0, keepdim=False)
+    utils.gems_assert_equal(idx, torch.ones(2, dtype=torch.long))
+    with torch.no_grad():
+        x.zero_()
+    val.backward(torch.ones_like(val))
+    utils.gems_assert_equal(x.grad, torch.tensor([[0.0, 0.0], [1.0, 1.0], [0.0, 0.0]]))
+
+
+@pytest.mark.min
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX global reduction")
+def test_klx_min_empty():
+    with pytest.raises(RuntimeError):
+        flag_gems.min(torch.empty(0, device=flag_gems.device))
