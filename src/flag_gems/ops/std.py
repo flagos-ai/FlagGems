@@ -691,9 +691,11 @@ def _std_backward_impl(
     if (
         x.dtype == torch.complex64
         and runtime.device.vendor_name == "enflame"
-        and runtime.backend.BackendArchEvent().arch == "gcu300"
         and grad_mean is None
         and grad_std is not None
+        and x.is_contiguous()
+        and grad_std.is_contiguous()
+        and runtime.backend.BackendArchEvent().arch == "gcu300"
         and not native_empty_dim_correction_one
         and not global_complex_nan
         and pair_axis < 0

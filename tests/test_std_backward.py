@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -302,3 +304,82 @@ def test_std_backward_enflame_grid_limit(dtype, width):
     (got,) = torch.autograd.grad(actual, inp, upstream.to(inp.device))
     (want,) = torch.autograd.grad(expected, ref, upstream.double())
     utils.gems_assert_close(got.cpu(), want.to(dtype), dtype, rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.std_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame"
+    or flag_gems.runtime.backend.BackendArchEvent().arch != "gcu300",
+    reason="GCU300 contiguous complex backward path",
+)
+@pytest.mark.parametrize(
+    "shape,dim,transposed,broadcast,special,fast",
+    [
+        ((7, 129), 1, False, False, False, True),
+        ((3, 17, 5), 1, False, False, False, True),
+        ((2, 3, 1, 7, 5), (1, 3), False, False, False, True),
+        ((3, 17, 7), (0, 2), False, False, False, False),
+        ((3, 17, 7), 1, False, True, False, False),
+        ((7, 17), 1, True, False, False, False),
+        ((3, 17, 5), 1, False, False, True, True),
+    ],
+)
+def test_std_backward_gcu300_contiguous_complex(
+    shape, dim, transposed, broadcast, special, fast, monkeypatch
+):
+    # Independently verify both the contiguous route and the unmodified
+    # fallback using actual public dispatch, arbitrary reduction tails,
+    # noncontiguous reductions/upstream, and nonfinite saved states.
+    generator = torch.Generator(device="cpu").manual_seed(13161)
+    source = torch.randn(shape, dtype=torch.complex64, generator=generator)
+    if transposed:
+        source = source.T
+    if special:
+        source[0, :, 0] = complex(-0.0, 0.0)
+        source[1, 0, 1] = complex(float("nan"), 1.0)
+        source[2, 0, 2] = complex(float("inf"), -1.0)
+    ref_inp = source.to(torch.complex128).detach().requires_grad_()
+    inp = (
+        torch.view_as_complex(torch.view_as_real(source).to(flag_gems.device))
+        .detach()
+        .requires_grad_()
+    )
+    assert inp.stride() == source.stride()
+    ref = torch.std(ref_inp, dim=dim, correction=1)
+    actual = flag_gems.std(inp, dim=dim, correction=1)
+    if broadcast:
+        scalar = torch.randn((), generator=generator)
+        grad_ref = scalar.expand(ref.shape)
+        grad = scalar.to(inp.device).expand(actual.shape)
+    else:
+        grad_ref = torch.randn(ref.shape, generator=generator)
+        grad = grad_ref.to(inp.device)
+    vendor = importlib.import_module(
+        "flag_gems.runtime.backend._enflame.gcu300.ops.std"
+    )
+    original = vendor._std_backward_complex_contiguous
+    hits = []
+
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        hits.append(result is not None)
+        return result
+
+    monkeypatch.setattr(vendor, "_std_backward_complex_contiguous", observe)
+    (got,) = torch.autograd.grad(actual, inp, grad)
+    (want,) = torch.autograd.grad(ref, ref_inp, grad_ref.double())
+    expected_hits = (
+        [] if not inp.is_contiguous() or not grad.is_contiguous() else [fast]
+    )
+    assert hits == expected_hits
+    utils.gems_assert_close(
+        actual.cpu(), ref.float(), torch.float32, rtol=2e-4, atol=2e-5, equal_nan=True
+    )
+    utils.gems_assert_close(
+        got.cpu(),
+        want.to(torch.complex64),
+        torch.complex64,
+        rtol=2e-4,
+        atol=2e-5,
+        equal_nan=True,
+    )
