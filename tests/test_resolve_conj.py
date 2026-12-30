@@ -98,3 +98,31 @@ def test_resolve_conj_identity_and_backward():
     result = flag_gems.resolve_conj(x.conj())
     (actual,) = torch.autograd.grad(result, x, grad)
     utils.gems_assert_equal(actual.cpu(), grad.conj().cpu())
+
+
+@pytest.mark.resolve_conj
+@_generic_resolver
+@pytest.mark.parametrize("negative", [False, True])
+def test_resolve_conj_strided_view(negative):
+    # Use a CPU reference even on Ascend: its native complex ops are limited.
+    # Leave a partial tile after the nonzero offset and gaps in both axes.
+    words = torch.arange(9 * 519 * 2, dtype=torch.float32).reshape(9, 519, 2)
+    reference = torch.view_as_complex(words)
+    source = reference.to(flag_gems.device)
+
+    def view(t):
+        v = t[1::2, 1::2].T.conj()
+        return torch._neg_view(v) if negative else v
+
+    x = view(source)
+    expected = torch.resolve_conj(view(reference))
+    result = flag_gems.resolve_conj(x)
+    assert x.is_conj() and x.is_neg() == negative
+    assert not result.is_conj() and not result.is_neg()
+    assert not torch._C._is_alias_of(result, x)
+    assert result.device == x.device and result.stride() == expected.stride()
+    utils.gems_assert_equal(
+        torch.view_as_real(result.cpu()).view(torch.int32),
+        torch.view_as_real(expected).view(torch.int32),
+    )
+    utils.gems_assert_equal(source.cpu(), reference)
