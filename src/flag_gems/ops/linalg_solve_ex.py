@@ -17,6 +17,7 @@
 # Triton implementation of linalg_solve_ex.
 # Solves AX = B via fused LU decomposition + triangular solves in a single kernel.
 # Returns (result, info) where info indicates singularity status.
+import contextlib
 import logging
 import math
 
@@ -24,9 +25,37 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import libentry
 
+try:
+    from triton.knobs import autotuning as _autotuning_knobs
+except (ImportError, ModuleNotFoundError):
+    # Triton < 3.6 does not have triton.knobs module
+    _autotuning_knobs = None
+
 logger = logging.getLogger(__name__)
+_IS_ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
+
+
+@contextlib.contextmanager
+def _disable_aabs():
+    """Temporarily disable FlagTree AABS while launching this kernel.
+
+    AABS re-sizes the tl.arange-driven BLOCK_K from the K extent, so a launch
+    that already passes BLOCK_K explicitly binds the argument twice and raises
+    "got multiple values for keyword argument 'BLOCK_K'". The kernel derives
+    both block sizes on the host, so the adjusted configs are not needed.
+    """
+    adjust_block_size = getattr(_autotuning_knobs, "adjust_block_size", None)
+    if adjust_block_size is None:
+        yield
+        return
+    _autotuning_knobs.adjust_block_size = False
+    try:
+        yield
+    finally:
+        _autotuning_knobs.adjust_block_size = adjust_block_size
 
 
 @libentry()
@@ -98,16 +127,28 @@ def linalg_solve_ex_kernel(
     info_val = 0
     k = 0
     while k < n:
-        # Find pivot: argmax |LU[k:n, k]|
-        max_val = tl.abs(tl.load(lu_base + k * lu_row_stride + k))
-        pivot_row = k
-        i = k + 1
-        while i < n:
-            val = tl.abs(tl.load(lu_base + i * lu_row_stride + k))
-            if val > max_val:
-                max_val = val
-                pivot_row = i
-            i += 1
+        if _IS_ASCEND:
+            # Ascend's TritonToLinalg conversion cannot legalize the scalar
+            # tl.abs inside the nested pivot loop (unresolved materialization
+            # from scalar to tensor<1xf32>); reduce the loaded column as a
+            # vector instead. Ties keep the first row, matching the scalar
+            # loop below and LAPACK.
+            in_rows = (a_cols >= k) & a_col_mask
+            piv_col = tl.load(
+                lu_base + a_cols * lu_row_stride + k, mask=in_rows, other=0.0
+            )
+            pivot_row = tl.argmax(tl.where(in_rows, tl.abs(piv_col), -1.0), axis=0)
+        else:
+            # Find pivot: argmax |LU[k:n, k]|
+            max_val = tl.abs(tl.load(lu_base + k * lu_row_stride + k))
+            pivot_row = k
+            i = k + 1
+            while i < n:
+                val = tl.abs(tl.load(lu_base + i * lu_row_stride + k))
+                if val > max_val:
+                    max_val = val
+                    pivot_row = i
+                i += 1
 
         # Swap rows k and pivot_row - vectorized
         if pivot_row != k:
@@ -253,7 +294,7 @@ def linalg_solve_ex(A, B, *, left=True, check_errors=False):
 
     grid = (batch,)
 
-    with torch.no_grad():
+    with torch.no_grad(), _disable_aabs():
         linalg_solve_ex_kernel[grid](
             A_work,
             LU,

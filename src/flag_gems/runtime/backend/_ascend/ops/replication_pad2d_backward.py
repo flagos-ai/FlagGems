@@ -3,25 +3,30 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.runtime.driver as driver
 
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
-# rows owned by one program.  Only the accumulator row-vectors are live at a
-# time, so this does NOT cost UB: every buffer is 1xWN regardless of R.
-DEFAULT_R = 16
+# Rows owned by one program. Only the accumulator row-vectors are live at a
+# time, so this does not cost UB: every buffer is 1xWN regardless of R.
+TARGET_ROW_PROGRAMS = 128
+
+
+def get_npu_properties():
+    device = torch.npu.current_device()
+    return driver.active.utils.get_device_properties(device)
 
 
 @triton.jit
 def _backward_rows_kernel(
     gop,
     gip,
-    CO,
-    OH,
-    OW,
-    H,
-    W,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    H: tl.constexpr,
+    W: tl.constexpr,
     PL: tl.constexpr,
     PR: tl.constexpr,
     PT: tl.constexpr,
@@ -35,7 +40,7 @@ def _backward_rows_kernel(
 ):
     pid = ext.program_id(0)
     n_row_blocks = (H + R - 1) // R
-    nc = CO + pid // n_row_blocks
+    nc = pid // n_row_blocks
     j0 = (pid % n_row_blocks) * R
     c_out = nc * OH * OW
     c_in = nc * H * W
@@ -213,94 +218,103 @@ def _backward_rows_kernel(
 def _backward_wide_k1(
     gop,
     gip,
-    CO,
-    OH,
-    OW,
-    H,
-    W,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    H: tl.constexpr,
+    W: tl.constexpr,
+    NTILES,
     PL: tl.constexpr,
     PR: tl.constexpr,
     PT: tl.constexpr,
     R: tl.constexpr,
     WN: tl.constexpr,
+    TILES_PER_PROG: tl.constexpr,
 ):
     pid = ext.program_id(0)
     nrb = (H + R - 1) // R
-    nc = CO + pid // nrb
-    j0 = (pid % nrb) * R
-    c_out = nc * OH * OW
-    c_in = nc * H * W
-    rr = j0 + tl.arange(0, R)
     iw = tl.arange(0, WN)
-    m = rr < H
 
-    A = tl.load(
-        gop + c_out + (rr + PT)[:, None] * OW + (PL + iw)[None, :],
-        mask=m[:, None],
-        other=0.0,
-    )
-    # Horizontal pad columns of the aligned row fold onto its two edge lanes.
-    # A width of one also goes through a 2-wide tile with the second lane masked
-    # off: the plain strided R-vector this replaces lowers ~100x slower on bf16,
-    # while a degenerate [R x 1] tile lowers ~100x slower on fp16, so neither
-    # width can use its "natural" form.  The masked second lane is never read.
-    if PL == 1:
-        one = tl.arange(0, 2)[None, :]
-        L = tl.sum(
-            tl.load(
-                gop + c_out + (rr + PT)[:, None] * OW + one,
-                mask=m[:, None] & (one == 0),
-                other=0.0,
-            ),
-            axis=1,
-        )
-        A = tl.where(iw[None, :] == 0, A + L[:, None], A)
-    elif PL > 1:
-        L = tl.sum(
-            tl.load(
-                gop + c_out + (rr + PT)[:, None] * OW + tl.arange(0, PL)[None, :],
+    # One program per vector core, so each walks TILES_PER_PROG tiles.
+    for idx in tl.range(0, TILES_PER_PROG):
+        t = pid * TILES_PER_PROG + idx
+        if t < NTILES:
+            nc = t // nrb
+            j0 = (t % nrb) * R
+            c_out = nc * OH * OW
+            c_in = nc * H * W
+            rr = j0 + tl.arange(0, R)
+            m = rr < H
+
+            A = tl.load(
+                gop + c_out + (rr + PT)[:, None] * OW + (PL + iw)[None, :],
                 mask=m[:, None],
                 other=0.0,
-            ),
-            axis=1,
-        )
-        A = tl.where(iw[None, :] == 0, A + L[:, None], A)
-    if PR == 1:
-        one = tl.arange(0, 2)[None, :]
-        Rv = tl.sum(
-            tl.load(
-                gop + c_out + (rr + PT)[:, None] * OW + (PL + W + one),
-                mask=m[:, None] & (one == 0),
-                other=0.0,
-            ),
-            axis=1,
-        )
-        A = tl.where(iw[None, :] == W - 1, A + Rv[:, None], A)
-    elif PR > 1:
-        Rv = tl.sum(
-            tl.load(
-                gop
-                + c_out
-                + (rr + PT)[:, None] * OW
-                + (PL + W + tl.arange(0, PR))[None, :],
-                mask=m[:, None],
-                other=0.0,
-            ),
-            axis=1,
-        )
-        A = tl.where(iw[None, :] == W - 1, A + Rv[:, None], A)
-    tl.store(gip + c_in + rr[:, None] * W + iw[None, :], A, mask=m[:, None])
+            )
+            # Horizontal pad columns of the aligned row fold onto its two edge
+            # lanes.  A width of one also goes through a 2-wide tile with the
+            # second lane masked off: the plain strided R-vector this replaces
+            # lowers ~100x slower on bf16, while a degenerate [R x 1] tile
+            # lowers ~100x slower on fp16, so neither width can use its
+            # "natural" form.  The masked second lane is never read.
+            if PL == 1:
+                one = tl.arange(0, 2)[None, :]
+                L = tl.sum(
+                    tl.load(
+                        gop + c_out + (rr + PT)[:, None] * OW + one,
+                        mask=m[:, None] & (one == 0),
+                        other=0.0,
+                    ),
+                    axis=1,
+                )
+                A = tl.where(iw[None, :] == 0, A + L[:, None], A)
+            elif PL > 1:
+                L = tl.sum(
+                    tl.load(
+                        gop
+                        + c_out
+                        + (rr + PT)[:, None] * OW
+                        + tl.arange(0, PL)[None, :],
+                        mask=m[:, None],
+                        other=0.0,
+                    ),
+                    axis=1,
+                )
+                A = tl.where(iw[None, :] == 0, A + L[:, None], A)
+            if PR == 1:
+                one = tl.arange(0, 2)[None, :]
+                Rv = tl.sum(
+                    tl.load(
+                        gop + c_out + (rr + PT)[:, None] * OW + (PL + W + one),
+                        mask=m[:, None] & (one == 0),
+                        other=0.0,
+                    ),
+                    axis=1,
+                )
+                A = tl.where(iw[None, :] == W - 1, A + Rv[:, None], A)
+            elif PR > 1:
+                Rv = tl.sum(
+                    tl.load(
+                        gop
+                        + c_out
+                        + (rr + PT)[:, None] * OW
+                        + (PL + W + tl.arange(0, PR))[None, :],
+                        mask=m[:, None],
+                        other=0.0,
+                    ),
+                    axis=1,
+                )
+                A = tl.where(iw[None, :] == W - 1, A + Rv[:, None], A)
+            tl.store(gip + c_in + rr[:, None] * W + iw[None, :], A, mask=m[:, None])
 
 
 @triton.jit
 def _backward_wide_k2(
     gop,
     gip,
-    CO,
-    OH,
-    OW,
-    H,
-    W,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    H: tl.constexpr,
+    W: tl.constexpr,
     PL: tl.constexpr,
     PR: tl.constexpr,
     PT: tl.constexpr,
@@ -312,7 +326,7 @@ def _backward_wide_k2(
     CNH: tl.constexpr,
 ):
     pid = ext.program_id(0)
-    nc = CO + pid
+    nc = pid
     c_out = nc * OH * OW
     c_in = nc * H * W
     iw = tl.arange(0, WN)
@@ -415,11 +429,10 @@ def _backward_wide_k2(
 def _backward_wide_merged(
     gop,
     gip,
-    CO,
-    OH,
-    OW,
-    H,
-    W,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    H: tl.constexpr,
+    W: tl.constexpr,
     PL: tl.constexpr,
     PR: tl.constexpr,
     PT: tl.constexpr,
@@ -432,7 +445,7 @@ def _backward_wide_merged(
 ):
     pid = ext.program_id(0)
     nrb = (H + R - 1) // R
-    nc = CO + pid // nrb
+    nc = pid // nrb
     j0 = (pid % nrb) * R
     c_out = nc * OH * OW
     c_in = nc * H * W
@@ -656,10 +669,11 @@ def _replication_pad2d_backward_impl(
 
     itemsize = grad_output.element_size()
 
-    # The launch plan depends only on the input geometry -- W decides whether a
-    # row is a plain DMA block, H decides how many rows one program owns -- so
-    # the cache key is just (H, W) and the hot path pays one 2-tuple hash.
-    plan = _plan_cache.get((H, W))
+    # W decides whether a row is a plain DMA block. The fallback row count also
+    # uses the number of images so small-channel tensors expose enough parallel
+    # work while high-channel tensors avoid thousands of tiny programs.
+    plan_key = (n_images, H, W)
+    plan = _plan_cache.get(plan_key)
     if plan is None:
         # WIDTH: the widest row is a plain DMA block when W equals its padded
         # arange width (W a power of two); otherwise lanes past W are masked.
@@ -669,9 +683,12 @@ def _replication_pad2d_backward_impl(
         else:
             w_width = triton.next_power_of_2(W)
             full = False
-        rows_per_block = max(1, min(H, max(DEFAULT_R, (H + 255) // 256)))
+        rows_per_block = max(
+            1,
+            min(H, (n_images * H + TARGET_ROW_PROGRAMS - 1) // TARGET_ROW_PROGRAMS),
+        )
         plan = (w_width, full, rows_per_block)
-        _plan_cache[(H, W)] = plan
+        _plan_cache[plan_key] = plan
     w_width, full, rows_per_block = plan
 
     # 2D-tile paths: only for the shapes they are designed and tested for -- a
@@ -711,7 +728,6 @@ def _replication_pad2d_backward_impl(
             _backward_wide_merged[grid](
                 grad_output,
                 out,
-                0,
                 OH,
                 OW,
                 H,
@@ -732,26 +748,31 @@ def _replication_pad2d_backward_impl(
             # Large: splitting the op in two lets both launches use the biggest
             # 2D tile UB allows, which is what saturates DMA here.
             #
-            # R * WN tiles keep the 2D copies far below the UB cap.  The budget
-            # is in BYTES, and 16384 elements was tuned for 2-byte dtypes, so
-            # scale the element cap by element size: fp32 must use half the rows
-            # of fp16/bf16 or the [R x W] tile overflows the 192KB UB and fails
-            # to compile.
-            r_wide = max(1, min(H, (16384 * 2 // itemsize) // W))
-            grid = (n_images * triton.cdiv(H, r_wide),)
+            # CANN 9.0 enables multi-buffering, so keep the aligned tile at or
+            # below 8192 elements to leave UB room for edge-fold temporaries.
+            r_wide = max(1, min(H, 8192 // W))
+            row_blocks = triton.cdiv(H, r_wide)
+            n_tiles = n_images * row_blocks
+
+            # CANN caps blockDim at 65535, while only one wave of vector cores
+            # runs at once. Let each program walk multiple tiles.
+            CORE_NUM = get_npu_properties()["num_vectorcore"]
+            tiles_per_prog = triton.cdiv(n_tiles, CORE_NUM)
+            grid = (triton.cdiv(n_tiles, tiles_per_prog),)
             _backward_wide_k1[grid](
                 grad_output,
                 out,
-                0,
                 OH,
                 OW,
                 H,
                 W,
+                n_tiles,
                 pad_left,
                 pad_right,
                 pad_top,
                 r_wide,
                 w_width,
+                tiles_per_prog,
             )
             # K1 already seeded rows 0/H-1 with the aligned value; K2 rewrites
             # them with every vertical contribution.  Skip it entirely when
@@ -762,7 +783,6 @@ def _replication_pad2d_backward_impl(
                 _backward_wide_k2[(n_images,)](
                     grad_output,
                     out,
-                    0,
                     OH,
                     OW,
                     H,
@@ -786,7 +806,6 @@ def _replication_pad2d_backward_impl(
     _backward_rows_kernel[grid](
         grad_output,
         out,
-        0,
         OH,
         OW,
         H,

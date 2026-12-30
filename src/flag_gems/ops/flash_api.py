@@ -1116,7 +1116,7 @@ def mha_fwd(
         # Do kernel dispatching
         def dispatch(B, H, Q, K, D, params):
             num_sms = torch_device_fn.get_device_properties(
-                "cuda"
+                q_device
             ).multi_processor_count
 
             # Try bh parallel
@@ -1169,6 +1169,8 @@ def mha_fwd(
                         "lse_split_stride": lse_splits.stride(0),
                         "out_b_stride": out.stride(0),
                         "out_s_stride": out.stride(-3),
+                        # Head stride is the second-to-last dim of the BSHD view;
+                        # stride(-1) is the contiguous head-size stride.
                         "out_h_stride": out.stride(-2),
                         "out_splits_ptr": out_splits,
                         "lse_splits_ptr": lse_splits,

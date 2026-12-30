@@ -27,14 +27,53 @@ device = device.name
 
 
 @triton.jit
-def _lanczos3(x):
+def _sin_f32(a):
+    """Accurate sin(a) in float32.
+
+    The CANN libdevice sin is low-accuracy on Ascend and biases the Lanczos
+    weights enough to exceed the fp32 tolerance.  Reduce a = k*pi/2 + r with
+    fused multiply-adds and a two-part pi/2, then evaluate degree-13 sin and
+    degree-10 cos polynomials on [-pi/4, pi/4] (max error ~6e-8).
+    """
+    k = tl.floor(a * 0.6366197723675814 + 0.5)
+    r = tl.math.fma(-k, 1.5707963705062866, a)
+    r = tl.math.fma(-k, -4.371138828673793e-08, r)
+    r2 = r * r
+    cp = -2.755731922398589e-07
+    cp = cp * r2 + 2.48015873015873e-05
+    cp = cp * r2 + -0.001388888888888889
+    cp = cp * r2 + 0.041666666666666664
+    cp = cp * r2 + -0.5
+    cos_r = cp * r2 + 1.0
+    sp = 1.6059043836821613e-10
+    sp = sp * r2 + -2.505210838544172e-08
+    sp = sp * r2 + 2.755731922398589e-06
+    sp = sp * r2 + -1.984126984126984e-04
+    sp = sp * r2 + 8.333333333333333e-03
+    sp = sp * r2 + -1.6666666666666666e-01
+    sp = sp * r2 + 1.0
+    sin_r = r * sp
+    q = k.to(tl.int32) & 3
+    return tl.where(
+        q == 0, sin_r, tl.where(q == 1, cos_r, tl.where(q == 2, -sin_r, -cos_r))
+    )
+
+
+@triton.jit
+def _lanczos3(x, IS_FP64: tl.constexpr):
     abs_x = tl.abs(x)
     pix = x * 3.141592653589793
     pix_over_three = pix / 3.0
-    sinc_x = tl.where(abs_x == 0.0, 1.0, tl.sin(pix) / pix)
-    sinc_x_over_three = tl.where(
-        abs_x == 0.0, 1.0, tl.sin(pix_over_three) / pix_over_three
-    )
+    if IS_FP64:
+        sinc_x = tl.where(abs_x == 0.0, 1.0, tl.sin(pix) / pix)
+        sinc_x_over_three = tl.where(
+            abs_x == 0.0, 1.0, tl.sin(pix_over_three) / pix_over_three
+        )
+    else:
+        sinc_x = tl.where(abs_x == 0.0, 1.0, _sin_f32(pix) / pix)
+        sinc_x_over_three = tl.where(
+            abs_x == 0.0, 1.0, _sin_f32(pix_over_three) / pix_over_three
+        )
     return tl.where(abs_x < 3.0, sinc_x * sinc_x_over_three, 0.0)
 
 
@@ -63,7 +102,7 @@ def _lanczos_weights_kernel(
 
     for tap in range(MAX_TAPS):
         tap_mask = mask & (tap < index_size)
-        weight = _lanczos3((tap + index_min - center + 0.5) * INVSCALE)
+        weight = _lanczos3((tap + index_min - center + 0.5) * INVSCALE, IS_FP64)
         weight = tl.where(tap_mask, weight, 0.0)
         tl.store(weights + offsets * MAX_TAPS + tap, weight, mask=mask)
         total_weight += weight
@@ -123,9 +162,10 @@ def _lanczos_horizontal_kernel(
                 other=0.0,
             )
         else:
-            weight = _lanczos3((tap + index_min - center + 0.5) * INVSCALE)
+            weight = _lanczos3((tap + index_min - center + 0.5) * INVSCALE, IS_FP64)
+        input_offset = (row * input_w + index_min + tap).to(tl.int32)
         sample = tl.load(
-            input + row * input_w + index_min + tap,
+            input + input_offset,
             mask=tap_mask,
             other=0.0,
         ).to(compute_dtype)
@@ -184,8 +224,10 @@ def _lanczos_vertical_kernel(
                 other=0.0,
             )
         else:
-            weight = _lanczos3((tap + index_min - center + 0.5) * INVSCALE)
-        input_offset = (nc * input_h + index_min + tap) * output_w + output_x
+            weight = _lanczos3((tap + index_min - center + 0.5) * INVSCALE, IS_FP64)
+        input_offset = ((nc * input_h + index_min + tap) * output_w + output_x).to(
+            tl.int32
+        )
         sample = tl.load(input + input_offset, mask=tap_mask, other=0.0).to(
             compute_dtype
         )
@@ -382,7 +424,7 @@ def _upsample_lanczos2d_aa(
     scales_h: Optional[float] = None,
     scales_w: Optional[float] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS UPSAMPLE LANCZOS2D AA")
+    logger.debug("GEMS UPSAMPLE_LANCZOS2D_AA")
     output_size = _validate(input, output_size)
     channels_last = input.is_contiguous(memory_format=torch.channels_last)
     if input.shape[0] == 0:
@@ -398,7 +440,15 @@ def _upsample_lanczos2d_aa(
             scales_w,
         )
     if channels_last:
-        output = output.contiguous(memory_format=torch.channels_last)
+        n, c, h, w = output.shape
+        converted = torch.empty_strided(
+            output.shape,
+            (h * w * c, 1, w * c, c),
+            dtype=output.dtype,
+            device=output.device,
+        )
+        converted.copy_(output)
+        output = converted
     return output
 
 

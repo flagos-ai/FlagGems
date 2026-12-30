@@ -13,19 +13,23 @@
 # limitations under the License.
 
 import logging
-import struct
+import numbers
 
 import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
+from torch.autograd.graph import increment_version
 
+from flag_gems.ops.div import _trunc_divide_scalars as trunc_div_scalars
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.scalar_promotion import promoted_dtypes, validate_inplace_cast
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 div_rn = tl_extra_shim.div_rn
+fmod = tl_extra_shim.fmod
 
 config_ = CodeGenConfig(
     512,
@@ -42,19 +46,30 @@ config_ = CodeGenConfig(
 @pointwise_dynamic(promotion_methods=[(0, 1, "INT_TO_FLOAT")], config=config_)
 @triton.jit
 def true_div_func(x, y):
-    return x / y
+    # Integer operands promote to fp32 (INT_TO_FLOAT); casting both sides
+    # also avoids Triton's signedness-mismatch error for uint8/int8 mixtures.
+    if x.type.scalar.is_int() | y.type.scalar.is_int():
+        return x.to(tl.float32) / y.to(tl.float32)
+    else:
+        return x / y
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def true_div_func_tensor_scalar(x, y):
-    return x / y
+    if x.type.scalar.is_int():
+        return x.to(tl.float32) / tl.cast(y, tl.float32)
+    else:
+        return x / y
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def true_div_func_scalar_tensor(x, y):
-    return x / y
+    if x.type.scalar.is_int() | y.type.scalar.is_int():
+        return tl.cast(x, tl.float32) / y.to(tl.float32)
+    else:
+        return x / y
 
 
 # Tuned scalar-path variants (config_): the untuned kernels above are
@@ -72,7 +87,10 @@ DIV_SCALAR_CFG_THRESHOLD = 1 << 20
 )
 @triton.jit
 def true_div_func_tensor_scalar_cfg(x, y):
-    return x / y
+    if x.type.scalar.is_int():
+        return x.to(tl.float32) / tl.cast(y, tl.float32)
+    else:
+        return x / y
 
 
 @pointwise_dynamic(
@@ -80,7 +98,10 @@ def true_div_func_tensor_scalar_cfg(x, y):
 )
 @triton.jit
 def true_div_func_scalar_tensor_cfg(x, y):
-    return x / y
+    if x.type.scalar.is_int() | y.type.scalar.is_int():
+        return tl.cast(x, tl.float32) / y.to(tl.float32)
+    else:
+        return x / y
 
 
 # fp32-only unroll-16 variant of the tuned scalar kernel: measured on XPU for
@@ -109,7 +130,10 @@ CFG_UNROLL16 = CodeGenConfig(
 )
 @triton.jit
 def true_div_func_tensor_scalar_cfg16(x, y):
-    return x / y
+    if x.type.scalar.is_int():
+        return x.to(tl.float32) / tl.cast(y, tl.float32)
+    else:
+        return x / y
 
 
 # Tensor/tensor unroll-16 variant (CFG_UNROLL16): measured on XPU with
@@ -130,7 +154,10 @@ DIV_TENSOR_U16_MIN_NUMEL = 1 << 22  # 4M
 @pointwise_dynamic(promotion_methods=[(0, 1, "INT_TO_FLOAT")], config=CFG_UNROLL16)
 @triton.jit
 def true_div_func_u16(x, y):
-    return x / y
+    if x.type.scalar.is_int() | y.type.scalar.is_int():
+        return x.to(tl.float32) / y.to(tl.float32)
+    else:
+        return x / y
 
 
 # --- small/medium tensor-tensor true_divide fast path ---------------------------------
@@ -486,7 +513,7 @@ def true_divide_tensor(A, B):
     logger.debug("GEMS_KUNLUNXIN TRUE_DIVIDE_TENSOR")
     # keep the dispatch-contract log line expected by tests/test_true_divide.py
     # (caplog on logger "flag_gems.ops.true_divide", same pattern as special_erf)
-    logging.getLogger("flag_gems.ops.true_divide").debug("GEMS TRUE_DIVIDE")
+    logging.getLogger(__name__).debug("GEMS TRUE_DIVIDE")
     return true_divide(A, B)
 
 
@@ -523,25 +550,37 @@ def true_divide_out(A, B, out):
 def true_divide_(A, B):
     logger.debug("GEMS_KUNLUNXIN TRUE_DIVIDE_")
     if A.is_complex():
-        return _complex_true_divide(A, B, out=A)
-    if isinstance(B, torch.Tensor):
-        if (
-            A.dtype in (torch.float16, torch.float32)
-            and A.numel() >= DIV_TENSOR_U16_MIN_NUMEL
-        ):
-            return true_div_func_u16(A, B, out0=A)
-        if _div_small_eligible(A, B):
-            return _true_divide_fast(A, B, A)
-        return true_div_func(A, B, out0=A)
+        out = _complex_true_divide(A, B, out=A)
     else:
-        if A.numel() >= DIV_SCALAR_CFG_THRESHOLD:
-            if A.dtype == torch.float32:
-                return true_div_func_tensor_scalar_cfg16(A, B, out0=A)
-            return true_div_func_tensor_scalar_cfg(A, B, out0=A)
-        return true_div_func_tensor_scalar(A, B, out0=A)
+        validate_inplace_cast(A, B, kind="INT_TO_FLOAT")
+        if isinstance(B, torch.Tensor):
+            if (
+                A.dtype in (torch.float16, torch.float32)
+                and A.numel() >= DIV_TENSOR_U16_MIN_NUMEL
+            ):
+                out = true_div_func_u16(A, B, out0=A)
+            elif _div_small_eligible(A, B):
+                out = _true_divide_fast(A, B, A)
+            else:
+                out = true_div_func(A, B, out0=A)
+        else:
+            if A.numel() >= DIV_SCALAR_CFG_THRESHOLD:
+                if A.dtype == torch.float32:
+                    out = true_div_func_tensor_scalar_cfg16(A, B, out0=A)
+                else:
+                    out = true_div_func_tensor_scalar_cfg(A, B, out0=A)
+            else:
+                out = true_div_func_tensor_scalar(A, B, out0=A)
+    increment_version(A)
+    return out
 
 
-divide = true_divide
+def divide(A, B):
+    """Alias for element-wise true division."""
+    logger.debug("GEMS_KUNLUNXIN DIVIDE")
+    return true_divide(A, B)
+
+
 true_divide_tensor_ = true_divide_
 
 
@@ -593,10 +632,41 @@ def _floor_div_fp32(x, y):
     return tl.where(y == 0.0, q, fd)
 
 
+@triton.jit
+def _half_floor_div(x, y):
+    # c10::div_floor_floating (npy_divmodf) with each step rounded back to half.
+    xf = x.to(tl.float32)
+    yf = y.to(tl.float32)
+    q = div_rn(xf, yf)
+    mod = fmod(xf, yf).to(x.dtype)
+    num = (xf - mod.to(tl.float32)).to(x.dtype)
+    div = div_rn(num.to(tl.float32), yf).to(x.dtype)
+    modf = mod.to(tl.float32)
+    adj = (modf != 0.0) & ((yf < 0.0) != (modf < 0.0))
+    div = tl.where(adj, (div.to(tl.float32) - 1.0).to(x.dtype), div)
+    divf = div.to(tl.float32)
+    floordiv = tl.math.floor(divf).to(x.dtype)
+    diff = (divf - floordiv.to(tl.float32)).to(x.dtype)
+    floordiv = tl.where(
+        diff.to(tl.float32) > 0.5,
+        (floordiv.to(tl.float32) + 1.0).to(x.dtype),
+        floordiv,
+    )
+    floordiv = tl.where(divf == 0.0, tl.where(q < 0.0, -0.0, 0.0).to(x.dtype), floordiv)
+    return tl.where(yf == 0.0, q.to(x.dtype), floordiv)
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_)
 @triton.jit
 def trunc_div_func(x, y):
-    return _trunc_q(div_rn(x, y))
+    if x.type.scalar.is_int() & y.type.scalar.is_int():
+        return x // y
+    elif x.type.scalar.is_int() | y.type.scalar.is_int():
+        # Mixed int/float operands promote to float32 like ATen's DEFAULT
+        # promotion; cast the integral side before the fp32 quotient.
+        return _trunc_q(div_rn(x.to(tl.float32), y.to(tl.float32)))
+    else:
+        return _trunc_q(div_rn(x, y))
 
 
 @pointwise_dynamic(
@@ -604,7 +674,12 @@ def trunc_div_func(x, y):
 )
 @triton.jit
 def trunc_div_func_tensor_scalar(x, y):
-    return _trunc_q(div_rn(x, tl.cast(y, x.dtype)))
+    if x.type.scalar.is_int() & y.type.scalar.is_int():
+        return x // y
+    elif x.type.scalar.is_int():
+        return _trunc_q(div_rn(x.to(tl.float32), tl.cast(y, tl.float32)))
+    else:
+        return _trunc_q(div_rn(x, tl.cast(y, x.dtype)))
 
 
 @pointwise_dynamic(
@@ -612,7 +687,12 @@ def trunc_div_func_tensor_scalar(x, y):
 )
 @triton.jit
 def trunc_div_func_scalar_tensor(x, y):
-    return _trunc_q(div_rn(tl.cast(x, y.dtype), y))
+    if x.type.scalar.is_int() & y.type.scalar.is_int():
+        return x // y
+    elif y.type.scalar.is_int():
+        return _trunc_q(div_rn(tl.cast(x, tl.float32), y.to(tl.float32)))
+    else:
+        return _trunc_q(div_rn(tl.cast(x, y.dtype), y))
 
 
 # Integer truncation division: Triton's // on integers is C-style (truncates toward zero)
@@ -634,39 +714,51 @@ def trunc_div_int_func_scalar_tensor(x, y):
     return x // y
 
 
+def _is_integer_div_operand(value):
+    if isinstance(value, torch.Tensor):
+        return not value.is_floating_point() and not value.is_complex()
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
 def trunc_divide(A, B):
     logger.debug("GEMS_KUNLUNXIN TRUNC_DIVIDE")
     # Integer types: use dedicated int kernels (Triton // is C-style truncation)
-    if isinstance(A, torch.Tensor) and not A.is_floating_point():
-        if isinstance(B, torch.Tensor):
-            return trunc_div_int_func(A, B)
-        else:
-            return trunc_div_int_func_tensor_scalar(A, B)
-    if isinstance(B, torch.Tensor) and not B.is_floating_point():
-        return trunc_div_int_func_scalar_tensor(A, B)
+    a_int = _is_integer_div_operand(A)
+    b_int = _is_integer_div_operand(B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if a_int and b_int:
+            return trunc_div_int_func(A, B)
         return trunc_div_func(A, B)
     elif isinstance(A, torch.Tensor):
+        if a_int and b_int:
+            return trunc_div_int_func_tensor_scalar(A, B)
         return trunc_div_func_tensor_scalar(A, B)
     elif isinstance(B, torch.Tensor):
+        if a_int and b_int:
+            return trunc_div_int_func_scalar_tensor(A, B)
         return trunc_div_func_scalar_tensor(A, B)
     else:
-        # Both scalar
-        return torch.tensor(A / B)
+        return trunc_div_scalars(A, B)
 
 
 def trunc_divide_(A, B):
     logger.debug("GEMS_KUNLUNXIN TRUNC_DIVIDE_")
     # Integer types: use dedicated int kernels (Triton // is C-style truncation)
-    if not A.is_floating_point():
-        if isinstance(B, torch.Tensor):
-            return trunc_div_int_func(A, B, out0=A)
-        else:
-            return trunc_div_int_func_tensor_scalar(A, B, out0=A)
+    validate_inplace_cast(A, B, kind="DEFAULT")
+    a_int = _is_integer_div_operand(A)
+    b_int = _is_integer_div_operand(B)
     if isinstance(B, torch.Tensor):
-        return trunc_div_func(A, B, out0=A)
+        if a_int and b_int:
+            out = trunc_div_int_func(A, B, out0=A)
+        else:
+            out = trunc_div_func(A, B, out0=A)
     else:
-        return trunc_div_func_tensor_scalar(A, B, out0=A)
+        if a_int and b_int:
+            out = trunc_div_int_func_tensor_scalar(A, B, out0=A)
+        else:
+            out = trunc_div_func_tensor_scalar(A, B, out0=A)
+    increment_version(A)
+    return out
 
 
 @triton.jit
@@ -709,12 +801,14 @@ def _float_floordiv_corrected(x, y):
 def floor_div_func_corrected(x, y):
     if x.type.scalar.is_int() & y.type.scalar.is_int():
         return _int_floordiv(x, y)
+    elif x.dtype.is_fp16() | x.dtype.is_bf16():
+        return _half_floor_div(x, y)
     else:
         return _float_floordiv_corrected(x.to(tl.float32), y.to(tl.float32))
 
 
 @pointwise_dynamic(
-    is_tensor=[True, False], promotion_methods=[(0, "DEFAULT")], config=config_
+    is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")], config=config_
 )
 @triton.jit
 def floor_div_func_corrected_tensor_scalar(x, y):
@@ -724,13 +818,11 @@ def floor_div_func_corrected_tensor_scalar(x, y):
         return _float_floordiv_corrected(x.to(tl.float32), y.to(tl.float32))
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def floor_div_lowp_tensor_scalar_func(x, y):
-    # fp16/bf16 scalar path: promote to fp32 and divide in fp32 (torch does
-    # the same; there is no native fp16/bf16 division), then floor exactly
-    # with the same exact-remainder semantics as the fp32 path.
-    y = tl.full(x.shape, y, x.dtype)
+    # fp16/bf16 tensor / scalar: CPU reference (div.Scalar_mode) computes in
+    # fp32, so cast both to fp32 instead of rounding the scalar to half.
     return _floor_div_fp32(x.to(tl.float32), y.to(tl.float32))
 
 
@@ -745,26 +837,12 @@ def floor_div_func_corrected_scalar_tensor(x, y):
         return _float_floordiv_corrected(x.to(tl.float32), y.to(tl.float32))
 
 
-def _as_bfloat16_scalar(value):
-    bits = struct.unpack(">I", struct.pack(">f", float(value)))[0]
-    exponent = bits & 0x7F800000
-    mantissa = bits & 0x007FFFFF
-    if exponent != 0x7F800000:
-        bits += 0x7FFF + ((bits >> 16) & 1)
-    elif mantissa:
-        bits |= 0x00400000
-    bits &= 0xFFFF0000
-    return struct.unpack(">f", struct.pack(">I", bits))[0]
-
-
 def floor_divide(A, B):
     logger.debug("GEMS_KUNLUNXIN FLOOR_DIVIDE")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return floor_div_func_corrected(A, B)
     elif isinstance(A, torch.Tensor):
         if A.dtype in (torch.float16, torch.bfloat16):
-            if A.dtype == torch.bfloat16:
-                B = _as_bfloat16_scalar(B)
             return floor_div_lowp_tensor_scalar_func(A, B)
         return floor_div_func_corrected_tensor_scalar(A, B)
     elif isinstance(B, torch.Tensor):
@@ -776,14 +854,16 @@ def floor_divide(A, B):
 
 def floor_divide_(A, B):
     logger.debug("GEMS_KUNLUNXIN FLOOR_DIVIDE_")
+    validate_inplace_cast(A, B, kind="DEFAULT")
     if isinstance(B, torch.Tensor):
-        return floor_div_func_corrected(A, B, out0=A)
+        out = floor_div_func_corrected(A, B, out0=A)
     else:
         if A.dtype in (torch.float16, torch.bfloat16):
-            if A.dtype == torch.bfloat16:
-                B = _as_bfloat16_scalar(B)
-            return floor_div_lowp_tensor_scalar_func(A, B, out0=A)
-        return floor_div_func_corrected_tensor_scalar(A, B, out0=A)
+            out = floor_div_lowp_tensor_scalar_func(A, B, out0=A)
+        else:
+            out = floor_div_func_corrected_tensor_scalar(A, B, out0=A)
+    increment_version(A)
+    return out
 
 
 def div_mode(A, B, rounding_mode=None):
@@ -799,6 +879,15 @@ def div_mode(A, B, rounding_mode=None):
 
 
 def div_mode_(A, B, rounding_mode=None):
+    if isinstance(A, torch.Tensor):
+        _, result = promoted_dtypes(
+            A,
+            B,
+            kind="INT_TO_FLOAT" if rounding_mode is None else "DEFAULT",
+            allow_fp8_storage=rounding_mode is None,
+        )
+        if not torch.can_cast(result, A.dtype):
+            raise RuntimeError(f"result type {result} cannot be cast to {A.dtype}")
     if rounding_mode is None:
         return true_divide_(A, B)
     elif rounding_mode == "trunc":
@@ -811,7 +900,42 @@ def div_mode_(A, B, rounding_mode=None):
 
 
 @triton.jit
+def _remainder_kunlunxin(x, y):
+    # XPU's compiler flushes fp32 subnormals in float arithmetic, folds
+    # ``x * 0.0`` to +0.0 under its fast-math lowering (losing the dividend
+    # sign of a zero fmod), and lowers Triton's ``%`` on floats to a truncated
+    # fmod (including NaN for a finite dividend and an infinite divisor).
+    # Classify the operands and detect zero remainders from raw fp32 bits so
+    # the remainder contract matches ATen on every value class.
+    xf = x.to(tl.float32)
+    yf = y.to(tl.float32)
+    xb = xf.to(tl.int32, bitcast=True)
+    yb = yf.to(tl.int32, bitcast=True)
+    axb = xb & 0x7FFFFFFF
+    ayb = yb & 0x7FFFFFFF
+    # For |x| < |y| (including a finite x and an infinite y, or a subnormal x)
+    # fmod is exactly x; XPU's ``%`` otherwise flushes subnormal dividends and
+    # returns NaN for infinite divisors.  Bit comparison also orders subnormals
+    # and infinities without the flush.
+    r = tl.where(axb < ayb, xf, xf % yf)
+    rb = r.to(tl.int32, bitcast=True)
+    arb = rb & 0x7FFFFFFF
+    c1 = arb != 0
+    # c2 uses bits because a subnormal x compares equal to zero under FTZ.
+    c2 = ((xb ^ yb) & -2147483648) != 0
+    # fmod carries the dividend sign when the result is zero.
+    rb = tl.where(arb == 0, xb & -2147483648, rb)
+    r = rb.to(tl.float32, bitcast=True)
+    adjusted = (r + yf).to(tl.int32, bitcast=True)
+    result = tl.where(c1 & c2, adjusted, rb).to(tl.float32, bitcast=True)
+    invalid = (axb > 0x7F800000) | (ayb > 0x7F800000) | (axb == 0x7F800000) | (ayb == 0)
+    return tl.where(invalid, float("nan"), result)
+
+
+@triton.jit
 def _remainder(x, y):
+    if x.dtype.is_floating() | y.dtype.is_floating():
+        return _remainder_kunlunxin(x, y)
     r = x % y
     c1 = r != 0
     c2 = (x < 0) ^ (y < 0)

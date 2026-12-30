@@ -52,8 +52,7 @@ def test_smooth_l1_loss(shape, dtype, reduction, beta):
         dtype
     )
 
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.smooth_l1_loss(inp, target, reduction, beta)
+    res_out = flag_gems.smooth_l1_loss(inp, target, reduction, beta)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=2e-2)
 
@@ -103,10 +102,9 @@ def test_smooth_l1_loss_backward(shape, target_shape, dtype, reduction, beta):
         ref_grad_output, ref_inp, ref_target, reduction, beta
     ).to(dtype)
 
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.smooth_l1_loss_backward(
-            grad_output, inp, target, reduction, beta
-        )
+    res_out = flag_gems.smooth_l1_loss_backward(
+        grad_output, inp, target, reduction, beta
+    )
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=2e-2)
 
@@ -126,10 +124,7 @@ def test_smooth_l1_loss_backward_scalar_grad_output():
     ref_out = torch.ops.aten.smooth_l1_loss_backward(
         ref_grad_output, ref_inp, ref_target, 0, 0.0
     )
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.smooth_l1_loss_backward(
-            grad_output, inp, target, 0, 0.0
-        )
+    res_out = flag_gems.smooth_l1_loss_backward(grad_output, inp, target, 0, 0.0)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32)
 
@@ -147,10 +142,7 @@ def test_smooth_l1_loss_backward_beta_zero_equal_inputs_cuda_behavior():
     grad_output = torch.ones_like(inp)
     ref_out = torch.ops.aten.smooth_l1_loss_backward(grad_output, inp, target, 0, 0.0)
 
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.smooth_l1_loss_backward(
-            grad_output, inp, target, 0, 0.0
-        )
+    res_out = flag_gems.smooth_l1_loss_backward(grad_output, inp, target, 0, 0.0)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
 
@@ -171,10 +163,22 @@ def test_smooth_l1_loss_broadcast(dtype, reduction):
         dtype
     )
 
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.smooth_l1_loss(inp, target, reduction, 1.0)
+    res_out = flag_gems.smooth_l1_loss(inp, target, reduction, 1.0)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=2e-2)
+
+
+@pytest.mark.smooth_l1_loss
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_smooth_l1_loss_scalar_promotion_result_dtype(reduction):
+    inp = torch.tensor([-1.0, 0.5, 2.0], dtype=torch.float16, device=flag_gems.device)
+    target = torch.tensor(0.25, dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.ops.aten.smooth_l1_loss(
+        utils.to_reference(inp), utils.to_reference(target), reduction, 1.0
+    )
+    result = flag_gems.smooth_l1_loss(inp, target, reduction, 1.0)
+    assert result.dtype == ref_out.dtype == torch.float16
+    utils.gems_assert_close(result, ref_out, torch.float16, equal_nan=True, atol=2e-2)
 
 
 @pytest.mark.smooth_l1_loss
@@ -200,8 +204,7 @@ def test_smooth_l1_loss_special_values(dtype):
         0,
         1.0,
     ).to(dtype)
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.smooth_l1_loss(inp, target, 0, 1.0)
+    res_out = flag_gems.smooth_l1_loss(inp, target, 0, 1.0)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=2e-2)
 
@@ -219,8 +222,7 @@ def test_smooth_l1_loss_out():
     ref_out = torch.empty_like(ref_inp)
 
     torch.ops.aten.smooth_l1_loss.out(ref_inp, ref_target, 0, 0.5, out=ref_out)
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.smooth_l1_loss.out(inp, target, 0, 0.5, out=out)
+    res_out = flag_gems.smooth_l1_loss_out(inp, target, 0, 0.5, out=out)
 
     assert res_out is out
     utils.gems_assert_close(out, ref_out, torch.float32)
@@ -239,8 +241,7 @@ def test_smooth_l1_loss_out_reduced():
     ref_out = torch.empty_like(ref_inp)
 
     torch.ops.aten.smooth_l1_loss.out(ref_inp, ref_target, 1, 1.0, out=ref_out)
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.smooth_l1_loss.out(inp, target, 1, 1.0, out=out)
+    res_out = flag_gems.smooth_l1_loss_out(inp, target, 1, 1.0, out=out)
 
     assert res_out is out
     utils.gems_assert_close(out, ref_out, torch.float32)
@@ -259,10 +260,7 @@ def test_smooth_l1_loss_functional():
     ref_out = torch.nn.functional.smooth_l1_loss(
         ref_inp, ref_target, reduction="mean", beta=0.5
     )
-    with flag_gems.use_gems():
-        res_out = torch.nn.functional.smooth_l1_loss(
-            inp, target, reduction="mean", beta=0.5
-        )
+    res_out = flag_gems.smooth_l1_loss(inp, target, reduction="mean", beta=0.5)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32)
 
@@ -275,8 +273,70 @@ def test_smooth_l1_loss_negative_beta():
     inp = torch.randn((8,), dtype=torch.float32, device=flag_gems.device)
     target = torch.randn((8,), dtype=torch.float32, device=flag_gems.device)
 
-    with flag_gems.use_gems(), pytest.raises(RuntimeError, match="negative"):
-        torch.ops.aten.smooth_l1_loss(inp, target, 1, -1.0)
+    with pytest.raises(RuntimeError, match="negative"):
+        flag_gems.smooth_l1_loss(inp, target, 1, -1.0)
+
+
+@pytest.mark.smooth_l1_loss
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+@pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_smooth_l1_loss_out_variants(dtype, reduction, beta, caplog):
+    inp = torch.randn((17, 31), dtype=dtype, device=flag_gems.device)
+    target = torch.randn((17, 31), dtype=dtype, device=flag_gems.device)
+    inp_orig = utils.to_reference(inp.clone())
+    target_orig = utils.to_reference(target.clone())
+
+    ref_inp = utils.to_reference(inp).to(torch.float32)
+    ref_target = utils.to_reference(target).to(torch.float32)
+    ref_out = torch.empty_like(ref_inp)
+    torch.ops.aten.smooth_l1_loss.out(ref_inp, ref_target, reduction, beta, out=ref_out)
+    ref_out = ref_out.to(dtype)
+
+    out = torch.empty((31, 17), dtype=dtype, device=flag_gems.device).transpose(0, 1)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.smooth_l1_loss_out)
+    ):
+        res_out = flag_gems.smooth_l1_loss_out(inp, target, reduction, beta, out=out)
+
+    assert res_out is out
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.smooth_l1_loss_out)} SMOOTH_L1_LOSS_OUT"
+        in caplog.text
+    )
+    utils.gems_assert_close(out, ref_out, dtype, equal_nan=True, atol=2e-2)
+    utils.gems_assert_equal(inp, inp_orig)
+    utils.gems_assert_equal(target, target_orig)
+
+
+@pytest.mark.smooth_l1_loss
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_smooth_l1_loss_log_and_alias(caplog):
+    inp = torch.randn((64, 37), dtype=torch.float32, device=flag_gems.device)
+    target = torch.randn((64, 37), dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.ops.aten.smooth_l1_loss(
+        utils.to_reference(inp), utils.to_reference(target), 0, 1.0
+    )
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.smooth_l1_loss)
+    ):
+        res_out = flag_gems.smooth_l1_loss(inp, target, 0, 1.0)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.smooth_l1_loss)} SMOOTH_L1_LOSS"
+        in caplog.text
+    )
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+    alias_out = inp.clone()
+    res_alias = flag_gems.smooth_l1_loss_out(alias_out, target, 0, 1.0, out=alias_out)
+    assert res_alias is alias_out
+    utils.gems_assert_close(alias_out, ref_out, torch.float32)
 
 
 @pytest.mark.smooth_l1_loss_backward
@@ -288,5 +348,5 @@ def test_smooth_l1_loss_backward_negative_beta():
     inp = torch.randn((8,), dtype=torch.float32, device=flag_gems.device)
     target = torch.randn((8,), dtype=torch.float32, device=flag_gems.device)
 
-    with flag_gems.use_gems(), pytest.raises(RuntimeError, match="negative"):
-        torch.ops.aten.smooth_l1_loss_backward(grad_output, inp, target, 1, -1.0)
+    with pytest.raises(RuntimeError, match="negative"):
+        flag_gems.smooth_l1_loss_backward(grad_output, inp, target, 1, -1.0)

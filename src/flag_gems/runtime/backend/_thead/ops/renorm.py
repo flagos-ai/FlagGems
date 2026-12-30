@@ -37,6 +37,7 @@ def renorm_kernel(
     maxnorm,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
 ):
     """Fused single-pass Lp renormalization, strided column-tile.
 
@@ -57,10 +58,7 @@ def renorm_kernel(
     """
     pid_n = tl.program_id(0)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_m = tl.arange(0, BLOCK_M)
     mask_n = offs_n < N
-    mask_m = offs_m < M
-    mask = mask_m[:, None] & mask_n[None, :]
 
     # fp32 accumulation for fp16/bf16 to match PyTorch's per-slice norm precision.
     if tl.constexpr(X.dtype.element_ty == tl.float16) or tl.constexpr(
@@ -70,30 +68,65 @@ def renorm_kernel(
     else:
         cdtype = X.dtype.element_ty
 
-    # Load the whole M-row column tile at once (M fits in BLOCK_M), accumulate
-    # the per-column Lp-norm. The reduction axis is fully covered in one load,
-    # so no inner loop is needed and correctness is independent of BLOCK_M.
-    x = tl.load(
-        X + offs_m[:, None] * stride_m + offs_n[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(cdtype)
-    if p == 2.0:
-        acc = tl.sum(x * x, axis=0)
-        norm = tl_extra_shim.sqrt(acc)
+    if SINGLE_TILE:
+        offs_m = tl.arange(0, BLOCK_M)
+        mask_m = offs_m < M
+        mask = mask_m[:, None] & mask_n[None, :]
+        x = tl.load(
+            X + offs_m[:, None] * stride_m + offs_n[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(cdtype)
+        if p == 2.0:
+            acc = tl.sum(x * x, axis=0)
+            norm = tl_extra_shim.sqrt(acc)
+        else:
+            acc = tl.sum(tl_extra_shim.pow(tl.abs(x), p), axis=0)
+            norm = tl_extra_shim.pow(acc, 1.0 / p)
+
+        # scale = maxnorm / norm when norm > maxnorm, else 1.0 (no change).
+        scale = tl.where(norm > maxnorm, maxnorm / norm, 1.0)
+
+        y = x * scale[None, :]
+        tl.store(
+            Y + offs_m[:, None] * stride_m + offs_n[None, :],
+            y.to(Y.dtype.element_ty),
+            mask=mask,
+        )
     else:
-        acc = tl.sum(tl_extra_shim.pow(tl.abs(x), p), axis=0)
-        norm = tl_extra_shim.pow(acc, 1.0 / p)
+        # The reduction length exceeds BLOCK_M: accumulate the norm over all
+        # M tiles first, then reload and rescale. X may alias Y, so no store
+        # runs until the whole norm is in registers.
+        acc = tl.zeros([BLOCK_N], dtype=cdtype)
+        for m0 in range(0, M, BLOCK_M):
+            offs_m = m0 + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < M
+            mask = mask_m[:, None] & mask_n[None, :]
+            offs = offs_m[:, None].to(tl.int64) * stride_m + offs_n[None, :].to(
+                tl.int64
+            )
+            x = tl.load(X + offs, mask=mask, other=0.0).to(cdtype)
+            if p == 2.0:
+                acc += tl.sum(x * x, axis=0)
+            else:
+                acc += tl.sum(tl_extra_shim.pow(tl.abs(x), p), axis=0)
 
-    # scale = maxnorm / norm when norm > maxnorm, else 1.0 (no change).
-    scale = tl.where(norm > maxnorm, maxnorm / norm, 1.0)
+        if p == 2.0:
+            norm = tl_extra_shim.sqrt(acc)
+        else:
+            norm = tl_extra_shim.pow(acc, 1.0 / p)
+        scale = tl.where(norm > maxnorm, maxnorm / norm, 1.0)
 
-    y = x * scale[None, :]
-    tl.store(
-        Y + offs_m[:, None] * stride_m + offs_n[None, :],
-        y.to(Y.dtype.element_ty),
-        mask=mask,
-    )
+        for m0 in range(0, M, BLOCK_M):
+            offs_m = m0 + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < M
+            mask = mask_m[:, None] & mask_n[None, :]
+            offs = offs_m[:, None].to(tl.int64) * stride_m + offs_n[None, :].to(
+                tl.int64
+            )
+            x = tl.load(X + offs, mask=mask, other=0.0).to(cdtype)
+            y = x * scale[None, :]
+            tl.store(Y + offs, y.to(Y.dtype.element_ty), mask=mask)
 
 
 def _heuristics(M, N):
@@ -136,6 +169,7 @@ def _launch(x2d, y2d, M, N, stride_m, p, maxnorm):
             maxnorm,
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
+            SINGLE_TILE=M <= BLOCK_M,
             num_warps=num_warps,
         )
 

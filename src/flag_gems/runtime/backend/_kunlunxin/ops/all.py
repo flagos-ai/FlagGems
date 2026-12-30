@@ -22,6 +22,11 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
 
 try:
     import triton.experimental.tle.language as tle
@@ -150,12 +155,21 @@ def _tle_min_row_kernel(
     a_lmem = tle.gpu.alloc(
         [XBLOCK, YBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
     )
-    c_lmem = tle.gpu.alloc([XBLOCK], dtype=tl.int8, layout=None, scope=tle.gpu.lmem)
+    # The `[XBLOCK]` result row must be staged in cluster-shared SM, not in an
+    # LM strip: the writeback is 1 byte per row (narrower than a cache line), and
+    # on KL3 that costs a cross-cluster contention penalty on one 64B GM line
+    # (~19us of a 30us norm kernel; see triton docs/xpu3/how_to_write_norm).
+    # SM is cluster-shared AND its local_ptr honours the index we pass (the LM
+    # one drops it and hands back only this core's slice -- verified by the norm
+    # case study), so every core drops its own lane in and the writeback leaves
+    # as one contiguous `emitCoalescedSM2GM`. Needs the toolchain commit
+    # `3d1cdb00` ("support copy_l2g out of a scope=smem buffer, coalesced").
+    c_smem = tle.gpu.alloc([XBLOCK], dtype=tl.int8, layout=None, scope=tle.gpu.smem)
 
     row_ids = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
     col_ids = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
     a_ptrs = tle.gpu.local_ptr(a_lmem, (row_ids, col_ids))
-    c_ptrs = tle.gpu.local_ptr(c_lmem, (tl.arange(0, XBLOCK),))
+    c_ptrs = tle.gpu.local_ptr(c_smem, (tl.arange(0, XBLOCK),))
 
     inf = float("inf")
     acc = tl.full([XBLOCK, YBLOCK], inf, ACC_DTYPE)
@@ -167,7 +181,7 @@ def _tle_min_row_kernel(
         acc = tl.minimum(acc, tl.abs(tl.load(a_ptrs)).to(ACC_DTYPE))
     r = tl.min(acc, axis=1)
     tl.store(c_ptrs, (r != 0).to(tl.int8))
-    tle.gpu.copy(c_lmem, c_desc, [XBLOCK], [row_off])
+    tle.gpu.copy(c_smem, c_desc, [XBLOCK], [row_off])
 
 
 def _tle_min_geom(M, N, itemsize, acc_itemsize):
@@ -183,6 +197,21 @@ def _tle_min_geom(M, N, itemsize, acc_itemsize):
             xblock = 512 if M > 64 else 256
         else:
             xblock = min(512, max(128, _npo2(-(-M // 8))))
+        # Two clamps, each from a same-window A/B sweep (latin-square order, n=5):
+        # (1) The tile must not be wider than M. The old value gave 256 at M=64,
+        #     i.e. it cycled 4x the data per tile; snapping it to 64 took (64,64)
+        #     f16 from 9388 to 6321 ns (1.485x) and is the main win of that tier.
+        #     This one has a principled reason: it holds for any M.
+        # (2) For a wide row_bytes AND M >= 4096, 128 beats 512: (4096,4096) f16
+        #     1.082x / f32 1.138x. Longer runs are NOT monotonically better --
+        #     4KB / 8KB runs drop to 0.69x / 0.35x. The `M >= 4096` bound is
+        #     measured, not assumed: the same change lost on all four M=2048
+        #     cells, (2048,2048) and (2048,4096) x {f16, f32} (0.897-0.931x, all
+        #     in the same direction), so (2) is a single-shape optimum that only
+        #     holds at M >= 4096 -- do not generalise it.
+        xblock = min(xblock, _npo2(M))
+        if row_bytes > 2048 and M >= 4096:
+            xblock = min(xblock, 128)
         per_buf = 131072
         # Charge whichever of the input tile and the 2-D accumulator is wider: the
         # accumulator scales with the element count, so an int8 input carrying an
@@ -430,7 +459,11 @@ def all_bool_dim_kernel_f(
 
 
 # ---- global (all elements reduced to a single bool): two-stage ----
-_GLOBAL_CHUNKS = (256, 128, 64, 32, 16, 8, 4, 2, 1)
+# 512 leads: it makes stage-1 grid = cdiv(512, 64) = 8 = one program per KL3 cluster,
+# the "one program per cluster" optimum. Measured on 1M (dev2, warmup=500): stage total
+# 26.5/27.2/26.7us (fp16/fp32/bf16) at 512 against 29.3/29.7/29.4us at 256 (~+9%). 256
+# uses only 4 clusters; 1024 oversubscribes (31-32us). buffer_size_limit is inert here.
+_GLOBAL_CHUNKS = (512, 256, 128, 64, 32, 16, 8, 4, 2, 1)
 
 
 def _pick_chunks(n):
@@ -457,10 +490,21 @@ def all_global_s1(
     BLOCK_N: tl.constexpr,
     ACC: tl.constexpr,
 ):
+    """Per-chunk min|.| -> one int32 word per chunk (1 = every element non-zero).
+
+    int32, not int8/bool: a 1-byte GM store scalarizes on this stack (measured
+    53.6us against 18.4us for the same 4-byte store, i.e. the trap documented at
+    `_per_row_all`), while stage 2 over integer partials is what is cheap.
+    """
     pid = ext.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     inb = inp + rows * C
-    midb = mid + rows
+    # Stride the partials by 16 words (64 B) so no two cores land in the same cache
+    # line: with the plain `mid + rows`, 64 cores each write a 4-byte word into one
+    # 64 B line and KL3 charges a cross-cluster contention penalty (measured ~5 us
+    # per kernel: 18.2 -> 13.1 us at the near-empty point, 27.3 -> 22.3 us at
+    # C=2048 -- the same trap the row kernel dodges by staging its writeback in SM).
+    midb = mid + rows * 16
     row_mask = rows < P
     acc = tl.full([BLOCK_M, BLOCK_N], float("inf"), ACC)
     for off in range(0, C, BLOCK_N):
@@ -469,17 +513,70 @@ def all_global_s1(
         a = tl.load(inb + cols, mask, other=float("inf")).to(ACC)
         acc = tl.minimum(acc, tl.abs(a))
     r = tl.reduce(acc, axis=1, combine_fn=_min2)[:, None]
-    tl.store(midb, r, row_mask)
+    tl.store(midb, (r != 0).to(tl.int32), row_mask)
 
 
 @libentry()
 @triton.jit
-def all_global_s2(mid, out, P, BLOCK: tl.constexpr, ACC: tl.constexpr):
+def all_global_s2(mid, out, P, BLOCK: tl.constexpr):
+    """All of the chunk predicates: `min` over the 0/1 words == 1.
+
+    `other=1` is the neutral element of that min (the AND identity), so padded
+    lanes of the last block can never force a false.
+    """
     offs = tl.arange(0, BLOCK)
     mask = offs < P
-    a = tl.load(mid + offs, mask=mask, other=0.0).to(ACC)
+    a = tl.load(mid + offs * 16, mask=mask, other=1)  # stride matches all_global_s1
     r = tl.reduce(a, axis=0, combine_fn=_min2)
-    tl.store(out, r != 0)
+    tl.store(out, r == 1)
+
+
+@libentry()
+@triton.jit
+def all_global_flat_s1(inp, mid, CHUNK, BLOCK: tl.constexpr, ACC: tl.constexpr):
+    """1-D contiguous stage-1 (vs. the 2-D cross-row load in `all_global_s1`).
+
+    The caller guarantees `grid*CHUNK == N` and `CHUNK % BLOCK == 0`, so the body
+    needs no mask (the 2-D path's `mask = row_mask and (cols < C)` is always true
+    under the actual dispatch, but the compiler cannot know that and pays for the
+    mask plus `other=` anyway).
+
+    BLOCK must be picked per dtype. On 1M elements BLOCK=16384 is 1.20-1.26x for
+    f16/bf16, but an f32 [16384] accumulator is 64 KB and loses (0.79x); f32's
+    sweet spot is 8192, and 32768 is worse for both tiers.
+    """
+    pid = ext.program_id(0)
+    base = pid * CHUNK
+    offs0 = tl.arange(0, BLOCK)
+    acc = tl.full([BLOCK], float("inf"), ACC)
+    for off in range(0, CHUNK, BLOCK):
+        v = tl.load(inp + base + off + offs0)
+        acc = tl.minimum(acc, tl.abs(v).to(ACC))
+    r = tl.min(acc, axis=0)
+    # Stride the partials by 16 words (same as all_global_s1) so that no two
+    # cores share one 64 B line.
+    tl.store(mid + pid * 16, (r != 0).to(tl.int32))
+
+
+_FLAT_GRID = 8
+
+
+def _flat_plan(n, itemsize):
+    """`(grid, BLOCK)` for the 1-D contiguous stage-1; None when not applicable
+    (the caller then falls back to the original 2-D path).
+
+    Admission is deliberately conservative: `grid | n` and `BLOCK | (n // grid)`
+    must both hold, which is what makes the mask-free body safe. Anything else
+    takes the old path -- no mask branch is added here, so a win of unclear size
+    is never mixed in.
+    """
+    if n % _FLAT_GRID:
+        return None
+    chunk = n // _FLAT_GRID
+    block = 16384 if itemsize <= 2 else 8192
+    if chunk % block:
+        return None
+    return _FLAT_GRID, block
 
 
 @libentry()
@@ -521,6 +618,13 @@ def _global_all(inp):
     n = inp.numel()
     out = torch.empty_strided((), (), dtype=torch.bool, device=inp.device)
 
+    if inp.dtype == torch.bfloat16:
+        # "is this element +/-0" is a property of the 15 non-sign bits, which both
+        # formats lay out identically -- a bf16 is zero exactly when its fp16
+        # reinterpretation is (same trick as `_tle_min_row`). bf16's conversion
+        # lowering costs ~2-3x on this path; measured 1.93x / 3.16x on n = 1M / 4M.
+        inp = inp.view(torch.float16)
+
     if inp.dtype == torch.bool and n % 4 == 0:
         view = inp.reshape(-1).view(torch.int32)
         nw = view.numel()
@@ -538,18 +642,48 @@ def _global_all(inp):
             )
         return out
 
+    tle_result = _tle_global_all(inp, out, n)
+    if tle_result is not None:
+        return tle_result
+
+    plan = _flat_plan(n, inp.element_size())
+    if plan is not None:
+        grid, block = plan
+        acc = _acc_dtype(inp.dtype)
+        mid = torch.empty((grid * 16,), dtype=torch.int32, device=inp.device)
+        with torch_device_fn.device(inp.device):
+            all_global_flat_s1[(grid, 1)](
+                inp.reshape(-1),
+                mid,
+                n // grid,
+                BLOCK=block,
+                ACC=acc,
+                buffer_size_limit=2048,
+            )
+            all_global_s2[(1, 1)](
+                mid, out, grid, triton.next_power_of_2(grid), buffer_size_limit=2048
+            )
+        return out
+
     p = _pick_chunks(n)
     c = n // p
     acc = _acc_dtype(inp.dtype)
-    mid = torch.empty((p,), dtype=torch.float32, device=inp.device)
+    # int32 partials, not fp32: the same two-stage shape measured 26.6us (fp32)
+    # against 22.0us (int32) on 1M -- stage-1 pays nothing for the integer store
+    # (18.0 vs 18.4us) while stage-2 drops from 9.8us to 5.4us, purely because the
+    # reduce is over an integer type. Both stages carry the same predicate as
+    # before, so the result is unchanged.
+    # 16x: the partials are strided by 16 words so no two cores share a cache line
+    # on the store (see all_global_s1).
+    mid = torch.empty((p * 16,), dtype=torch.int32, device=inp.device)
     with torch_device_fn.device(inp.device):
         all_global_s1[(triton.cdiv(p, BLOCK_M_DEFAULT), 1)](
             inp.reshape(p, c), mid, p, c, ACC=acc, buffer_size_limit=2048
         )
         if p == 1:
-            return (mid[0] != 0).reshape([])
+            return (mid[0] == 1).reshape([])
         all_global_s2[(1, 1)](
-            mid, out, p, triton.next_power_of_2(p), ACC=acc, buffer_size_limit=2048
+            mid, out, p, triton.next_power_of_2(p), buffer_size_limit=2048
         )
     return out
 
@@ -557,29 +691,6 @@ def _global_all(inp):
 @triton.jit
 def reduce_all(a, b):
     return a and b
-
-
-@libentry()
-@triton.jit
-def all_elem_s1(inp, mid, n, BLOCK: tl.constexpr):
-    pid = ext.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    v = tl.load(inp + offs, mask=mask, other=1)
-    nz = tl.where(mask, v != 0, True)
-    r = tl.reduce(nz, axis=0, combine_fn=reduce_all)
-    tl.store(mid + pid, r)
-
-
-@libentry()
-@triton.jit
-def all_elem_s2(mid, out, n, BLOCK: tl.constexpr):
-    offs = tl.arange(0, BLOCK)
-    mask = offs < n
-    v = tl.load(mid + offs, mask=mask, other=1)
-    nz = tl.where(mask, v != 0, True)
-    r = tl.reduce(nz, axis=0, combine_fn=reduce_all)
-    tl.store(out, r)
 
 
 @libentry()
@@ -594,6 +705,68 @@ def all_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     tl.store(out, result)
 
 
+# 1-D global all through the tle row kernel. The pointer flat path is
+# bandwidth-bound at ~150 GB/s on this stack (13-16us on 1M elements against
+# aten's 10-12us), while the cluster DMA row kernel streams the same bytes and
+# emits one int8 predicate per row. Reshape to [512, n/512] so the 8 programs
+# (one per KL3 cluster) each reduce 64 rows; a single 512-byte partial reduce
+# finishes the scalar result. Measured on 1M: fp16 11.0us / fp32 12.7us against
+# 16.5 / 20.0us for the flat pointer path.
+_TLE_GLOBAL_ROWS = 512
+_TLE_GLOBAL_XBLOCK = 64
+_TLE_GLOBAL_YBLOCK = {
+    torch.float16: 512,  # 64x512 fp16 tile = 64 KB
+    torch.float32: 256,  # 64x256 fp32 tile = 64 KB
+}
+_TLE_GLOBAL_FAILED = set()
+
+
+def _tle_global_all(inp, out, n):
+    """Try the tle global path; return `out` or None to keep the old path."""
+    if not _TLE_MIN_AVAILABLE or inp.dtype not in _TLE_GLOBAL_YBLOCK:
+        return None
+    if n < (1 << 18) or n > (1 << 24) or n % _TLE_GLOBAL_ROWS:
+        return None
+    cols = n // _TLE_GLOBAL_ROWS
+    xblock = _TLE_GLOBAL_XBLOCK
+    yblock = _TLE_GLOBAL_YBLOCK[inp.dtype]
+    # Keep the column loop mask-free so the kernel never takes its padded fill.
+    if cols < yblock or cols % yblock:
+        return None
+    key = (inp.dtype, n)
+    if key in _TLE_GLOBAL_FAILED:
+        return None
+    mid = torch.empty(_TLE_GLOBAL_ROWS, dtype=torch.int8, device=inp.device)
+    try:
+        with torch_device_fn.device(inp.device):
+            _tle_min_row_kernel[(_TLE_GLOBAL_ROWS // xblock,)](
+                TensorDescriptor.from_tensor(
+                    inp.view(_TLE_GLOBAL_ROWS, cols),
+                    block_shape=[xblock, yblock],
+                ),
+                TensorDescriptor.from_tensor(mid, block_shape=[xblock]),
+                cols,
+                xblock,
+                yblock,
+                _TLE_TL_DTYPE[inp.dtype],
+                _TLE_TL_DTYPE[inp.dtype],
+                2,
+                False,
+            )
+            all_kernel_2[(1,)](
+                mid,
+                out,
+                _TLE_GLOBAL_ROWS,
+                _TLE_GLOBAL_ROWS,
+                buffer_size_limit=2048,
+            )
+    except Exception as exc:  # noqa: BLE001 -- any gap re-uses the old path
+        _TLE_GLOBAL_FAILED.add(key)
+        logger.debug("GEMS_KUNLUNXIN ALL tle global fast path unavailable (%s)", exc)
+        return None
+    return out
+
+
 def all(inp):
     logger.debug("GEMS_KUNLUNXIN ALL")
     # NOTE (2026-09-16): a TLE flat staging path (row-min over [P, C], then one
@@ -601,21 +774,17 @@ def all(inp):
     # hit `TritonXPUUnrollControl` uni_sram overflows, and a failed compile is only
     # paid for *per call* -- the fallback then masked it into an 8 s/call benchmark
     # cell. The row path below is unaffected; see evidence/all-dim-20260916/ §5.
-    if inp.is_contiguous():
-        return _global_all(inp)
-    n = inp.numel()
-    out = torch.empty_strided((), (), dtype=torch.bool, device=inp.device)
-    block_size = 2048
-    mid_size = triton.cdiv(n, block_size)
-    mid = torch.empty((mid_size,), dtype=torch.bool, device=inp.device)
-    with torch_device_fn.device(inp.device):
-        all_elem_s1[(mid_size, 1)](inp, mid, n, block_size, buffer_size_limit=2048)
-        if mid_size == 1:
-            return mid.reshape([])
-        all_elem_s2[(1, 1)](
-            mid, out, mid_size, triton.next_power_of_2(mid_size), buffer_size_limit=2048
-        )
-    return out
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    if not inp.numel():
+        return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
+    # The flat kernel must only see logical elements. Its packed-bool route
+    # needs both a complete word and a word-aligned start.
+    widen = inp.dtype == torch.uint8 or (
+        inp.dtype == torch.bool and (inp.numel() % 4 or inp.storage_offset() % 4)
+    )
+    source = contiguous_cast(inp, torch.float32 if widen else inp.dtype)
+    result = _global_all(source)
+    return contiguous_cast(result, dtype) if dtype == torch.uint8 else result
 
 
 def _per_row_all(inp, M, N, out_shape):
@@ -637,7 +806,9 @@ def _per_row_all(inp, M, N, out_shape):
     # element) and view the bytes as words.
     key = (M, N, inp.dtype)
     src_ok = inp.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.bool)
-    src = inp if (inp.is_contiguous() and N >= 2 and src_ok) else None
+    # The descriptor path needs a full minimum column tile. Let the
+    # pointer kernels handle shorter rows instead of shrinking it below 8.
+    src = inp if inp.ndim == 2 and inp.is_contiguous() and N >= 8 and src_ok else None
     if _TLE_MIN_AVAILABLE and src is not None and key not in _TLE_MIN_FAILED:
         try:
             out = _tle_min_row(src, M, N)
@@ -688,56 +859,37 @@ def _per_row_all(inp, M, N, out_shape):
 
 def all_dim(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN ALL_DIM")
-    shape = list(inp.shape)
-    orig_ndim = inp.ndim
-
-    if dim is None:
-        out = all(inp)
-        if keepdim:
-            out = torch.reshape(out, [1] * orig_ndim)
-        return out
-
-    assert dim >= -orig_ndim and dim < orig_ndim, "Invalid dim"
-    dim = dim % orig_ndim
-    N = shape[dim]
-    inp = dim_compress(inp, dim)
-    shape[dim] = 1
-    M = inp.numel() // N
-
-    if M == 1:
-        out = all(inp).reshape(shape)
-    else:
-        out = _per_row_all(inp, M, N, shape)
-
-    if not keepdim and out.ndim > 0:
-        out = out.squeeze(dim) if dim < out.ndim else out
-    return out
+    return all_dims(inp, dim, keepdim)
 
 
 def all_dims(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN ALL_DIMS")
-
-    if dim is None or isinstance(dim, int):
-        return all_dim(inp, dim=dim, keepdim=keepdim)
-    orig_ndim = inp.ndim
-    assert ((i >= -orig_ndim and i < orig_ndim) for i in dim), "Invalid dim"
-
-    shape = list(inp.shape)
-    dim = [d % orig_ndim for d in dim]
-    inp = dim_compress(inp, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = inp.numel() // N
-
-    if M == 1:
-        out = all(inp).reshape(shape)
-    else:
-        out = _per_row_all(inp, M, N, shape)
-
+    if dim is None:
+        out = all(inp)
+        return out.reshape([1] * inp.ndim) if keepdim else out
+    dims = [] if dim == [] or dim == () else normalize_dims(inp, dim)
+    if inp.ndim == 0:
+        return all(inp)
+    shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
     if not keepdim:
-        for d in sorted(dim, reverse=True):
-            if out.ndim > 0:
-                out = out.squeeze(dim=d)
-    return out
+        shape = [size for d, size in enumerate(shape) if d not in dims]
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    if not inp.numel():
+        return fill_scalar_(torch.empty(shape, dtype=dtype, device=inp.device), 1)
+
+    N = 1
+    for d in dims:
+        N *= inp.shape[d]
+    M = inp.numel() // N
+    if M == 1:
+        return all(inp).reshape(shape)
+
+    # A logical flatten must not opt a higher-rank input into the 2-D
+    # descriptor launch. The pointer kernels already index M x N linearly.
+    source = dim_compress(inp, dims)
+    if dtype == torch.uint8 or (
+        source.dtype == torch.bool and (N < 8 or source.storage_offset() % 4)
+    ):
+        source = contiguous_cast(source, torch.float32)
+    out = _per_row_all(source, M, N, shape)
+    return contiguous_cast(out, dtype) if dtype == torch.uint8 else out

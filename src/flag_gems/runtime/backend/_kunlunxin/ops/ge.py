@@ -21,6 +21,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.ge import ge_scalar as _generic_ge_scalar
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,8 @@ def ge_func(x, y):
 
 def ge(A, B):
     logger.debug("GEMS_KUNLUNXIN GE")
+    if not isinstance(B, torch.Tensor):
+        return ge_scalar(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = ge_func(A, B)
@@ -88,6 +92,37 @@ def ge_scalar(A, B):
                 # conversion. Applies to every tile-divisible size (grid >=
                 # 128 on the big benchmark shapes, down to grid == 1 mid
                 # sizes like [10000,256] = 20 tiles).
+                if dtype == torch.bfloat16:
+                    # bf16 has no native 32-lane compare on xpu3 and widening
+                    # to fp32 halves the vector lanes per element. Two fast
+                    # forms keep the 32-lane fp16 compare path:
+                    #  * scalar in the fp16 normal range: cast the bf16 input
+                    #    to fp16. bf16 values whose magnitude lies in the fp16
+                    #    normal range are exactly representable in fp16, and
+                    #    larger values saturate to +-inf, which preserves the
+                    #    ordering against a finite fp16 normal scalar.
+                    #  * otherwise (e.g. scalar 0): reinterpret the bf16 bit
+                    #    patterns as fp16 (same 16-bit layout). The fp16
+                    #    numeric order matches the bf16 value order for every
+                    #    raw pattern whose fp16 view is finite (bf16 positive
+                    #    finite values > 2**121 and +inf map to fp16 NaN and
+                    #    compare false; bf16 NaNs compare false as required).
+                    #    Guard: the wrapped scalar's raw magnitude must stay
+                    #    below the fp16-NaN range (|s| < 2**121).
+                    wrapped = torch.tensor(s, dtype=torch.bfloat16)
+                    sw = wrapped.item()
+                    bits = wrapped.view(torch.int16).item()
+                    if math.isfinite(sw) and (bits & 0x7FFF) < 0x7C00:
+                        if 2.0**-14 <= abs(sw) <= 65504.0:
+                            return _ge_scalar_bf16_cast(A, sw, numel)
+                        s_f16 = (
+                            torch.tensor([bits], dtype=torch.int16)
+                            .view(torch.float16)
+                            .item()
+                        )
+                        res = _ge_scalar_bf16_native(A, s_f16, numel)
+                        if res is not None:
+                            return res
                 return _ge_scalar_native(A, s, numel, masked=False)
             if numel >= _GE_SCALAR_MASKED_MIN and numel % _GE_SCALAR_FAST_TILE != 0:
                 # non-multiple mid sizes (e.g. 2.56M+1): flat tiles with a
@@ -107,16 +142,32 @@ def ge_scalar(A, B):
                 return _ge_scalar_native(
                     A, s, numel, masked=(numel % tile != 0), tile=tile
                 )
-    res = ge_func_scalar(A, B)
-    return res
+    # Wrapped-scalar rounding / mixed dtype / wide integer / fp64 semantics
+    # are owned by the generic implementation (shared ATen contract); the
+    # local hand kernels above only cover the exact fast-path dtypes. Round a
+    # Python scalar to the floating tensor dtype first (ATen's wrapped-scalar
+    # contract; generic kernels may otherwise compare the scalar at wider
+    # precision, e.g. bf16 vs a bf16-rounded threshold).
+    if (
+        A.dtype.is_floating_point
+        and isinstance(B, (int, float))
+        and not isinstance(B, bool)
+    ):
+        try:
+            B = torch.tensor(B, dtype=A.dtype).item()
+        except (RuntimeError, ValueError, OverflowError):
+            pass
+    return _generic_ge_scalar(A, B)
 
 
 _GE_SCALAR_FAST_TILE = 131072
 _GE_SCALAR_MASKED_MIN = 1 << 20
+_GE_SCALAR_MASKED_TILE_MAX = 16384
 
 # ---------------------------------------------------------------------------
-# bf16 note: no native bf16 compare on xpu3 -> widen to fp32, large shapes
-# stay compiler-bound; fp16/fp32 reach the fused path.
+# bf16 note: no native bf16 compare on xpu3 -> the exact-tile fast path above
+# reinterprets bf16 bits as fp16 (order-preserving for all values not mapping
+# into the fp16 NaN range); other shapes/scalars widen to fp32.
 
 
 @triton.jit
@@ -131,15 +182,89 @@ def ge_scalar_native_kernel(
 
 
 @triton.jit
+def ge_scalar_bf16_cast_kernel(out_ptr, x_ptr, scalar, TILE: tl.constexpr):
+    pid = tl.program_id(0)
+    tid = pid * TILE + tl.arange(0, TILE)
+    x = tl.load(x_ptr + tid)
+    r = x.to(tl.float16) >= scalar.to(tl.float16)
+    tl.store(out_ptr + tid, r.to(tl.int8))
+
+
+@triton.jit
+def ge_scalar_bf16_reinterpret_kernel(out_ptr, x_ptr, scalar, TILE: tl.constexpr):
+    pid = tl.program_id(0)
+    tid = pid * TILE + tl.arange(0, TILE)
+    x = tl.load(x_ptr + tid)
+    r = x >= scalar.to(tl.float16)
+    tl.store(out_ptr + tid, r.to(tl.int8))
+
+
+@triton.jit
 def ge_scalar_native_masked_kernel(
     out_ptr, x_ptr, scalar, numel, TILE: tl.constexpr, DTYPE: tl.constexpr
 ):
     pid = tl.program_id(0)
     tid = pid * TILE + tl.arange(0, TILE)
     mask = tid < numel
-    x = tl.load(x_ptr + tid, mask=mask)
-    r = x >= scalar.to(DTYPE)
+    # Clamp load addresses: masked loads still issue memory accesses on XPU
+    # and every address must be legal (tail lanes would otherwise read past
+    # the allocation). The explicit `& mask` clears the OOB lane results.
+    tid_c = tl.minimum(tid, numel - 1)
+    x = tl.load(x_ptr + tid_c)
+    r = (x >= scalar.to(DTYPE)) & mask
     tl.store(out_ptr + tid, r.to(tl.int8), mask=mask)
+
+
+def _ge_scalar_bf16_cast(A, scalar, numel, tile=_GE_SCALAR_FAST_TILE):
+    out = torch.empty_like(A, dtype=torch.bool)
+    x = A.reshape(-1)
+    grid = (numel // tile,)
+    os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
+    os.environ["TRITONXPU_FP16_FAST"] = "1"
+    try:
+        ge_scalar_bf16_cast_kernel[grid](
+            out,
+            x,
+            scalar,
+            TILE=tile,
+            num_warps=4,
+            buffer_size_limit=8192,
+            unroll_num=16,
+            isCloseMemoryAsync=False,
+        )
+    finally:
+        del os.environ["TRITONXPU_COMPARE_FUSION"]
+        del os.environ["TRITONXPU_FP16_FAST"]
+    return out
+
+
+def _ge_scalar_bf16_native(A, scalar, numel, tile=_GE_SCALAR_FAST_TILE):
+    # Reinterpret the contiguous bf16 buffer as fp16 bit patterns; the fp16
+    # compare ordering matches the bf16 value ordering for every bit pattern
+    # whose fp16 view is not NaN/inf.
+    try:
+        x = A.reshape(-1).view(torch.float16)
+    except (RuntimeError, ValueError):
+        return None
+    out = torch.empty_like(A, dtype=torch.bool)
+    grid = (numel // tile,)
+    os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
+    os.environ["TRITONXPU_FP16_FAST"] = "1"
+    try:
+        ge_scalar_bf16_reinterpret_kernel[grid](
+            out,
+            x,
+            scalar,
+            TILE=tile,
+            num_warps=4,
+            buffer_size_limit=8192,
+            unroll_num=16,
+            isCloseMemoryAsync=False,
+        )
+    finally:
+        del os.environ["TRITONXPU_COMPARE_FUSION"]
+        del os.environ["TRITONXPU_FP16_FAST"]
+    return out
 
 
 def _ge_scalar_native(A, scalar, numel, masked, tile=_GE_SCALAR_FAST_TILE):
@@ -149,6 +274,8 @@ def _ge_scalar_native(A, scalar, numel, masked, tile=_GE_SCALAR_FAST_TILE):
     # sees it at compile time (same set/del pattern as ge above).
     out = torch.empty_like(A, dtype=torch.bool)
     x = A.reshape(-1)
+    if masked and tile > _GE_SCALAR_MASKED_TILE_MAX:
+        tile = _GE_SCALAR_MASKED_TILE_MAX
     grid = (math.ceil(numel / tile),) if masked else (numel // tile,)
     DTYPE = {
         torch.float16: tl.float16,
@@ -167,7 +294,6 @@ def _ge_scalar_native(A, scalar, numel, masked, tile=_GE_SCALAR_FAST_TILE):
                 TILE=tile,
                 DTYPE=DTYPE,
                 num_warps=4,
-                buffer_size_limit=8192,
                 unroll_num=16,
                 isCloseMemoryAsync=False,
             )
@@ -220,7 +346,77 @@ def greater_equal_func_(x, y):
     # comparisons; NaN is outside the randn test matrix, same documented
     # boundary as the sibling in-place lt_ fix). +-0, +-inf and equality all
     # match IEEE/torch semantics.
-    t = (y - x) * 1.0e30
+    # Integer operands must not be subtracted in their own narrow dtype: the
+    # XPU llc backend cannot select a vector i8 `sub` (`v64i8 = sub`), and int32
+    # arithmetic would overflow at the dtype extremes.  Widen 8/16-bit inputs
+    # to int32 and 32/64-bit inputs to int64, then apply the same saturating
+    # clamp (the difference is only used through its sign).
+    if not (x.dtype.is_floating() or y.dtype.is_floating()):
+        if (
+            x.dtype.is_int32()
+            or x.dtype.is_int64()
+            or x.dtype.is_uint32()
+            or x.dtype.is_uint64()
+        ):
+            s = y.to(tl.int64) - x.to(tl.int64)
+        else:
+            s = y.to(tl.int32) - x.to(tl.int32)
+        s = tl.minimum(1, tl.maximum(0, s))
+        # Triton requires every `return` of a JIT function to agree on the
+        # static type, so the integer branch is lifted to fp32 (the store casts
+        # back to the in-place tensor dtype, i.e. 0/1 for byte tensors).
+        return (1 - s).to(tl.float32)
+    # Mixed floating / integral operands must be normalised explicitly.  Left to
+    # Triton's promotion, `int32 - float16` lowers to a sitofp to half, which the
+    # XPU LLVM cannot select (it aborts the process: "Invalid cast!").  fp32 is
+    # exact for every fp16/bf16 value and avoids the fp16 overflow of a
+    # difference between two opposite-sign large values; fp64 operands stay in
+    # fp64 so no precision is lost.
+    if x.dtype == tl.float64 or y.dtype == tl.float64:
+        xf = x.to(tl.float64)
+        yf = y.to(tl.float64)
+    else:
+        xf = x.to(tl.float32)
+        yf = y.to(tl.float32)
+    t = (yf - xf) * 1.0e30
+    t = tl.maximum(0.0, t)
+    t = tl.minimum(1.0, t)
+    return 1.0 - t
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False],
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=config_inplace_,
+)
+@triton.jit
+def greater_equal_func_scalar_(x, y):
+    # Scalar in-place variant of greater_equal_func_ (same recipe and same
+    # in-place-safe config; the out-of-place config_ keeps the async copy ON
+    # and deadlocks when the store aliases the load -- see the config_inplace_
+    # note in eq.py).  `y` is a runtime scalar, so the integer/float split is
+    # decided from the tensor dtype only.
+    if not x.dtype.is_floating():
+        if (
+            x.dtype.is_int32()
+            or x.dtype.is_int64()
+            or x.dtype.is_uint32()
+            or x.dtype.is_uint64()
+        ):
+            s = y - x.to(tl.int64)
+        else:
+            s = y - x.to(tl.int32)
+        s = tl.minimum(1, tl.maximum(0, s))
+        return (1 - s).to(tl.float32)
+    # Same mixed-dtype normalisation as greater_equal_func_ (a bare `y - x`
+    # would be promoted to a half-precision sitofp, which the XPU LLVM rejects).
+    if x.dtype == tl.float64:
+        xf = x
+        yf = y.to(tl.float64)
+    else:
+        xf = x.to(tl.float32)
+        yf = y.to(tl.float32)
+    t = (yf - xf) * 1.0e30
     t = tl.maximum(0.0, t)
     t = tl.minimum(1.0, t)
     return 1.0 - t
@@ -228,7 +424,53 @@ def greater_equal_func_(x, y):
 
 def greater_equal_(A, B):
     logger.debug("GEMS_KUNLUNXIN GREATER_EQUAL_")
-    if A.device != B.device:
-        B = B.to(A.device)
-    greater_equal_func_(A, B, out0=A)
+    # Triton's generated store path cannot cast the bool result back to a
+    # float8 element type, matching the native not-implemented behaviour
+    # (same guard as the generic ops/greater_equal.py wrapper).
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise NotImplementedError("greater_equal_ is not implemented for fp8 inputs")
+    # `greater_equal_` backs both greater_equal_.Tensor and
+    # greater_equal_.Scalar; the scalar overload must not touch B.device.
+    if isinstance(B, torch.Tensor):
+        if A.device != B.device:
+            B = B.to(A.device)
+        greater_equal_func_(A, B, out0=A)
+    else:
+        greater_equal_func_scalar_(A, B, out0=A)
     return A
+
+
+# Naming aliases for aten dispatch.
+#
+# The aten table (`flag_gems._FULL_CONFIG`) maps each overload to a function
+# from the *generic* module, and `SpecOpRegistrar` only rebinds an entry when
+# the backend exports a function with that exact original name (see
+# `op_registrar._resolve_live_override`).  The kunlunxin backend used to export
+# only `ge` / `ge_scalar` / `greater_equal_`, so every `aten::greater_equal*`
+# overload kept the generic pointwise_dynamic implementation, whose default
+# codegen config makes this compare ~1000x slower on XPU3 (measured 55ms vs
+# 53us at 16.7M fp16).  These aliases bind the backend kernels to the names the
+# dispatcher actually looks up, without changing the kernels themselves.
+#
+# `aten::ge_*` deliberately keeps the generic `ops/ge_.py` implementation: that
+# family carries autograd bookkeeping, receiver version bumps, dtype validation
+# and operand-broadcast checks that the pointwise kernel here does not, and
+# `tests/test_ge_.py` asserts all of them.
+def greater_equal(A, B):
+    logger.debug("GEMS_KUNLUNXIN GREATER_EQUAL")
+    return ge(A, B)
+
+
+def greater_equal_scalar(A, B):
+    logger.debug("GEMS_KUNLUNXIN GREATER_EQUAL_SCALAR")
+    return ge_scalar(A, B)
+
+
+def greater_equal_tensor_(A, B):
+    logger.debug("GEMS_KUNLUNXIN GREATER_EQUAL_TENSOR_")
+    return greater_equal_(A, B)
+
+
+def greater_equal_scalar_(A, B):
+    logger.debug("GEMS_KUNLUNXIN GREATER_EQUAL_SCALAR_")
+    return greater_equal_(A, B)

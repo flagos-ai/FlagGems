@@ -19,7 +19,17 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.device_info import get_default_num_stages, pipeline_stages
+from flag_gems.utils.dot_precision import dot_input_precision
+
 logger = logging.getLogger(__name__)
+
+# Not every backend implements tf32/tf32x3: AMD accepts only ieee/bf16x3/bf16x6,
+# and Enflame/Hygon assert `input_precision must be one of ('ieee',)`. Ask the
+# backend for its allowed set and fall back to full-precision ieee where the
+# requested precision is unavailable; backends that support it keep tf32/tf32x3.
+_DOT_PRECISION_HIGH = tl.constexpr(dot_input_precision("tf32x3"))
+_DOT_PRECISION = tl.constexpr(dot_input_precision("tf32"))
 
 
 @triton.jit
@@ -154,9 +164,13 @@ def _cov_kernel(
         xj_centered = tl.where(mask_m[None, :], xj_centered, 0.0)
 
         if HIGH_PRECISION:
-            acc += tl.dot(xi_centered, tl.trans(xj_centered), input_precision="tf32x3")
+            acc += tl.dot(
+                xi_centered, tl.trans(xj_centered), input_precision=_DOT_PRECISION_HIGH
+            )
         else:
-            acc += tl.dot(xi_centered, tl.trans(xj_centered), input_precision="tf32")
+            acc += tl.dot(
+                xi_centered, tl.trans(xj_centered), input_precision=_DOT_PRECISION
+            )
 
     c = acc / fact
 
@@ -183,8 +197,8 @@ def cov(
     between the number of observations and the divisor (Bessel's correction, 1
     by default). ``fweights`` and ``aweights`` are optional frequency and
     analytic weights over the observations. The computation runs in float32
-    internally and the result is cast back to the input dtype, matching the
-    precision behaviour expected from a stable Triton implementation.
+    internally and the result is cast back to the input dtype, promoted to the
+    ``aweights`` dtype exactly as ``torch.cov`` does.
     """
     logger.debug("GEMS COV")
 
@@ -200,7 +214,11 @@ def cov(
     x = x.contiguous()
     n_rows, n_cols = x.shape
     device = x.device
+    # torch.cov promotes the result to the analytic-weight dtype; fweights are
+    # integral and do not participate in the promotion.
     out_dtype = input.dtype
+    if aweights is not None:
+        out_dtype = torch.promote_types(out_dtype, aweights.dtype)
     single_variable = n_rows == 1
 
     # Build the combined observation weight vector w = fweights * aweights,
@@ -285,6 +303,14 @@ def cov(
     # gives good SM occupancy for the row counts exercised here.
     BLOCK_N = 32
     grid_n = triton.cdiv(n_rows, BLOCK_N)
+    # Two 32 x 128 tiles per stage in the dtype of the input; tf32x3 buffers one more.
+    options = {}
+    stages = get_default_num_stages()
+    if stages is not None:
+        bytes_per_stage = 2 * BLOCK_N * BLOCK_M * x.element_size()
+        fitting = pipeline_stages(stages + HIGH_PRECISION, bytes_per_stage)
+        if fitting != stages + HIGH_PRECISION:
+            options["num_stages"] = max(1, fitting - HIGH_PRECISION)
     _cov_kernel[(grid_n, grid_n)](
         x,
         w,
@@ -301,6 +327,7 @@ def cov(
         HIGH_PRECISION=HIGH_PRECISION,
         BLOCK_N=BLOCK_N,
         BLOCK_M=BLOCK_M,
+        **options,
     )
 
     # A single variable (1D input, or a 2D input with one row) yields a 0D

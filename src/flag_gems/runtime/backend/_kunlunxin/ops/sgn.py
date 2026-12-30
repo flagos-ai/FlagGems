@@ -3,25 +3,29 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 
+import dataclasses
 import logging
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sgn import _sgn_resize_alias
+from flag_gems.ops.sgn import sgn_backward as _sgn_backward
 from flag_gems.runtime import torch_device_fn
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
-from .sign import _SIGN_CONFIG, _sign_bit
+from .sign import _SIGN_CONFIG, _sign_bit, _sign_sat
+
+# 1D-tile grid width for the large-numel path only.  float16/float32 want the wide
+# grid; bfloat16 is ~1.9x slower on it and keeps the default width.
+_SGN_CONFIG = dataclasses.replace(_SIGN_CONFIG, num_ctas_1d=128)
+_SGN_CONFIG_BF16 = dataclasses.replace(_SIGN_CONFIG, num_ctas_1d=12)
 
 logger = logging.getLogger(__name__)
 
 # For real dtypes torch.sgn equals torch.sign (both map +-0 -> 0, +-inf -> +-1,
-# NaN -> 0), so the real path shares sign's pure integer-ALU bit-domain body
-# `_sign_bit` (see harness/solution/performance/sign_xpu5_20260813.md). The
-# generic fp compare `(x > 0).to(x.dtype) - (x < 0).to(x.dtype)` lowers on XPU
-# to fp compare -> i1 -> select -> sub and costs ~2.8x the bit-domain
-# formulation. Complex tensors keep the magnitude-normalization kernels below
+# NaN -> 0). Complex tensors keep the magnitude-normalization kernels below
 # (torch.sgn complex semantics differ from torch.sign).
 _SMALL_NUMEL = 65536
 
@@ -191,12 +195,34 @@ def _sgn_complex_strided_kernel(
     )
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_SIGN_CONFIG)
+@triton.jit
+def _sgn_real(x):
+    # float16 is fastest with the compare/select body; the other floating dtypes are
+    # fastest with the saturating-multiply body.  Both agree with torch.sgn on every
+    # input of their dtype, including the values this device flushes to zero.
+    # Integer tensors keep the shared bit-domain body, whose literals the
+    # compare/select form does not have.
+    if x.dtype == tl.float16:
+        one = tl.full(x.shape, 1.0, x.dtype)
+        none = tl.full(x.shape, -1.0, x.dtype)
+        zero = tl.full(x.shape, 0.0, x.dtype)
+        return tl.where(x > 0, one, tl.where(x < 0, none, zero))
+    if x.dtype.is_floating():
+        return _sign_sat(x)
+    return _sign_bit(x)
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_SGN_CONFIG)
 @triton.jit
 def _sgn_func(x):
-    # vectorized 1D-tile DMA path for numel > _SMALL_NUMEL (same config family
-    # as sign); bit-domain body shared with the small masked kernel.
-    return _sign_bit(x)
+    # vectorized 1D-tile path for numel > _SMALL_NUMEL
+    return _sgn_real(x)
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_SGN_CONFIG_BF16)
+@triton.jit
+def _sgn_func_bf16(x):
+    return _sgn_real(x)
 
 
 def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
@@ -209,7 +235,8 @@ def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
     if x.numel() == 0:
         return out
 
-    grid = lambda meta: (triton.cdiv(x.numel(), meta["BLOCK_SIZE"]),)
+    # All launches below use BLOCK_SIZE=1024.
+    grid = (triton.cdiv(x.numel(), 1024),)
     if x.is_complex() and (not x.is_contiguous() or not out.is_contiguous()):
         if x.ndim > 8:
             raise RuntimeError(
@@ -251,23 +278,53 @@ def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
         if out.data_ptr() != x.data_ptr():
             out.copy_(x)
         return out
-    if x.numel() <= _SMALL_NUMEL and x.is_contiguous() and out.is_contiguous():
+
+    # The real kernels are dense-only. Run non-contiguous views (padded or
+    # transposed slices) through contiguous buffers and copy back so the
+    # strided/gather lowering never addresses past a masked tail, and the
+    # destination's layout and surrounding storage stay intact.
+    x_work = x if x.is_contiguous() else x.contiguous()
+    out_work = out
+    if not out.is_contiguous():
+        out_work = torch.empty_like(x_work, memory_format=torch.contiguous_format)
+    if x_work.numel() <= _SMALL_NUMEL:
         _sgn_small_kernel[grid](
-            x.view(-1),
-            out.view(-1),
-            x.numel(),
+            x_work.view(-1),
+            out_work.view(-1),
+            x_work.numel(),
             BLOCK_SIZE=1024,
         )
-        return out
-    _sgn_func(x, out0=out)
+    elif x_work.dtype == torch.bfloat16:
+        _sgn_func_bf16(x_work, out0=out_work)
+    else:
+        _sgn_func(x_work, out0=out_work)
+    if out_work is not out:
+        out.copy_(out_work)
     return out
+
+
+class SgnAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = _sgn_impl(x, torch.empty_like(x))
+        ctx.save_for_backward(x, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, result = ctx.saved_tensors
+        return _sgn_backward(x, grad_output, result)
 
 
 def sgn(x: torch.Tensor):
     logger.debug("GEMS_KUNLUNXIN SGN")
+    if torch.is_grad_enabled() and isinstance(x, torch.Tensor) and x.requires_grad:
+        return SgnAutogradFunction.apply(x)
     return _sgn_impl(x, torch.empty_like(x))
 
 
 def sgn_out(x: torch.Tensor, *, out: torch.Tensor):
     logger.debug("GEMS_KUNLUNXIN SGN_OUT")
+    if x.device == out.device and x.dtype == out.dtype and _sgn_resize_alias(x, out):
+        x = x.clone(memory_format=torch.contiguous_format)
     return _sgn_impl(x, out)
