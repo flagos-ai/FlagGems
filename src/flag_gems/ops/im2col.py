@@ -119,10 +119,13 @@ def im2col_kernel(
     base_in = (n.to(tl.int64) * C * H * W).to(tl.int64)
     base_out = (n.to(tl.int64) * rows_total * L).to(tl.int64)
 
-    # Compute input pointers
-    ptrs_in = (
-        x_ptr + base_in + ((c.to(tl.int64) * H + ih.to(tl.int64)) * W + iw.to(tl.int64))
-    )
+    # Clamp out-of-bounds / padded indices so ptrs_in never forms negative or
+    # out-of-bounds GM addresses before masking (prevents Ascend vector-core
+    # invalid-address faults such as 507035 on padded/dilated convolutions).
+    safe_c = tl.where(mask_rows[:, None], c.to(tl.int64), 0)
+    safe_ih = tl.where(in_h, ih.to(tl.int64), 0)
+    safe_iw = tl.where(in_w, iw.to(tl.int64), 0)
+    ptrs_in = x_ptr + base_in + ((safe_c * H + safe_ih) * W + safe_iw)
 
     # Compute output pointers
     ptrs_out = (
