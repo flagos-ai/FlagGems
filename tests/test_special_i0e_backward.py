@@ -42,6 +42,11 @@ def _enable_special_i0e():
 
 
 def _check_backward(x, grad, *, dispatch=False):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten special_i0e backward returns wrong "
+            "gradients; the FlagGems kernel is validated with --ref cpu"
+        )
     ref = utils.to_reference(x.detach())
     # Evaluate both scaled Bessel terms before rounding their difference.
     if ref.dtype in (torch.float16, torch.bfloat16):
@@ -135,6 +140,11 @@ def test_special_i0e_backward_negative_views():
 @needs_generic
 @pytest.mark.parametrize("variable_grad", [False, True])
 def test_special_i0e_double_backward(variable_grad):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten special_i0e double backward returns "
+            "wrong gradients; the FlagGems kernel is validated with --ref cpu"
+        )
     x = torch.tensor([-1.25, 0.0, 0.2, 2.0], device=flag_gems.device)
     grad = torch.tensor([-0.5, 1.0, 0.25, 1.5], device=x.device)
     gg = torch.tensor([2.0, -1.0, 0.5, 1.25], device=x.device)
@@ -160,6 +170,11 @@ def test_special_i0e_double_backward(variable_grad):
 @pytest.mark.special_i0e_backward
 @needs_generic
 def test_special_i0e_forward_only_override(monkeypatch):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame device-side aten special_i0e backward returns wrong "
+            "gradients, so the forward-only ATen autograd path is unusable"
+        )
     # A vendor override may implement only forward and rely on ATen autograd.
     original = flag_gems.special_i0e
 
