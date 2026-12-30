@@ -924,6 +924,7 @@ def repeat_backward_kernel(
     REPEATS: tl.constexpr,
     GRAD_STRIDES: tl.constexpr,
     N_REPEATS: tl.constexpr,
+    PREFIX_GROUPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     FLAT: tl.constexpr,
     EVEN: tl.constexpr,
@@ -976,6 +977,9 @@ def repeat_backward_kernel(
                 input_remainder //= INPUT_SHAPE.value[axis]
                 input_offset += input_coordinate * GRAD_STRIDES.value[axis]
             parts = tl.zeros([BLOCK_SIZE], accumulation_dtype)
+            partials = ()
+            for level in tl.static_range(len(PREFIX_GROUPS.value)):
+                partials += (tl.zeros([BLOCK_SIZE], accumulation_dtype),)
 
             for replica in range(0, N_REPEATS.value):
                 replica_remainder = replica
@@ -988,11 +992,21 @@ def repeat_backward_kernel(
                         * INPUT_SHAPE.value[axis]
                         * GRAD_STRIDES.value[axis]
                     )
-                parts += tl.load(
+                value = tl.load(
                     grad + input_offset + replica_offset,
                     mask=input_mask,
                     other=0.0,
                 ).to(accumulation_dtype)
+                # ATen stores each added leading-axis partial in the gradient dtype.
+                pending = ()
+                for level in tl.static_range(len(PREFIX_GROUPS.value)):
+                    total = partials[level] + value
+                    complete = (replica + 1) % PREFIX_GROUPS.value[level] == 0
+                    rounded = total.to(grad.dtype.element_ty).to(accumulation_dtype)
+                    value = tl.where(complete, rounded, 0.0)
+                    pending += (tl.where(complete, 0.0, total),)
+                partials = pending
+                parts += value
 
             tl.store(grad_input + input_index, parts, mask=input_mask)
 
@@ -1053,6 +1067,7 @@ def _repeat_backward_impl(grad, repeats, input_shape, ctx=None):
                         (),
                         (),
                         n_repeats,
+                        (),
                         block,
                         True,
                         even,
@@ -1067,6 +1082,7 @@ def _repeat_backward_impl(grad, repeats, input_shape, ctx=None):
         return grad_input
     n_repeats = math.prod(repeats)
     flat = grad.is_contiguous() and all(r == 1 for r in repeats[1:])
+    prefix_groups = ()
     if flat:
         input_shape_arg = ()
         repeats_arg = ()
@@ -1079,9 +1095,18 @@ def _repeat_backward_impl(grad, repeats, input_shape, ctx=None):
             block, num_warps = 32768, 2
     else:
         padded_shape = (1,) * (len(repeats) - len(input_shape)) + input_shape
-        input_shape_arg = padded_shape
         repeats_arg = repeats
         grad_strides = tuple(grad.stride())
+        extra = len(repeats) - len(input_shape)
+        if extra and n_repeats and grad.dtype in (torch.float16, torch.bfloat16):
+            # ATen reduces each added leading axis in the gradient dtype.
+            prefix_groups = tuple(
+                math.prod(repeats[:end]) for end in range(1, extra + 1)
+            )
+            padded_shape = input_shape + (1,) * extra
+            repeats_arg = repeats[extra:] + repeats[:extra][::-1]
+            grad_strides = grad_strides[extra:] + grad_strides[:extra][::-1]
+        input_shape_arg = padded_shape
         block, num_warps = (1024, 1) if n_input <= 8192 else (4096, 2)
     even = (n_input % block) == 0
     grid_x = min(triton.cdiv(n_input, block), 48)
@@ -1099,6 +1124,7 @@ def _repeat_backward_impl(grad, repeats, input_shape, ctx=None):
         input_shape_arg,
         repeats_arg,
         grad_strides,
+        prefix_groups,
         align_grad,
         align_out,
     )
@@ -1124,6 +1150,7 @@ def _repeat_backward_impl(grad, repeats, input_shape, ctx=None):
             repeats_arg,
             grad_strides,
             n_repeats,
+            prefix_groups,
             block,
             flat,
             even,
@@ -1152,6 +1179,7 @@ def _repeat_backward_impl(grad, repeats, input_shape, ctx=None):
             REPEATS=repeats_arg,
             GRAD_STRIDES=grad_strides,
             N_REPEATS=n_repeats,
+            PREFIX_GROUPS=prefix_groups,
             BLOCK_SIZE=block,
             FLAT=flat,
             EVEN=even,
@@ -1203,10 +1231,6 @@ class RepeatAutogradFunction(torch.autograd.Function):
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME_GCU400 REPEAT")
-    if inp.ndim == 0 and len(sizes) == 0:
-        from flag_gems.ops.repeat import repeat as common_repeat
-
-        return common_repeat(inp, sizes)
 
     if torch.is_grad_enabled() and inp.requires_grad:
         return RepeatAutogradFunction.apply(inp, sizes)

@@ -17,9 +17,18 @@ import torch
 
 import flag_gems
 
-from .. import base, consts, utils
+from .. import base, consts
 
 vendor_name = flag_gems.vendor_name
+
+
+def _torch_apply_repetition_penalties(
+    logits, prompt_mask, output_mask, repetition_penalties
+):
+    mask = prompt_mask | output_mask
+    pens = repetition_penalties.unsqueeze(1).expand_as(logits)
+    updated = torch.where(logits > 0, logits / pens, logits * pens)
+    logits[mask] = updated[mask]
 
 
 class RepetitionPenaltyBenchmark(base.Benchmark):
@@ -64,16 +73,18 @@ UNSUPPORTED_VENDORS = {
 }
 
 
-@pytest.mark.skipif(utils.SkipVersion("vllm", "<0.4"), reason="vLLM <0.4 not supported")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(vendor_name in UNSUPPORTED_VENDORS, reason="Vendor not supported")
 @pytest.mark.apply_repetition_penalties
 def test_apply_repetition_penalties():
-    vllm_ops = pytest.importorskip("vllm._custom_ops")
+    try:
+        from vllm._custom_ops import apply_repetition_penalties as ref_op
+    except (ImportError, AttributeError):
+        ref_op = _torch_apply_repetition_penalties
 
     bench = RepetitionPenaltyBenchmark(
         op_name="apply_repetition_penalties",
-        torch_op=vllm_ops.apply_repetition_penalties,
+        torch_op=ref_op,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.set_gems(flag_gems.apply_repetition_penalties)
