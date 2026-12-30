@@ -472,3 +472,75 @@ def test_neg__graph_op_rejects_views_of_leaves():
             torch.ops.flag_gems._neg_inplace_graph_v1.default(x)
 
         assert x._version == before
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("dtype", AUTOGRAD_DTYPES)
+def test_neg__refused_call_keeps_the_version(dtype):
+    """A view the kernel refuses to write is left as it was, its version counter included."""
+    _skip_behind_a_copy(dtype)
+    inp, ref_inp = _autograd_input((1, 7), dtype)
+    view = inp.expand(4, 7)
+    before = view._version
+
+    with pytest.raises(RuntimeError, match="internal overlapping"):
+        flag_gems.neg_(view)
+
+    assert (view._version, inp._version) == (before, before)
+    utils.gems_assert_equal(inp, ref_inp)
+
+
+@pytest.mark.neg
+@pytest.mark.parametrize("layout", ["contiguous", "transposed", "sliced"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_neg_real_negative_view(dtype, layout):
+    """A real view that stands for the negated storage is negated for the values it stands for."""
+    inp, ref_inp = _autograd_input((16, 7), dtype)
+    view = {"contiguous": inp, "transposed": inp.t(), "sliced": inp[:, ::2]}[layout]
+    ref_view = {
+        "contiguous": ref_inp,
+        "transposed": ref_inp.t(),
+        "sliced": ref_inp[:, ::2],
+    }[layout]
+
+    res_out = flag_gems.neg(torch._neg_view(view))
+
+    assert not res_out.is_neg()
+    utils.gems_assert_equal(res_out, torch.neg(torch._neg_view(ref_view)))
+
+
+@pytest.mark.neg
+@pytest.mark.parametrize("dtype", AUTOGRAD_DTYPES)
+def test_neg_gradient_from_a_negative_view(dtype):
+    """The gradient that arrives at the backward of ``neg`` is negated for the values it stands for."""
+    inp, ref_inp = _autograd_input((16, 7), dtype)
+    given, ref_given = _autograd_input((16, 7), dtype)
+    inp.requires_grad_()
+    ref_inp.requires_grad_()
+
+    ref_out = torch.neg(torch.mul(ref_inp, 2.0))
+    out = flag_gems.neg(torch.mul(inp, 2.0))
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, torch._neg_view(ref_given))
+    (grad,) = torch.autograd.grad(out, inp, torch._neg_view(given))
+
+    utils.gems_assert_equal(grad, ref_grad)
+
+
+@pytest.mark.neg_
+@pytest.mark.parametrize("dtype", AUTOGRAD_DTYPES)
+def test_neg__gradient_from_a_negative_view(dtype):
+    """The gradient that arrives at the backward of an in-place ``neg_`` is negated for its values."""
+    _skip_behind_a_copy(dtype)
+    inp, ref_inp = _autograd_input((16, 7), dtype)
+    given, ref_given = _autograd_input((16, 7), dtype)
+    inp.requires_grad_()
+    ref_inp.requires_grad_()
+
+    ref_value = torch.mul(ref_inp, 2.0)
+    value = torch.mul(inp, 2.0)
+    torch.neg_(ref_value)
+    assert flag_gems.neg_(value) is value
+    (ref_grad,) = torch.autograd.grad(ref_value, ref_inp, torch._neg_view(ref_given))
+    (grad,) = torch.autograd.grad(value, inp, torch._neg_view(given))
+
+    utils.gems_assert_equal(grad, ref_grad)

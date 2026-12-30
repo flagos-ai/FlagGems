@@ -203,10 +203,20 @@ def _physical_view(tensor):
     return tensor, conjugate, negative
 
 
+def _copy_into(out, source):
+    """The values of ``source`` written into ``out``."""
+    from flag_gems.ops.copy import copy_
+
+    return copy_(out, source)
+
+
 def _neg_impl(inp):
     """``-inp`` in a tensor of its own."""
     if not inp.is_complex():
-        return neg_func(inp)
+        if not inp.is_neg():
+            return neg_func(inp)
+        # A real view that stands for the negated storage is negated back into the storage.
+        return _copy_into(torch.empty_like(inp), _physical_view(inp)[0])
     # A view with a lazy bit stands for its storage conjugated and negated, and
     # ``view_as_real`` refuses the conjugate bit: the storage is read through a
     # bit-free view. Each plane of the result is the stored plane, with its sign
@@ -221,7 +231,7 @@ def _neg_impl(inp):
         if negate:
             neg_func(planes[..., plane], out0=out_planes[..., plane])
         else:
-            out_planes[..., plane].copy_(planes[..., plane])
+            _copy_into(out_planes[..., plane], planes[..., plane])
     return out
 
 
@@ -363,9 +373,11 @@ def neg_(A):
         _check_inplace(A)
         return NegInplaceFunction.apply(A)
     # No node is built on this path, so the write has to advance the version
-    # counter itself. It comes first: a call native rejects writes nothing.
+    # counter itself. It comes after the launch: a launch the kernel refuses
+    # leaves the counter where it was.
+    out = _negate_in_place(A)
     torch.autograd.graph.increment_version(A)
-    return _negate_in_place(A)
+    return out
 
 
 class NegInplaceFunction(torch.autograd.Function):
@@ -399,4 +411,8 @@ class NegFunction(torch.autograd.Function):
             return _neg_graph(grad_output)
         if torch.is_grad_enabled() and grad_output.requires_grad:
             return NegFunction.apply(grad_output)
+        if grad_output.is_neg():
+            # The plan reads the storage; a view that stands for its negation
+            # takes the path of the forward.
+            return _neg_graph(grad_output)
         return ctx.backward_plan(grad_output)
