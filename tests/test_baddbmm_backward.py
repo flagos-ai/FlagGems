@@ -22,6 +22,23 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+if IS_KUNLUNXIN:
+
+    def _copy_preserving_stride(t, device):
+        target = torch.device(device)
+        src = t.detach()
+        if src.device != target:
+            src = src.to(target)
+        out = torch.empty_strided(
+            tuple(t.shape), tuple(t.stride()), dtype=t.dtype, device=target
+        )
+        out.copy_(src)
+        assert tuple(out.stride()) == tuple(t.stride()), (out.stride(), t.stride())
+        return out
+
 
 def compare_gradients(
     actual_out, expected_out, inputs, refs, dtype, reduce_dim=1, forward_reference=None
@@ -35,11 +52,19 @@ def compare_gradients(
         reduce_dim=reduce_dim,
         equal_nan=True,
     )
-    grad = torch.randn(
-        (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
-    )[..., 1]
+    if IS_KUNLUNXIN:
+        base = torch.randn((*actual_out.shape, 2)).to(actual_out.dtype)[..., 1]
+        grad = _copy_preserving_stride(base, actual_out.device)
+        ref_grad = base
+    else:
+        grad = torch.randn(
+            (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
+        )[..., 1]
     actual = torch.autograd.grad(actual_out, inputs, grad)
-    expected = torch.autograd.grad(expected_out, refs, grad)
+    if IS_KUNLUNXIN:
+        expected = torch.autograd.grad(expected_out, refs, ref_grad)
+    else:
+        expected = torch.autograd.grad(expected_out, refs, grad)
     for got, want, source in zip(actual, expected, inputs):
         assert got.shape == source.shape
         assert got.dtype == source.dtype
@@ -78,7 +103,10 @@ def test_baddbmm_backward(dtype, shape, strided, scalars):
     inputs = [tensor((batch, m, k)), tensor((batch, k, n))]
     inputs.insert(0, tensor((n,)))
     kwargs = {"alpha": scalars[0], "beta": scalars[1]}
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    if IS_KUNLUNXIN:
+        refs = [_copy_preserving_stride(x, "cpu").requires_grad_() for x in inputs]
+    else:
+        refs = [x.detach().clone().requires_grad_() for x in inputs]
     output = flag_gems.baddbmm(*inputs, **kwargs)
     reference = torch.baddbmm(*refs, **kwargs)
     compare_gradients(
@@ -344,7 +372,10 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 def test_backward_matches_cpu_fp64_with_tf32(
     dtype, shape, strided, tf32, monkeypatch, scalars
 ):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
+    if IS_KUNLUNXIN:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+    else:
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
     generator = torch.Generator().manual_seed(2)
     batch, m, k, n = shape
 
