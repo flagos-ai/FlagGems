@@ -166,6 +166,10 @@ def tensor_scalar_gradient(x, exponent, g, multiplier, power_exponent):
     else:
         e = (exponent.to(compute) - 1).to(dtype).to(compute)
     power = libdevice.pow(a, e).to(dtype).to(compute)
+    # ATen multiplies the power tensor by a scalar of its element type.
+    # For 2.3 the BF16 multiplier is 2.296875 on the NPU.
+    if _ASCEND and dtype == tl.bfloat16:
+        multiplier = multiplier.to(tl.bfloat16)
     scale = (multiplier.to(compute) * power).to(dtype).to(compute)
     return tl.where(exponent == 0, 0, g.to(compute) * scale).to(dtype)
 
