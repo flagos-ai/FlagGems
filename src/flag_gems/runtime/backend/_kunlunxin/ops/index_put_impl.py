@@ -1192,9 +1192,10 @@ def _classify_acc_offsets(offs, voffs, m):
         )
         dupv = voffs[ordered_pos]
         return True, keep, starts, goff, dupv
-    sk_t, order_t = torch.sort(torch.from_numpy(np.ascontiguousarray(offs)))
-    sk = sk_t.numpy()
-    order = order_t.numpy()
+    # As for the smaller groups above, order the host-side offset metadata
+    # stably so that equal offsets preserve the input accumulation order.
+    order = np.argsort(offs, kind="stable")
+    sk = offs[order]
     dup_adj = sk[1:] == sk[:-1]
     if not dup_adj.any():
         return False, None, None, None, None
