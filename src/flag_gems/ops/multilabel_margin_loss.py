@@ -112,8 +112,11 @@ _BLOCK_J = 16
 _R0_SINGLE_TILE_MAX = vendor_value(4096, ascend=256)
 _R0_SINGLE_TILE_BLOCK_CAP = vendor_value(2048, ascend=256)
 _R0_SINGLE_TILE_BLOCK_CAP_FP64 = 1024
-_GRAD_BLOCK_D = 32
-_GRAD_BLOCK_K = 64
+# The backward outer product holds two BLOCK_D x BLOCK_K boolean masks plus
+# fp32 reduction tiles live; on Ascend the 32x64 tile needs 2220032 bits
+# against the 192 KiB UB, so use 16x32 there.
+_GRAD_BLOCK_D = vendor_value(32, ascend=16)
+_GRAD_BLOCK_K = vendor_value(64, ascend=32)
 
 
 # ---------------------------------------------------------------------------
