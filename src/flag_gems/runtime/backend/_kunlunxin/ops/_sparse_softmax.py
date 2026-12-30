@@ -770,26 +770,7 @@ class _Coalesce(torch.autograd.Function):
         )
 
 
-_FP8_DTYPES = tuple(
-    d
-    for d in (
-        getattr(torch, "float8_e4m3fn", None),
-        getattr(torch, "float8_e5m2", None),
-        getattr(torch, "float8_e4m3fnuz", None),
-        getattr(torch, "float8_e5m2fnuz", None),
-    )
-    if d is not None
-)
-
-
 def _coalesce_impl(self):
-    # The sort-based coalesce below has no fp8 payload path; report the dtype
-    # as unsupported (same contract as the native kernel) instead of letting a
-    # Triton compile error escape.
-    if self._values().dtype in _FP8_DTYPES:
-        raise NotImplementedError(
-            f'"coalesce_sparse_cuda" not implemented for {self._values().dtype!r}'
-        )
     if self.is_coalesced():
         return self
     return _Coalesce.apply(self)

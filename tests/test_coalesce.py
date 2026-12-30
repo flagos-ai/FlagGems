@@ -347,19 +347,51 @@ def test_coalesce_rejects_csr_input():
 
 @pytest.mark.coalesce
 def test_coalesce_rejects_fp8_input():
+    if not utils.fp8_is_supported:
+        # The backend has no device float8 support at all (XPU zero_/copy of
+        # float8 is NOT IMPLEMENTED), so an FP8 sparse COO input cannot be
+        # constructed to exercise the rejection path.
+        pytest.skip("device backend does not support float8 tensors")
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
-    if flag_gems.vendor_name == "kunlunxin":
-        # The XPU runtime cannot allocate fp8 storage directly
-        # (torch.zeros on the device raises NOT IMPLEMENTED); build the values
-        # on the CPU and copy them in.
-        values = torch.zeros(3, dtype=torch.float8_e4m3fn).to(flag_gems.device)
-    else:
-        values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
+    values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)
     with pytest.raises(RuntimeError):
         torch.ops.aten.coalesce(inp)
     with pytest.raises((NotImplementedError, RuntimeError, TypeError)):
         flag_gems.coalesce(inp)
+
+
+_DEVICE_ATEN_COALESCE_SUPPORT_CACHE = {}
+
+
+def _device_aten_coalesce_supports(dtype):
+    """Whether the device ``torch.ops.aten._coalesce`` implements ``dtype``.
+
+    Some XPU runtimes only ship the floating-point sparse reduce kernel and
+    raise NOT IMPLEMENTED for integer/bool payloads; those cases use the CPU
+    reference instead."""
+    if dtype.is_floating_point:
+        return True
+    supported = _DEVICE_ATEN_COALESCE_SUPPORT_CACHE.get(dtype)
+    if supported is None:
+        indices = torch.tensor([[0]], device=flag_gems.device)
+        values = torch.ones(1, dtype=dtype, device=flag_gems.device)
+        probe = torch.sparse_coo_tensor(
+            indices, values, (1,), is_coalesced=False, device=flag_gems.device
+        )
+        try:
+            torch.ops.aten._coalesce(probe)
+            supported = True
+        except Exception:
+            supported = False
+        _DEVICE_ATEN_COALESCE_SUPPORT_CACHE[dtype] = supported
+    return supported
+
+
+def _reference_input(inp, dtype):
+    if not utils.TO_CPU and not _device_aten_coalesce_supports(dtype):
+        return inp.cpu()
+    return utils.to_reference(inp)
 
 
 def _make_empty_out(shape, dtype, device):
@@ -375,7 +407,7 @@ def test__coalesce(case, dtype):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp, dtype)
 
     ref_out = torch.ops.aten._coalesce(ref_inp)
     res_out = flag_gems._coalesce(inp)
@@ -392,7 +424,7 @@ def test__coalesce_value_ranges(value_range, dtype, case):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype, value_range=value_range)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp, dtype)
 
     ref_out = torch.ops.aten._coalesce(ref_inp)
     res_out = flag_gems._coalesce(inp)
@@ -433,7 +465,7 @@ def test__coalesce_out(case, dtype):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp, dtype)
     out = _make_empty_out(shape, dtype, flag_gems.device)
     ref_out = _make_empty_out(shape, dtype, ref_inp.device)
 
@@ -493,7 +525,7 @@ def test__coalesce_dense_dims(shape, dense_shape, dtype):
         pytest.skip("FP64 is not supported on this backend")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp, dtype)
 
     ref_out = torch.ops.aten._coalesce(ref_inp)
     res_out = flag_gems._coalesce(inp)
@@ -510,7 +542,7 @@ def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
         pytest.skip("FP64 is not supported on this backend")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp, dtype)
     out = _make_empty_hybrid_out(shape, dense_shape, dtype, flag_gems.device)
     ref_out = _make_empty_hybrid_out(shape, dense_shape, dtype, ref_inp.device)
 
