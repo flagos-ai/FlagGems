@@ -133,6 +133,37 @@ def test_conv2d(
 
 
 @pytest.mark.conv2d
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MThreads patch projection")
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_conv2d_bf16_patch_projection(monkeypatch, with_bias):
+    import sys
+
+    backend = sys.modules[flag_gems.conv2d.__module__]
+
+    def unexpected_search(*args, **kwargs):
+        pytest.fail("Non-overlapping RGB patches should skip online tuning")
+
+    kernel = (
+        backend.conv2d_forward_kernel
+        if with_bias
+        else backend.conv2d_forward_no_bias_kernel
+    )
+    monkeypatch.setattr(kernel, "run", unexpected_search)
+    # Use exact BF16 inputs and partial last tiles on both output axes.
+    x = torch.randint(-3, 4, (1, 3, 14, 14 * 67), dtype=torch.float32)
+    w = torch.randint(-3, 4, (35, 3, 14, 14), dtype=torch.float32)
+    b = torch.randint(-3, 4, (35,), dtype=torch.float32) if with_bias else None
+    expected = torch.nn.functional.conv2d(x, w, b, stride=14).bfloat16()
+    actual = flag_gems.conv2d(
+        x.to(flag_gems.device, torch.bfloat16),
+        w.to(flag_gems.device, torch.bfloat16),
+        b.to(flag_gems.device, torch.bfloat16) if with_bias else None,
+        stride=14,
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.conv2d
 @pytest.mark.parametrize(
     "shape,kernel",
     [

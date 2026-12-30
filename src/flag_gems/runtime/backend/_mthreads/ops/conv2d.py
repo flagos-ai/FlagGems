@@ -578,6 +578,15 @@ def conv2d_forward_no_bias_kernel(
     )
 
 
+# Reuse the unpacked kernels with separate launch caches so a patch width
+# change doesn't trigger a five-configuration search or affect other shapes.
+_patch_forward = libentry()(conv2d_forward_kernel.jit_function)
+_patch_forward_no_bias = libentry()(conv2d_forward_no_bias_kernel.jit_function)
+_PATCH_CONFIG = dict(
+    BLOCK_NI_HO_WO=64, BLOCK_CO=32, BLOCK_CI=16, num_warps=4, num_stages=1
+)
+
+
 @triton.jit
 def _conv2d_forward_packed_impl(
     x_ptr,
@@ -2634,12 +2643,28 @@ class Conv2d(torch.autograd.Function):
         bias_ptr = bias if has_bias else output
 
         def launch_full(w, packed):
+            config = {}
             if packed:
                 kernel = (
                     conv2d_forward_packed_kernel
                     if has_bias
                     else conv2d_forward_no_bias_packed_kernel
                 )
+            elif (
+                input.dtype == weight.dtype == torch.bfloat16
+                and groups == 1
+                and in_channels == 3
+                and batch == 1
+                and in_h == kernel_h == kernel_w == stride_h == stride_w == 14
+                and pad_h == pad_w == 0
+                and dilation_h == dilation_w == 1
+                and out_w >= 64
+                and out_channels >= 32
+                and input.is_contiguous()
+                and weight.is_contiguous()
+            ):
+                kernel = _patch_forward if has_bias else _patch_forward_no_bias
+                config = _PATCH_CONFIG
             else:
                 kernel = (
                     conv2d_forward_kernel if has_bias else conv2d_forward_no_bias_kernel
@@ -2657,6 +2682,7 @@ class Conv2d(torch.autograd.Function):
                 *output.stride(),
                 *conv_args,
                 groups=groups,
+                **config,
             )
 
         if use_packed_weight:
