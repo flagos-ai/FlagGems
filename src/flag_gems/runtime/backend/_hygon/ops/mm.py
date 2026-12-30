@@ -24,7 +24,9 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.gemm_contract import matrix_contract
 
+from . import mm_tiles
 from .bmm.gemm import use_tuned_path
+from .mv import launch_default_mv
 
 logger = logging.getLogger(__name__)
 
@@ -220,10 +222,14 @@ def mm(a, b):
     logger.debug("GEMS_HYGON MM")
     device = a.device
     # handle non-contiguous inputs if necessary
-    if a.stride(0) > 1 and a.stride(1) > 1:
+    s_a0, s_a1 = a.stride()
+    if s_a0 > 1 and s_a1 > 1:
         a = a.contiguous()
-    if b.stride(0) > 1 and b.stride(1) > 1:
+        s_a0, s_a1 = a.stride()
+    s_b0, s_b1 = b.stride()
+    if s_b0 > 1 and s_b1 > 1:
         b = b.contiguous()
+        s_b0, s_b1 = b.stride()
     # checks constraints
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
@@ -231,47 +237,100 @@ def mm(a, b):
     # allocates output
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=device, dtype=c_dtype)
-    return _launch_mm(a, b, c)
+    return _launch_mm(a, b, c, s_a0, s_a1, s_b0, s_b1, N, 1)
 
 
-def _launch_mm(a, b, c):
+def _launch_mm(
+    a,
+    b,
+    c,
+    s_a0=None,
+    s_a1=None,
+    s_b0=None,
+    s_b1=None,
+    s_c0=None,
+    s_c1=None,
+):
     M, K = a.shape
     N = b.shape[1]
     if K == 0:
         return c.zero_()
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-    )
+    if s_a0 is None:
+        s_a0, s_a1 = a.stride()
+    if s_b0 is None:
+        s_b0, s_b1 = b.stride()
+    if s_c0 is None:
+        s_c0, s_c1 = c.stride()
     with torch_device_fn.device(a.device):
         tuned = use_tuned_path(_tuned_mm.fn, a_ptr=a, b_ptr=b, c_ptr=c)
-        kernel = _tuned_mm if tuned else mm_kernel
-        options = {} if tuned else {**_MM_DEFAULT.all_kwargs(), "num_ldmatrixes": 0}
-        kernel[grid](
-            a,
-            b,
-            c,
-            M,
-            N,
-            K,
-            a.stride(0),
-            a.stride(1),
-            b.stride(0),
-            b.stride(1),
-            c.stride(0),
-            c.stride(1),
-            **options,
-            IS_FP64=a.dtype == torch.float64,
-        )
+        if not tuned and mm_tiles.supports_tiles(a, b, c):
+            if N == 1:
+                if launch_default_mv(a, b[:, 0], c[:, 0]):
+                    return c
+            elif M == 1:
+                if launch_default_mv(b.t(), a[0], c[0]):
+                    return c
+            elif mm_tiles.launch_mm(a, b, c):
+                return c
+        if tuned:
+            grid = lambda META: (
+                triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
+            )
+            _tuned_mm[grid](
+                a,
+                b,
+                c,
+                M,
+                N,
+                K,
+                s_a0,
+                s_a1,
+                s_b0,
+                s_b1,
+                s_c0,
+                s_c1,
+                IS_FP64=a.dtype == torch.float64,
+            )
+        else:
+            grid = (((M + 63) // 64) * ((N + 63) // 64),)
+            mm_kernel[grid](
+                a,
+                b,
+                c,
+                M,
+                N,
+                K,
+                s_a0,
+                s_a1,
+                s_b0,
+                s_b1,
+                s_c0,
+                s_c1,
+                BLOCK_M=64,
+                BLOCK_N=64,
+                BLOCK_K=32,
+                GROUP_M=8,
+                num_stages=1,
+                num_warps=4,
+                num_ldmatrixes=0,
+                IS_FP64=a.dtype == torch.float64,
+            )
     return c
 
 
+@matrix_contract(2, out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_HYGON MM_OUT")
     # handle non-contiguous inputs if necessary
-    if a.stride(0) > 1 and a.stride(1) > 1:
+    s_a0, s_a1 = a.stride()
+    if s_a0 > 1 and s_a1 > 1:
         a = a.contiguous()
-    if b.stride(0) > 1 and b.stride(1) > 1:
+        s_a0, s_a1 = a.stride()
+    s_b0, s_b1 = b.stride()
+    if s_b0 > 1 and s_b1 > 1:
         b = b.contiguous()
+        s_b0, s_b1 = b.stride()
     # checks constraints
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
-    return _launch_mm(a, b, out)
+    s_c0, s_c1 = out.stride()
+    return _launch_mm(a, b, out, s_a0, s_a1, s_b0, s_b1, s_c0, s_c1)
