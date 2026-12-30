@@ -176,7 +176,9 @@ def test_gcd_out_special_empty_and_views(dtype, caplog):
 @pytest.mark.parametrize("dtype", [torch.int16, torch.int32, torch.int64])
 def test_gcd_out_multidim_scalar_broadcast_and_shape_alias(dtype):
     info = torch.iinfo(dtype)
-    lhs = torch.tensor([[info.min, 12, -18], [27, 0, -36]], dtype=dtype, device=flag_gems.device)
+    lhs = torch.tensor(
+        [[info.min, 12, -18], [27, 0, -36]], dtype=dtype, device=flag_gems.device
+    )
     rhs = torch.tensor(info.min, dtype=dtype, device=flag_gems.device)
     out = torch.empty((2, 3), dtype=dtype, device=flag_gems.device)
     ref_lhs, ref_rhs = _to_gcd_reference(lhs), _to_gcd_reference(rhs)
@@ -187,7 +189,9 @@ def test_gcd_out_multidim_scalar_broadcast_and_shape_alias(dtype):
 
     # Shape-changing alias must inspect the intact input before resize_.
     alias = torch.tensor([[6, 10, 15]], dtype=dtype, device=flag_gems.device)
-    other = torch.tensor([[9, 25, 21], [12, 35, 28]], dtype=dtype, device=flag_gems.device)
+    other = torch.tensor(
+        [[9, 25, 21], [12, 35, 28]], dtype=dtype, device=flag_gems.device
+    )
     ref_alias = torch.gcd(_to_gcd_reference(alias), _to_gcd_reference(other))
     flag_gems.gcd_out(alias, other, out=alias)
     utils.gems_assert_equal(alias, ref_alias)

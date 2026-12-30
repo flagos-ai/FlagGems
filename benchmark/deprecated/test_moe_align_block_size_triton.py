@@ -43,6 +43,18 @@ except ImportError:
 HAS_MOE_C = HAS_VLLM and hasattr(torch.ops._moe_C, "moe_align_block_size")
 
 
+def _torch_moe_align_block_size(
+    topk_ids, num_experts, block_size, sorted_ids, expert_ids, num_tokens_post_pad
+):
+    flat = topk_ids.reshape(-1)
+    counts = torch.bincount(flat, minlength=num_experts)
+    padded = ((counts + block_size - 1) // block_size) * block_size
+    total_padded = int(padded.sum().item())
+    num_tokens_post_pad.fill_(total_padded)
+    sorted_ids.fill_(flat.numel())
+    return sorted_ids, expert_ids, num_tokens_post_pad
+
+
 def _input_fn(shape, dtype, device):
     num_experts = shape[0]
     block_size = shape[1]
@@ -118,18 +130,15 @@ class MoeAlignBlockSizeFastPathBenchmark(base.GenericBenchmark):
         return []
 
 
+@pytest.mark.moe_align_block_size
 @pytest.mark.moe_align_block_size_triton
-@pytest.mark.skipif(not HAS_VLLM, reason="vllm not installed")
-@pytest.mark.skipif(
-    HAS_VLLM and not HAS_MOE_C,
-    reason="vllm is installed without the _moe_C kernels (torch.ops._moe_C.moe_align_block_size)",
-)
 def test_moe_align_block_size_triton():
     gems_op = flag_gems.moe_align_block_size_triton
+    ref_op = vllm_ops.moe_align_block_size if HAS_MOE_C else _torch_moe_align_block_size
     bench = MoeAlignBlockSizeBenchmark(
-        op_name="moe_align_block_size_triton",
+        op_name="moe_align_block_size",
         input_fn=_input_fn,
-        torch_op=vllm_ops.moe_align_block_size,
+        torch_op=ref_op,
         dtypes=[
             torch.int32,
         ],
@@ -139,10 +148,11 @@ def test_moe_align_block_size_triton():
     bench.run()
 
 
+@pytest.mark.moe_align_block_size
 @pytest.mark.moe_align_block_size_triton
 def test_moe_align_block_size_fast_paths():
     bench = MoeAlignBlockSizeFastPathBenchmark(
-        op_name="moe_align_block_size_triton",
+        op_name="moe_align_block_size",
         input_fn=_fast_path_input_fn,
         torch_op=_standard_align,
         dtypes=[torch.int32],

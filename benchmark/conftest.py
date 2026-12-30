@@ -103,6 +103,8 @@ class BenchConfig:
         self.bench_level = consts.BenchLevel.COMPREHENSIVE
         self.warm_up = consts.DEFAULT_WARMUP_TIME
         self.repetition = consts.DEFAULT_ITER_TIME
+        self.warm_up_times = consts.DEFAULT_WARMUP_TIMES
+        self.repet_times = consts.DEFAULT_REPET_TIMES
 
         # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         if vendor_name == "kunlunxin":
@@ -335,6 +337,20 @@ def pytest_addoption(parser):
         "--iter",
         default=consts.DEFAULT_ITER_TIME,
         help="Time(ms) of reps for each benchmark run.",
+    )
+
+    parser.addoption(
+        "--warmup-times",
+        type=int,
+        default=consts.DEFAULT_WARMUP_TIMES,
+        help="Number of warmup iterations (used on Ascend NPU).",
+    )
+
+    parser.addoption(
+        "--repet-times",
+        type=int,
+        default=consts.DEFAULT_REPET_TIMES,
+        help="Number of timed iterations (used on Ascend NPU).",
     )
 
     parser.addoption(
@@ -576,6 +592,13 @@ def pytest_configure(config):
     iter_value = config.getoption("--iter")
     Config.repetition = int(iter_value)
 
+    Config.warm_up_times = config.getoption("--warmup-times")
+    Config.repet_times = config.getoption("--repet-times")
+    if Config.warm_up_times < 0 or Config.repet_times < 1:
+        raise pytest.UsageError(
+            "warmup times must be non-negative and repet times positive"
+        )
+
     types_str = config.getoption("--dtypes")
     dtypes = [getattr(torch, dtype) for dtype in types_str] if types_str else types_str
     Config.user_desired_dtypes = dtypes
@@ -742,6 +765,35 @@ def extract_and_log_op_attributes(request):
 _RESULT_PRIORITY = {"skipped": 0, "passed": 1, "failed": 2}
 
 
+@lru_cache(maxsize=1)
+def _operator_ids():
+    root = Path(__file__).resolve().parents[1]
+    ids = set()
+    for name in ("operators.yaml", "deprecated_operators.yaml"):
+        path = root / "conf" / name
+        if path.exists():
+            with path.open() as f:
+                data = yaml.safe_load(f) or {}
+            ids.update(op["id"] for op in data.get("ops", []) if "id" in op)
+    return frozenset(ids)
+
+
+def _canonical_op_id(mark_name):
+    """Invert tools/run_tests.py:op_marker() to the registered operator ID."""
+    op_ids = _operator_ids()
+    if mark_name in op_ids:
+        return mark_name
+    if mark_name.startswith("underscore_"):
+        candidate = "_" + mark_name[len("underscore_") :]
+        if candidate in op_ids:
+            return candidate
+    elif not mark_name.startswith("_"):
+        candidate = "_" + mark_name
+        if candidate in op_ids:
+            return candidate
+    return mark_name
+
+
 def _record_outcome(op, outcome, test_case, reason):
     entry = TEST_RESULTS[op]
     previous = entry.get("result")
@@ -771,8 +823,8 @@ def pytest_runtest_makereport(item, call):
     all_marks = [mark.name for mark in item.iter_markers()]
     # exclude pytest and benchmark control marks
     marks = [mark for mark in all_marks if mark not in NON_OPERATOR_MARKS]
-    # Assume the first mark is the operator's ID
-    opid = marks[0] if marks else item.nodeid
+    # Assume the first mark is the operator's ID, mapped back from op_marker().
+    opid = _canonical_op_id(marks[0]) if marks else item.nodeid
     # Set the operator ID for the next function to use
     report.opid = opid
 
