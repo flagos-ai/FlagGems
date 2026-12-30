@@ -87,6 +87,39 @@ def test_sub_tensor_scalar_(shape, scalar, alpha, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.sub_
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize("other_type", ["complex", "float_tensor", "complex_scalar"])
+def test_sub_inplace_complex(shape, complex_dtype, other_type, strided):
+    # An in-place subtract writes into the complex tensor itself and returns it, a view as well.
+    def make(dtype):
+        bigger = utils.randn((2, *shape), dtype=dtype, device=flag_gems.device)
+        return bigger[0] if strided else bigger[0].clone()
+
+    inp1 = make(complex_dtype)
+    if other_type == "complex":
+        inp2 = make(complex_dtype)
+    elif other_type == "float_tensor":
+        inp2 = make(
+            torch.float16 if complex_dtype == torch.complex32 else torch.float32
+        )
+    else:
+        inp2 = 2.5 - 0.5j
+    ref_inp1 = utils.to_reference(inp1.clone(), True)
+    ref_inp2 = (
+        utils.to_reference(inp2, True) if isinstance(inp2, torch.Tensor) else inp2
+    )
+
+    ref_inp1.sub_(ref_inp2)
+    res_out = flag_gems.sub_(inp1, inp2)
+
+    assert res_out is inp1
+    utils.gems_assert_close(inp1, ref_inp1, complex_dtype)
+
+
 @pytest.mark.sub
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)

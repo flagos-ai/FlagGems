@@ -82,6 +82,59 @@ def test_true_divide_(shape, dtype):
     utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
 
 
+@pytest.mark.div_tensor_
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize("other_type", ["complex", "float_tensor", "complex_scalar"])
+def test_true_divide_inplace_complex(shape, complex_dtype, other_type, strided):
+    # An in-place division writes into the complex tensor itself and returns it, a view as well.
+    def make(dtype):
+        bigger = utils.randn((2, *shape), dtype=dtype, device=flag_gems.device)
+        return bigger[0] if strided else bigger[0].clone()
+
+    inp1 = make(complex_dtype)
+    if other_type == "complex":
+        inp2 = make(complex_dtype)
+    elif other_type == "float_tensor":
+        inp2 = make(
+            torch.float16 if complex_dtype == torch.complex32 else torch.float32
+        )
+    else:
+        inp2 = 1 + 2j
+    ref_inp1 = utils.to_reference(inp1.clone(), True)
+    ref_inp2 = (
+        utils.to_reference(inp2, True) if isinstance(inp2, torch.Tensor) else inp2
+    )
+
+    ref_inp1.true_divide_(ref_inp2)
+    res_out = flag_gems.true_divide_(inp1, inp2)
+
+    assert res_out is inp1
+    utils.gems_assert_close(inp1, ref_inp1, complex_dtype, equal_nan=True)
+
+
+@pytest.mark.div_out
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
+def test_true_divide_out_complex(shape, complex_dtype):
+    # The out tensor of a complex division is the one written.
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = torch.empty_like(ref_inp1)
+    res_out = torch.full_like(inp1, 1)
+
+    torch.true_divide(ref_inp1, ref_inp2, out=ref_out)
+    flag_gems.true_divide_out(inp1, inp2, out=res_out)
+
+    utils.gems_assert_close(res_out, ref_out, complex_dtype, equal_nan=True)
+
+
 @pytest.mark.div_out
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
