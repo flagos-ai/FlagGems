@@ -109,9 +109,6 @@ from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
 from flag_gems.ops._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
 )
-from flag_gems.ops._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
-    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams as fake_quantize_per_tensor_affine_cachemask_tensor_qparams,  # noqa: E501
-)
 from flag_gems.ops._fft_c2r import _fft_c2r
 from flag_gems.ops._fft_r2c import _fft_r2c
 from flag_gems.ops._fill_mem_eff_dropout_mask_ import _fill_mem_eff_dropout_mask_
@@ -314,9 +311,7 @@ from flag_gems.ops._linalg_svd import _linalg_svd, linalg_svd_backward
 from flag_gems.ops._list_to_tensor import _list_to_tensor
 from flag_gems.ops._logcumsumexp import _logcumsumexp, _logcumsumexp_out
 from flag_gems.ops._lu_with_info import _lu_with_info
-from flag_gems.ops._lu_with_info import (
-    _lu_with_info as lu_with_info,
-)
+from flag_gems.ops._lu_with_info import _lu_with_info as lu_with_info
 from flag_gems.ops._make_dual import _make_dual
 from flag_gems.ops._masked_scale import _masked_scale
 from flag_gems.ops._masked_softmax import _masked_softmax
@@ -474,12 +469,12 @@ from flag_gems.ops._sparse_softmax import (
     _sparse_softmax_int,
     _sparse_softmax_out,
 )
-from flag_gems.ops._sparse_softmax_backward_data import (
-    _sparse_softmax_backward_data,
-    _sparse_softmax_backward_data_out,
-)
+from flag_gems.ops._sparse_softmax_backward_data import _sparse_softmax_backward_data
 from flag_gems.ops._sparse_softmax_backward_data import (
     _sparse_softmax_backward_data as sparse_softmax_backward_data,
+)
+from flag_gems.ops._sparse_softmax_backward_data import (
+    _sparse_softmax_backward_data_out,
 )
 from flag_gems.ops._sparse_sparse_matmul import (
     _sparse_sparse_matmul,
@@ -493,13 +488,11 @@ from flag_gems.ops._sparse_sum import (
     _sparse_sum_dim_out,
     _sparse_sum_dtype,
 )
-from flag_gems.ops._sparse_sum_backward import (
-    _sparse_sum_backward,
-    _sparse_sum_backward_out,
-)
+from flag_gems.ops._sparse_sum_backward import _sparse_sum_backward
 from flag_gems.ops._sparse_sum_backward import (
     _sparse_sum_backward as sparse_sum_backward,
 )
+from flag_gems.ops._sparse_sum_backward import _sparse_sum_backward_out
 from flag_gems.ops._spsolve import spsolve
 from flag_gems.ops._stack import _stack
 from flag_gems.ops._standard_gamma import (
@@ -2094,6 +2087,9 @@ foreach_zero_ = _foreach_zero_
 fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
+fake_quantize_per_tensor_affine_cachemask_tensor_qparams = (
+    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams
+)
 
 __all__ = [
     "__iand___scalar",
