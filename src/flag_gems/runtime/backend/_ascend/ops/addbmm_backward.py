@@ -21,9 +21,8 @@ Computes all requested ``aten::addbmm`` gradients in a single fused launch:
     grad_batch2[b, k, n] = alpha * sum_m batch1[b, m, k] * grad_output[m, n]
 
 Two dynamic kernels (0 static shape/stride constexpr, 0 hardcoded core counts):
-1. ``_addbmm_backward_m1_tle_kernel``: skinny ``M == 1`` fused AIV vector TLE
-   kernel (``tle.dsa.alloc(..., UB)`` + ``tle.dsa.pipeline(2)`` + ``tle.dsa.copy``
-   + ``tle.dsa.to_buffer`` on aligned full K-tiles, separate masked tail).
+1. ``_addbmm_backward_m1_kernel``: skinny ``M == 1`` fused AIV vector kernel.
+   Aligned full rows use direct loads and stores with a separate masked K tail.
 2. ``_addbmm_backward_cube_tle_kernel``: general ``M > 1`` fused persistent AIC
    Cube+TLE kernel with ``GRAD_RESIDENT`` L1 reuse (loads shared ``grad_output``
    once per AIC core with ``grad_bias`` decoupled in UB) and multi-tile fallback
@@ -39,6 +38,7 @@ import triton.experimental.tle as tle
 import triton.language as tl
 
 from flag_gems.ops.addbmm import addbmm_backward as _generic_addbmm_backward
+from flag_gems.ops.to import to_copy
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -64,7 +64,7 @@ def _next_pow2(x, lo=16):
 @triton.jit(
     do_not_specialize=["B", "N", "K", "alpha", "beta", "sB1_b", "sB2_b", "sB2_k"]
 )
-def _addbmm_backward_m1_tle_kernel(
+def _addbmm_backward_m1_kernel(
     g_ptr,
     b1_ptr,
     b2_ptr,
@@ -87,15 +87,17 @@ def _addbmm_backward_m1_tle_kernel(
     NEED_BIAS: tl.constexpr,
     NEED_B1: tl.constexpr,
     NEED_B2: tl.constexpr,
-    USE_TLE_2D: tl.constexpr,
+    FULL_ROW: tl.constexpr,
+    SINGLE_N_TILE: tl.constexpr,
     B2_COL_MAJOR: tl.constexpr,
 ):
-    """Fused AIV vector TLE kernel for M == 1 (GEMV + outer product + bias)."""
+    """Fused AIV vector kernel for M == 1 (GEMV + outer product + bias)."""
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     dtype = g_ptr.dtype.element_ty
 
-    if NEED_BIAS and pid == 0:
+    # The last program has the fewest full K tiles. Keep bias off pid 0.
+    if NEED_BIAS and pid == nprog - 1:
         for n0 in range(0, N, BN):
             offs_n = n0 + tl.arange(0, BN)
             mask_n = offs_n < N
@@ -107,50 +109,42 @@ def _addbmm_backward_m1_tle_kernel(
 
     k_local = tl.arange(0, BK)
 
-    if USE_TLE_2D:
+    # Scale the completed products, as in the Cube path. Scaling G first
+    # can overflow or destroy cancellation before the reduction.
+    if FULL_ROW:
         offs_n = tl.arange(0, BN)
-        g_scaled = tl.load(g_ptr + offs_n).to(tl.float32) * alpha
+        g = tl.load(g_ptr + offs_n).to(tl.float32)
         nfull_k = K // BK
         total_full = B * nfull_k
 
-        if NEED_B1:
-            b2_ub = tle.dsa.alloc([BK, BN], dtype, tle.dsa.ascend.UB)
-        if NEED_B2:
-            g2_ub = tle.dsa.alloc([BK, BN], dtype, tle.dsa.ascend.UB)
-
         nit = (total_full - pid + nprog - 1) // nprog
-        for i in tle.dsa.pipeline(0, nit, 1, num_stages=2):
+        for i in range(nit):
             t = pid + i * nprog
             b = t // nfull_k
             k0 = (t - b * nfull_k) * BK
             b64 = b.to(tl.int64)
             k_rows = (k0 + k_local[:, None]).to(tl.int64)
             if NEED_B1:
-                tle.dsa.copy(
-                    b2_ptr + b64 * sB2_b + k_rows * sB2_k + offs_n[None, :],
-                    b2_ub,
-                    [BK, BN],
-                )
-                b2_2d = tle.dsa.to_tensor(b2_ub, writable=False).to(tl.float32)
-                g1_val = tl.sum(b2_2d * g_scaled[None, :], axis=1)
+                b2_2d = tl.load(
+                    b2_ptr + b64 * sB2_b + k_rows * sB2_k + offs_n[None, :]
+                ).to(tl.float32)
+                g1_val = tl.sum(b2_2d * g[None, :], axis=1) * alpha
                 tl.store(g1_ptr + b64 * K + k0 + k_local, g1_val.to(dtype))
             if NEED_B2:
                 b1_val = tl.load(b1_ptr + b64 * sB1_b + (k0 + k_local) * sB1_k).to(
                     tl.float32
                 )
-                g2_buf = tle.dsa.to_buffer(
-                    (b1_val[:, None] * g_scaled[None, :]).to(dtype), bind_buffer=g2_ub
-                )
-                tle.dsa.copy(
-                    g2_buf,
+                tl.store(
                     g2_ptr + b64 * K * N + k_rows * N + offs_n[None, :],
-                    [BK, BN],
+                    (b1_val[:, None] * g[None, :] * alpha).to(dtype),
                 )
 
         if K - nfull_k * BK > 0:
             offs_k = nfull_k * BK + k_local
             mask_k = offs_k < K
-            for b in range(pid, B, nprog):
+            # Start tails halfway around the grid so small batches do not
+            # queue them behind the first full tiles or the bias store.
+            for b in range((pid + nprog // 2) % nprog, B, nprog):
                 b64 = b.to(tl.int64)
                 k_rows = offs_k[:, None].to(tl.int64)
                 if NEED_B1:
@@ -159,7 +153,7 @@ def _addbmm_backward_m1_tle_kernel(
                         mask=mask_k[:, None],
                         other=0.0,
                     ).to(tl.float32)
-                    g1_val = tl.sum(b2_2d * g_scaled[None, :], axis=1)
+                    g1_val = tl.sum(b2_2d * g[None, :], axis=1) * alpha
                     tl.store(g1_ptr + b64 * K + offs_k, g1_val.to(dtype), mask=mask_k)
                 if NEED_B2:
                     b1_val = tl.load(
@@ -167,10 +161,16 @@ def _addbmm_backward_m1_tle_kernel(
                     ).to(tl.float32)
                     tl.store(
                         g2_ptr + b64 * K * N + k_rows * N + offs_n[None, :],
-                        (b1_val[:, None] * g_scaled[None, :]).to(dtype),
+                        (b1_val[:, None] * g[None, :] * alpha).to(dtype),
                         mask=mask_k[:, None],
                     )
     else:
+        # Reuse the upstream row across K tiles even for transposed B2.
+        if SINGLE_N_TILE:
+            cols = tl.arange(0, BN)
+            g_row = tl.load(g_ptr + cols * sG_n, mask=cols < N, other=0.0).to(
+                tl.float32
+            )
         n_tiles_k = tl.cdiv(K, BK)
         for t in range(pid, B * n_tiles_k, nprog):
             b = t // n_tiles_k
@@ -186,16 +186,16 @@ def _addbmm_backward_m1_tle_kernel(
                 else tl.zeros((BK,), dtype=tl.float32)
             )
             g1_acc = tl.zeros((BK,), dtype=tl.float32)
-            for n0 in range(0, N, BN):
+            for n0 in range(0, BN if SINGLE_N_TILE else N, BN):
                 offs_n = n0 + tl.arange(0, BN)
                 mask_n = offs_n < N
                 m2d = mask_k[:, None] & mask_n[None, :]
-                g_scaled = (
-                    tl.load(g_ptr + offs_n * sG_n, mask=mask_n, other=0.0).to(
+                if SINGLE_N_TILE:
+                    g = g_row
+                else:
+                    g = tl.load(g_ptr + offs_n * sG_n, mask=mask_n, other=0.0).to(
                         tl.float32
                     )
-                    * alpha
-                )
                 if NEED_B1:
                     if B2_COL_MAJOR:
                         # Load contiguous K rows. Gathering strided N lanes can
@@ -208,22 +208,24 @@ def _addbmm_backward_m1_tle_kernel(
                             mask=mask_n[:, None] & mask_k[None, :],
                             other=0.0,
                         ).to(tl.float32)
-                        g1_acc += tl.sum(b2_nk * g_scaled[:, None], axis=0)
+                        g1_acc += tl.sum(b2_nk * g[:, None], axis=0)
                     else:
                         b2_2d = tl.load(
                             b2_ptr + b64 * sB2_b + k_rows * sB2_k + offs_n[None, :],
                             mask=m2d,
                             other=0.0,
                         ).to(tl.float32)
-                        g1_acc += tl.sum(b2_2d * g_scaled[None, :], axis=1)
+                        g1_acc += tl.sum(b2_2d * g[None, :], axis=1)
                 if NEED_B2:
                     tl.store(
                         g2_ptr + b64 * K * N + k_rows * N + offs_n[None, :],
-                        (b1_val[:, None] * g_scaled[None, :]).to(dtype),
+                        (b1_val[:, None] * g[None, :] * alpha).to(dtype),
                         mask=m2d,
                     )
             if NEED_B1:
-                tl.store(g1_ptr + b64 * K + offs_k, g1_acc.to(dtype), mask=mask_k)
+                tl.store(
+                    g1_ptr + b64 * K + offs_k, (g1_acc * alpha).to(dtype), mask=mask_k
+                )
 
 
 @libentry()
@@ -589,11 +591,17 @@ def addbmm_backward(
     alpha=1.0,
     needs_input_grad=(True, True, True),
 ):
+    if grad_output.dtype != batch1.dtype or grad_output.dtype != batch2.dtype:
+        raise ValueError("addbmm_backward inputs must have the same dtype")
+    return _addbmm_backward_impl(
+        grad_output, batch1, batch2, beta, alpha, needs_input_grad
+    )
+
+
+def _addbmm_backward_impl(grad_output, batch1, batch2, beta, alpha, needs_input_grad):
     logger.debug("GEMS_ASCEND ADDBMM_BACKWARD")
     if grad_output.device != batch1.device or grad_output.device != batch2.device:
         raise ValueError("addbmm_backward inputs must be on one device")
-    if grad_output.dtype != batch1.dtype or grad_output.dtype != batch2.dtype:
-        raise ValueError("addbmm_backward inputs must have the same dtype")
     if batch1.ndim != 3 or batch2.ndim != 3 or grad_output.ndim != 2:
         raise ValueError("addbmm_backward input shapes are incompatible")
 
@@ -613,6 +621,14 @@ def addbmm_backward(
             torch.zeros(x.shape, dtype=dtype, device=device) if need else None
             for x, need in zip((grad_output, batch1, batch2), needs_input_grad)
         )
+    # Only the opposite operand is read for each matrix gradient. In
+    # particular, neither expanded input should be copied for bias alone.
+    run_b1 = need_batch1 and B > 0 and K > 0
+    run_b2 = need_batch2 and B > 0 and K > 0
+    if batch1.dtype != dtype and (run_b2 or dtype == torch.float64):
+        batch1 = to_copy(batch1, dtype=dtype)
+    if batch2.dtype != dtype and (run_b1 or dtype == torch.float64):
+        batch2 = to_copy(batch2, dtype=dtype)
     if dtype == torch.float64:
         # Ascend Cube does not implement fp64 dot.
         return _generic_addbmm_backward(
@@ -627,14 +643,15 @@ def addbmm_backward(
         torch.empty(batch2.shape, dtype=dtype, device=device) if need_batch2 else None
     )
     run_bias = need_bias
-    run_b1 = need_batch1 and B > 0 and K > 0
-    run_b2 = need_batch2 and B > 0 and K > 0
     if not (run_bias or run_b1 or run_b2):
         return grad_bias, grad_batch1, grad_batch2
 
     grad_output, _ = _matrix_layout(grad_output, allow_transpose=False)
-    batch1, b1_col = _matrix_layout(batch1)
-    batch2, b2_col = _matrix_layout(batch2)
+    b1_col = b2_col = False
+    if run_b2:
+        batch1, b1_col = _matrix_layout(batch1)
+    if run_b1:
+        batch2, b2_col = _matrix_layout(batch2)
 
     alpha_f, beta_f = float(alpha), float(beta)
     dev_idx = (
@@ -648,7 +665,7 @@ def addbmm_backward(
             bn = min(128, _next_pow2(N, lo=16))
             bk = (2048 if b2_col else 4096) // bn
             bk = min(64, bk)
-            use_tle_2d = (
+            full_row = (
                 N == bn
                 and K >= bk
                 and grad_output.stride(1) == 1
@@ -657,7 +674,7 @@ def addbmm_backward(
                 and _strides_32byte_aligned(batch2)
             )
             grid_n = num_aiv if (run_b1 or run_b2) else 1
-            _addbmm_backward_m1_tle_kernel[(grid_n,)](
+            _addbmm_backward_m1_kernel[(grid_n,)](
                 grad_output,
                 batch1,
                 batch2,
@@ -680,7 +697,8 @@ def addbmm_backward(
                 NEED_BIAS=run_bias,
                 NEED_B1=run_b1,
                 NEED_B2=run_b2,
-                USE_TLE_2D=use_tle_2d,
+                FULL_ROW=full_row,
+                SINGLE_N_TILE=N <= bn,
                 B2_COL_MAJOR=b2_col,
             )
         else:

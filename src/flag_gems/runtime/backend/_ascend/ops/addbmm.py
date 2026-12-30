@@ -57,7 +57,7 @@ import triton.language as tl
 
 from flag_gems.ops.to import to_copy
 
-from .addbmm_backward import addbmm_backward
+from .addbmm_backward import _addbmm_backward_impl
 
 logger = logging.getLogger(__name__)
 
@@ -614,13 +614,11 @@ class AddbmmFunction(torch.autograd.Function):
         n = int(b1.shape[-2])
         m = int(b2.shape[-1])
 
-        b1_in = b1 if b1.dtype == grad_out.dtype else to_copy(b1, dtype=grad_out.dtype)
-        b2_in = b2 if b2.dtype == grad_out.dtype else to_copy(b2, dtype=grad_out.dtype)
         fused_self = need_self and self_t is not None and tuple(self_t.shape) == (n, m)
-        g_self, g1, g2 = addbmm_backward(
+        g_self, g1, g2 = _addbmm_backward_impl(
             grad_out,
-            b1_in,
-            b2_in,
+            b1,
+            b2,
             beta=beta,
             alpha=alpha,
             needs_input_grad=(fused_self, need_b1, need_b2),

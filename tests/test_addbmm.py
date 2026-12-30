@@ -408,3 +408,65 @@ def test_addbmm_backward_promoted_gradients():
     )
     for a, g, t, dim in zip(actual, expected, (bias, x, y), (1, 8, 4)):
         utils.gems_assert_close(a, g, t.dtype, reduce_dim=dim)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend M=1 vector kernel"
+)
+@pytest.mark.parametrize(
+    "n,k,transpose", [(2, 1, False), (64, 65, False), (129, 65, True)]
+)
+@pytest.mark.parametrize("alpha", [0.3, 2.0])
+def test_addbmm_backward_scale_after_product(n, k, transpose, alpha):
+    # K=65 covers a full vector tile and a tail. N=129 splits the cancelling
+    # terms across two reductions in the transposed path.
+    grad = torch.zeros((1, n), dtype=torch.float32)
+    y = torch.zeros((1, k, n), dtype=torch.float32)
+    if alpha == 0.3:
+        grad[0, 0], grad[0, -1] = 7.0, -5.0
+        y[:, :, 0], y[:, :, -1] = 5 * 2**20, 7 * 2**20
+    else:
+        # alpha * grad overflows, but both final gradients are finite.
+        grad[0, 0] = float(2**127)
+        y[:, :, 0] = 0.25
+    x = torch.full((1, 1, k), 0.25, dtype=torch.float32)
+    expected_x = (grad.double() @ y.double().transpose(1, 2)) * alpha
+    expected_y = (x.double().transpose(1, 2) @ grad.double()) * alpha
+    grad, x, y = (t.to(flag_gems.device) for t in (grad, x, y))
+    if transpose:
+        y = y.transpose(1, 2).contiguous().transpose(1, 2)
+    _, dx, dy = flag_gems.addbmm_backward(grad, x, y, alpha=alpha)
+    torch.testing.assert_close(dx.cpu(), expected_x.float(), rtol=0, atol=0)
+    torch.testing.assert_close(dy.cpu(), expected_y.float(), rtol=1e-6, atol=0)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend peak allocation")
+@pytest.mark.parametrize(
+    "target,promote", [(0, False), (0, True), (1, False), (2, False)]
+)
+def test_addbmm_backward_unused_expanded_input(target, promote):
+    b, m, n, k = 16, 32, 32, 1024
+    device = flag_gems.device
+    dtype = torch.float16
+    bias = torch.ones((m, n), device=device, dtype=torch.float32 if promote else dtype)
+    # Only expand operands whose values are not needed by the requested gradient.
+    x = torch.ones((b if target == 2 else 1, m, k), device=device, dtype=dtype)
+    y = torch.ones((b if target == 1 else 1, k, n), device=device, dtype=dtype)
+    args = (bias, x.expand(b, m, k), y.expand(b, k, n))
+    arg = args[target].requires_grad_()
+    out = flag_gems.addbmm(*args, beta=0.75, alpha=-0.5)
+    grad = torch.ones_like(out)
+
+    # Warm up before measuring only temporary allocations in backward.
+    torch.autograd.grad(out, arg, grad, retain_graph=True)
+    torch.npu.synchronize()
+    torch.npu.reset_peak_memory_stats()
+    (actual,) = torch.autograd.grad(out, arg, grad)
+    torch.npu.synchronize()
+    temporary = torch.npu.max_memory_allocated() - torch.npu.memory_allocated()
+    assert temporary < b * m * k * x.element_size()
+    expected = (0.75, -0.5 * n, -0.5 * m)[target]
+    actual = actual.cpu()
+    torch.testing.assert_close(actual, torch.full_like(actual, expected))
