@@ -309,8 +309,11 @@ def _copy_pieces(pieces, out, dim, min_ndim=0, stacked=False):
                         num_stages=1,
                     )
                 else:
-                    block_c = min(256, max(64, triton.next_power_of_2(inner_in)))
-                    block_r = 1024 // block_c
+                    block_c = min(
+                        1024 // source.element_size(),
+                        max(64, triton.next_power_of_2(inner_in)),
+                    )
+                    block_r = min(16, max(4, triton.next_power_of_2(outer)))
                     total_tiles = triton.cdiv(outer, block_r) * triton.cdiv(
                         inner_in, block_c
                     )
@@ -499,9 +502,38 @@ def _stack_inputs(tensors, dim):
     return tensors, dim
 
 
+def stack_backward(grad_output, dim=0, *, needs_input_grad=None):
+    """Split the upstream gradient into views along the inserted axis."""
+    logger.debug("GEMS_EVAS STACK_BACKWARD")
+    return tuple(
+        (
+            grad_output.select(dim, i)
+            if needs_input_grad is None or needs_input_grad[i]
+            else None
+        )
+        for i in range(grad_output.size(dim))
+    )
+
+
+class _StackAutograd(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, dim, *tensors):
+        ctx.dim = dim
+        return _concatenate(tensors, dim, stacked=True)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grads = stack_backward(
+            grad_output, ctx.dim, needs_input_grad=ctx.needs_input_grad[1:]
+        )
+        return (None, *grads)
+
+
 def stack(tensors, dim=0):
     logger.debug("GEMS_EVAS STACK")
     tensors, dim = _stack_inputs(tensors, dim)
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        return _StackAutograd.apply(dim, *tensors)
     return _concatenate(tensors, dim, stacked=True)
 
 

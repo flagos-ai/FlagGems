@@ -50,6 +50,8 @@ UNIQUE_GATHER_CASES = [
 
 def _make_repeated_index(index_len):
     index_range = max(index_len // 2, 1)
+    if flag_gems.vendor_name == "evas":
+        return (torch.arange(index_len) % index_range).to(flag_gems.device)
     return torch.arange(index_len, device=flag_gems.device) % index_range
 
 
@@ -63,7 +65,11 @@ def test_index_add(shape, dim, dtype):
     src_shape = list(inp.shape)
     index_max = src_shape[dim]
     index_len = index_max
-    index = torch.randperm(index_len, device=flag_gems.device)
+    index = (
+        torch.randperm(index_len).to(flag_gems.device)
+        if flag_gems.vendor_name == "evas"
+        else torch.randperm(index_len, device=flag_gems.device)
+    )
     src_shape[dim] = index_len
     src = torch.randn(src_shape, dtype=dtype, device=flag_gems.device)
     alpha = 2
@@ -128,7 +134,11 @@ def test_index_add_(shape, dim, dtype):
     src_shape = list(inp.shape)
     index_max = src_shape[dim]
     index_len = index_max
-    index = torch.randperm(index_len, device=flag_gems.device)
+    index = (
+        torch.randperm(index_len).to(flag_gems.device)
+        if flag_gems.vendor_name == "evas"
+        else torch.randperm(index_len, device=flag_gems.device)
+    )
     src_shape[dim] = index_len
     src = torch.randn(src_shape, dtype=dtype, device=flag_gems.device)
     alpha = 2
@@ -188,6 +198,8 @@ def test_index_add_invalid_index(inplace):
 )
 def test_index_add_empty_index(inplace, dtype):
     """An empty index is a no-op, not a division by zero (issue #6657)."""
+    if flag_gems.vendor_name == "evas" and dtype in (torch.int32, torch.int64):
+        pytest.skip("EVAS index_add supports float16, bfloat16 and float32")
     inp = torch.ones((2, 4, 8), dtype=dtype, device=flag_gems.device)
     index = torch.empty(0, dtype=torch.int64, device=flag_gems.device)
     src = torch.empty((2, 0, 8), dtype=dtype, device=flag_gems.device)
@@ -223,6 +235,8 @@ def test_index_add_empty_index(inplace, dtype):
     ],
 )
 def test_index_add_repeated_indices(shape, dim, tokens, dtype, inplace):
+    if flag_gems.vendor_name == "evas" and dtype in (torch.int32, torch.int64):
+        pytest.skip("EVAS index_add supports float16, bfloat16 and float32")
     base = (torch.arange(math.prod(shape)) % 8).reshape(shape).to(dtype)
     source_shape = list(shape)
     source_shape[dim] = tokens

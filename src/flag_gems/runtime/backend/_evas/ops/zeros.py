@@ -1,4 +1,4 @@
-"""Zero all storage words of wide integer and complex tensors."""
+"""EVAS tiled zero stores and word-wise fills for wide dtypes."""
 
 import logging
 
@@ -6,8 +6,7 @@ import torch
 import triton
 
 from flag_gems.ops.zeros import zero_ as _generic_zero_
-from flag_gems.ops.zeros import zeros as _generic_zeros
-from flag_gems.ops.zeros_like import zeros_like as _generic_zeros_like
+from flag_gems.ops.zeros import zeros_kernel
 from flag_gems.runtime import device as device_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.tensor_wrapper import StridedBuffer
@@ -23,6 +22,9 @@ _word_types = {
     torch.complex32: torch.int16,
     torch.complex64: torch.int32,
 }
+
+
+_ZERO_BLOCK_BYTES = 16 * 1024
 
 
 def _zero_wide(tensor):
@@ -51,43 +53,41 @@ def _zero_wide(tensor):
 
 def zero_(x):
     logger.debug("GEMS_EVAS ZERO_")
-    return _zero_wide(x) if x.dtype in _word_types else _generic_zero_(x)
+    if x.dtype in _word_types:
+        return _zero_wide(x)
+    if not x.is_contiguous():
+        return _generic_zero_(x)
+    n = x.numel()
+    if n:
+        # Keep the original storage and split layout; only the indexing is flat.
+        block_size = _ZERO_BLOCK_BYTES // x.element_size()
+        grid = (triton.cdiv(n, block_size),)
+        with torch_device_fn.device(x.device):
+            zeros_kernel[grid](x, n, BLOCK_SIZE=block_size)
+    return x
 
 
 def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     logger.debug("GEMS_EVAS ZEROS")
-    if dtype not in _word_types:
-        return _generic_zeros(
-            size, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
-        )
     if device is None:
         device = torch.device(device_.name)
     result = torch.empty(
         size, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
     )
-    return _zero_wide(result)
+    return zero_(result)
 
 
 def zeros_like(
     x, *, dtype=None, layout=None, device=None, pin_memory=None, memory_format=None
 ):
     logger.debug("GEMS_EVAS ZEROS_LIKE")
-    dtype = x.dtype if dtype is None else dtype
-    if dtype not in _word_types:
-        return _generic_zeros_like(
-            x,
-            dtype=dtype,
-            layout=layout,
-            device=device,
-            pin_memory=pin_memory,
-            memory_format=memory_format,
-        )
-    options = dict(dtype=dtype, device=x.device if device is None else device)
-    for name, value in (
-        ("layout", layout),
-        ("pin_memory", pin_memory),
-        ("memory_format", memory_format),
-    ):
-        if value is not None:
-            options[name] = value
-    return _zero_wide(torch.empty_like(x, **options))
+    # The requested memory format can change contiguity. Dispatch on the output.
+    result = torch.empty_like(
+        x,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        pin_memory=pin_memory,
+        memory_format=memory_format,
+    )
+    return zero_(result)

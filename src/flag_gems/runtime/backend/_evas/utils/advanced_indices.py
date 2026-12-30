@@ -8,6 +8,7 @@ from flag_gems.utils import libentry
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 from .double_die import is_stream_capturing
+from .indices import _validate_index_bounds_fast
 from .int64 import compare_words
 
 
@@ -104,6 +105,27 @@ def checked_advanced_indices(indices, upper, operation, *, check_bounds=None):
                 num_warps=1,
             )
             return normalized
+        # Fast contiguous 1D check for the common non-negative [0, upper) case.
+        # Falls back to exact paired validation/normalization whenever any negative
+        # or out-of-bounds value is present.
+        n_words = 2 * indices.numel() if wide else indices.numel()
+        block_fast = 16384 if n_words >= 32768 else (4096 if n_words >= 4096 else 1024)
+        grid_n = min(triton.cdiv(n_words, block_fast), 32)
+        fast_flags = torch.empty((grid_n,), dtype=torch.int32, device=indices.device)
+        _validate_index_bounds_fast[(grid_n,)](
+            pointer,
+            fast_flags,
+            n_words,
+            upper & 65535,
+            (upper >> 16) & 65535,
+            WIDE=wide,
+            BLOCK=block_fast,
+            num_warps=1,
+            num_stages=1,
+        )
+        if not bool(fast_flags.cpu().any().item()):
+            return indices if not wide else indices.to(torch.int32)
+
         flags = torch.empty((blocks,), dtype=torch.int32, device=indices.device)
         _validate_normalize_advanced[(blocks,)](
             pointer,

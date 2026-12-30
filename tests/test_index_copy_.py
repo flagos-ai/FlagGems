@@ -34,7 +34,11 @@ def test_index_copy(shape, dim, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     src_shape = list(inp.shape)
     index_len = src_shape[dim]
-    index = torch.randperm(index_len, device=flag_gems.device)
+    index = (
+        torch.randperm(index_len).to(flag_gems.device)
+        if flag_gems.vendor_name == "evas"
+        else torch.randperm(index_len, device=flag_gems.device)
+    )
     src_shape[dim] = index_len
     src = torch.randn(src_shape, dtype=dtype, device=flag_gems.device)
     ref_inp = to_reference(inp)
@@ -53,7 +57,11 @@ def test_index_copy_(shape, dim, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     src_shape = list(inp.shape)
     index_len = src_shape[dim]
-    index = torch.randperm(index_len, device=flag_gems.device)
+    index = (
+        torch.randperm(index_len).to(flag_gems.device)
+        if flag_gems.vendor_name == "evas"
+        else torch.randperm(index_len, device=flag_gems.device)
+    )
     src_shape[dim] = index_len
     src = torch.randn(src_shape, dtype=dtype, device=flag_gems.device)
     ref_inp = to_reference(inp)

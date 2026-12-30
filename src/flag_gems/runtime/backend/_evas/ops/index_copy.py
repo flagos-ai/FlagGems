@@ -21,9 +21,9 @@ def _copy_indices(inp, dim, index):
 
 def index_copy(inp, dim, index, src):
     logger.debug("GEMS_EVAS INDEX_COPY")
-    return _index_copy(inp, dim, _copy_indices(inp, dim, index), src)
+    return _index_copy(inp, dim, _copy_indices(inp, dim, index), src, _validated=True)
 
 
 def index_copy_(inp, dim, index, src):
     logger.debug("GEMS_EVAS INDEX_COPY_")
-    return _index_copy_(inp, dim, _copy_indices(inp, dim, index), src)
+    return _index_copy_(inp, dim, _copy_indices(inp, dim, index), src, _validated=True)
