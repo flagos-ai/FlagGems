@@ -555,6 +555,35 @@ def aminmax_kernel(
     tl.store(max_out, max_result, row_mask)
 
 
+@libentry()
+@triton.jit
+def _aminmax_partial(X, Lows, Highs, N, PARTS: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    part = tl.program_id(0)
+    cols = part * BLOCK + tl.arange(0, BLOCK)
+    valid = cols < N
+    x = tl.load(X + row.to(tl.int64) * N + cols, valid, float("inf")).to(tl.float32)
+    low = tl.min(x, axis=0)
+    high = tl.max(tl.where(valid, x, -float("inf")), axis=0)
+    has_nan = tl.max((x != x).to(tl.int32), axis=0)
+    dst = row * PARTS + part
+    tl.store(Lows + dst, tl.where(has_nan, float("nan"), low))
+    tl.store(Highs + dst, tl.where(has_nan, float("nan"), high))
+
+
+@libentry()
+@triton.jit
+def _aminmax_combine(Lows, Highs, Lo, Hi, PARTS: tl.constexpr, WIDTH: tl.constexpr):
+    row = tl.program_id(0)
+    idx = tl.arange(0, WIDTH)
+    off = row * PARTS + idx
+    lows = tl.load(Lows + off, idx < PARTS, float("inf")).to(tl.float32)
+    highs = tl.load(Highs + off, idx < PARTS, -float("inf")).to(tl.float32)
+    has_nan = tl.max((lows != lows).to(tl.int32), axis=0)
+    tl.store(Lo + row, tl.where(has_nan, float("nan"), tl.min(lows, axis=0)))
+    tl.store(Hi + row, tl.where(has_nan, float("nan"), tl.max(highs, axis=0)))
+
+
 def _aminmax_impl(inp, dim=None, keepdim=False, *, out=None):
     if dim is None:
         M = inp.numel()
@@ -623,7 +652,23 @@ def _aminmax_impl(inp, dim=None, keepdim=False, *, out=None):
 
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
         with torch_device_fn.device(inp.device):
-            aminmax_kernel[grid](inp, min_out, max_out, M, N)
+            if (
+                runtime.device.vendor_name == "nvidia"
+                and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and out is None
+                and 0 < M <= 128
+                and 32768 <= N <= 2**24
+            ):
+                tile = 2048
+                parts = triton.cdiv(N, tile)
+                lows = torch.empty((M, parts), dtype=dtype, device=inp.device)
+                highs = torch.empty_like(lows)
+                _aminmax_partial[(parts, M)](inp, lows, highs, N, parts, tile)
+                _aminmax_combine[(M,)](
+                    lows, highs, min_out, max_out, parts, triton.next_power_of_2(parts)
+                )
+            else:
+                aminmax_kernel[grid](inp, min_out, max_out, M, N)
         if not keepdim:
             min_out = min_out.squeeze(dim=dim)
             max_out = max_out.squeeze(dim=dim)
