@@ -85,6 +85,7 @@ def _bernoulli_forward(self, *, generator=None):
         torch.float16,
         torch.bfloat16,
         torch.float32,
+        torch.float64,
     ), f"bernoulli only supports floating point dtypes, got {self.dtype}"
     device = self.device
     self = self.contiguous()

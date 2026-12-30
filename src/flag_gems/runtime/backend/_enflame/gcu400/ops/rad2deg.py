@@ -134,10 +134,26 @@ def rad2deg_backward_kernel(
     IS_FP64: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     EVEN: tl.constexpr,
+    SINGLE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
-    if EVEN:
+    if SINGLE:
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        if EVEN:
+            grad = tl.load(grad_output_ptr + offsets)
+        else:
+            mask = offsets < n_elements
+            grad = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
+        if IS_FP64:
+            grad_input = grad.to(tl.float64) * SCALE
+        else:
+            grad_input = grad.to(tl.float32) * SCALE
+        if EVEN:
+            tl.store(grad_input_ptr + offsets, grad_input)
+        else:
+            tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
+    elif EVEN:
         num_blocks = n_elements // BLOCK_SIZE
         for block_id in tl.range(pid, num_blocks, num_pids):
             offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -171,7 +187,7 @@ def rad2deg_backward_kernel(
 
 def _choose_backward_block(n_total, itemsize):
     if n_total <= 8192:
-        return max(256, min(4096, triton.next_power_of_2(n_total)))
+        return max(256, min(2048, triton.next_power_of_2(n_total)))
     if n_total <= 65536:
         return 8192
     if n_total <= 524288:
@@ -194,8 +210,9 @@ def rad2deg_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
     contiguous = grad_output.is_contiguous()
     block_size = _choose_backward_block(n_elements, grad_output.element_size())
     even = contiguous and (n_elements % block_size == 0)
-    num_warps = 2 if n_elements <= 8192 else 4
+    num_warps = 1 if n_elements <= 8192 else 4
     grid = (min(triton.cdiv(n_elements, block_size), NUM_SIPS * 2),)
+    single = contiguous and grid[0] == triton.cdiv(n_elements, block_size)
     with torch_device_fn.device(grad_output.device):
         rad2deg_backward_kernel[grid](
             grad_output,
@@ -208,6 +225,7 @@ def rad2deg_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
             grad_output.dtype == torch.float64,
             block_size,
             even,
+            single,
             num_warps=num_warps,
         )
     return grad_input
