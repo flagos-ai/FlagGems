@@ -78,6 +78,7 @@ from .arcsin import arcsin
 from .arcsin_ import arcsin_
 from .arcsinh import arcsinh
 from .arcsinh_ import arcsinh_
+from .arcsinh_out import arcsinh_out
 from .arctan import arctan
 from .arctan2 import arctan2_
 from .arctan_ import arctan_
@@ -425,6 +426,7 @@ from .linalg_cholesky import linalg_cholesky
 from .linalg_cond import linalg_cond, linalg_cond_p_str
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_eig import linalg_eig
 from .linalg_lstsq import linalg_lstsq
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
@@ -793,6 +795,7 @@ __all__ = [
     "arcsin_",
     "arcsinh",
     "arcsinh_",
+    "arcsinh_out",
     "arctan",
     "arctan2_",
     "arctan_",
@@ -1130,6 +1133,7 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eig",
     "linalg_lstsq",
     "linalg_lu",
     "linalg_lu_factor",
