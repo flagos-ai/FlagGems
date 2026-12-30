@@ -51,8 +51,8 @@ def randn_like(
     # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
     # hence we cannot obtain the per thread offset as in Pytorch.
     increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(increment)
     with torch_device_fn.device(out.device):
+        philox_seed, philox_offset = philox_backend_seed_offset(increment)
         randn_kernel[grid_fn](buffer, N, philox_seed, philox_offset, SCALE=scale)
     if buffer is not components:
         components.copy_(buffer)

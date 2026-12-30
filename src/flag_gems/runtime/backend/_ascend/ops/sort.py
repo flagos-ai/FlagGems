@@ -23,6 +23,7 @@ import triton.language.extra.cann.extension as al
 from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.sort_utils import validate_sort_extent
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 from .argsort import _MAX_BATCH_PROGRAMS, _argsort_impl
@@ -388,6 +389,8 @@ def _sort_impl(inp, dim, descending):
         raise IndexError("Dimension out of range")
     dim %= max(rank, 1)
     n = inp.shape[dim] if rank else 1
+    if inp.numel() > 0:
+        validate_sort_extent(n, inp.numel() // n)
     if (
         inp.numel() > 0
         and 2048 < n <= 262144

@@ -54,3 +54,26 @@ def test_randn_like_complex(dtype):
     empty = flag_gems.randn_like(x[:0], dtype=dtype)
     assert empty.dtype == dtype
     assert empty.shape == x[:0].shape
+
+
+@pytest.mark.randn_like
+def test_complex_randn_like_advances_only_destination_rng():
+    from flag_gems.runtime import torch_device_fn
+
+    if flag_gems.vendor_name != "hygon" or torch_device_fn.device_count() < 2:
+        pytest.skip("requires two Hygon devices")
+    with torch_device_fn.device(0):
+        x = torch.empty((128, 1024), device=flag_gems.device).T
+        generators = torch_device_fn.default_generators[:2]
+        before = [g.get_state() for g in generators]
+        try:
+            out = flag_gems.randn_like(
+                x, dtype=torch.complex64, device=torch.device(flag_gems.device, 1)
+            )
+            assert out.device.index == 1
+            assert torch_device_fn.current_device() == 0
+            assert torch.equal(before[0], generators[0].get_state())
+            assert not torch.equal(before[1], generators[1].get_state())
+        finally:
+            for generator, state in zip(generators, before):
+                generator.set_state(state)

@@ -64,6 +64,122 @@ def test_trunc_(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+def test_trunc_inplace_ascend(dtype, strided, caplog):
+    max_finite = torch.finfo(dtype).max
+    host = torch.tensor(
+        SPECIAL_VALUES + [max_finite, -max_finite, min(max_finite, 2.0**23)],
+        dtype=dtype,
+    ).repeat(4, 1)
+    target = host.to(flag_gems.device)
+    if strided:
+        ref_inp = host[1:, 1::2].T
+        inp = target[1:, 1::2].T
+    else:
+        ref_inp = host[1:, :]
+        inp = target[1:, :]
+    ref_inp.trunc_()
+    pointer, stride, offset = inp.data_ptr(), inp.stride(), inp.storage_offset()
+
+    version = inp._version
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.trunc_)):
+        result = flag_gems.trunc_(inp)
+
+    assert f"{utils.gems_log_prefix(flag_gems.trunc_)} TRUNC_" in caplog.text
+    assert result is inp
+    assert inp._version == version + 1
+    assert (result.data_ptr(), result.stride(), result.storage_offset()) == (
+        pointer,
+        stride,
+        offset,
+    )
+    utils.gems_assert_equal(target, host, equal_nan=True)
+    utils.gems_assert_equal(
+        target.cpu().signbit()[host == 0], host.signbit()[host == 0]
+    )
+
+
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+def test_trunc_inplace_integer_ascend():
+    host = torch.tensor([-(2**63), -16777217, 16777217, 2**63 - 1], dtype=torch.int64)
+    inp = host.to(flag_gems.device)
+    assert flag_gems.trunc_(inp) is inp
+    utils.gems_assert_equal(inp, host)
+
+
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("kind", ["leaf", "view", "split", "chunk", "no_grad"])
+def test_trunc_inplace_rejects_before_write(kind):
+    leaf = torch.tensor(
+        [1.25, -2.5, 0.5, -0.25], device=flag_gems.device, requires_grad=True
+    )
+    root = leaf if kind in ("leaf", "view") else leaf.clone()
+    if kind == "no_grad":
+        with torch.no_grad():
+            x = root[:2]
+    elif kind == "chunk":
+        x = root.chunk(2)[0]
+    elif kind == "split":
+        x = root.split(2)[0]
+    else:
+        x = root if kind == "leaf" else root[:2]
+    before = root.detach().cpu()
+    version = root._version
+    with pytest.raises(RuntimeError):
+        flag_gems.trunc_(x)
+    assert root._version == version
+    utils.gems_assert_equal(root.detach().cpu(), before)
+
+
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+def test_trunc_inplace_gradient_ascend():
+    leaf = torch.tensor(
+        [1.5, -0.75, 0.5, -1.25], device=flag_gems.device, requires_grad=True
+    )
+    value = leaf.clone()
+    view = value[::2]
+    assert flag_gems.trunc_(view) is view
+    (grad,) = torch.autograd.grad(value.sum(), leaf)
+    utils.gems_assert_equal(grad.cpu(), torch.tensor([0.0, 1.0, 0.0, 1.0]))
+
+
+@pytest.mark.trunc
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("transpose", [False, True])
+def test_trunc_separate_storage_ascend(dtype, transpose):
+    host = torch.tensor(SPECIAL_VALUES, dtype=dtype).repeat(3, 1)
+    x = host.to(flag_gems.device)
+    if transpose:
+        host, x = host.T, x.T
+    version = x._version
+    out = flag_gems.trunc(x)
+    assert out.data_ptr() != x.data_ptr()
+    assert x._version == version
+    utils.gems_assert_equal(x.cpu(), host, equal_nan=True)
+    expected = host.trunc()
+    utils.gems_assert_equal(out.cpu(), expected, equal_nan=True)
+    utils.gems_assert_equal(
+        out.cpu().signbit()[expected == 0], expected.signbit()[expected == 0]
+    )
+
+
 @pytest.mark.trunc
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_trunc_special_values(dtype):
@@ -85,10 +201,27 @@ def test_trunc_always_rounds_towards_zero(dtype):
     res_out = flag_gems.trunc(inp)
 
     assert (res_out == 0).all()
+    if flag_gems.vendor_name == "ascend":
+        # NPU signbit can report False for a stored negative zero.
+        res_out = res_out.cpu()
     # -0.5 -> -0.0, not +0.0: truncation is towards zero, never across it.
     assert torch.signbit(res_out[0]).item()
     assert torch.signbit(res_out[1]).item()
     assert not torch.signbit(res_out[3]).item()
+
+
+def _integer_trunc_outputs(inp):
+    # Ascend aclnnTrunc accepts only floating-point tensors. Keep the
+    # integer reference exact, including values outside the FP32 range.
+    ascend = flag_gems.vendor_name == "ascend"
+    ref_inp = inp.cpu() if ascend else utils.to_reference(inp)
+    ref_out = torch.trunc(ref_inp)
+    res_out = flag_gems.trunc(inp)
+    if ascend:
+        assert res_out.device == inp.device
+        assert res_out.data_ptr() != inp.data_ptr()
+        utils.gems_assert_equal(inp.cpu(), ref_inp)
+    return ref_out, res_out
 
 
 @pytest.mark.trunc
@@ -97,8 +230,7 @@ def test_trunc_integer_input(dtype):
     """Integer inputs are already integral, so they come back unchanged."""
     inp = torch.randint(-100, 100, (32, 17), dtype=dtype, device=flag_gems.device)
 
-    ref_out = torch.trunc(utils.to_reference(inp))
-    res_out = flag_gems.trunc(inp)
+    ref_out, res_out = _integer_trunc_outputs(inp)
 
     assert res_out.dtype == dtype
     utils.gems_assert_equal(res_out, ref_out)
@@ -112,8 +244,7 @@ def test_trunc_small_int_input(dtype):
         -100, 100, (32, 17), dtype=torch.int32, device=flag_gems.device
     ).to(dtype)
 
-    ref_out = torch.trunc(utils.to_reference(inp))
-    res_out = flag_gems.trunc(inp)
+    ref_out, res_out = _integer_trunc_outputs(inp)
 
     assert res_out.dtype == dtype
     utils.gems_assert_equal(res_out, ref_out)
@@ -239,8 +370,7 @@ def test_trunc_value_ranges_byte(shape, rng, dtype):
         .to(flag_gems.device)
     )
 
-    ref_out = torch.trunc(utils.to_reference(inp))
-    res_out = flag_gems.trunc(inp)
+    ref_out, res_out = _integer_trunc_outputs(inp)
 
     assert res_out.dtype == dtype
     utils.gems_assert_equal(res_out, ref_out)
@@ -258,16 +388,50 @@ def test_trunc_value_ranges_fp8(shape, rng, dtype):
     hi = min(hi, 4.0)  # keep the fp32->fp8 cast lossless
     if lo >= hi:
         lo, hi = -1.0, 1.0
-    inp = (
-        torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
-        .uniform_(lo, hi)
-        .to(dtype)
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device).uniform_(
+        lo, hi
     )
+    if flag_gems.vendor_name == "ascend":
+        # The 910B copy kernel cannot cast FP32 to FP8. Keep the random draw
+        # and transfer its quantized bytes without converting on the device.
+        encoded = inp.cpu().to(dtype).view(torch.uint8)
+        inp = encoded.to(inp.device).view(dtype)
+        utils.gems_assert_equal(inp.cpu().view(torch.uint8), encoded)
+    else:
+        inp = inp.to(dtype)
 
     ref_out = torch.trunc(inp.cpu().float()).to(dtype)
     res_out = flag_gems.trunc(inp)
 
     utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
+
+
+@pytest.mark.trunc
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("format_name", ["float8_e4m3fn", "float8_e5m2"])
+@pytest.mark.parametrize("step", [1, 2])
+def test_trunc_ascend_fp8_encodings(format_name, step):
+    # Ascend disables generic FP8 tests, but trunc operates on the raw bytes.
+    # Cover every encoding, including negative zero and nonfinite values.
+    dtype = getattr(torch, format_name)
+    codes = torch.arange(256, dtype=torch.int32).to(torch.uint8)
+    host = torch.full((256, step), 0x55, dtype=torch.uint8)
+    host[:, 0] = codes
+    storage = host.to(flag_gems.device)
+    inp = storage[:, 0].view(dtype)
+    version = inp._version
+    assert inp.device.type == flag_gems.device and inp.stride() == (step,)
+    utils.gems_assert_equal(storage.cpu(), host)
+
+    out = flag_gems.trunc(inp)
+
+    assert out.device == inp.device and out.dtype == dtype
+    assert out.data_ptr() != inp.data_ptr() and inp._version == version
+    utils.gems_assert_equal(storage.cpu(), host)
+    expected = torch.trunc(codes.view(dtype).float()).to(dtype).view(torch.uint8)
+    utils.gems_assert_equal(out.view(torch.uint8).cpu(), expected)
 
 
 # Scalar-param sweep: values that exercise the truncation boundary per dtype.
