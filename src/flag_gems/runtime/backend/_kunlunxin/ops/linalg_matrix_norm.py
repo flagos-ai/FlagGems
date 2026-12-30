@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+
 from flag_gems.ops.linalg_matrix_norm import _nuc_norm as _generic_nuc_norm
 from flag_gems.ops.linalg_matrix_norm import _ord2_norm as _generic_ord2_norm
 from flag_gems.runtime import torch_device_fn
@@ -14,6 +15,11 @@ from flag_gems.utils import libentry
 from ..utils.tle_copy import tle_copy
 from .copy import copy_ as _gems_copy_
 from .resize import resize_ as _gems_resize_
+from .sum import _TLE_AVAILABLE, _tle_fold
+
+if _TLE_AVAILABLE:
+    import triton.experimental.tle.language as tle
+    from triton.tools.tensor_descriptor import TensorDescriptor
 
 logger = logging.getLogger(__name__)
 
@@ -1805,6 +1811,70 @@ def _pow2_divisor(n, cap):
     return v
 
 
+@triton.jit
+def _abs_fold(
+    X, P, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, DT: tl.constexpr
+):
+    pid = tl.program_id(0)
+    a = tle.gpu.alloc([BLOCK_M, BLOCK_N], dtype=DT, layout=None, scope=tle.gpu.lmem)
+    c = tle.gpu.alloc(
+        [BLOCK_M, BLOCK_N], dtype=tl.float32, layout=None, scope=tle.gpu.lmem
+    )
+    rows = tl.broadcast_to(tl.arange(0, BLOCK_M)[:, None], (BLOCK_M, BLOCK_N))
+    cols = tl.broadcast_to(tl.arange(0, BLOCK_N)[None, :], (BLOCK_M, BLOCK_N))
+    ap = tle.gpu.local_ptr(a, (rows, cols))
+    cp = tle.gpu.local_ptr(c, (rows, cols))
+    acc = tl.zeros([BLOCK_M, BLOCK_N], tl.float32)
+    for j in tl.range(0, M, BLOCK_M):
+        tle.gpu.copy(X, a, [BLOCK_M, BLOCK_N], [pid * M + j, 0])
+        acc += tl.abs(tl.load(ap).to(tl.float32))
+    tl.store(cp, acc)
+    tle.gpu.copy(c, P, [BLOCK_M, BLOCK_N], [0, pid * N])
+
+
+@triton.jit
+def _norm_tle_rows(
+    a_desc,
+    c_desc,
+    N,
+    XBLOCK: tl.constexpr,
+    YBLOCK: tl.constexpr,
+    DT: tl.constexpr,
+    SQUARE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_off = pid * XBLOCK
+    a_lmem = tle.gpu.alloc([XBLOCK, YBLOCK], dtype=DT, layout=None, scope=tle.gpu.lmem)
+    c_lmem = tle.gpu.alloc([XBLOCK], dtype=tl.float32, layout=None, scope=tle.gpu.lmem)
+    r = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
+    c = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
+    ap = tle.gpu.local_ptr(a_lmem, (r, c))
+    cp = tle.gpu.local_ptr(c_lmem, (tl.arange(0, XBLOCK),))
+    acc = tl.zeros([XBLOCK], tl.float32)
+    for j in tl.range(0, N, YBLOCK):
+        tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, j])
+        x = tl.load(ap).to(tl.float32)
+        if SQUARE:
+            acc += tl.sum(x * x, 1)
+        else:
+            acc += tl.sum(tl.abs(x), 1)
+    tl.store(cp, acc)
+    tle.gpu.copy(c_lmem, c_desc, [XBLOCK], [row_off])
+
+
+@triton.jit
+def _norm_end(P, Out, M: tl.constexpr, SQUARE: tl.constexpr, MINIMUM: tl.constexpr):
+    b = tl.program_id(0)
+    a = tl.load(P + b * M + tl.arange(0, M))
+    if SQUARE:
+        y = tl.sqrt(tl.sum(a, 0))
+    elif MINIMUM:
+        y = -tl.max(-a, 0)
+    else:
+        y = tl.max(a, 0)
+    tl.store(Out + b, y)
+
+
 def _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
     """Exact-shape contiguous fast path; returns True when it handled the call."""
     if boff is not None or SN != 1 or SM != N:
@@ -1814,6 +1884,63 @@ def _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
     if B <= 0 or M <= 0 or N <= 0:
         return False
     dev = A.device
+    # TLE descriptors cover full, aligned tiles only. All other shapes
+    # and backends retain the pointer kernels below.
+    if (
+        _TLE_AVAILABLE
+        and A.is_contiguous()
+        and A.data_ptr() % 16 == 0
+        and A.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and B * M * N >= 1048576
+        and B * M * N < 2**31
+        and _is_pow2(M)
+        and _is_pow2(N)
+        and 512 <= N <= 4096
+        and 512 <= M <= 4096
+    ):
+        square = mode == _MODE_FRO_P
+        xblock = 512 if B * M >= 8192 else 256
+        yblock = min(N, 262144 // (xblock * A.element_size()))
+        dt = {
+            torch.float32: tl.float32,
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+        }[A.dtype]
+        if mode in (_MODE_COLMIN_P, _MODE_COLMAX_P):
+            # Fold absolute values into FP32 planes. Splitting a single
+            # matrix over independent row ranges keeps clusters busy.
+            splits = min(M // 256, 16) if B == 1 else 1
+            rb = min(32768 // N, M // splits)
+            tmp = torch.empty((rb, B * splits * N), device=dev, dtype=torch.float32)
+            sums = torch.empty((B * N,), device=dev, dtype=torch.float32)
+            with torch_device_fn.device(dev):
+                _abs_fold[(B * splits,)](
+                    TensorDescriptor.from_tensor(A.view(B * M, N), block_shape=[rb, N]),
+                    TensorDescriptor.from_tensor(tmp, block_shape=[rb, N]),
+                    M // splits,
+                    N,
+                    rb,
+                    N,
+                    dt,
+                )
+                _tle_fold(tmp, sums, 1, rb * splits, B * N, 1, min(B * N, 4096))
+                _norm_end[(B,)](sums, out, N, False, mode == _MODE_COLMIN_P)
+            return True
+        parts = torch.empty((B * M,), dtype=torch.float32, device=dev)
+        with torch_device_fn.device(dev):
+            _norm_tle_rows[(B * M // xblock,)](
+                TensorDescriptor.from_tensor(
+                    A.view(B * M, N), block_shape=[xblock, yblock]
+                ),
+                TensorDescriptor.from_tensor(parts, block_shape=[xblock]),
+                N,
+                xblock,
+                yblock,
+                dt,
+                square,
+            )
+            _norm_end[(B,)](parts, out, M, square, mode == _MODE_ROWMIN_P)
+        return True
     if mode == _MODE_FRO_P:
         L = M * N
         if not _is_pow2(L) or L < 1024:
