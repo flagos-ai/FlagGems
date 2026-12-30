@@ -183,13 +183,13 @@ def test_mthreads_addmm_saved_version(mthreads_addmm):
 
 
 @pytest.mark.addmm_
-def test_mthreads_addmm_aten_version(mthreads_addmm):
+def test_mthreads_addmm_aten_version(mthreads_addmm, dispatch_through_gems):
     x, a, b = _inputs((2, 64, 512), torch.float32)
     version = x._version
     with patch.object(
         mthreads_addmm, "_small_fp32", wraps=mthreads_addmm._small_fp32
     ) as spy:
-        with flag_gems.use_gems(include=["addmm_"]):
+        with dispatch_through_gems("addmm_", "addmm_"):
             x.addmm_(a, b)
     spy.assert_called_once()
     assert x._version == version + 1
