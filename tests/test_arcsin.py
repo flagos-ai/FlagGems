@@ -314,6 +314,8 @@ def test_arcsin_out_zero_size(dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 def test_arcsin_byte_promote(shape, dtype):
+    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.uint8:
+        pytest.skip("uint8 dtype conversion is not supported now on this backend")
     # Integer inputs are promoted to float32 by ATen; the domain is [-1, 1],
     # so map byte values into it before the reference call.
     inp = utils.randint_in_range(shape, dtype).to(flag_gems.device).float()

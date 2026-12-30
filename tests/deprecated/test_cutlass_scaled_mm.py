@@ -201,8 +201,8 @@ class CutlassScaledMMTestKit:
 
 @pytest.mark.cutlass_scaled_mm
 @pytest.mark.skipif(
-    not (VLLM_AVAILABLE and CUDA_AVAILABLE),
-    reason="Feature requires vLLM and NVIDIA Hopper architecture",
+    not CUDA_AVAILABLE,
+    reason="Feature requires CUDA",
 )
 @pytest.mark.parametrize("p", CutlassScaledMMTestKit.get_test_params())
 def test_cutlass_scaled_mm(p):
@@ -210,6 +210,8 @@ def test_cutlass_scaled_mm(p):
 
     M, N, K = p["M"], p["N"], p["K"]
     in_dtype = p["in_dtype"]
+    if in_dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 cutlass_scaled_mm requires SM >= 8.9")
     out_dtype = p["out_dtype"]
     a_scale_category = p["a_scale_category"]
     b_scale_category = p["b_scale_category"]
