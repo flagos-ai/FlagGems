@@ -32,6 +32,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
@@ -57,20 +58,22 @@ _CFG_WIDE = [
 ]
 
 
-@triton.jit
-def _vb_zero(o_ptr, n, BLOCK: tl.constexpr):
-    """Degenerate inputs: the gradient is identically zero."""
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    tl.store(o_ptr + offs, 0.0, mask=offs < n)
+def _grid(programs):
+    return (min(programs, get_codegen_config().max_grid_size[0]),)
 
 
 @triton.jit
-def _vb_fill(o_ptr, value, n, BLOCK: tl.constexpr):
-    """Fill with a host scalar (0 or nan for the degenerate full reductions)."""
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    tl.store(o_ptr + offs, value, mask=offs < n)
+def _vb_extent_one(
+    x_ptr, g_ptr, o_ptr, n, factor, BLOCK: tl.constexpr, ACC64: tl.constexpr
+):
+    # Preserve the sign of zero and propagate non-finite inputs and gradients.
+    dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    for block in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        x = tl.load(x_ptr + offs, mask, other=0.0).to(dtype)
+        g = tl.load(g_ptr + offs, mask, other=0.0).to(dtype)
+        tl.store(o_ptr + offs, (x - x) * (factor * g), mask)
 
 
 @triton.jit
@@ -79,6 +82,7 @@ def _vb_dof_zero(
     g_ptr,
     o_ptr,
     N,
+    npos,
     NKEEP: tl.constexpr,
     NRED: tl.constexpr,
     KEEP_SHAPE: tl.constexpr,
@@ -88,7 +92,7 @@ def _vb_dof_zero(
     BLOCK: tl.constexpr,
     ACC64: tl.constexpr,
 ):
-    """Explicit ``dim`` with ``dof == 0``, one kept-axis group per program.
+    """Explicit ``dim`` with ``dof == 0``, one kept-axis group per iteration.
 
     ATen evaluates ``(2 / dof) * grad * (x - mean)`` literally. ``dof`` is
     ``+0.0`` here, so ``2 / dof`` is ``+inf`` and every element is ``+inf``,
@@ -102,63 +106,53 @@ def _vb_dof_zero(
     (last axis first) so the group decode is row-major and the write lands in the
     input's own element order.
     """
-    j = tl.program_id(0)
+    for j in range(tl.program_id(0), npos, tl.num_programs(0)):
+        base = 0
+        rem = j
+        for i in tl.static_range(NKEEP):
+            s = KEEP_SHAPE[i]
+            st = KEEP_STRIDE[i]
+            base = base + (rem % s).to(tl.int64) * st
+            rem = rem // s
 
-    base = 0
-    rem = j
-    for i in tl.static_range(NKEEP):
-        s = KEEP_SHAPE[i]
-        st = KEEP_STRIDE[i]
-        base = base + (rem % s).to(tl.int64) * st
-        rem = rem // s
+        g = tl.load(g_ptr + j).to(tl.float64 if ACC64 else tl.float32)
 
-    g = tl.load(g_ptr + j).to(tl.float64 if ACC64 else tl.float32)
+        acc = tl.zeros([BLOCK], dtype=tl.float64 if ACC64 else tl.float32)
+        for k0 in range(0, N, BLOCK):
+            t = k0 + tl.arange(0, BLOCK)
+            rt = t
+            off = base + tl.zeros([BLOCK], dtype=tl.int64)
+            for i in tl.static_range(NRED):
+                s = RED_SHAPE[i]
+                st = RED_STRIDE[i]
+                off = off + (rt % s).to(tl.int64) * st
+                rt = rt // s
+            raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
+            acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
+        mean = tl.sum(acc, 0) / N
 
-    acc = tl.zeros([BLOCK], dtype=tl.float64 if ACC64 else tl.float32)
-    for k0 in range(0, N, BLOCK):
-        t = k0 + tl.arange(0, BLOCK)
-        rt = t
-        off = base + tl.zeros([BLOCK], dtype=tl.int64)
-        for i in tl.static_range(NRED):
-            s = RED_SHAPE[i]
-            st = RED_STRIDE[i]
-            off = off + (rt % s).to(tl.int64) * st
-            rt = rt // s
-        raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
-        acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
-    mean = tl.sum(acc, 0) / N
-
-    for k0 in range(0, N, BLOCK):
-        t = k0 + tl.arange(0, BLOCK)
-        m = t < N
-        rt = t
-        off = base + tl.zeros([BLOCK], dtype=tl.int64)
-        for i in tl.static_range(NRED):
-            s = RED_SHAPE[i]
-            st = RED_STRIDE[i]
-            off = off + (rt % s).to(tl.int64) * st
-            rt = rt // s
-        raw = tl.load(x_ptr + off, mask=m, other=0.0)
-        v = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
-        num = tl.where(
-            v == mean, float("nan"), tl.where(v < mean, -float("inf"), float("inf"))
-        )
-        tl.store(o_ptr + off, (num * g).to(o_ptr.dtype.element_ty), mask=m)
+        for k0 in range(0, N, BLOCK):
+            t = k0 + tl.arange(0, BLOCK)
+            m = t < N
+            rt = t
+            off = base + tl.zeros([BLOCK], dtype=tl.int64)
+            for i in tl.static_range(NRED):
+                s = RED_SHAPE[i]
+                st = RED_STRIDE[i]
+                off = off + (rt % s).to(tl.int64) * st
+                rt = rt // s
+            raw = tl.load(x_ptr + off, mask=m, other=0.0)
+            v = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+            # A NaN residual must stay NaN even when both comparisons are false.
+            num = (v - mean) * float("inf")
+            tl.store(o_ptr + off, (num * g).to(o_ptr.dtype.element_ty), mask=m)
 
 
 @triton.jit
 def _vb_full_degenerate(
-    x_ptr, o_ptr, grad_scalar, n, BLOCK: tl.constexpr, ACC64: tl.constexpr
+    x_ptr, o_ptr, g_ptr, n, BLOCK: tl.constexpr, ACC64: tl.constexpr
 ):
-    """Full-reduction degenerate gradient: ``grad * where(x == mean, nan, inf)``.
-
-    ``grad_scalar`` is the (broadcast) upstream gradient; it is folded into a
-    single scalar because a full reduction has one output element.
-    """
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-
+    """Full-reduction degenerate gradient: ``grad * where(x == mean, nan, inf)``."""
     acc_dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
     acc = tl.zeros([BLOCK], dtype=acc_dtype)
     nblk = tl.cdiv(n, BLOCK)
@@ -170,9 +164,13 @@ def _vb_full_degenerate(
     total = tl.sum(acc, axis=0)
     mean = total / n
 
-    v = tl.load(x_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
-    res = tl.where(v == mean, float("nan"), float("inf")) * grad_scalar
-    tl.store(o_ptr + offs, res.to(o_ptr.dtype.element_ty), mask=mask)
+    grad = tl.load(g_ptr).to(acc_dtype)
+    for block in range(tl.program_id(0), nblk, tl.num_programs(0)):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        v = tl.load(x_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
+        res = tl.where(v == mean, float("nan"), float("inf")) * grad
+        tl.store(o_ptr + offs, res.to(o_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -354,6 +352,7 @@ def _vb_row_loop(
     x_ptr,
     g_ptr,
     o_ptr,
+    npos,
     sR,
     sO,
     sI,
@@ -367,44 +366,44 @@ def _vb_row_loop(
     BLOCK: tl.constexpr,
 ):
     """Same contract for reduction rows beyond the register budget."""
-    pid = tl.program_id(0)
-    o = pid // INNER
-    i = pid - o * INNER
-    o64 = o.to(tl.int64)
-    i64 = i.to(tl.int64)
-    base = o64 * sO + i64 * sI
-    goff = o64 * gO + i64 * gI
-    obase = o64 * (INNER * R) + i64
-    offs = tl.arange(0, BLOCK)
-    loos = offs.to(tl.int64)
-    acc = tl.zeros([BLOCK], dtype=tl.float64 if ACC64 else tl.float32)
-    for start in range(0, R, BLOCK):
-        idx = start + offs
-        v = tl.load(
-            x_ptr + base + (start.to(tl.int64) + loos) * sR,
-            mask=idx < R,
-            other=0.0,
-        )
-        acc += v.to(tl.float64) if ACC64 else v.to(tl.float32)
-    gf = tl.load(g_ptr + goff)
-    mean = tl.sum(acc) / R
-    if ACC64:
-        c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
-    else:
-        c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
-    for start in range(0, R, BLOCK):
-        idx = start + offs
-        v = tl.load(
-            x_ptr + base + (start.to(tl.int64) + loos) * sR,
-            mask=idx < R,
-            other=0.0,
-        )
-        vf = v.to(tl.float64) if ACC64 else v.to(tl.float32)
-        tl.store(
-            o_ptr + obase + (start.to(tl.int64) + loos) * INNER,
-            ((vf - mean) * c).to(o_ptr.dtype.element_ty),
-            mask=idx < R,
-        )
+    for pid in range(tl.program_id(0), npos, tl.num_programs(0)):
+        o = pid // INNER
+        i = pid - o * INNER
+        o64 = o.to(tl.int64)
+        i64 = i.to(tl.int64)
+        base = o64 * sO + i64 * sI
+        goff = o64 * gO + i64 * gI
+        obase = o64 * (INNER * R) + i64
+        offs = tl.arange(0, BLOCK)
+        loos = offs.to(tl.int64)
+        acc = tl.zeros([BLOCK], dtype=tl.float64 if ACC64 else tl.float32)
+        for start in range(0, R, BLOCK):
+            idx = start + offs
+            v = tl.load(
+                x_ptr + base + (start.to(tl.int64) + loos) * sR,
+                mask=idx < R,
+                other=0.0,
+            )
+            acc += v.to(tl.float64) if ACC64 else v.to(tl.float32)
+        gf = tl.load(g_ptr + goff)
+        mean = tl.sum(acc) / R
+        if ACC64:
+            c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
+        else:
+            c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
+        for start in range(0, R, BLOCK):
+            idx = start + offs
+            v = tl.load(
+                x_ptr + base + (start.to(tl.int64) + loos) * sR,
+                mask=idx < R,
+                other=0.0,
+            )
+            vf = v.to(tl.float64) if ACC64 else v.to(tl.float32)
+            tl.store(
+                o_ptr + obase + (start.to(tl.int64) + loos) * INNER,
+                ((vf - mean) * c).to(o_ptr.dtype.element_ty),
+                mask=idx < R,
+            )
 
 
 @triton.jit
@@ -412,6 +411,7 @@ def _vb_generic(
     x_ptr,
     g_ptr,
     o_ptr,
+    nkeep,
     fhi,
     flo,
     nf,
@@ -445,72 +445,72 @@ def _vb_generic(
     r3o,
     ACC64: tl.constexpr,
 ):
-    """General layout fallback: one program per output element.
+    """General layout fallback: one output element per iteration.
 
     Kept axis groups are decoded from the flat kept index, innermost group
     first.  Unused kept groups carry ``(1, 0, 0, 0)`` and unused reduced groups
     ``(1, 0, 0)`` so both decodes degenerate harmlessly.
     """
-    pid = tl.program_id(0)
-    rem = pid.to(tl.int64)
-    bx = 0
-    bo = 0
-    bg = 0
-    idx = rem % k0n
-    rem = rem // k0n
-    bx += idx * k0x
-    bo += idx * k0o
-    bg += idx * k0g
-    idx = rem % k1n
-    rem = rem // k1n
-    bx += idx * k1x
-    bo += idx * k1o
-    bg += idx * k1g
-    idx = rem % k2n
-    rem = rem // k2n
-    bx += idx * k2x
-    bo += idx * k2o
-    bg += idx * k2g
-    idx = rem % k3n
-    rem = rem // k3n
-    bx += idx * k3x
-    bo += idx * k3o
-    bg += idx * k3g
+    for pid in range(tl.program_id(0), nkeep, tl.num_programs(0)):
+        rem = pid.to(tl.int64)
+        bx = 0
+        bo = 0
+        bg = 0
+        idx = rem % k0n
+        rem = rem // k0n
+        bx += idx * k0x
+        bo += idx * k0o
+        bg += idx * k0g
+        idx = rem % k1n
+        rem = rem // k1n
+        bx += idx * k1x
+        bo += idx * k1o
+        bg += idx * k1g
+        idx = rem % k2n
+        rem = rem // k2n
+        bx += idx * k2x
+        bo += idx * k2o
+        bg += idx * k2g
+        idx = rem % k3n
+        rem = rem // k3n
+        bx += idx * k3x
+        bo += idx * k3o
+        bg += idx * k3g
 
-    # fp64 inputs accumulate in fp64; everything else in fp32 to match the
-    # reference opmath.
-    acc = tl.zeros([1], dtype=tl.float64 if ACC64 else tl.float32)
-    for a0 in range(0, r0n):
-        p0 = bx + a0 * r0x
-        for a1 in range(0, r1n):
-            p1 = p0 + a1 * r1x
-            for a2 in range(0, r2n):
-                p2 = p1 + a2 * r2x
-                for a3 in range(0, r3n):
-                    v = tl.load(x_ptr + (p2 + a3 * r3x))
-                    acc += v.to(tl.float64) if ACC64 else v.to(tl.float32)
-    mean = tl.sum(acc) / nf
-    gf = tl.load(g_ptr + bg)
-    if ACC64:
-        c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
-    else:
-        c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
-    for a0 in range(0, r0n):
-        p0x = bx + a0 * r0x
-        p0o = bo + a0 * r0o
-        for a1 in range(0, r1n):
-            p1x = p0x + a1 * r1x
-            p1o = p0o + a1 * r1o
-            for a2 in range(0, r2n):
-                p2x = p1x + a2 * r2x
-                p2o = p1o + a2 * r2o
-                for a3 in range(0, r3n):
-                    v = tl.load(x_ptr + (p2x + a3 * r3x))
-                    vf = v.to(tl.float64) if ACC64 else v.to(tl.float32)
-                    tl.store(
-                        o_ptr + (p2o + a3 * r3o),
-                        ((vf - mean) * c).to(o_ptr.dtype.element_ty),
-                    )
+        # fp64 inputs accumulate in fp64; everything else in fp32 to match the
+        # reference opmath.
+        acc = tl.zeros([1], dtype=tl.float64 if ACC64 else tl.float32)
+        for a0 in range(0, r0n):
+            p0 = bx + a0 * r0x
+            for a1 in range(0, r1n):
+                p1 = p0 + a1 * r1x
+                for a2 in range(0, r2n):
+                    p2 = p1 + a2 * r2x
+                    for a3 in range(0, r3n):
+                        v = tl.load(x_ptr + (p2 + a3 * r3x))
+                        acc += v.to(tl.float64) if ACC64 else v.to(tl.float32)
+        mean = tl.sum(acc) / nf
+        gf = tl.load(g_ptr + bg)
+        if ACC64:
+            c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
+        else:
+            c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
+        for a0 in range(0, r0n):
+            p0x = bx + a0 * r0x
+            p0o = bo + a0 * r0o
+            for a1 in range(0, r1n):
+                p1x = p0x + a1 * r1x
+                p1o = p0o + a1 * r1o
+                for a2 in range(0, r2n):
+                    p2x = p1x + a2 * r2x
+                    p2o = p1o + a2 * r2o
+                    for a3 in range(0, r3n):
+                        v = tl.load(x_ptr + (p2x + a3 * r3x))
+                        vf = v.to(tl.float64) if ACC64 else v.to(tl.float32)
+                        tl.store(
+                            o_ptr + (p2o + a3 * r3o),
+                            ((vf - mean) * c).to(o_ptr.dtype.element_ty),
+                        )
 
 
 def _merge(dims, sizes, strides):
@@ -571,11 +571,12 @@ def _fill_dof_zero(out, x, g, shape, red, N):
     red_stride = tuple(x_d.stride(d) for d in reversed(red))
     keep_shape = tuple(shape[d] for d in reversed(keep))
     keep_stride = tuple(x_d.stride(d) for d in reversed(keep))
-    _vb_dof_zero[(npos,)](
+    _vb_dof_zero[_grid(npos)](
         x_d,
         g.contiguous().reshape(-1),
         out,
         N,
+        npos,
         NKEEP=len(keep),
         NRED=len(red),
         KEEP_SHAPE=keep_shape,
@@ -583,50 +584,6 @@ def _fill_dof_zero(out, x, g, shape, red, N):
         RED_SHAPE=red_shape,
         RED_STRIDE=red_stride,
         BLOCK=min(1024, triton.next_power_of_2(N)),
-        ACC64=x.dtype == torch.float64,
-        num_warps=4,
-    )
-
-
-def _fill_extent_one(out, x, g, denom):
-    """Reduction extent 1: the centred term is exactly 0 (see ``_vb_zero``)."""
-    npos = out.numel()
-    if npos == 0:
-        return
-    if denom > 0:
-        _vb_zero[(triton.cdiv(npos, 1024),)](
-            out.reshape(-1), npos, BLOCK=1024, num_warps=4
-        )
-        return
-    # ``2 * 0 / denom`` with a negative denominator is ``-0``; only its sign
-    # differs from 0, so fill via the same kernel and let IEEE keep it.
-    _vb_fill[(triton.cdiv(npos, 1024),)](
-        out.reshape(-1), math.copysign(0.0, denom), npos, BLOCK=1024, num_warps=4
-    )
-
-
-def _zero_out(out):
-    n = out.numel()
-    _vb_zero[(triton.cdiv(n, 1024),)](out, n, BLOCK=1024, num_warps=4)
-
-
-def _fill_full_degenerate(out, x, g):
-    """Fill a full-reduction degenerate gradient (see ``_vb_full_degenerate``)."""
-    n = out.numel()
-    if n == 0:
-        return
-    # A full reduction has a single (or broadcast) upstream gradient; NaN/inf is
-    # independent of its value, so a scalar is enough. ``float(g.sum())`` would
-    # be a torch compute op, so read the first element when all are equal and
-    # fall back to summing through the same kernel launch otherwise.
-    gval = float(g.reshape(-1)[0].item()) if g.numel() else 1.0
-    x_flat = x if x.is_contiguous() else x.contiguous()
-    _vb_full_degenerate[(triton.cdiv(n, 1024),)](
-        x_flat,
-        out.reshape(-1),
-        gval,
-        n,
-        BLOCK=1024,
         ACC64=x.dtype == torch.float64,
         num_warps=4,
     )
@@ -728,8 +685,7 @@ def _launch_fused(x, g, out, plan, fhi, flo, acc64):
     if R <= _FUSED_MAX_R:
         block = triton.next_power_of_2(R)
         kern = _vb_row_wide if block >= 2048 else _vb_row_narrow
-        max_programs = get_codegen_config().max_grid_size[0]
-        kern[lambda meta: (min(triton.cdiv(npos, meta["ROWS"]), max_programs),)](
+        kern[lambda meta: _grid(triton.cdiv(npos, meta["ROWS"]))](
             x,
             g,
             out,
@@ -750,10 +706,11 @@ def _launch_fused(x, g, out, plan, fhi, flo, acc64):
             ACC64=acc64,
         )
     else:
-        _vb_row_loop[(npos,)](
+        _vb_row_loop[_grid(npos)](
             x,
             g,
             out,
+            npos,
             sR,
             sO,
             sI,
@@ -779,8 +736,13 @@ def var_backward(
     keepdim: bool = False,
 ) -> torch.Tensor:
     logger.debug("GEMS VAR_BACKWARD")
-    x = self
-    g = grad_output
+    with torch_device_fn.device(self.device):
+        return _var_backward(
+            self.resolve_neg(), grad_output.resolve_neg(), dim, correction
+        )
+
+
+def _var_backward(x, g, dim, correction):
     shape = tuple(x.shape)
     ndim = len(shape)
     out = torch.empty(shape, dtype=x.dtype, device=x.device)
@@ -788,18 +750,7 @@ def var_backward(
     if x.numel() == 0:
         return out
     empty_dim = isinstance(dim, (list, tuple)) and not dim
-    if ndim == 0:
-        # A 0-d tensor is a full reduction of one element, and ATen's guard uses
-        # ``dof = numel - correction``: ``nan`` unless ``correction < 1``, where
-        # the true gradient (x is its own mean) is 0.
-        if dim is None or empty_dim:
-            value = float("nan") if (1.0 - correction) <= 0 else 0.0
-            _vb_fill[(1,)](out.reshape(-1), value, 1, BLOCK=1, num_warps=1)
-            return out
-        _zero_out(out)
-        return out
-
-    if dim is None or empty_dim:
+    if ndim == 0 or dim is None or empty_dim:
         red = set(range(ndim))
     elif isinstance(dim, (list, tuple)):
         red = {int(d) % ndim for d in dim}
@@ -812,47 +763,33 @@ def var_backward(
     # ATen takes the mean over all axes for dim=[], but the backward
     # divisor uses the product of the explicitly listed sizes (empty product 1).
     denom = (1 if empty_dim else N) - correction
-    if dim is None and denom <= 0:
-        # ATen's full-reduction path (``dim`` unspecified) guards
-        # ``dof = numel - correction <= 0`` explicitly:
-        #   grad * where(x == mean, nan, inf)
-        # The guard uses ``numel``, not the reduction extent, and runs before the
-        # extent is known: a single-element full reduction is ``nan`` even when
-        # ``correction < 1``, where the true gradient would be 0. An explicit
-        # ``dim`` takes the general formula below and needs no special case, so
-        # only this branch is filled directly.
-        if x.numel() == 1:
-            value = float("nan") if (1.0 - correction) <= 0 else 0.0
-            _vb_fill[(1,)](out.reshape(-1), value, 1, BLOCK=1, num_warps=1)
-            return out
-        _fill_full_degenerate(out, x, g)
-        return out
-
-    if denom == 0:
-        # Explicit ``dim`` with ``dof == 0``: ``2 / 0`` is an infinity the hi/lo
-        # factor split cannot carry (``inf - inf`` is NaN), so fill the
-        # ``nan``/``+-inf`` pattern directly.
-        _fill_dof_zero(out, x, g, shape, red, N)
+    acc64 = x.dtype == torch.float64
+    if (ndim == 0 or dim is None) and denom <= 0:
+        # ATen uses a separate, unsigned infinity rule for full reductions.
+        _vb_full_degenerate[_grid(triton.cdiv(x.numel(), 1024))](
+            x.contiguous(), out, g, x.numel(), BLOCK=1024, ACC64=acc64, num_warps=4
+        )
         return out
     if N == 1:
-        # A reduction of extent 1 puts every element at the mean, so the centred
-        # term is exactly 0: the result is ``0`` for a positive ``dof`` and
-        # ``-0`` for a negative one (``2 * 0 / denom`` with the sign of denom).
-        _fill_extent_one(out, x, g, denom)
+        # With only singleton axes removed, x and g have the same flat order.
+        factor = 2.0 / denom if denom else float("inf")
+        _vb_extent_one[_grid(triton.cdiv(x.numel(), 1024))](
+            x.contiguous(),
+            g.contiguous(),
+            out,
+            x.numel(),
+            factor,
+            BLOCK=1024,
+            ACC64=acc64,
+            num_warps=4,
+        )
+        return out
+    if denom == 0:
+        _fill_dof_zero(out, x, g, shape, red, N)
         return out
 
-    fac = 2.0 / denom
-    fhi, flo = _split_fac(fac)
-    # fp64 inputs need fp64 accumulation to keep native precision; every other
-    # dtype matches the reference opmath by accumulating in fp32.
-    acc64 = x.dtype == torch.float64
-
+    fhi, flo = _split_fac(2.0 / denom)
     dims = [d for d in range(ndim) if shape[d] != 1]
-    if not dims:
-        # Every axis has extent 1, so x equals its own mean.
-        _zero_out(out)
-        return out
-
     xs = x.stride()
     gshape = tuple(g.shape)
     gstride = g.stride()
@@ -892,10 +829,11 @@ def var_backward(
     nkeep = 1
     for k in ks:
         nkeep *= k[0]
-    _vb_generic[(nkeep,)](
+    _vb_generic[_grid(nkeep)](
         x_d,
         g_d,
         out,
+        nkeep,
         fhi,
         flo,
         float(N),

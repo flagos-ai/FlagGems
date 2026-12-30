@@ -32,11 +32,7 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# Only fp32/fp64: the ATen reference implementation this kernel is validated
-# against does not support fp16/bf16 for var on CUDA.
-VAR_DTYPES = [torch.float32] + (
-    [torch.float64] if flag_gems.runtime.device.support_fp64 else []
-)
+VAR_DTYPES = utils.ALL_FLOAT_DTYPES
 
 # (shape, dim, correction, keepdim): dims are valid for the paired shape.
 CASES = [
@@ -44,6 +40,7 @@ CASES = [
     ((16,), [0], 1.0, False),
     ((16,), [0], 0.0, True),
     ((4, 7), 1, 1.0, False),
+    ((2, 8193), 1, 1.0, False),
     ((4, 7), -1, 2.0, True),
     ((33, 17), None, 1.0, False),
     ((8, 3, 5), [0, 2], 1.0, False),
@@ -101,9 +98,7 @@ def _registered_var():
     lib = torch.library.Library("aten", "IMPL")
     previous = flag_gems.current_work_registrar
     try:
-        flag_gems.only_enable(
-            lib=lib, include=["var_default", "var_dim", "var_correction"]
-        )
+        flag_gems.only_enable(lib=lib, include=["var"])
         yield
     finally:
         lib._destroy()
@@ -169,7 +164,7 @@ def test_var_backward_large_row_count():
 
     x = ref_x.detach().to(flag_gems.device)
     got = flag_gems.var_backward(grad.to(x.device), x, 1, 0.0, False)
-    assert torch.equal(got[-1].cpu(), expected[-1])
+    utils.gems_assert_equal(got[-1], expected[-1])
     utils.gems_assert_close(got, expected, x.dtype)
 
 
@@ -241,7 +236,7 @@ def test_var_backward_fp64_precision():
     # The same computation with the input rounded through fp32 -- the shape of a
     # downcast regression -- is all zeros and must fail this comparison.
     downcast = 2.0 * (x.float().double() - x.float().double().mean()) / 4.0
-    assert torch.equal(downcast, torch.zeros_like(downcast))
+    utils.gems_assert_equal(downcast, utils.to_reference(torch.zeros_like(downcast)))
     with pytest.raises(AssertionError):
         utils.gems_assert_close(
             downcast, utils.to_reference(expected), torch.float64, atol=0
@@ -366,15 +361,15 @@ def _assert_same_sign_finite(res, expected, dtype, atol=1e-4):
     res = utils.to_cpu(res, expected).float()
     expected = expected.float()
     assert res.shape == expected.shape
-    assert torch.equal(torch.isnan(res), torch.isnan(expected))
-    assert torch.equal(
+    utils.gems_assert_equal(torch.isnan(res), torch.isnan(expected))
+    utils.gems_assert_equal(
         torch.isinf(res) & (res > 0), torch.isinf(expected) & (expected > 0)
     )
-    assert torch.equal(
+    utils.gems_assert_equal(
         torch.isinf(res) & (res < 0), torch.isinf(expected) & (expected < 0)
     )
     finite = torch.isfinite(expected)
-    assert torch.equal(finite, torch.isfinite(res))
+    utils.gems_assert_equal(finite, torch.isfinite(res))
     if finite.any():
         utils.gems_assert_close(res[finite], expected[finite], torch.float32, atol=atol)
 
@@ -467,39 +462,23 @@ def test_var_backward_dof_zero_non_last_axis_order(dtype):
 @pytest.mark.var_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_backward_dof_zero_tile_boundary_tail(dtype):
-    """(g): a 1025-wide degenerate row must write its 1025th element.
-
-    ``N == 1025`` is just past the 1024-wide tile. The fill kernel skipped the
-    tail, so the last element of each row kept the ``empty_like`` fill (0.0) and
-    the row silently disagreed with ATen's all-``-inf``. Trap the unwritten
-    element with a NaN sentinel first: if any element is still the fill, the
-    check fails with ``nanpat`` rather than a value mismatch that looks like a
-    tolerance problem.
-    """
+    """The first element beyond the 1024-wide tile must be written in both rows."""
     device = flag_gems.device
-    x = torch.randn(2, 1025, dtype=dtype, device=device)
+    x = torch.zeros(2, 1025, dtype=dtype, device=device)
+    x[0, -1], x[1, -1] = -1.0, 1.0
     grad = torch.ones(2, dtype=dtype, device=device)
     res = flag_gems.var_backward(grad, x, 1, 1025.0, False)
     expected = _aten_var_grad(x, grad, 1, 1025.0)
 
-    # Nothing may be left as the ``empty_like`` sentinel.
-    sentinel = flag_gems.var_backward(
-        grad, torch.zeros_like(x).fill_(float("nan")), 1, 1025.0, False
-    )
-    assert not torch.isnan(sentinel).any(), "output tail was left unwritten"
+    # Give the two tails opposite signs, distinct from the rest of each row.
+    utils.gems_assert_equal(res[:, -1], expected[:, -1].to(dtype))
     _assert_same_sign_finite(res, expected, dtype)
 
 
+@pytest.mark.var_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_backward_degrees_of_freedom_boundary(dtype):
-    """Cover ``dof = N - correction`` around zero, full vs explicit ``dim``.
-
-    The cases below are the ones the zero-gradient fast path used to swallow:
-    a single element with the default correction has a NaN gradient, a scalar
-    goes through ATen's ``numel - correction`` guard (so ``correction=0`` is
-    *also* NaN, even though the mathematical limit is 0), and an explicit ``dim``
-    with ``dof == 0`` is NaN/inf rather than zero.
-    """
+    """Compare ATen's signed infinities and NaNs around zero degrees of freedom."""
     device = flag_gems.device
 
     def check(x, dim, correction, grad):
@@ -508,11 +487,7 @@ def test_var_backward_degrees_of_freedom_boundary(dtype):
         (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
         res = flag_gems.var_backward(grad, x, dim, correction, False)
         assert res.shape == x.shape
-        res_c, ref_c = utils.to_cpu(res, ref_grad), ref_grad
-        assert torch.equal(torch.isnan(res_c), torch.isnan(ref_c))
-        assert torch.equal(torch.isinf(res_c), torch.isinf(ref_c))
-        fin = torch.isfinite(ref_c)
-        utils.gems_assert_close(res_c[fin], ref_c[fin], dtype)
+        _assert_same_sign_finite(res, ref_grad, dtype)
 
     unit = torch.ones((), dtype=dtype, device=device)
     # Single element, default correction: NaN (was returned as zero before).
@@ -522,7 +497,7 @@ def test_var_backward_degrees_of_freedom_boundary(dtype):
     # correction=0 on a single element is finite.
     check(torch.tensor([3.0], dtype=dtype, device=device), [0], 0.0, unit)
 
-    # 0-d tensor: ATen's guard is numel - correction, so correction=0 is NaN.
+    # The scalar gradient is zero for correction=0 and NaN for correction=1.
     check(torch.tensor(3.0, dtype=dtype, device=device), None, 0.0, unit)
     check(torch.tensor(3.0, dtype=dtype, device=device), None, 1.0, unit)
 
@@ -535,6 +510,11 @@ def test_var_backward_degrees_of_freedom_boundary(dtype):
     for correction in (3.0, 4.0):
         check(x2, [1], correction, torch.ones(2, dtype=dtype, device=device))
 
+    nonfinite = torch.tensor(
+        [[1.0, float("inf")], [float("nan"), 3.0]], dtype=dtype, device=device
+    )
+    check(nonfinite, [1], 2.0, torch.ones(2, dtype=dtype, device=device))
+
     # Extent-1 reductions keep x == mean, so only the 0 numerator survives.
     x3 = torch.randn(2, 1, dtype=dtype, device=device)
     for correction in (0.0, 1.0, 2.0, 3.0):
@@ -544,7 +524,14 @@ def test_var_backward_degrees_of_freedom_boundary(dtype):
 @pytest.mark.var_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 @pytest.mark.parametrize(
-    "overrides", [(), ("var_dim",), ("var_correction",), ("var_dim", "var_correction")]
+    "overrides",
+    [
+        (),
+        ("var_dim",),
+        ("var_correction",),
+        ("var_dim", "var_correction"),
+        ("var", "var_dim", "var_correction"),
+    ],
 )
 def test_var_backward_aten_overloads(dtype, overrides, monkeypatch):
     """Compare each registered overload with ATen, including mixed backends."""
@@ -560,11 +547,12 @@ def test_var_backward_aten_overloads(dtype, overrides, monkeypatch):
     # Ascend eager variance treats correction=0.5 as zero. Use native CPU
     # autograd for the reference so the fractional denominator is preserved.
     ref_x = x.detach().cpu().double().requires_grad_(True)
+    generic_default = flag_gems.var is flag_gems.ops.var
     generic_dim = flag_gems.var_dim is flag_gems.ops.var_dim
     generic_correction = flag_gems.var_correction is flag_gems.ops.var_correction
     for call, generic in (
-        (lambda t: torch.ops.aten.var.default(t, True), True),
-        (lambda t: torch.ops.aten.var.default(t, False), True),
+        (lambda t: torch.ops.aten.var.default(t, True), generic_default),
+        (lambda t: torch.ops.aten.var.default(t, False), generic_default),
         (lambda t: torch.ops.aten.var.dim(t, [1], True, True), generic_dim),
         (lambda t: torch.ops.aten.var.dim(t, [1], False, False), generic_dim),
         (lambda t: torch.ops.aten.var.dim(t, 1, False, True), generic_dim),
@@ -576,20 +564,56 @@ def test_var_backward_aten_overloads(dtype, overrides, monkeypatch):
     ):
         ref = call(ref_x)
         grad = torch.randn(ref.shape, dtype=dtype, device=x.device)
-        (expected,) = torch.autograd.grad(ref, ref_x, grad.cpu())
+        # A forward-only backend keeps the native backward, including its
+        # dtype-specific mean rounding. Compare it before installing overrides.
+        native_backward = not generic and not generic_correction
+        if native_backward:
+            native_x = x.detach().requires_grad_(True)
+            native = call(native_x)
+            (expected,) = torch.autograd.grad(native, native_x, grad)
+            expected = utils.to_reference(expected)
+        else:
+            (expected,) = torch.autograd.grad(ref, ref_x, grad.cpu())
 
         leaf = x.detach().requires_grad_(True)
         with _registered_var():
             out = call(leaf)
         if generic:
             assert type(out.grad_fn).__name__ == "VarFunctionBackward"
-        elif "var_correction" in overrides:
-            assert type(out.grad_fn) is type(ref.grad_fn)
+        elif native_backward:
+            assert type(out.grad_fn) is type(native.grad_fn)
         (got,) = torch.autograd.grad(out, leaf, grad)
         assert got.shape == x.shape
         assert got.dtype == dtype and got.device == x.device
         utils.gems_assert_close(out, ref, dtype)
         utils.gems_assert_close(got, expected, dtype)
+
+
+@pytest.mark.var_backward
+@pytest.mark.parametrize("negate_input", [True, False])
+def test_var_backward_negative_view(negate_input):
+    x = torch.arange(12, dtype=torch.float32, device=flag_gems.device).reshape(4, 3)
+    grad = x.new_tensor([1.0, -2.0, 3.0, -4.0])
+    if negate_input:
+        x = torch._neg_view(x)
+    else:
+        grad = torch._neg_view(grad)
+    expected = _aten_var_grad(x, grad, 1, 0.0)
+    got = flag_gems.var_backward(grad, x, 1, 0.0)
+    utils.gems_assert_close(got, expected, x.dtype)
+
+
+@pytest.mark.var_backward
+@pytest.mark.parametrize("correction", [0.0, 2.0])
+def test_var_backward_extent_one(correction):
+    x = torch.tensor(
+        [3.0, 3.0, float("inf"), float("nan"), 3.0, 3.0], device=flag_gems.device
+    )[:, None]
+    grad = x.new_tensor([-1.0, 1.0, 1.0, 1.0, float("inf"), float("nan")])
+    expected = _aten_var_grad(x, grad, 1, correction)
+    got = flag_gems.var_backward(grad, x, 1, correction)
+    _assert_same_sign_finite(got, expected, x.dtype)
+    utils.gems_assert_equal(torch.signbit(got[:2]), torch.signbit(expected[:2]))
 
 
 @pytest.mark.var_backward

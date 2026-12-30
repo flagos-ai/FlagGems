@@ -3707,12 +3707,12 @@ _FULL_CONFIG = (
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),
-    # Only the generic wrappers attach VarFunction. A backend can replace
-    # either overload independently and rely on ATen for its backward.
+    # Leave CompositeImplicitAutograd overloads to ATen when a backend
+    # overrides them. They decompose into the selected var.correction.
     (
         "var",
         var_default,
-        None,
+        lambda: var is _ops.var,
         ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
@@ -3848,7 +3848,7 @@ for _item in _FULL_CONFIG:
     func_name = fn.__name__ if hasattr(fn, "__name__") else str(fn)
     FULL_CONFIG_BY_FUNC.setdefault(func_name, []).append(_item)
 
-# Friendly names for only_enable(include=[...]) when the registered impl is *.out
+# Friendly names for only_enable(include=[...]) across overloads.
 for _alias, _target in (
     ("_philox_normal_", _philox_normal_),
     ("softmax", "softmax_out"),
@@ -3856,6 +3856,9 @@ for _alias, _target in (
     ("log_softmax", "log_softmax_out"),
     ("log_softmax_backward", "log_softmax_backward_out"),
     ("rrelu_", rrelu_),
+    ("var", "var_default"),
+    ("var", "var_dim"),
+    ("var", "var_correction"),
 ):
     if _target in FULL_CONFIG_BY_FUNC:
         FULL_CONFIG_BY_FUNC.setdefault(_alias, []).extend(FULL_CONFIG_BY_FUNC[_target])

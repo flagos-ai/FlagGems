@@ -248,4 +248,6 @@ def var_correction(x, dim=None, *, correction=None, keepdim=False):
 
 # Let the registrar drop the fallthrough for forward-only overrides installed
 # after the dispatch configuration was built.
+var_default.attaches_autograd = True
+var_dim.attaches_autograd = True
 var_correction.attaches_autograd = True
