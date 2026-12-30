@@ -28,7 +28,8 @@ logger = logging.getLogger(__name__)
 # Physicist's Hermite polynomial recurrence:
 #   H_0(x) = 1, H_1(x) = 2*x,
 #   H_{k+1}(x) = 2*x*H_k(x) - 2*k*H_{k-1}(x).
-# Evaluated in float32 for numerical stability, matching the general layer.
+# Evaluated in the input dtype (fp32 or fp64), matching PyTorch's in-dtype
+# recurrence.
 
 
 @libentry()
@@ -54,10 +55,16 @@ def hermite_polynomial_h_tensor_kernel(
     n = tl.load(n_ptr + offsets, mask=mask, other=0.0)
     n_int = n.to(tl.int32)
 
-    xf = x.to(tl.float32)
+    # Compute in the input dtype. Forcing float32 rounds the fp64 lane to
+    # fp32 (measured: degree-9 fp64 relative error up to 1.2e-2 against the
+    # fp64 reference).
+    ctype: tl.constexpr = (
+        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
+    xf = x.to(ctype)
     two_x = 2.0 * xf
 
-    h_km1 = tl.full([BLOCK_SIZE], 1.0, tl.float32)  # H_0(x) = 1
+    h_km1 = tl.full([BLOCK_SIZE], 1.0, ctype)  # H_0(x) = 1
     h_k = two_x  # H_1(x) = 2x
 
     result = tl.where(n_int == 0, h_km1, h_k)
@@ -90,10 +97,13 @@ def hermite_polynomial_h_scalar_kernel(
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
-    xf = x.to(tl.float32)
+    ctype: tl.constexpr = (
+        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
+    xf = x.to(ctype)
     two_x = 2.0 * xf
 
-    h_km1 = tl.full([BLOCK_SIZE], 1.0, tl.float32)  # H_0(x) = 1
+    h_km1 = tl.full([BLOCK_SIZE], 1.0, ctype)  # H_0(x) = 1
     h_k = two_x  # H_1(x) = 2x
 
     # H_0 / H_1 fall out of the (empty) loop below via the constexpr branches.

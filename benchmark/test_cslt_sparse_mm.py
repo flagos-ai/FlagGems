@@ -24,7 +24,10 @@ benchmark harness via ``flag_gems.use_gems()``.
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
+from .conftest import Config
 
 # cuSPARSELt sparse MM shapes (M, K, N)
 CSLT_SPARSE_MM_SHAPES = [
@@ -44,6 +47,40 @@ def _make_2to4(M, K, dtype, device):
     return (a * mask).view(M, K).contiguous()
 
 
+def _pack_2to4(dense_A):
+    """Pack a 2:4 matrix into the cuSPARSELt blob; GCU has no _cslt_compress."""
+    M, K = dense_A.shape
+    groups = K // 4
+    a4 = dense_A.view(M, groups, 4)
+    kept = a4.abs().argsort(dim=-1)[..., 2:].sort(dim=-1).values
+    idx0 = kept[..., 0]
+    idx1 = kept[..., 1]
+    v0 = a4.gather(-1, idx0.unsqueeze(-1)).squeeze(-1)
+    v1 = a4.gather(-1, idx1.unsqueeze(-1)).squeeze(-1)
+    values = torch.stack([v0, v1], dim=-1).reshape(M, groups * 2)
+
+    rows = torch.arange(M, device=dense_A.device).view(M, 1)
+    goff = torch.arange(groups, device=dense_A.device).view(1, groups)
+    k_tiles = (groups + 7) // 8
+    rt = rows // 32
+    ri = rows % 32
+    gt = goff // 8
+    gi = goff % 8
+    col = (gi % 4) * 4 + torch.where(gi >= 4, 2, 0)
+    within = (ri % 8) * 16 + ((ri // 8) % 2) + ((ri // 8) // 2) * 128 + col
+    tile_base = (rt % 2) * 256 + gt * 512 + (rt // 2) * (k_tiles * 512)
+    nib_idx = (tile_base + within).reshape(-1)
+
+    nib = (idx0.to(torch.int64) | (idx1.to(torch.int64) << 2)).reshape(-1)
+    num_nibbles = (int(nib_idx.max().item()) + 1 + 3) // 4 * 4
+    nibbles = torch.zeros(num_nibbles, dtype=torch.int64, device=dense_A.device)
+    nibbles[nib_idx] = nib
+    weights = torch.tensor([1, 16, 256, 4096], dtype=torch.int64, device=dense_A.device)
+    words = (nibbles.view(-1, 4) * weights).sum(-1).to(torch.uint16)
+    meta = words.view(dense_A.dtype)
+    return torch.cat([values.reshape(-1), meta.reshape(-1)]).reshape(M, -1)
+
+
 class CsltSparseMMBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
         self.shapes = CSLT_SPARSE_MM_SHAPES
@@ -52,13 +89,26 @@ class CsltSparseMMBenchmark(base.Benchmark):
         for shape in self.shapes:
             M, K, N = shape
             A_sparse = _make_2to4(M, K, cur_dtype, self.device)
-            compressed_A = torch._cslt_compress(A_sparse)
+            if flag_gems.vendor_name == "enflame":
+                compressed_A = _pack_2to4(A_sparse)
+            else:
+                compressed_A = torch._cslt_compress(A_sparse)
             B = torch.randn(K, N, dtype=cur_dtype, device=self.device)
             yield compressed_A, B
 
+    def _measure_input(self, input, case_id=None, dtype=None):
+        if flag_gems.vendor_name == "enflame":
+            Config.skip_native = True
+            Config.native_baseline_skip_reason = (
+                "cuSPARSELt is unavailable on GCU, so the native "
+                "torch._cslt_sparse_mm baseline cannot be timed"
+            )
+        return super()._measure_input(input, case_id=case_id, dtype=dtype)
+
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    (not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9)
+    and flag_gems.vendor_name != "enflame",
     reason=(
         "the Triton _cslt_sparse_mm decoder models the Hopper cuSPARSELt "
         "metadata layout; unsupported on this architecture"

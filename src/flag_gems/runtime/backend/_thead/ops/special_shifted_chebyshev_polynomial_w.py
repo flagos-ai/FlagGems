@@ -35,11 +35,11 @@ logger = logging.getLogger(__name__)
 # very large tensors. The T-Head specialization therefore re-enables the op.
 #
 # The general layer's host-side `torch.any(n > 10)` degree validation is
-# dropped here: on this hardware its two extra kernel launches plus an
-# is_nonzero host sync serialize the stream and dominate the op's latency
-# (~2x slowdown at every shape). The unrolled recurrence defines values for
-# all degrees (n > 10 follows the same 3-term recurrence extended to t10),
-# so out-of-contract degrees degrade gracefully instead of raising.
+# mirrored here so out-of-contract degrees raise like the generic layer and
+# the shared test expects; the rejection path costs one host sync per call.
+# The unrolled recurrence defines values for all degrees (n > 10 follows the
+# same 3-term recurrence extended to t10), so only the guard enforces the
+# contract.
 
 
 @libentry()
@@ -127,6 +127,11 @@ def special_shifted_chebyshev_polynomial_w(x, n):
         torch.float32,
         torch.float64,
     ), "shifted_chebyshev_polynomial_w only supports float32 and float64"
+    if torch.any(n > 10):  # allow-torch-compute: argument validation
+        raise ValueError(
+            "n must be <= 10, got values up to {}. "
+            "The unrolled kernel only supports n <= 10.".format(int(n.max().item()))
+        )
     x_flat = x.reshape(-1)
     n_flat = n.expand_as(x).reshape(-1)
     out = torch.empty_like(x_flat)

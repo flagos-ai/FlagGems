@@ -29,5 +29,5 @@ def logical_or_func(x, y):
 
 
 def logical_or(A, B):
-    logger.debug("GEMS_ENFLAME LOGICAL_OR")
+    logger.debug("GEMS_ENFLAME_GCU300 LOGICAL_OR")
     return logical_or_func(A, B)

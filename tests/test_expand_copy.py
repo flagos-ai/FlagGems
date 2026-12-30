@@ -80,3 +80,138 @@ def test_expand_copy_same_shape(shape, dtype):
     res_out = flag_gems.expand_copy(inp, shape)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+# ---------------------------------------------------------------------------
+# expand_copy spec grid
+#
+# expand_copy broadcasts the input to a target shape: prepending new leading
+# dimensions and stretching singleton dimensions.  Non-singleton dimensions
+# cannot change size, so each spec input shape maps to three legal targets
+# (same shape / leading-dim expansion / singleton-dim expansion, when the
+# input actually has a 1 there).  The () and (1,) inputs expand to (2, 3).
+# ---------------------------------------------------------------------------
+
+EXPAND_COPY_SPEC_SHAPES = utils.POINTWISE_SHAPES
+
+EXPAND_COPY_DTYPES = (
+    [
+        torch.int8,
+        torch.uint8,
+        torch.int32,
+        torch.int64,
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+    ]
+    + utils.FP8_DTYPES
+    + [torch.bool]
+)
+
+
+def _expand_copy_targets(shape):
+    """Legal (input, target) pairs for a spec shape, mirroring ATen rules."""
+    ndim = len(shape)
+    if ndim == 0:
+        return [((), (2, 3)), ((), (4,))]
+    if ndim == 1:
+        n = shape[0]
+        targets = [(shape, shape), (shape, (2, n))]
+        # ATen aligns trailing dims, so a 1-d input also stretches into a
+        # new leading dim; (1,) stretches to any size.
+        if n == 1:
+            targets.append(((1,), (2, 3)))
+        return targets
+    if ndim == 2 and 1 in shape:
+        return [
+            (shape, shape),
+            (shape, (shape[0], shape[1] * 4 if shape[1] == 1 else shape)),
+        ]
+    targets = [
+        (shape, shape),
+        (shape, (2,) + shape),  # prepend a leading dim
+    ]
+    # A singleton dim stretches to any size in place.
+    for axis, size in enumerate(shape):
+        if size == 1:
+            stretched = list(shape)
+            stretched[axis] = 8
+            targets.append((shape, tuple(stretched)))
+            break
+    return targets
+
+
+def _expand_copy_input(dtype, shape):
+    """Build a bool/int/float/fp8 input for expand_copy over a spec shape."""
+    if dtype is torch.bool:
+        return torch.randint(0, 2, shape, dtype=torch.bool, device=flag_gems.device)
+    if dtype.is_floating_point:
+        if dtype in utils.FP8_DTYPES:
+            return torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(
+                dtype
+            )
+        return torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    return utils.randint_in_range(shape, dtype, -0x7FFF, 0x7FFF).to(flag_gems.device)
+
+
+@pytest.mark.expand_copy
+@pytest.mark.parametrize("shape", EXPAND_COPY_SPEC_SHAPES)
+@pytest.mark.parametrize("dtype", EXPAND_COPY_DTYPES)
+def test_expand_copy_spec_targets(shape, dtype):
+    # Every legal target for the spec shape: same shape, prepended leading
+    # dim, and stretched singleton dim where one exists.
+    inp = _expand_copy_input(dtype, shape)
+    ref_inp = utils.to_reference(inp)
+    for _, target in _expand_copy_targets(shape):
+        ref_out = torch.ops.aten.expand_copy(ref_inp, target)
+        res_out = flag_gems.expand_copy(inp, target)
+
+        assert res_out.shape == target
+        assert res_out.is_contiguous()
+        utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.expand_copy
+@pytest.mark.parametrize("dtype", EXPAND_COPY_DTYPES)
+def test_expand_copy_empty_target(dtype):
+    # A 0-size target is legal from any input; the result is empty.
+    inp = _expand_copy_input(dtype, (4,))
+    res_out = flag_gems.expand_copy(inp, (0, 4))
+
+    assert res_out.numel() == 0
+    assert res_out.shape == (0, 4)
+    ref_out = torch.ops.aten.expand_copy(utils.to_reference(inp), (0, 4))
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.expand_copy
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64])
+@pytest.mark.parametrize(
+    ("shape", "target"),
+    [
+        ((4,), (2,)),  # cannot stretch a non-singleton trailing dim
+        ((16, 128, 64, 60), (320, 15)),  # cannot reduce rank
+        ((20, 320, 15), (20, 321, 15)),  # cannot change a non-singleton dim
+    ],
+)
+def test_expand_copy_rejects_invalid_targets(shape, target, dtype):
+    # ATen raises when a non-singleton dim would change size or the rank
+    # shrinks; FlagGems must surface the same error.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.expand_copy(inp, target)
+
+
+@pytest.mark.expand_copy
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64])
+def test_expand_copy_noncontiguous_input(dtype):
+    # A sliced (strided) input expands like a contiguous one: the broadcast
+    # view collapses onto the dense values.
+    inp = utils.randint_in_range((8, 18), dtype).to(flag_gems.device)[::2, ::3]
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.ops.aten.expand_copy(ref_inp, (2, 4, 6))
+    res_out = flag_gems.expand_copy(inp, (2, 4, 6))
+
+    assert res_out.is_contiguous()
+    utils.gems_assert_equal(res_out, ref_out)
