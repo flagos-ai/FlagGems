@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import os
+import sqlite3
+import time
+from contextlib import closing
 from hashlib import md5
 from itertools import chain
 from typing import (
@@ -29,6 +32,7 @@ from typing import (
 )
 
 import sqlalchemy
+import sqlalchemy.event
 import sqlalchemy.ext.automap
 import sqlalchemy.orm
 import triton
@@ -37,8 +41,63 @@ from typing_extensions import override
 from .model import PersistantModel
 from .session import RollbackSession
 
+# SQLAlchemy 2.0 introduced DeclarativeBase and mapped_column; LTS
+# distributions (e.g. Ubuntu 22.04/24.04) still ship SQLAlchemy 1.4, so fall
+# back to the legacy declarative API when they are unavailable.
+_SQLALCHEMY_2 = hasattr(sqlalchemy.orm, "DeclarativeBase")
 
-class Base(sqlalchemy.orm.DeclarativeBase): ...
+if _SQLALCHEMY_2:
+
+    class Base(sqlalchemy.orm.DeclarativeBase): ...
+
+else:
+    Base = sqlalchemy.orm.declarative_base()
+
+
+_SQLITE_INIT_TIMEOUT = 2.0
+_SQLITE_LOCK_RETRY_INTERVAL = 0.05
+
+
+def _sqlite_is_busy(error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is None:
+        # Python 3.10 does not expose SQLite result codes on exceptions.
+        return str(error) == "database is locked"
+    return (code & 0xFF) == sqlite3.SQLITE_BUSY
+
+
+def _configure_sqlite_connection(dbapi_conn, _connection_record):
+    with closing(dbapi_conn.cursor()) as cursor:
+        busy_timeout = cursor.execute("PRAGMA busy_timeout").fetchone()[0]
+        # Use one deadline across all initialization statements.
+        # Normal cache reads and writes keep the connection timeout.
+        cursor.execute("PRAGMA busy_timeout=0")
+        try:
+            deadline = time.monotonic() + _SQLITE_INIT_TIMEOUT
+            while True:
+                try:
+                    mode = cursor.execute("PRAGMA journal_mode").fetchone()[0]
+                    # In-memory and temporary databases have no main filename.
+                    if (
+                        mode != "wal"
+                        and cursor.execute("PRAGMA database_list").fetchone()[2]
+                    ):
+                        mode = cursor.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                        if mode != "wal":
+                            raise sqlite3.OperationalError(
+                                f"Could not enable SQLite WAL mode (journal_mode={mode})"
+                            )
+                    cursor.execute("PRAGMA synchronous=NORMAL")
+                    return
+                except sqlite3.OperationalError as error:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not _sqlite_is_busy(error):
+                        raise
+                    time.sleep(min(_SQLITE_LOCK_RETRY_INTERVAL, remaining))
+                    if time.monotonic() >= deadline:
+                        raise
+        finally:
+            cursor.execute(f"PRAGMA busy_timeout={busy_timeout}")
 
 
 class SQLPersistantModel(PersistantModel):
@@ -46,7 +105,25 @@ class SQLPersistantModel(PersistantModel):
 
     def __init__(self, db_url: str, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.engine: Final[sqlalchemy.engine.Engine] = sqlalchemy.create_engine(db_url)
+
+        # Configure engine with SQLite-specific connection args for concurrency
+        engine_kwargs = {}
+        if "sqlite" in db_url:
+            engine_kwargs["connect_args"] = {
+                "timeout": 30.0,  # busy_timeout in seconds
+                "check_same_thread": False,
+            }
+
+        self.engine: Final[sqlalchemy.engine.Engine] = sqlalchemy.create_engine(
+            db_url, **engine_kwargs
+        )
+
+        # Enable WAL mode for SQLite to allow concurrent reads and writes
+        if "sqlite" in db_url:
+            sqlalchemy.event.listen(
+                self.engine, "connect", _configure_sqlite_connection
+            )
+
         self.sql_model_pool: Dict[str, Type[Base]] = {}
 
     @staticmethod
@@ -84,55 +161,57 @@ class SQLPersistantModel(PersistantModel):
     ) -> Type[Base]:
         key_count = len(keys)
 
+        # Version-agnostic column specs: name -> (python type, SQL type, is_pk).
+        # Rendered below either as SQLAlchemy 2.0 mapped_column() entries with
+        # annotations, or as legacy 1.4 Column() declarations.
+        specs: Dict[str, Tuple[type, Any, bool]] = {}
+
         if key_count > SQLPersistantModel.key_count_limit:
             # Blob mode: hash + blob
-            annotations: Dict[str, type] = {
-                "key_hash": sqlalchemy.orm.Mapped[str],
-                "key_blob": sqlalchemy.orm.Mapped[str],  # Store as string
-            }
-            cols: Dict[str, sqlalchemy.orm.MappedColumn] = {
-                "key_hash": sqlalchemy.orm.mapped_column(
-                    sqlalchemy.String(64), primary_key=True
-                ),
-                "key_blob": sqlalchemy.orm.mapped_column(
-                    sqlalchemy.Text, primary_key=False
-                ),
-            }
+            specs["key_hash"] = (str, sqlalchemy.String(64), True)
+            specs["key_blob"] = (str, sqlalchemy.Text, False)
             for k, v in chain(keys.items(), values.items()):
-                if k in ["key_hash", "key_blob"]:
+                if k in ("key_hash", "key_blob"):
                     continue
-                val_type = v if isinstance(v, type) else type(v)
-                cols[k] = sqlalchemy.orm.mapped_column(
+                specs[k] = (
+                    v if isinstance(v, type) else type(v),
                     SQLPersistantModel._get_column_type(v),
-                    primary_key=True if k in keys.keys() else False,
+                    k in keys.keys(),
                 )
-                annotations[k] = sqlalchemy.orm.Mapped[val_type]
         else:
             # Column mode: individual key columns
+            for k, v in chain(keys.items(), values.items()):
+                specs[k] = (
+                    v if isinstance(v, type) else type(v),
+                    SQLPersistantModel._get_column_type(v),
+                    k in keys.keys(),
+                )
+
+        if _SQLALCHEMY_2:
             annotations: Dict[str, type] = {
-                k: sqlalchemy.orm.Mapped[v if isinstance(v, type) else type(v)]
-                for k, v in chain(keys.items(), values.items())
+                k: sqlalchemy.orm.Mapped[py_type]
+                for k, (py_type, _, _) in specs.items()
             }
             cols: Dict[str, sqlalchemy.orm.MappedColumn] = {
-                k: sqlalchemy.orm.mapped_column(
-                    SQLPersistantModel._get_column_type(v), primary_key=True
-                )
-                for k, v in keys.items()
-            } | {
-                k: sqlalchemy.orm.mapped_column(
-                    SQLPersistantModel._get_column_type(v), primary_key=False
-                )
-                for k, v in values.items()
+                k: sqlalchemy.orm.mapped_column(sql_type, primary_key=is_pk)
+                for k, (_, sql_type, is_pk) in specs.items()
+            }
+            members: Dict[str, Any] = {"__annotations__": annotations, **cols}
+        else:
+            # SQLAlchemy 1.4 has no annotation-driven mapping; declare the
+            # columns explicitly from the python types instead.
+            members = {
+                k: sqlalchemy.Column(sql_type, primary_key=is_pk)
+                for k, (_, sql_type, is_pk) in specs.items()
             }
 
         ModelCls: Type[Base] = type(
             name,
             (Base,),
             {
-                "__annotations__": annotations,
                 "__tablename__": name,
                 "__table_args__": {"extend_existing": True},
-                **cols,
+                **members,
             },
         )
         return ModelCls
@@ -142,10 +221,18 @@ class SQLPersistantModel(PersistantModel):
         name: str,
         engine: sqlalchemy.engine.Engine,
     ) -> Optional[Type[Base]]:
+        # Only reflect the single requested table instead of the whole database.
+        # The old automap_base().prepare(engine) reflected every table + index,
+        # which is O(total_tables) and became a dominant host-side cost as the
+        # cache grew to thousands of tables (each new autotune shape adds one).
+        if not sqlalchemy.inspect(engine).has_table(name):
+            return None
+        metadata = sqlalchemy.MetaData()
+        sqlalchemy.Table(name, metadata, autoload_with=engine)
         AutoBase: sqlalchemy.ext.automap.AutomapBase = (
-            sqlalchemy.ext.automap.automap_base()
+            sqlalchemy.ext.automap.automap_base(metadata=metadata)
         )
-        AutoBase.prepare(engine)
+        AutoBase.prepare()
         ModelCls: Optional[Type[Base]] = AutoBase.classes.get(name)
         return ModelCls
 

@@ -17,76 +17,76 @@ import torch
 
 import flag_gems
 
-from . import base, consts
-
-
-def _input_fn_factory(reduce):
-    def inner(shape, dtype, device):
-        inp = torch.randn(shape, dtype=dtype, device=device)
-        dim = -1
-        size_dim = shape[dim]
-        index = torch.randint(0, size_dim, shape, dtype=torch.long, device=device)
-        src = torch.randn(shape, dtype=dtype, device=device)
-        yield inp, dim, index, src, {"reduce": reduce}
-
-    return inner
-
-
-@pytest.mark.scatter_reduce_two_
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+from . import consts
+from .test_scatter_reduce import (
+    TensorSelectBenchmark,
+    gather_scatter_gbps,
+    scatter_reduce_input_fn_factory,
+    skip_tsingmicro,
 )
-def test_scatter_reduce_two_inplace_sum():
-    bench = base.GenericBenchmark2DOnly(
-        op_name="scatter_reduce_",
-        torch_op=torch.Tensor.scatter_reduce_,
-        input_fn=_input_fn_factory("sum"),
+
+
+@pytest.mark.scatter_reduce_two
+@skip_tsingmicro
+@pytest.mark.skip_native(
+    vendors=["ascend", "enflame"],
+    reason="Native aten::scatter_reduce.two has no NPU kernel timing for cases "
+    "such as FP16 sum on Ascend and aborts on int64 indices on Enflame",
+)
+def test_scatter_reduce():
+    """Benchmark aten::scatter_reduce.two for every supported reduction mode."""
+    bench = TensorSelectBenchmark(
+        op_name="scatter_reduce_two",
+        torch_op=torch.ops.aten.scatter_reduce.two,
+        input_fn=scatter_reduce_input_fn_factory(),
+        get_gbps=gather_scatter_gbps,
         dtypes=consts.FLOAT_DTYPES,
-        inplace=True,
     )
     bench.run()
 
 
 @pytest.mark.scatter_reduce_two_
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+    flag_gems.vendor_name == "enflame",
+    reason="Enflame does not support this scatter_reduce benchmark",
 )
-def test_scatter_reduce_two_inplace_amax():
-    bench = base.GenericBenchmark2DOnly(
-        op_name="scatter_reduce_",
-        torch_op=torch.Tensor.scatter_reduce_,
-        input_fn=_input_fn_factory("amax"),
+@skip_tsingmicro
+@pytest.mark.skip_native(
+    vendors="ascend",
+    reason="Native aten::scatter_reduce_.two has no NPU kernel timing for cases "
+    "such as FP32 prod",
+)
+def test_scatter_reduce_():
+    """Benchmark aten::scatter_reduce_.two for every supported reduction mode."""
+    bench = TensorSelectBenchmark(
+        op_name="scatter_reduce_two_",
+        torch_op=torch.ops.aten.scatter_reduce_.two,
+        input_fn=scatter_reduce_input_fn_factory(is_inplace=True),
+        get_gbps=gather_scatter_gbps,
         dtypes=consts.FLOAT_DTYPES,
-        inplace=True,
+        is_inplace=True,
     )
     bench.run()
 
 
-@pytest.mark.scatter_reduce_two_
+@pytest.mark.scatter_reduce_two_out
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+    flag_gems.vendor_name == "enflame",
+    reason="Enflame does not support this scatter_reduce benchmark",
 )
-def test_scatter_reduce_two_inplace_amin():
-    bench = base.GenericBenchmark2DOnly(
-        op_name="scatter_reduce_",
-        torch_op=torch.Tensor.scatter_reduce_,
-        input_fn=_input_fn_factory("amin"),
-        dtypes=consts.FLOAT_DTYPES,
-        inplace=True,
-    )
-    bench.run()
-
-
-@pytest.mark.scatter_reduce_two_
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+@skip_tsingmicro
+@pytest.mark.skip_native(
+    vendors="ascend",
+    reason="Native aten::scatter_reduce.two_out falls back to CPU on older runtimes "
+    "and rejects include_self=False on 910B1 with CANN 9.2.1",
 )
-def test_scatter_reduce_two_inplace_mean():
-    bench = base.GenericBenchmark2DOnly(
-        op_name="scatter_reduce_",
-        torch_op=torch.Tensor.scatter_reduce_,
-        input_fn=_input_fn_factory("mean"),
+def test_scatter_reduce_out():
+    """Benchmark aten::scatter_reduce.two_out for every supported reduction mode."""
+    bench = TensorSelectBenchmark(
+        op_name="scatter_reduce_two_out",
+        torch_op=torch.ops.aten.scatter_reduce.two_out,
+        input_fn=scatter_reduce_input_fn_factory(use_out=True),
+        get_gbps=gather_scatter_gbps,
         dtypes=consts.FLOAT_DTYPES,
-        inplace=True,
     )
     bench.run()

@@ -3,70 +3,197 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 
+import flag_gems
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
-# The generic diff uses @libtuner (key=["M","N"] with 45 configs on kunlunxin)
-# so every distinct (M, N) shape re-autotunes all configs -> huge compile +
-# IR explosion (13.6M-line dump). Worse, its diff_kernel_2d addresses a 2D
-# strided tile `M_offsets[:,None]*M_STRIDE + offs` whose runtime row stride
-# defeats XPU contiguity analysis -> fully discrete access (0.003-0.03x torch
-# on every 2D/3D shape).
-#
-# Fix (no libtuner, fixed BLOCK): drive one program per (row, chunk) with a
-# pre-offset base pointer so each program does a purely contiguous 1D block-DMA
-# `out[row, j:j+BLOCK] = in[row, j+1:...] - in[row, j:...]`. A fixed BLOCK=8192
-# beats an N-adaptive block on XPU (large tiles stay well utilized; smaller
-# tiles regress small-N cases). 1D inputs keep the fast flat-DMA path.
-BLOCK = 8192
+MAX_BLOCK = 16384
+# XPU's small-tile fp32->bf16 store lowering does not match round-to-nearest
+# (1-ulp differences on ties/random values); the >=4096 block path does.
+BF16_MIN_BLOCK = 4096
+# Bit-rounding the first-order intermediates in the fused bf16 second-order
+# kernel only lowers correctly for blocks up to 1024; larger tiles miscompile.
+BF16_SECOND_ORDER_MAX_BLOCK = 1024
+BF16_SECOND_ORDER_FUSED_MAX = 100000
+INT32_MAX = (1 << 31) - 1
+
+
+@triton.jit
+def _bf16_rne_f32(x):
+    rb = x.to(tl.int32, bitcast=True)
+    rounded = (rb + 0x7FFF + ((rb >> 16) & 1)) >> 16
+    return (rounded << 16).to(tl.float32, bitcast=True)
 
 
 @libentry()
 @triton.jit
-def diff_kernel_1d(in_ptr, out_ptr, N_OUT, BLOCK: tl.constexpr):
-    pid = tle.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < N_OUT
-    a = tl.load(in_ptr + offs, mask)
-    b = tl.load(in_ptr + offs + 1, mask)
-    tl.store(out_ptr + offs, b - a, mask)
-
-
-@libentry()
-@triton.jit
-def diff_kernel_2d(
-    in_ptr,
+def diff_first_order_kernel(
+    in0_ptr,
+    in1_ptr,
     out_ptr,
-    N_OUT,
-    M_STRIDE_IN,
-    M_STRIDE_OUT,
+    TOTAL,
+    L: tl.constexpr,
     BLOCK: tl.constexpr,
+    BF16: tl.constexpr,
 ):
-    pid_m = tle.program_id(0)
-    pid_c = tle.program_id(1)
-    row_in = in_ptr + pid_m * M_STRIDE_IN
-    row_out = out_ptr + pid_m * M_STRIDE_OUT
-    offs = pid_c * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < N_OUT
-    a = tl.load(row_in + offs, mask)
-    b = tl.load(row_in + offs + 1, mask)
-    tl.store(row_out + offs, b - a, mask)
+    # The input pointers are passed as x, x[1:] views over the same flat
+    # buffer: a single pointer with computed +1 offsets mis-lowers across row
+    # boundaries on XPU.
+    offs = tle.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < TOTAL
+    row = offs // L
+    col = offs - row * L
+    idx = row * (L + 1) + col
+    if BF16:
+        a = tl.load(in0_ptr + idx, mask=mask).to(tl.float32)
+        b = tl.load(in1_ptr + idx, mask=mask).to(tl.float32)
+        d = b - a
+    else:
+        a = tl.load(in0_ptr + idx, mask=mask)
+        b = tl.load(in1_ptr + idx, mask=mask)
+        d = b - a
+    tl.store(out_ptr + offs, d, mask=mask)
+
+
+@libentry()
+@triton.jit
+def diff_second_order_kernel(
+    in0_ptr,
+    in1_ptr,
+    in2_ptr,
+    out_ptr,
+    TOTAL,
+    L: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BF16: tl.constexpr,
+):
+    offs = tle.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < TOTAL
+    row = offs // L
+    col = offs - row * L
+    idx = row * (L + 2) + col
+    if BF16:
+        a0 = tl.load(in0_ptr + idx, mask=mask).to(tl.float32)
+        a1 = tl.load(in1_ptr + idx, mask=mask).to(tl.float32)
+        a2 = tl.load(in2_ptr + idx, mask=mask).to(tl.float32)
+        t1 = _bf16_rne_f32(a1 - a0)
+        t2 = _bf16_rne_f32(a2 - a1)
+        d = _bf16_rne_f32(t2 - t1)
+    else:
+        a0 = tl.load(in0_ptr + idx, mask=mask)
+        a1 = tl.load(in1_ptr + idx, mask=mask)
+        a2 = tl.load(in2_ptr + idx, mask=mask)
+        t1 = a1 - a0
+        t2 = a2 - a1
+        d = t2 - t1
+    tl.store(out_ptr + offs, d, mask=mask)
+
+
+def _pick_launch(total, min_block=16, max_block=MAX_BLOCK):
+    block = triton.next_power_of_2(max(total, 16))
+    if block > max_block:
+        block = max_block
+    if block < min_block:
+        block = min_block
+    if block >= 4096:
+        num_warps = 16
+    elif block >= 1024:
+        num_warps = 8
+    else:
+        num_warps = 4
+    return block, (triton.cdiv(total, block),), num_warps
+
+
+def _launch_first_order(src, dst, L):
+    total = dst.numel()
+    bf16 = src.dtype == torch.bfloat16
+    block, grid, num_warps = _pick_launch(total, BF16_MIN_BLOCK if bf16 else 16)
+    xf = src.reshape(-1)
+    of = dst.reshape(-1)
+    with torch_device_fn.device(src.device):
+        if bf16:
+            with bf16_fast_store(torch.bfloat16):
+                diff_first_order_kernel[grid](
+                    xf,
+                    xf[1:],
+                    of,
+                    total,
+                    L=L,
+                    BLOCK=block,
+                    BF16=True,
+                    num_warps=num_warps,
+                )
+        else:
+            diff_first_order_kernel[grid](
+                xf,
+                xf[1:],
+                of,
+                total,
+                L=L,
+                BLOCK=block,
+                BF16=False,
+                num_warps=num_warps,
+            )
+
+
+def _launch_second_order(x2, out2, bf16=False):
+    M, N = x2.shape
+    L = N - 2
+    total = M * L
+    cap = BF16_SECOND_ORDER_MAX_BLOCK if bf16 else MAX_BLOCK
+    block, grid, num_warps = _pick_launch(total, max_block=cap)
+    xf = x2.reshape(-1)
+    of = out2.reshape(-1)
+    with torch_device_fn.device(x2.device):
+        diff_second_order_kernel[grid](
+            xf,
+            xf[1:],
+            xf[2:],
+            of,
+            total,
+            L=L,
+            BLOCK=block,
+            BF16=bf16,
+            num_warps=num_warps,
+        )
+
+
+def _first_order_sub(x):
+    """Gems sub fallback for n >= 3, non-float dtypes and oversized tensors."""
+    if x.dtype == torch.bfloat16:
+        with bf16_fast_store(torch.bfloat16):
+            return flag_gems.sub(x[..., 1:], x[..., :-1])
+    return flag_gems.sub(x[..., 1:], x[..., :-1])
 
 
 def diff(input, n=1, dim=-1, prepend=None, append=None) -> torch.Tensor:
     logger.debug("GEMS_KUNLUNXIN DIFF")
 
+    # ATen checks these before touching prepend/append or normalizing dim.
+    if input.ndim == 0:
+        raise RuntimeError("diff expects input to be at least one-dimensional")
+
+    if n < 0:
+        raise RuntimeError(f"order must be non-negative but got {n}")
+
+    if n == 0:
+        return input.clone(memory_format=torch.preserve_format)
+
+    if dim < -input.ndim or dim >= input.ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-input.ndim}, {input.ndim - 1}], but got {dim})"
+        )
+
     if prepend is not None:
         input = torch.cat([prepend, input], dim=dim)
     if append is not None:
         input = torch.cat([input, append], dim=dim)
-
-    if n <= 0:
-        return input
 
     shape = list(input.shape)
     dim = dim % input.ndim
@@ -79,50 +206,53 @@ def diff(input, n=1, dim=-1, prepend=None, append=None) -> torch.Tensor:
     input = dim_compress(input, dim)
     N = reduce_len
     M = input.numel() // N
-
-    is_1d = len(shape) == 1
-
-    def _launch(src, dst, in_stride_m, out_stride_m, n_bound):
-        n_out = n_bound - 1
-        with torch_device_fn.device(src.device):
-            if is_1d:
-                grid = (triton.cdiv(n_out, BLOCK),)
-                diff_kernel_1d[grid](src, dst, n_out, BLOCK=BLOCK)
-            else:
-                grid = (M, triton.cdiv(n_out, BLOCK))
-                diff_kernel_2d[grid](
-                    src, dst, n_out, in_stride_m, out_stride_m, BLOCK=BLOCK
-                )
-
     out_shape = list(input.shape)
     out_shape[-1] = N - n
-    output = torch.empty(out_shape, device=input.device, dtype=input.dtype)
 
-    if n == 1:
-        _launch(input, output, N, N - 1, N)
-        return torch.moveaxis(output, -1, dim)
+    if M == 0:
+        return torch.moveaxis(
+            torch.empty(out_shape, device=input.device, dtype=input.dtype),
+            -1,
+            dim,
+        )
 
-    # n >= 2: ping-pong between two scratch buffers, writing the last iteration
-    # directly into `output` (size N-n).
-    scratch_a_shape = list(input.shape)
-    scratch_a_shape[-1] = N - 1
-    scratch_a = torch.empty(scratch_a_shape, device=input.device, dtype=input.dtype)
-    if n >= 3:
-        scratch_b_shape = list(input.shape)
-        scratch_b_shape[-1] = N - 2
-        scratch_b = torch.empty(scratch_b_shape, device=input.device, dtype=input.dtype)
+    x2 = input.reshape(M, N)
+    dtype = input.dtype
+    # Keep every flat load/store index (including masked tail lanes) in int32.
+    use_custom = input.numel() <= INT32_MAX - MAX_BLOCK
 
-    _launch(input, scratch_a, N, N - 1, N)
-    src, src_stride = scratch_a, N - 1
-
-    for k in range(1, n):
-        if k == n - 1:
-            dst, dst_stride = output, N - n
-        elif k % 2 == 1:
-            dst, dst_stride = scratch_b, N - 2
+    if dtype in (torch.float16, torch.float32) and use_custom:
+        if n == 1:
+            out2 = torch.empty((M, N - 1), device=input.device, dtype=dtype)
+            _launch_first_order(x2, out2, N - 1)
+        elif n == 2:
+            out2 = torch.empty((M, N - 2), device=input.device, dtype=dtype)
+            _launch_second_order(x2, out2)
         else:
-            dst, dst_stride = scratch_a, N - 1
-        _launch(src, dst, src_stride, dst_stride, N - k)
-        src, src_stride = dst, dst_stride
+            out2 = x2
+            for _ in range(n):
+                out2 = _first_order_sub(out2)
+        return torch.moveaxis(out2.reshape(out_shape), -1, dim)
 
-    return torch.moveaxis(output, -1, dim)
+    if dtype == torch.bfloat16 and use_custom:
+        if n == 1:
+            out2 = torch.empty((M, N - 1), device=input.device, dtype=dtype)
+            _launch_first_order(x2, out2, N - 1)
+            return torch.moveaxis(out2.reshape(out_shape), -1, dim)
+        if n == 2:
+            if M * (N - 2) <= BF16_SECOND_ORDER_FUSED_MAX:
+                out2 = torch.empty((M, N - 2), device=input.device, dtype=dtype)
+                _launch_second_order(x2, out2, bf16=True)
+            else:
+                # Two first-order passes preserve the per-stage bf16 rounding
+                # of the native composite without large-tile bit rounding.
+                mid = torch.empty((M, N - 1), device=input.device, dtype=dtype)
+                _launch_first_order(x2, mid, N - 1)
+                out2 = torch.empty((M, N - 2), device=input.device, dtype=dtype)
+                _launch_first_order(mid, out2, N - 2)
+            return torch.moveaxis(out2.reshape(out_shape), -1, dim)
+
+    out2 = x2
+    for _ in range(n):
+        out2 = _first_order_sub(out2)
+    return torch.moveaxis(out2.reshape(out_shape), -1, dim)

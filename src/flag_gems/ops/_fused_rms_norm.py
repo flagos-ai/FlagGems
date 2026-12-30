@@ -21,9 +21,15 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -117,15 +123,49 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     Returns:
         tuple: (output, inv_rms) where inv_rms is 1/sqrt(mean(x^2) + eps)
     """
-    logger.debug("GEMS _FUSED_RMS_NORM FORWARD")
+    logger.debug("GEMS _FUSED_RMS_NORM_FORWARD")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    BLOCK_SIZE = triton.next_power_of_2(N)
-    x = x.contiguous()
+    x = resolve_norm_operand(x).contiguous()
+    weight = resolve_norm_operand(weight)
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+    if M == 0 or N == 0:
+        if N == 0:
+            fill_scalar_(inv_rms, float("nan"))
+        return y, inv_rms
+    # Ascend's single-row tile can exceed UB. Reuse its existing bounded
+    # row-loop kernels with the fused, rather than standalone, rounding mode.
+    if runtime.device.vendor_name == "ascend" and N > 4096:
+        from flag_gems.runtime.backend._ascend.ops.rms_norm import (
+            _fused_rms_norm_forward_bounded,
+        )
+
+        return _fused_rms_norm_forward_bounded(
+            y, inv_rms, x, None if weight is None else weight.contiguous(), M, N, eps
+        )
+    # MetaX cannot launch a single 65536-lane row on a normal 40999-wide
+    # input. Reuse the bounded RMS loop (the MetaX configs use 512/1024
+    # columns), preserving this fused operator's FP32 multiply before the
+    # final storage cast. Other backends retain their original fast path.
+    if runtime.device.vendor_name == "metax" and N > 4096:
+        from flag_gems.ops.rms_norm import rms_norm_loop_kernel
+
+        with torch_device_fn.device(x.device):
+            rms_norm_loop_kernel[M,](
+                y,
+                inv_rms,
+                x,
+                x if weight is None else weight.contiguous(),
+                N,
+                eps,
+                HAS_WEIGHT=weight is not None,
+                ROUND_BEFORE_WEIGHT=False,
+            )
+        return y, inv_rms
+    BLOCK_SIZE = triton.next_power_of_2(N)
 
     with torch_device_fn.device(x.device):
         if weight is not None:
@@ -274,44 +314,113 @@ def _fused_rms_norm_grad_dw_kernel(
     )
 
 
-def _fused_rms_norm_backward(dy, x, inv_rms, normalized_shape, weight=None, eps=1e-5):
+def _fused_rms_norm_backward(
+    grad_out, input, normalized_shape, rstd, weight=None, output_mask=(True, True)
+):
     """
     Fused RMS normalization backward pass.
 
+    Matches the ``aten::_fused_rms_norm_backward`` schema
+    ``(Tensor grad_out, Tensor input, int[] normalized_shape, Tensor rstd,
+    Tensor? weight, bool[2] output_mask) -> (Tensor, Tensor)``.
+
     Args:
-        dy: Gradient of the output
-        x: Input tensor from forward pass
-        inv_rms: Inverse RMS from forward pass
-        normalized_shape: Shape of the normalization dimensions
-        weight: Optional weight tensor
-        eps: Epsilon for numerical stability
+        grad_out: Gradient of the output.
+        input: Input tensor from the forward pass.
+        normalized_shape: Shape of the normalization dimensions.
+        rstd: Reciprocal RMS (inverse RMS) from the forward pass.
+        weight: Optional weight tensor.
+        output_mask: Two booleans selecting which of ``(dx, dw)`` to compute.
 
     Returns:
-        tuple: (dx, dw) gradients for input and weight (dw is None if weight is None)
+        tuple: (dx, dw) gradients for input and weight. Each entry is ``None``
+        when not requested by ``output_mask`` (``dw`` is also ``None`` when
+        ``weight`` is ``None``).
     """
-    logger.debug("GEMS _FUSED_RMS_NORM BACKWARD")
-    dim = x.ndim - len(normalized_shape)
-    M = math.prod(x.shape[:dim])
+    logger.debug("GEMS _FUSED_RMS_NORM_BACKWARD")
+
+    if len(output_mask) != 2:
+        raise ValueError("output_mask must contain two booleans")
+    if output_mask[1] and weight is None:
+        raise RuntimeError("weight gradient requested without a weight tensor")
+
+    # The backward kernels derive the input gradient from ``rstd`` directly, so
+    # the epsilon is only a placeholder kept for kernel-signature compatibility.
+    eps = 1e-5
+    dim = input.ndim - len(normalized_shape)
+    M = math.prod(input.shape[:dim])
     N = math.prod(normalized_shape)
 
+    if M == 0 or N == 0:
+        dx = (
+            torch.empty_like(input, memory_format=torch.contiguous_format)
+            if output_mask[0]
+            else None
+        )
+        dw = (
+            fill_scalar_(
+                torch.empty_like(weight, memory_format=torch.contiguous_format), 0
+            )
+            if output_mask[1]
+            else None
+        )
+        return dx, dw
     BLOCK_SIZE = triton.next_power_of_2(N)
-    x = x.contiguous()
-    dy = dy.contiguous()
-    dx = torch.empty_like(x)
+    x = resolve_norm_operand(input).contiguous()
+    dy = resolve_norm_operand(grad_out).contiguous()
+    weight = resolve_norm_operand(weight)
+    rstd = dense_norm_operand(rstd)
 
-    with torch_device_fn.device(x.device):
-        if weight is not None:
-            weight = weight.contiguous()
-            _fused_rms_norm_grad_dx_kernel[M,](
-                x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
-            )
-        else:
-            _fused_rms_norm_grad_dx_kernel_no_weight[M,](
-                x, dy, inv_rms, dx, N, 1, N, 1, N, eps, BLOCK_SIZE
-            )
+    dx = None
+    if output_mask[0]:
+        dx = torch.empty_like(x)
+        with torch_device_fn.device(x.device):
+            if runtime.device.vendor_name == "ascend" and N > 4096:
+                from flag_gems.runtime.backend._ascend.ops.rms_norm import (
+                    _fused_rms_norm_dx_bounded,
+                )
+
+                _fused_rms_norm_dx_bounded(
+                    dx,
+                    dy,
+                    rstd,
+                    x,
+                    None if weight is None else weight.contiguous(),
+                    M,
+                    N,
+                    eps,
+                )
+            elif runtime.device.vendor_name == "metax" and N > 4096:
+                from flag_gems.ops.rms_norm import rms_norm_grad_dx_loop_kernel
+
+                rms_norm_grad_dx_loop_kernel[M,](
+                    x,
+                    dy,
+                    rstd,
+                    dx,
+                    x if weight is None else weight.contiguous(),
+                    N,
+                    1,
+                    N,
+                    1,
+                    N,
+                    eps,
+                    1024,
+                    HAS_WEIGHT=weight is not None,
+                )
+            elif weight is not None:
+                weight = weight.contiguous()
+                _fused_rms_norm_grad_dx_kernel[M,](
+                    x, dy, rstd, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+                )
+            else:
+                _fused_rms_norm_grad_dx_kernel_no_weight[M,](
+                    x, dy, rstd, dx, N, 1, N, 1, N, eps, BLOCK_SIZE
+                )
 
     dw = None
-    if weight is not None:
+    if output_mask[1] and weight is not None:
+        weight = weight.contiguous()
         # ROW/COL block sizes chosen to balance occupancy and the partial-sum
         # buffer size for the weight-gradient reduction over rows.
         ROW_BLOCK_SIZE = 16
@@ -327,7 +436,7 @@ def _fused_rms_norm_backward(dy, x, inv_rms, normalized_shape, weight=None, eps=
             _fused_rms_norm_grad_dw_kernel[row_block_num, col_block_num](
                 x,
                 dy,
-                inv_rms,
+                rstd,
                 partial_buffer,
                 N,
                 1,
@@ -341,7 +450,7 @@ def _fused_rms_norm_backward(dy, x, inv_rms, normalized_shape, weight=None, eps=
             dw = (
                 torch.sum(partial_buffer, dim=0, dtype=torch.float32)
                 .to(x.dtype)
-                .reshape(-1)
+                .reshape(normalized_shape)
             )
 
     return dx, dw
@@ -360,9 +469,10 @@ class _FusedRmsNorm(torch.autograd.Function):
     def backward(ctx, dy, d_inv_rms):
         x, inv_rms, weight = ctx.saved_tensors
         normalized_shape = ctx.normalized_shape
-        eps = ctx.eps
 
-        dx, dw = _fused_rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps)
+        dx, dw = _fused_rms_norm_backward(
+            dy, x, normalized_shape, inv_rms, weight, (True, weight is not None)
+        )
         return dx, None, dw, None
 
 

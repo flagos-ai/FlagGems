@@ -20,7 +20,6 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +45,7 @@ def fused_add_rms_norm_kernel(
     else:
         cdtype = input_ptr.dtype.element_ty
 
-    pid = ext.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     input_ptr += pid * in_stride_r
     residual_ptr += pid * r_stride_r
 
@@ -56,6 +55,9 @@ def fused_add_rms_norm_kernel(
     r = tl.load(residual_ptr + cols * r_stride_c, mask, other=0.0).to(cdtype)
 
     x += r
+    # A block with more threads than columns holds this row in several copies, and every
+    # copy stores the residual. No copy may store before all copies have read it.
+    tl.debug_barrier()
     # write back to residual
     tl.store(residual_ptr + cols * r_stride_c, x, mask=mask)
 
@@ -85,7 +87,7 @@ def fused_add_rms_norm_loop_kernel(
     else:
         cdtype = input_ptr.dtype.element_ty
 
-    pid = ext.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     row_start = pid * N
 
     # Pass 1: add residual and compute variance

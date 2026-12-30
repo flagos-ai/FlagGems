@@ -24,7 +24,10 @@ from . import accuracy_utils as utils
 device = flag_gems.device
 vendor_name = flag_gems.vendor_name
 
-CUDA_DEVICES = [f"cuda:{i}" for i in range(1 if torch.cuda.device_count() == 1 else 2)]
+CUDA_DEVICES = [
+    f"{flag_gems.device}:{i}"
+    for i in range(1 if flag_gems.runtime.torch_device_fn.device_count() == 1 else 2)
+]
 
 
 def _create_mla_cache(
@@ -52,7 +55,6 @@ def convert_fp8(
         dst.copy_(src)
 
 
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2800: RuntimeError")
 @pytest.mark.concat_and_cache_mla
 @pytest.mark.parametrize("kv_lora_rank", [512])
 @pytest.mark.parametrize("qk_rope_head_dim", [64])
@@ -63,7 +65,11 @@ def convert_fp8(
 @pytest.mark.parametrize("seed", [0])
 @pytest.mark.parametrize(
     "device",
-    [flag_gems.device] if vendor_name in ["mthreads", "sunrise"] else CUDA_DEVICES,
+    (
+        [flag_gems.device]
+        if vendor_name in ["mthreads", "sunrise", "enflame"]
+        else CUDA_DEVICES
+    ),
 )
 @pytest.mark.parametrize("kv_cache_dtype", ["auto"])
 @torch.inference_mode()
@@ -112,10 +118,9 @@ def test_concat_and_cache_mla(
             convert_fp8(ref_kv_cache, ref_temp, scale.item(), kv_dtype=kv_cache_dtype)
         else:
             ref_kv_cache = utils.to_reference(ref_temp)
-        with flag_gems.use_gems():
-            flag_gems.concat_and_cache_mla(
-                kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale
-            )
+        flag_gems.concat_and_cache_mla(
+            kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale
+        )
 
         if kv_cache_dtype == "fp8":
             result_temp = torch.empty_like(kv_cache, dtype=torch.uint8)

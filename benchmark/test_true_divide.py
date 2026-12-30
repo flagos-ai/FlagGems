@@ -23,6 +23,7 @@ def _true_divide_scalar_input_fn(shape, dtype, device):
     yield inp, 0.5
 
 
+@pytest.mark.div
 @pytest.mark.div_tensor
 def test_true_divide():
     bench = base.BinaryPointwiseBenchmark(
@@ -33,6 +34,7 @@ def test_true_divide():
     bench.run()
 
 
+@pytest.mark.div
 @pytest.mark.div_scalar
 def test_true_divide_scalar():
     bench = base.GenericBenchmark(
@@ -44,12 +46,34 @@ def test_true_divide_scalar():
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_scalar_
 def test_true_divide_inplace_scalar():
     bench = base.GenericBenchmark(
         input_fn=_true_divide_scalar_input_fn,
         op_name="div_scalar_",
         torch_op=lambda a, b: a.true_divide_(b),
+        dtypes=consts.FLOAT_DTYPES,
+        is_inplace=True,
+    )
+    bench.run()
+
+
+@pytest.mark.true_divide
+def test_true_divide_tensor_dispatch():
+    bench = base.BinaryPointwiseBenchmark(
+        op_name="true_divide",
+        torch_op=torch.ops.aten.true_divide.Tensor,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.true_divide_
+def test_true_divide_tensor_inplace_dispatch():
+    bench = base.BinaryPointwiseBenchmark(
+        op_name="true_divide_",
+        torch_op=torch.ops.aten.true_divide_.Tensor,
         dtypes=consts.FLOAT_DTYPES,
         is_inplace=True,
     )

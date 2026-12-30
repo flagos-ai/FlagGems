@@ -13,12 +13,13 @@
 # limitations under the License.
 
 import logging
-import math
+import os
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -77,24 +78,33 @@ def int_to_uint(x, descending: tl.constexpr = False):
 @triton.jit
 def floating_to_uint(x, descending: tl.constexpr = False):
     num_bits: tl.constexpr = x.dtype.primitive_bitwidth
-    sdtype = get_int_t(num_bits, True)
     udtype = get_int_t(num_bits, False)
-    sx = x.to(sdtype, bitcast=True)
     ux = x.to(udtype, bitcast=True)
+
+    # torch's sort treats -0.0 and +0.0 as equal, so both must map to the same
+    # radix key. Canonicalise the negative-zero bit pattern with a bitwise
+    # comparison: a float comparison cannot be used because the backend
+    # miscompiles `-0.0 == 0`.
+    neg_zero = tl.full((), value=one_zeros(num_bits), dtype=udtype)
+    ux = tl.where(ux == neg_zero, tl.full((), value=0, dtype=udtype), ux)
 
     sign_bit_mask_v: tl.constexpr = one_zeros(num_bits)
     sign_bit_mask = tl.full((), value=sign_bit_mask_v, dtype=udtype)
-    # mind the dtype, right_shift for signed is arithmetic right shift
-    # Fix for triton 3.1 or else `sx >> rshift_bits` is promoted to int32
-    rshift_bits = tl.full((), value=num_bits - 1, dtype=sdtype)
-    mask = sign_bit_mask | (sx >> rshift_bits).to(udtype, bitcast=True)
-    tl.static_assert(mask.dtype == udtype, "type mismatch")
-    # 1000000000...0 for positive
-    # 1111111111...1 for negative
+    rshift_bits = tl.full((), value=num_bits - 1, dtype=udtype)
+    all_ones = ~tl.full((), value=0, dtype=udtype)
+    mask = tl.where((ux >> rshift_bits) != 0, all_ones, sign_bit_mask)
     if descending:
         out = ux ^ (~mask)
     else:
         out = ux ^ mask
+    # All NaNs compare equal in torch's sort and are placed after every number
+    # ascending (before every number descending), so they need one extreme key
+    # regardless of their sign bit.
+    is_nan = x != x
+    if descending:
+        out = tl.where(is_nan, tl.full((), value=0, dtype=udtype), out)
+    else:
+        out = tl.where(is_nan, all_ones, out)
     return out.to(udtype, bitcast=True)
 
 
@@ -112,189 +122,64 @@ def convert_to_uint_preverse_order(x: tl.tensor, descending: tl.constexpr = Fals
 
 
 @triton.jit
-def compute_global_hist_kernel(
-    arr_ptr,
-    out_ptr,
-    num_passes,
-    m,
-    n,
-    tiles_n_per_cta,
-    TILE_N: tl.constexpr,
-    TILE_R: tl.constexpr,
-    num_bits_per_pass: tl.constexpr,
-    descending: tl.constexpr,
-):
-    # arr_ptr: (m, n)
-    # out_ptr: (m, n_passes, r), where r = 2 ** k_bits is the number of bins
-    pid = tl.program_id(0)
-    pid_n = pid // m
-    pid_m = pid % m
-
-    r: tl.constexpr = 2**num_bits_per_pass
-    bfe_mask: tl.constexpr = (1 << num_bits_per_pass) - 1  # a.k.a. 2 ** k_bits - 1
-    CTA_TILE_N: tl.constexpr = TILE_N * tiles_n_per_cta
-    cta_n_start = CTA_TILE_N * pid_n
-    cta_n_end = tl.minimum(cta_n_start + CTA_TILE_N, n)
-
-    for p in range(0, num_passes):  # parallel
-        bit_offset = p * num_bits_per_pass
-        for r_start in range(0, r, TILE_R):  # parallel
-            bin_indices = r_start + tl.arange(0, TILE_R)
-            acc = tl.zeros((TILE_R, TILE_N), dtype=tl.int64)
-            for n_start in range(cta_n_start, cta_n_end, TILE_N):  # sequantial
-                n_offsets = n_start + tl.arange(0, TILE_N)  # (TILE_N, )
-                mask = n_offsets < cta_n_end
-                arr = tl.load(arr_ptr + pid_m * n + n_offsets, mask=mask)
-                arr = convert_to_uint_preverse_order(arr, descending)
-                key = (arr >> bit_offset) & bfe_mask  # (TILE_N, )
-                matches = tl.where(
-                    mask, (bin_indices[:, None] == key), False
-                )  # (TILE_R, TILE_N)
-                acc += matches
-            local_sum = tl.sum(acc, axis=1)
-            tl.atomic_add(
-                out_ptr + pid_m * num_passes * r + p * r + bin_indices,
-                local_sum,
-                sem="relaxed",
-            )
-
-
-@triton.jit
-def sweep(
-    arr_ptr,
-    associate_arr_ptr,  # inputs: (key & value)
-    out_ptr,
-    associate_out_ptr,  # outputs: (key & value)
-    excumsum_bins_ptr,
-    status_ptr,  # aux input and status
-    n_passes,
-    pass_id,
-    bit_offset,
-    m,
-    N,
-    OUT_N,
-    TILE_N: tl.constexpr,
-    TILE_R: tl.constexpr,
-    k_bits: tl.constexpr,
-    descending: tl.constexpr,
-):
-    # r: num_bins = 2 ** k_bits
-    # OUT_N: grid_n = cdiv(N, )
-
-    # arr_ptr: (m, N)
-    # out_ptr: (m, N)
-    # excumsum_bins_ptr: (m, n_passes, r)
-    # flag_ptr: (m, r, OUT_N)
-
-    # grid: (m, grid_r, grid_n)
-
-    # load data
-    pid = tl.program_id(0)
-    pid_m = pid % m
-    pid_n = pid // m
-    pid_r = tl.program_id(1)
-
-    # bit masks
-    aggregate_mask: tl.constexpr = 1 << 30
-    inclusive_prefix_mask: tl.constexpr = 1 << 31
-    v_mask: tl.constexpr = (1 << 30) - 1
-    bfe_mask: tl.constexpr = (1 << k_bits) - 1  # a.k.a. 2 ** k_bits - 1
-
-    # initialize flag to zero-local sum is not ready
-    r: tl.constexpr = 2**k_bits
-    cta_r_start = pid_r * TILE_R
-    cta_r_end = tl.minimum(cta_r_start + TILE_R, r)
-
-    # cumsum for a bin_index
-    n_offsets = pid_n * TILE_N + tl.arange(0, TILE_N)  # (TILE_N, )
-    mask = n_offsets < N
-    arr = tl.load(arr_ptr + pid_m * N + n_offsets, mask=mask)
-    arr_u = convert_to_uint_preverse_order(arr, descending)
-    key = (arr_u >> bit_offset) & bfe_mask  # (TILE_N, )
-
-    # since triton can only use scalar as condition, loop by bin_index
-    # status must be pre zero-initialized, or else we have to initialize it
-    for bin_index in range(cta_r_start, cta_r_end):
-        matches = tl.where(mask, key == bin_index, False)  # (TILE_N, ) bool
-        # cta level cumsum per bin
-        # CAUTION: tl.sum in triton 3.2 does not promote type
-        local_sum = tl.sum(matches.to(tl.uint32), axis=0)
-        pack0 = aggregate_mask | local_sum
-        status_offset = pid_m * (r * OUT_N) + bin_index * OUT_N + pid_n
-        tl.store(status_ptr + status_offset, pack0, cache_modifier=".cg")
-
-        # decoupled lookback
-        exclusive_prefix = tl.zeros((), dtype=tl.uint32)
-        i_lookback = pid_n - 1
-        while i_lookback >= 0:
-            flag_offset_i = pid_m * (r * OUT_N) + bin_index * OUT_N + i_lookback
-            pack1 = tl.load(status_ptr + flag_offset_i, volatile=True)  # uin32
-            while pack1 == 0:
-                pack1 = tl.load(status_ptr + flag_offset_i, volatile=True)
-            exclusive_prefix += pack1 & v_mask
-            if (pack1 & aggregate_mask) == aggregate_mask:
-                i_lookback -= 1
-            else:
-                i_lookback = -1
-        pack2 = inclusive_prefix_mask | (exclusive_prefix + local_sum)
-        tl.store(status_ptr + status_offset, pack2, cache_modifier=".cg")
-
-        local_ex_cumsum = (
-            tl.cumsum(matches.to(tl.uint32), axis=0) - matches
-        )  # (TILE_N, )
-        ex_cumsum_in_bin = (
-            exclusive_prefix + local_ex_cumsum
-        )  # global ex_cumsum_in_bin (TILE_N, )
-
-        # ex_cumsum_bins (m, n_passes, r)
-        ex_cumsum_bins = tl.load(
-            excumsum_bins_ptr + pid_m * (n_passes * r) + pass_id * r + bin_index
-        )  # scalar
-        pos = ex_cumsum_bins + ex_cumsum_in_bin  # (TILE_N, )
-
-        # scatter
-        tl.store(out_ptr + pid_m * N + pos, arr, mask=matches)
-        if associate_arr_ptr is not None:
-            associate_arr = tl.load(
-                associate_arr_ptr + pid_m * N + n_offsets, mask=mask
-            )
-            tl.store(associate_out_ptr + pid_m * N + pos, associate_arr, mask=matches)
-
-
-@triton.jit
 def count_kernel(
     x_ptr,
-    counts_ptr,  # Output: [M, grid_n, num_bins]
+    counts_ptr,  # Output: [M, R_PAD] int32, bin-major: bin * GRID_N + block
     M,
     N,
     bit_offset,
     num_bins: tl.constexpr,
     BLOCK_N: tl.constexpr,
     descending: tl.constexpr,
+    GRID_N: tl.constexpr,
+    R_PAD: tl.constexpr,
 ):
+
     pid = tl.program_id(0)
 
-    num_blocks_per_row = tl.cdiv(N, BLOCK_N)
-    row_idx = pid // num_blocks_per_row
-    block_idx = pid % num_blocks_per_row
+    row_idx = pid // GRID_N
+    block_idx = pid % GRID_N
 
     row_start = row_idx * N
     n_offset = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = n_offset < N
 
-    val = tl.load(x_ptr + row_start + n_offset, mask=mask, other=0)
+    # Masked loads on XPU can still issue the tail address.  Clamp inactive
+    # lanes to the last real element and use the mask only for the histogram
+    # predicate.
+    n_offset_safe = tl.minimum(n_offset, N - 1)
+    val = tl.load(x_ptr + row_start + n_offset_safe)
     val_u = convert_to_uint_preverse_order(val, descending)
 
     bfe_mask = num_bins - 1
     key = (val_u >> bit_offset) & bfe_mask
 
+    counts_row = counts_ptr + row_idx * R_PAD + block_idx
     for i in range(num_bins):
         bin_mask = (key == i) & mask
         count = tl.sum(bin_mask.to(tl.int32))
-        out_offset = (
-            (row_idx * num_blocks_per_row * num_bins) + (block_idx * num_bins) + i
-        )
-        tl.store(counts_ptr + out_offset, count)
+        tl.store(counts_row + i * GRID_N, count)
+
+
+@libentry()
+@triton.jit
+def bin_prefix_kernel(
+    counts_ptr,  # [M, R_PAD] int32 (bin-major histogram)
+    offsets_ptr,  # [M, R_PAD] int32 (exclusive prefix sums)
+    R: tl.constexpr,  # num_bins * GRID_N valid entries per row
+    R_PAD: tl.constexpr,  # padded row pitch, multiple of TILE
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    base = row * R_PAD
+    carry = tl.zeros([TILE], tl.int32)
+    for start in range(0, R_PAD, TILE):
+        offs = start + tl.arange(0, TILE)
+        v = tl.load(counts_ptr + base + offs)
+        v = tl.where(offs < R, v, 0)
+        inclusive = tl.cumsum(v, axis=0)
+        tl.store(offsets_ptr + base + offs, inclusive - v + carry)
+        carry += tl.sum(v, axis=0)
 
 
 @triton.jit
@@ -310,53 +195,90 @@ def scatter_kernel(
     num_bins: tl.constexpr,
     BLOCK_N: tl.constexpr,
     descending: tl.constexpr,
+    GRID_N: tl.constexpr,
+    R_PAD: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    num_blocks_per_row = tl.cdiv(N, BLOCK_N)
-    row_idx = pid // num_blocks_per_row
-    block_idx = pid % num_blocks_per_row
+    row_idx = pid // GRID_N
+    block_idx = pid % GRID_N
 
     row_start = row_idx * N
     n_offset = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = n_offset < N
 
-    val = tl.load(x_ptr + row_start + n_offset, mask=mask, other=0)
+    n_offset_safe = tl.minimum(n_offset, N - 1)
+    val = tl.load(x_ptr + row_start + n_offset_safe)
     val_u = convert_to_uint_preverse_order(val, descending)
 
-    idx = tl.load(idx_in_ptr + row_start + n_offset, mask=mask, other=0)
+    idx = tl.load(idx_in_ptr + row_start + n_offset_safe)
 
     bfe_mask = num_bins - 1
     key = (val_u >> bit_offset) & bfe_mask
 
+    lane = tl.arange(0, BLOCK_N)
+    dest_idx = (lane - BLOCK_N).to(tl.int64)
+
+    offsets_row = global_offsets_ptr + row_idx * R_PAD + block_idx
     for i in range(num_bins):
         bin_mask = (key == i) & mask
-        local_rank = tl.cumsum(bin_mask.to(tl.int32), axis=0) - 1
+        local_rank = tl.cumsum(tl.where(bin_mask, 1, 0), axis=0) - 1
 
-        offset_idx = (
-            (row_idx * num_blocks_per_row * num_bins) + (block_idx * num_bins) + i
+        global_start = tl.load(offsets_row + i * GRID_N)
+
+        dest_idx = tl.where(
+            bin_mask,
+            (row_start + global_start + local_rank).to(tl.int64),
+            dest_idx,
         )
-        global_start = tl.load(global_offsets_ptr + offset_idx)
 
-        dest_idx = row_start + global_start + local_rank
+    tl.store(x_out_ptr + dest_idx, val)
+    tl.store(idx_out_ptr + dest_idx, idx)
 
-        tl.store(x_out_ptr + dest_idx, val, mask=bin_mask)
-        tl.store(idx_out_ptr + dest_idx, idx, mask=bin_mask)
+
+@libentry()
+@triton.jit
+def init_sort_buffers_kernel(
+    source, values, indices, total, N, BLOCK_SIZE: tl.constexpr
+):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < total
+    tl.store(values + offsets, tl.load(source + offsets, mask=mask), mask=mask)
+    tl.store(indices + offsets, offsets % N, mask=mask)
 
 
 def radix_sort_low_mem(arr, k_bits=4, descending=False):
-    if arr.ndim == 1:
-        arr = arr.unsqueeze(0)
-    M, N = arr.shape
-    arr_in = arr
-    arr_out = torch.empty_like(arr_in)
+    original_shape = arr.shape
+    N = arr.shape[-1]
+    arr = arr.reshape(-1, N)
+    M = arr.shape[0]
 
-    indices = (
-        torch.arange(N, device=arr.device, dtype=torch.int64)
-        .broadcast_to(arr.shape)
-        .clone()
-    )
-    idx_in = indices
-    idx_out = torch.empty_like(idx_in)
+    _env_block_n = os.environ.get("GEMS_XPU_RADIX_BLOCK_N")
+    if _env_block_n:
+        BLOCK_N = int(_env_block_n)
+    else:
+        BLOCK_N = min(4096, max(64, triton.next_power_of_2(N)))
+    grid_n = triton.cdiv(N, BLOCK_N)
+    grid = (M * grid_n,)
+
+    _HEAD_PAD = BLOCK_N
+    _TAIL_PAD = 256
+    _keepalive = []
+
+    def _padded(dtype):
+        buf = torch.empty(_HEAD_PAD + M * N + _TAIL_PAD, device=arr.device, dtype=dtype)
+        _keepalive.append(buf)
+        return buf[_HEAD_PAD : _HEAD_PAD + M * N].view(M, N)
+
+    arr_in = _padded(arr.dtype)
+    arr_out = _padded(arr.dtype)
+    idx_in = _padded(torch.int64)
+    idx_out = _padded(torch.int64)
+
+    index_block = 256
+    with torch_device_fn.device(arr.device):
+        init_sort_buffers_kernel[(triton.cdiv(M * N, index_block),)](
+            arr, arr_in, idx_in, M * N, N, BLOCK_SIZE=index_block
+        )
 
     dtype = arr.dtype
     num_bits = 1
@@ -369,14 +291,13 @@ def radix_sort_low_mem(arr, k_bits=4, descending=False):
     num_passes = (num_bits + k_bits - 1) // k_bits
     num_bins = 2**k_bits
 
-    BLOCK_N = 512
-    grid_n = triton.cdiv(N, BLOCK_N)
-    grid = (M * grid_n,)
+    r = num_bins * grid_n
+    tile_r = max(64, min(4096, triton.next_power_of_2(r)))
+    r_pad = triton.cdiv(r, tile_r) * tile_r
 
     with torch_device_fn.device(arr.device):
-        counts = torch.empty(
-            (M, grid_n, num_bins), device=arr.device, dtype=torch.int32
-        )
+        counts = torch.empty(M * r_pad, device=arr.device, dtype=torch.int32)
+        global_offsets = torch.empty(M * r_pad, device=arr.device, dtype=torch.int32)
 
         for p in range(num_passes):
             bit_offset = p * k_bits
@@ -389,19 +310,16 @@ def radix_sort_low_mem(arr, k_bits=4, descending=False):
                 num_bins,
                 BLOCK_N,
                 descending,
-                is_use_mask_zero=True,
+                GRID_N=grid_n,
+                R_PAD=r_pad,
             )
 
-            total_counts_per_bin = counts.sum(dim=1)
-            bin_global_starts = (
-                torch.cumsum(total_counts_per_bin, dim=1) - total_counts_per_bin
-            )
-            block_prefix_sum = torch.cumsum(counts, dim=1) - counts
-            global_offsets = (
-                bin_global_starts.unsqueeze(1)
-                .broadcast_to(block_prefix_sum.shape)
-                .clone()
-                + block_prefix_sum
+            bin_prefix_kernel[(M,)](
+                counts,
+                global_offsets,
+                R=r,
+                R_PAD=r_pad,
+                TILE=tile_r,
             )
 
             scatter_kernel[grid](
@@ -416,98 +334,572 @@ def radix_sort_low_mem(arr, k_bits=4, descending=False):
                 num_bins,
                 BLOCK_N,
                 descending,
-                is_use_mask_zero=True,
+                GRID_N=grid_n,
+                R_PAD=r_pad,
             )
 
             arr_in, arr_out = arr_out, arr_in
             idx_in, idx_out = idx_out, idx_in
 
-    return arr_in, idx_in
+    return arr_in.reshape(original_shape), idx_in.reshape(original_shape)
 
 
-def radix_sort(arr, k_bits=8, descending=False):
-    n = arr.shape[-1]
-    m = arr.numel() // n
-    assert n < (1 << 30), "we have not implemented 2**30 per launch"
-    dtype = arr.dtype
-    num_bits = 1 if dtype == torch.bool else (arr.element_size() * 8)
+def _check_dim(dim, ndim):
+    """Reject out-of-range dims exactly like torch (also for 0-d inputs)."""
+    if dim < -max(ndim, 1) or dim >= max(ndim, 1):
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-max(ndim, 1)}, {max(ndim, 1) - 1}], but got {dim})"
+        )
 
-    TILE_N = 1024
-    tiles_n_per_cta = 8
-    CTA_TILE_N = tiles_n_per_cta * TILE_N
 
+# ---------------------------------------------------------------------------
+# Packed radix path: one data-dependent (gather) store per element per pass.
+#
+# NOTE(kunlunxin): the value+index chain above issues TWO data-dependent stores
+# per element per pass (value + int64 index), and a data-dependent (gather)
+# store is the most expensive operation on this backend: each one serialises a
+# DMA behind llvm_xpu.mfence.  Packing (transformed key, column) into a single
+# 64-bit word cuts the scatter to ONE gather store per element per pass, and
+# the low 32 bits holding the column make (key, column) the stable order, so
+# no separate stable-index bookkeeping is needed.
+#
+# Layout: packed = (uint64(key_u32) << 32) | uint64(column).  The radix digits
+# are read from the high half only (`32 + key_base + p * k_bits`), so the
+# column bits never take part in the ordering but are carried along for free.
+# Key width per dtype (key_base, key_bits):
+#   fp16 / int16 : (0, 16)  - transform yields a 16-bit key
+#   bf16         : (16, 16) - widened to fp32 in-kernel, low 16 mantissa bits
+#                             are always zero, so only bits 16..31 carry data
+#   fp32 / int32 : (0, 32)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _u32_to_f32(u32, descending: tl.constexpr):
+    sign = u32 >> 31
+    if descending:
+        bits = tl.where((sign == 1), u32, u32 ^ tl.full((), 0x7FFFFFFF, tl.uint32))
+    else:
+        bits = tl.where((sign == 1), u32 ^ tl.full((), 0x80000000, tl.uint32), ~u32)
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _u16_to_f16(u16, descending: tl.constexpr):
+    sign = u16 >> 15
+    if descending:
+        bits = tl.where((sign == 1), u16, u16 ^ tl.full((), 0x7FFF, tl.uint16))
+    else:
+        bits = tl.where((sign == 1), u16 ^ tl.full((), 0x8000, tl.uint16), ~u16)
+    return bits.to(tl.float16, bitcast=True)
+
+
+_SRC_CODE = {
+    torch.float32: 0,
+    torch.bfloat16: 1,
+    torch.float16: 2,
+    torch.int32: 3,
+    torch.int16: 4,
+    torch.bool: 5,
+}
+
+_KEY_LAYOUT = {
+    torch.float32: (0, 32),
+    torch.bfloat16: (16, 16),
+    torch.float16: (0, 16),
+    torch.int32: (0, 32),
+    torch.int16: (0, 16),
+}
+
+
+@triton.jit
+def uint_to_value(u: tl.tensor, src_code: tl.constexpr, descending: tl.constexpr):
+    if src_code == 0:
+        return _u32_to_f32(u, descending)
+    elif src_code == 1:
+        return _u32_to_f32(u, descending).to(tl.bfloat16)
+    elif src_code == 2:
+        return _u16_to_f16((u & 0xFFFF).to(tl.uint16), descending)
+    elif src_code == 3:
+        if descending:
+            bits = u ^ tl.full((), 0x7FFFFFFF, tl.uint32)
+        else:
+            bits = u ^ tl.full((), 0x80000000, tl.uint32)
+        return bits.to(tl.int32, bitcast=True)
+    elif src_code == 4:
+        u16 = (u & 0xFFFF).to(tl.uint16)
+        if descending:
+            bits = u16 ^ tl.full((), 0x7FFF, tl.uint16)
+        else:
+            bits = u16 ^ tl.full((), 0x8000, tl.uint16)
+        return bits.to(tl.int16, bitcast=True)
+    else:
+        return (u & 1).to(tl.int1)
+
+
+@triton.jit
+def _pack_key_value(raw16_ptr, val, val_u, idx, col, src_code: tl.constexpr):
+    col_u = col.to(tl.uint64)
+    if src_code == 1:
+        # bf16: radix reads bits 48..63.  Keep the original bf16 bits in
+        # bits 32..47 (unused by the radix digits) so unpack can restore
+        # -0.0 signs and NaN payloads without reloading the source.  The raw
+        # bits are loaded through an int16 view because Triton's bf16 type
+        # cannot be bitcast to a 16-bit integer directly.
+        orig = tl.load(raw16_ptr + idx).to(tl.uint64) & 0xFFFF
+        key16 = (val_u >> 16).to(tl.uint64)
+        return (key16 << 48) | (orig << 32) | col_u
+    elif src_code == 2:
+        # fp16: radix reads bits 32..47.  Store the original bits in 48..63,
+        # which the radix passes never inspect.
+        orig = val.to(tl.uint16, bitcast=True).to(tl.uint64)
+        key16 = val_u.to(tl.uint64) & 0xFFFF
+        return (orig << 48) | (key16 << 32) | col_u
+    else:
+        return (val_u.to(tl.uint32).to(tl.uint64) << 32) | col_u
+
+
+@triton.jit
+def build_packed_kernel(
+    arr_ptr,
+    raw16_ptr,
+    packed_ptr,
+    M,
+    N,
+    TRASH,
+    BLOCK_N: tl.constexpr,
+    descending: tl.constexpr,
+    GRID_N: tl.constexpr,
+    EVEN: tl.constexpr,
+    src_code: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_idx = pid // GRID_N
+    block_idx = pid % GRID_N
+    row_start = row_idx * N
+    n_offset = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+    if EVEN:
+        # NOTE(kunlunxin): `tl.minimum(n_offset, N - 1)` (needed only for a
+        # partial tail block) makes the offset analysis give up on the affine
+        # range and issues one DMA per lane: measured 2.06 ns/element for this
+        # kernel vs 0.05 ns/element with the plain affine index (40x).  So the
+        # whole radix chain is specialised on `N % BLOCK_N == 0`.
+        elem = row_start + n_offset
+        val = tl.load(arr_ptr + elem)
+        val_u = convert_to_uint_preverse_order(val, descending)
+        packed = _pack_key_value(raw16_ptr, val, val_u, elem, n_offset, src_code)
+        tl.store(packed_ptr + elem, packed)
+    else:
+        n_safe = tl.minimum(n_offset, N - 1)
+        elem = row_start + n_safe
+        val = tl.load(arr_ptr + elem)
+        val_u = convert_to_uint_preverse_order(val, descending)
+        packed = _pack_key_value(raw16_ptr, val, val_u, elem, n_safe, src_code)
+        # NOTE(kunlunxin): store with the *clamped* index and no mask.  A masked
+        # (or `tl.where`-redirected) store over a piecewise-affine index vector is
+        # coalesced into one block DMA here, which drops the redirect and lets the
+        # tail lanes of row r stomp slot 0 of row r + 1.  Clamping is idempotent:
+        # every tail lane writes the value of element N - 1, exactly like the
+        # active lane that owns that slot.
+        elem_safe = row_start + n_safe
+        tl.store(packed_ptr + elem_safe, packed)
+
+
+@triton.jit
+def count_packed_kernel(
+    p_ptr,
+    counts_ptr,
+    M,
+    N,
+    bit_offset,
+    num_bins: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    GRID_N: tl.constexpr,
+    R_PAD: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_idx = pid // GRID_N
+    block_idx = pid % GRID_N
+    row_start = row_idx * N
+    n_offset = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = n_offset < N
+    if EVEN:
+        packed = tl.load(p_ptr + row_start + n_offset)
+    else:
+        packed = tl.load(p_ptr + row_start + tl.minimum(n_offset, N - 1))
+    packed_u = packed.to(tl.uint64, bitcast=True)
+    key = ((packed_u >> bit_offset) & (num_bins - 1)).to(tl.int32)
+    if not EVEN:
+        key = tl.where(mask, key, 0)
+    counts_row = counts_ptr + row_idx * R_PAD + block_idx
+    for i in range(num_bins):
+        if EVEN:
+            count = tl.sum((key == i).to(tl.int32))
+        else:
+            count = tl.sum(((key == i) & mask).to(tl.int32))
+        tl.store(counts_row + i * GRID_N, count)
+
+
+@triton.jit
+def scatter_packed_kernel(
+    p_ptr,
+    p_out_ptr,
+    global_offsets_ptr,
+    M,
+    N,
+    TRASH,
+    bit_offset,
+    num_bins: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    GRID_N: tl.constexpr,
+    R_PAD: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_idx = pid // GRID_N
+    block_idx = pid % GRID_N
+    row_start = row_idx * N
+    n_offset = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = n_offset < N
+    if EVEN:
+        packed = tl.load(p_ptr + row_start + n_offset)
+    else:
+        packed = tl.load(p_ptr + row_start + tl.minimum(n_offset, N - 1))
+    packed_u = packed.to(tl.uint64, bitcast=True)
+    key = ((packed_u >> bit_offset) & (num_bins - 1)).to(tl.int32)
+    if not EVEN:
+        key = tl.where(mask, key, 0)
+
+    # num_bins/4 uint64 words, each holding four 16-bit per-bin counters, so the
+    # per-bin rank scan costs num_bins/4 scans instead of num_bins.
+    w = key >> 2
+    f = key & 3
+    if EVEN:
+        one = tl.full((), 1, tl.uint64) << (16 * f)
+    else:
+        one = tl.where(mask, tl.full((), 1, tl.uint64) << (16 * f), 0)
+    s = tl.zeros((BLOCK_N,), tl.uint64)
+    if num_bins >= 4:
+        s = tl.where(w == 0, tl.cumsum(tl.where(w == 0, one, 0), axis=0), s)
+        s = tl.where(w == 1, tl.cumsum(tl.where(w == 1, one, 0), axis=0), s)
+        s = tl.where(w == 2, tl.cumsum(tl.where(w == 2, one, 0), axis=0), s)
+        s = tl.where(w == 3, tl.cumsum(tl.where(w == 3, one, 0), axis=0), s)
+    rank_incl = ((s >> (16 * f)) & 0xFFFF).to(tl.int32)
+
+    offsets_row = global_offsets_ptr + row_idx * R_PAD + block_idx
+    global_start = tl.load(offsets_row + key * GRID_N)
+    if EVEN:
+        # No `tl.where` redirect here: every lane is active, so the destination
+        # stays a single per-lane DMA and is never mistaken for a block DMA.
+        local_rank = rank_incl - 1
+        dest = (row_start + global_start + local_rank).to(tl.int64)
+    else:
+        local_rank = tl.where(mask, rank_incl - 1, 0)
+        dest = tl.where(
+            mask,
+            (row_start + global_start + local_rank).to(tl.int64),
+            (TRASH + tl.arange(0, BLOCK_N)).to(tl.int64),
+        )
+    tl.store(p_out_ptr + dest, packed)
+
+
+@triton.jit
+def fused_pass_kernel(
+    p_ptr,
+    p_out_ptr,
+    M,
+    N,
+    TRASH,
+    bit_offset,
+    num_bins: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    """Whole-row (single block) pass: histogram + rank + scatter in one kernel."""
+    pid = tl.program_id(0)
+    row_start = pid * N
+    n_offset = tl.arange(0, BLOCK_N)
+    mask = n_offset < N
+    if EVEN:
+        packed = tl.load(p_ptr + row_start + n_offset)
+    else:
+        packed = tl.load(p_ptr + row_start + tl.minimum(n_offset, N - 1))
+    packed_u = packed.to(tl.uint64, bitcast=True)
+    key = ((packed_u >> bit_offset) & (num_bins - 1)).to(tl.int32)
+    if not EVEN:
+        key = tl.where(mask, key, 0)
+
+    # num_bins/4 uint64 words hold four 16-bit per-bin counters each: the
+    # histogram costs num_bins/4 sums and the per-bin rank scan num_bins/4
+    # scans instead of num_bins of each.
+    w = key >> 2
+    f = key & 3
+    if EVEN:
+        one = tl.full((), 1, tl.uint64) << (16 * f)
+    else:
+        one = tl.where(mask, tl.full((), 1, tl.uint64) << (16 * f), 0)
+    m0 = tl.where(w == 0, one, 0)
+    m1 = tl.where(w == 1, one, 0)
+    m2 = tl.where(w == 2, one, 0)
+    m3 = tl.where(w == 3, one, 0)
+    h0 = tl.sum(m0, axis=0)
+    h1 = tl.sum(m1, axis=0)
+    h2 = tl.sum(m2, axis=0)
+    h3 = tl.sum(m3, axis=0)
+    s0 = tl.cumsum(m0, axis=0)
+    s1 = tl.cumsum(m1, axis=0)
+    s2 = tl.cumsum(m2, axis=0)
+    s3 = tl.cumsum(m3, axis=0)
+    s = tl.where(w == 0, s0, tl.where(w == 1, s1, tl.where(w == 2, s2, s3)))
+    rank_incl = ((s >> (16 * f)) & 0xFFFF).to(tl.int32)
+    if EVEN:
+        local_rank = rank_incl - 1
+    else:
+        local_rank = tl.where(mask, rank_incl - 1, 0)
+
+    dest = (TRASH + tl.arange(0, BLOCK_N)).to(tl.int64)
+    acc = tl.zeros((), tl.int64)
+    for b in range(num_bins):
+        if b < 4:
+            h = h0
+            bf = b
+        elif b < 8:
+            h = h1
+            bf = b - 4
+        elif b < 12:
+            h = h2
+            bf = b - 8
+        else:
+            h = h3
+            bf = b - 12
+        cbb = ((h >> (16 * bf)) & 0xFFFF).to(tl.int64)
+        dest = tl.where(
+            key == b,
+            (row_start + acc + local_rank).to(tl.int64),
+            dest,
+        )
+        acc += cbb
+    if not EVEN:
+        dest = tl.where(mask, dest, (TRASH + tl.arange(0, BLOCK_N)).to(tl.int64))
+    tl.store(p_out_ptr + dest, packed)
+
+
+@triton.jit
+def unpack_packed_kernel(
+    p32_ptr,
+    arr_ptr,
+    value_ptr,
+    idx_ptr,
+    M,
+    N,
+    TRASH,
+    BLOCK_N: tl.constexpr,
+    GRID_N: tl.constexpr,
+    src_code: tl.constexpr,
+    descending: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_idx = pid // GRID_N
+    block_idx = pid % GRID_N
+    row_start = row_idx * N
+    n_offset = block_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+    # Read the packed 64-bit words as 32-bit halves: the low half holds the
+    # original column and the high half the transformed key (plus, for 16-bit
+    # floats, the original element bits).  This also avoids a 64-bit shift in
+    # the unpack stage, which the XPU compiler mis-types for blocks >= 256.
+    if EVEN:
+        elem = row_start + n_offset
+        dest = elem.to(tl.int64)
+    else:
+        elem = row_start + tl.minimum(n_offset, N - 1)
+        dest = elem.to(tl.int64)
+    word = elem * 2
+    col = tl.load(p32_ptr + word).to(tl.int64)
+    high = tl.load(p32_ptr + word + 1).to(tl.uint32, bitcast=True)
+    tl.store(idx_ptr + dest, col)
+    if src_code == 1:
+        # bf16: original bits live in bits 32..47 of the packed word and are
+        # written through the int16 view of the value buffer.
+        tl.store(value_ptr + dest, (high & 0xFFFF).to(tl.int16))
+    elif src_code == 2:
+        # fp16: original bits live in bits 48..63 of the packed word.
+        value = ((high >> 16) & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True)
+        tl.store(value_ptr + dest, value)
+    else:
+        value = uint_to_value(high, src_code, descending)
+        if src_code == 0:
+            # fp32: floating_to_uint maps -0.0 onto +0.0 and collapses every
+            # NaN onto a single extreme key, so the key alone cannot rebuild
+            # the original bit pattern.  Reload those elements from the source
+            # row so values stay bit-identical to torch.sort's gather
+            # semantics; ordinary elements keep using key reconstruction.
+            if descending:
+                zero_key: tl.constexpr = 0x7FFFFFFF
+                nan_key: tl.constexpr = 0
+            else:
+                zero_key: tl.constexpr = 0x80000000
+                nan_key: tl.constexpr = 0xFFFFFFFF
+            zero_key_t = tl.full((), value=zero_key, dtype=tl.uint32)
+            nan_key_t = tl.full((), value=nan_key, dtype=tl.uint32)
+            is_special = (high == zero_key_t) | (high == nan_key_t)
+            original = tl.load(arr_ptr + row_start + col, mask=is_special, other=value)
+            value = tl.where(is_special, original, value)
+        tl.store(value_ptr + dest, value)
+
+
+def radix_sort_packed(arr, k_bits=4, descending=False, key_base=0, key_bits=32):
+    original_shape = arr.shape
+    N = arr.shape[-1]
+    arr = arr.reshape(-1, N)
+    M = arr.shape[0]
+
+    _env_block_n = os.environ.get("GEMS_XPU_RADIX_BLOCK_N")
+    if _env_block_n:
+        BLOCK_N = int(_env_block_n)
+    else:
+        BLOCK_N = min(4096, max(64, triton.next_power_of_2(N)))
+    grid_n = triton.cdiv(N, BLOCK_N)
+    grid = (M * grid_n,)
+    trash = M * N
+    # Every kernel in the chain clamps the index to N - 1 so that a partial
+    # tail block stays in bounds, but that clamp defeats the affine-offset
+    # analysis and costs 40-70x on the pure streaming kernels (see the note in
+    # build_packed_kernel).  When N is a whole number of blocks there is no
+    # tail at all, so compile the unmasked/affine variant instead.
+    even = (N % BLOCK_N) == 0
+
+    num_passes = triton.cdiv(key_bits, k_bits)
     num_bins = 2**k_bits
-    n_passes = triton.cdiv(num_bits, k_bits)
-    TILE_R = 16
 
-    grid_n = triton.cdiv(n, CTA_TILE_N)
-    grid_for_global_hist = (m * grid_n, 1, 1)
+    _HEAD_PAD = BLOCK_N
+    _TAIL_PAD = BLOCK_N
+    _keepalive = []
+
+    def _padded(dtype):
+        buf = torch.empty(_HEAD_PAD + M * N + _TAIL_PAD, device=arr.device, dtype=dtype)
+        _keepalive.append(buf)
+        return buf[_HEAD_PAD : _HEAD_PAD + M * N].view(M, N)
+
+    packed_in = _padded(torch.int64)
+    packed_out = _padded(torch.int64)
+    values = _padded(arr.dtype)
+    indices = _padded(torch.int64)
+    src_code = _SRC_CODE[arr.dtype]
+    # bf16 carries its raw bits through the packed word via an int16 view
+    # (metadata-only) so unpack can restore -0.0 and NaN payloads exactly.
+    is_bf16 = src_code == 1
+    raw16 = arr.view(torch.int16) if is_bf16 else arr
+    value_store = values.view(torch.int16) if is_bf16 else values
 
     with torch_device_fn.device(arr.device):
-        global_hist = torch.zeros(
-            (m, n_passes, num_bins), device=arr.device, dtype=torch.int32
-        )
-        compute_global_hist_kernel[grid_for_global_hist](
+        build_packed_kernel[grid](
             arr,
-            global_hist,
-            n_passes,
-            m,
-            n,
-            tiles_n_per_cta,
-            TILE_N,
-            TILE_R,
-            k_bits,
+            raw16,
+            packed_in,
+            M,
+            N,
+            trash,
+            BLOCK_N,
             descending,
+            GRID_N=grid_n,
+            EVEN=even,
+            src_code=src_code,
         )
-        ex_cumsum_bins = torch.cumsum(global_hist, -1) - global_hist
-        ex_cumsum_bins = ex_cumsum_bins.to(torch.uint32)
-
-        # sort
-        arr_in = torch.clone(arr)
-        indices_in = (
-            torch.arange(0, n, dtype=torch.int64, device=arr_in.device)
-            .broadcast_to(arr.shape)
-            .contiguous()
-        )
-        arr_out = torch.empty_like(arr)
-        indices_out = torch.empty_like(indices_in)
-
-        TILE_R = 8
-        grid_r = triton.cdiv(num_bins, TILE_R)
-        TILE_N = 2048
-        grid_n = triton.cdiv(n, TILE_N)
-        grid_for_sweep = (m * grid_n, grid_r)
-
-        status = torch.empty(
-            (m, num_bins, grid_n), device=arr.device, dtype=torch.uint32
-        )
-
-        for i in range(0, n_passes):
-            bit_offset = i * k_bits
-            status.zero_()
-            sweep[grid_for_sweep](
-                arr_in,
-                indices_in,
-                arr_out,
-                indices_out,
-                ex_cumsum_bins,
-                status,
-                n_passes,
-                i,
-                bit_offset,
-                m,
-                n,
-                grid_n,
-                TILE_N,
-                TILE_R,
-                k_bits,
-                descending,
+        if grid_n == 1:
+            for p in range(num_passes):
+                fused_pass_kernel[(M,)](
+                    packed_in,
+                    packed_out,
+                    M,
+                    N,
+                    trash,
+                    32 + key_base + p * k_bits,
+                    num_bins,
+                    BLOCK_N,
+                    EVEN=even,
+                )
+                packed_in, packed_out = packed_out, packed_in
+        else:
+            r = num_bins * grid_n
+            tile_r = max(64, min(4096, triton.next_power_of_2(r)))
+            r_pad = triton.cdiv(r, tile_r) * tile_r
+            counts = torch.empty(M * r_pad, device=arr.device, dtype=torch.int32)
+            global_offsets = torch.empty(
+                M * r_pad, device=arr.device, dtype=torch.int32
             )
-            # print(f"< sorted last {bit_offset + k_bits:>2d} bits: {arr_out}")
-            arr_in, arr_out = arr_out, arr_in
-            indices_in, indices_out = indices_out, indices_in
+            for p in range(num_passes):
+                bit_offset = 32 + key_base + p * k_bits
+                count_packed_kernel[grid](
+                    packed_in,
+                    counts,
+                    M,
+                    N,
+                    bit_offset,
+                    num_bins,
+                    BLOCK_N,
+                    GRID_N=grid_n,
+                    R_PAD=r_pad,
+                    EVEN=even,
+                )
+                bin_prefix_kernel[(M,)](
+                    counts,
+                    global_offsets,
+                    R=r,
+                    R_PAD=r_pad,
+                    TILE=tile_r,
+                )
+                scatter_packed_kernel[grid](
+                    packed_in,
+                    packed_out,
+                    global_offsets,
+                    M,
+                    N,
+                    trash,
+                    bit_offset,
+                    num_bins,
+                    BLOCK_N,
+                    GRID_N=grid_n,
+                    R_PAD=r_pad,
+                    EVEN=even,
+                )
+                packed_in, packed_out = packed_out, packed_in
 
-    return arr_in, indices_in
+        unpack_packed_kernel[grid](
+            packed_in.view(torch.int32),
+            arr,
+            value_store,
+            indices,
+            M,
+            N,
+            trash,
+            BLOCK_N,
+            GRID_N=grid_n,
+            src_code=src_code,
+            descending=descending,
+            EVEN=even,
+        )
+
+    return values.reshape(original_shape), indices.reshape(original_shape)
+
+
+def _permute_copy_to_last(inp, dim):
+    """Materialize a dim-last view as a contiguous tensor.
+
+    The pointwise StridedBuffer copy mis-copies multi-row transposes such as
+    (1025, 3) -> (3, 1025) (row 1+ read from the wrong offsets), so use the
+    contiguous() copy path for every dtype.
+    """
+    order = [i for i in range(inp.ndim) if i != dim] + [dim]
+    return inp.permute(order).contiguous(), order
+
+
+def _permute_copy_from_last(inp, out_shape, order):
+    """Copy a dim-last result into the original contiguous dimension order."""
+    inv_order = [order.index(i) for i in range(len(order))]
+    return inp.permute(inv_order).contiguous()
 
 
 @libentry()
@@ -546,62 +938,53 @@ def sort_kernel(
 
 def sort(inp, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT")
-    sort_elem_cnt = inp.shape[dim]
-    if sort_elem_cnt == 1:
-        return inp, torch.zeros_like(inp, dtype=torch.int64)
-    elif sort_elem_cnt > 512:  # TODO: Optimize implementation for large cases.
-        return torch.sort(inp, stable=False, dim=dim, descending=descending)
-    block_size = triton.next_power_of_2(sort_elem_cnt)
-
-    if dim < 0:
-        dim = dim + inp.ndim
-    if dim != inp.ndim - 1:
-        inp = torch.movedim(inp, dim, -1).contiguous()
-    else:
-        inp = inp.contiguous()
-    batch_size = math.prod(inp.shape) // sort_elem_cnt
-
-    out = torch.empty_like(inp)
-    out_index = torch.empty_like(inp, dtype=torch.int64)
-
-    with torch_device_fn.device(inp.device):
-        sort_kernel[batch_size,](
-            inp,
-            out,
-            out_index,
-            N=sort_elem_cnt,
-            BLOCK_SIZE=block_size,
-            DESCENDING=descending,
-            IS_FLOAT=inp.is_floating_point(),
-            num_warps=4,
-        )
-
-    if dim != inp.ndim - 1:
-        out = torch.movedim(out, -1, dim)
-        out_index = torch.movedim(out_index, -1, dim)
-    return out, out_index
+    return sort_stable(inp, stable=True, dim=dim, descending=descending)
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT_STABLE")
+    return index_autograd(
+        "sort",
+        _sort_stable_forward,
+        [inp],
+        {"stable": bool(stable), "dim": dim, "descending": descending},
+    )
+
+
+def _sort_stable_forward(inp, *, stable, dim=-1, descending=False):
     # We only implement stable radix sort here
     _ = stable
+    _check_dim(dim, inp.ndim)
+    if inp.ndim == 0:
+        return inp.clone(), torch.zeros(inp.shape, dtype=torch.int64, device=inp.device)
     sort_elem_cnt = inp.shape[dim]
-    if sort_elem_cnt == 1:
-        return inp, torch.zeros_like(inp, dtype=torch.int64)
+    if sort_elem_cnt == 0 or inp.numel() == 0 or sort_elem_cnt == 1:
+        # Return fresh, non-aliasing outputs: torch.sort never aliases its
+        # input, and IndexBackwardFunction's output must not share storage with
+        # an input that may be mutated in-place after the forward pass.  The
+        # indices are contiguous zeros because every element sorts to slot 0.
+        return inp.clone(), torch.zeros(inp.shape, dtype=torch.int64, device=inp.device)
 
     if dim < 0:
         dim = dim + inp.ndim
+    original_shape = inp.shape
     if dim != inp.ndim - 1:
-        inp = torch.movedim(inp, dim, -1).contiguous()
+        inp, order = _permute_copy_to_last(inp, dim)
     else:
+        order = list(range(inp.ndim))
         inp = inp.contiguous()
 
     dtype = inp.dtype
     num_bits_per_pass = 1 if dtype == torch.bool else 4
-    out, out_index = radix_sort_low_mem(inp, num_bits_per_pass, descending)
+    if dtype in _KEY_LAYOUT:
+        key_base, key_bits = _KEY_LAYOUT[dtype]
+        out, out_index = radix_sort_packed(
+            inp, num_bits_per_pass, descending, key_base, key_bits
+        )
+    else:
+        out, out_index = radix_sort_low_mem(inp, num_bits_per_pass, descending)
 
-    if dim != inp.ndim - 1:
-        out = torch.movedim(out, -1, dim)
-        out_index = torch.movedim(out_index, -1, dim)
+    if dim != len(order) - 1:
+        out = _permute_copy_from_last(out, original_shape, order)
+        out_index = _permute_copy_from_last(out_index, original_shape, order)
     return out, out_index

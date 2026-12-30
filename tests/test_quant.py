@@ -56,7 +56,9 @@ SEEDS = [0]
 CUDA_DEVICES = [f"cuda:{i}" for i in range(1 if torch.cuda.device_count() == 1 else 2)]
 
 # We assume fp8 is always enabled for testing.
-if flag_gems.vendor_name in ["kunlunxin", "cambricon", "sunrise"]:
+if flag_gems.vendor_name in ["ascend", "kunlunxin", "cambricon", "sunrise"]:
+    KV_CACHE_DTYPE = ["auto"]
+elif flag_gems.vendor_name == "thead" and torch.cuda.get_device_capability() == (8, 0):
     KV_CACHE_DTYPE = ["auto"]
 else:
     KV_CACHE_DTYPE = ["auto", "fp8"]
@@ -91,9 +93,6 @@ def convert_fp8(
 @pytest.mark.skipif(
     flag_gems.vendor_name == "metax", reason="Issue #2843: RuntimeError"
 )
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "hygon", reason="Issue #2844: RuntimeError"
-)
 @pytest.mark.parametrize("kv_lora_rank", KV_LORA_RANKS)
 @pytest.mark.parametrize("qk_rope_head_dim", QK_ROPE_HEAD_DIMS)
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS_MLA)
@@ -105,7 +104,7 @@ def convert_fp8(
     "device",
     (
         [flag_gems.device]
-        if flag_gems.vendor_name in ["mthreads", "sunrise"]
+        if flag_gems.vendor_name in ["ascend", "mthreads", "sunrise"]
         else CUDA_DEVICES
     ),
 )
@@ -156,10 +155,9 @@ def test_concat_and_cache_mla(
             convert_fp8(ref_kv_cache, ref_temp, scale.item(), kv_dtype=kv_cache_dtype)
         else:
             ref_kv_cache = to_reference(ref_temp)
-        with flag_gems.use_gems():
-            flag_gems.concat_and_cache_mla(
-                kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale
-            )
+        flag_gems.concat_and_cache_mla(
+            kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale
+        )
 
         if kv_cache_dtype == "fp8":
             result_temp = torch.empty_like(kv_cache, dtype=torch.uint8)
