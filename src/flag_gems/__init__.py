@@ -26,6 +26,7 @@ from flag_gems.config import aten_patch_list, resolve_user_setting
 from flag_gems.deprecated import *  # noqa: F403
 from flag_gems.experimental_ops import *  # noqa: F403
 from flag_gems.fused import *  # noqa: F403
+from flag_gems.fused.residual3_rms_norm import residual3_rms_norm
 from flag_gems.logging_utils import setup_flaggems_logging, teardown_flaggems_logging
 from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
@@ -4099,6 +4100,7 @@ __all__ = [
     "nested_tensor_from_mask_backward",
     "only_enable",
     "pdist_backward",
+    "residual3_rms_norm",
     "slow_conv2d_forward_backward",
     "softmax_backward",
     "sparse_addmm_backward",

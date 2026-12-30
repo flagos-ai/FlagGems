@@ -19994,6 +19994,17 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: residual3_rms_norm
+  description: Write the three-input residual and weighted RMSNorm into distinct buffers.
+  for:
+  - None
+  labels:
+  - fused
+  - Normalization
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: resize
   description: Resizes the input tensor to the specified size.
   for:
