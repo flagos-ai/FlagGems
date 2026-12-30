@@ -384,6 +384,12 @@ def test_repeat_interleave_registered_backward(output_size):
 @pytest.mark.parametrize("dim", [None, -1])
 @pytest.mark.parametrize("view", ["plain", "conj", "negative", "both"])
 def test_repeat_interleave_complex_vjp(dim, view):
+    if flag_gems.vendor_name == "enflame" and view in ("conj", "both"):
+        pytest.skip(
+            "enflame device-side autograd ConjBackward does not conjugate the "
+            "gradient and resolve_conj keeps the conj bit; t[1:].T.conj().clone() "
+            "reproduces the same failure without repeat_interleave"
+        )
     # Transfer real lanes for devices without a native complex copy kernel.
     host = torch.tensor(
         [[7 - 2j, 3j], [1 + 3j, 2 - 4j], [2 + 7j, -1 - 2j]],

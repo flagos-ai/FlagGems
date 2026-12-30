@@ -54,7 +54,7 @@ def test_rot90(shape, dtype, k):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("k", ROT90_K_VALUES)
 @pytest.mark.skipif(
-    flag_gems.rot90 is not flag_gems.ops.rot90,
+    flag_gems.rot90 is not flag_gems.ops.rot90 and flag_gems.vendor_name != "enflame",
     reason="requires the generic rot90 implementation",
 )
 def test_rot90_backward(shape, dtype, k):
@@ -105,7 +105,7 @@ def test_rot90_backward_registered_dispatch(dtype):
 @pytest.mark.rot90_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.skipif(
-    flag_gems.rot90 is not flag_gems.ops.rot90,
+    flag_gems.rot90 is not flag_gems.ops.rot90 and flag_gems.vendor_name != "enflame",
     reason="requires the generic rot90 implementation",
 )
 def test_rot90_backward_noncontiguous(dtype):
@@ -127,7 +127,7 @@ def test_rot90_backward_noncontiguous(dtype):
 @pytest.mark.parametrize("shape,dims", [((3, 5, 7), (-1, 0)), ((257, 289), (0, 1))])
 @pytest.mark.parametrize("k", [1, 3])
 @pytest.mark.skipif(
-    flag_gems.rot90 is not flag_gems.ops.rot90,
+    flag_gems.rot90 is not flag_gems.ops.rot90 and flag_gems.vendor_name != "enflame",
     reason="requires the generic rot90 implementation",
 )
 def test_rot90_backward_nondefault_axes_and_partial_tiles(shape, dims, k):
@@ -145,7 +145,7 @@ def test_rot90_backward_nondefault_axes_and_partial_tiles(shape, dims, k):
 
 @pytest.mark.rot90_backward
 @pytest.mark.skipif(
-    flag_gems.rot90 is not flag_gems.ops.rot90,
+    flag_gems.rot90 is not flag_gems.ops.rot90 and flag_gems.vendor_name != "enflame",
     reason="requires the generic rot90 implementation",
 )
 def test_rot90_invalid_integer_dims_error():

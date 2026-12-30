@@ -9,6 +9,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.gt import gt_scalar_ as _generic_gt_scalar_
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -306,7 +308,20 @@ def gt_scalar_(A, B):
         and A.dtype in (torch.float16, torch.float32, torch.bfloat16)
         and float(B) == _wrap_to_dtype(B, A.dtype)[1]
     ):
-        if (
+        if A.dtype == torch.bfloat16 and numel >= _GT_SCALAR_INPLACE_BF16_MIN:
+            tile = triton.next_power_of_2((numel + 11) // 12)
+            if tile <= _GT_SCALAR_INPLACE_BF16_MAX_TILE:
+                gt_scalar_inplace_grid12_kernel[(12, 1, 1)](
+                    A,
+                    float(B),
+                    numel,
+                    TILE=tile,
+                    num_warps=4,
+                    buffer_size_limit=8192,
+                    unroll_num=8,
+                )
+                return A
+        elif (
             A.dtype in (torch.float16, torch.float32)
             and numel >= _GT_SCALAR_INPLACE_FAST_TILE * _GT_SCALAR_INPLACE_MIN_GRID
             and numel % _GT_SCALAR_INPLACE_FAST_TILE == 0
@@ -314,31 +329,56 @@ def gt_scalar_(A, B):
             return _gt_scalar_inplace_fast(A, float(B))
         gt_func_scalar_inplace(A, B, out0=A)
         return A
-    return gt_func_scalar(A, B, out0=A)
+    # Non-float dtypes, non-contiguous views and non-representable/non-finite
+    # scalars keep the canonical generic path: it applies ATen's wrapped-scalar
+    # conversion (out-of-range int scalars wrap modulo 2**bits) and compares
+    # integers exactly in int64/uint64 instead of fp32.
+    return _generic_gt_scalar_(A, B)
 
 
 _GT_SCALAR_INPLACE_FAST_TILE = 131072
 _GT_SCALAR_INPLACE_MIN_GRID = 128
+_GT_SCALAR_INPLACE_BF16_MIN = 1 << 20
+_GT_SCALAR_INPLACE_BF16_MAX_TILE = 2 << 20
 
 
 @triton.jit
-def gt_scalar_inplace_fast_kernel(x_ptr, scalar, TILE: tl.constexpr):
+def gt_scalar_inplace_fast_kernel(
+    x_ptr, scalar, TILE: tl.constexpr, TWO_MUL: tl.constexpr
+):
     pid = tl.program_id(0)
     tid = pid * TILE + tl.arange(0, TILE)
     x = tl.load(x_ptr + tid)
     t = (x.to(tl.float32) - scalar) * 1.0e32
-    t = t * 1.0e32
+    # fp16's smallest positive difference (2**-24) already saturates at 1e32;
+    # bf16 (2**-133) and fp32 (2**-149) need the two-stage 1e64 factor.
+    if TWO_MUL:
+        t = t * 1.0e32
     t = tl.maximum(0.0, t)
     t = tl.minimum(1.0, t)
     tl.store(x_ptr + tid, t)
 
 
+@triton.jit
+def gt_scalar_inplace_grid12_kernel(x_ptr, scalar, numel, TILE: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    tid = pid * TILE + tl.arange(0, TILE)
+    mask = tid < numel
+    x = tl.load(x_ptr + tid, mask=mask)
+    t = (x.to(tl.float32) - scalar) * 1.0e32
+    t = t * 1.0e32
+    t = tl.maximum(0.0, t)
+    t = tl.minimum(1.0, t)
+    tl.store(x_ptr + tid, t, mask=mask)
+
+
 def _gt_scalar_inplace_fast(A, scalar):
-    grid = (A.numel() // _GT_SCALAR_INPLACE_FAST_TILE,)
+    grid = (A.numel() // _GT_SCALAR_INPLACE_FAST_TILE, 1, 1)
     gt_scalar_inplace_fast_kernel[grid](
         A,
         scalar,
         TILE=_GT_SCALAR_INPLACE_FAST_TILE,
+        TWO_MUL=A.dtype == torch.float32,
         num_warps=4,
         buffer_size_limit=8192,
         unroll_num=16,

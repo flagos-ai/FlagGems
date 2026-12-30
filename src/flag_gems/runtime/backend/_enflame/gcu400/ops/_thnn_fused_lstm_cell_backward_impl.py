@@ -160,7 +160,6 @@ def _lstm_cell_backward_fused_kernel(
     B,
     H,
     HAS_BIAS: tl.constexpr,
-    ATOMIC_BIAS: tl.constexpr,
     BLOCK_B: tl.constexpr,
     BLOCK_H: tl.constexpr,
     TANH_VIA_SIGMOID: tl.constexpr,
