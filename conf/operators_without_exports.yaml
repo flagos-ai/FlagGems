@@ -224,8 +224,6 @@
 - sobol_engine_draw
 - sobol_engine_ff_
 - sobol_engine_initialize_state_
-- sparse_addmm
-- sparse_addmm_out
 - sparse_compressed_tensor_backward
 - sparse_mask_backward
 - sparse_mask_projection

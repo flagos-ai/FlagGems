@@ -249,6 +249,12 @@ from ._scaled_dot_product_fused_attention_overrideable import (
 )
 from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
+from ._sparse_addmm import (  # noqa: F401
+    _sparse_addmm,
+    _sparse_addmm_out,
+    sparse_addmm,
+    sparse_addmm_out,
+)
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
 from ._sparse_semi_structured_apply import _sparse_semi_structured_apply  # noqa: F401
 from ._sparse_semi_structured_apply_dense import (  # noqa: F401
@@ -272,6 +278,17 @@ from ._sparse_sparse_matmul import (  # noqa: F401
 from ._sparse_sum_backward import (  # noqa: F401
     _sparse_sum_backward,
     _sparse_sum_backward_out,
+)
+
+# Imported for its process-global ``aten::_to_dense`` (SparseCUDA) override.
+from ._sparse_to_dense import _to_dense_impl  # noqa: F401
+from ._special_backward_alias import (  # noqa: F401
+    special_entr_backward,
+    special_erfcx_backward,
+    special_i0e_backward,
+    special_i1_backward,
+    special_log_ndtr_backward,
+    special_ndtri_backward,
 )
 from ._stack import _stack  # noqa: F401
 from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
@@ -1677,6 +1694,8 @@ __all__ = [
     "_segment_reduce_backward",
     "_segment_reduce_backward_out",
     "_slow_conv2d_forward",
+    "_sparse_addmm",
+    "_sparse_addmm_out",
     "_sparse_mm_reduce_impl",
     "_sparse_semi_structured_apply",
     "_sparse_semi_structured_apply_dense",
@@ -2561,6 +2580,8 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_addmm",
+    "sparse_addmm_out",
     "sparse_broadcast_to",
     "sparse_broadcast_to_copy",
     "sparse_coo_tensor",
@@ -2580,9 +2601,11 @@ __all__ = [
     "special_chebyshev_polynomial_w",
     "special_chebyshev_polynomial_w_out",
     "special_digamma",
+    "special_entr_backward",
     "special_erf",
     "special_erfc",
     "special_erfcx",
+    "special_erfcx_backward",
     "special_erfinv",
     "special_erfinv_",
     "special_erfinv_out",
@@ -2597,13 +2620,16 @@ __all__ = [
     "special_i0",
     "special_i0_out",
     "special_i0e",
+    "special_i0e_backward",
     "special_i0e_out",
+    "special_i1_backward",
     "special_i1e",
     "special_i1e_out",
     "special_legendre_polynomial_p",
     "special_log1p",
     "special_log1p_out",
     "special_log_ndtr",
+    "special_log_ndtr_backward",
     "special_log_softmax",
     "special_logit",
     "special_logit_out",
@@ -2617,6 +2643,7 @@ __all__ = [
     "special_multigammaln",
     "special_ndtr",
     "special_ndtri",
+    "special_ndtri_backward",
     "special_round",
     "special_round_out",
     "special_scaled_modified_bessel_k0",
@@ -3110,6 +3137,46 @@ def _patch_upsample_bilinear2d_backward_aten():
 
 
 _patch_upsample_bilinear2d_backward_aten()
+
+
+# --- Clamp the generic sparse_addmm_backward SpMM tile on XPU -----------------
+# ``_sparse_addmm_backward._sparse_addmm_spmm_kernel`` accumulates a
+# ``BLOCK_N``-wide vector inside the dynamic ``nnz`` loop.  TritonXPU's
+# ``TritonXPUUnrollControl`` pass aborts for tiles >= 128 ("out of resource:
+# uni_sram"), while ``BLOCK_N=64`` compiles and stays correct for every N, so
+# cap the tile.  Its ``_transpose_pattern`` helper also relies on the return
+# value of a multi-program ``tl.atomic_add`` to place entries, which collides
+# on TritonXPU; route that helper to the deterministic backend sparse-index
+# implementation.  The generic bias reductions (2D reduce / vector tiles) also
+# fail XPU lowering passes, so use the vendor slice-wise reduction.  The
+# generic backward module is otherwise reused unchanged.
+_sparse_addmm_backward_ops_patched = False
+
+
+def _patch_sparse_addmm_backward_ops_module():
+    global _sparse_addmm_backward_ops_patched
+    if _sparse_addmm_backward_ops_patched:
+        return
+    _sparse_addmm_backward_ops_patched = True
+
+    import importlib
+
+    from ._sparse_addmm import _bias_grad_kunlunxin, _transpose_pattern_kunlunxin
+
+    _backward_module = importlib.import_module("flag_gems.ops._sparse_addmm_backward")
+    _orig_block_n = _backward_module._spmm_block_n
+
+    def _capped_spmm_block_n(N):
+        orig = _orig_block_n(N)
+        return orig if orig <= 64 else 64
+
+    _backward_module._spmm_block_n = _capped_spmm_block_n
+    _backward_module._transpose_pattern = _transpose_pattern_kunlunxin
+    _backward_module._bias_grad = _bias_grad_kunlunxin
+
+
+_patch_sparse_addmm_backward_ops_module()
+
 # Kunlunxin has no vendor FFT library, so point the STFT path at the Triton
 # direct-DFT engine.  Imported and executed here (not at package import) so the
 # shared flag_gems.ops.stft module, when already imported, can be patched too.

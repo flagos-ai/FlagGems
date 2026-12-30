@@ -21,6 +21,8 @@ import flag_gems
 
 from . import base, consts
 
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 def _make_sparse_csr(shape, dtype, device, sparsity=0.9):
     m, n = shape[-2:]
@@ -74,6 +76,19 @@ def _torch_sparse_addmm(self, mat1, mat2, *, beta=1.0, alpha=1.0, out=None):
     return torch.ops.aten._sparse_addmm(self, mat1, mat2, beta=beta, alpha=alpha)
 
 
+def _klx_torch_sparse_addmm_ref(self, mat1, mat2, *, beta=1.0, alpha=1.0, out=None):
+    """Equivalent device baseline when the native CUDA sparse kernel is absent.
+
+    Kunlunxin's ``torch.ops.aten._sparse_addmm`` fails in ``cusparseCreate``
+    (the native CUDA SparseCsr kernel cannot initialise on the XPU stack). The
+    dense image of the sparse operand fed to the native XPU dense ``addmm`` is
+    the same logical ``beta * self + alpha * (mat1 @ mat2)``, runs on the
+    device, and is not a FlagGems implementation.
+    """
+    dense = mat1.to_dense()
+    return torch.addmm(self, dense, mat2, beta=beta, alpha=alpha, out=out)
+
+
 def _input_fn(m, n, k, dtype, device, b_column_major=False, sparsity=0.9):
     mat1 = _make_sparse_csr((m, k), dtype, device, sparsity)
     mat2 = torch.randn([k, n], dtype=dtype, device=device)
@@ -122,7 +137,9 @@ def test_sparse_addmm(monkeypatch):
     bench = SparseAddmmBenchmark(
         op_name="sparse_addmm",
         input_fn=_input_fn,
-        torch_op=_torch_sparse_addmm,
+        torch_op=(
+            _klx_torch_sparse_addmm_ref if _IS_KUNLUNXIN else _torch_sparse_addmm
+        ),
         gems_op=flag_gems._sparse_addmm,
         dtypes=consts.FLOAT_DTYPES,
     )

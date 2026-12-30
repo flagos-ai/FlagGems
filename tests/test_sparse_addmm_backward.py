@@ -190,6 +190,13 @@ def test_sparse_addmm_backward(M, N, K, layout, sparsity, beta, alpha, dtype):
 
 
 @pytest.mark.sparse_addmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "native sparse autograd reference is unavailable on Kunlunxin; "
+        "the float64-reference cases cover the math"
+    ),
+)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_sparse_addmm_backward_matches_native_autograd(dtype):
     """Native CSR/COO gradients are the authority for the supported dtypes."""
