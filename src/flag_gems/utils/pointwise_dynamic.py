@@ -108,7 +108,7 @@ def _effective_prefer_1d_tile(config: CodeGenConfig, ndim: int) -> bool:
     """
     if not config.prefer_1d_tile:
         return False
-    if ndim <= 1:
+    if ndim <= 1 or not config.allow_ascend_nd_tile:
         return True
     return runtime_device.vendor_name != "ascend"
 
@@ -365,10 +365,22 @@ class KernelGenerator:
             # signature: strides, for each tensor arguments
             ndim = self.ndim
             if ndim > 0:
+                # Ascend's BiShengIR backend miscompiles strided multi-dimensional
+                # loads/stores when the strides are constexpr (e.g. a 2-D view
+                # with strides (6, 2) silently stores zeros). Runtime stride
+                # arguments generate correct code; keep constexpr on other
+                # backends where it enables offset folding.
+                stride_ann = (
+                    "int"
+                    if runtime_device.vendor_name == "ascend"
+                    and ndim > 1
+                    and not with_block_pointer
+                    else "tl.constexpr"
+                )
                 # strides for inputs
                 for i in range(schema.num_input_tensors()):
                     stride_args = _cs(
-                        f"in{i}_stride{j}: tl.constexpr" for j in range(ndim)
+                        f"in{i}_stride{j}: {stride_ann}" for j in range(ndim)
                     )
                     code.writeline(f"{stride_args}, # strides for in{i}")
                     if with_block_pointer:
@@ -380,7 +392,7 @@ class KernelGenerator:
                 # strides for outputs
                 for i in range(schema.num_output_tensors()):
                     stride_args = _cs(
-                        f"out{i}_stride{j}: tl.constexpr" for j in range(ndim)
+                        f"out{i}_stride{j}: {stride_ann}" for j in range(ndim)
                     )
                     code.writeline(f"{stride_args}, # strides for out{i}")
                     if with_block_pointer:

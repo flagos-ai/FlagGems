@@ -89,12 +89,22 @@ def sum_to_shape(grad, shape):
     return out
 
 
+# Strided Ascend pow gradients require flat tiles. Keep strided cotangents
+# on the same indexing path for tensor and scalar bases.
+_ASCEND_FLAT_CONFIG = (
+    replace(get_codegen_config(), allow_ascend_nd_tile=False)
+    if device.vendor_name == "ascend"
+    else None
+)
+
+
 @pointwise_dynamic(
     promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG"), (0, 1, 2, 3, "BOOL_TO_LONG")],
-    # Both derivatives together exceed the Ascend 910B unified buffer at 512.
+    # Keep the broadcast pow derivatives on flat tiles: the 910B ND lowering
+    # rejects the vector add for exponent - 1. Both outputs also need a 256 cap.
     config=(
-        replace(get_codegen_config(), max_tile_size=256)
-        if device.vendor_name == "ascend"
+        replace(_ASCEND_FLAT_CONFIG, max_tile_size=256)
+        if _ASCEND_FLAT_CONFIG is not None
         else None
     ),
 )
@@ -113,7 +123,10 @@ def tensor_tensor_gradient(x, exponent, result, g):
     return (dx, de.to(dtype))
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")])
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")],
+    config=_ASCEND_FLAT_CONFIG,
+)
 @triton.jit
 def tensor_tensor_base_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype
@@ -148,7 +161,7 @@ def tensor_scalar_gradient(x, exponent, g, multiplier, power_exponent):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a = x.to(compute)
-    if _ASCEND and dtype == tl.float16:
+    if _ASCEND and (dtype == tl.float16 or dtype == tl.bfloat16):
         e = power_exponent.to(compute)
     else:
         e = (exponent.to(compute) - 1).to(dtype).to(compute)
@@ -160,6 +173,7 @@ def tensor_scalar_gradient(x, exponent, g, multiplier, power_exponent):
 @pointwise_dynamic(
     is_tensor=[False, True, True, True, False, False],
     promotion_methods=[(1, 2, 3, "BOOL_TO_LONG")],
+    config=_ASCEND_FLAT_CONFIG,
 )
 @triton.jit
 def scalar_tensor_gradient(base, exponent, result, g, rounded_log, use_rounded_log):
@@ -396,6 +410,17 @@ def _half_scalar(value):
         return math.copysign(math.inf, value)
 
 
+def _bfloat16_scalar(value):
+    if not math.isfinite(value):
+        return value
+    try:
+        bits = struct.unpack(">I", struct.pack(">f", value))[0]
+    except OverflowError:
+        return math.copysign(math.inf, value)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return struct.unpack(">f", struct.pack(">I", rounded))[0]
+
+
 class _PowTensorScalar(torch.autograd.Function):
 
     @staticmethod
@@ -414,6 +439,10 @@ class _PowTensorScalar(torch.autograd.Function):
         if x.device.type == "npu" and grad.dtype == torch.float16:
             multiplier = _half_scalar(ctx.exponent)
             power_exponent = _half_scalar(ctx.exponent - 1)
+        elif x.device.type == "npu" and grad.dtype == torch.bfloat16:
+            # aclnnPow converts its exponent to BF16, while aclnnMuls
+            # consumes an FP32 scalar. Keep these conversions independent.
+            power_exponent = _bfloat16_scalar(ctx.exponent - 1)
         return (
             tensor_scalar_gradient(x, ctx.exponent, grad, multiplier, power_exponent),
             None,

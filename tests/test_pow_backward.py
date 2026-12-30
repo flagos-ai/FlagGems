@@ -342,6 +342,139 @@ def check_stream(op):
 
 @pytest.mark.pow
 @pytest.mark.pow_backward
+@pytest.mark.parametrize("which", ["base", "exponent"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_pow_tensor_single_required_gradient_and_broadcast(which, dtype):
+    x = torch.rand((8, 1), device=flag_gems.device, dtype=dtype) + 0.5
+    exponent = torch.rand((1, 13), device=flag_gems.device, dtype=dtype) + 0.5
+    x.requires_grad_(which == "base")
+    exponent.requires_grad_(which == "exponent")
+    rx = utils.to_reference(x.detach().clone()).requires_grad_(x.requires_grad)
+    re = utils.to_reference(exponent.detach().clone()).requires_grad_(
+        exponent.requires_grad
+    )
+    actual, expected = flag_gems.ops.pow_tensor_tensor(x, exponent), torch.pow(rx, re)
+    grad = torch.randn_like(actual)
+    target, ref_target = (x, rx) if which == "base" else (exponent, re)
+    utils.gems_assert_close(
+        torch.autograd.grad(actual, target, grad)[0],
+        torch.autograd.grad(expected, ref_target, utils.to_reference(grad))[0],
+        dtype,
+        reduce_dim=exponent.numel() if which == "base" else x.numel(),
+    )
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA FP16 reference")
+@pytest.mark.parametrize("transposed", [False, True])
+def test_tensor_pow_fp16_base_gradient_rounding(transposed):
+    # These powers approach FP16 rounding midpoints. Multiplication by the
+    # cotangent can amplify a one-ULP difference in the rounded power.
+    options = dict(device=flag_gems.device, dtype=torch.float16)
+    bases = [0.509765625, 1.1630859375, 0.548828125, 0.748046875]
+    x = torch.tensor(bases, **options).repeat(64, 1).requires_grad_()
+    e = torch.tensor(
+        [0.53955078125, 0.71435546875, 1.2578125, 1.3642578125], **options
+    ).requires_grad_()
+    grad = torch.tensor([1.3544921875, 2.6015625, -1.6875, 1.3544921875], **options)
+    grad = grad.repeat(x.shape[0], 1)
+    if transposed:
+        grad = grad.T.contiguous().T
+    rx = x.detach().requires_grad_()
+    re = e.detach().requires_grad_()
+    dx, _ = torch.autograd.grad(flag_gems.ops.pow_tensor_tensor(x, e), (x, e), grad)
+    reference, _ = torch.autograd.grad(torch.pow(rx, re), (rx, re), grad)
+    try:
+        utils.gems_assert_close(dx, utils.to_reference(reference), x.dtype)
+    except AssertionError as error:
+        # Compare the four unique inputs on the failing CUDA device. Capture
+        # each rounding stage before choosing a replacement power primitive.
+        with torch.no_grad():
+            base, multiplier, upstream = x[0], e, grad[0]
+            em1 = multiplier - 1
+            a, b = base.float(), em1.float()
+            powers = {
+                "aten_half": torch.pow(base, em1),
+                "gems_half": flag_gems.ops.pow_tensor_tensor(base, em1),
+                "aten_float": torch.pow(a, b),
+                "aten_double_via_float": torch.pow(a.double(), b.double()).float(),
+                "exp2_log2": torch.exp2(torch.log2(a) * b),
+            }
+            stages = {}
+            for name, value in powers.items():
+                rounded = value.half()
+                scale = multiplier * rounded
+                stages[name] = (
+                    value.tolist(),
+                    scale.tolist(),
+                    (upstream * scale).tolist(),
+                )
+            raise AssertionError(
+                f"CUDA pow stages (power, half scale, dx): {stages}; "
+                f"native dx={reference[0].tolist()}, fused dx={dx[0].tolist()}"
+            ) from error
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_pow_repeated_vjp_with_changing_grad_layout(dtype):
+    x = (
+        torch.rand((64, 32), device=flag_gems.device, dtype=dtype) + 0.5
+    ).requires_grad_(True)
+    e = (torch.rand((32,), device=x.device, dtype=dtype) + 0.5).requires_grad_(True)
+    rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
+    re = utils.to_reference(e.detach().clone()).requires_grad_(True)
+    actual = flag_gems.ops.pow_tensor_tensor(x, e)
+    expected = torch.pow(rx, re)
+    gradients = [
+        torch.randn_like(actual),
+        torch.randn((*actual.shape, 2), device=x.device, dtype=dtype)[..., 1],
+        torch.randn((32, 64), device=x.device, dtype=dtype).T,
+    ]
+    for grad in gradients:
+        ag = torch.autograd.grad(actual, (x, e), grad, retain_graph=True)
+        rg = torch.autograd.grad(
+            expected, (rx, re), utils.to_reference(grad), retain_graph=True
+        )
+        try:
+            utils.gems_assert_close(ag[0], rg[0], dtype)
+        except AssertionError as error:
+            # Report a replayable scalar from this randomized VJP.
+            actual_dx = ag[0].detach().cpu().float()
+            ref_dx = rg[0].detach().cpu().float()
+            tol = flag_gems.testing.RESOLUTION[dtype]
+            score = (actual_dx - ref_dx).abs() / (0.0001 + tol * ref_dx.abs())
+            row, col = divmod(int(score.argmax()), x.size(1))
+            raise AssertionError(
+                f"base={x[row, col].item()}, exponent={e[col].item()}, "
+                f"grad={grad[row, col].item()}, grad_stride={grad.stride()}, "
+                f"dx={actual_dx[row, col].item()}, ref_dx={ref_dx[row, col].item()}"
+            ) from error
+        utils.gems_assert_close(ag[1], rg[1], dtype)
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend scalar rounding")
+def test_bfloat16_scalar_backward_strided_rounding():
+    # Cover the full BF16 input range of the 257-element randomized case.
+    dtype = torch.bfloat16
+    values = torch.arange(257, dtype=torch.float32, device=flag_gems.device) / 256 + 0.5
+    storage = torch.empty((257, 2), dtype=dtype, device=flag_gems.device)
+    x = storage[:, 1].copy_(values).requires_grad_()
+    ref = x.detach().requires_grad_()
+    upstream = x.new_tensor(0.52734375).expand_as(x)
+    (actual,) = torch.autograd.grad(
+        flag_gems.ops.pow_tensor_scalar(x, 2.3), x, upstream
+    )
+    (expected,) = torch.autograd.grad(torch.pow(ref, 2.3), ref, upstream)
+    utils.gems_assert_close(actual, utils.to_reference(expected), dtype)
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape,strided,variant", list(accuracy_specs("pow_backward")))
 def test_backward(dtype, shape, strided, variant):
@@ -490,55 +623,6 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
-
-
-@pytest.mark.pow
-@pytest.mark.pow_backward
-@pytest.mark.parametrize("which", ["base", "exponent"])
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_pow_tensor_single_required_gradient_and_broadcast(which, dtype):
-    x = torch.rand((8, 1), device=flag_gems.device, dtype=dtype) + 0.5
-    exponent = torch.rand((1, 13), device=flag_gems.device, dtype=dtype) + 0.5
-    x.requires_grad_(which == "base")
-    exponent.requires_grad_(which == "exponent")
-    rx = utils.to_reference(x.detach().clone()).requires_grad_(x.requires_grad)
-    re = utils.to_reference(exponent.detach().clone()).requires_grad_(
-        exponent.requires_grad
-    )
-    actual, expected = flag_gems.ops.pow_tensor_tensor(x, exponent), torch.pow(rx, re)
-    grad = torch.randn_like(actual)
-    target, ref_target = (x, rx) if which == "base" else (exponent, re)
-    utils.gems_assert_close(
-        torch.autograd.grad(actual, target, grad)[0],
-        torch.autograd.grad(expected, ref_target, utils.to_reference(grad))[0],
-        dtype,
-        reduce_dim=exponent.numel() if which == "base" else x.numel(),
-    )
-
-
-@pytest.mark.pow
-@pytest.mark.pow_backward
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_pow_repeated_vjp_with_changing_grad_layout(dtype):
-    x = (
-        torch.rand((64, 32), device=flag_gems.device, dtype=dtype) + 0.5
-    ).requires_grad_(True)
-    e = (torch.rand((32,), device=x.device, dtype=dtype) + 0.5).requires_grad_(True)
-    rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
-    re = utils.to_reference(e.detach().clone()).requires_grad_(True)
-    actual = flag_gems.ops.pow_tensor_tensor(x, e)
-    expected = torch.pow(rx, re)
-    gradients = [
-        torch.randn_like(actual),
-        torch.randn((*actual.shape, 2), device=x.device, dtype=dtype)[..., 1],
-    ]
-    for grad in gradients:
-        ag = torch.autograd.grad(actual, (x, e), grad, retain_graph=True)
-        rg = torch.autograd.grad(
-            expected, (rx, re), utils.to_reference(grad), retain_graph=True
-        )
-        for a, b in zip(ag, rg):
-            utils.gems_assert_close(a, b, dtype)
 
 
 @pytest.mark.pow_backward
