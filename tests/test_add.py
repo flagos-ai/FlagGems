@@ -70,6 +70,10 @@ def test_add_alpha_one(shape, dtype, caplog):
     reason="Issues #3897: TX81 does not support complex32 dtype",
 )
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("complex_dtype", utils.COMPLEX_DTYPES)
 @pytest.mark.parametrize(
     "other_type", ["complex", "float_tensor", "int_tensor", "int_scalar"]
@@ -120,6 +124,24 @@ def test_add_(shape, alpha, dtype, caplog):
     ref_out = ref_inp1.add_(ref_inp2, alpha=alpha)
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.add_)):
         res_out = flag_gems.add_(inp1, inp2, alpha=alpha)
+
+    assert f"{utils.gems_log_prefix(flag_gems.add_)} ADD_" in caplog.text
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.add_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_alpha_one_(shape, dtype, caplog):
+    # Cover the alpha == 1 in-place fast path as utils.SCALARS never contains 1.
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1.clone(), True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = ref_inp1.add_(ref_inp2, alpha=1)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.add_)):
+        res_out = flag_gems.add_(inp1, inp2, alpha=1)
 
     assert f"{utils.gems_log_prefix(flag_gems.add_)} ADD_" in caplog.text
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -347,6 +369,10 @@ def test_add_backward_registered_dispatch(dtype):
 
 
 @pytest.mark.add_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "mthreads",
+    reason="MUSA torch_musa lacks ComplexHalf kernels and mixed complex reference support",
+)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_add_backward_complex(dtype):
     if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
