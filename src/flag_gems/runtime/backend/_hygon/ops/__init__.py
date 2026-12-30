@@ -195,6 +195,7 @@ from .addmv_ import addmv_
 from .addr import addr
 from .any import any, any_dim, any_dims
 from .arccosh_ import arccosh_
+from .argmax import argmax
 from .argsort import argsort
 from .as_strided_scatter import as_strided_scatter
 from .attention import (  # noqa: F401
@@ -273,6 +274,7 @@ from .gcd_ import gcd_
 from .gelu import gelu, gelu_, gelu_backward
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
+from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hash_tensor import hash_tensor
@@ -348,7 +350,7 @@ from .reflection_pad1d_backward import reflection_pad1d_backward
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .renorm import renorm
 from .renorm_ import renorm_ as renorm_
-from .repeat import repeat
+from .repeat import repeat, repeat_backward
 from .repeat_interleave import (
     repeat_interleave_self_int,
     repeat_interleave_self_tensor,
@@ -373,8 +375,9 @@ from .searchsorted import (
     searchsorted_scalar,
     searchsorted_scalar_out,
 )
-from .silu import silu, silu_, silu_backward
+from .silu import silu, silu_, silu_backward, silu_backward_out
 from .softplus_backward import softplus_backward as softplus_backward
+from .softplus_backward import softplus_backward_out
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
 from .special_bessel_j0 import special_bessel_j0
@@ -408,11 +411,13 @@ from .special_shifted_chebyshev_polynomial_v import (
     special_shifted_chebyshev_polynomial_v,
 )
 from .split_with_sizes_copy import split_with_sizes_copy
+from .swiglu import swiglu
 from .thnn_fused_gru_cell_backward import (
     _thnn_fused_gru_cell_backward,
     _thnn_fused_gru_cell_backward_out,
 )
 from .tile import tile
+from .topk import topk  # noqa: F401
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide as true_divide
@@ -585,6 +590,7 @@ __all__ = [
     "any_dim",
     "any_dims",
     "arccosh_",
+    "argmax",
     "argsort",
     "as_strided_scatter",
     "avg_pool1d",
@@ -654,6 +660,7 @@ __all__ = [
     "gelu_backward",
     "greater_",
     "grid_sampler_3d",
+    "grouped_gemm_w8a8",
     "hadamard_transform",
     "hardsigmoid_backward",
     "hash_tensor",
@@ -742,6 +749,7 @@ __all__ = [
     "renorm",
     "renorm_",
     "repeat",
+    "repeat_backward",
     "repeat_interleave_self_int",
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
@@ -770,7 +778,9 @@ __all__ = [
     "silu",
     "silu_",
     "silu_backward",
+    "silu_backward_out",
     "softplus_backward",
+    "softplus_backward_out",
     "softshrink_backward",
     "sort",
     "sort_stable",
@@ -793,7 +803,9 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_u",
     "special_shifted_chebyshev_polynomial_v",
     "split_with_sizes_copy",
+    "swiglu",
     "tile",
+    "topk",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",

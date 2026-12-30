@@ -21,7 +21,7 @@ from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
 DTYPES = utils.ALL_FLOAT_DTYPES
-SHAPES = [(1, 4), (2, 17), (8, 64), (33, 129), (513, 129)]
+SHAPES = [(1, 4), (2, 17), (8, 64), (33, 129), (513, 129), (4, 32)]
 if QUICK_MODE:
     SHAPES = [(2, 17)]
 elif flag_gems.vendor_name == "kunlunxin":
@@ -74,9 +74,14 @@ def _make_workspace(batch_size, hidden_size, dtype):
         # backend has to build the 5-plane workspace itself; the backward under
         # test reads the same planes the ATen forward writes.
         return _manual_workspace(input_gates, hidden_gates, hx, input_bias, hidden_bias)
-    return torch.ops.aten._thnn_fused_gru_cell(
+    workspace = torch.ops.aten._thnn_fused_gru_cell(
         input_gates, hidden_gates, hx, input_bias, hidden_bias
     )[1]
+    if workspace is None:
+        # Some accelerator backends expose the forward op without its workspace
+        # output (Ascend returns None). Rebuild the same 5 planes in tensor math.
+        return _manual_workspace(input_gates, hidden_gates, hx, input_bias, hidden_bias)
+    return workspace
 
 
 def _manual_reference(grad_hy, workspace, has_bias):

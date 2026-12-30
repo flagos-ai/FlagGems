@@ -37,8 +37,9 @@ AVGPOOL2D_CONFIGS = [
     ((8, 16, 28, 28), (3, 5), (1, 2), 1, False, True, None),
     # Test ceil_mode
     ((2, 4, 15, 15), 3, 2, 1, True, True, None),
-    # Test ceil_mode with truncated border/corner windows (count_include_pad=True)
-    ((1, 1, 3, 3), 2, 2, 0, True, True, None),
+    # ceil_mode windows that extend past in_size + padding
+    ((2, 2, 5, 5), 2, 2, 0, True, True, None),
+    # Truncate a padded corner, one axis of a rectangular window, or an oversized kernel.
     ((2, 4, 4, 4), 3, 2, 1, True, True, None),
     ((2, 3, 5, 7), (3, 4), (2, 3), (1, 1), True, True, None),
     ((1, 2, 1, 2), (4, 3), (2, 2), (1, 1), True, True, None),

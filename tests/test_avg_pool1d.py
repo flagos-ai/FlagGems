@@ -34,10 +34,9 @@ AVGPOOL1D_CONFIGS = [
     ((1, 64, 56), 3, 2, 1, False, True),
     ((2, 8, 16), 2, 2, 0, False, False),
     ((2, 8, 20), 2, 2, 1, False, True),
+    # The last window exceeds the right padding with both explicit and default strides.
+    ((2, 4, 6), 3, 2, 1, True, True),
 ]
-
-# Note: ceil_mode=True case removed from default_stride test due to upstream
-# avg_pool2d bug in boundary handling (affects last window calculation)
 
 
 @pytest.mark.avg_pool1d

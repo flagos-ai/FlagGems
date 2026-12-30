@@ -18,6 +18,7 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -32,6 +33,59 @@ def _addcmul_kernel(x, t1, t2, value):
     return x + value * t1 * t2
 
 
+@pointwise_dynamic(
+    is_tensor=[True, True, True, False],
+    promotion_methods=[
+        (0, 1, 2, "DEFAULT"),
+        (0, 1, 2, "DEFAULT"),
+        (0, 1, 2, "DEFAULT"),
+    ],
+    num_outputs=3,
+)
+@triton.jit
+def addcmul_backward_kernel(grad_output, tensor1, tensor2, value):
+    grad_self = grad_output
+    scaled_tensor2 = (tensor2.to(tl.float32) * value).to(tensor2.dtype)
+    scaled_tensor1 = (tensor1.to(tl.float32) * value).to(tensor1.dtype)
+    grad_tensor1 = grad_output * scaled_tensor2
+    grad_tensor2 = grad_output * scaled_tensor1
+    return grad_self, grad_tensor1, grad_tensor2
+
+
+def addcmul_backward(grad_output, tensor1, tensor2, value=1.0):
+    """Return all three addcmul gradients from one fused Triton launch."""
+    logger.debug("GEMS_TSINGMICRO ADDCMUL_BACKWARD")
+    grad_self = torch.empty_like(grad_output)
+    grad_tensor1 = torch.empty_like(grad_output)
+    grad_tensor2 = torch.empty_like(grad_output)
+    addcmul_backward_kernel(
+        grad_output,
+        tensor1,
+        tensor2,
+        value,
+        out0=grad_self,
+        out1=grad_tensor1,
+        out2=grad_tensor2,
+    )
+    return grad_self, grad_tensor1, grad_tensor2
+
+
+class AddcmulFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, tensor1, tensor2, value):
+        ctx.save_for_backward(tensor1, tensor2)
+        ctx.value = value
+        return _addcmul_impl(inp, tensor1, tensor2, value=value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        tensor1, tensor2 = ctx.saved_tensors
+        grad_self, grad_tensor1, grad_tensor2 = addcmul_backward(
+            grad_output, tensor1, tensor2, value=ctx.value
+        )
+        return grad_self, grad_tensor1, grad_tensor2, None
+
+
 def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
     logger.debug("GEMS_TSINGMICRO ADDCMUL_OUT")
     broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
@@ -41,15 +95,23 @@ def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
     return out
 
 
-def addcmul(inp, tensor1, tensor2, *, value=1.0):
-    """Functional entry; keep alongside ``addcmul.out`` for dispatch coverage."""
-    logger.debug("GEMS_TSINGMICRO_TX81 ADDCMUL")
+def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
     broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
     dtype = torch.promote_types(
         inp.dtype, torch.promote_types(tensor1.dtype, tensor2.dtype)
     )
     out = torch.empty(broadcast_shape, device=inp.device, dtype=dtype)
     return addcmul_out(inp, tensor1, tensor2, value=value, out=out)
+
+
+def addcmul(inp, tensor1, tensor2, *, value=1.0):
+    """Functional entry; keep alongside ``addcmul.out`` for dispatch coverage."""
+    logger.debug("GEMS_TSINGMICRO_TX81 ADDCMUL")
+    if torch.is_grad_enabled() and (
+        inp.requires_grad or tensor1.requires_grad or tensor2.requires_grad
+    ):
+        return AddcmulFunction.apply(inp, tensor1, tensor2, value)
+    return _addcmul_impl(inp, tensor1, tensor2, value=value)
 
 
 def addcmul_(inp, tensor1, tensor2, *, value=1.0):

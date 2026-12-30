@@ -100,16 +100,21 @@ def _compute_linear_combination_dot_kernel(
         # pointer tensor across loop iterations miscompiles on this backend when
         # the loaded tile feeds ``tl.dot`` (silently wrong values for K > BLOCK_K),
         # so keep the address arithmetic purely a function of the loop index.
+        a_mask = m_mask[:, None] & k_mask[None, :]
+        b_mask = k_mask[:, None] & p_mask[None, :]
         av = tl.load(
             coeff_base + offs_k[None, :] * COEFF_SK,
-            mask=m_mask[:, None] & k_mask[None, :],
+            mask=a_mask,
             other=0.0,
         )
         bv = tl.load(
             In + offs_k[:, None] * IN_S0 + in_off_p[None, :],
-            mask=k_mask[:, None] & p_mask[None, :],
+            mask=b_mask,
             other=0.0,
         )
+        # Masked lanes feeding tl.dot keep stale values on this backend unless zeroed.
+        av = tl.where(a_mask, av, tl.zeros_like(av))
+        bv = tl.where(b_mask, bv, tl.zeros_like(bv))
         acc = tl.dot(av, bv, acc, allow_tf32=False)
 
     # The output is always contiguous, i.e. flat (M, P) with row stride P.

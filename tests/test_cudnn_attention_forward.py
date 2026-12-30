@@ -25,11 +25,6 @@ from flag_gems.utils.random_utils import set_philox_state
 from . import accuracy_utils as utils
 from .conftest import TO_CPU
 
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame GCU has no kernel registered for this aten operator",
-)
-
 
 def make_qkv(batch, num_head, q_seq_len, kv_seq_len, head_size, dtype, device):
     dev = torch_device_fn.current_device()
@@ -75,8 +70,24 @@ def test_cudnn_attention_forward(
         pytest.skip(
             "_cudnn_attention_forward is CUDA-only, " "cannot run in quick-cpu mode"
         )
+    if flag_gems.vendor_name == "thead":
+        # ACDNN's cuDNN Frontend cannot build the reference descriptor on this
+        # vendor: without a bias it fails CUDNN_ATTR_TENSOR_IS_BY_VALUE with
+        # ACDNN_STATUS_BAD_PARAM, and with attn_bias it reports "Bias mask is
+        # not supported below cudnn version 8.9.6".
+        pytest.skip(
+            "T-Head ACDNN cuDNN Frontend rejects aten::_cudnn_attention_forward "
+            "(CUDNN_ATTR_TENSOR_IS_BY_VALUE ACDNN_STATUS_BAD_PARAM; Bias mask "
+            "not supported below cudnn 8.9.6)"
+        )
     if is_causal and has_attn_bias:
         pytest.skip("causal + attn_bias combination: skip")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU has no kernel for aten::_cudnn_attention_forward "
+            "(CUDA-only; falls through to the CPU backend with "
+            "NotImplementedError), so the reference cannot run"
+        )
 
     scale = float(1.0 / math.sqrt(head_size))
 
@@ -156,5 +167,8 @@ def test_cudnn_attention_forward(
     # implementation (online rescaling) than cuDNN.
     gems_lse_f = gems_lse.float()
     ref_lse_f = ref_lse.float()
+    if flag_gems.vendor_name == "enflame":
+        # torch_gcu aten reference returns [B, H, S]; FlagGems returns [B, H, S, 1]
+        gems_lse_f = gems_lse_f.reshape(ref_lse_f.shape)
     lse_diff = (gems_lse_f - ref_lse_f).abs().max().item()
     assert lse_diff < 0.1, f"LSE max diff {lse_diff:.6f} exceeds tolerance 0.1"
