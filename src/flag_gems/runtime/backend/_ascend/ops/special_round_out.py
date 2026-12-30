@@ -23,9 +23,12 @@
 import logging
 
 import torch
-import torch_npu
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
+
+from .. import native_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -89,10 +92,10 @@ def _stream_getter(device):
     getter = _STREAM.get(device)
     if getter is not None:
         return getter
-    raw = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+    raw = native_runtime.get_raw_stream_no_wait()
     if raw is not None:
         try:
-            expected = int(torch.npu.current_stream(device).npu_stream)
+            expected = int(torch_device_fn.current_stream(device).npu_stream)
             try:
                 if int(raw(device)) == expected:
                     getter = lambda: raw(device)
