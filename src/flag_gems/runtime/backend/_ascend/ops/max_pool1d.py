@@ -542,12 +542,10 @@ def max_pool1d(
         raise ValueError(f"dilation must be positive, but got dilation={dilation_w}")
     if padding_w < 0:
         raise ValueError(f"padding must be non-negative, but got padding={padding_w}")
-    effective_kernel = (kernel_w - 1) * dilation_w + 1
-    max_padding = effective_kernel // 2
-    if padding_w > max_padding:
+    if padding_w > kernel_w // 2:
         raise ValueError(
-            "padding should be at most half of effective kernel size, "
-            f"but got padding={padding_w} and effective kernel size={effective_kernel}"
+            "padding should be at most half of kernel size, "
+            f"but got padding={padding_w} and kernel_size={kernel_w}"
         )
 
     unbatched = input.ndim == 2
