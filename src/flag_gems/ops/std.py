@@ -409,7 +409,8 @@ def _std_pair_stats(x, dims, keepdim, pair_axis, scale, store_mean):
 
 
 @triton.jit
-def _std_backward_kernel(
+def _std_backward_block(
+    block_id,
     x,
     mean,
     std,
@@ -435,11 +436,14 @@ def _std_backward_kernel(
     PAIR_AXIS: tl.constexpr,
     ENFLAME_PAIR: tl.constexpr,
     BLOCK: tl.constexpr,
+    WIDE_BLOCK_ID: tl.constexpr,
 ):
-    if PAIR_AXIS >= 0:
-        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    if WIDE_BLOCK_ID:
+        offsets = tl.full((), block_id, tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    elif PAIR_AXIS >= 0:
+        offsets = block_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     else:
-        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        offsets = block_id * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < size
     x_offset = tl.full((BLOCK,), 0, tl.int64)
     mean_offset = tl.full((BLOCK,), 0, tl.int64)
@@ -536,6 +540,103 @@ def _std_backward_kernel(
     tl.store(out + offsets, result, mask=mask)
 
 
+@triton.jit
+def _std_backward_kernel(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    out,
+    denominator,
+    count,
+    pair_scale,
+    SHAPE: tl.constexpr,
+    size,
+    INNER_SIZE: tl.constexpr,
+    X_STRIDE: tl.constexpr,
+    MEAN_STRIDE: tl.constexpr,
+    STD_STRIDE: tl.constexpr,
+    GRAD_STD_STRIDE: tl.constexpr,
+    GRAD_MEAN_STRIDE: tl.constexpr,
+    HAS_GRAD_STD: tl.constexpr,
+    HAS_GRAD_MEAN: tl.constexpr,
+    NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
+    PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
+    GLOBAL_COMPLEX_NAN: tl.constexpr,
+    PAIR_AXIS: tl.constexpr,
+    ENFLAME_PAIR: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GRID_STRIDE: tl.constexpr,
+):
+    if GRID_STRIDE:
+        # Enflame limits grid.x to 65535. Large real/complex view reductions
+        # distribute all logical blocks across the legal launch grid.
+        num_blocks = tl.cdiv(size.to(tl.int64), BLOCK)
+        for block_id in range(
+            tl.program_id(0).to(tl.int64), num_blocks, tl.num_programs(0)
+        ):
+            _std_backward_block(
+                block_id,
+                x,
+                mean,
+                std,
+                grad_std,
+                grad_mean,
+                out,
+                denominator,
+                count,
+                pair_scale,
+                SHAPE,
+                size,
+                INNER_SIZE,
+                X_STRIDE,
+                MEAN_STRIDE,
+                STD_STRIDE,
+                GRAD_STD_STRIDE,
+                GRAD_MEAN_STRIDE,
+                HAS_GRAD_STD,
+                HAS_GRAD_MEAN,
+                NATIVE_EMPTY_DIM_CORRECTION_ONE,
+                PROPAGATE_EMPTY_DIM_NAN,
+                GLOBAL_COMPLEX_NAN,
+                PAIR_AXIS,
+                ENFLAME_PAIR,
+                BLOCK,
+                True,
+            )
+    else:
+        _std_backward_block(
+            tl.program_id(0),
+            x,
+            mean,
+            std,
+            grad_std,
+            grad_mean,
+            out,
+            denominator,
+            count,
+            pair_scale,
+            SHAPE,
+            size,
+            INNER_SIZE,
+            X_STRIDE,
+            MEAN_STRIDE,
+            STD_STRIDE,
+            GRAD_STD_STRIDE,
+            GRAD_MEAN_STRIDE,
+            HAS_GRAD_STD,
+            HAS_GRAD_MEAN,
+            NATIVE_EMPTY_DIM_CORRECTION_ONE,
+            PROPAGATE_EMPTY_DIM_NAN,
+            GLOBAL_COMPLEX_NAN,
+            PAIR_AXIS,
+            ENFLAME_PAIR,
+            BLOCK,
+            False,
+        )
+
+
 def _std_backward_impl(
     x,
     mean,
@@ -587,7 +688,12 @@ def _std_backward_impl(
         )
     if grad.numel():
         inner_size = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
-        _std_backward_kernel[(triton.cdiv(grad.numel(), 256),)](
+        num_blocks = triton.cdiv(grad.numel(), 256)
+        # Keep the existing single-block dispatch unless this backend's
+        # hardware limit requires a bounded grid-stride launch.
+        grid_stride = runtime.device.vendor_name == "enflame" and num_blocks > 65535
+        grid_x = 65535 if grid_stride else num_blocks
+        _std_backward_kernel[(grid_x,)](
             x,
             mean,
             std,
@@ -619,6 +725,7 @@ def _std_backward_impl(
             PAIR_AXIS=pair_axis,
             ENFLAME_PAIR=runtime.device.vendor_name == "enflame" and pair_axis >= 0,
             BLOCK=256,
+            GRID_STRIDE=grid_stride,
         )
     if is_complex:
         grad = torch.view_as_complex(grad)

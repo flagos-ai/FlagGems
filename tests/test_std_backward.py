@@ -260,3 +260,45 @@ def test_std_backward_two_value_centered(layout, correction, keepdim):
         atol=2e-5,
         equal_nan=True,
     )
+
+
+@pytest.mark.std_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame",
+    reason="Enflame-specific launch grid boundary",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("width", [4095, 4096])
+def test_std_backward_enflame_grid_limit(dtype, width):
+    # The complex VJP writes two real components per logical element.
+    # With 4096 columns both dtype cases require 65536 logical blocks of
+    # 256 lanes, exceeding the device's 65535 grid.x limit; 4095 is the
+    # neighboring below-limit control. Transpose to retain non-contiguous
+    # input strides and compare the registered VJP with independent CPU ATen.
+    rows = 2048 if dtype.is_complex else 4096
+    generator = torch.Generator(device="cpu").manual_seed(13161)
+    source = torch.randn((width, rows), dtype=dtype, generator=generator)
+    host = source.T
+    ref = host.to(torch.complex128 if dtype.is_complex else torch.float64)
+    ref = ref.detach().requires_grad_()
+    if dtype.is_complex:
+        inp = torch.view_as_complex(torch.view_as_real(source).to(flag_gems.device)).T
+    else:
+        inp = source.to(flag_gems.device).T
+    assert inp.stride() == host.stride()
+    inp = inp.detach().requires_grad_()
+    upstream = torch.randn(rows, generator=generator)
+    expected = torch.std(ref, dim=1, correction=1)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std"])
+        actual = torch.std(inp, dim=1, correction=1)
+    finally:
+        lib._destroy()
+    assert type(actual.grad_fn).__name__ == "_StdBackward"
+    utils.gems_assert_close(
+        actual.cpu(), expected.float(), torch.float32, rtol=2e-4, atol=2e-5
+    )
+    (got,) = torch.autograd.grad(actual, inp, upstream.to(inp.device))
+    (want,) = torch.autograd.grad(expected, ref, upstream.double())
+    utils.gems_assert_close(got.cpu(), want.to(dtype), dtype, rtol=2e-4, atol=2e-5)
