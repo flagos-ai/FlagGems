@@ -86,7 +86,19 @@ def _prune_mm_configs(configs, named_args, **kwargs):
         and (m <= 32 or n <= 512 or config.kwargs["BLOCK_M"] >= 32)
         and (m <= 512 or n <= 512 or k < 256 or config.kwargs["BLOCK_M"] >= 64)
     ]
-    if k == 128 and n >= 2048 and m > 16:
+    if max(m, n, k) <= 512:
+        # Bound tile area to keep small grids busy. A single reduction
+        # step needs no extra pipeline stages.
+        max_tile = 1024 if max(m, n) <= 256 else 4096
+        stages = (2,) if k <= 128 else (3, 4)
+        pruned = [
+            config
+            for config in pruned
+            if config.kwargs["BLOCK_M"] * config.kwargs["BLOCK_N"] <= max_tile
+            and config.kwargs["BLOCK_K"] >= min(max_k, 128)
+            and config.num_stages in stages
+        ]
+    elif k == 128 and n >= 2048 and m > 16:
         # The reduction fits in one step; deeper pipelines only add overhead.
         pruned = [
             config
@@ -116,7 +128,32 @@ def _prune_mm_configs(configs, named_args, **kwargs):
                 for config in pruned
                 if config.kwargs["BLOCK_M"] >= 64 and config.kwargs["BLOCK_N"] >= 64
             ]
-    return pruned
+    if k < 2048 or not ("BATCH" in args or args.get("HAS_BIAS", False)):
+        return pruned
+
+    # Tall products can fill wide eight-warp tiles. For short grids,
+    # spend the tile budget on the reduction instead of padding rows.
+    if m > 512 and n >= 128:
+        candidates = [config for config in pruned if config.num_warps == 8]
+    elif n < 1024:
+        return pruned
+    elif m <= 32:
+        candidates = [config for config in pruned if config.kwargs["BLOCK_K"] == 256]
+    elif m <= 256:
+        # Narrow row tiles need a deeper pipeline to hide load latency.
+        candidates = [
+            config
+            for config in pruned
+            if config.num_warps == 4
+            and (
+                config.num_stages == 4
+                if config.kwargs["BLOCK_M"] == 32
+                else config.num_stages >= 3 and config.kwargs["BLOCK_N"] == 64
+            )
+        ]
+    else:
+        candidates = [config for config in pruned if config.num_stages == 3]
+    return candidates or pruned
 
 
 @libentry()

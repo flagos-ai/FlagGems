@@ -34,6 +34,10 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.complex_reduction import _copy_reduction_result
+from flag_gems.utils.reduction_helpers import contiguous_cast, prepare_out
+
+from ..utils import complex_reduction
 
 logger = logging.getLogger(__name__)
 
@@ -95,12 +99,17 @@ def sum_global_direct_kernel(
     Partials always accumulate in fp32 (including fp16/bf16 inputs), and only the final atomic merge lands in
     Out's dtype.
     """
-    if tl.constexpr(X.dtype.element_ty == tl.float16) | tl.constexpr(
-        X.dtype.element_ty == tl.bfloat16
+    if tl.constexpr(X.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif (
+        tl.constexpr(X.dtype.element_ty == tl.float16)
+        | tl.constexpr(X.dtype.element_ty == tl.bfloat16)
+        | tl.constexpr(Out.dtype.element_ty == tl.float16)
+        | tl.constexpr(Out.dtype.element_ty == tl.bfloat16)
     ):
         cdtype = tl.float32
     else:
-        cdtype = X.dtype.element_ty
+        cdtype = Out.dtype.element_ty
 
     pid = tl.program_id(0)
     step = tl.num_programs(0)
@@ -108,7 +117,7 @@ def sum_global_direct_kernel(
     acc = tl.zeros([], dtype=cdtype)
     for tile_id in tl.range(pid, num_tile, step, num_stages=num_stages):
         offset = tile_id * BLOCK + tl.arange(0, BLOCK)
-        x = tl.load(X + offset, mask=offset < n_elem, other=0.0)
+        x = tl.load(X + offset, mask=offset < n_elem, other=0).to(cdtype)
         acc += tl.sum(x).to(cdtype)
     # Programs have no data dependency, only atomicity is needed (no ordering/visibility),
     # so relaxed avoids the extra fence of acq_rel (which is the default).
@@ -119,9 +128,32 @@ def sum_global_direct_kernel(
 @triton.jit(do_not_specialize=["n_elem"])
 def sum_global_single_kernel(X, Out, n_elem, BLOCK: tl.constexpr):
     """Small inputs: one program reduces to the end, saving the second stage's launch overhead."""
+    if tl.constexpr(X.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif tl.constexpr(Out.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif (
+        tl.constexpr(X.dtype.element_ty == tl.float16)
+        | tl.constexpr(X.dtype.element_ty == tl.bfloat16)
+        | tl.constexpr(Out.dtype.element_ty == tl.float16)
+        | tl.constexpr(Out.dtype.element_ty == tl.bfloat16)
+    ):
+        cdtype = tl.float32
+    else:
+        cdtype = Out.dtype.element_ty
+
     offset = tl.arange(0, BLOCK)
-    x = tl.load(X + offset, mask=offset < n_elem, other=0.0)
-    tl.store(Out, tl.sum(x, axis=0).to(Out.dtype.element_ty))
+    x = tl.load(X + offset, mask=offset < n_elem, other=0)
+    if tl.constexpr(Out.dtype.element_ty == tl.int1):
+        x = (x != 0).to(cdtype)
+    else:
+        x = x.to(cdtype)
+    acc = tl.sum(x, axis=0)
+    if tl.constexpr(Out.dtype.element_ty == tl.int1):
+        out_val = (acc != 0).to(tl.int1)
+    else:
+        out_val = acc.to(Out.dtype.element_ty)
+    tl.store(Out, out_val)
 
 
 @libentry()
@@ -134,8 +166,14 @@ def sum_copy_kernel(Out, X, n_elem, BLOCK: tl.constexpr):
     for tile_id in tl.range(pid, num_tile, step):
         offset = tile_id * BLOCK + tl.arange(0, BLOCK)
         mask = offset < n_elem
-        x = tl.load(X + offset, mask=mask, other=0.0)
-        tl.store(Out + offset, x.to(Out.dtype.element_ty), mask)
+        x = tl.load(X + offset, mask=mask, other=0)
+        if tl.constexpr(Out.dtype.element_ty == tl.int1):
+            value = (x != 0).to(tl.int1)
+        elif tl.constexpr(X.dtype.element_ty == tl.int1):
+            value = x.to(tl.int32).to(Out.dtype.element_ty)
+        else:
+            value = x.to(Out.dtype.element_ty)
+        tl.store(Out + offset, value, mask)
 
 
 @libentry()
@@ -147,18 +185,26 @@ def sum_dim_row_split_partial_kernel(
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    OUT_BOOL: tl.constexpr,
     num_stages: tl.constexpr = 1,
 ):
     """When rows are few: split the in-row N dimension across programs, each producing one partial.
 
     partial layout is [n_part, BLOCK_M], program i writes row i.
     """
-    if tl.constexpr(X.dtype.element_ty == tl.float16) | tl.constexpr(
-        X.dtype.element_ty == tl.bfloat16
+    if tl.constexpr(X.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif OUT_BOOL:
+        cdtype = tl.int32
+    elif (
+        tl.constexpr(X.dtype.element_ty == tl.float16)
+        | tl.constexpr(X.dtype.element_ty == tl.bfloat16)
+        | tl.constexpr(Part.dtype.element_ty == tl.float16)
+        | tl.constexpr(Part.dtype.element_ty == tl.bfloat16)
     ):
         cdtype = tl.float32
     else:
-        cdtype = X.dtype.element_ty
+        cdtype = Part.dtype.element_ty
 
     pid = tl.program_id(0)
     step = tl.num_programs(0)
@@ -168,9 +214,11 @@ def sum_dim_row_split_partial_kernel(
     for col_start in tl.range(pid * BLOCK_N, N, step * BLOCK_N, num_stages=num_stages):
         n_offset = col_start + tl.arange(0, BLOCK_N)
         mask = row_mask[:, None] & (n_offset[None, :] < N)
-        x = tl.load(
-            X + m_offset[:, None] * N + n_offset[None, :], mask=mask, other=0.0
-        ).to(cdtype)
+        x = tl.load(X + m_offset[:, None] * N + n_offset[None, :], mask=mask, other=0)
+        if OUT_BOOL:
+            x = (x != 0).to(cdtype)
+        else:
+            x = x.to(cdtype)
         acc += tl.sum(x, axis=1)
     tl.store(Part + pid * BLOCK_M + m_offset, acc.to(Part.dtype.element_ty), row_mask)
 
@@ -199,11 +247,14 @@ def sum_dim_row_split_final_kernel(
     part = tl.load(
         Part + p_offset[:, None] * BLOCK_M + m_offset[None, :],
         mask=mask,
-        other=0.0,
+        other=0,
     ).to(cdtype)
-    tl.store(
-        Out + m_offset, tl.sum(part, axis=0).to(Out.dtype.element_ty), m_offset < M
-    )
+    acc = tl.sum(part, axis=0)
+    if tl.constexpr(Out.dtype.element_ty == tl.int1):
+        out_val = (acc != 0).to(tl.int1)
+    else:
+        out_val = acc.to(Out.dtype.element_ty)
+    tl.store(Out + m_offset, out_val, m_offset < M)
 
 
 @libentry()
@@ -223,12 +274,19 @@ def sum_dim_inner_kernel(
     which fails sum_dim's accuracy gate (global sum can use it because the normalization length is huge and tolerance is
     relaxed by reduce_dim).
     """
-    if tl.constexpr(X.dtype.element_ty == tl.float16) | tl.constexpr(
-        X.dtype.element_ty == tl.bfloat16
+    if tl.constexpr(X.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif tl.constexpr(Out.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif (
+        tl.constexpr(X.dtype.element_ty == tl.float16)
+        | tl.constexpr(X.dtype.element_ty == tl.bfloat16)
+        | tl.constexpr(Out.dtype.element_ty == tl.float16)
+        | tl.constexpr(Out.dtype.element_ty == tl.bfloat16)
     ):
         cdtype = tl.float32
     else:
-        cdtype = X.dtype.element_ty
+        cdtype = Out.dtype.element_ty
 
     pid = tl.program_id(0)
     step = tl.num_programs(0)
@@ -241,10 +299,18 @@ def sum_dim_inner_kernel(
             n_offset = col_start + tl.arange(0, BLOCK_N)
             mask = row_mask[:, None] & (n_offset[None, :] < N)
             x = tl.load(
-                X + m_offset[:, None] * N + n_offset[None, :], mask=mask, other=0.0
-            ).to(cdtype)
+                X + m_offset[:, None] * N + n_offset[None, :], mask=mask, other=0
+            )
+            if tl.constexpr(Out.dtype.element_ty == tl.int1):
+                x = (x != 0).to(cdtype)
+            else:
+                x = x.to(cdtype)
             acc += tl.sum(x, axis=1)
-        tl.store(Out + m_offset, acc.to(Out.dtype.element_ty), row_mask)
+        if tl.constexpr(Out.dtype.element_ty == tl.int1):
+            out_val = (acc != 0).to(tl.int1)
+        else:
+            out_val = acc.to(Out.dtype.element_ty)
+        tl.store(Out + m_offset, out_val, row_mask)
 
 
 @libentry()
@@ -264,12 +330,19 @@ def sum_dim_non_inner_kernel(
     Tile is (BLOCK_I, BLOCK_K), with BLOCK_K along the tail (memory-contiguous) dimension,
     so each load is several contiguous segments; acc is retained along the tail dimension and written once at the end.
     """
-    if tl.constexpr(X.dtype.element_ty == tl.float16) | tl.constexpr(
-        X.dtype.element_ty == tl.bfloat16
+    if tl.constexpr(X.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif tl.constexpr(Out.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif (
+        tl.constexpr(X.dtype.element_ty == tl.float16)
+        | tl.constexpr(X.dtype.element_ty == tl.bfloat16)
+        | tl.constexpr(Out.dtype.element_ty == tl.float16)
+        | tl.constexpr(Out.dtype.element_ty == tl.bfloat16)
     ):
         cdtype = tl.float32
     else:
-        cdtype = X.dtype.element_ty
+        cdtype = Out.dtype.element_ty
 
     pid = tl.program_id(0)
     step = tl.num_programs(0)
@@ -288,10 +361,18 @@ def sum_dim_non_inner_kernel(
             x = tl.load(
                 X + base + i_offset[:, None] * K + k_offset[None, :],
                 mask=mask,
-                other=0.0,
-            ).to(cdtype)
+                other=0,
+            )
+            if tl.constexpr(Out.dtype.element_ty == tl.int1):
+                x = (x != 0).to(cdtype)
+            else:
+                x = x.to(cdtype)
             acc += tl.sum(x, axis=0)
-        tl.store(Out + m_index * K + k_offset, acc.to(Out.dtype.element_ty), k_mask)
+        if tl.constexpr(Out.dtype.element_ty == tl.int1):
+            out_val = (acc != 0).to(tl.int1)
+        else:
+            out_val = acc.to(Out.dtype.element_ty)
+        tl.store(Out + m_index * K + k_offset, out_val, k_mask)
 
 
 @libentry()
@@ -303,6 +384,7 @@ def sum_global_block_partial_kernel(
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    OUT_BOOL: tl.constexpr,
     num_stages: tl.constexpr = 1,
 ):
     """Stage one of 2D block tiling for medium-scale global sum.
@@ -311,12 +393,19 @@ def sum_global_block_partial_kernel(
     fp32 accumulator across tiles. Reduction width is fixed at BLOCK_N, so cross-lane reduction cost does not grow with
     overall tile size (the key benefit of 2D over a whole-block 1D reduction).
     """
-    if tl.constexpr(X.dtype.element_ty == tl.float16) | tl.constexpr(
-        X.dtype.element_ty == tl.bfloat16
+    if tl.constexpr(X.dtype.element_ty == tl.int1):
+        cdtype = tl.int32
+    elif OUT_BOOL:
+        cdtype = tl.int32
+    elif (
+        tl.constexpr(X.dtype.element_ty == tl.float16)
+        | tl.constexpr(X.dtype.element_ty == tl.bfloat16)
+        | tl.constexpr(Part.dtype.element_ty == tl.float16)
+        | tl.constexpr(Part.dtype.element_ty == tl.bfloat16)
     ):
         cdtype = tl.float32
     else:
-        cdtype = X.dtype.element_ty
+        cdtype = Part.dtype.element_ty
 
     pid = tl.program_id(0)
     step = tl.num_programs(0)
@@ -333,9 +422,11 @@ def sum_global_block_partial_kernel(
         rows = row_tile * BLOCK_M + m_offset
         cols = col_tile * BLOCK_N + n_offset
         mask = (rows[:, None] < M) & (cols[None, :] < N)
-        x = tl.load(X + rows[:, None] * N + cols[None, :], mask=mask, other=0.0).to(
-            cdtype
-        )
+        x = tl.load(X + rows[:, None] * N + cols[None, :], mask=mask, other=0)
+        if OUT_BOOL:
+            x = (x != 0).to(cdtype)
+        else:
+            x = x.to(cdtype)
         acc += tl.sum(x, axis=1)
     tl.store(Part + pid * BLOCK_M + m_offset, acc.to(Part.dtype.element_ty))
 
@@ -360,12 +451,14 @@ def sum_global_block_final_kernel(
     p_offset = tl.arange(0, BLOCK_P)[:, None]
     m_offset = tl.arange(0, BLOCK_M)[None, :]
     part = tl.load(
-        Part + p_offset * BLOCK_M + m_offset, mask=p_offset < n_part, other=0.0
+        Part + p_offset * BLOCK_M + m_offset, mask=p_offset < n_part, other=0
     ).to(cdtype)
-    tl.store(
-        Out,
-        tl.sum(tl.sum(part, axis=1), axis=0).to(Out.dtype.element_ty),
-    )
+    acc = tl.sum(tl.sum(part, axis=1), axis=0)
+    if tl.constexpr(Out.dtype.element_ty == tl.int1):
+        out_val = (acc != 0).to(tl.int1)
+    else:
+        out_val = acc.to(Out.dtype.element_ty)
+    tl.store(Out, out_val)
 
 
 def _launch_global_sum(inp, out, n_elem):
@@ -395,7 +488,12 @@ def _launch_global_sum(inp, out, n_elem):
             block_m = _max(1, _tile_elems(element_size, INNER_TILE_BYTES) // block_n)
             num_tile = triton.cdiv(num_rows, block_m) * triton.cdiv(num_cols, block_n)
             grid = _min(MAX_GRID * 2, num_tile)
-            part_dtype = torch.float32 if inp.is_floating_point() else out.dtype
+            if out.dtype == torch.bool:
+                part_dtype = torch.int32
+            elif inp.is_floating_point():
+                part_dtype = torch.float32
+            else:
+                part_dtype = out.dtype
             part = torch.empty([grid * block_m], dtype=part_dtype, device=inp.device)
             sum_global_block_partial_kernel[(grid,)](
                 inp,
@@ -404,6 +502,7 @@ def _launch_global_sum(inp, out, n_elem):
                 num_cols,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
+                OUT_BOOL=out.dtype == torch.bool,
                 num_stages=1,
                 num_warps=2,
             )
@@ -426,6 +525,32 @@ def _launch_global_sum(inp, out, n_elem):
             GLOBAL_TILE_ELEMS_2B if element_size == 2 else GLOBAL_TILE_ELEMS,
         )
         grid = _min(MAX_GRID, triton.cdiv(n_elem, block))
+
+        if out.dtype == torch.bool:
+            block_n = _min(triton.next_power_of_2(n_elem), GLOBAL_2D_WIDTH)
+            num_col_tile = triton.cdiv(n_elem, block_n)
+            grid = _min(MAX_GRID * 2, num_col_tile)
+            part = torch.empty([grid], dtype=torch.int32, device=inp.device)
+            sum_global_block_partial_kernel[(grid,)](
+                inp,
+                part,
+                1,
+                n_elem,
+                BLOCK_M=1,
+                BLOCK_N=block_n,
+                OUT_BOOL=True,
+                num_stages=1,
+                num_warps=2,
+            )
+            sum_global_block_final_kernel[(1,)](
+                part,
+                out,
+                grid,
+                BLOCK_P=triton.next_power_of_2(grid),
+                BLOCK_M=1,
+                num_warps=1,
+            )
+            return
 
         # Each program atomically accumulates its partial directly into the pre-zeroed Out, single launch, no temporary
         # buffer. partials are accumulated in fp32 (even for fp16/bf16 inputs), and only the final atomic
@@ -477,8 +602,14 @@ def _launch_dim_sum(inp, out, M, N, K):
                 block_m = triton.next_power_of_2(M)
                 block_n = MAX_REDUCE_WIDTH
                 grid = _min(MAX_GRID, triton.cdiv(N, block_n))
+                if out.dtype == torch.bool:
+                    part_dtype = torch.int32
+                elif inp.is_floating_point():
+                    part_dtype = torch.float32
+                else:
+                    part_dtype = out.dtype
                 part = torch.empty(
-                    [grid * block_m], dtype=torch.float32, device=inp.device
+                    [grid * block_m], dtype=part_dtype, device=inp.device
                 )
                 sum_dim_row_split_partial_kernel[(grid,)](
                     inp,
@@ -487,6 +618,7 @@ def _launch_dim_sum(inp, out, M, N, K):
                     N,
                     BLOCK_M=block_m,
                     BLOCK_N=block_n,
+                    OUT_BOOL=out.dtype == torch.bool,
                     num_stages=1,
                     num_warps=2,
                 )
@@ -555,12 +687,11 @@ def _launch_dim_sum(inp, out, M, N, K):
 
 
 def _normalize_dtype(inp, dtype):
-    """Keep dtype inference consistent with the common implementation (bool accumulates as integer)."""
+    """Match aten output dtype inference: non-floating inputs accumulate as int64."""
     if dtype is None:
         dtype = inp.dtype
-        if dtype is torch.bool:
-            inp = inp.to(torch.int32)
-            dtype = torch.int32
+        if not (dtype.is_floating_point or dtype.is_complex):
+            dtype = torch.int64
     return inp, dtype
 
 
@@ -612,11 +743,30 @@ def _sum_backward_kernel(
         tl.store(out + offsets, value.to(out.dtype.element_ty), mask=mask)
 
 
+def _grad_view_strides(input_shape, keep_shape):
+    """Strides of the broadcast grad view: keep_shape contiguous strides with 0 on broadcast axes."""
+    nd = len(input_shape)
+    strides = [0] * nd
+    acc = 1
+    for i in range(nd - 1, -1, -1):
+        strides[i] = acc
+        acc *= keep_shape[i]
+    return tuple(
+        0 if keep_shape[i] == 1 and input_shape[i] != 1 else strides[i]
+        for i in range(nd)
+    )
+
+
 def _sum_input_grad(ctx, grad_output):
+    if grad_output.dtype == ctx.input_dtype and grad_output.is_contiguous():
+        # Same dtype: broadcast view like native aten, so no elementwise kernel runs.
+        return grad_output.as_strided(ctx.input_shape, ctx.grad_strides)
+    expanded = grad_output.reshape(ctx.keep_shape).expand(ctx.input_shape)
+    if grad_output.dtype == ctx.input_dtype:
+        return expanded
     grad = torch.empty(
         ctx.input_shape, dtype=ctx.input_dtype, device=grad_output.device
     )
-    expanded = grad_output.reshape(ctx.keep_shape).expand(ctx.input_shape)
     size = ctx.input_shape.numel()
     if size:
         block = 256
@@ -643,6 +793,7 @@ class _Sum(torch.autograd.Function):
         ctx.input_shape = inp.shape
         ctx.input_dtype = inp.dtype
         ctx.keep_shape = [1] * inp.ndim
+        ctx.grad_strides = _grad_view_strides(ctx.input_shape, ctx.keep_shape)
         return _sum_impl(inp, dtype=dtype)
 
     @staticmethod
@@ -657,6 +808,7 @@ class _SumDim(torch.autograd.Function):
         ctx.input_shape = inp.shape
         ctx.input_dtype = inp.dtype
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+        ctx.grad_strides = _grad_view_strides(ctx.input_shape, ctx.keep_shape)
         return _sum_dim_impl(inp, dim, keepdim, dtype, None)
 
     @staticmethod
@@ -664,9 +816,43 @@ class _SumDim(torch.autograd.Function):
         return _sum_input_grad(ctx, grad_output), None, None, None
 
 
+def _copy_to_out(out, result):
+    n_elem = result.numel()
+    if n_elem == 0:
+        return out
+    with torch_device_fn.device(result.device):
+        if n_elem == 1:
+            sum_copy_kernel[(1,)](out, result, 1, BLOCK=1, num_warps=1)
+            return out
+        block = 256
+        grid = triton.cdiv(n_elem, block)
+        _copy_reduction_result[(grid,)](
+            result,
+            out,
+            n_elem,
+            tuple(out.shape),
+            tuple(out.stride()),
+            COMPLEX=False,
+            OUTPUT_CONJ=out.is_conj(),
+            OUTPUT_NEG=out.is_neg(),
+            BLOCK=block,
+        )
+    return out
+
+
+def _complex_truth(inp):
+    """Element-wise complex-to-bool cast (nonzero if either component is nonzero)."""
+    pair = torch.view_as_real(inp)
+    return _sum_dim_impl(pair, [pair.ndim - 1], False, torch.bool, None)
+
+
 def _sum_impl(inp, *, dtype=None):
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        if dtype is torch.bool and inp.is_complex():
+            return _sum_impl(_complex_truth(inp), dtype=torch.bool)
+        return complex_reduction(inp, None, False, dtype=dtype, operation="sum")
     inp, out_dtype = _normalize_dtype(inp, dtype)
-    inp = inp.contiguous()
+    inp = contiguous_cast(inp)
     n_elem = inp.numel()
 
     out = torch.empty([], dtype=out_dtype, device=inp.device)
@@ -690,10 +876,17 @@ sum.attaches_autograd = True
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_ENFLAME_GCU400 SUM_OUT")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        if dtype is torch.bool and inp.is_complex():
+            return sum_out(_complex_truth(inp), dtype=torch.bool, out=out)
+        return complex_reduction(
+            inp, None, False, dtype=dtype, operation="sum", out=out
+        )
 
-    inp, _ = _normalize_dtype(inp, dtype)
-    inp = inp.contiguous()
+    inp, out_dtype = _normalize_dtype(inp, dtype)
+    inp = contiguous_cast(inp)
     n_elem = inp.numel()
+    prepare_out(out, (), out_dtype, inp.device)
     if n_elem == 0:
         out.zero_()
         return out
@@ -722,7 +915,14 @@ def _empty_out_shape(shape, dim, keepdim):
 def _sum_dim_impl(inp, dim, keepdim, dtype, out):
     """Unified implementation of single-dimension / multi-dimension sum, semantics consistent with the common
     implementation."""
-    inp, dtype = _normalize_dtype(inp, dtype)
+    requested_dtype = out.dtype if dtype is None and out is not None else dtype
+    if inp.is_complex() or (requested_dtype is not None and requested_dtype.is_complex):
+        if requested_dtype is torch.bool and inp.is_complex():
+            return _sum_dim_impl(_complex_truth(inp), dim, keepdim, torch.bool, out)
+        return complex_reduction(
+            inp, dim, keepdim, dtype=requested_dtype, operation="sum", out=out
+        )
+    inp, dtype = _normalize_dtype(inp, requested_dtype)
     dims = _normalize_sum_dims(inp, dim)
     if inp.numel() == 0:
         out_shape = _empty_out_shape(list(inp.shape), dims, keepdim)
@@ -749,7 +949,7 @@ def _sum_dim_impl(inp, dim, keepdim, dtype, out):
         for s in shape[:reduce_dim]:
             M *= s
         K = inp.numel() // M // N
-        inp = inp.contiguous()
+        inp = contiguous_cast(inp)
         out_shape_keepdim = list(shape)
         out_shape_keepdim[reduce_dim] = 1
         out_shape = (
@@ -758,12 +958,25 @@ def _sum_dim_impl(inp, dim, keepdim, dtype, out):
             else shape[:reduce_dim] + shape[reduce_dim + 1 :]
         )
         if out is None:
-            out = torch.empty(out_shape, dtype=dtype, device=inp.device)
+            work = torch.empty(out_shape, dtype=dtype, device=inp.device)
+            direct = True
         else:
-            out.resize_(out_shape)
+            if out.dtype != dtype or out.device != inp.device:
+                raise RuntimeError(
+                    "sum out must match the requested dtype and input device"
+                )
+            prepare_out(out, out_shape, dtype, inp.device)
+            direct = out.is_contiguous() and not torch._C._is_alias_of(inp, out)
+            work = (
+                out
+                if direct
+                else torch.empty(out_shape, dtype=dtype, device=inp.device)
+            )
         with torch_device_fn.device(inp.device):
-            _launch_dim_sum(inp, out, M, N, K)
-        return out
+            _launch_dim_sum(inp, work, M, N, K)
+        if not direct:
+            _copy_to_out(out, work)
+        return out if out is not None else work
 
     # Multiple dims: compress the reduced dims to the end, degenerating into an (M, N) row reduction.
     inp = dim_compress(inp, dims)
@@ -776,21 +989,34 @@ def _sum_dim_impl(inp, dim, keepdim, dtype, out):
         shape if keepdim else [s for i, s in enumerate(shape) if i not in set(dims)]
     )
     if out is None:
-        out = torch.empty(out_shape, dtype=dtype, device=inp.device)
+        work = torch.empty(out_shape, dtype=dtype, device=inp.device)
+        direct = True
     else:
-        out.resize_(out_shape)
+        if out.dtype != dtype or out.device != inp.device:
+            raise RuntimeError(
+                "sum out must match the requested dtype and input device"
+            )
+        prepare_out(out, out_shape, dtype, inp.device)
+        direct = out.is_contiguous() and not torch._C._is_alias_of(inp, out)
+        work = out if direct else torch.empty(out_shape, dtype=dtype, device=inp.device)
     with torch_device_fn.device(inp.device):
-        _launch_dim_sum(inp, out, M, N, 1)
-    return out
+        _launch_dim_sum(inp, work, M, N, 1)
+    if not direct:
+        _copy_to_out(out, work)
+    return out if out is not None else work
 
 
 def _sum_dim_global(inp, keepdim, dtype, out):
     """dim=None or dim=[]: degenerates to global sum."""
+    shape = [1] * inp.ndim if keepdim else []
     if out is None:
         result = _sum_impl(inp, dtype=dtype)
-        return result.reshape([1] * inp.ndim) if keepdim else result
-    out.resize_([1] * inp.ndim if keepdim else [])
-    return sum_out(inp, dtype=dtype, out=out)
+        return result.reshape(shape) if keepdim else result
+    if not keepdim:
+        return sum_out(inp, dtype=dtype, out=out)
+    result = _sum_impl(inp, dtype=dtype).reshape(shape)
+    prepare_out(out, shape, result.dtype, inp.device)
+    return _copy_to_out(out, result)
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):

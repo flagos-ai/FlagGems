@@ -68,8 +68,16 @@ def to_cpu(value):
     return value
 
 
-def sort_backward_dtypes():
-    if flag_gems.vendor_name == "ascend" and not utils.fp64_is_supported:
+def sort_backward_dtypes(mark_fp64=False):
+    # These tests compare against native torch.sort, so FP64 is usable only
+    # when the backend advertises FP64 support. MUSA can allocate FP64 tensors
+    # but its native muDNN sort has no FP64 kernel.
+    if mark_fp64:
+        return [
+            *dict.fromkeys(utils.FLOAT_DTYPES),
+            pytest.param(torch.float64, marks=utils._SKIP_FP64),
+        ]
+    if not utils.fp64_is_supported:
         return utils.FLOAT_DTYPES
     return list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
 
@@ -188,7 +196,7 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_sort_edges_DTYPES = sort_backward_dtypes()
+_test_sort_edges_DTYPES = sort_backward_dtypes(mark_fp64=True)
 
 
 def close(a, b, dtype):
@@ -258,6 +266,29 @@ def test_index_autograd(op, dtype, strided):
         torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
+@pytest.mark.sort
+@pytest.mark.sort_backward
+@pytest.mark.parametrize("op", ["sort", "sort_stable"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_direct_sort_api_autograd(op, dtype):
+    generator = torch.Generator().manual_seed(20261123)
+    values = torch.linspace(-1, 1, 21, dtype=dtype)[
+        torch.randperm(21, generator=generator)
+    ].reshape(3, 7)
+    x = values.to(flag_gems.device).requires_grad_()
+    reference = x.detach().clone().requires_grad_()
+    if op == "sort":
+        actual = flag_gems.sort(x, dim=-1)[0]
+    else:
+        actual = flag_gems.sort_stable(x, stable=True, dim=-1)[0]
+    expected = torch.sort(reference, dim=-1, stable=True)[0]
+    assert actual.grad_fn is not None
+    grad = torch.linspace(0.5, 2.0, 21, dtype=dtype).reshape(3, 7).to(flag_gems.device)
+    got = torch.autograd.grad(actual, x, grad)[0]
+    want = torch.autograd.grad(expected, reference, grad)[0]
+    torch.testing.assert_close(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+
+
 _test_sort_prepared_OPS = ["sort"]
 _test_sort_prepared_DTYPES = sort_backward_dtypes()
 
@@ -319,7 +350,7 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
         # the sibling stream launcher tests guard with an nvidia skip.
         pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("sort", torch.float32, 0)
-    device_api = torch.npu if flag_gems.vendor_name == "ascend" else torch.cuda
+    device_api = flag_gems.runtime.torch_device_fn
     stream = device_api.Stream()
     stream.wait_stream(device_api.current_stream())
     events = []
@@ -405,6 +436,36 @@ def test_sort_backward_saves_indices_and_allows_input_mutation(dtype):
         actual = flag_gems.sort_stable(value, stable=True, dim=-1)[0]
     assert saved_dtypes == [torch.int64]
     expected = torch.sort(reference, stable=True, dim=-1)[0]
+    with torch.no_grad():
+        value.add_(1)
+        reference.add_(1)
+    incoming = torch.randn_like(actual)
+    got = torch.autograd.grad(actual, value, incoming)[0]
+    want = torch.autograd.grad(expected, reference, incoming)[0]
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.sort
+@pytest.mark.sort_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin early-return path"
+)
+@pytest.mark.parametrize("shape,dim", [((3, 1), -1), ((1, 4), 0)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_kunlunxin_singleton_sort_backward_allows_input_mutation(shape, dim, dtype):
+    value = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    reference = value.detach().clone().requires_grad_()
+    saved_dtypes = []
+
+    def pack(tensor):
+        saved_dtypes.append(tensor.dtype)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        actual = flag_gems.sort_stable(value, stable=True, dim=dim)[0]
+    assert actual.data_ptr() != value.data_ptr()
+    assert saved_dtypes == [torch.int64]
+    expected = torch.sort(reference, stable=True, dim=dim)[0]
     with torch.no_grad():
         value.add_(1)
         reference.add_(1)

@@ -26,6 +26,31 @@ from flag_gems.utils.kernel_utils import PreparedLaunch, _copy_kernel
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 from flag_gems.utils.shape_utils import broadcast_shapes, volume
 
+
+def make_zero_plan(*inputs):
+    specs = tuple((tuple(x.shape), x.dtype, x.device, x.numel()) for x in inputs)
+    fills = tuple(
+        PreparedLaunch(
+            _copy_kernel,
+            triton.cdiv(count, 256),
+            (count, shape, contiguous_strides(shape), True, True, 256),
+        )
+        for shape, _, _, count in specs
+    )
+
+    def backward():
+        outputs = []
+        with torch_device_fn.device(specs[0][2]):
+            for fill, (shape, dtype, device, count) in zip(fills, specs):
+                out = torch.empty(shape, dtype=dtype, device=device)
+                if count:
+                    fill(out, out)
+                outputs.append(out)
+        return tuple(outputs)
+
+    return backward
+
+
 logger = logging.getLogger(__name__)
 UNROLL = 4
 
@@ -66,6 +91,8 @@ def normal_distribution(shape, device, *, generator=None, out=None):
     if out is None:
         out = torch.empty(shape, device=device, dtype=torch.float32)
     N = volume(shape)
+    if N == 0:
+        return out
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
 
     increment = triton.cdiv(N, UNROLL)
@@ -78,27 +105,24 @@ def normal_distribution(shape, device, *, generator=None, out=None):
 
 
 def normal_tensor_tensor(mean, std, *, generator=None):
-    logger.debug("GEMS NORMAL_TENSOR_TENSOR")
-    shape = broadcast_shapes([mean.shape, std.shape])
-    device = mean.device
-    out = normal_distribution(shape, device, generator=generator)
-    return transform_func_tensor_tensor(out, std, mean)
+    tensors = (x for x in (mean, std) if isinstance(x, torch.Tensor))
+    if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
+        return _NormalFunction.apply(mean, std, generator, 0)
+    return _normal_tensor_tensor_raw(mean, std, generator=generator)
 
 
 def normal_tensor_float(mean, std, *, generator=None):
-    logger.debug("GEMS NORMAL_TENSOR_FLOAT")
-    shape = mean.shape
-    device = mean.device
-    out = normal_distribution(shape, device, generator=generator)
-    return transform_func_tensor_float(out, std, mean)
+    tensors = (x for x in (mean, std) if isinstance(x, torch.Tensor))
+    if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
+        return _NormalFunction.apply(mean, std, generator, 1)
+    return _normal_tensor_float_raw(mean, std, generator=generator)
 
 
 def normal_float_tensor(mean, std, *, generator=None):
-    logger.debug("GEMS NORMAL_FLOAT_TENSOR")
-    shape = std.shape
-    device = std.device
-    out = normal_distribution(shape, device, generator=generator)
-    return transform_func_float_tensor(out, std, mean)
+    tensors = (x for x in (mean, std) if isinstance(x, torch.Tensor))
+    if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
+        return _NormalFunction.apply(mean, std, generator, 2)
+    return _normal_float_tensor_raw(mean, std, generator=generator)
 
 
 def normal_(self, mean=0, std=1, *, generator=None):
@@ -153,3 +177,60 @@ class _NormalInplaceFunction(torch.autograd.Function):
             with torch_device_fn.device(device):
                 ctx.zero(out, out)
         return (out, None, None, None)
+
+
+def _normal_tensor_tensor_raw(mean, std, *, generator=None):
+    logger.debug("GEMS NORMAL_TENSOR_TENSOR")
+    shape = broadcast_shapes([mean.shape, std.shape])
+    device = mean.device
+    result = torch.empty(shape, device=device, dtype=mean.dtype)
+    if result.numel() == 0:
+        return result
+    out = normal_distribution(shape, device, generator=generator)
+    return transform_func_tensor_tensor(out, std, mean, out0=result)
+
+
+def _normal_tensor_float_raw(mean, std, *, generator=None):
+    logger.debug("GEMS NORMAL_TENSOR_FLOAT")
+    shape = mean.shape
+    device = mean.device
+    result = torch.empty(shape, device=device, dtype=mean.dtype)
+    if result.numel() == 0:
+        return result
+    out = normal_distribution(shape, device, generator=generator)
+    return transform_func_tensor_float(out, std, mean, out0=result)
+
+
+def _normal_float_tensor_raw(mean, std, *, generator=None):
+    logger.debug("GEMS NORMAL_FLOAT_TENSOR")
+    shape = std.shape
+    device = std.device
+    result = torch.empty(shape, device=device, dtype=std.dtype)
+    if result.numel() == 0:
+        return result
+    out = normal_distribution(shape, device, generator=generator)
+    return transform_func_float_tensor(out, std, mean, out0=result)
+
+
+class _NormalFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, mean, std, generator, kind):
+        ctx.kind = kind
+        ctx.tensor_positions = [
+            i for i, x in enumerate((mean, std)) if isinstance(x, torch.Tensor)
+        ]
+        tensors = tuple(x for x in (mean, std) if isinstance(x, torch.Tensor))
+        ctx.zero = make_zero_plan(*tensors)
+        funcs = (
+            _normal_tensor_tensor_raw,
+            _normal_tensor_float_raw,
+            _normal_float_tensor_raw,
+        )
+        return funcs[kind](mean, std, generator=generator)
+
+    @staticmethod
+    def backward(ctx, grad):
+        result = [None, None, None, None]
+        for i, value in zip(ctx.tensor_positions, ctx.zero()):
+            result[i] = value
+        return tuple(result)

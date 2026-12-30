@@ -17,7 +17,7 @@ import torch
 
 import flag_gems
 
-from .. import base, utils
+from .. import base
 
 try:
     from vllm._custom_ops import grouped_topk as vllm_grouped_topk
@@ -25,6 +25,50 @@ try:
     HAS_VLLM = True
 except (ImportError, AttributeError):
     HAS_VLLM = False
+    vllm_grouped_topk = None
+
+
+def _torch_grouped_topk(
+    scores,
+    n_group,
+    topk_group,
+    topk,
+    renormalize,
+    routed_scaling_factor,
+    bias,
+    scoring_func=0,
+):
+    num_tokens, num_experts = scores.shape
+    num_experts_per_group = num_experts // n_group
+    if scoring_func == 1:
+        scores_proc = torch.sigmoid(scores.float()).to(scores.dtype)
+    else:
+        scores_proc = scores
+    scores_f = scores_proc.float()
+    scores_for_choice = (scores_proc + bias.to(scores.dtype).unsqueeze(0)).float()
+    grouped = scores_for_choice.view(num_tokens, n_group, num_experts_per_group)
+    if num_experts_per_group >= 2:
+        group_scores = grouped.topk(2, dim=-1).values.sum(dim=-1)
+    else:
+        group_scores = grouped.max(dim=-1).values
+    group_scores = group_scores.to(scores.dtype).float()
+    group_idx = torch.argsort(group_scores, dim=-1, descending=True, stable=True)[
+        :, :topk_group
+    ]
+    group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1.0)
+    score_mask = (
+        group_mask.unsqueeze(-1)
+        .expand(-1, -1, num_experts_per_group)
+        .reshape(num_tokens, num_experts)
+    )
+    tmp_scores = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
+    topk_ids = torch.argsort(tmp_scores, dim=-1, descending=True, stable=True)[:, :topk]
+    topk_weights = scores_f.gather(1, topk_ids)
+    if renormalize:
+        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+    topk_weights = topk_weights * routed_scaling_factor
+    return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+
 
 vendor_name = flag_gems.vendor_name
 
@@ -86,15 +130,6 @@ class GroupedTopKBenchmark(base.Benchmark):
 
 
 @pytest.mark.grouped_topk
-@pytest.mark.skipif(not HAS_VLLM, reason="Skipped due to missing vLLM grouped_topk")
-@pytest.mark.skipif(
-    utils.SkipVersion("vllm", "<0.9"),
-    reason="The version prior to 0.9 does not include the grouped_topk kernel.",
-)
-@pytest.mark.skipif(
-    utils.SkipVersion("torch", "<2.7"),
-    reason="The version prior to 2.7 is not compatible with VLLM.",
-)
 @pytest.mark.skipif(vendor_name == "metax", reason="#2891: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="#2891: Not working")
 @pytest.mark.skipif(vendor_name == "iluvatar", reason="#2891: Not working")
@@ -104,7 +139,7 @@ class GroupedTopKBenchmark(base.Benchmark):
 def test_grouped_topk_no_renorm():
     bench = GroupedTopKBenchmark(
         op_name="grouped_topk",
-        torch_op=vllm_grouped_topk,
+        torch_op=vllm_grouped_topk if HAS_VLLM else _torch_grouped_topk,
         dtypes=[torch.float32, torch.bfloat16],
         renormalize=False,
         scoring_func=0,
@@ -115,15 +150,6 @@ def test_grouped_topk_no_renorm():
 
 
 @pytest.mark.grouped_topk
-@pytest.mark.skipif(not HAS_VLLM, reason="Skipped due to missing vLLM grouped_topk")
-@pytest.mark.skipif(
-    utils.SkipVersion("vllm", "<0.9"),
-    reason="The version prior to 0.9 does not include the grouped_topk kernel.",
-)
-@pytest.mark.skipif(
-    utils.SkipVersion("torch", "<2.7"),
-    reason="The version prior to 2.7 is not compatible with VLLM.",
-)
 @pytest.mark.skipif(vendor_name == "metax", reason="#2891: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="#2891: Not working ")
 @pytest.mark.skipif(vendor_name == "iluvatar", reason="#2891: Not working")
@@ -133,7 +159,7 @@ def test_grouped_topk_no_renorm():
 def test_grouped_topk_score_0():
     bench = GroupedTopKBenchmark(
         op_name="grouped_topk",
-        torch_op=vllm_grouped_topk,
+        torch_op=vllm_grouped_topk if HAS_VLLM else _torch_grouped_topk,
         dtypes=[torch.float32, torch.bfloat16],
         renormalize=True,
         scoring_func=0,
@@ -144,15 +170,6 @@ def test_grouped_topk_score_0():
 
 
 @pytest.mark.grouped_topk
-@pytest.mark.skipif(not HAS_VLLM, reason="Skipped due to missing vLLM grouped_topk")
-@pytest.mark.skipif(
-    utils.SkipVersion("vllm", "<0.9"),
-    reason="The version prior to 0.9 does not include the grouped_topk kernel.",
-)
-@pytest.mark.skipif(
-    utils.SkipVersion("torch", "<2.7"),
-    reason="The version prior to 2.7 is not compatible with VLLM.",
-)
 @pytest.mark.skipif(vendor_name == "metax", reason="#2891: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="#2891: Not working")
 @pytest.mark.skipif(vendor_name == "iluvatar", reason="#2891: Not working")
@@ -162,7 +179,7 @@ def test_grouped_topk_score_0():
 def test_grouped_topk_score_1():
     bench = GroupedTopKBenchmark(
         op_name="grouped_topk",
-        torch_op=vllm_grouped_topk,
+        torch_op=vllm_grouped_topk if HAS_VLLM else _torch_grouped_topk,
         dtypes=[torch.float32, torch.bfloat16],
         renormalize=True,
         scoring_func=1,

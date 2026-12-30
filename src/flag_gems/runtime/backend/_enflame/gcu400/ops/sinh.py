@@ -153,7 +153,7 @@ def _launch_sinh_flat(inp, out, N_total, itemsize, dtype):
             )
 
 
-def sinh(A):
+def _sinh_forward(A):
     logger.debug("GEMS_ENFLAME_GCU400 SINH")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return sinh_kernel(A)
@@ -165,6 +165,30 @@ def sinh(A):
 
     _launch_sinh_flat(inp, out, N_total, inp.element_size(), inp.dtype)
     return out
+
+
+class SinhFunction(torch.autograd.Function):
+    """Autograd entry: the flat kernel returns a plain tensor and needs a grad_fn."""
+
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        return _sinh_forward(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        from .cosh__opt import cosh
+        from .mul import mul
+
+        return mul(grad_output, cosh(A))
+
+
+def sinh(A):
+    logger.debug("GEMS_ENFLAME_GCU400 SINH")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return SinhFunction.apply(A)
+    return _sinh_forward(A)
 
 
 def sinh_(A):

@@ -51,52 +51,62 @@ weight: 10
 
 ## 2. `rule-check.yaml` — 静态规则检查
 
-**触发条件：** `pull_request` 事件，类型为 `opened`、`reopened`、`synchronize`；
-此外推送到 `master` 分支时也会触发。
+目标分支为 `master` 的 PR 在 `opened`、`reopened`、`synchronize` 和
+`edited` 事件上触发此工作流。向 `master` 推送和该分支的 `merge_group`
+事件也会触发。
 
-单个作业 `rule-check-required` 在 `ubuntu-latest` 上运行（超时 15 分钟），
-按顺序执行下列步骤。它使用带完整历史的普通 `actions/checkout`，因为“变更算子”
-步骤需要对比 PR 基线与头部提交。
+`rule-check-required` 作业运行在 GitHub 托管的 `ubuntu-latest` runner 上，
+超时为 15 分钟。检出时使用 `fetch-depth: 0`，保留 `base...head` 差异比较
+所需的提交历史。通过 `blob:none` 按检出和检查的需要下载文件内容。
 
-首先运行 `pre-commit`，即贡献者通过 `pre-commit install` 在本地执行的同一组钩子。
-PR 上只检查该 PR 改动的文件（`--from-ref`/`--to-ref`）；推送到 `master` 时检查
-整个代码树。钩子失败会让作业立即失败。
+PR 和推送都会在 CPU 上运行 CI 工具及规则的测试。PR 上的 `pre-commit` 通过
+`--from-ref` 和 `--to-ref` 检查变更文件。推送到 `master` 时检查整个代码树。
 
-在 PR 上，随后运行 `tools/ci_checks/` 下的轻量级 Python 脚本。
-`derive_changed_operators.py` 依据 `conf/operators.yaml` 和
-`conf/deprecated_operators.yaml`，把 PR 基线与头部提交之间变更的文件映射为算子
-ID；与算子相关的步骤只有在检测到变更时才会运行：
+对于 PR，`derive_changed_operators.py` 将变更文件映射到
+`conf/operators.yaml` 和 `conf/deprecated_operators.yaml` 中的算子 ID。
+检测到算子或算子清单元数据发生变更时，工作流运行对应的算子检查。
 
 | 步骤 | 运行时机 | 检查内容 |
 |---|---|---|
-| `check-operators-yaml` | 有算子变更 | 新增/变更的算子是否在 `conf/operators.yaml` 中正确注册 |
-| `check-init-exports` | 每个 PR | `__init__.py` 中导出的算子是否已注册，以及反向的一致性检查 |
-| `check-backend-imports` | 每个 PR | 厂商后端代码引用的名称在共享代码（`utils/`、`runtime/`、`ops/`）中仍然存在，避免重命名破坏自身 CI 不会运行的厂商后端 |
-| `check-kernelgen-tests` | 有算子变更 | 测试文件是否调用了 `use_gems()`（会绕过与参考实现的比较） |
-| `check-operator-markers` | 有算子变更 | 每个算子是否都有对应的测试文件和匹配的 `@pytest.mark.<id>` 标记 |
-| `check-aten-operators` | 有算子变更 | `operators.yaml` 中的 `for:` 字段是否为合法的 ATen 算子名称 |
-| `check-no-torch-fallback` | 每个 PR | PR 在算子代码中新增的行不得调用 PyTorch 计算接口（详见下文） |
-| `check-api-logs` | 有算子变更 | （仅警告）算子是否遵循 API 日志规范 |
-| `check-benchmark-coverage` | 有算子变更 | （仅警告）变更的算子是否有对应的性能测试文件 |
+| `check-operators-yaml` | 有算子变更 | 必填字段、ID 唯一性、排序及新增算子的阶段版本 |
+| `check-init-exports` | 每个 PR | 检查 `__all__` 和 `_FULL_CONFIG` 的排序及重复项 |
+| `check-exported-symbols` | 每个 PR | 算子导出已在清单中声明，正式算子 ID 有完全同名的导出 |
+| `check-backend-imports` | 每个 PR | 厂商后端从共享 FlagGems 代码导入的名称可以解析 |
+| `check-direct-ops-imports` | 每个 PR | 测试和基准对可分发算子使用顶层 `flag_gems.<name>` API |
+| `check-kernelgen-tests` | 有算子变更 | 变更的测试代码遵循对 `use_gems()` 调用的限制 |
+| `check-operator-markers` | 有算子变更 | 每个受检算子都有带预期 pytest marker 的测试 |
+| `check-aten-operators` | 有算子变更 | `for` 字段中的 ATen 名称符合命名规则 |
+| `check-no-torch-fallback` | 每个 PR | 算子代码新增行遵循对 PyTorch 计算调用的限制 |
+| `check-api-logs` | 有算子变更 | 按注册 ID 找到的变更算子函数使用规定的日志前缀和算子名 |
+| `check-benchmark-coverage` | 有算子变更 | 缺少基准覆盖时发出警告 |
 
-上述阻塞型检查（除最后两项外）都以 `continue-on-error` 运行，因此一项失败不会
-掩盖其他项。随后由最后的 `Verify required checks passed` 步骤在其中任何一项
-失败时让作业失败。两个仅警告的脚本始终以状态码 0 退出，只输出 `::warning` 注解。
+表中的阻塞检查使用 `continue-on-error`，让作业可以一次报告多项失败。
+任一阻塞检查失败时，最后的 `Verify required checks passed` 步骤会让作业失败。
+作业还会依据模板检查 PR 描述。
 
-`check-no-torch-fallback` 只检查 PR 在 `ops/`、`fused/`、`experimental_ops/`
-以及各厂商后端 `ops/`、`fused/`、`fla/` 目录中新增的行，存量违规不会被报告。
-它会拦截 `torch.<op>()`、`torch.nn.functional.*` 和 `torch.ops.aten.*` 调用；
-`torch.empty`、`torch.zeros`、`torch.cuda.*` 等内存分配和元数据接口允许使用。
-在行末添加 `# allow-torch-compute` 可豁免该行，评审时应对每处豁免提出质疑。
-本地可通过 `pre-commit` 钩子运行同一检查，它将工作区与 `HEAD` 比较；在 CI 中该
-比较结果为空，真正起拦截作用的是上面的独立步骤。
+`check-exported-symbols` 将 `conf/operators.yaml` 中的 `id` 与
+`src/flag_gems` 下算子包的 `__all__` 条目逐字匹配，前导下划线也须一致。
+`for` 字段用于声明 ATen schema。
+`conf/operators_without_exports.yaml` 记录尚无同名导出的存量 ID。
+清单外的缺项会使检查失败。清单中的算子在修改元数据或实现后仍无同名导出，
+或者正式算子 ID 失去最后一个同名导出时，检查也会失败。ID 获得同名导出或
+从 `conf/operators.yaml` 移除后，应将其从缺项清单中删除。
 
-不适用于某个 PR 的步骤会被跳过而不是失败，且该作业本身始终存在，因此分支保护
-规则可以直接要求 `rule-check / rule-check-required`。
+在仓库根目录运行 `python tools/ci_checks/check_exported_symbols.py` 可全量核对，
+结果包括清单中已有的缺项。
 
-`ci-report-feishu.yaml` 会监听 `rule-check` 的完成事件（`workflow_run`），
-将结果汇总上报到飞书多维表格（Bitable），即使 PR 来自 fork 仓库也能正常上报
-（因为 `workflow_run` 同样运行在基础仓库上下文中，具备访问 secrets 的权限）。
+`check-no-torch-fallback` 只检查 PR 在 `ops/`、`fused/`、
+`experimental_ops/` 及厂商后端 `ops/`、`fused/`、`fla/` 目录下新增的行。
+它检查 `torch.<op>()`、`torch.nn.functional.*` 和 `torch.ops.aten.*` 调用，
+允许使用 `torch.empty`、`torch.zeros`、`torch.cuda.*` 等内存分配和元数据接口。
+可使用 `# allow-torch-compute` 注释豁免单行。本地 pre-commit 钩子将工作区与
+`HEAD` 比较，CI 步骤则比较 PR 的提交版本。
+
+合并队列中，工作流跳过检查步骤，并报告同一个
+`rule-check / rule-check-required` 状态。分支保护可直接要求该作业通过。
+
+`ci-report-feishu.yaml` 监听 `rule-check` 的完成事件（`workflow_run`），
+将检查结果汇总到飞书多维表格，包括来自 fork 的 PR。
 
 ## 3. `unittest.yaml` — 算子与后端测试
 
