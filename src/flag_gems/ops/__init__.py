@@ -1533,7 +1533,7 @@ from flag_gems.ops.ones_like import ones_like
 from flag_gems.ops.or_scalar import or_scalar
 from flag_gems.ops.or_tensor import or_tensor
 from flag_gems.ops.orgqr import orgqr, orgqr_out
-from flag_gems.ops.ormqr import ormqr
+from flag_gems.ops.ormqr import ormqr, ormqr_backward
 from flag_gems.ops.pad import constant_pad_nd, pad
 from flag_gems.ops.pad_sequence import pad_sequence
 from flag_gems.ops.padded_dense_to_jagged_forward import _padded_dense_to_jagged_forward
@@ -3536,6 +3536,7 @@ __all__ = [
     "orgqr",
     "orgqr_out",
     "ormqr",
+    "ormqr_backward",
     "pad",
     "pad_sequence",
     "pairwise_distance",
