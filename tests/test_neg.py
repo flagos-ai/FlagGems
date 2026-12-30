@@ -96,3 +96,16 @@ def test_neg_inplace_saved_constant():
     assert x._version == version + 1
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         loss.backward()
+
+
+@pytest.mark.neg
+@pytest.mark.neg_
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="KLX odd tail")
+@pytest.mark.parametrize("size", [65537, 65539, 131073])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_klx_neg_large_odd(size, dtype):
+    src = torch.randn(size, dtype=dtype)
+    x = src.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.neg(x), -src)
+    flag_gems.neg_(x)
+    utils.gems_assert_equal(x, -src)
