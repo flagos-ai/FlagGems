@@ -437,8 +437,8 @@ backends:
     flagtree: flagtree==0.7.0+tsingmicro3.6
     env:
       KUIPER_PATH: /usr/local/kuiper
-      TX8_DEPS_ROOT: /usr/local/tx8_deps
-      LLVM_SYSPATH: /usr/local/llvm
+      TX8_DEPS_ROOT: /opt/tx8_deps
+      LLVM_SYSPATH: /opt/llvm
       PATH: /usr/local/kuiper/bin:${PATH}
       LLVM_BINARY_DIR: ${LLVM_SYSPATH}/bin
       PYTHONPATH: ${LLVM_SYSPATH}/python_packages/mlir_core
