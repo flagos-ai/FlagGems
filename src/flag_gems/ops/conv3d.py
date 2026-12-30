@@ -125,107 +125,123 @@ def conv3d_forward_kernel(
     pid_co = tl.program_id(1)
     pid_group = tl.program_id(2)
 
-    # caculate in_n out_depth out_height out_weight value in kernel
-    ni_do_ho_wo_offset = pid_ni_do_ho_wo * BLOCK_NI_DO_HO_WO + tl.arange(
-        0, BLOCK_NI_DO_HO_WO
-    )
-    ni_do_ho_offset = ni_do_ho_wo_offset // out_width
-    ni_do_offset = ni_do_ho_offset // out_height
-    in_n_point_value = ni_do_offset // out_depth
-    output_depth_point_value = ni_do_offset % out_depth
-    output_height_point_value = ni_do_ho_offset % out_height
-    output_width_point_value = ni_do_ho_wo_offset % out_width
-
     # Load the input and weight pointers. input and weight are of shape
     # [in_n, groups, in_c, input_height, input_width] and [groups, out_c, in_c, weight_height, weight_width]
     out_per_group_c = out_c // groups
     output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    input_pointer += (
-        input_n_stride * in_n_point_value + input_c_stride * pid_group * weight_c
-    )[:, None]
-    weight_pointer += (
-        weight_n_stride * output_c_offset
-        + weight_n_stride * pid_group * out_per_group_c
-    )[None, :]
-
-    accum = tl.zeros((BLOCK_NI_DO_HO_WO, BLOCK_CO), dtype=tl.float32)
     BLOCK_CI_COUNT = (weight_c + BLOCK_CI - 1) // BLOCK_CI
-    for dhwc in range(weight_depth * weight_height * weight_width * BLOCK_CI_COUNT):
-        c = (dhwc % BLOCK_CI_COUNT) * BLOCK_CI
-        dhw = dhwc // BLOCK_CI_COUNT
-        dh = dhw // weight_width
-        d = dh // weight_height
-        h = dh % weight_height
-        w = dhw % weight_width
+    total_blocks = (
+        in_n * out_depth * out_height * out_width + BLOCK_NI_DO_HO_WO - 1
+    ) // BLOCK_NI_DO_HO_WO
+    for pid in range(pid_ni_do_ho_wo, total_blocks, tl.num_programs(0)):
+        # caculate in_n out_depth out_height out_weight value in kernel
+        ni_do_ho_wo_offset = pid * BLOCK_NI_DO_HO_WO + tl.arange(0, BLOCK_NI_DO_HO_WO)
+        ni_do_ho_offset = ni_do_ho_wo_offset // out_width
+        ni_do_offset = ni_do_ho_offset // out_height
+        in_n_point_value = ni_do_offset // out_depth
+        output_depth_point_value = ni_do_offset % out_depth
+        output_height_point_value = ni_do_ho_offset % out_height
+        output_width_point_value = ni_do_ho_wo_offset % out_width
 
-        input_c_offset = c + tl.arange(0, BLOCK_CI)
-        input_depth_offset = (
-            d * dilation_depth - padding_depth + stride_depth * output_depth_point_value
-        )
-        input_height_offset = (
-            h * dilation_height
-            - padding_height
-            + stride_height * output_height_point_value
-        )
-        input_width_offset = (
-            w * dilation_width - padding_width + stride_width * output_width_point_value
-        )
-
-        curr_input_pointer = (
+        safe_n = tl.minimum(in_n_point_value, in_n - 1)
+        safe_oc = tl.minimum(output_c_offset, out_per_group_c - 1)
+        input_base_pointer = (
             input_pointer
-            + (input_c_stride * input_c_offset)[None, :]
-            + (input_depth_stride * input_depth_offset)[:, None]
-            + (input_height_stride * input_height_offset)[:, None]
-            + (input_width_stride * input_width_offset)[:, None]
+            + (input_n_stride * safe_n + input_c_stride * pid_group * weight_c)[:, None]
         )
-        curr_weight_pointer = (
+        weight_base_pointer = (
             weight_pointer
-            + (weight_c_stride * input_c_offset)[:, None]
-            + (weight_depth_stride * d)
-            + (weight_height_stride * h)
-            + (weight_width_stride * w)
+            + (
+                weight_n_stride * safe_oc
+                + weight_n_stride * pid_group * out_per_group_c
+            )[None, :]
         )
 
-        input_mask = (
+        accum = tl.zeros((BLOCK_NI_DO_HO_WO, BLOCK_CO), dtype=tl.float32)
+        for dhwc in range(weight_depth * weight_height * weight_width * BLOCK_CI_COUNT):
+            c = (dhwc % BLOCK_CI_COUNT) * BLOCK_CI
+            dhw = dhwc // BLOCK_CI_COUNT
+            dh = dhw // weight_width
+            d = dh // weight_height
+            h = dh % weight_height
+            w = dhw % weight_width
+
+            input_c_offset = c + tl.arange(0, BLOCK_CI)
+            input_depth_offset = (
+                d * dilation_depth
+                - padding_depth
+                + stride_depth * output_depth_point_value
+            )
+            input_height_offset = (
+                h * dilation_height
+                - padding_height
+                + stride_height * output_height_point_value
+            )
+            input_width_offset = (
+                w * dilation_width
+                - padding_width
+                + stride_width * output_width_point_value
+            )
+
+            safe_ic = tl.where(input_c_offset < weight_c, input_c_offset, 0)
+            safe_d = tl.minimum(tl.maximum(input_depth_offset, 0), input_depth - 1)
+            safe_h = tl.minimum(tl.maximum(input_height_offset, 0), input_height - 1)
+            safe_w = tl.minimum(tl.maximum(input_width_offset, 0), input_width - 1)
+            curr_input_pointer = (
+                input_base_pointer
+                + (input_c_stride * safe_ic)[None, :]
+                + (input_depth_stride * safe_d)[:, None]
+                + (input_height_stride * safe_h)[:, None]
+                + (input_width_stride * safe_w)[:, None]
+            )
+            curr_weight_pointer = (
+                weight_base_pointer
+                + (weight_c_stride * safe_ic)[:, None]
+                + (weight_depth_stride * d)
+                + (weight_height_stride * h)
+                + (weight_width_stride * w)
+            )
+
+            input_mask = (
+                (in_n_point_value < in_n)[:, None]
+                & (input_c_offset < weight_c)[None, :]
+                & (0 <= input_depth_offset)[:, None]
+                & (input_depth_offset < input_depth)[:, None]
+                & (0 <= input_height_offset)[:, None]
+                & (input_height_offset < input_height)[:, None]
+                & (0 <= input_width_offset)[:, None]
+                & (input_width_offset < input_width)[:, None]
+            )
+            weight_mask = (input_c_offset < weight_c)[:, None] & (
+                output_c_offset < out_per_group_c
+            )[None, :]
+
+            input_block = tl.load(curr_input_pointer, mask=input_mask)
+            weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
+
+            accum += tl.dot(input_block, weight_block, allow_tf32=False)
+        bias_pointer_cur = bias_pointer + (
+            (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[None, :]
+        )
+        mask_bias = (output_c_offset < out_per_group_c)[None, :]
+        bias = tl.load(bias_pointer_cur, mask_bias).to(tl.float32)
+        accum += bias
+        output_pointer_cur = output_pointer + (
+            (output_n_stride * safe_n)[:, None]
+            + (output_c_stride * (pid_group * out_per_group_c + safe_oc))[None, :]
+            + (output_depth_stride * output_depth_point_value)[:, None]
+            + (output_height_stride * output_height_point_value)[:, None]
+            + (output_width_stride * output_width_point_value)[:, None]
+        )
+        output_mask = (
             (in_n_point_value < in_n)[:, None]
-            & (input_c_offset < weight_c)[None, :]
-            & (0 <= input_depth_offset)[:, None]
-            & (input_depth_offset < input_depth)[:, None]
-            & (0 <= input_height_offset)[:, None]
-            & (input_height_offset < input_height)[:, None]
-            & (0 <= input_width_offset)[:, None]
-            & (input_width_offset < input_width)[:, None]
+            & (output_c_offset < out_per_group_c)[None, :]
+            & (output_depth_point_value < out_depth)[:, None]
+            & (output_height_point_value < out_height)[:, None]
+            & (output_width_point_value < out_width)[:, None]
         )
-        weight_mask = (input_c_offset < weight_c)[:, None] & (
-            output_c_offset < out_per_group_c
-        )[None, :]
 
-        input_block = tl.load(curr_input_pointer, mask=input_mask)
-        weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
-
-        accum += tl.dot(input_block, weight_block, allow_tf32=False)
-    bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
-        None, :
-    ]
-    mask_bias = (output_c_offset < out_per_group_c)[None, :]
-    bias = tl.load(bias_pointer, mask_bias).to(tl.float32)
-    accum += bias
-    output_pointer += (
-        (output_n_stride * in_n_point_value)[:, None]
-        + (output_c_stride * (pid_group * out_per_group_c + output_c_offset))[None, :]
-        + (output_depth_stride * output_depth_point_value)[:, None]
-        + (output_height_stride * output_height_point_value)[:, None]
-        + (output_width_stride * output_width_point_value)[:, None]
-    )
-    output_mask = (
-        (in_n_point_value < in_n)[:, None]
-        & (output_c_offset < out_per_group_c)[None, :]
-        & (output_depth_point_value < out_depth)[:, None]
-        & (output_height_point_value < out_height)[:, None]
-        & (output_width_point_value < out_width)[:, None]
-    )
-
-    tl.store(output_pointer, accum, mask=output_mask)
+        tl.store(output_pointer_cur, accum, mask=output_mask)
 
 
 # class Conv3d(torch.autograd.Function):
@@ -368,13 +384,17 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
     # BLOCK_CO along the out_c,
     # one group per cat
-    grid = lambda META: (
-        triton.cdiv(
+    def grid(META):
+        blocks = triton.cdiv(
             in_n * out_depth * out_height * out_width, META["BLOCK_NI_DO_HO_WO"]
-        ),
-        triton.cdiv(out_c // groups, META["BLOCK_CO"]),
-        groups,
-    )
+        )
+        if input.device.type == "npu":
+            blocks = min(blocks, 8192)
+        return (
+            blocks,
+            triton.cdiv(out_c // groups, META["BLOCK_CO"]),
+            groups,
+        )
 
     if bias is None:
         bias_pointer = torch.zeros(out_c, device=input.device, dtype=output_dtype)

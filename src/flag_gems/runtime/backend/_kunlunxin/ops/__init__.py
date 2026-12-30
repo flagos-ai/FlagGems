@@ -19,6 +19,7 @@ from .__rshift__ import __rshift__  # noqa: F401
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
+from ._batch_norm_impl_index import batch_norm_impl_index
 from ._batch_norm_impl_index import batch_norm_impl_index as _batch_norm_impl_index
 from ._batch_norm_no_update import _batch_norm_no_update
 from ._batch_norm_with_update_functional import _batch_norm_with_update_functional
@@ -136,6 +137,7 @@ from ._foreach_mul_list_ import _foreach_mul__List
 from ._foreach_neg import _foreach_neg, _foreach_neg_
 from ._foreach_pow_list import _foreach_pow_List  # noqa: F401
 from ._foreach_pow_list_ import _foreach_pow__List  # noqa: F401
+from ._foreach_reciprocal_ import _foreach_reciprocal_
 from ._foreach_reduction import (  # noqa: F401
     _foreach_max,
     _foreach_norm,
@@ -180,7 +182,6 @@ from ._foreach_unary import (  # noqa: F401
     _foreach_exp,
     _foreach_log10,
     _foreach_log10_,
-    _foreach_reciprocal_,
     _foreach_rsqrt,
     _foreach_rsqrt_,
     _foreach_sqrt_,
@@ -278,6 +279,7 @@ from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
 from ._thnn_fused_lstm_cell_backward import _thnn_fused_lstm_cell_backward
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
+from ._unsafe_masked_index import _unsafe_masked_index, unsafe_masked_index_backward
 from ._unsafe_masked_index_put_accumulate import (
     _unsafe_masked_index_put_accumulate,
     unsafe_masked_index_put_accumulate_backward,
@@ -702,6 +704,7 @@ from .ge import (
     greater_equal_scalar_,
     greater_equal_tensor_,
 )
+from .ge_backward_ import ge_backward_
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_  # noqa: F401
 from .geqrf import geqrf
@@ -731,6 +734,7 @@ from .hardsigmoid import hardsigmoid, hardsigmoid_, hardsigmoid_out
 from .hardsigmoid_backward import hardsigmoid_backward  # noqa: F401
 from .hardswish_ import hardswish_  # noqa: F401
 from .hardtanh import hardtanh, hardtanh_out  # noqa: F401
+from .hardtanh_ import hardtanh_  # noqa: F401
 from .hardtanh_backward import hardtanh_backward  # noqa: F401
 from .hash_tensor import hash_tensor
 from .heaviside_ import heaviside_  # noqa: F401
@@ -878,7 +882,7 @@ from .lstm import lstm
 from .lstm_cell import lstm_cell
 from .lt import less_, less_scalar_, lt, lt_, lt_scalar, lt_scalar_
 from .lu_solve import lu_solve, lu_solve_out
-from .lu_unpack import lu_unpack, lu_unpack_out
+from .lu_unpack import lu_unpack, lu_unpack_backward, lu_unpack_out
 from .make_dual_copy import _make_dual_copy_out  # noqa: F401
 from .margin_ranking_loss import margin_ranking_loss
 from .masked_fill import masked_fill, masked_fill_
@@ -972,8 +976,10 @@ from .nllloss import (
     nll_loss2d,
     nll_loss2d_backward,
     nll_loss2d_forward,
+    nll_loss2d_forward_backward,
     nll_loss_backward,
     nll_loss_forward,
+    nll_loss_forward_backward,
     nll_loss_nd_backward,
     nll_loss_nd_forward,
 )
@@ -1018,6 +1024,14 @@ from .pow import (
 from .prelu import prelu
 from .prod import prod, prod_dim
 from .quantile import quantile
+from .quantize_per_tensor import (  # noqa: F401
+    quantize_per_tensor,
+    quantize_per_tensor_out,
+)
+from .quantized_batch_norm import (  # noqa: F401
+    quantized_batch_norm,
+    quantized_batch_norm_out,
+)
 from .quantized_lstm import quantized_lstm
 from .quantized_max_pool3d import quantized_max_pool3d, quantized_max_pool3d_out
 from .rad2deg import rad2deg, rad2deg_
@@ -1681,6 +1695,7 @@ __all__ = [
     "_thnn_fused_lstm_cell_backward_impl",
     "_transform_bias_rescale_qkv",
     "_unique2",
+    "_unsafe_masked_index",
     "_unsafe_masked_index_put_accumulate",
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
@@ -1798,6 +1813,7 @@ __all__ = [
     "baddbmm_out",
     "batch_norm",
     "batch_norm_backward",
+    "batch_norm_impl_index",
     "batch_norm_no_update",
     "batch_norm_stats",
     "batch_norm_update_stats",
@@ -2030,6 +2046,7 @@ __all__ = [
     "gcd_",
     "gcd_out",
     "ge",
+    "ge_backward_",
     "ge_scalar",
     "gelu",
     "gelu_",
@@ -2246,6 +2263,7 @@ __all__ = [
     "lu_solve",
     "lu_solve_out",
     "lu_unpack",
+    "lu_unpack_backward",
     "lu_unpack_out",
     "make_dual_copy",
     "margin_ranking_loss",
@@ -2351,8 +2369,10 @@ __all__ = [
     "nll_loss2d",
     "nll_loss2d_backward",
     "nll_loss2d_forward",
+    "nll_loss2d_forward_backward",
     "nll_loss_backward",
     "nll_loss_forward",
+    "nll_loss_forward_backward",
     "nll_loss_nd_backward",
     "nll_loss_nd_forward",
     "nnpack_spatial_convolution",
@@ -2401,6 +2421,10 @@ __all__ = [
     "prod",
     "prod_dim",
     "quantile",
+    "quantize_per_tensor",
+    "quantize_per_tensor_out",
+    "quantized_batch_norm",
+    "quantized_batch_norm_out",
     "quantized_lstm",
     "quantized_max_pool3d",
     "quantized_max_pool3d_out",
@@ -2671,6 +2695,7 @@ __all__ = [
     "unique_dim_consecutive",
     "unsafe_index",
     "unsafe_index_backward",
+    "unsafe_masked_index_backward",
     "unsafe_masked_index_put_accumulate_backward",
     "upsample_bilinear2d",
     "upsample_linear1d",
@@ -2936,6 +2961,36 @@ def _patch_div_backward_ops_module():
 
 
 _patch_div_backward_ops_module()
+
+
+# --- Route ge_backward_ (including _GeInplace.backward) to the vendor kernel ----
+# ``_GeInplace.backward`` in flag_gems.ops.ge_ resolves ``ge_backward_`` through
+# its module globals; SpecOpRegistrar only swaps the top-level
+# ``flag_gems.ge_backward_``.  Patch the module global so both the public API
+# and the in-place autograd bridge use the XPU zero-fill kernel (the generic
+# masked kernel is ~5-6x slower on large gradients and skips DY when NX == 0).
+_ge_backward_ops_patched = False
+
+
+def _patch_ge_backward_ops_module():
+    global _ge_backward_ops_patched
+    if _ge_backward_ops_patched:
+        return
+    _ge_backward_ops_patched = True
+
+    import importlib
+
+    try:
+        _ge_backward_module = importlib.import_module("flag_gems.ops.ge_")
+    except ImportError:
+        # ``flag_gems.ops`` is not bound yet when a backend is imported
+        # directly as a package; the SpecOpRegistrar top-level swap still
+        # applies in that case.
+        return
+    _ge_backward_module.ge_backward_ = ge_backward_
+
+
+_patch_ge_backward_ops_module()
 
 
 # --- Route flag_gems.ops.cumsum_backward.cumsum_backward to the vendor kernel ----
