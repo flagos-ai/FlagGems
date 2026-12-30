@@ -229,7 +229,6 @@
 - sparse_compressed_tensor_backward
 - sparse_mask_backward
 - sparse_mask_projection
-- sparse_mm
 - sparse_mm_reduce_impl
 - sparse_mm_reduce_impl_backward
 - sparse_sampled_addmm_backward
