@@ -34,7 +34,8 @@ Runs the entire operator test suite (not just changed operators):
 
 - `cpp-op` — the full C++ extension test suite.
 - `triton-test` — `tools/test-op.sh` with `CHANGED_FILES=__ALL__`, which
-  expands to every `tests/test*.py` file. It runs as 8 matrix shards through
+  discovers test files under `tests/`, excludes `tests/deprecated/`, and applies
+  the blacklist described below. It runs as 8 matrix shards through
   the shared `triton-test.yaml` workflow on the `nvidia-a100-0` runner
   (a pod with one **NVIDIA A100-40G** GPU, running the
   `nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3` image, configured by the
@@ -53,6 +54,49 @@ Runs the entire operator test suite (not just changed operators):
   See [Shared backend testing](backend-testing.md).
 - `examples` — `tools/test-examples.sh` against all example/model tests, on
   the `nvidia-a100-0` runner inside the same container image as `triton-test`.
+
+### Full-suite test blacklists
+
+`tools/test-op.sh` loads these blacklists only in full-suite mode
+(`CHANGED_FILES=__ALL__`). They do not affect incremental PR tests.
+
+| Job | Blacklist file | Additional loading condition |
+| --- | --- | --- |
+| `triton-test` | [`tools/daily-triton-test-blacklist.txt`](https://github.com/flagos-ai/FlagGems/blob/master/tools/daily-triton-test-blacklist.txt) | `DAILY_TRITON_TEST=1` |
+| `ascend-op` | [`tools/ascend-daily-op-blacklist.txt`](https://github.com/flagos-ai/FlagGems/blob/master/tools/ascend-daily-op-blacklist.txt) | `BACKEND` contains `ascend` |
+
+Use one whitespace-free selector per line, optionally followed by `#` and the
+CI run ID and failure reason. Blank lines and comment lines are ignored.
+`tests/test_example.py` excludes the whole file before sharding, whereas
+`tests/test_example.py::test_example[case0]` is passed to pytest `--deselect`
+as a node ID prefix and excludes only matching cases. Fix straightforward
+regressions first. If a confirmed failure cannot be fixed immediately, use the
+narrowest selector and verify the selected cases with `pytest --collect-only`.
+Do not blacklist runner, network, or dependency-installation failures. Remove
+the entry once the root cause is fixed and the test passes again.
+
+### Triage failures with `flaggems-daily-fix`
+
+Start Codex CLI from a FlagGems checkout containing
+[`flaggems-daily-fix`](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-daily-fix/SKILL.md)
+and make sure `gh` can read GitHub Actions logs. In the Codex prompt, specify
+`$flaggems-daily-fix`, the daily run URL or ID, and the job to investigate. For example:
+
+```text
+$flaggems-daily-fix Investigate triton-test in daily run <run-id> and retest on an idle local GPU.
+$flaggems-daily-fix Investigate ascend-op in daily run <run-id> and retest on an idle local NPU.
+```
+
+The skill uses `gh` to inspect failed shards for the selected job, separates
+test regressions from infrastructure failures, fixes straightforward issues,
+and adds confirmed cases that cannot be fixed immediately to the corresponding
+blacklist. For `triton-test` retests, check `nvidia-smi` for an idle GPU and
+isolate it with `CUDA_VISIBLE_DEVICES`. Reproducing `ascend-op` requires a
+configured Ascend environment and non-interactive `sudo` access: use
+`sudo -n -- npu-smi info` to check for an idle NPU and set
+`ASCEND_RT_VISIBLE_DEVICES` for the test process. If hardware, the runtime, or
+permissions are missing, report the confirmed findings and why a retest could
+not be run.
 
 ## `coverage.yaml` — publish coverage to the docs site
 
