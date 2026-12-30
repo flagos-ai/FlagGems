@@ -23,15 +23,33 @@ import flag_gems
 
 logger = logging.getLogger(__name__)
 
-# Match PyTorch ATen's cosine_embedding_loss denominator:
-# cos = dot / (sqrt(sum(x1^2) + 1e-12) * sqrt(sum(x2^2) + 1e-12)).
-# Keeping the 1e-12 epsilon inside each sqrt avoids both division by zero and
-# the ~0.98 error on small-norm vectors caused by adding 1e-8 outside the roots,
-# while taking separate square roots avoids float32 overflow on large norms.
+_NUM_PROGRAMS_CACHE = {}
+# Cap active tile elements by dtype (4096 for fp16/bf16, 2048 for fp32) so
+# 3x fp32 accumulators and upcast temporaries fit within double-buffered UB.
+_MAX_TILE_ELEMS_16BIT = 4096
+_MAX_TILE_ELEMS_32BIT = 2048
+
+
+def _get_num_programs(device: torch.device) -> int:
+    key = (device.type, device.index)
+    if key in _NUM_PROGRAMS_CACHE:
+        return _NUM_PROGRAMS_CACHE[key]
+    num_progs = 40
+    try:
+        dev_idx = device.index if device.index is not None else 0
+        props = triton.runtime.driver.active.utils.get_device_properties(dev_idx)
+        if "num_vectorcore" in props and props["num_vectorcore"]:
+            num_progs = int(props["num_vectorcore"])
+        elif "multiprocessor_count" in props and props["multiprocessor_count"]:
+            num_progs = int(props["multiprocessor_count"])
+    except Exception:
+        num_progs = 40 if device.type == "npu" else 128
+    _NUM_PROGRAMS_CACHE[key] = num_progs
+    return num_progs
 
 
 @triton.jit
-def _cosine_embedding_loss_elementwise_kernel(
+def _cosine_embedding_loss_2d_elementwise_kernel(
     x1_ptr,
     x2_ptr,
     y_ptr,
@@ -41,95 +59,292 @@ def _cosine_embedding_loss_elementwise_kernel(
     x1_stride0,
     x2_stride0,
     margin,
+    num_programs,
+    BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_D: tl.constexpr,
 ):
-    # One program per row: compute cosine similarity along the last dim, then
-    # the per-sample loss, and write it to out[row].
-    row = tl.program_id(axis=0).to(tl.int64)
-    if row >= n_rows:
-        return
+    pid = tl.program_id(axis=0)
+    offs_m_base = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, BLOCK_D)
+    if not EVEN_D:
+        mask_d = offs_d < d
+    x1_s0 = x1_stride0.to(tl.int64)
+    x2_s0 = x2_stride0.to(tl.int64)
 
-    cols = tl.arange(0, BLOCK_D)
-    mask = cols < d
+    n_tiles = tl.cdiv(n_rows, BLOCK_M)
+    base_tiles = n_tiles // num_programs
+    rem_tiles = n_tiles % num_programs
+    tile_start = pid * base_tiles + tl.minimum(pid, rem_tiles)
+    tile_end = tile_start + base_tiles + tl.where(pid < rem_tiles, 1, 0)
+    for tile_idx in range(tile_start, tile_end):
+        offs_m = tile_idx * BLOCK_M + offs_m_base
+        offs_m_i64 = offs_m.to(tl.int64)
+        x1_ptrs = x1_ptr + offs_m_i64[:, None] * x1_s0 + offs_d[None, :]
+        x2_ptrs = x2_ptr + offs_m_i64[:, None] * x2_s0 + offs_d[None, :]
 
-    x1 = tl.load(x1_ptr + row * x1_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
-    x2 = tl.load(x2_ptr + row * x2_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
+        if EVEN_M and EVEN_D:
+            x1 = tl.load(x1_ptrs).to(tl.float32)
+            x2 = tl.load(x2_ptrs).to(tl.float32)
+            y = tl.load(y_ptr + offs_m_i64).to(tl.float32)
+        elif EVEN_M:
+            mask = mask_d[None, :]
+            x1 = tl.load(x1_ptrs, mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x2_ptrs, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(y_ptr + offs_m_i64).to(tl.float32)
+        elif EVEN_D:
+            mask_m = offs_m < n_rows
+            mask = mask_m[:, None]
+            x1 = tl.load(x1_ptrs, mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x2_ptrs, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(y_ptr + offs_m_i64, mask=mask_m, other=0.0).to(tl.float32)
+        else:
+            mask_m = offs_m < n_rows
+            mask = mask_m[:, None] & mask_d[None, :]
+            x1 = tl.load(x1_ptrs, mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x2_ptrs, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(y_ptr + offs_m_i64, mask=mask_m, other=0.0).to(tl.float32)
 
-    dot = tl.sum(x1 * x2, axis=0)
-    norm1 = tl.sqrt(tl.sum(x1 * x1, axis=0) + 1e-12)
-    norm2 = tl.sqrt(tl.sum(x2 * x2, axis=0) + 1e-12)
-    cos = dot / (norm1 * norm2)
+        dot = tl.sum(x1 * x2, axis=1)
+        sq1 = tl.sum(x1 * x1, axis=1)
+        sq2 = tl.sum(x2 * x2, axis=1)
+        cos = dot * tl.rsqrt(sq1 + 1e-12) * tl.rsqrt(sq2 + 1e-12)
+        loss = tl.where(y > 0.0, 1.0 - cos, tl.maximum(cos - margin, 0.0))
 
-    y = tl.load(y_ptr + row).to(tl.float32)
-    # target == 1  -> 1 - cos ; target == -1 -> max(0, cos - margin)
-    is_pos = y > 0.0
-    loss = tl.where(is_pos, 1.0 - cos, tl.maximum(cos - margin, 0.0))
-
-    tl.store(out_ptr + row, loss)
+        if EVEN_M:
+            tl.store(out_ptr + offs_m_i64, loss.to(out_ptr.dtype.element_ty))
+        else:
+            mask_m = offs_m < n_rows
+            tl.store(
+                out_ptr + offs_m_i64, loss.to(out_ptr.dtype.element_ty), mask=mask_m
+            )
 
 
 @triton.jit
-def _cosine_embedding_loss_per_row_kernel(
+def _cosine_embedding_loss_2d_reduce_kernel(
     x1_ptr,
     x2_ptr,
     y_ptr,
-    mid_ptr,
+    out_ptr,
     n_rows,
     d,
     x1_stride0,
     x2_stride0,
     margin,
+    inv_scale,
+    num_programs,
+    BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    USE_ATOMIC: tl.constexpr,
 ):
-    # One program per sample-row: compute the per-row loss in float32 and write
-    # it to mid[row]. A 1D (BLOCK_D,) tile keeps every load well under Triton's
-    # per-tile numel limit regardless of the row count. The final reduction over
-    # mid is done by _cosine_embedding_loss_final_reduce_kernel.
-    row = tl.program_id(axis=0).to(tl.int64)
-    if row >= n_rows:
-        return
-    cols = tl.arange(0, BLOCK_D)
-    col_mask = cols < d
+    pid = tl.program_id(axis=0)
+    offs_m_base = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, BLOCK_D)
+    if not EVEN_D:
+        mask_d = offs_d < d
+    x1_s0 = x1_stride0.to(tl.int64)
+    x2_s0 = x2_stride0.to(tl.int64)
+    acc = tl.zeros((), dtype=tl.float32)
 
-    x1 = tl.load(x1_ptr + row * x1_stride0 + cols, mask=col_mask, other=0.0).to(
-        tl.float32
-    )
-    x2 = tl.load(x2_ptr + row * x2_stride0 + cols, mask=col_mask, other=0.0).to(
-        tl.float32
-    )
-    dot = tl.sum(x1 * x2, axis=0)
-    norm1 = tl.sqrt(tl.sum(x1 * x1, axis=0) + 1e-12)
-    norm2 = tl.sqrt(tl.sum(x2 * x2, axis=0) + 1e-12)
-    cos = dot / (norm1 * norm2)
+    n_tiles = tl.cdiv(n_rows, BLOCK_M)
+    base_tiles = n_tiles // num_programs
+    rem_tiles = n_tiles % num_programs
+    tile_start = pid * base_tiles + tl.minimum(pid, rem_tiles)
+    tile_end = tile_start + base_tiles + tl.where(pid < rem_tiles, 1, 0)
+    for tile_idx in range(tile_start, tile_end):
+        offs_m = tile_idx * BLOCK_M + offs_m_base
+        offs_m_i64 = offs_m.to(tl.int64)
+        x1_ptrs = x1_ptr + offs_m_i64[:, None] * x1_s0 + offs_d[None, :]
+        x2_ptrs = x2_ptr + offs_m_i64[:, None] * x2_s0 + offs_d[None, :]
 
-    y = tl.load(y_ptr + row).to(tl.float32)
-    is_pos = y > 0.0
-    loss = tl.where(is_pos, 1.0 - cos, tl.maximum(cos - margin, 0.0))
-    tl.store(mid_ptr + row, loss)
+        if EVEN_M and EVEN_D:
+            x1 = tl.load(x1_ptrs).to(tl.float32)
+            x2 = tl.load(x2_ptrs).to(tl.float32)
+            y = tl.load(y_ptr + offs_m_i64).to(tl.float32)
+        elif EVEN_M:
+            mask = mask_d[None, :]
+            x1 = tl.load(x1_ptrs, mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x2_ptrs, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(y_ptr + offs_m_i64).to(tl.float32)
+        elif EVEN_D:
+            mask_m = offs_m < n_rows
+            mask = mask_m[:, None]
+            x1 = tl.load(x1_ptrs, mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x2_ptrs, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(y_ptr + offs_m_i64, mask=mask_m, other=0.0).to(tl.float32)
+        else:
+            mask_m = offs_m < n_rows
+            mask = mask_m[:, None] & mask_d[None, :]
+            x1 = tl.load(x1_ptrs, mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x2_ptrs, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(y_ptr + offs_m_i64, mask=mask_m, other=0.0).to(tl.float32)
+
+        dot = tl.sum(x1 * x2, axis=1)
+        sq1 = tl.sum(x1 * x1, axis=1)
+        sq2 = tl.sum(x2 * x2, axis=1)
+        cos = dot * tl.rsqrt(sq1 + 1e-12) * tl.rsqrt(sq2 + 1e-12)
+        loss = tl.where(y > 0.0, 1.0 - cos, tl.maximum(cos - margin, 0.0))
+        if not EVEN_M:
+            mask_m = offs_m < n_rows
+            loss = tl.where(mask_m, loss, 0.0)
+        acc += tl.sum(loss, axis=0)
+
+    scaled = acc * inv_scale
+    if USE_ATOMIC:
+        tl.atomic_add(out_ptr, scaled)
+    else:
+        tl.store(out_ptr, scaled.to(out_ptr.dtype.element_ty))
 
 
 @triton.jit
-def _cosine_embedding_loss_final_reduce_kernel(
-    mid_ptr, out_ptr, mid_size, inv_scale, BLOCK_MID: tl.constexpr
+def _cosine_embedding_loss_1d_elementwise_kernel(
+    x1_ptr,
+    x2_ptr,
+    y_ptr,
+    out_ptr,
+    n_rows,
+    d,
+    x1_stride0,
+    x2_stride0,
+    margin,
+    num_programs,
+    BLOCK_D: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+    EVEN_D: tl.constexpr,
 ):
-    # Grid-stride reduction so a large partial-sum buffer does not require a
-    # single oversized block. Accumulate in float32. inv_scale folds the mean
-    # division into the kernel (inv_scale=1/n_rows for mean, 1.0 for sum) so the
-    # host never issues a tensor/scalar div that use_gems would re-dispatch.
-    offsets = tl.arange(0, BLOCK_MID).to(tl.int64)
-    acc = 0.0
-    for start in range(0, mid_size, BLOCK_MID):
-        idx = start + offsets
-        mask = idx < mid_size
-        vals = tl.load(mid_ptr + idx, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.sum(vals, axis=0)
-    # Store into out_ptr's own dtype so the host never issues a `.to()` cast
-    # (which use_gems would re-dispatch to a pointwise _to_copy kernel).
-    tl.store(out_ptr, (acc * inv_scale).to(out_ptr.dtype.element_ty))
+    pid = tl.program_id(axis=0)
+    offs = tl.arange(0, BLOCK_D)
+    if SINGLE_PASS and not EVEN_D:
+        mask_d = offs < d
+    x1_s0 = x1_stride0.to(tl.int64)
+    x2_s0 = x2_stride0.to(tl.int64)
+
+    base_rows = n_rows // num_programs
+    rem_rows = n_rows % num_programs
+    row_start = pid * base_rows + tl.minimum(pid, rem_rows)
+    row_end = row_start + base_rows + tl.where(pid < rem_rows, 1, 0)
+    for row in range(row_start, row_end):
+        row_i64 = row.to(tl.int64)
+        x1_base = x1_ptr + row_i64 * x1_s0
+        x2_base = x2_ptr + row_i64 * x2_s0
+
+        if SINGLE_PASS:
+            if EVEN_D:
+                x1 = tl.load(x1_base + offs).to(tl.float32)
+                x2 = tl.load(x2_base + offs).to(tl.float32)
+            else:
+                x1 = tl.load(x1_base + offs, mask=mask_d, other=0.0).to(tl.float32)
+                x2 = tl.load(x2_base + offs, mask=mask_d, other=0.0).to(tl.float32)
+            dot = tl.sum(x1 * x2, axis=0)
+            sq1 = tl.sum(x1 * x1, axis=0)
+            sq2 = tl.sum(x2 * x2, axis=0)
+        else:
+            dot_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+            sq1_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+            sq2_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+            for off in range(0, d, BLOCK_D):
+                cols = off + offs
+                if EVEN_D:
+                    x1 = tl.load(x1_base + cols).to(tl.float32)
+                    x2 = tl.load(x2_base + cols).to(tl.float32)
+                else:
+                    mask = cols < d
+                    x1 = tl.load(x1_base + cols, mask=mask, other=0.0).to(tl.float32)
+                    x2 = tl.load(x2_base + cols, mask=mask, other=0.0).to(tl.float32)
+                dot_vec += x1 * x2
+                sq1_vec += x1 * x1
+                sq2_vec += x2 * x2
+            dot = tl.sum(dot_vec, axis=0)
+            sq1 = tl.sum(sq1_vec, axis=0)
+            sq2 = tl.sum(sq2_vec, axis=0)
+
+        cos = dot * tl.rsqrt(sq1 + 1e-12) * tl.rsqrt(sq2 + 1e-12)
+        y = tl.load(y_ptr + row_i64).to(tl.float32)
+        loss = tl.where(y > 0.0, 1.0 - cos, tl.maximum(cos - margin, 0.0))
+        tl.store(out_ptr + row_i64, loss.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _cosine_embedding_loss_1d_reduce_kernel(
+    x1_ptr,
+    x2_ptr,
+    y_ptr,
+    out_ptr,
+    n_rows,
+    d,
+    x1_stride0,
+    x2_stride0,
+    margin,
+    inv_scale,
+    num_programs,
+    BLOCK_D: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    USE_ATOMIC: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    offs = tl.arange(0, BLOCK_D)
+    if SINGLE_PASS and not EVEN_D:
+        mask_d = offs < d
+    x1_s0 = x1_stride0.to(tl.int64)
+    x2_s0 = x2_stride0.to(tl.int64)
+    acc = tl.zeros((), dtype=tl.float32)
+
+    base_rows = n_rows // num_programs
+    rem_rows = n_rows % num_programs
+    row_start = pid * base_rows + tl.minimum(pid, rem_rows)
+    row_end = row_start + base_rows + tl.where(pid < rem_rows, 1, 0)
+    for row in range(row_start, row_end):
+        row_i64 = row.to(tl.int64)
+        x1_base = x1_ptr + row_i64 * x1_s0
+        x2_base = x2_ptr + row_i64 * x2_s0
+
+        if SINGLE_PASS:
+            if EVEN_D:
+                x1 = tl.load(x1_base + offs).to(tl.float32)
+                x2 = tl.load(x2_base + offs).to(tl.float32)
+            else:
+                x1 = tl.load(x1_base + offs, mask=mask_d, other=0.0).to(tl.float32)
+                x2 = tl.load(x2_base + offs, mask=mask_d, other=0.0).to(tl.float32)
+            dot = tl.sum(x1 * x2, axis=0)
+            sq1 = tl.sum(x1 * x1, axis=0)
+            sq2 = tl.sum(x2 * x2, axis=0)
+        else:
+            dot_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+            sq1_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+            sq2_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+            for off in range(0, d, BLOCK_D):
+                cols = off + offs
+                if EVEN_D:
+                    x1 = tl.load(x1_base + cols).to(tl.float32)
+                    x2 = tl.load(x2_base + cols).to(tl.float32)
+                else:
+                    mask = cols < d
+                    x1 = tl.load(x1_base + cols, mask=mask, other=0.0).to(tl.float32)
+                    x2 = tl.load(x2_base + cols, mask=mask, other=0.0).to(tl.float32)
+                dot_vec += x1 * x2
+                sq1_vec += x1 * x1
+                sq2_vec += x2 * x2
+            dot = tl.sum(dot_vec, axis=0)
+            sq1 = tl.sum(sq1_vec, axis=0)
+            sq2 = tl.sum(sq2_vec, axis=0)
+
+        cos = dot * tl.rsqrt(sq1 + 1e-12) * tl.rsqrt(sq2 + 1e-12)
+        y = tl.load(y_ptr + row_i64).to(tl.float32)
+        loss = tl.where(y > 0.0, 1.0 - cos, tl.maximum(cos - margin, 0.0))
+        acc += loss
+
+    scaled = acc * inv_scale
+    if USE_ATOMIC:
+        tl.atomic_add(out_ptr, scaled)
+    else:
+        tl.store(out_ptr, scaled.to(out_ptr.dtype.element_ty))
 
 
 def _normalize_reduction(reduction):
-    # Accept both string and enum/int forms: 0=none,1=mean,2=sum
     if isinstance(reduction, str):
         r = reduction.lower()
         if r == "none":
@@ -149,7 +364,8 @@ def _normalize_reduction(reduction):
 def _check_tensors(input1: torch.Tensor, input2: torch.Tensor, target: torch.Tensor):
     if input1.device.type != flag_gems.device or input2.device.type != flag_gems.device:
         raise AssertionError(
-            f"cosine_embedding_loss: inputs must be {flag_gems.device} tensors for Triton kernel."
+            f"cosine_embedding_loss: inputs must be {flag_gems.device} "
+            "tensors for Triton kernel."
         )
     if input1.device != input2.device or input1.device != target.device:
         raise AssertionError(
@@ -163,7 +379,6 @@ def _check_tensors(input1: torch.Tensor, input2: torch.Tensor, target: torch.Ten
         raise AssertionError(
             "cosine_embedding_loss: inputs must have at least one dimension."
         )
-    # target is (N,) for batched inputs (input.ndim >= 2); for 1-D inputs target is ().
     expected_target_shape = input1.shape[:-1] if input1.dim() >= 2 else ()
     if target.shape != expected_target_shape:
         raise AssertionError(
@@ -191,7 +406,6 @@ def cosine_embedding_loss(
     red = _normalize_reduction(reduction)
     margin = float(margin)
 
-    # Flatten leading dims so the last dim is D and the row count is N.
     x1 = input1.reshape(-1, input1.shape[-1])
     x2 = input2.reshape(-1, input2.shape[-1])
     y = target.reshape(-1) if target.numel() > 0 else target
@@ -201,51 +415,168 @@ def cosine_embedding_loss(
     x2_stride0 = x2.stride(0)
 
     if red == 0:
-        # reduction = 'none'
         out = torch.empty((n_rows,), device=input1.device, dtype=input1.dtype)
         if n_rows == 0:
-            return out
-        BLOCK_D = triton.next_power_of_2(d)
-        _cosine_embedding_loss_elementwise_kernel[(n_rows,)](
-            x1, x2, y, out, n_rows, d, x1_stride0, x2_stride0, margin, BLOCK_D=BLOCK_D
-        )
-        # Restore the leading shape (target shape).
-        return out.reshape(target.shape) if target.numel() != n_rows else out
+            return out.reshape(target.shape)
     else:
-        # reduction = 'mean' (1) or 'sum' (2)
         if n_rows == 0:
-            # Follow PyTorch behavior: sum -> 0, mean -> NaN
             if red == 2:
                 return torch.zeros((), device=input1.device, dtype=input1.dtype)
-            else:
-                return torch.full(
-                    (), float("nan"), device=input1.device, dtype=input1.dtype
+            return torch.full(
+                (), float("nan"), device=input1.device, dtype=input1.dtype
+            )
+
+    elem_size = input1.element_size()
+    max_elems = _MAX_TILE_ELEMS_16BIT if elem_size <= 2 else _MAX_TILE_ELEMS_32BIT
+    max_progs = _get_num_programs(input1.device)
+    inv_scale = 1.0 if red == 2 else (1.0 / float(n_rows))
+
+    # Regime A: 2D multi-row tile when d <= max_elems and BLOCK_M > 1
+    if d <= max_elems:
+        BLOCK_D = triton.next_power_of_2(max(d, 1))
+        # Preserve multi-core parallelism on small/medium row counts (e.g. 64->bm=8)
+        # while capping BLOCK_M at 16 for optimal UB vectorization.
+        max_bm = min(16, max(1, max_elems // BLOCK_D))
+        if n_rows >= 16:
+            target_bm = max(1, triton.next_power_of_2(n_rows) // 8)
+            max_bm = min(max_bm, target_bm)
+        BLOCK_M = min(triton.next_power_of_2(max(n_rows, 1)), max_bm)
+
+        if BLOCK_M > 1:
+            n_tiles = triton.cdiv(n_rows, BLOCK_M)
+            even_m = (n_rows % BLOCK_M) == 0
+            even_d = d == BLOCK_D
+            num_programs = min(n_tiles, max_progs)
+
+            if red == 0:
+                _cosine_embedding_loss_2d_elementwise_kernel[(num_programs,)](
+                    x1,
+                    x2,
+                    y,
+                    out,
+                    n_rows,
+                    d,
+                    x1_stride0,
+                    x2_stride0,
+                    margin,
+                    num_programs,
+                    BLOCK_M=BLOCK_M,
+                    BLOCK_D=BLOCK_D,
+                    EVEN_M=even_m,
+                    EVEN_D=even_d,
                 )
-        BLOCK_D = triton.next_power_of_2(d)
-        # Stage 1: one program per row writes its float32 loss into mid.
-        mid_size = n_rows
-        block_mid = min(1024, triton.next_power_of_2(mid_size))
-        mid = torch.empty((mid_size,), device=input1.device, dtype=torch.float32)
-        _cosine_embedding_loss_per_row_kernel[(n_rows,)](
+                return out.reshape(target.shape) if out.shape != target.shape else out
+
+            use_atomic = num_programs > 1
+            if use_atomic:
+                out_f32 = torch.zeros((), device=input1.device, dtype=torch.float32)
+                _cosine_embedding_loss_2d_reduce_kernel[(num_programs,)](
+                    x1,
+                    x2,
+                    y,
+                    out_f32,
+                    n_rows,
+                    d,
+                    x1_stride0,
+                    x2_stride0,
+                    margin,
+                    inv_scale,
+                    num_programs,
+                    BLOCK_M=BLOCK_M,
+                    BLOCK_D=BLOCK_D,
+                    EVEN_M=even_m,
+                    EVEN_D=even_d,
+                    USE_ATOMIC=True,
+                )
+                return (
+                    out_f32
+                    if input1.dtype == torch.float32
+                    else out_f32.to(input1.dtype)
+                )
+
+            out = torch.empty((), device=input1.device, dtype=input1.dtype)
+            _cosine_embedding_loss_2d_reduce_kernel[(1,)](
+                x1,
+                x2,
+                y,
+                out,
+                n_rows,
+                d,
+                x1_stride0,
+                x2_stride0,
+                margin,
+                inv_scale,
+                1,
+                BLOCK_M=BLOCK_M,
+                BLOCK_D=BLOCK_D,
+                EVEN_M=even_m,
+                EVEN_D=even_d,
+                USE_ATOMIC=False,
+            )
+            return out
+
+    # Regime B: 1D row-wise kernel (UB-safe BLOCK_D <= max_elems)
+    single_pass = d <= max_elems
+    BLOCK_D = triton.next_power_of_2(max(d, 1)) if single_pass else max_elems
+    even_d = (d == BLOCK_D) if single_pass else ((d % BLOCK_D) == 0)
+    num_programs = min(n_rows, max_progs)
+
+    if red == 0:
+        _cosine_embedding_loss_1d_elementwise_kernel[(num_programs,)](
             x1,
             x2,
             y,
-            mid,
+            out,
             n_rows,
             d,
             x1_stride0,
             x2_stride0,
             margin,
+            num_programs,
             BLOCK_D=BLOCK_D,
+            SINGLE_PASS=single_pass,
+            EVEN_D=even_d,
         )
-        # Allocate the output directly in the input dtype and let the kernel
-        # cast on store. This avoids any host-side arithmetic / `.to()` that
-        # use_gems would re-dispatch to pointwise kernels.
-        out = torch.zeros((), device=input1.device, dtype=input1.dtype)
-        # inv_scale=1/n_rows folds the mean division into the reduction kernel;
-        # for sum it is 1.0.
-        inv_scale = 1.0 if red == 2 else (1.0 / float(n_rows))
-        _cosine_embedding_loss_final_reduce_kernel[(1,)](
-            mid, out, mid_size, inv_scale, BLOCK_MID=block_mid
+        return out.reshape(target.shape) if out.shape != target.shape else out
+
+    use_atomic = num_programs > 1
+    if use_atomic:
+        out_f32 = torch.zeros((), device=input1.device, dtype=torch.float32)
+        _cosine_embedding_loss_1d_reduce_kernel[(num_programs,)](
+            x1,
+            x2,
+            y,
+            out_f32,
+            n_rows,
+            d,
+            x1_stride0,
+            x2_stride0,
+            margin,
+            inv_scale,
+            num_programs,
+            BLOCK_D=BLOCK_D,
+            SINGLE_PASS=single_pass,
+            EVEN_D=even_d,
+            USE_ATOMIC=True,
         )
-        return out
+        return out_f32 if input1.dtype == torch.float32 else out_f32.to(input1.dtype)
+
+    out = torch.empty((), device=input1.device, dtype=input1.dtype)
+    _cosine_embedding_loss_1d_reduce_kernel[(1,)](
+        x1,
+        x2,
+        y,
+        out,
+        n_rows,
+        d,
+        x1_stride0,
+        x2_stride0,
+        margin,
+        inv_scale,
+        1,
+        BLOCK_D=BLOCK_D,
+        SINGLE_PASS=single_pass,
+        EVEN_D=even_d,
+        USE_ATOMIC=False,
+    )
+    return out
