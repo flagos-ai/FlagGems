@@ -153,3 +153,49 @@ def test_argmin_fp16_nonlast_dimension(shape):
     expected = torch.argmin(values, dim=1, keepdim=True)
     actual = flag_gems.argmin(values.to(flag_gems.device), dim=1, keepdim=True)
     utils.gems_assert_close(actual, expected, torch.int64, atol=0)
+
+
+@pytest.mark.argmin
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 32768), (4, 32768), (17, 20003), (64, 16384), (128, 4096)],
+)
+@pytest.mark.parametrize("keepdim", [True, False])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int32, torch.int64]
+)
+def test_argmin_wide_split_and_inner(shape, keepdim, dtype):
+    if dtype.is_floating_point:
+        inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(-1000, 1000, shape, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.argmin(utils.to_reference(inp), dim=-1, keepdim=keepdim)
+    res_out = flag_gems.argmin(inp, dim=-1, keepdim=keepdim)
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.argmin
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_argmin_wide_split_nan_inf_ties(dtype):
+    inp = torch.full((6, 20003), float("inf"), dtype=dtype, device=flag_gems.device)
+    # Row 0: all +inf (masked tail must not outrank +inf -> index 0)
+    # Row 1: exact ties across split boundaries
+    inp[1].fill_(5.0)
+    inp[1, 300] = -2.0
+    inp[1, 15000] = -2.0
+    # Row 2: NaN in first split AND -inf in later split (NaN must win!)
+    inp[2, 500] = float("nan")
+    inp[2, 18000] = float("-inf")
+    # Row 3: NaN in later split AND -inf in first split (NaN must win!)
+    inp[3, 100] = float("-inf")
+    inp[3, 17000] = float("nan")
+    # Row 4: multiple NaNs across splits (first NaN index must win!)
+    inp[4, 7000] = float("nan")
+    inp[4, 15000] = float("nan")
+    # Row 5: normal finite values with min at the very last element
+    inp[5] = torch.linspace(1.0, 2.0, 20003, dtype=dtype, device=flag_gems.device)
+    inp[5, -1] = -9.0
+
+    ref_out = torch.argmin(utils.to_reference(inp), dim=-1)
+    res_out = flag_gems.argmin(inp, dim=-1)
+    utils.gems_assert_equal(res_out, ref_out)
