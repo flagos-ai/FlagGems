@@ -385,7 +385,35 @@ def test_tensor_pow_fp16_base_gradient_rounding(transposed):
     re = e.detach().requires_grad_()
     dx, _ = torch.autograd.grad(flag_gems.ops.pow_tensor_tensor(x, e), (x, e), grad)
     reference, _ = torch.autograd.grad(torch.pow(rx, re), (rx, re), grad)
-    utils.gems_assert_close(dx, utils.to_reference(reference), x.dtype)
+    try:
+        utils.gems_assert_close(dx, utils.to_reference(reference), x.dtype)
+    except AssertionError as error:
+        # Compare the four unique inputs on the failing CUDA device. Capture
+        # each rounding stage before choosing a replacement power primitive.
+        with torch.no_grad():
+            base, multiplier, upstream = x[0], e, grad[0]
+            em1 = multiplier - 1
+            a, b = base.float(), em1.float()
+            powers = {
+                "aten_half": torch.pow(base, em1),
+                "gems_half": flag_gems.ops.pow_tensor_tensor(base, em1),
+                "aten_float": torch.pow(a, b),
+                "aten_double_via_float": torch.pow(a.double(), b.double()).float(),
+                "exp2_log2": torch.exp2(torch.log2(a) * b),
+            }
+            stages = {}
+            for name, value in powers.items():
+                rounded = value.half()
+                scale = multiplier * rounded
+                stages[name] = (
+                    value.tolist(),
+                    scale.tolist(),
+                    (upstream * scale).tolist(),
+                )
+            raise AssertionError(
+                f"CUDA pow stages (power, half scale, dx): {stages}; "
+                f"native dx={reference[0].tolist()}, fused dx={dx[0].tolist()}"
+            ) from error
 
 
 @pytest.mark.pow
