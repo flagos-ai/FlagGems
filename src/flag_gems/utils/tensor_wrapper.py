@@ -32,6 +32,12 @@ class TypedPtr:
     def data_ptr(self) -> int:
         return self.ptr
 
+    def numel(self) -> int:
+        # A TypedPtr carries no extent information. Backends (e.g. the XPU
+        # launcher) require both ``data_ptr`` and ``numel`` on pointer-like
+        # arguments, so report a zero extent.
+        return 0
+
     def untyped_storage(self):
         return self
 

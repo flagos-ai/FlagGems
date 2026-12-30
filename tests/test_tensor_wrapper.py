@@ -34,10 +34,6 @@ def double(in_ptr, out_ptr, n, TILE_SIZE: tl.constexpr):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin",
-    reason="Issue #2853: not working",
-)
-@pytest.mark.skipif(
     flag_gems.vendor_name == "mthreads",
     reason="Issue #2854: torch.complex not supported",
 )
@@ -60,10 +56,6 @@ def test_typed_pointer():
     torch.testing.assert_close(out, x * 2.0)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin",
-    reason="Issue #2853: not working",
-)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "mthreads",
     reason="Issue #2854: torch.complex not supported",
@@ -90,10 +82,6 @@ def test_typed_pointer_reinterpret_with_offset():
     torch.testing.assert_close(out[k:], x[k:] * 2.0)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin",
-    reason="Issue #2853: not working",
-)
 def test_typed_pointer_as_is():
     x = torch.randn(100, device=flag_gems.device)
     out = torch.empty_like(x)
@@ -110,10 +98,6 @@ def test_typed_pointer_as_is():
     torch.testing.assert_close(out[k:], x[k:] * 2.0)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin",
-    reason="Issue #2853: not working",
-)
 def test_strided_buffer_slice():
     x = torch.randn(100, 100, device=flag_gems.device)
     x_buffer = tensor_wrapper.StridedBuffer(x, (10, 10), (100, 1))
