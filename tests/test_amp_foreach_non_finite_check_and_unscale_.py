@@ -133,9 +133,12 @@ def test_amp_foreach_non_finite_check_and_unscale__all_finite_zero_guard(dtype):
 
     # No NaN/Inf -> the finitef predicate must be false everywhere.
     assert found_inf.item() == 0.0
-    # inv_scale is actually applied to every element.
+    # inv_scale is actually applied to every element. Build the reference via
+    # to_reference so the device matches the CPU-mode comparison harness
+    # (--ref cpu moves the result to CPU; a raw device reference would not).
     for inp, orig in zip(tensors, originals):
-        utils.gems_assert_close(inp, orig * 2.0, dtype)
+        ref = utils.to_reference(orig, False) * 2.0
+        utils.gems_assert_close(inp, ref, dtype)
 
 
 @pytest.mark.amp_foreach_non_finite_check_and_unscale_
