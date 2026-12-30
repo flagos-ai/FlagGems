@@ -1,8 +1,11 @@
+import logging
+
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -130,6 +133,7 @@ def _int8_gemm_unmasked_kernel(  # pragma: no cover
 
 
 def int8_gemm(a, w, a_scale, w_scale, bias=None, out_dtype=torch.float16):
+    logger.debug("GEMS INT8_GEMM")
     if a.dtype != torch.int8 or w.dtype != torch.int8:
         raise TypeError(f"Expected int8 inputs, got a={a.dtype}, w={w.dtype}")
     if a.dim() != 2 or w.dim() != 2:
