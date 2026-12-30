@@ -140,9 +140,12 @@ def test__transformer_encoder_layer_fwd(
 def test_transformer_encoder_dense_tails(dtype, norm_first):
     # Use a partial attention tile and a partial FFN output tile.
     batch, seq, embed, heads, hidden = 2, 35, 96, 3, 112
+    # Keep the inputs reproducible across backends and pytest selections.
+    generator = torch.Generator(device="cpu").manual_seed(0)
 
     def randn(*shape, scale=1.0):
-        return torch.randn(shape, dtype=dtype, device=flag_gems.device) * scale
+        values = torch.randn(shape, dtype=torch.float32, generator=generator) * scale
+        return values.to(device=flag_gems.device, dtype=dtype)
 
     args = (
         randn(batch, seq, embed),
