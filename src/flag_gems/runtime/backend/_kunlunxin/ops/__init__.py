@@ -93,11 +93,6 @@ from ._foreach_binary_scalar import (  # noqa: F401
     _foreach_minimum_ScalarList,
     _foreach_mul__Scalar,
     _foreach_mul__ScalarList,
-    _foreach_pow__Scalar,
-    _foreach_pow__ScalarList,
-    _foreach_pow_Scalar,
-    _foreach_pow_ScalarAndTensor,
-    _foreach_pow_ScalarList,
     _foreach_sub__Scalar,
     _foreach_sub__ScalarList,
 )
@@ -135,6 +130,13 @@ from ._foreach_minimum_list import _foreach_minimum_List  # noqa: F401
 from ._foreach_minimum_list_ import _foreach_minimum__List  # noqa: F401
 from ._foreach_mul_list_ import _foreach_mul__List
 from ._foreach_neg import _foreach_neg, _foreach_neg_
+from ._foreach_pow_binary_scalar import (  # noqa: F401
+    _foreach_pow__Scalar,
+    _foreach_pow__ScalarList,
+    _foreach_pow_Scalar,
+    _foreach_pow_ScalarAndTensor,
+    _foreach_pow_ScalarList,
+)
 from ._foreach_pow_list import _foreach_pow_List  # noqa: F401
 from ._foreach_pow_list_ import _foreach_pow__List  # noqa: F401
 from ._foreach_reciprocal_ import _foreach_reciprocal_
