@@ -44,6 +44,13 @@ jobs:
           export PATH="/home/secure/.local/bin:/usr/local/cuda/bin:$PATH"
           tools/set_cpp_vendor.sh cuda
           export CMAKE_ARGS="-DFLAGGEMS_BUILD_C_EXTENSIONS=ON -DFLAGGEMS_BACKEND=CUDA -DCMAKE_BUILD_TYPE=Release"
+          # Link CTest against the CUDA runtime installed with torch+cu128.
+          # The host nvcc works, but its CUDA 12.2 libcudart lacks symbols used by torch.
+          cudart=$(python -c 'from importlib.metadata import distribution; print(distribution("nvidia-cuda-runtime-cu12").locate_file("nvidia/cuda_runtime/lib/libcudart.so.12"))')
+          test -f "$cudart"
+          export CMAKE_ARGS="$CMAKE_ARGS -DCUDA_cudart_LIBRARY:FILEPATH=$cudart -DCUDA_CUDART_LIBRARY:FILEPATH=$cudart"
+          export LD_LIBRARY_PATH="$(dirname "$cudart")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           uv pip install -v -e ./cpp --no-build-isolation
       - shell: bash
         run: |
