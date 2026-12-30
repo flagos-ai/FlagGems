@@ -626,6 +626,7 @@ from .special_erfinv import special_erfinv
 from .special_erfinv_out import special_erfinv_out
 from .special_expit import special_expit
 from .special_expm1 import special_expm1
+from .special_gammaln import special_gammaln, special_gammaln_out
 from .special_log1p_out import special_log1p_out
 from .special_logit import special_logit
 from .special_logit_out import special_logit_out
@@ -1366,6 +1367,8 @@ __all__ = [
     "special_erfinv_out",
     "special_expit",
     "special_expm1",
+    "special_gammaln",
+    "special_gammaln_out",
     "special_log1p_out",
     "special_logit",
     "special_logit_out",
