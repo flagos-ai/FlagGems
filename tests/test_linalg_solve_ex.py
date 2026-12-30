@@ -21,6 +21,24 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+def _to_reference(inp, upcast=False):
+    """Reference for kunlunxin, computed on the CPU.
+
+    The XPU native solve and its autograd formula mis-handle non-contiguous
+    inputs and the device solver can hang on some fixtures, so the oracle runs
+    the independent CPU ATen kernel; other vendors keep the shared helper.
+    """
+    ref = utils.to_reference(inp, upcast)
+    if (
+        ref is not None
+        and flag_gems.vendor_name == "kunlunxin"
+        and ref.device.type != "cpu"
+    ):
+        ref = ref.cpu()
+    return ref
+
+
 # LU decomposition requires high precision; float16/bfloat16 lack mantissa bits for pivoting
 SOLVE_EX_DTYPES = [torch.float32]
 if flag_gems.runtime.device.support_fp64:
@@ -89,8 +107,8 @@ def test_linalg_solve_ex(shape, dtype):
     n, k = shape
     A, B = _make_solve_ex_inputs((n, n), k, dtype, flag_gems.device)
 
-    ref_A = utils.to_reference(A)
-    ref_B = utils.to_reference(B)
+    ref_A = _to_reference(A)
+    ref_B = _to_reference(B)
     ref_out, ref_info = _reference_solve_ex(ref_A, ref_B)
     res_out, res_info = flag_gems.linalg_solve_ex(A, B)
 
@@ -108,8 +126,8 @@ def test_linalg_solve_ex_batched(batch_shape, n, k, dtype):
     shape_A = batch_shape + (n, n)
     A, B = _make_solve_ex_inputs(shape_A, k, dtype, flag_gems.device)
 
-    ref_A = utils.to_reference(A)
-    ref_B = utils.to_reference(B)
+    ref_A = _to_reference(A)
+    ref_B = _to_reference(B)
     ref_out, ref_info = _reference_solve_ex(ref_A, ref_B)
     res_out, res_info = flag_gems.linalg_solve_ex(A, B)
 
@@ -130,7 +148,7 @@ def test_linalg_solve_ex_batched(batch_shape, n, k, dtype):
 
 def _private_reference_input(inp):
     if flag_gems.vendor_name != "thead":
-        return utils.to_reference(inp)
+        return _to_reference(inp)
     # Copy the entire storage before reconstructing the original input view.
     storage = inp.untyped_storage().cpu()
     return torch.empty(0, dtype=inp.dtype, device="cpu").set_(
@@ -488,13 +506,13 @@ def test__linalg_solve_ex_backward(shape, dtype):
     A = A @ A.mT + eye * n
     B = torch.randn(batch, n, k, dtype=dtype, device=flag_gems.device)
 
-    ref_A = utils.to_reference(A, True)
-    ref_B = utils.to_reference(B, True)
+    ref_A = _to_reference(A, True)
+    ref_B = _to_reference(B, True)
     ref_A = ref_A.clone().requires_grad_(True)
     ref_B = ref_B.clone().requires_grad_(True)
     ref_out = torch._linalg_solve_ex(ref_A, ref_B)[0]
     grad_out = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
-    ref_grad = utils.to_reference(grad_out, True)
+    ref_grad = _to_reference(grad_out, True)
     ref_gA, ref_gB = torch.autograd.grad(ref_out, (ref_A, ref_B), ref_grad)
 
     res_A, res_B = _make_solve_ex_backward_inputs(A, B)
@@ -503,8 +521,8 @@ def test__linalg_solve_ex_backward(shape, dtype):
 
     assert res_gA.shape == ref_gA.shape
     assert res_gB.shape == ref_gB.shape
-    utils.gems_assert_close(res_gA, utils.to_reference(ref_gA), dtype, reduce_dim=n)
-    utils.gems_assert_close(res_gB, utils.to_reference(ref_gB), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gA, _to_reference(ref_gA), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gB, _to_reference(ref_gB), dtype, reduce_dim=n)
 
 
 @pytest.mark.linalg_solve_ex_backward
@@ -520,14 +538,14 @@ def test__linalg_solve_ex_backward_directions(batch_shape, left, dtype):
     B_shape = batch_shape + ((n, k) if left else (k, n))
     B = torch.randn(B_shape, dtype=dtype, device=flag_gems.device)
 
-    ref_A = utils.to_reference(A, True)
-    ref_B = utils.to_reference(B, True)
+    ref_A = _to_reference(A, True)
+    ref_B = _to_reference(B, True)
     ref_A = ref_A.clone().requires_grad_(True)
     ref_B = ref_B.clone().requires_grad_(True)
     ref_out = torch._linalg_solve_ex(ref_A, ref_B, left=left)[0]
     grad_out = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
     ref_gA, ref_gB = torch.autograd.grad(
-        ref_out, (ref_A, ref_B), utils.to_reference(grad_out, True)
+        ref_out, (ref_A, ref_B), _to_reference(grad_out, True)
     )
 
     res_A = A.clone().requires_grad_(True)
@@ -537,8 +555,8 @@ def test__linalg_solve_ex_backward_directions(batch_shape, left, dtype):
 
     assert res_gA.shape == ref_gA.shape
     assert res_gB.shape == ref_gB.shape
-    utils.gems_assert_close(res_gA, utils.to_reference(ref_gA), dtype, reduce_dim=n)
-    utils.gems_assert_close(res_gB, utils.to_reference(ref_gB), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gA, _to_reference(ref_gA), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gB, _to_reference(ref_gB), dtype, reduce_dim=n)
 
 
 @pytest.mark.linalg_solve_ex_backward
@@ -550,12 +568,12 @@ def test__linalg_solve_ex_backward_vector_rhs(dtype):
     A = A + torch.eye(n, dtype=dtype, device=flag_gems.device) * n
     b = torch.randn(n, dtype=dtype, device=flag_gems.device)
 
-    ref_A = utils.to_reference(A, True).clone().requires_grad_(True)
-    ref_b = utils.to_reference(b, True).clone().requires_grad_(True)
+    ref_A = _to_reference(A, True).clone().requires_grad_(True)
+    ref_b = _to_reference(b, True).clone().requires_grad_(True)
     ref_out = torch._linalg_solve_ex(ref_A, ref_b)[0]
     grad_out = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
     ref_gA, ref_gb = torch.autograd.grad(
-        ref_out, (ref_A, ref_b), utils.to_reference(grad_out, True)
+        ref_out, (ref_A, ref_b), _to_reference(grad_out, True)
     )
 
     res_A = A.clone().requires_grad_(True)
@@ -565,8 +583,8 @@ def test__linalg_solve_ex_backward_vector_rhs(dtype):
 
     assert res_out.shape == (n,)
     assert res_gb.shape == (n,)
-    utils.gems_assert_close(res_gA, utils.to_reference(ref_gA), dtype, reduce_dim=n)
-    utils.gems_assert_close(res_gb, utils.to_reference(ref_gb), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gA, _to_reference(ref_gA), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gb, _to_reference(ref_gb), dtype, reduce_dim=n)
 
 
 @pytest.mark.linalg_solve_ex_backward
@@ -580,12 +598,12 @@ def test__linalg_solve_ex_backward_broadcast(a_batch, b_batch, dtype):
     A = A @ A.mT + eye * n
     B = torch.randn(b_batch + (n, k), dtype=dtype, device=flag_gems.device)
 
-    ref_A = utils.to_reference(A, True).clone().requires_grad_(True)
-    ref_B = utils.to_reference(B, True).clone().requires_grad_(True)
+    ref_A = _to_reference(A, True).clone().requires_grad_(True)
+    ref_B = _to_reference(B, True).clone().requires_grad_(True)
     ref_out = torch._linalg_solve_ex(ref_A, ref_B)[0]
     grad_out = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
     ref_gA, ref_gB = torch.autograd.grad(
-        ref_out, (ref_A, ref_B), utils.to_reference(grad_out, True)
+        ref_out, (ref_A, ref_B), _to_reference(grad_out, True)
     )
 
     res_A = A.clone().requires_grad_(True)
@@ -599,8 +617,8 @@ def test__linalg_solve_ex_backward_broadcast(a_batch, b_batch, dtype):
     assert res_gB.shape == b_batch + (n, k)
     assert ref_gA.shape == res_gA.shape
     assert ref_gB.shape == res_gB.shape
-    utils.gems_assert_close(res_gA, utils.to_reference(ref_gA), dtype, reduce_dim=n)
-    utils.gems_assert_close(res_gB, utils.to_reference(ref_gB), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gA, _to_reference(ref_gA), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gB, _to_reference(ref_gB), dtype, reduce_dim=n)
 
 
 @pytest.mark.linalg_solve_ex_backward
@@ -627,12 +645,8 @@ def test__linalg_solve_ex_backward_formula(dtype):
     # The reference is float64 by construction, so compare the candidate in the
     # same precision; the tolerance reflects what float32 forward data can carry.
     atol = 1e-5 if dtype == torch.float32 else 1e-12
-    utils.gems_assert_close(
-        res_gA, utils.to_reference(ref_gA.to(dtype)), dtype, atol=atol
-    )
-    utils.gems_assert_close(
-        res_gB, utils.to_reference(ref_gB.to(dtype)), dtype, atol=atol
-    )
+    utils.gems_assert_close(res_gA, _to_reference(ref_gA.to(dtype)), dtype, atol=atol)
+    utils.gems_assert_close(res_gB, _to_reference(ref_gB.to(dtype)), dtype, atol=atol)
 
 
 @pytest.mark.linalg_solve_ex_backward
@@ -645,10 +659,10 @@ def test__linalg_solve_ex_backward_only_one_input(dtype):
     B = torch.randn(n, k, dtype=dtype, device=flag_gems.device)
 
     only_A = A.clone().requires_grad_(True)
-    ref_A = utils.to_reference(A, True).clone().requires_grad_(True)
+    ref_A = _to_reference(A, True).clone().requires_grad_(True)
     for entry, a, b, name in (
         (flag_gems._linalg_solve_ex, only_A, B.clone(), "gems"),
-        (torch._linalg_solve_ex, ref_A, utils.to_reference(B, True), "native"),
+        (torch._linalg_solve_ex, ref_A, _to_reference(B, True), "native"),
     ):
         out = entry(a, b)[0]
         (grad,) = torch.autograd.grad(out, (a,), torch.randn_like(out))
@@ -705,7 +719,7 @@ def test__linalg_solve_ex_backward_singular_input(dtype):
 
     make_gems = lambda t: t.clone().requires_grad_(True)  # noqa: E731
     make_ref = (
-        lambda t: utils.to_reference(t, True).clone().requires_grad_(True)
+        lambda t: _to_reference(t, True).clone().requires_grad_(True)
     )  # noqa: E731
 
     ref_result = None
@@ -762,12 +776,12 @@ def test__linalg_solve_ex_backward_non_contiguous(dtype):
     B = torch.randn(n, 2 * k, dtype=dtype, device=flag_gems.device)[:, ::2]
     assert not A.is_contiguous() and not B.is_contiguous()
 
-    ref_A = utils.to_reference(A, True).clone().requires_grad_(True)
-    ref_B = utils.to_reference(B, True).clone().requires_grad_(True)
+    ref_A = _to_reference(A, True).clone().requires_grad_(True)
+    ref_B = _to_reference(B, True).clone().requires_grad_(True)
     ref_out = torch._linalg_solve_ex(ref_A, ref_B)[0]
     grad_out = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
     ref_gA, ref_gB = torch.autograd.grad(
-        ref_out, (ref_A, ref_B), utils.to_reference(grad_out, True)
+        ref_out, (ref_A, ref_B), _to_reference(grad_out, True)
     )
 
     res_A = A.clone().requires_grad_(True)
@@ -775,8 +789,8 @@ def test__linalg_solve_ex_backward_non_contiguous(dtype):
     res_out = flag_gems._linalg_solve_ex(res_A, res_B)[0]
     res_gA, res_gB = torch.autograd.grad(res_out, (res_A, res_B), grad_out)
 
-    utils.gems_assert_close(res_gA, utils.to_reference(ref_gA), dtype, reduce_dim=n)
-    utils.gems_assert_close(res_gB, utils.to_reference(ref_gB), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gA, _to_reference(ref_gA), dtype, reduce_dim=n)
+    utils.gems_assert_close(res_gB, _to_reference(ref_gB), dtype, reduce_dim=n)
 
 
 @pytest.mark.linalg_solve_ex_backward
@@ -797,11 +811,11 @@ def test__linalg_solve_ex_backward_right_solve_two_swaps():
     out, _, _, _ = flag_gems._linalg_solve_ex(A, B, left=False)
     res_gA, res_gB = torch.autograd.grad(out, (A, B), grad_out)
 
-    ref_A = utils.to_reference(A.detach()).requires_grad_(True)
-    ref_B = utils.to_reference(B.detach()).requires_grad_(True)
+    ref_A = _to_reference(A.detach()).requires_grad_(True)
+    ref_B = _to_reference(B.detach()).requires_grad_(True)
     ref_out, _, _, _ = torch._linalg_solve_ex(ref_A, ref_B, left=False)
     ref_gA, ref_gB = torch.autograd.grad(
-        ref_out, (ref_A, ref_B), utils.to_reference(grad_out)
+        ref_out, (ref_A, ref_B), _to_reference(grad_out)
     )
     utils.gems_assert_close(res_gA, ref_gA, torch.float32)
     utils.gems_assert_close(res_gB, ref_gB, torch.float32)
@@ -821,11 +835,11 @@ def test__linalg_solve_ex_backward_rank4_broadcast():
     out, _, _, _ = flag_gems._linalg_solve_ex(A, B)
     res_gA, res_gB = torch.autograd.grad(out, (A, B), grad_out)
 
-    ref_A = utils.to_reference(A.detach()).requires_grad_(True)
-    ref_B = utils.to_reference(B.detach()).requires_grad_(True)
+    ref_A = _to_reference(A.detach()).requires_grad_(True)
+    ref_B = _to_reference(B.detach()).requires_grad_(True)
     ref_out, _, _, _ = torch._linalg_solve_ex(ref_A, ref_B)
     ref_gA, ref_gB = torch.autograd.grad(
-        ref_out, (ref_A, ref_B), utils.to_reference(grad_out)
+        ref_out, (ref_A, ref_B), _to_reference(grad_out)
     )
     utils.gems_assert_close(res_gA, ref_gA, torch.float32)
     utils.gems_assert_close(res_gB, ref_gB, torch.float32)

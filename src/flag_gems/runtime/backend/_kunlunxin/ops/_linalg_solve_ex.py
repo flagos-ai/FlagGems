@@ -364,7 +364,7 @@ def _raise_singular(info):
     )
 
 
-def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
+def _linalg_solve_ex_impl(A, B, *, left=True, check_errors=False):
     """
     Solve the linear system AX = B (or XA = B when ``left=False``), returning
     ``(result, LU, pivots, info)``.
@@ -502,3 +502,115 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
         info = info[(0,) * offset + index]
 
     return result, LU, pivots, info
+
+
+# ---------------------------------------------------------------------------
+# Autograd wrapper for the private profile.
+#
+# ``aten::_linalg_solve_ex`` returns real LU/pivots because the generated
+# backward node saves them and calls ``linalg_solve_backward`` (a solve plus a
+# matmul).  The generic fused backward kernel keeps a 2-D LU tile and drives
+# the permutations from cross-lane reductions, which this XPU backend
+# miscompiles; instead replay the saved LU through the vendor
+# ``linalg_lu_solve`` and reduce with the vendor ``bmm``.
+# ---------------------------------------------------------------------------
+def _expand_flat(t, batch_shape, trailing):
+    """Broadcast ``t`` over ``batch_shape`` and flatten to one batch axis."""
+    trailing = tuple(trailing)
+    t_batch = tuple(t.shape[: t.dim() - len(trailing)])
+    pad = len(batch_shape) - len(t_batch)
+    view_shape = (1,) * pad + t_batch + trailing
+    total = math.prod(batch_shape) if batch_shape else 1
+    out = t.reshape(view_shape).expand(tuple(batch_shape) + trailing)
+    return out.reshape((total,) + trailing).contiguous()
+
+
+def _linalg_solve_ex_backward(
+    grad_result, result, A, LU, pivots, left, needs_A, needs_B, vector_case
+):
+    """Gradients of the private solve profile for float32/float64 inputs."""
+    if grad_result is None or LU.numel() == 0 or grad_result.numel() == 0:
+        grad_A = torch.zeros_like(A) if needs_A else None
+        grad_B = torch.zeros_like(result) if needs_B else None
+        return grad_A, grad_B
+
+    from .bmm import bmm
+    from .linalg_lu_solve import linalg_lu_solve
+    from .neg import neg
+
+    X_mat = result.unsqueeze(-1) if vector_case else result
+    gX_mat = grad_result.unsqueeze(-1) if vector_case else grad_result
+    batch_shape = tuple(X_mat.shape[:-2])
+    trailing = tuple(X_mat.shape[-2:])
+    n = A.shape[-1]
+    total = math.prod(batch_shape) if batch_shape else 1
+
+    LU_flat = _expand_flat(LU, batch_shape, (n, n))
+    piv_flat = _expand_flat(pivots, batch_shape, (n,))
+    gX_flat = gX_mat.reshape((total,) + trailing).contiguous()
+
+    if left:
+        # grad_B = A^{-T} gX: LU factors A, so solve the adjoint system.
+        gB_flat = linalg_lu_solve(LU_flat, piv_flat, gX_flat, left=True, adjoint=True)
+    else:
+        # grad_B = gX A^{-T}: solve X A^T = gX.
+        gB_flat = linalg_lu_solve(LU_flat, piv_flat, gX_flat, left=False, adjoint=True)
+    gB_mat = gB_flat.reshape(batch_shape + trailing)
+
+    grad_A = None
+    if needs_A:
+        X_flat = X_mat.reshape((total,) + trailing).contiguous()
+        if left:
+            # grad_A = -(gB @ X^H); real dtypes use the plain transpose.
+            grad_A = neg(bmm(gB_flat, X_flat.transpose(1, 2)))
+        else:
+            grad_A = neg(bmm(X_flat.transpose(1, 2), gB_flat))
+        grad_A = grad_A.reshape(batch_shape + (n, n))
+
+    grad_B = None
+    if needs_B:
+        grad_B = gB_mat.squeeze(-1) if vector_case else gB_mat
+    return grad_A, grad_B
+
+
+class _LinalgSolveExFunction(torch.autograd.Function):
+    """Autograd wrapper pairing the vendor forward with the vendor backward."""
+
+    @staticmethod
+    def forward(ctx, A, B, left, check_errors):
+        with torch.no_grad():
+            result, LU, pivots, info = _linalg_solve_ex_impl(
+                A, B, left=left, check_errors=check_errors
+            )
+        ctx.save_for_backward(A, LU, pivots, result)
+        ctx.left = left
+        ctx.vector_case = _is_vector_rhs(A, B)
+        ctx.mark_non_differentiable(LU, pivots, info)
+        return result, LU, pivots, info
+
+    @staticmethod
+    def backward(ctx, grad_result, grad_LU, grad_pivots, grad_info):
+        A, LU, pivots, result = ctx.saved_tensors
+        grad_A, grad_B = _linalg_solve_ex_backward(
+            grad_result,
+            result,
+            A,
+            LU,
+            pivots,
+            ctx.left,
+            ctx.needs_input_grad[0],
+            ctx.needs_input_grad[1],
+            ctx.vector_case,
+        )
+        return grad_A, grad_B, None, None
+
+
+def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
+    """Private solve profile, routed through the autograd wrapper when needed."""
+    if (
+        A.dtype in _TRITON_DTYPES
+        and torch.is_grad_enabled()
+        and (A.requires_grad or B.requires_grad)
+    ):
+        return _LinalgSolveExFunction.apply(A, B, left, check_errors)
+    return _linalg_solve_ex_impl(A, B, left=left, check_errors=check_errors)
