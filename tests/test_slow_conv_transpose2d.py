@@ -326,10 +326,11 @@ def test_slow_conv_transpose2d_empty_batch():
 
 
 @pytest.mark.slow_conv_transpose2d
-def test_slow_conv_transpose2d_nonfinite_weight_tail():
-    # A nonfinite weight in the final, incomplete channel tile at stride one.
-    x = torch.ones((1, 17, 6, 6), device=flag_gems.device)
-    weight = x.new_ones((17, 33, 3, 3))
+@pytest.mark.parametrize("cin, cout, height, width", [(17, 33, 6, 6), (64, 64, 2, 128)])
+def test_slow_conv_transpose2d_nonfinite_weight_tail(cin, cout, height, width):
+    # The last weight tile can be partial or part of a full packing wave.
+    x = torch.ones((1, cin, height, width), device=flag_gems.device)
+    weight = x.new_ones((cin, cout, 3, 3))
     weight[-1, -1, -1, -1] = float("nan")
     ref = torch.ops.aten.slow_conv_transpose2d(x.cpu(), weight.cpu(), [3, 3])
     out = flag_gems.slow_conv_transpose2d(x, weight, (3, 3))

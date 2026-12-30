@@ -83,6 +83,74 @@ def _may_alias(a, b):
     )
 
 
+@triton.jit
+def _pack_input_tile(
+    x_ptr,
+    px_ptr,
+    xt,
+    hwc_tiles,
+    hw_tiles,
+    w_tiles,
+    Cin,
+    Hin,
+    Win,
+    SP,
+    START,
+    WP,
+    PC,
+    BK_X: tl.constexpr,
+    BW_X: tl.constexpr,
+    ROW_PAD: tl.constexpr,
+    ROWS_X: tl.constexpr,
+    PAD_C: tl.constexpr,
+):
+    n_idx = xt // hwc_tiles
+    rem = xt % hwc_tiles
+    ci0 = (rem // hw_tiles) * BK_X
+    hw = rem % hw_tiles
+    r0 = (hw // w_tiles) * ROWS_X
+    c0 = (hw % w_tiles) * BW_X
+    sb = x_ptr + (n_idx * Cin * Hin + r0) * Win
+    db = px_ptr + (n_idx * SP + START + r0 * WP) * PC
+    if ROW_PAD:
+        # Treat adjacent complete rows as one contiguous read per
+        # channel. Only split rows when writing the interleaved halo.
+        if PAD_C:
+            src = tl.make_block_ptr(
+                sb,
+                (Cin, Win * ROWS_X),
+                (Hin * Win, 1),
+                (0, c0),
+                (BK_X, BW_X * ROWS_X),
+                (1, 0),
+            )
+            data = tl.load(src, boundary_check=(0,), padding_option="zero")
+        else:
+            ci = tl.arange(0, BK_X)
+            col = tl.arange(0, BW_X * ROWS_X)
+            data = tl.load(sb + c0 + ci[:, None] * (Hin * Win) + col[None, :])
+        rows = tl.arange(0, ROWS_X)[:, None]
+        body = tl.arange(0, BW_X * BK_X)[None, :]
+        dst = db + rows * WP * BK_X
+        tl.store(
+            dst + c0 * BK_X + body,
+            tl.trans(data).reshape((ROWS_X, BW_X * BK_X)),
+        )
+        if c0 + BW_X == Win:
+            pad = tl.arange(0, ROW_PAD * BK_X)[None, :]
+            tl.store(
+                dst + Win * BK_X + pad,
+                tl.full((ROWS_X, ROW_PAD * BK_X), 0, px_ptr.dtype.element_ty),
+            )
+    else:
+        src = tl.make_block_ptr(
+            sb, (Cin, Win), (Hin * Win, 1), (ci0, c0), (BK_X, BW_X), (1, 0)
+        )
+        val = tl.load(src, boundary_check=(0, 1), padding_option="zero")
+        dst = tl.make_block_ptr(db, (WP, PC), (PC, 1), (c0, ci0), (BW_X, BK_X), (1, 0))
+        tl.store(dst, tl.trans(val), boundary_check=(0, 1))
+
+
 @triton.jit(do_not_specialize=_PACK_DNS)
 def _pack_nhwc_kernel(
     x_ptr,
@@ -110,6 +178,7 @@ def _pack_nhwc_kernel(
     ROW_PAD: tl.constexpr,
     ROWS_X: tl.constexpr,
     PAD_C: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -124,41 +193,70 @@ def _pack_nhwc_kernel(
     zeros16 = tl.zeros((16, 16), dtype=pw_ptr.dtype.element_ty)
     base_idx = co_local[:, None] * taps + ci_local[None, :] * B_CT
 
-    for task in range(pid, w_tasks, nprog):
-        tg = task % t_groups
-        cc = task // t_groups
-        ci0 = (cc % ci_tw) * 16
-        co0 = (cc // ci_tw) * 16
-        # Divide real taps evenly. The first group also checks the weight tile.
-        t0 = tg * taps // t_groups
-        end = (tg + 1) * taps // t_groups
-        if ci0 >= Cin:
-            if tg == 0:
-                tl.store(flags_ptr + cc, 0)
-            for tap in range(t0, end):
-                dst = pw_ptr + (tap * PO + co0 + co_local[:, None]) * PC
-                tl.store(dst + ci0 + ci_local[None, :], zeros16)
-        else:
-            src_w = tl.make_block_ptr(
-                w_ptr,
-                (Cin, ct_total),
-                (ct_total, 1),
-                (ci0, co0 * taps),
-                (16, B_CT),
-                (1, 0),
+    if GROUPS:
+        # One wave covers all full weight tiles. Each program gathers
+        # the same number of taps, so the loop can be unrolled.
+        if pid < w_tasks:
+            tg = pid % GROUPS
+            cc = pid // GROUPS
+            ci0 = (cc % ci_tw) * 16
+            co0 = (cc // ci_tw) * 16
+            t0 = (B_CT // 16 // GROUPS) * tg
+            val = tl.load(
+                w_ptr
+                + (ci0 + ci_local[:, None]) * ct_total
+                + co0 * taps
+                + tl.arange(0, B_CT)[None, :]
             )
-            val = tl.load(src_w, boundary_check=(0, 1), padding_option="zero")
             # Gather directly from the original [Cin, Cout * taps] block.
             w_flat = val.reshape((B_CT * 16,))
-            if tg == 0:
-                # Integer magnitudes preserve NaNs through the max reduction.
-                bits = w_flat.to(tl.float32).to(tl.int32, bitcast=True)
-                tl.store(flags_ptr + cc, tl.max(bits & 0x7FFFFFFF, 0))
-            for tap in range(t0, end):
+            for t in tl.static_range(B_CT // 16 // GROUPS):
+                tap = t0 + t
                 idx = (base_idx + tap).reshape((256,))
                 sl = tl.gather(w_flat, idx, axis=0).reshape((16, 16))
                 dst = pw_ptr + (tap * PO + co0 + co_local[:, None]) * PC
                 tl.store(dst + ci0 + ci_local[None, :], sl)
+
+            if tg == 0:
+                # Integer magnitudes preserve NaNs through the max reduction.
+                bits = w_flat.to(tl.float32).to(tl.int32, bitcast=True)
+                tl.store(flags_ptr + cc, tl.max(bits & 0x7FFFFFFF, 0))
+    else:
+        for task in range(pid, w_tasks, nprog):
+            tg = task % t_groups
+            cc = task // t_groups
+            ci0 = (cc % ci_tw) * 16
+            co0 = (cc // ci_tw) * 16
+            # Divide real taps evenly. The first group also checks the weight tile.
+            t0 = tg * taps // t_groups
+            end = (tg + 1) * taps // t_groups
+            if ci0 >= Cin:
+                if tg == 0:
+                    tl.store(flags_ptr + cc, 0)
+                for tap in range(t0, end):
+                    dst = pw_ptr + (tap * PO + co0 + co_local[:, None]) * PC
+                    tl.store(dst + ci0 + ci_local[None, :], zeros16)
+            else:
+                src_w = tl.make_block_ptr(
+                    w_ptr,
+                    (Cin, ct_total),
+                    (ct_total, 1),
+                    (ci0, co0 * taps),
+                    (16, B_CT),
+                    (1, 0),
+                )
+                val = tl.load(src_w, boundary_check=(0, 1), padding_option="zero")
+                # Gather directly from the original [Cin, Cout * taps] block.
+                w_flat = val.reshape((B_CT * 16,))
+                if tg == 0:
+                    # Integer magnitudes preserve NaNs through the max reduction.
+                    bits = w_flat.to(tl.float32).to(tl.int32, bitcast=True)
+                    tl.store(flags_ptr + cc, tl.max(bits & 0x7FFFFFFF, 0))
+                for tap in range(t0, end):
+                    idx = (base_idx + tap).reshape((256,))
+                    sl = tl.gather(w_flat, idx, axis=0).reshape((16, 16))
+                    dst = pw_ptr + (tap * PO + co0 + co_local[:, None]) * PC
+                    tl.store(dst + ci0 + ci_local[None, :], sl)
 
     tail_start = START + Hin * WP
     tail_len = SP - tail_start
@@ -189,54 +287,53 @@ def _pack_nhwc_kernel(
     hw_tiles = (Hin // ROWS_X) * w_tiles
     hwc_tiles = ci_tiles_x * hw_tiles
     pid_x = (pid + nprog - ((w_tasks + z_tasks) % nprog)) % nprog
-    for xt in range(pid_x, N * hwc_tiles, nprog):
-        n_idx = xt // hwc_tiles
-        rem = xt % hwc_tiles
-        ci0 = (rem // hw_tiles) * BK_X
-        hw = rem % hw_tiles
-        r0 = (hw // w_tiles) * ROWS_X
-        c0 = (hw % w_tiles) * BW_X
-        sb = x_ptr + (n_idx * Cin * Hin + r0) * Win
-        db = px_ptr + (n_idx * SP + START + r0 * WP) * PC
-        if ROW_PAD:
-            # Treat adjacent complete rows as one contiguous read per
-            # channel. Only split rows when writing the interleaved halo.
-            if PAD_C:
-                src = tl.make_block_ptr(
-                    sb,
-                    (Cin, Win * ROWS_X),
-                    (Hin * Win, 1),
-                    (0, c0),
-                    (BK_X, BW_X * ROWS_X),
-                    (1, 0),
-                )
-                data = tl.load(src, boundary_check=(0,), padding_option="zero")
-            else:
-                ci = tl.arange(0, BK_X)
-                col = tl.arange(0, BW_X * ROWS_X)
-                data = tl.load(sb + c0 + ci[:, None] * (Hin * Win) + col[None, :])
-            rows = tl.arange(0, ROWS_X)[:, None]
-            body = tl.arange(0, BW_X * BK_X)[None, :]
-            dst = db + rows * WP * BK_X
-            tl.store(
-                dst + c0 * BK_X + body,
-                tl.trans(data).reshape((ROWS_X, BW_X * BK_X)),
+    if GROUPS:
+        for i in tle.dsa.pipeline(
+            0, tl.cdiv(N * hwc_tiles - pid_x, nprog), 1, num_stages=2
+        ):
+            xt = pid_x + i * nprog
+            _pack_input_tile(
+                x_ptr,
+                px_ptr,
+                xt,
+                hwc_tiles,
+                hw_tiles,
+                w_tiles,
+                Cin,
+                Hin,
+                Win,
+                SP,
+                START,
+                WP,
+                PC,
+                BK_X,
+                BW_X,
+                ROW_PAD,
+                ROWS_X,
+                PAD_C,
             )
-            if c0 + BW_X == Win:
-                pad = tl.arange(0, ROW_PAD * BK_X)[None, :]
-                tl.store(
-                    dst + Win * BK_X + pad,
-                    tl.full((ROWS_X, ROW_PAD * BK_X), 0, px_ptr.dtype.element_ty),
-                )
-        else:
-            src = tl.make_block_ptr(
-                sb, (Cin, Win), (Hin * Win, 1), (ci0, c0), (BK_X, BW_X), (1, 0)
+    else:
+        for xt in range(pid_x, N * hwc_tiles, nprog):
+            _pack_input_tile(
+                x_ptr,
+                px_ptr,
+                xt,
+                hwc_tiles,
+                hw_tiles,
+                w_tiles,
+                Cin,
+                Hin,
+                Win,
+                SP,
+                START,
+                WP,
+                PC,
+                BK_X,
+                BW_X,
+                ROW_PAD,
+                ROWS_X,
+                PAD_C,
             )
-            val = tl.load(src, boundary_check=(0, 1), padding_option="zero")
-            dst = tl.make_block_ptr(
-                db, (WP, PC), (PC, 1), (c0, ci0), (BW_X, BK_X), (1, 0)
-            )
-            tl.store(dst, tl.trans(val), boundary_check=(0, 1))
 
 
 @triton.jit(do_not_specialize=_CUBE_DNS)
@@ -259,10 +356,11 @@ def _cube_nhwc_to_nchw_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    SINGLE_K_3X3: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    k_blocks = PC // BK
+    k_blocks = 1 if SINGLE_K_3X3 else PC // BK
     m_offs = tl.arange(0, BM)
     n_offs = tl.arange(0, BN)
     k_offs = tl.arange(0, BK)
@@ -296,8 +394,8 @@ def _cube_nhwc_to_nchw_kernel(
             first = ph * KW + pw
         else:
             oc = row + m_offs
-            nh = KH
-            nw = KW
+            nh = 3 if SINGLE_K_3X3 else KH
+            nw = 3 if SINGLE_K_3X3 else KW
             first = 0
 
         # The packer zeroes a halo around the input. ORIGIN covers the
@@ -311,7 +409,7 @@ def _cube_nhwc_to_nchw_kernel(
             tap = step // k_blocks
             th = tap // nw
             tw = tap % nw
-            w_idx = first + STRIDE * (th * KW + tw)
+            w_idx = step if SINGLE_K_3X3 else first + STRIDE * (th * KW + tw)
             ic = (step % k_blocks) * BK + k_offs
             a = tl.load(pw_ptr + (w_idx * PO + oc[:, None]) * PC + ic[None, :])
             b = tl.load(x_img + (pos[:, None] - th * WP - tw) * PC + ic[None, :])
@@ -845,6 +943,16 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
     t_groups = min(taps, max(1, triton.cdiv(n_vec, ci_tw * co_tw)))
     w_tasks_full = t_groups * ci_tw * co_tw
 
+    full_wave = (
+        row_pad > 0
+        and bw_x < win
+        and pc == cin
+        and po == cout
+        and w_tasks_full <= n_vec
+        and taps % t_groups == 0
+        and taps // t_groups <= 4
+    )
+
     tiles_m, tiles_n = po_eff // bm, q_compute // bn
     strips = triton.cdiv(hout * wout, out_blk)
     b_ptr = bias if has_bias else x
@@ -893,6 +1001,7 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
             ROW_PAD=row_pad,
             ROWS_X=rows_x,
             PAD_C=bool(row_pad and cin < pc),
+            GROUPS=t_groups if full_wave else 0,
         )
 
         if flatten:
@@ -917,6 +1026,7 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
             BM=bm,
             BN=bn,
             BK=bk,
+            SINGLE_K_3X3=not stack4 and pc == bk and kh == kw == 3 and full_wave,
         )
 
         total_nc = cur_n * cout
