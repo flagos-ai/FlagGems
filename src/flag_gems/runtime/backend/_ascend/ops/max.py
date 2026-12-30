@@ -103,9 +103,33 @@ def max_kernel(
         if dtype is tl.int64:
             inp_vals = tl.where(mask, inp_vals, min_value)
         max_value, max_index = tl.max(inp_vals, axis=1, return_indices=True)
-        update_mask = max_value > result_value
-        result_value = tl.where(update_mask, max_value, result_value)
-        result_index = tl.where(update_mask, i + max_index, result_index)
+        if dtype.is_floating():
+            # Mirror the generic max_kernel: tl.max drops NaN operands, so track
+            # NaN explicitly. ATen propagates the NaN value and reports the
+            # first NaN position as the argmax; an earlier NaN must not be
+            # overwritten by later tiles.
+            nan_mask = inp_vals != inp_vals
+            tile_has_nan = tl.max(nan_mask.to(tl.int32), axis=1) > 0
+            tile_nan_index = tl.min(
+                tl.where(nan_mask, n_offset[None, :], N), axis=1
+            ).to(tl.int64)
+            result_is_nan = result_value != result_value
+            take_nan = tile_has_nan & (~result_is_nan)
+            take_max = (~tile_has_nan) & (max_value > result_value) & (~result_is_nan)
+            result_value = tl.where(
+                take_nan,
+                float("nan"),
+                tl.where(take_max, max_value, result_value),
+            )
+            result_index = tl.where(
+                take_nan,
+                tile_nan_index,
+                tl.where(take_max, i + max_index, result_index),
+            )
+        else:
+            update_mask = max_value > result_value
+            result_value = tl.where(update_mask, max_value, result_value)
+            result_index = tl.where(update_mask, i + max_index, result_index)
     mask1 = m_offset < M
     offset_index = m_offset * K + pid_k
     out_value_ptrs = out_value + offset_index
