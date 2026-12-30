@@ -75,11 +75,10 @@ def _fq_tiny_kernel(
         dy = tl.load(grad_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         q = tl.fdiv(x, s, ieee_rounding=True)
-        r = _rint_even(q)
-        u = r + zr
+        u = _rint_even(q + zr)
         inr = (u >= qminf) & (u <= qmaxf)
         tl.store(gs_ptr + offs, tl.where(inr, dy, 0.0), mask=mask)
-        ds_v = tl.where(inr, dy * (r - q), tl.where(u < qminf, lo * dy, hi * dy))
+        ds_v = tl.where(inr, dy * ((u - zr) - q), tl.where(u < qminf, lo * dy, hi * dy))
         dz_v = tl.where(inr, 0.0, -dy * s)
         acc_ds += tl.sum(ds_v, axis=0)
         acc_dz += tl.sum(dz_v, axis=0)
@@ -124,13 +123,14 @@ def _fake_quantize_learnable_per_tensor_affine_backward_kernel(
         x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
         q = tl.fdiv(x, s, ieee_rounding=True)
-        r = _rint_even(q)
-        u = r + zr
+        u = _rint_even(q + zr)
         inr = (u >= qminf) & (u <= qmaxf)
 
         tl.store(gs_ptr + offs, tl.where(inr, dy, 0.0), mask=mask)
 
-        acc_ds += tl.where(inr, dy * (r - q), tl.where(u < qminf, lo * dy, hi * dy))
+        acc_ds += tl.where(
+            inr, dy * ((u - zr) - q), tl.where(u < qminf, lo * dy, hi * dy)
+        )
         acc_dz += tl.where(inr, 0.0, -dy * s)
 
     tl.store(pds_ptr + pid, tl.sum(acc_ds, axis=0))
