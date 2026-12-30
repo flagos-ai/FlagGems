@@ -89,13 +89,22 @@ def sum_to_shape(grad, shape):
     return out
 
 
+# Strided Ascend pow gradients require flat tiles. Keep strided cotangents
+# on the same indexing path for tensor and scalar bases.
+_ASCEND_FLAT_CONFIG = (
+    replace(get_codegen_config(), allow_ascend_nd_tile=False)
+    if device.vendor_name == "ascend"
+    else None
+)
+
+
 @pointwise_dynamic(
     promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG"), (0, 1, 2, 3, "BOOL_TO_LONG")],
     # Keep the broadcast pow derivatives on flat tiles: the 910B ND lowering
     # rejects the vector add for exponent - 1. Both outputs also need a 256 cap.
     config=(
-        replace(get_codegen_config(), max_tile_size=256, allow_ascend_nd_tile=False)
-        if device.vendor_name == "ascend"
+        replace(_ASCEND_FLAT_CONFIG, max_tile_size=256)
+        if _ASCEND_FLAT_CONFIG is not None
         else None
     ),
 )
@@ -116,11 +125,7 @@ def tensor_tensor_gradient(x, exponent, result, g):
 
 @pointwise_dynamic(
     promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")],
-    config=(
-        replace(get_codegen_config(), allow_ascend_nd_tile=False)
-        if device.vendor_name == "ascend"
-        else None
-    ),
+    config=_ASCEND_FLAT_CONFIG,
 )
 @triton.jit
 def tensor_tensor_base_gradient(x, exponent, g):
@@ -168,6 +173,7 @@ def tensor_scalar_gradient(x, exponent, g, multiplier, power_exponent):
 @pointwise_dynamic(
     is_tensor=[False, True, True, True, False, False],
     promotion_methods=[(1, 2, 3, "BOOL_TO_LONG")],
+    config=_ASCEND_FLAT_CONFIG,
 )
 @triton.jit
 def scalar_tensor_gradient(base, exponent, result, g, rounded_log, use_rounded_log):
