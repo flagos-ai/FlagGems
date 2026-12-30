@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -295,6 +297,17 @@ def _generic_scalar_namespace():
     return None
 
 
+def _generic_scalar_entry():
+    """Whether the scalar entry FlagGems serves is the one of this module, not the copy of a backend.
+
+    The negative flag is a property of the entry and not of a kernel: the cases of
+    a negative view run on the generic entry of any revision and skip only behind
+    the copy of a backend, which is not held to it.
+    """
+    module = importlib.import_module("flag_gems.ops.not_equal")
+    return flag_gems.not_equal_scalar is module.not_equal_scalar
+
+
 DTYPES_OF_KERNEL = {
     "f32": torch.float32,
     "f16": torch.float16,
@@ -379,7 +392,7 @@ def test_not_equal_scalar_kernel_per_input(monkeypatch, layout):
 @pytest.mark.parametrize("dtype", [torch.int32, torch.float32])
 @pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice", "rank_nine"])
 def test_not_equal_scalar_negative_view(dtype, layout):
-    if _generic_scalar_namespace() is None:
+    if not _generic_scalar_entry():
         pytest.skip("the backend serves the scalar entry with a kernel of its own")
     # A kernel reads the storage without the negative flag of a view. The values
     # cover -2 and 2: the first is equal to the scalar once negated, the second
@@ -412,7 +425,7 @@ def test_not_equal_scalar_negative_view(dtype, layout):
 @pytest.mark.parametrize("which", ["min", "max"])
 @pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice"])
 def test_not_equal_scalar_negative_view_integer_with_float(dtype, which, layout):
-    if _generic_scalar_namespace() is None:
+    if not _generic_scalar_entry():
         pytest.skip("the backend serves the scalar entry with a kernel of its own")
     # An integer tensor compared with a float is negated in its own dtype, the
     # minimum included, before the comparison. Negated, the minimum equals the
