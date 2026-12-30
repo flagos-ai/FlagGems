@@ -369,6 +369,8 @@ _HAS_TENSOR_DESCRIPTOR = (
     importlib.util.find_spec("triton.tools.tensor_descriptor") is not None
 )
 
+native_multi_head_attention = _native_multi_head_attention
+
 __all__ = [
     "_adaptive_avg_pool2d_backward",
     "_adaptive_avg_pool3d_backward",
@@ -652,6 +654,7 @@ __all__ = [
     "nanmedian_dim_values",
     "nanmedian_out",
     "native_layer_norm",
+    "native_multi_head_attention",
     "new_zeros",
     "new_zeros_out",
     "nll_loss2d",
