@@ -510,6 +510,7 @@ from flag_gems.ops._unsafe_masked_index import (
 )
 from flag_gems.ops._unsafe_masked_index_put_accumulate import (
     _unsafe_masked_index_put_accumulate,
+    unsafe_masked_index_put_accumulate,
     unsafe_masked_index_put_accumulate_backward,
 )
 from flag_gems.ops._upsample_bilinear2d_aa import _upsample_bilinear2d_aa
@@ -3989,6 +3990,7 @@ __all__ = [
     "unsafe_index_put",
     "unsafe_index_put_backward",
     "unsafe_masked_index_backward",
+    "unsafe_masked_index_put_accumulate",
     "unsafe_masked_index_put_accumulate_backward",
     "unsafe_view",
     "unsafe_view_backward",

@@ -271,7 +271,6 @@
 - underscore_linalg_det
 - underscore_sobol_engine_scramble_
 - unique2
-- unsafe_masked_index_put_accumulate
 - upsample_bicubic2d_aa
 - upsample_bicubic2d_aa_backward
 - upsample_bilinear2d_aa

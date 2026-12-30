@@ -201,11 +201,16 @@ def indexed(
         n = math.prod(q)
         if n and self.numel():
             if mode in (1, 3):
+                if grad.device.type == "npu" and not grad.is_contiguous():
+                    grad = copy_tensor(grad)
                 gstrides = _expanded_strides(grad, q)
             else:
                 gstrides = (0,) * len(q)
             mstrides = _expanded_strides(mask, q) if mask is not None else (0,) * len(q)
-            index_kernel[triton.cdiv(n, 256),](
+            # A one-lane query trips Ascend's lowering of the masked 256-lane
+            # tile; launch a single-lane block when there is only one element.
+            block = 1 if n == 1 else 256
+            index_kernel[triton.cdiv(n, block),](
                 grad,
                 out,
                 ptrs,
@@ -224,7 +229,7 @@ def indexed(
                 mask is not None,
                 clamp,
                 fill,
-                256,
+                block,
             )
         elif mode == 0 and n:
             _copy_kernel[(triton.cdiv(n, 256),)](

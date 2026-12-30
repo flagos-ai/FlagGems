@@ -219,7 +219,9 @@ def resolve_multi_op_impl(filepath: str, all_operators: dict) -> list[str]:
     base = {}
     for op in all_operators.values():
         for f in op.get("for", []) or []:
-            rev[f.replace(".", "_")] = op["id"]
+            key = f.replace(".", "_")
+            if key not in rev or op["id"] == key:
+                rev[key] = op["id"]
             ids = base.setdefault(f.split(".")[0], [])
             if op["id"] not in ids:
                 ids.append(op["id"])
