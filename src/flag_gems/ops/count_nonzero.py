@@ -140,7 +140,15 @@ def count_nonzero(x, dim=None):
 
         out = torch.zeros(1, dtype=torch.int64, device=x.device)
 
-        BLOCK_SIZE = 1024
+        # Each block updates the same scalar. For large inputs, reduce contention
+        # with fewer blocks while keeping enough independent work for the GPU.
+        BLOCK_SIZE = (
+            8192
+            if runtime.device.vendor_name == "nvidia"
+            and numel >= 2**22
+            and x.element_size() <= 4
+            else 1024
+        )
         grid = lambda meta: (triton.cdiv(numel, meta["BLOCK_SIZE"]),)
 
         count_nonzero_kernel_1[grid](x, out, numel, BLOCK_SIZE=BLOCK_SIZE)
