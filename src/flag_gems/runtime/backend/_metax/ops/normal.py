@@ -193,7 +193,6 @@ def normal_(self, mean=0, std=1, *, generator=None):
 
 def _normal__raw(self, mean=0, std=1, *, generator=None):
     logger.debug("GEMS_METAX NORMAL_")
-    shape = self.shape
     device = self.device
     N = self.numel()
     if N == 0:
