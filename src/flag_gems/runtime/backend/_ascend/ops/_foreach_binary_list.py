@@ -774,12 +774,33 @@ def _entry_lane(x, y, z, native, yscalar):
     return lz if lz > lane else lane
 
 
+# The pow body (``exp2(y * log2(x))``) keeps more vector temporaries live than
+# the plain arithmetic modes, so its 16-bit tile overflows the UB where a
+# 16384-lane add/mul tile fits: measured with ``_bin_fused`` at MODE_POW,
+# 8192 compiles and 16384 fails for float16/bfloat16, while float32 keeps
+# 16384.  Folding this into the lane estimate halves the planner's tile cap
+# for 16-bit pow while leaving the other modes unchanged.
+_POW_LANE_16 = 8
+
+
+def _mode_lane(lane, dtype, native, mode):
+    if mode == _MODE_POW and dtype.is_floating_point and dtype.itemsize <= 2:
+        return max(lane, _POW_LANE_16)
+    return lane
+
+
 def _launch_single(mode, x, y, z, alpha, intmath, native, yscalar=False):
     n = x.numel()
     if n == 0:
         return
     if _flat_ok(x, y, z, n, yscalar):
-        blk = _plan_block(x.dtype, n, 1, 3, _entry_lane(x, y, z, native, yscalar))
+        blk = _plan_block(
+            x.dtype,
+            n,
+            1,
+            3,
+            _mode_lane(_entry_lane(x, y, z, native, yscalar), x.dtype, native, mode),
+        )
         grid = (min(triton.cdiv(n, blk), _MAX_GRID),)
         _bin_flat[grid](
             x,
@@ -880,7 +901,9 @@ def launch(mode, xs, ys, zs, alpha=1.0, scalar_operand=False):
         # The group shares x's dtype and (``_y_group_ok``) y's, so one entry's
         # lane budget covers the run; only ``z`` can be wider, and it is the
         # same output dtype for every entry of the group.
-        lane = _entry_lane(x, y, z, native, scalar_operand)
+        lane = _mode_lane(
+            _entry_lane(x, y, z, native, scalar_operand), dtype, native, mode
+        )
         block = _plan_block(dtype, n, j - i, 2 if self_alias else 3, lane)
         if triton.cdiv(n, block) <= _MAX_GRID:
             _launch_fused(
