@@ -275,6 +275,20 @@ def test_max_dim_unaligned_columns(shape, dim, dtype, monkeypatch):
     utils.gems_assert_equal(res_value, ref_value)
 
 
+@pytest.mark.max_dim
+@pytest.mark.parametrize("shape", [(1024, 16, 1024), (2, 8, 70000)])
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_max_dim_large_grid_stride(shape, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out_value, ref_out_index = torch.max(ref_inp, dim=1, keepdim=False)
+    res_out_value, res_out_index = flag_gems.max_dim(inp, dim=1, keepdim=False)
+
+    utils.gems_assert_equal(res_out_index, ref_out_index)
+    utils.gems_assert_equal(res_out_value, ref_out_value)
+
+
 # ---------------------------------------------------------------------------
 # Backward: torch.max(x) (full reduction) and torch.max(x, dim, keepdim)
 #
@@ -325,7 +339,7 @@ def test_max_backward_full_reduction(shape, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_max_backward_full_reduction_ties(dtype):
     """Ties in a full reduction share the gradient instead of picking one index."""
-    inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
+    inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device).clamp(max=4.0)
     for position in ((0, 1), (3, 7), (63, 0)):
         inp[position] = torch.tensor(5.0, dtype=dtype)
     ref_leaf = _reference_leaf(inp)
@@ -416,10 +430,6 @@ def test_max_backward_dim_noncontiguous(shape, perm, dim, keepdim, dtype):
 @pytest.mark.max_backward
 @pytest.mark.parametrize("shape, perm, dim", NONCONTIG_BACKWARD_CASES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend max/max_dim vendor override is forward-only",
-)
 def test_max_backward_dim_noncontiguous_autograd(shape, perm, dim, dtype):
     """``MaxDimFunction`` saves the original non-contiguous input too."""
     base = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
@@ -546,10 +556,6 @@ def test_max_backward_full_reduction_nan(dtype):
 
 @pytest.mark.max_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend max/max_dim vendor override is forward-only",
-)
 def test_max_backward_autograd_dispatch(dtype):
     """The FlagGems autograd entries must run the FlagGems Triton backward.
 
