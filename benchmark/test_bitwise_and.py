@@ -141,6 +141,7 @@ def test_and_tensor():
     bench = base.BinaryPointwiseBenchmark(
         op_name="and_tensor",
         torch_op=torch.bitwise_and,
+        gems_op=flag_gems.and_tensor,
         dtypes=consts.INT_DTYPES + consts.BOOL_DTYPES,
     )
     bench.run()
@@ -158,6 +159,7 @@ def test_and_scalar():
         input_fn=_and_scalar_input_fn,
         op_name="and_scalar",
         torch_op=torch.bitwise_and,
+        gems_op=flag_gems.and_scalar,
         dtypes=consts.INT_DTYPES + consts.BOOL_DTYPES,
     )
     bench.run()
