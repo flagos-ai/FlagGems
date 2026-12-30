@@ -311,6 +311,50 @@ def test_batch_norm_with_update_backward(dtype, affine):
 
 @pytest.mark.batch_norm_with_update
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("affine", [False, True])
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.batch_norm_backward
+@pytest.mark.native_batch_norm_backward
+def test_training_backward_same_saved_statistics(dtype, affine, seed):
+    # Feed identical saved statistics to both backwards so this isolates the
+    # backward accumulation from differences in forward statistics algorithms.
+    torch.manual_seed(seed)
+    inp = torch.randn((32, 8, 16), dtype=dtype, device=flag_gems.device)
+    grad = torch.randn_like(inp)
+    weight = torch.randn(8, dtype=dtype, device=inp.device) if affine else None
+    ref_inp = utils.to_reference(inp, True)
+    ref_grad = utils.to_reference(grad, True)
+    ref_weight = utils.to_reference(weight, True)
+    _, mean, invstd = torch.ops.aten.native_batch_norm(
+        ref_inp, ref_weight, None, None, None, True, 0.1, 1e-5
+    )
+    mean = mean.to(device=inp.device, dtype=torch.float32)
+    invstd = invstd.to(device=inp.device, dtype=torch.float32)
+    mask = [True, affine, affine]
+    expected = torch.ops.aten.native_batch_norm_backward(
+        ref_grad,
+        ref_inp,
+        ref_weight,
+        None,
+        None,
+        utils.to_reference(mean, True),
+        utils.to_reference(invstd, True),
+        True,
+        1e-5,
+        mask,
+    )
+    actual = flag_gems.batch_norm_backward(
+        grad, inp, weight, None, None, mean, invstd, True, 1e-5, mask
+    )
+    for got, want in zip(actual, expected):
+        if want is None:
+            assert got is None
+        else:
+            utils.gems_assert_close(got, want, dtype)
+
+
+@pytest.mark.batch_norm_with_update
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_batch_norm_with_update_param_size_mismatch(dtype):
     # The kernel indexes the 1-D parameters by feature id, so a feature-count
     # mismatch would read or write outside their storage.

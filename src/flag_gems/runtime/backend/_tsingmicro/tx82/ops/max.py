@@ -198,7 +198,7 @@ def _launch_max_dim_last(
 
 
 def max(inp):
-    logger.debug("GEMS_TSINGMICRO MAX")
+    logger.debug("GEMS_TSINGMICRO_TX82 MAX")
     inp = inp.contiguous()
     M = inp.numel()
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))

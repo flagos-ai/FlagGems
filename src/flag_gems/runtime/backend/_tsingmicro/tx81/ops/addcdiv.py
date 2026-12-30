@@ -17,6 +17,7 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -31,9 +32,76 @@ def addcdiv_kernel(x, t1, t2, value):
     return x + value * (t1 / t2)
 
 
+@pointwise_dynamic(
+    is_tensor=[True, True, True, False],
+    promotion_methods=[(0, "DEFAULT"), (1, "DEFAULT"), (2, "DEFAULT")],
+)
+@triton.jit
+def addcdiv_backward_kernel(grad_output, t1, t2, value):
+    # Compute in fp32 but materialize each intermediate in the tensor dtype,
+    # matching how ATen rounds the low-precision steps.
+    t1_f = t1.to(tl.float32)
+    t2_f = t2.to(tl.float32)
+    grad_f = grad_output.to(tl.float32)
+
+    grad_self = grad_output
+    # value/t2 rounds to the tensor dtype before the fp32 gradient multiply.
+    grad_tensor1 = (grad_f * (value / t2_f).to(t2.dtype).to(tl.float32)).to(
+        grad_output.dtype
+    )
+    scaled = (value * t1_f).to(t1.dtype).to(tl.float32)
+    squared = (t2_f * t2_f).to(t2.dtype).to(tl.float32)
+    # The quotient rounds to the tensor dtype, then the original-dtype gradient
+    # multiplies it and the result is negated.
+    quotient = (scaled / squared).to(t1.dtype)
+    grad_tensor2 = -(grad_output * quotient)
+    return grad_self, grad_tensor1, grad_tensor2
+
+
+def addcdiv_backward(grad_output, tensor1, tensor2, value=1.0):
+    """Return all three addcdiv gradients from one fused Triton launch."""
+    logger.debug("GEMS_TSINGMICRO_ADDCDIV_BACKWARD")
+    grad_self = torch.empty_like(grad_output)
+    grad_tensor1 = torch.empty_like(grad_output)
+    grad_tensor2 = torch.empty_like(grad_output)
+    addcdiv_backward_kernel(
+        grad_output,
+        tensor1,
+        tensor2,
+        value,
+        out0=grad_self,
+        out1=grad_tensor1,
+        out2=grad_tensor2,
+    )
+    return grad_self, grad_tensor1, grad_tensor2
+
+
+class _AddcdivFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, tensor1, tensor2, value):
+        ctx.save_for_backward(tensor1, tensor2)
+        ctx.value = value
+        out = torch.empty_like(inp)
+        return addcdiv_kernel(inp, tensor1, tensor2, value, out0=out)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        tensor1, tensor2 = ctx.saved_tensors
+        grad_self, grad_tensor1, grad_tensor2 = addcdiv_backward(
+            grad_output, tensor1, tensor2, value=ctx.value
+        )
+        return grad_self, grad_tensor1, grad_tensor2, None
+
+
 def addcdiv(inp, tensor1, tensor2, value=1.0):
     """Functional entry; CUDA may dispatch here without hitting ``addcdiv.out``."""
-    logger.debug("GEMS_TSINGMICRO ADDCDIV")
+    logger.debug("GEMS_TSINGMICRO_TX81 ADDCDIV")
+    if torch.is_grad_enabled() and (
+        (isinstance(inp, torch.Tensor) and inp.requires_grad)
+        or (isinstance(tensor1, torch.Tensor) and tensor1.requires_grad)
+        or (isinstance(tensor2, torch.Tensor) and tensor2.requires_grad)
+    ):
+        return _AddcdivFunction.apply(inp, tensor1, tensor2, value)
     out = torch.empty_like(inp)
     return addcdiv_kernel(inp, tensor1, tensor2, value, out0=out)
 
@@ -45,6 +113,6 @@ def addcdiv_out(inp, tensor1, tensor2, *, value=1.0, out):
 
 
 def addcdiv_(inp, tensor1, tensor2, value=1.0):
-    logger.debug("GEMS_TSINGMICRO ADDCDIV_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ADDCDIV_")
     addcdiv_kernel(inp, tensor1, tensor2, value, out0=inp)
     return inp

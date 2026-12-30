@@ -109,9 +109,12 @@ def topk_stage1_kernel(
     CHUNK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
 ):
-    cur_batch = tle.program_id(0)
-    cur_chunk_idx = tle.program_id(1)
-    chunk_num = tle.num_programs(1)
+    # Flatten (batch, chunk) into a 1-D grid: GCU caps grid.y at 255,
+    # which large N exceeds (e.g. N=1e6, k=2048 -> 489 chunks).
+    cur = tle.program_id(0)
+    chunk_num = (N + CHUNK_SIZE - 1) // CHUNK_SIZE
+    cur_batch = cur // chunk_num
+    cur_chunk_idx = cur % chunk_num
 
     y_ptr += cur_batch * chunk_num * k + cur_chunk_idx * k
     index_ptr += cur_batch * chunk_num * k + cur_chunk_idx * k
@@ -164,9 +167,12 @@ def topk_stage1_with_index_kernel(
     """Like topk_stage1_kernel but propagates pre-existing indices
     instead of computing positional ones. Used for intermediate
     reduction rounds when stage2 BLOCK_SIZE would be too large."""
-    cur_batch = tle.program_id(0)
-    cur_chunk_idx = tle.program_id(1)
-    chunk_num = tle.num_programs(1)
+    # Flatten (batch, chunk) into a 1-D grid: GCU caps grid.y at 255,
+    # which large N exceeds (e.g. N=1e6, k=2048 -> 489 chunks).
+    cur = tle.program_id(0)
+    chunk_num = (N + CHUNK_SIZE - 1) // CHUNK_SIZE
+    cur_batch = cur // chunk_num
+    cur_chunk_idx = cur % chunk_num
 
     y_ptr += cur_batch * chunk_num * k + cur_chunk_idx * k
     index_ptr += cur_batch * chunk_num * k + cur_chunk_idx * k
@@ -322,6 +328,56 @@ def argsort(x, ids, dim: tl.constexpr, descending: core.constexpr):
     return x, ids
 
 
+@triton.jit
+def _topk_stage2_kernel_impl(
+    y_ptr,
+    index_ptr,
+    chunk_x,
+    chunk_index,
+    sort_dim: tl.constexpr,
+    k,
+    N,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    cur_batch = tle.program_id(0)
+    chunk_x += cur_batch * N
+    chunk_index += cur_batch * N
+    y_ptr += cur_batch * k
+    index_ptr += cur_batch * k
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < N
+
+    pad_val = float("-inf") if DESCENDING else float("inf")
+    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
+
+    chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=pad_val).to(tl.float32)
+    chunk_index_val = tl.load(chunk_index + cols, mask=mask, other=mask_index_val).to(
+        tl.int32
+    )
+
+    # Use iterative selection instead of argsort to avoid NaN from -inf * 0
+    # in the bitonic sort's compare-and-swap (y * mask where mask has 0).
+    available = mask
+    for k_idx in range(k):
+        if DESCENDING:
+            select_val = tl.max(chunk_x_val)
+        else:
+            select_val = tl.min(chunk_x_val)
+        is_candidate = available & (chunk_x_val == select_val)
+        candidate_indices = tl.where(is_candidate, cols, BLOCK_SIZE)
+        select_idx = tl.argmin(candidate_indices, axis=0)
+
+        tl.store(y_ptr + k_idx, select_val)
+        select_global_idx = tl.sum(tl.where(cols == select_idx, chunk_index_val, 0))
+        tl.store(index_ptr + k_idx, select_global_idx)
+        if DESCENDING:
+            chunk_x_val = tl.where(cols == select_idx, float("-inf"), chunk_x_val)
+        else:
+            chunk_x_val = tl.where(cols == select_idx, float("inf"), chunk_x_val)
+        available = available & (cols != select_idx)
+
+
 @libentry()
 @triton.jit
 def topk_stage2_kernel(
@@ -335,28 +391,43 @@ def topk_stage2_kernel(
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
 ):
-    cur_batch = tle.program_id(0)
-    chunk_x += cur_batch * N
-    chunk_index += cur_batch * N
-    y_ptr += cur_batch * k
-    index_ptr += cur_batch * k
-
-    cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < N
-
-    mask_val = _get_finfo_val(chunk_x.dtype.element_ty, return_max=not DESCENDING)
-    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
-
-    chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=mask_val).to(tl.float32)
-    chunk_index_val = tl.load(chunk_index + cols, mask=mask, other=mask_index_val).to(
-        tl.int32
+    _topk_stage2_kernel_impl(
+        y_ptr,
+        index_ptr,
+        chunk_x,
+        chunk_index,
+        sort_dim,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
     )
 
-    sorted_chunk_x, sorted_chunk_index = argsort(
-        chunk_x_val, chunk_index_val, 0, descending=DESCENDING
+
+@libentry()
+@triton.jit(do_not_specialize=["k", "N"])
+def _topk_stage2_kernel_runtime(
+    y_ptr,
+    index_ptr,
+    chunk_x,
+    chunk_index,
+    sort_dim: tl.constexpr,
+    k,
+    N,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage2_kernel_impl(
+        y_ptr,
+        index_ptr,
+        chunk_x,
+        chunk_index,
+        sort_dim,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
     )
-    tl.store(y_ptr + cols, sorted_chunk_x, mask=cols < k)
-    tl.store(index_ptr + cols, sorted_chunk_index, mask=cols < k)
 
 
 if HAS_TLE:
@@ -551,6 +622,35 @@ if HAS_TLE:
         tl.store(yi_ptrs, y_indices, mask=mask_k)
 
 
+# Measured launch overrides for the radix TLE top-k path, kept as data so they
+# are easy to inspect and extend as more shapes are tuned. Mirrors
+# flag_gems/ops/topk.py: keyed by (dtype, k); each value lists
+# (min_topk_elem_cnt, (BLOCK_N, RADIX_BITS, num_warps)) rows, and the row with
+# the largest matching min_topk_elem_cnt is used, so row order does not matter.
+# The base heuristic applies when no row matches. The rows were measured for the
+# generic implementation (on A100) and are reused here to keep the gcu400 TLE
+# path in sync; replace them with gcu400 measurements if this shape is retuned.
+_TOPK_RADIX_TLE_TUNED_CONFIGS = {
+    (torch.float32, 256): ((32768, (1024, 8, 8)),),
+}
+
+
+def _get_topk_radix_tle_config(x_dtype, topk_elem_cnt, k, k_pad):
+    # Base heuristic, used when no measured override applies.
+    block_n_radix = max(k_pad, min(512, triton.next_power_of_2(topk_elem_cnt)))
+    block_n_radix = min(block_n_radix, 1024)
+    radix_bits = 4
+    num_warps = 4
+
+    best_min = -1
+    for min_elem, config in _TOPK_RADIX_TLE_TUNED_CONFIGS.get((x_dtype, k), ()):
+        if min_elem <= topk_elem_cnt and min_elem > best_min:
+            best_min = min_elem
+            block_n_radix, radix_bits, num_warps = config
+
+    return block_n_radix, radix_bits, num_warps
+
+
 # ---------------------------------------------------------------------------
 # Small-K fast path (k <= 10)
 # ---------------------------------------------------------------------------
@@ -653,7 +753,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
             n_rows = x.numel() // n_cols
             return _topk_small_k(x.view(n_rows, n_cols), k, x.shape[:-1] + (k,))
 
-    logger.debug("GEMS_ENFLAME TOPK")
+    logger.debug("GEMS_ENFLAME_GCU400 TOPK")
     # If dim equals to last dim, we set it to -1.
     if dim < 0:
         dim = dim + x.ndim
@@ -704,8 +804,9 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
         out_shape = x.shape[:-1] + (k,)
         y_vals = torch.empty(out_shape, device=x.device, dtype=x.dtype)
         y_idx = torch.empty(out_shape, device=x.device, dtype=torch.int32)
-        block_n_radix = max(k_pad, min(512, triton.next_power_of_2(topk_elem_cnt)))
-        block_n_radix = min(block_n_radix, 1024)
+        block_n_radix, radix_bits, num_warps = _get_topk_radix_tle_config(
+            x.dtype, topk_elem_cnt, k, k_pad
+        )
 
         x_2d = x.reshape(batch_size, topk_elem_cnt)
         y_vals_2d = y_vals.reshape(batch_size, k)
@@ -721,8 +822,8 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
                 K=k,
                 K_PAD=k_pad,
                 BLOCK_N=block_n_radix,
-                RADIX_BITS=4,
-                num_warps=4,
+                RADIX_BITS=radix_bits,
+                num_warps=num_warps,
                 num_stages=1,
             )
         return (y_vals, y_idx.to(torch.int64))
@@ -749,10 +850,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
     stage2_out_idx = torch.empty(out_shape, device=x.device, dtype=torch.int64)
 
     with torch_device_fn.device(x.device):
-        topk_stage1_kernel[
-            batch_size,
-            chunk_num,
-        ](
+        topk_stage1_kernel[batch_size * chunk_num,](
             stage1_out,  # pointer to the output
             stage1_out_idx,  # pointer to the output
             x,  # pointer to the input
@@ -776,7 +874,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
         )
 
         with torch_device_fn.device(x.device):
-            topk_stage1_with_index_kernel[batch_size, new_chunk_num](
+            topk_stage1_with_index_kernel[batch_size * new_chunk_num,](
                 new_stage1_out,
                 new_stage1_out_idx,
                 stage1_out,
@@ -793,7 +891,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
         BLOCK_SIZE = triton.next_power_of_2(stage2_elem_cnt)
 
     with torch_device_fn.device(x.device):
-        topk_stage2_kernel[batch_size,](
+        _topk_stage2_kernel_runtime[batch_size,](
             stage2_out,
             stage2_out_idx,
             stage1_out,
