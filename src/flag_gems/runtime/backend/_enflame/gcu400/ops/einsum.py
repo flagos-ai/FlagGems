@@ -22,6 +22,7 @@ implementation.
 """
 
 import logging
+import math
 
 import torch
 import triton
@@ -34,7 +35,6 @@ _DOT_SINGLE_MAX = 4096
 _DOT_BLOCK = 4096
 _TRACE_SINGLE_MAX = 1024
 _TRACE_BLOCK = 256
-_GEMM_MM_MAX_DIM = 512
 _FLOAT_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 
 
@@ -142,26 +142,62 @@ def _einsum_trace(a):
 
 
 def _einsum_gemm_2d(a, b):
-    # The FlagGems mm kernel is faster than bmm on small GEMMs and vice versa on large ones (L600 parameter sweep);
-    # large shapes go through the bmm kernel via a [None] view, and the result takes a [0] view to restore 2D semantics
-    if a.dim() == 2 and b.dim() == 2:
-        if max(a.shape[0], a.shape[1], b.shape[1]) <= _GEMM_MM_MAX_DIM:
-            return torch.matmul(a, b)
-        return torch.matmul(a[None], b[None])[0]
-    return torch.matmul(a, b)
+    if (
+        a.dim() == 2
+        and b.dim() == 2
+        and a.dtype == b.dtype
+        and a.dtype in _FLOAT_DTYPES
+        and a.device == b.device
+        and a.shape[1] == b.shape[0]
+        and a.is_contiguous()
+        and b.is_contiguous()
+    ):
+        import flag_gems
+
+        return flag_gems.mm(a, b)
+    return None
 
 
 def _einsum_gemm_batched(a, b):
-    # Batched GEMM with b==1 folds into a 2D mm (small shapes); b>1 or non-square batches keep bmm
     if (
         a.dim() == 3
         and b.dim() == 3
-        and a.shape[0] == 1
-        and b.shape[0] == 1
-        and max(a.shape[1], a.shape[2], b.shape[2]) <= _GEMM_MM_MAX_DIM
+        and a.dtype == b.dtype
+        and a.dtype in _FLOAT_DTYPES
+        and a.device == b.device
+        and a.shape[0] == b.shape[0]
+        and a.shape[2] == b.shape[1]
+        and a.is_contiguous()
+        and b.is_contiguous()
     ):
-        return torch.matmul(a[0], b[0])[None]
-    return torch.matmul(a, b)
+        import flag_gems
+
+        return flag_gems.bmm(a, b)
+    return None
+
+
+def _einsum_ellipsis_gemm(a, b):
+    if (
+        a.dim() >= 2
+        and b.dim() >= 2
+        and a.dtype == b.dtype
+        and a.dtype in _FLOAT_DTYPES
+        and a.device == b.device
+        and a.shape[:-2] == b.shape[:-2]
+        and a.shape[-1] == b.shape[-2]
+        and a.is_contiguous()
+        and b.is_contiguous()
+    ):
+        import flag_gems
+
+        m, k = a.shape[-2], a.shape[-1]
+        n = b.shape[-1]
+        batch = math.prod(a.shape[:-2]) if a.dim() > 2 else 1
+        left = a.reshape(batch, m, k)
+        right = b.reshape(batch, k, n)
+        out = flag_gems.bmm(left, right)
+        return out.reshape(*a.shape[:-2], m, n)
+    return None
 
 
 def _gems_is_active():
@@ -175,6 +211,8 @@ def _gems_is_active():
 
 
 def _dispatch(equation, operands):
+    import flag_gems
+
     eq = equation.replace(" ", "")
     if eq == "i,i->":
         x, y = operands[0], operands[1]
@@ -197,7 +235,7 @@ def _dispatch(equation, operands):
         if x.dim() == 1 and y.dim() == 1 and x.numel() == y.numel():
             # int / mixed dtype: native einsum crashes at compile time on GCU for this shape,
             # so we use the FlagGems mul+sum combination (same promotion semantics as aten)
-            return (x * y).sum()
+            return flag_gems.sum(flag_gems.mul(x, y))
         return _ORIGINAL_EINSUM(equation, *operands)
     if eq == "ii->":
         a = operands[0]
@@ -211,40 +249,80 @@ def _dispatch(equation, operands):
             and a.is_contiguous()
         ):
             return _einsum_trace(a)
-        return torch.diagonal(operands[0]).sum()
+        if a.dim() == 2 and a.shape[0] == a.shape[1]:
+            return flag_gems.sum(flag_gems.diagonal_copy(a))
+        return _ORIGINAL_EINSUM(equation, *operands)
     if eq == "i,j->ij":
-        # Directly call enflame's row-streaming Triton kernel, avoiding the aten broadcasting mul path
-        import flag_gems
-
-        return flag_gems.outer(operands[0], operands[1])
+        x, y = operands[0], operands[1]
+        if (
+            x.dim() == 1
+            and y.dim() == 1
+            and x.dtype == y.dtype
+            and x.dtype in _FLOAT_DTYPES
+            and x.device == y.device
+        ):
+            # Directly call enflame's row-streaming Triton kernel, avoiding the aten broadcasting mul path
+            return flag_gems.outer(x, y)
+        return _ORIGINAL_EINSUM(equation, *operands)
     if eq == "ij,jk->ik":
-        return _einsum_gemm_2d(operands[0], operands[1])
+        out = _einsum_gemm_2d(operands[0], operands[1])
+        return out if out is not None else _ORIGINAL_EINSUM(equation, *operands)
     if eq == "bij,bjk->bik":
-        return _einsum_gemm_batched(operands[0], operands[1])
+        out = _einsum_gemm_batched(operands[0], operands[1])
+        return out if out is not None else _ORIGINAL_EINSUM(equation, *operands)
     if eq == "...ij,...jk->...ik":
-        return torch.matmul(operands[0], operands[1])
+        out = _einsum_ellipsis_gemm(operands[0], operands[1])
+        return out if out is not None else _ORIGINAL_EINSUM(equation, *operands)
     if eq == "ii->i":
         return torch.diagonal(operands[0])
     if eq == "ij->ji":
         return operands[0].transpose(0, 1)
+    if eq == "ijk->kji":
+        return operands[0].permute(2, 1, 0)
     if eq == "ijk->":
-        return operands[0].sum()
+        a = operands[0]
+        if a.dim() == 3 and a.dtype in _FLOAT_DTYPES and a.is_contiguous():
+            return flag_gems.sum(a)
+        return _ORIGINAL_EINSUM(equation, *operands)
     if eq == "ijk->j":
-        return operands[0].sum(dim=(0, 2))
+        a = operands[0]
+        if a.dim() == 3 and a.dtype in _FLOAT_DTYPES and a.is_contiguous():
+            return flag_gems.sum_dim(a, dim=(0, 2))
+        return _ORIGINAL_EINSUM(equation, *operands)
     # Uncovered equations keep native aten behavior to avoid affecting other operators
     return _ORIGINAL_EINSUM(equation, *operands)
 
 
-def einsum(equation, *operands):
-    if _gems_is_active():
+def _torch_einsum_eligible(operands):
+    try:
+        import flag_gems
+
+        dev = flag_gems.device
+    except Exception:
+        return False
+    return bool(operands) and all(
+        isinstance(o, torch.Tensor) and o.device.type == dev and not o.requires_grad
+        for o in operands
+    )
+
+
+def einsum(equation, *operands, **kwargs):
+    logger.debug("GEMS_ENFLAME_GCU400 EINSUM")
+    if kwargs:
+        return _ORIGINAL_EINSUM(equation, *operands, **kwargs)
+    return _dispatch(equation, operands)
+
+
+def _torch_einsum(equation, *operands, **kwargs):
+    # Only take over inside a use_gems() context on device tensors without autograd graphs.
+    if not kwargs and _gems_is_active() and _torch_einsum_eligible(operands):
         try:
             return _dispatch(equation, operands)
         except Exception:
             logger.debug(
                 "GEMS_ENFLAME_GCU400 EINSUM fell back for equation %s", equation
             )
-            return _ORIGINAL_EINSUM(equation, *operands)
-    return _ORIGINAL_EINSUM(equation, *operands)
+    return _ORIGINAL_EINSUM(equation, *operands, **kwargs)
 
 
-torch.einsum = einsum
+torch.einsum = _torch_einsum
