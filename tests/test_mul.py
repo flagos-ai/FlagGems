@@ -1393,9 +1393,9 @@ def test_mul_out_cast_ascend(input_dtype, other_dtype, output_dtype, strided):
     )
     result = flag_gems.mul(actual_a, actual_b, out=out)
     assert result is out
-    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
-    torch.testing.assert_close(actual_a.cpu(), a, atol=0, rtol=0)
-    torch.testing.assert_close(actual_b.cpu(), b, atol=0, rtol=0)
+    utils.gems_assert_equal(result, expected)
+    utils.gems_assert_equal(actual_a, a)
+    utils.gems_assert_equal(actual_b, b)
     if strided:
         assert torch.all(backing.cpu()[:, ::2] == 17)
 
@@ -1424,26 +1424,70 @@ def test_mul_out_cast_scalar_alias_ascend(dtype, alias):
     )
     result = flag_gems.mul(a, device_operand, out=out)
     assert result is out
-    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+    utils.gems_assert_equal(result, expected)
     if not alias:
-        torch.testing.assert_close(a.cpu(), cpu, atol=0, rtol=0)
+        utils.gems_assert_equal(a, cpu)
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend output cast contract"
+)
+@pytest.mark.parametrize("shape", [(0,), (3,)])
+def test_mul_out_cast_resize_ascend(shape):
+    cpu = torch.tensor([1.1, 2.2], dtype=torch.float32)
+    a = cpu.to(flag_gems.device)
+    expected = torch.empty(shape, dtype=torch.float16)
+    out = torch.empty_like(expected, device=flag_gems.device)
+    with (
+        pytest.warns(UserWarning, match="resized")
+        if expected.numel()
+        else nullcontext()
+    ):
+        assert torch.mul(cpu, cpu, out=expected) is expected
+    with pytest.warns(UserWarning, match="resized") if out.numel() else nullcontext():
+        result = flag_gems.mul(a, a, out=out)
+    assert result is out
+    utils.gems_assert_equal(result, expected)
+    utils.gems_assert_equal(a, cpu)
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend output cast contract"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("n", [1024, 4097, 1048576])
+def test_mul_out_cast_widen_ascend(dtype, n):
+    x = torch.randn(n, dtype=dtype)
+    y = torch.randn(n, dtype=dtype)
+    # These values distinguish rounding before widening from FP32 arithmetic.
+    x[0], y[0] = 1.1, -1.3
+    expected = torch.empty(n, dtype=torch.float32)
+    torch.mul(x, y, out=expected)
+    a, b = x.to(flag_gems.device), y.to(flag_gems.device)
+    out = torch.empty_like(expected, device=flag_gems.device)
+    for _ in range(2):
+        out.fill_(float("nan"))
+        result = flag_gems.mul(a, b, out=out)
+        assert result is out
+        utils.gems_assert_equal(result, expected)
+    utils.gems_assert_equal(a, x)
+    utils.gems_assert_equal(b, y)
 
 
 @pytest.mark.mul
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend", reason="Ascend output cast guards"
 )
-@pytest.mark.parametrize(
-    "invalid", ["float_to_int", "complex_to_real", "shape", "device"]
-)
+@pytest.mark.parametrize("invalid", ["float_to_int", "complex_to_real", "device"])
 def test_mul_out_cast_rejected_ascend(invalid):
     a = torch.tensor([1.1, 2.2], device=flag_gems.device)
     if invalid == "complex_to_real":
         a = a.to(torch.complex64)
     dtype = torch.int32 if invalid == "float_to_int" else torch.float16
-    shape = (3,) if invalid == "shape" else (2,)
     device = "cpu" if invalid == "device" else flag_gems.device
-    out = torch.full(shape, 17, dtype=dtype, device=device)
+    out = torch.full((2,), 17, dtype=dtype, device=device)
     with pytest.raises(RuntimeError):
         flag_gems.mul(a, a, out=out)
     assert torch.all(out == 17)
@@ -1477,7 +1521,7 @@ def test_mul_out_cast_graph_ascend(dtype):
         expected = torch.empty(cpu.shape, dtype=output_dtype)
         torch.mul(changed, b.cpu(), out=expected)
         assert result is out
-        torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+        utils.gems_assert_equal(result, expected)
         assert torch.all(backing.cpu()[::2] == 17)
 
 
@@ -1494,4 +1538,4 @@ def test_mul_out_cast_scalar_empty_ascend(shape):
     torch.mul(cpu, 1.3, out=expected)
     result = flag_gems.mul(a, 1.3, out=out)
     assert result is out
-    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+    utils.gems_assert_equal(result, expected)
