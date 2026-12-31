@@ -157,17 +157,6 @@ class FlipFunction(torch.autograd.Function):
         return _flip_impl(grad_output, ctx.dims), None
 
 
-class FlipFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, A, dims):
-        ctx.dims = dims
-        return _flip_impl(A, dims)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return _flip_impl(grad_output, ctx.dims), None
-
-
 def flip(A: torch.Tensor, dims) -> torch.Tensor:
     logger.debug("GEMS_ASCEND FLIP")
     if torch.is_grad_enabled() and A.requires_grad:
