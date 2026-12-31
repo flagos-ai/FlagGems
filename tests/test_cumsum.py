@@ -106,7 +106,7 @@ def test_cumsum_empty(shape, dim, dtype):
 
     assert res_out.shape == ref_out.shape
     assert res_out.numel() == 0
-    if flag_gems.vendor_name in ["aipu", "cambricon", "enflame", "tsingmicro"]:
+    if flag_gems.vendor_name in ["aipu", "enflame", "tsingmicro"]:
         # These vendors keep the input dtype for integer inputs (no int64
         # promotion), consistent with the check_dtype override in test_cumsum.
         assert res_out.dtype == dtype
