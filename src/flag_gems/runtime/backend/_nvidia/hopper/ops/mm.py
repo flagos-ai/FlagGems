@@ -419,6 +419,7 @@ def _prune_mm_general_tma_configs(configs, named_args, **kwargs):
     compiled and benchmarked before the first kernel launch, which dominates
     Hopper mm/mm_out cold start (issue #7164).
     """
+    configs = prune_small_gemm_configs(configs, named_args, **kwargs)
     M = named_args.get("M")
     if M is None or int(M) <= 32:
         return list(configs)
@@ -429,7 +430,6 @@ def _prune_mm_general_tma_configs(configs, named_args, **kwargs):
 @libentry()
 @libtuner(
     configs=matmul_get_configs(),
-    prune_configs_by={"early_config_prune": prune_small_gemm_configs},
     key=["M", "N", "K", "stride_am", "stride_bk", "dtype"],
     strategy=["align32", "align32", "align32", "align32", "align32", "default"],
     warmup=5,
