@@ -130,7 +130,7 @@ class BackwardBenchmark(base.Benchmark):
     def get_input_iter(self, dtype):
         shapes = list(self.shapes)
         if flag_gems.vendor_name == "nvidia" and dtype == torch.float32:
-            shapes.extend([(28672, 1024), (28672, 1152)])
+            shapes.extend([(14336, 1024), (28672, 1024), (28672, 1152)])
         for shape in shapes:
             case = make_case(self.task_id, dtype, tuple(shape), benchmark=True)
             self.current_case = case
