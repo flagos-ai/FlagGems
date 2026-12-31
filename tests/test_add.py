@@ -821,6 +821,51 @@ def test_add_complex_number(reverse, shape, alpha, dtype, caplog):
 
 @pytest.mark.add
 @utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.add is not flag_gems.ops.add,
+    reason="requires the generic add implementation",
+)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("alpha", [1, 2])
+@pytest.mark.parametrize(
+    "self_type",
+    [
+        "float16",
+        "float32",
+        "complex64",
+        pytest.param("float64", marks=utils._SKIP_FP64),
+        pytest.param("complex128", marks=utils._SKIP_FP64),
+    ],
+)
+def test_add_complex_number_gradient(self_type, reverse, alpha):
+    # The number takes part as a 0-dim tensor, so the gradient node of that form is built.
+    device = flag_gems.device
+    number = 2 - 1j
+    inp = utils.randn((4, 6), dtype=getattr(torch, self_type), device=device)
+    ref_inp = utils.to_reference(inp).requires_grad_()
+    res_inp = inp.requires_grad_()
+
+    ref_out = (
+        torch.add(number, ref_inp, alpha=alpha)
+        if reverse
+        else torch.add(ref_inp, number, alpha=alpha)
+    )
+    res_out = (
+        flag_gems.add(number, res_inp, alpha=alpha)
+        if reverse
+        else flag_gems.add(res_inp, number, alpha=alpha)
+    )
+    grad = utils.randn((4, 6), dtype=res_out.dtype, device=device)
+
+    assert res_out.grad_fn is not None
+    res_grad = torch.autograd.grad(res_out, res_inp, grad)[0]
+    ref_grad = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))[0]
+    assert res_grad.dtype == ref_grad.dtype
+    utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype)
+
+
+@pytest.mark.add
+@utils._SKIP_COMPLEX
 @utils._SKIP_FP64
 def test_add_mixed_complex_uses_result_dtype():
     # A float64 value beyond the range of the parts of a complex64: the result is complex128.
