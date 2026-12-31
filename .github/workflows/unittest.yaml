@@ -1,8 +1,54 @@
-name: Verify the long FP32 Ascend sort
+name: Verify combined December 31 quantile repairs
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      runs_on: ${{ steps.resolve.outputs.runs_on }}
+      container_image: ${{ steps.resolve.outputs.container_image }}
+      container_options: ${{ steps.resolve.outputs.container_options }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: |
+            .github/backends.json
+            .github/actions/resolve-nvidia-a100
+          sparse-checkout-cone-mode: false
+      - id: resolve
+        uses: ./.github/actions/resolve-nvidia-a100
+
+  a100:
+    needs: resolve
+    runs-on: ${{ needs.resolve.outputs.runs_on }}
+    container:
+      image: ${{ needs.resolve.outputs.container_image }}
+      options: ${{ needs.resolve.outputs.container_options }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: 119121777dcf80f60c925a480572b2a0858b5327
+        continue-on-error: true
+        timeout-minutes: 20
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+        with:
+          ref: 119121777dcf80f60c925a480572b2a0858b5327
+
+      - shell: bash
+        run: tools/gpu_check_nvidia.sh
+
+      - name: Install FlagGems and test dependencies
+        shell: bash
+        # Keep the image's torch/triton; the base and [test] extras do not pin them.
+        run: pip install -e ".[test]"
+
+      - name: Verify original dispatch cases
+        shell: bash
+        run: |
+          git -c safe.directory="$PWD" rev-parse HEAD
+          python -m pytest -v tests/test_bernoulli_backward_.py::test_bernoulli_tensor_real_dispatch tests/test_asinh_backward.py::test_asinh_backward_registered_dispatch 'tests/test_asinh_backward.py::test_backward_real_dispatch[asinh]' 'tests/test_quantile_contract.py::test_quantile_native_out_under_registration[False]'
   ascend:
     runs-on: cann9
     timeout-minutes: 90
@@ -12,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e184e4931e2503e6f5be37dd4ad8be3282926736
+          ref: 119121777dcf80f60c925a480572b2a0858b5327
       - uses: flagos-ai/FlagOps/actions/setup-project@main
         with:
           backend: ascend-cann900
@@ -28,3 +74,7 @@ jobs:
         run: |
           source .venv/bin/activate
           python -m pytest -v tests/test_sort.py::test_ascend_long_fp32_stable_sort
+      - name: Verify original short-row and empty-output regressions
+        run: |
+          source .venv/bin/activate
+          python -m pytest -v tests/test_quantile_contract.py
