@@ -70,14 +70,8 @@ def _leaky_relu_kernel(A_ptr, out_ptr, numel, negative_slope, BLOCK_SIZE: tl.con
         tl.store(out_ptr + offs, y, mask=mask)
 
 
-def leaky_relu(A, negative_slope=0.01):
-    logger.debug("GEMS_ASCEND LEAKY_RELU")
-    if not A.is_contiguous():
-        A = A.contiguous()
-    out = torch.empty_like(A)
+def _launch(A, out, negative_slope):
     numel = A.numel()
-    if numel == 0:
-        return out
     BLOCK_SIZE = 8192 if A.element_size() <= 2 else 4096
     num_tiles = triton.cdiv(numel, BLOCK_SIZE)
     grid_cap = _num_vectorcore()
@@ -85,4 +79,98 @@ def leaky_relu(A, negative_slope=0.01):
     _leaky_relu_kernel[grid](
         A, out, numel, negative_slope, BLOCK_SIZE=BLOCK_SIZE, num_stages=3
     )
+
+
+def leaky_relu(A, negative_slope=0.01):
+    logger.debug("GEMS_ASCEND LEAKY_RELU")
+    if not A.is_contiguous():
+        A = A.contiguous()
+    out = torch.empty_like(A)
+    if A.numel() == 0:
+        return out
+    _launch(A, out, negative_slope)
     return out
+
+
+def leaky_relu_(A, negative_slope=0.01):
+    """In-place leaky_relu; the fixed-config kernel is safe to run in place."""
+    logger.debug("GEMS_ASCEND LEAKY_RELU_")
+    if not A.is_contiguous():
+        raise RuntimeError(
+            "leaky_relu_ requires a contiguous tensor for in-place operation"
+        )
+    if A.numel() == 0:
+        return A
+    _launch(A, A, negative_slope)
+    return A
+
+
+@triton.jit
+def _leaky_relu_backward_kernel(
+    grad_output_ptr,
+    input_ptr,
+    grad_input_ptr,
+    numel,
+    negative_slope,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_prog = tl.num_programs(0)
+    step = num_prog * BLOCK_SIZE
+    full = (numel // BLOCK_SIZE) * BLOCK_SIZE
+    for start in range(pid * BLOCK_SIZE, full, step):
+        base = tl.multiple_of(start, BLOCK_SIZE)
+        offs = base + tl.max_contiguous(tl.arange(0, BLOCK_SIZE), BLOCK_SIZE)
+        x = tl.load(input_ptr + offs)
+        g = tl.load(grad_output_ptr + offs)
+        ns = tl.cast(negative_slope, x.dtype)
+        tl.store(grad_input_ptr + offs, tl.where(x > 0, g, g * ns))
+    tail = full + pid * BLOCK_SIZE
+    if tail < numel:
+        offs = tail + tl.arange(0, BLOCK_SIZE)
+        mask = offs < numel
+        x = tl.load(input_ptr + offs, mask=mask)
+        g = tl.load(grad_output_ptr + offs, mask=mask)
+        ns = tl.cast(negative_slope, x.dtype)
+        tl.store(grad_input_ptr + offs, tl.where(x > 0, g, g * ns), mask=mask)
+
+
+def _launch_backward(grad_output, self, out, negative_slope):
+    numel = self.numel()
+    BLOCK_SIZE = 8192 if self.element_size() <= 2 else 4096
+    num_tiles = triton.cdiv(numel, BLOCK_SIZE)
+    grid = (min(_num_vectorcore(), num_tiles),)
+    _leaky_relu_backward_kernel[grid](
+        grad_output,
+        self,
+        out,
+        numel,
+        negative_slope,
+        BLOCK_SIZE=BLOCK_SIZE,
+        num_stages=3,
+    )
+
+
+def leaky_relu_backward(grad_output, self, negative_slope=0.01, self_is_result=False):
+    logger.debug("GEMS_ASCEND LEAKY_RELU_BACKWARD")
+    if not grad_output.is_contiguous():
+        grad_output = grad_output.contiguous()
+    if not self.is_contiguous():
+        self = self.contiguous()
+    grad_input = torch.empty_like(self)
+    if self.numel() == 0:
+        return grad_input
+    _launch_backward(grad_output, self, grad_input, negative_slope)
+    return grad_input
+
+
+def leaky_relu_backward_(grad_output, self, negative_slope=0.01, self_is_result=False):
+    logger.debug("GEMS_ASCEND LEAKY_RELU_BACKWARD_")
+    if not grad_output.is_contiguous():
+        grad_output = grad_output.contiguous()
+    if not self.is_contiguous():
+        self = self.contiguous()
+    if self.numel() == 0:
+        return grad_output
+    _launch_backward(grad_output, self, grad_output, negative_slope)
+    return grad_output

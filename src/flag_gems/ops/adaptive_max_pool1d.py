@@ -18,9 +18,20 @@ from typing import Tuple
 
 import torch
 
-from flag_gems.ops.adaptive_max_pool2d import adaptive_max_pool2d
-
 logger = logging.getLogger(__name__)
+
+
+def _vendor_adaptive_max_pool2d(*args, **kwargs):
+    """Resolve ``adaptive_max_pool2d`` through the vendor-aware namespace.
+
+    ``flag_gems.ops.adaptive_max_pool2d`` is the generic implementation; on
+    backends that override the 2D op (e.g. Ascend), the override is bound onto
+    ``flag_gems.adaptive_max_pool2d`` at package import.  Calling the generic
+    module directly bypasses that override and is much slower there.
+    """
+    import flag_gems
+
+    return flag_gems.adaptive_max_pool2d(*args, **kwargs)
 
 
 def adaptive_max_pool1d(
@@ -60,7 +71,7 @@ def adaptive_max_pool1d(
 
     # Call the FlagGems adaptive_max_pool2d Triton implementation, mirroring how
     # adaptive_avg_pool1d delegates to adaptive_avg_pool2d.
-    output_4d, indices_4d = adaptive_max_pool2d(input_4d, output_size_2d)
+    output_4d, indices_4d = _vendor_adaptive_max_pool2d(input_4d, output_size_2d)
 
     # Reshape back: (N, C, 1, L_out) -> (N, C, L_out)
     output = output_4d.squeeze(2)

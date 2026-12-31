@@ -25,6 +25,11 @@ from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count); the kernels grid-stride over their tiles so large shapes stay
+# under the coreDim limit.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
+
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
@@ -119,19 +124,21 @@ def _polygamma_kernel(
     SCALE: tl.constexpr,
     B: tl.constexpr,
 ):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    xo = i if XC else linear_offset(i, SH, XS)
-    go = i if GC else linear_offset(i, SH, GS)
-    x = tl.load(X + xo, i < N, other=1)
-    g = tl.load(G + go, i < N, other=0)
-    value = _polygamma_value(g, x, ORDER, SCALE)
-    tl.store(O + i, value, i < N)
+    num_blocks = tl.cdiv(N, B)
+    for block in range(tl.program_id(0), num_blocks, tl.num_programs(0)):
+        i = block * B + tl.arange(0, B)
+        xo = i if XC else linear_offset(i, SH, XS)
+        go = i if GC else linear_offset(i, SH, GS)
+        x = tl.load(X + xo, i < N, other=1)
+        g = tl.load(G + go, i < N, other=0)
+        value = _polygamma_value(g, x, ORDER, SCALE)
+        tl.store(O + i, value, i < N)
 
 
 def _make_strided_polygamma_plan(x, n):
     shape, dtype, device, count = (tuple(x.shape), x.dtype, x.device, x.numel())
     scale = (-1.0 if n % 2 else 1.0) * math.factorial(n + 1)
-    grid = (count + 255) // 256
+    grid = min((count + 255) // 256, _MAX_GRID)
 
     def backward(grad, saved):
         out = torch.empty(shape, dtype=dtype, device=device)
@@ -165,7 +172,7 @@ def _make_strided_polygamma_plan(x, n):
 def make_polygamma_plan(x, n):
     shape, dtype, device, count = tuple(x.shape), x.dtype, x.device, x.numel()
     scale = (-1.0 if n % 2 else 1.0) * math.factorial(n + 1)
-    grid = ((count + 255) // 256, 1, 1)
+    grid = (min((count + 255) // 256, _MAX_GRID), 1, 1)
     constants = (count, shape, (), (), True, True, n + 2, scale, 256)
     common_key = (device, dtype, dtype, constants, 0, 0)
     common = _CODE.get(common_key)
@@ -290,20 +297,24 @@ def _trigamma_body(x_f32):
 )
 @triton.jit
 def digamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
+    for block in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK), tl.num_programs(0)
+    ):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
 
 
 @triton.jit
 def digamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
+    for block in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK), tl.num_programs(0)
+    ):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
 
 
 @triton.autotune(
@@ -319,20 +330,24 @@ def digamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
 )
 @triton.jit
 def trigamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+    for block in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK), tl.num_programs(0)
+    ):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
 @triton.jit
 def trigamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+    for block in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK), tl.num_programs(0)
+    ):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
 def _launch_raw(k_fixed, k_auto, A, out):
@@ -350,10 +365,10 @@ def _launch_raw(k_fixed, k_auto, A, out):
     with torch_device_fn.device(A.device):
         if inplace or ne <= _SMALL_N_THRESHOLD:
             block = _SMALL_BLOCK if ne <= _SMALL_N_THRESHOLD else 1024
-            grid = (triton.cdiv(ne, block),)
+            grid = (min(triton.cdiv(ne, block), _MAX_GRID),)
             k_fixed[grid](A, out, ne, BLOCK=block, num_warps=8)
         else:
-            grid = lambda meta: (triton.cdiv(ne, meta["BLOCK"]),)
+            grid = lambda meta: (min(triton.cdiv(ne, meta["BLOCK"]), _MAX_GRID),)
             k_auto[grid](A, out, ne)
     return out
 

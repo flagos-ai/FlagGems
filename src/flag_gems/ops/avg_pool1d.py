@@ -16,9 +16,14 @@ import logging
 
 import torch
 
-from flag_gems.ops.avg_pool2d import avg_pool2d
-
 logger = logging.getLogger(__name__)
+
+
+def _vendor_avg_pool2d(*args, **kwargs):
+    """Resolve ``avg_pool2d`` through the vendor-aware namespace."""
+    import flag_gems
+
+    return flag_gems.avg_pool2d(*args, **kwargs)
 
 
 def avg_pool1d(
@@ -62,7 +67,7 @@ def avg_pool1d(
         padding_2d = (0, padding[0])
 
     # Call avg_pool2d
-    output_4d = avg_pool2d(
+    output_4d = _vendor_avg_pool2d(
         input_4d,
         kernel_size=kernel_size_2d,
         stride=stride_2d,
