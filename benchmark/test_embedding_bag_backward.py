@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems import _embedding_bag, _embedding_bag_backward
+from flag_gems import _embedding_bag, embedding_bag_backward
 
 from .test_embedding_bag import EmbeddingBagBenchmark
 
@@ -92,7 +92,7 @@ def test_embedding_bag_backward(dtype, mode, weighted, frequency, sparse):
     bench = EmbeddingBagBackwardBenchmark(
         op_name="embedding_bag_backward",
         torch_op=torch.ops.aten._embedding_bag_backward.default,
-        gems_op=_embedding_bag_backward,
+        gems_op=embedding_bag_backward,
         dtypes=[dtype],
         mode=mode,
         weighted=weighted,

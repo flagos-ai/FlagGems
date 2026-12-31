@@ -154,7 +154,7 @@ def test_trilinear_backward_registered_dispatch(dtype):
     lib = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
-        flag_gems.only_enable(lib=lib, include=["_trilinear"])
+        flag_gems.only_enable(lib=lib, include=["trilinear"])
         out = torch._trilinear(*inputs, [], [], [], [], unroll_dim=1)
         assert "TrilinearFunction" in type(out.grad_fn).__name__
         grads = torch.autograd.grad(out, inputs, grad)

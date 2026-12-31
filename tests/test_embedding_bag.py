@@ -24,7 +24,7 @@ import triton
 from packaging import version
 
 import flag_gems
-from flag_gems import _embedding_bag, _embedding_bag_forward_only
+from flag_gems import _embedding_bag, embedding_bag_forward_only
 
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
@@ -49,7 +49,7 @@ INDEX_DTYPES = [torch.int32, torch.int64]
 FORWARD_OPS = [
     pytest.param(_embedding_bag, marks=pytest.mark.underscore_embedding_bag),
     pytest.param(
-        _embedding_bag_forward_only, marks=pytest.mark.embedding_bag_forward_only
+        embedding_bag_forward_only, marks=pytest.mark.embedding_bag_forward_only
     ),
 ]
 ASCEND_ABI = flag_gems.vendor_name == "ascend"
@@ -166,6 +166,11 @@ getattr(suite, name)(*args)
         and any(message in diagnostics for message in expected_assertions)
     )
     assert result.returncode == 0 or asserted_hygon, output
+
+
+def _aten_name(op):
+    name = op.__name__
+    return name if name.startswith("_") else f"_{name}"
 
 
 def _mark_invalid_call(target):
@@ -286,7 +291,7 @@ def test_embedding_bag_forward_only(
     values, starts, include_last, padding, index_dtype, dtype, mode
 ):
     _check_forward(
-        _embedding_bag_forward_only,
+        embedding_bag_forward_only,
         values,
         starts,
         include_last,
@@ -390,7 +395,7 @@ def test_embedding_bag_native_abi(op, include_last, mode, padding):
         torch.float32,
         index_dtype,
     )
-    native = getattr(torch.ops.aten, op.__name__).default
+    native = getattr(torch.ops.aten, _aten_name(op)).default
     args = (weight, indices, offsets, False, mode, False, None, include_last, padding)
     expected = native(*args)
     actual = op(*args)
@@ -423,7 +428,7 @@ def test_embedding_bag_hygon_alignment(op, dtype, mode):
     # Same metadata, different pointers, alignment and values after warmup.
     for weight, indices, offsets in (inputs, shifted):
         args = (weight, indices, offsets, False, mode, False, None, False, 0)
-        expected = getattr(torch.ops.aten, op.__name__).default(*args)
+        expected = getattr(torch.ops.aten, _aten_name(op)).default(*args)
         actual = op(*args)
         for result, reference in zip(actual, expected):
             torch.testing.assert_close(result, reference)
@@ -471,9 +476,9 @@ def _check_tuned_forward(
         else args
     )
     for op in (
-        (op,) if op is not None else (_embedding_bag, _embedding_bag_forward_only)
+        (op,) if op is not None else (_embedding_bag, embedding_bag_forward_only)
     ):
-        expected = getattr(torch.ops.aten, op.__name__).default(*reference_args)
+        expected = getattr(torch.ops.aten, _aten_name(op)).default(*reference_args)
         actual = op(*args)
         for index, (result, reference) in enumerate(zip(actual, expected)):
             assert result.shape == reference.shape
@@ -569,7 +574,7 @@ def test_embedding_bag_nonfinite_and_ties(op, weighted):
     )
     mode = 0 if weighted else 2
     args = (weight, indices, offsets, False, mode, False, psw, False, 0)
-    expected = getattr(torch.ops.aten, op.__name__).default(*args)
+    expected = getattr(torch.ops.aten, _aten_name(op)).default(*args)
     actual = op(*args)
     for result, reference in zip(actual, expected):
         torch.testing.assert_close(result.cpu(), reference.cpu(), equal_nan=True)
@@ -615,7 +620,7 @@ def test_embedding_bag_invalid_values(op, values, starts, last):
         "hygon",
         "mthreads",
         "ascend",
-    ) or (flag_gems.vendor_name == "thead" and op is _embedding_bag_forward_only)
+    ) or (flag_gems.vendor_name == "thead" and op is embedding_bag_forward_only)
     if uses_device_assert and os.environ.get(_ERROR_CHILD) != "1":
         _run_isolated_error(
             "test_embedding_bag_invalid_values", [op.__name__, values, starts, last]
@@ -823,7 +828,7 @@ def test_embedding_bag_iluvatar_max(dtype_name, shape):
     grad = torch.randn((bags, dim * 2), dtype=dtype)[:, ::2]
     grad_gpu = torch.empty((bags, dim * 2), dtype=dtype, device=device)[:, ::2]
     grad_gpu.copy_(grad)
-    for variant in ("_embedding_bag", "_embedding_bag_forward_only"):
+    for variant in ("_embedding_bag", "embedding_bag_forward_only"):
         out, mapping, sizes, maximum = getattr(flag_gems, variant)(
             weight_gpu,
             indices_gpu,
@@ -868,7 +873,7 @@ def test_embedding_bag_iluvatar_masked_indices(dtype_name, index_dtype, mode, pa
     offsets = torch.tensor([0, 4, 6, 6], device=device, dtype=idtype)
     # Reference uses an explicit padding row, not native's unsafe OOB behavior.
     safe = torch.tensor([1, 0, 0, 2, 0, 0], device=device, dtype=idtype)
-    for variant in ("_embedding_bag", "_embedding_bag_forward_only"):
+    for variant in ("_embedding_bag", "embedding_bag_forward_only"):
         op = getattr(flag_gems, variant)
         actual = op(weight, indices, offsets, mode=mode, padding_idx=padding)
         expected = op(weight, safe, offsets, mode=mode, padding_idx=0)

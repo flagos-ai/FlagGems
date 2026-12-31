@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems import _embedding_bag, _embedding_bag_forward_only
+from flag_gems import _embedding_bag, embedding_bag_forward_only
 
 from . import base
 
@@ -163,7 +163,7 @@ def test_embedding_bag_forward_only(dtype, mode, weighted):
     bench = EmbeddingBagBenchmark(
         op_name="embedding_bag_forward_only",
         torch_op=torch.ops.aten._embedding_bag_forward_only.default,
-        gems_op=_embedding_bag_forward_only,
+        gems_op=embedding_bag_forward_only,
         forward_only=True,
         dtypes=[dtype],
         mode=mode,
