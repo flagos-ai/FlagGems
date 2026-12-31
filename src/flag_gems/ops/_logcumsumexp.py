@@ -728,6 +728,12 @@ def _logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
         )
     else:
         BLOCK_SIZE = triton.next_power_of_2(N)
+        if _ASCEND_SCAN.value:
+            # CANN 9.1.1 faults when the vector tile is narrower than one
+            # 32-byte block (e.g. N=3 -> 4 lanes): the scalar lane indexing of
+            # a sub-block gather triggers an invalid GM address. Pad to 32
+            # lanes; the (-inf, 0) padding is an identity of both scans.
+            BLOCK_SIZE = max(BLOCK_SIZE, 32)
         num_warps = 8 if BLOCK_SIZE > 2048 else 4
         grid = (M, K)
         with torch_device_fn.device(inp.device):
