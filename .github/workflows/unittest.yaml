@@ -1,9 +1,9 @@
-name: Verify merged Ascend asinh layout fix
+name: Verify the long FP32 Ascend sort
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  asinh:
+  ascend:
     runs-on: cann9
     timeout-minutes: 90
     defaults:
@@ -12,14 +12,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 147444f269884ac2a0cb92b0b72cb0aa5fd81d30
+          ref: e184e4931e2503e6f5be37dd4ad8be3282926736
       - uses: flagos-ai/FlagOps/actions/setup-project@main
         with:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Replay the original sliced FP16 case on the merged master revision
+      - name: Reproduce original large quantile
         run: |
           source .venv/bin/activate
           git rev-parse HEAD
-          python -m pytest -v 'tests/test_asinh_backward.py::test_asinh_backward_layouts[slice-dtype0]'
+          python -m pytest -v 'tests/test_quantile.py::test_quantile[linear-0.4-dtype0-shape1]'
+      - name: Verify stable ties and a partial final tile
+        if: always() && !cancelled()
+        run: |
+          source .venv/bin/activate
+          python -m pytest -v tests/test_sort.py::test_ascend_long_fp32_stable_sort
