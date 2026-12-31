@@ -23,22 +23,13 @@ import flag_gems
 
 from . import base, consts, utils
 
+_HAS_NATIVE_PHILOX = hasattr(torch.ops.aten, "_philox_normal_") and (
+    flag_gems.vendor_name != "nvidia"
+    or torch._C._dispatch_has_kernel_for_dispatch_key("aten::_philox_normal_", "CUDA")
+)
+
 
 class PhiloxNormalBenchmark(base.Benchmark):
-    """Benchmark for ``aten::_philox_normal_``.
-
-    The operator belongs to PyTorch's stateless Philox RNG family, which is
-    newer than some shipped torch builds; on those the ATen CUDA kernel is
-    absent, so there is no baseline to time and the measurements cover the
-    FlagGems implementation alone. ``key`` carries a fixed ``(seed, offset)``
-    pair, so every iteration produces identical output and timing is
-    unaffected by RNG state.
-    """
-
-    DEFAULT_METRICS = [
-        metric for metric in ["latency"] if metric in consts.ALL_AVAILABLE_METRICS
-    ]
-
     def set_more_shapes(self):
         special_shapes_2d = [(1024, 2**i) for i in range(0, 21, 4)]
         shapes_3d = [(64, 64, 2**i) for i in range(0, 21, 4)]
@@ -52,6 +43,10 @@ class PhiloxNormalBenchmark(base.Benchmark):
 
 
 def _philox_normal_op(self, key, mean=0.0, std=1.0):
+    # Older CUDA builds only expose stateful Philox normal generation.
+    # Compare sampling throughput there, not bitwise RNG sequences.
+    if not _HAS_NATIVE_PHILOX:
+        return self.normal_(mean, std)
     return torch.ops.aten._philox_normal_(self, key, mean, std)
 
 
@@ -61,6 +56,11 @@ def test_philox_normal_(dtype):
     bench = PhiloxNormalBenchmark(
         op_name="philox_normal_",
         torch_op=_philox_normal_op,
+        baseline_note=(
+            None
+            if _HAS_NATIVE_PHILOX
+            else "Stateful normal_ sampling throughput, RNG sequences differ"
+        ),
         gems_op=flag_gems.ops._philox_normal_,
         dtypes=[dtype],
     )
