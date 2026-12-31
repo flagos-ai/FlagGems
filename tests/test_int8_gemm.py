@@ -14,9 +14,11 @@ fp64_is_supported = flag_gems.runtime.device.support_fp64
 
 def to_reference(x, keep_device: bool = True):
     """
-    Keep tensors on the same device by default.
-    IMPORTANT: do NOT upcast int8 inputs to float64 here, otherwise reference matmul
-    can get dtype-mismatched when mixed with float32 scales.
+    Keep dtype unchanged (never upcast int8 inputs to float64, otherwise the
+    reference matmul gets dtype-mismatched against the float32 scales), but
+    honour the harness reference device: on `--ref cpu` runs (Ascend CI) the
+    reference tensors must live on CPU, otherwise gems_assert_close compares
+    CPU res against device ref.
     """
     if x is None:
         return None
@@ -24,9 +26,9 @@ def to_reference(x, keep_device: bool = True):
         return x
 
     if keep_device:
-        return x
+        return utils.to_reference(x, False)
 
-    # If you ever want CPU reference, keep dtype unchanged as well.
+    # Explicit CPU reference, dtype unchanged.
     return x.detach().cpu()
 
 
