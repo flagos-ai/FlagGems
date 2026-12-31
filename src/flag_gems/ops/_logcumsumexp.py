@@ -145,17 +145,20 @@ def _ascend_lane_scan_real(x, BLOCK_SIZE: tl.constexpr):
     """Hillis-Steele inclusive prefix scan with the logaddexp combine.
 
     ``tl.gather`` keeps the combine in the vector pipe, avoiding the scalar
-    ``expf`` lowering that ``tl.associative_scan`` triggers on Ascend.
+    ``expf`` lowering that ``tl.associative_scan`` triggers on Ascend.  The
+    steps are statically unrolled so every gather index is a compile-time
+    constant: CANN 9.1.1's BiShengIR rejects a gather with a runtime shift
+    inside a loop ("'hivm.hir.load' op only support src == gm and dst !=
+    gm").
     """
     if BLOCK_SIZE > 1:
         lane = tl.arange(0, BLOCK_SIZE)
         local = x
-        d = 1
-        while d < BLOCK_SIZE:
-            prev = tl.gather(local, tl.maximum(lane - d, 0), axis=0)
+        for step in tl.static_range(BLOCK_SIZE.bit_length() - 1):
+            distance = 1 << step
+            prev = tl.gather(local, tl.maximum(lane - distance, 0), axis=0)
             merged = _logaddexp(prev, local)
-            local = tl.where(lane >= d, merged, local)
-            d = d * 2
+            local = tl.where(lane >= distance, merged, local)
         x = local
     return x
 
@@ -167,16 +170,15 @@ def _ascend_lane_scan_complex(xr, xi, BLOCK_SIZE: tl.constexpr):
         lane = tl.arange(0, BLOCK_SIZE)
         lr = xr
         li = xi
-        d = 1
-        while d < BLOCK_SIZE:
-            idx = tl.maximum(lane - d, 0)
+        for step in tl.static_range(BLOCK_SIZE.bit_length() - 1):
+            distance = 1 << step
+            idx = tl.maximum(lane - distance, 0)
             pr = tl.gather(lr, idx, axis=0)
             pi = tl.gather(li, idx, axis=0)
             mr, mi = _complex_logaddexp(pr, pi, lr, li)
-            keep = lane >= d
+            keep = lane >= distance
             lr = tl.where(keep, mr, lr)
             li = tl.where(keep, mi, li)
-            d = d * 2
         xr, xi = lr, li
     return xr, xi
 
