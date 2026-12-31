@@ -332,6 +332,20 @@ def test_convolution_ascend_grouped_channel_tiles(monkeypatch):
 
 
 @pytest.mark.convolution
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend OOB load guard")
+def test_convolution_ascend_unaligned_kdim_large_channel_stride():
+    # Regression test for #12743: a 1-channel tensor with a large channel stride
+    # (valid because size(1) == 1) must not read past the tensor when KDIM < BLOCK_K.
+    base = _t((17, 19), dtype=torch.float16)
+    inp = torch.as_strided(
+        base, size=(1, 1, 17, 19), stride=(200_000_000, 200_000_000, 19, 1)
+    )
+    weight = torch.ones((1, 1, 1, 1), device=DEVICE, dtype=inp.dtype)
+    res = _conv(inp, weight, groups=1)
+    utils.gems_assert_equal(res, base.reshape(1, 1, 17, 19).cpu())
+
+
+@pytest.mark.convolution
 def test_convolution_depthwise():
     """``groups == in_channels`` is the depthwise layout."""
     inp = _t(_X)

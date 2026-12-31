@@ -85,6 +85,7 @@ def _conv_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     tile_start=None,
+    CLAMP_LOAD_IDX: tl.constexpr = False,
 ):
     M = N * OUT0 * OUT1 * OUT2
     if tile_start is None:
@@ -102,10 +103,11 @@ def _conv_kernel(
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     mask_m = offs_m < M
+    offs_m_idx = tl.where(mask_m, offs_m, 0) if CLAMP_LOAD_IDX else offs_m
 
     # decode flattened output position m -> (n, o0, o1, o2)
-    o2 = offs_m % OUT2
-    t1 = offs_m // OUT2
+    o2 = offs_m_idx % OUT2
+    t1 = offs_m_idx // OUT2
     o1 = t1 % OUT1
     t0 = t1 // OUT1
     o0 = t0 % OUT0
@@ -113,7 +115,9 @@ def _conv_kernel(
 
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offs_n < C_out_pg
+    offs_n_idx = tl.where(mask_n, offs_n, 0) if CLAMP_LOAD_IDX else offs_n
     co_g = pid_g * C_out_pg + offs_n
+    co_g_load = pid_g * C_out_pg + offs_n_idx if CLAMP_LOAD_IDX else co_g
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
@@ -122,10 +126,11 @@ def _conv_kernel(
     for kstart in range(0, KDIM, BLOCK_K):
         ks = kstart + k_off
         kmask = ks < KDIM
+        ks_idx = tl.where(kmask, ks, 0) if CLAMP_LOAD_IDX else ks
 
         # decode the reduction index into (input-channel-in-group, k0, k1, k2)
-        ci_loc = ks // KVOL
-        rem = ks % KVOL
+        ci_loc = ks_idx // KVOL
+        rem = ks_idx % KVOL
         ka = rem // K12
         rem2 = rem % K12
         kb = rem2 // K2
@@ -167,10 +172,10 @@ def _conv_kernel(
 
         if TRANSPOSED:
             icv = ci_g[:, None]
-            ocv = offs_n[None, :]
+            ocv = offs_n_idx[None, :]
         else:
             icv = ci_loc[:, None]
-            ocv = co_g[None, :]
+            ocv = co_g_load[None, :]
 
         woff = (
             icv * w_ic_s
@@ -192,7 +197,7 @@ def _conv_kernel(
         # only then adds the bias (a second rounding).  Reproduce that
         # round-trip instead of a single fused fp32 accumulate + bias + cast,
         # which is what makes bias-bearing reduced-precision workloads drift.
-        bv = tl.load(b_ptr + co_g, mask=mask_n, other=0.0).to(tl.float32)
+        bv = tl.load(b_ptr + co_g_load, mask=mask_n, other=0.0).to(tl.float32)
         acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[None, :]
 
     ooff = (
@@ -310,6 +315,7 @@ def _convolution_impl(
     groups,
     *,
     make_launcher=None,
+    clamp_oob_loads=False,
 ):
     x = input
     w = weight
@@ -508,6 +514,9 @@ def _convolution_impl(
     b_ptr = bias if has_bias else x
 
     BM, BN, BK, num_warps = _select_tiles(M, C_out_pg, KDIM, x.dtype == torch.float32)
+    clamp_load_idx = clamp_oob_loads and (
+        M % BM != 0 or KDIM % BK != 0 or C_out_pg % BN != 0
+    )
 
     grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
     launch = _conv_kernel[grid] if make_launcher is None else make_launcher(grid)
@@ -559,6 +568,7 @@ def _convolution_impl(
         BLOCK_M=BM,
         BLOCK_N=BN,
         BLOCK_K=BK,
+        CLAMP_LOAD_IDX=clamp_load_idx,
         num_warps=num_warps,
     )
     return out
