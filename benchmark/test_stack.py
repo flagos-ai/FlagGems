@@ -136,6 +136,10 @@ def test_stack_backward():
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
+    # stack backward returns a select() view into grad_output on both the
+    # ATen and FlagGems paths: the profiled autograd.grad() call launches no
+    # device kernel, so --kernel-check has nothing to observe.
+    bench.kernel_check_exempt = True
     bench.run()
 
 

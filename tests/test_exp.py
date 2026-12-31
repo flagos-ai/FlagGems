@@ -62,7 +62,13 @@ def test_exp_out(shape, dtype):
 
 
 @pytest.mark.exp
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="Requires native FP64; an FP32 fallback cannot validate FP64 precision",
+)
 def test_exp_float64_precision():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     # FP64 must not be downcast to FP32 during computation.
     ref_inp = torch.tensor(
         [0.3, 90.0, 700.0],
@@ -85,7 +91,13 @@ def test_exp_float64_precision():
 
 
 @pytest.mark.exp
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="Requires native FP64; an FP32 fallback cannot validate FP64 precision",
+)
 def test_exp_float64_numerical_derivative():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     ref_inp = torch.tensor(
         [[0.1, 0.3, 0.7], [1.0, 2.0, 10.0]],
         dtype=torch.float64,

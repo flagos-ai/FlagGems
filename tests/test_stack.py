@@ -259,15 +259,15 @@ def test_metax_transposed_stack(count, rows, cols, dim, caplog):
     base = torch.randn(
         count, cols + 2, rows, device=flag_gems.device, dtype=torch.float16
     )
-    before = base.cpu()
+    before = utils.to_reference(base).clone()
     matrices = tuple(x[1:-1].t() for x in base)
     expected = torch.stack([x[1:-1].t() for x in before], dim)
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.stack)):
         actual = flag_gems.stack(matrices, dim)
     assert "GEMS_METAX STACK tiled transpose" in caplog.messages
     assert actual.is_contiguous() and actual.dtype == torch.float16
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(base.cpu(), before, rtol=0, atol=0)
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(base, before)
 
 
 @pytest.mark.stack
@@ -288,8 +288,9 @@ def test_metax_transposed_stack_fallback(case, caplog):
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.stack)):
         actual = flag_gems.stack([a, b], dim)
     assert "GEMS_METAX STACK tiled transpose" not in caplog.messages
-    expected = torch.stack([a.detach().cpu(), b.cpu()], dim)
-    torch.testing.assert_close(actual.detach().cpu(), expected, rtol=0, atol=0)
+    ref_a, ref_b = utils.to_reference(a.detach()), utils.to_reference(b)
+    expected = torch.stack([ref_a, ref_b], dim)
+    utils.gems_assert_equal(actual.detach(), expected)
     if case == "grad":
         grad = torch.autograd.grad(actual, a, torch.ones_like(actual))[0]
-        torch.testing.assert_close(grad, torch.ones_like(a), rtol=0, atol=0)
+        utils.gems_assert_equal(grad, torch.ones_like(ref_a))
