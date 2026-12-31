@@ -262,6 +262,7 @@ from .logdet import logdet
 from .lstm import lstm
 from .masked_scatter import masked_scatter, masked_scatter_
 from .max import max, max_dim
+from .max_pool2d_backward import max_pool2d_backward
 from .max_pool2d_with_indices_backward import max_pool2d_with_indices_backward
 from .median import median, median_dim, median_dim_values, median_out
 from .min import min, min_dim
@@ -275,6 +276,7 @@ from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .new_zeros import new_zeros, new_zeros_out
 from .nll_loss2d import nll_loss2d
+from .nll_loss_nd_backward import nll_loss_forward, nll_loss_nd_backward
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
@@ -315,6 +317,7 @@ from .router_gemm import router_gemm
 from .scaled_grouped_mm import scaled_grouped_mm
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .silu_backward import silu_backward
+from .softmax_backward_out import softmax_backward_out
 from .softplus_backward import softplus_backward
 from .sort import sort
 from .special_bessel_j0 import special_bessel_j0
@@ -625,6 +628,7 @@ __all__ = [
     "masked_scatter_",
     "max",
     "max_dim",
+    "max_pool2d_backward",
     "max_pool2d_with_indices_backward",
     "median",
     "median_dim",
@@ -648,6 +652,8 @@ __all__ = [
     "new_zeros",
     "new_zeros_out",
     "nll_loss2d",
+    "nll_loss_forward",
+    "nll_loss_nd_backward",
     "nonzero",
     "nonzero_numpy",
     "norm",
@@ -691,6 +697,7 @@ __all__ = [
     "scatter_reduce_",
     "scatter_reduce_out",
     "silu_backward",
+    "softmax_backward_out",
     "softplus_backward",
     "sort",
     "sort_stable",
@@ -818,7 +825,8 @@ if get_device_capability(current_device())[0] >= 3:
 
     if _HAS_TENSOR_DESCRIPTOR:
         from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
-        from .baddbmm import baddbmm, baddbmm_out  # noqa: F401
+        from .baddbmm import baddbmm  # noqa: F401
+        from .baddbmm_out import baddbmm_out  # noqa: F401
         from .bmm import bmm, bmm_out  # noqa: F401
         from .group_mm import group_mm  # noqa: F401
         from .mm import mm, mm_out  # noqa: F401
