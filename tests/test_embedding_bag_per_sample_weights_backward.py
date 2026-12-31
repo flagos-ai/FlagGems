@@ -147,7 +147,7 @@ def test_embedding_bag_per_sample_weights_backward_dynamic(
             padding_idx,
         )
     prefix = utils.gems_log_prefix(function)
-    assert f"{prefix} _EMBEDDING_BAG_PER_SAMPLE_WEIGHTS_BACKWARD" in caplog.text
+    assert f"{prefix} EMBEDDING_BAG_PER_SAMPLE_WEIGHTS_BACKWARD" in caplog.text
     assert result.shape == (samples,)
     assert result.dtype == dtype
     assert result.device == grad_input.device

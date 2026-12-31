@@ -93,7 +93,7 @@ def test_amp_update_scale_(scale_val, tracker_val, found_inf_val, caplog):
         )
     prefix = utils.gems_log_prefix(gems_op)
     assert any(
-        message.startswith(prefix) and message.endswith(" _AMP_UPDATE_SCALE_")
+        message.startswith(prefix) and message.endswith(" AMP_UPDATE_SCALE_")
         for message in caplog.messages
     )
 

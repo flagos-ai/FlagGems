@@ -255,7 +255,7 @@ def test_dimI_dispatch_stability():
     # The registration is on the Sparse dispatch key; exercise the
     # dispatcher-routed path repeatedly (a recursion bug or stale state would
     # surface here) and across an unrelated op dispatch (_nnz) in between.
-    flag_gems.only_enable(include=["_dimI"])
+    flag_gems.only_enable(include=["dimI"])
 
     sparse = _make_coo((2, 3), 2, torch.float32, nnz=5, seed=11)
     hybrid = torch.sparse_coo_tensor(
@@ -269,7 +269,7 @@ def test_dimI_dispatch_stability():
     # Cross-op interference: dispatching a related metadata op afterwards must
     # not corrupt or re-route _dimI (the impl holds no mutable state; the _nnz
     # registration is not part of this op's contract).
-    flag_gems.only_enable(include=["_dimI", "_nnz"])
+    flag_gems.only_enable(include=["dimI", "_nnz"])
     assert torch.ops.aten._nnz(sparse) == 5
 
     for _ in range(3):

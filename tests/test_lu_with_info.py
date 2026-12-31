@@ -393,7 +393,7 @@ def test_lu_with_info_exact_zero_pivot_position(zero_pos, dtype, request):
     assert int(ref_info.item()) == zero_pos + 1
 
     registry = getattr(request.config, "_override_registry", None)
-    stock = registry is None or registry.get_override("_lu_with_info") is None
+    stock = registry is None or registry.get_override("lu_with_info") is None
     if stock and zero_pos in (0, 2) and int(res_info.item()) != zero_pos + 1:
         pytest.xfail("shared linalg_lu_factor divides by early zero pivots")
     utils.gems_assert_equal(res_info, ref_info)
