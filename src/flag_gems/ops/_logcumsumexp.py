@@ -205,10 +205,14 @@ def _logcumsumexp_small_real_kernel(inp, out, N, S, IS_FP64: tl.constexpr):
 
 @libentry()
 @triton.jit
-def _logcumsumexp_small_complex_kernel(
+def _logcumsumexp_complex_sequential_kernel(
     inp, out, N, S, IS_FP64: tl.constexpr, REAL_INPUT: tl.constexpr
 ):
-    """Complex counterpart of :func:`_logcumsumexp_small_real_kernel`."""
+    """Complex sequential scan used on Ascend for every row length.
+
+    The gather-based complex scan either faults below 32 lanes or overflows the
+    192 KiB UB at 1024 lanes on CANN 9.1.1; a scalar recurrence avoids both.
+    """
     pid_m = tle.program_id(0)
     pid_k = tle.program_id(1)
     base = pid_m * N * S + pid_k
@@ -565,8 +569,10 @@ _CHUNK_ELEMS = 1024 if _ASCEND_SCAN.value else 4096
 # time grows much more steeply with the block width than the real one's (~20 s
 # at 1024 vs ~100 s at 4096, measured on H20), and the smaller tile is also
 # slightly faster to run (0.0003 s vs 0.0006 s warm at N=16384). The real path
-# keeps the wide tile because there the compile is ~1 s either way.
-_CHUNK_ELEMS_COMPLEX = 1024
+# keeps the wide tile because there the compile is ~1 s either way. On Ascend
+# the unrolled complex scan at 1024 lanes exceeds the 192 KiB UB (6.8 Mbit);
+# 256 lanes keeps both the chunk and fan-in kernels inside the buffer.
+_CHUNK_ELEMS_COMPLEX = 256 if _ASCEND_SCAN.value else 1024
 
 
 def _chunked_scan(
@@ -760,7 +766,18 @@ def _logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
     # (measured: ~4 s at N=8192, ~24 s at 32768, ~5 min at 131072), so long rows
     # are split into fixed-size chunks instead -- the row length then only
     # selects the grid, not the compiled tile.
-    if N > _MAX_SINGLE_BLOCK:
+    if _ASCEND_SCAN.value and is_complex:
+        grid = (M, K)
+        with torch_device_fn.device(inp.device):
+            _logcumsumexp_complex_sequential_kernel[grid](
+                src_view,
+                dst_view,
+                N,
+                K,
+                acc_is_fp64,
+                not inp.is_complex(),
+            )
+    elif N > _MAX_SINGLE_BLOCK:
         _chunked_scan(
             src_view,
             dst_view,
@@ -774,26 +791,16 @@ def _logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
         )
     elif _ASCEND_SCAN.value and N < 32:
         # CANN 9.1.1 miscompiles or faults sub-32-lane vector gathers, so
-        # short Ascend rows use a scalar recurrence instead of padding to 32.
+        # short Ascend real rows use a scalar recurrence instead of padding.
         grid = (M, K)
         with torch_device_fn.device(inp.device):
-            if is_complex:
-                _logcumsumexp_small_complex_kernel[grid](
-                    src_view,
-                    dst_view,
-                    N,
-                    K,
-                    acc_is_fp64,
-                    not inp.is_complex(),
-                )
-            else:
-                _logcumsumexp_small_real_kernel[grid](
-                    src_view,
-                    dst_view,
-                    N,
-                    K,
-                    acc_is_fp64,
-                )
+            _logcumsumexp_small_real_kernel[grid](
+                src_view,
+                dst_view,
+                N,
+                K,
+                acc_is_fp64,
+            )
     else:
         BLOCK_SIZE = triton.next_power_of_2(N)
         num_warps = 8 if BLOCK_SIZE > 2048 else 4
