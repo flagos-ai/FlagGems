@@ -114,7 +114,15 @@ def tensor_tensor_gradient(x, exponent, result, g):
     return (dx, de.to(dtype))
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")])
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")],
+    # The rank-2 FP32 AOT base derivative exceeds the 910B3 UB at 512.
+    config=(
+        replace(get_codegen_config(), max_tile_size=256)
+        if device.vendor_name == "ascend"
+        else None
+    ),
+)
 @triton.jit
 def tensor_tensor_base_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype
@@ -231,33 +239,33 @@ def pow_scalar(A, exponent):
 
 
 def _pow_tensor_tensor_raw(A, exponent):
+    logger.debug("GEMS POW_TENSOR_TENSOR")
     if device.vendor_name == "ascend":
         from flag_gems.runtime.backend._ascend.ops.pow import (
             pow_tensor_tensor as ascend_pow,
         )
 
         return ascend_pow(A, exponent)
-    logger.debug("GEMS POW_TENSOR_TENSOR")
     return pow_func(A, exponent)
 
 
 def _pow_tensor_scalar_raw(A, exponent):
+    logger.debug("GEMS POW_TENSOR_SCALAR")
     if device.vendor_name == "ascend":
         from flag_gems.runtime.backend._ascend.ops.pow import (
             pow_tensor_scalar as ascend_pow,
         )
 
         return ascend_pow(A, exponent)
-    logger.debug("GEMS POW_TENSOR_SCALAR")
     return pow_func_tensor_scalar(A, exponent)
 
 
 def _pow_scalar_raw(A, exponent):
+    logger.debug("GEMS POW_SCALAR")
     if device.vendor_name == "ascend":
         from flag_gems.runtime.backend._ascend.ops.pow import pow_scalar as ascend_pow
 
         return ascend_pow(A, exponent)
-    logger.debug("GEMS POW_SCALAR")
     return pow_func_scalar_tensor(A, exponent)
 
 
@@ -513,7 +521,10 @@ def _pointwise_meta(kernel, *args):
     tensors = [arg for i, arg in enumerate(args) if schema.is_tensor(i)]
     shape = torch.broadcast_shapes(*(t.shape for t in tensors))
     like = next((t for t in tensors if t.shape == shape), None)
-    if like is None:
+    # NPU empty_like allocates a contiguous output for these pointwise
+    # kernels even for a dense transposed input. FakeTensor empty_like
+    # preserves that transpose, so describe the real allocation explicitly.
+    if like is None or tensors[0].device.type == "npu":
         return torch.empty(shape, dtype=dtype, device=tensors[0].device)
     return torch.empty_like(like, dtype=dtype)
 
