@@ -25,6 +25,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 from flag_gems.utils.kernel_utils import strided_offset
+from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_promotion
 
 
 @lru_cache(maxsize=128)
@@ -169,7 +170,7 @@ def _higher_derivative_value(x, ORDER: tl.constexpr):
 @triton.jit
 def _higher_flat(
     X,
-    O,
+    OUT,
     N: tl.constexpr,
     SH: tl.constexpr,
     ST: tl.constexpr,
@@ -178,7 +179,7 @@ def _higher_flat(
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
     x = tl.load(X + strided_offset(i, SH, ST), i < N, other=0)
-    tl.store(O + i, _higher_derivative_value(x, ORDER), i < N)
+    tl.store(OUT + i, _higher_derivative_value(x, ORDER), i < N)
 
 
 def _evaluate_higher_derivative(x, order):
@@ -238,16 +239,16 @@ def pointwise_autograd(x, raw):
 def _pointwise_flat(
     G,
     X,
-    O,
+    OUT,
     N: tl.constexpr,
     B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
     live = i < N
-    g = tl.load(G + i, live, other=0).to(O.dtype.element_ty)
+    g = tl.load(G + i, live, other=0).to(OUT.dtype.element_ty)
     x = tl.load(X + i, live, other=0)
     value = _sin_value(g, x)
-    tl.store(O + i, value, live)
+    tl.store(OUT + i, value, live)
 
 
 logger = logging.getLogger(__name__)
@@ -266,6 +267,8 @@ def sin_func(x):
 
 
 def sin(A):
+    if _needs_graph_op(A):
+        return torch.ops.flag_gems._sin_graph_v1.default(A)
     logger.debug("GEMS SIN")
     return pointwise_autograd(A, _sin_forward_impl)
 
@@ -278,6 +281,151 @@ def sin_(A):
 
 def _sin_forward_impl(A):
     return sin_func(A)
+
+
+try:
+    from torch._subclasses.functional_tensor import FunctionalTensor
+except ImportError:
+    FunctionalTensor = ()
+try:
+    from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+except ImportError:
+    _is_fake_tensor = None
+
+
+def _is_graph_tensor(inp: torch.Tensor) -> bool:
+    if (
+        inp.is_meta
+        or hasattr(inp, "fake_mode")
+        or isinstance(inp, FunctionalTensor)
+        or torch._C._functorch.is_functionaltensor(inp)
+    ):
+        return True
+    if _is_fake_tensor is not None:
+        return bool(_is_fake_tensor(inp))
+    return False
+
+
+def _needs_graph_op(inp: torch.Tensor) -> bool:
+    return torch.compiler.is_compiling() or _is_graph_tensor(inp)
+
+
+def _sin_backward_meta(grad_output, self):
+    # The tensor _run writes for any pair of operands: the broadcast shape, the common
+    # dtype and a contiguous layout.
+    dtype = torch.promote_types(grad_output.dtype, self.dtype)
+    shape = torch.broadcast_shapes(grad_output.shape, self.shape)
+    return torch.empty(shape, dtype=dtype, device=self.device)
+
+
+def _sin_product_meta(a, b):
+    dtype = torch.promote_types(a.dtype, b.dtype)
+    shape = torch.broadcast_shapes(a.shape, b.shape)
+    return torch.empty(shape, dtype=dtype, device=a.device)
+
+
+# The Triton launcher reads data_ptr(), which a traced tensor does not have. These
+# operators are opaque to tracing: the abstract results come from their meta kernels
+# and only real tensors reach the launcher. Guard registration so reloading this module
+# in the same process does not raise on duplicate custom_op schemas.
+if not hasattr(torch.ops.flag_gems, "_sin_graph_v1"):
+
+    @torch.library.custom_op("flag_gems::_sin_graph_v1", mutates_args=())
+    def _sin_graph(inp: torch.Tensor) -> torch.Tensor:
+        logger.debug("GEMS SIN")
+        return _sin_forward_impl(inp)
+
+    @_sin_graph.register_fake
+    def _sin_graph_fake(inp):
+        # What sin_func allocates: its promoted dtype in the layout of the input.
+        _, dtype = type_promotion(
+            inp, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
+        )
+        return torch.empty_like(inp, dtype=dtype)
+
+    @torch.library.custom_op("flag_gems::_sin_backward_graph_v1", mutates_args=())
+    def _sin_backward_graph(
+        grad_output: torch.Tensor, self: torch.Tensor
+    ) -> torch.Tensor:
+        out = _sin_backward_meta(grad_output, self)
+        return _run(_sin_backward_kernel, grad_output, self, out=out)
+
+    @_sin_backward_graph.register_fake
+    def _sin_backward_graph_fake(grad_output, self):
+        return _sin_backward_meta(grad_output, self)
+
+    def _sin_graph_setup_context(ctx, inputs, output):
+        (self,) = inputs
+        ctx.save_for_backward(self)
+
+    def _sin_graph_backward(ctx, grad_output):
+        (self,) = ctx.saved_tensors
+        return _sin_backward_graph(grad_output, self)
+
+    _sin_graph.register_autograd(
+        _sin_graph_backward, setup_context=_sin_graph_setup_context
+    )
+
+    def _sin_backward_graph_setup_context(ctx, inputs, output):
+        grad_output, self = inputs
+        ctx.save_for_backward(grad_output, self)
+
+    def _sin_backward_graph_backward(ctx, grad):
+        # g * cos(x): the derivative of x is -grad * g * sin(x), the one of g is grad * cos(x).
+        grad_output, self = ctx.saved_tensors
+        return (
+            _sin_product_graph(grad, _sin_derivative_graph(self, 1)),
+            _sin_product_graph(
+                _sin_product_graph(grad, grad_output), _sin_derivative_graph(self, 2)
+            ),
+        )
+
+    _sin_backward_graph.register_autograd(
+        _sin_backward_graph_backward,
+        setup_context=_sin_backward_graph_setup_context,
+    )
+
+    @torch.library.custom_op("flag_gems::_sin_product_graph_v1", mutates_args=())
+    def _sin_product_graph(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return _higher_product_kernel(a, b, out0=_sin_product_meta(a, b))
+
+    @_sin_product_graph.register_fake
+    def _sin_product_graph_fake(a, b):
+        return _sin_product_meta(a, b)
+
+    @torch.library.custom_op("flag_gems::_sin_derivative_graph_v1", mutates_args=())
+    def _sin_derivative_graph(x: torch.Tensor, order: int) -> torch.Tensor:
+        return _evaluate_higher_derivative(x, order)
+
+    @_sin_derivative_graph.register_fake
+    def _sin_derivative_graph_fake(x, order):
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+    def _sin_product_graph_setup_context(ctx, inputs, output):
+        ctx.save_for_backward(*inputs)
+
+    def _sin_product_graph_backward(ctx, grad):
+        a, b = ctx.saved_tensors
+        return _sin_product_graph(grad, b), _sin_product_graph(grad, a)
+
+    _sin_product_graph.register_autograd(
+        _sin_product_graph_backward,
+        setup_context=_sin_product_graph_setup_context,
+    )
+
+    def _sin_derivative_graph_setup_context(ctx, inputs, output):
+        x, order = inputs
+        ctx.save_for_backward(x)
+        ctx.order = order
+
+    def _sin_derivative_graph_backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return _sin_product_graph(grad, _sin_derivative_graph(x, ctx.order + 1)), None
+
+    _sin_derivative_graph.register_autograd(
+        _sin_derivative_graph_backward,
+        setup_context=_sin_derivative_graph_setup_context,
+    )
 
 
 __all__ = ["sin", "sin_", "sin_backward"]

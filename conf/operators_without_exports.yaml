@@ -57,7 +57,6 @@
 - div_tensor_
 - dyn_quant_matmul_4bit
 - dyn_quant_pack_4bit_weight
-- efficientzerotensor
 - embedding_bag_backward
 - embedding_bag_forward_only
 - embedding_bag_per_sample_weights_backward
@@ -72,7 +71,6 @@
 - fill_backward_
 - fill_mem_eff_dropout_mask_
 - flip_backward
-- float_power_
 - floor_backward
 - floor_divide_scalar
 - floor_divide_scalar_
@@ -141,7 +139,6 @@
 - native_dropout
 - native_group_norm_backward
 - native_layer_norm_backward
-- native_multi_head_attention
 - ne_backward_
 - neg_backward
 - neg_view_copy
@@ -220,7 +217,6 @@
 - sparse_addmm_out
 - sparse_compressed_tensor_backward
 - sparse_mask_backward
-- sparse_mask_projection
 - sparse_mm
 - sparse_mm_reduce_impl
 - sparse_mm_reduce_impl_backward
