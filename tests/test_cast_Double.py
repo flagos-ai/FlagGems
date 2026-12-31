@@ -79,7 +79,13 @@ def make_input(shape, dtype):
 
 
 def assert_cast(x, non_blocking=False):
-    expected = torch.ops.aten._cast_Double(x, non_blocking)
+    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU and x.is_complex():
+        # Expected-value oracle only (CPU-ref mode): the device aten complex
+        # cast lacks native support. Not an operator fallback; the actual call
+        # below still runs on device.
+        expected = torch.ops.aten._cast_Double(x.cpu(), non_blocking).to(x.device)
+    else:
+        expected = torch.ops.aten._cast_Double(x, non_blocking)
     actual = flag_gems.cast_Double(x, non_blocking)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
     assert actual.stride() == expected.stride()

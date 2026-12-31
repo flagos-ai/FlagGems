@@ -55,7 +55,7 @@ def test_nested_tensor_from_tensor_list(shapes, dtype):
 
     ref_out = torch.ops.aten._nested_tensor_from_tensor_list(ref_list)
 
-    res_out = flag_gems._nested_tensor_from_tensor_list(tensor_list)
+    res_out = flag_gems.nested_tensor_from_tensor_list(tensor_list)
 
     assert res_out.is_nested
     assert ref_out.is_nested
@@ -87,7 +87,7 @@ def test_dispatch_reaches_gems_impl():
     # mapping's entry for a spy and asserts the aten call lands there — a
     # plain fallback to aten would skip the spy entirely.
     calls = {"count": 0}
-    real_impl = flag_gems._nested_tensor_from_tensor_list
+    real_impl = flag_gems.nested_tensor_from_tensor_list
 
     def spy(*args, **kwargs):
         calls["count"] += 1

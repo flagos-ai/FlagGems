@@ -95,7 +95,7 @@ def test_nested_from_padded(shape, size_rows, dtype):
     ref_out = torch.ops.aten._nested_from_padded(
         utils.to_reference(padded), sizes.clone()
     )
-    res_out = flag_gems._nested_from_padded(padded, sizes)
+    res_out = flag_gems.nested_from_padded(padded, sizes)
 
     _assert_nested_equal(res_out, ref_out, dtype)
 
@@ -115,7 +115,7 @@ def test_nested_from_padded_fuse_transform_0213(shape, size_rows, dtype):
     sizes = _make_sizes(size_rows)
 
     ref_out = torch.ops.aten._nested_from_padded(padded, sizes.clone(), True)
-    res_out = flag_gems._nested_from_padded(padded, sizes, True)
+    res_out = flag_gems.nested_from_padded(padded, sizes, True)
 
     _assert_nested_equal(res_out, ref_out, dtype)
 
@@ -131,7 +131,7 @@ def test_nested_from_padded_int_dtypes(dtype):
     ref_out = torch.ops.aten._nested_from_padded(
         utils.to_reference(padded), sizes.clone()
     )
-    res_out = flag_gems._nested_from_padded(padded, sizes)
+    res_out = flag_gems.nested_from_padded(padded, sizes)
 
     assert (
         torch.ops.aten._nested_tensor_size(res_out).tolist()
@@ -151,7 +151,7 @@ def test_nested_from_padded_non_contiguous_input():
     ref_out = torch.ops.aten._nested_from_padded(
         utils.to_reference(padded), sizes.clone()
     )
-    res_out = flag_gems._nested_from_padded(padded, sizes)
+    res_out = flag_gems.nested_from_padded(padded, sizes)
 
     _assert_nested_equal(res_out, ref_out, torch.float32)
 
@@ -165,7 +165,7 @@ def test_nested_from_padded_all_padding():
     ref_out = torch.ops.aten._nested_from_padded(
         utils.to_reference(padded), sizes.clone()
     )
-    res_out = flag_gems._nested_from_padded(padded, sizes)
+    res_out = flag_gems.nested_from_padded(padded, sizes)
 
     assert res_out.values().numel() == ref_out.values().numel() == 0
     _assert_nested_equal(res_out, ref_out, torch.float32)
@@ -239,7 +239,7 @@ def test_nested_from_padded_backward(shape, size_rows, fuse, dtype):
     gem_padded = padded.detach().clone().requires_grad_()
 
     ref_out = torch.ops.aten._nested_from_padded(ref_padded, sizes.clone(), fuse)
-    gem_out = flag_gems._nested_from_padded(gem_padded, sizes.clone(), fuse)
+    gem_out = flag_gems.nested_from_padded(gem_padded, sizes.clone(), fuse)
     _assert_nested_equal(gem_out, ref_out, dtype)
 
     grad_values = _grad_values_for(ref_out, 11)
@@ -299,7 +299,7 @@ def test_nested_from_padded_backward_nested_grad(shape, size_rows, fuse, dtype):
     gem_padded = padded.detach().clone().requires_grad_()
 
     ref_out = torch.ops.aten._nested_from_padded(ref_padded, sizes.clone(), fuse)
-    gem_out = flag_gems._nested_from_padded(gem_padded, sizes.clone(), fuse)
+    gem_out = flag_gems.nested_from_padded(gem_padded, sizes.clone(), fuse)
     grad_values = _grad_values_for(ref_out, 13)
 
     (ref_grad,) = torch.autograd.grad(
@@ -329,7 +329,7 @@ def test_nested_from_padded_backward_empty_components(dtype):
     padded = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     gem_padded = padded.detach().clone().requires_grad_()
 
-    gem_out = flag_gems._nested_from_padded(gem_padded, sizes.clone())
+    gem_out = flag_gems.nested_from_padded(gem_padded, sizes.clone())
     assert gem_out.values().numel() == 0
     (gem_grad,) = torch.autograd.grad(gem_out.values(), gem_padded, gem_out.values())
     assert tuple(gem_grad.shape) == shape
@@ -357,7 +357,7 @@ def test_nested_from_padded_backward_single_kernel(dtype):
     padded = torch.randn(
         shape, dtype=dtype, device=flag_gems.device, requires_grad=True
     )
-    out = flag_gems._nested_from_padded(padded, sizes.clone())
+    out = flag_gems.nested_from_padded(padded, sizes.clone())
     grad_values = _grad_values_for(out, 17)
 
     def run():
@@ -395,7 +395,7 @@ def test_nested_from_padded_backward_matches_aten_bitwise(dtype):
     gem_padded = padded.detach().clone().requires_grad_()
 
     ref_out = torch.ops.aten._nested_from_padded(ref_padded, sizes.clone())
-    gem_out = flag_gems._nested_from_padded(gem_padded, sizes.clone())
+    gem_out = flag_gems.nested_from_padded(gem_padded, sizes.clone())
     grad_values = _grad_values_for(ref_out, 19)
 
     (ref_grad,) = torch.autograd.grad(ref_out.values(), ref_padded, grad_values)
@@ -418,7 +418,7 @@ def test_nested_from_padded_backward_grad_fn(dtype):
     sizes = _make_sizes([[3, 4], [2, 4]])
     padded = torch.randn((2, 5, 4), dtype=dtype, device=flag_gems.device)
     grad_padded = padded.detach().clone().requires_grad_()
-    out = flag_gems._nested_from_padded(grad_padded, sizes.clone())
+    out = flag_gems.nested_from_padded(grad_padded, sizes.clone())
 
     # _nested_view_from_buffer is a view op with its own generated node; our
     # wrapper sits one step below it and owns the un-padding.
@@ -431,6 +431,6 @@ def test_nested_from_padded_backward_grad_fn(dtype):
 
     # No-grad inference must not build the extra node at all.
     with torch.no_grad():
-        plain = flag_gems._nested_from_padded(padded, sizes.clone())
+        plain = flag_gems.nested_from_padded(padded, sizes.clone())
     assert plain.grad_fn is None
     assert plain.values().grad_fn is None

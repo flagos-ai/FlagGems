@@ -69,7 +69,7 @@ def test_nested_sum_backward(shape, dtype, dim, keepdim):
 
     ref_out = _ref_nested_sum_backward(ref_grad, ref_self, actual_dim, keepdim)
 
-    res_out = flag_gems._nested_sum_backward(res_grad, res_self, [actual_dim], keepdim)
+    res_out = flag_gems.nested_sum_backward(res_grad, res_self, [actual_dim], keepdim)
 
     assert res_out.shape == tuple(shape)
     assert res_out.dtype == res_grad.dtype
@@ -99,7 +99,7 @@ def test_nested_sum_backward_edge(shape, dtype):
 
         ref_out = _ref_nested_sum_backward(ref_grad, ref_self, dim, keepdim)
 
-        res_out = flag_gems._nested_sum_backward(res_grad, res_self, [dim], keepdim)
+        res_out = flag_gems.nested_sum_backward(res_grad, res_self, [dim], keepdim)
 
         assert res_out.shape == tuple(shape)
         utils.gems_assert_equal(res_out, ref_out)
@@ -124,7 +124,7 @@ def test_nested_sum_backward_non_contiguous(dtype):
     ref_grad = utils.to_reference(res_grad)
     ref_out = _ref_nested_sum_backward(ref_grad, ref_self, dim, True)
 
-    res_out = flag_gems._nested_sum_backward(res_grad, res_self, [dim], True)
+    res_out = flag_gems.nested_sum_backward(res_grad, res_self, [dim], True)
 
     assert res_out.shape == tuple(shape)
     utils.gems_assert_equal(res_out, ref_out)

@@ -60,7 +60,7 @@ def test_nested_tensor_from_tensor_list(dtype):
     bench = NestedTensorFromTensorListBenchmark(
         op_name="nested_tensor_from_tensor_list",
         torch_op=torch.ops.aten._nested_tensor_from_tensor_list,
-        gems_op=flag_gems._nested_tensor_from_tensor_list,
+        gems_op=flag_gems.nested_tensor_from_tensor_list,
         dtypes=[dtype],
     )
     bench.run()
