@@ -1,12 +1,89 @@
+import importlib
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.indexing import contiguous_strides
+
+_generic_scatter_reduce = importlib.import_module("flag_gems.ops.scatter_reduce")
+_reduce_stats = _generic_scatter_reduce.reduce_stats
+_reduce_src = _generic_scatter_reduce.reduce_src
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit(do_not_specialize=["length"])
+def _scalar_forward_kernel(
+    length, X, INDEX, S, Y, REDUCE: tl.constexpr, INCLUDE: tl.constexpr
+):
+    lane = tl.arange(0, 64)
+    live = lane < length
+    index = tl.load(INDEX + lane, live, other=0)
+    # One update cannot collide.  Avoid the atomic product CAS used by the
+    # generic multi-element kernels; do not carry ``tl.device_assert`` (the
+    # XPU3 linker has no ``__assert_fail`` symbol).
+    T: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    x = tl.load(X + lane, live, other=0).to(T)
+    src = tl.load(S + lane, live, other=0).to(T)
+    if not INCLUDE:
+        value = src
+    elif REDUCE == "sum":
+        value = x + src
+    elif REDUCE == "prod":
+        value = x * src
+    elif REDUCE == "mean":
+        value = (x + src) / 2.0
+    elif REDUCE == "amax":
+        value = tl.where((x != x) | (src != src), float("nan"), tl.maximum(x, src))
+    else:
+        value = tl.where((x != x) | (src != src), float("nan"), tl.minimum(x, src))
+    # Invalid indices must not overwrite the original destination.
+    tl.store(
+        Y + lane,
+        tl.where(index == 0, value, x).to(Y.dtype.element_ty),
+        live,
+    )
+
+
+def _scalar_scatter_layout(*tensors):
+    """Match ``flag_gems.ops.scatter_reduce.scalar_scatter_layout``."""
+    return any((t.ndim == 0 for t in tensors)) and all(
+        (t.ndim <= 1 and t.numel() == 1 for t in tensors)
+    )
+
+
+def _scalar_scatter_forward(inp, dim, index, src, reduce, include_self):
+    if reduce not in _REDUCTIONS:
+        raise RuntimeError(
+            f"reduce argument must be either sum, prod, mean, amax or amin, got {reduce}"
+        )
+    if dim not in (-1, 0):
+        raise IndexError("dimension out of range for scalar scatter")
+    if src.dtype != inp.dtype or index.dtype not in (torch.int32, torch.int64):
+        raise RuntimeError(
+            "scalar scatter requires matching value dtypes and integer indices"
+        )
+    if src.device != inp.device or index.device != inp.device:
+        raise RuntimeError("scalar scatter tensors must be on the same device")
+    out = torch.empty((1,), dtype=inp.dtype, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        _scalar_forward_kernel[1,](
+            inp.numel(),
+            torch.as_strided(inp, (1,), (1,)),
+            torch.as_strided(index, (1,), (1,)),
+            torch.as_strided(src, (1,), (1,)),
+            out,
+            reduce,
+            include_self,
+            enable_fp_fusion=False,
+        )
+    if inp.ndim == 0:
+        return torch.as_strided(out, (), ())
+    return out
 
 
 @libentry()
@@ -537,7 +614,118 @@ def _scatter_reduce_prod_general_kernel(
     tl.store(out + output_offset, product)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["K", "N"])
+def _scatter_reduce_backward_stats_kernel(
+    G,
+    X,
+    I,
+    S,
+    R,
+    DX,
+    A,
+    K,
+    N,
+    D: tl.constexpr,
+    RPP: tl.constexpr,
+    TILES: tl.constexpr,
+    REDUCE: tl.constexpr,
+    INCLUDE: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    # XPU3 vector width must be 64 lanes: D < 64 packs RPP = 64 // D rows
+    # into one program; D > 64 splits each row into TILES = D // 64 column
+    # tiles. Every load/store is a contiguous 64-lane chunk.
+    pid = tl.program_id(0)
+    row_block = pid // TILES
+    tile = pid % TILES
+    lane = tl.arange(0, 64)
+    chunk = row_block * (RPP * D) + tile * 64
+    local_row = lane // D
+    col = (lane % D) + tile * 64
+    XTYPE: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    DTYPE: tl.constexpr = X.dtype.element_ty
+    x = tl.load(X + chunk + lane).to(XTYPE)
+    g = tl.load(G + chunk + lane).to(XTYPE)
+    result = tl.load(R + chunk + lane).to(XTYPE)
+    count = tl.full((64,), 0, tl.int32)
+    zeros = tl.full((64,), 0, tl.int32)
+    winners = tl.full((64,), 0, tl.int32)
+    product = tl.full((64,), 1.0, XTYPE)
+    nonzero = tl.full((64,), 1.0, XTYPE)
+    first_row = row_block * RPP
+    for t in range(0, K * RPP):
+        r = t // K
+        j = t % K
+        off = (first_row + r) * K + j
+        index = tl.load(I + off)
+        value = tl.load(S + off).to(XTYPE)
+        valid = (index >= 0) & (index < D)
+        match = valid & (local_row == r) & (col == index)
+        count += match.to(tl.int32)
+        zeros += (match & (value == 0)).to(tl.int32)
+        winners += (match & (value == result)).to(tl.int32)
+        product *= tl.where(match, value, 1.0)
+        nonzero *= tl.where(match & (value != 0), value, 1.0)
+    if REDUCE == "sum":
+        dx = g
+        distributed = g
+        exclusive = g
+    elif REDUCE == "mean":
+        divisor = count + INCLUDE
+        divisor = tl.maximum(divisor, 1)
+        distributed = (g / divisor).to(DTYPE).to(XTYPE)
+        dx = distributed
+        exclusive = distributed
+    elif REDUCE == "prod":
+        safe_x = tl.where(x == 0, 1, x)
+        masked_product = (
+            tl.where(count > 0, tl.where(INCLUDE, safe_x, 1) * product, safe_x)
+            .to(DTYPE)
+            .to(XTYPE)
+        )
+        dx = ((g * masked_product).to(DTYPE).to(XTYPE) / safe_x).to(DTYPE).to(XTYPE)
+        distributed = (g * result).to(DTYPE).to(XTYPE)
+        excluded = (
+            tl.where(count > 0, tl.where(INCLUDE, x, 1) * nonzero, x)
+            .to(DTYPE)
+            .to(XTYPE)
+        )
+        exclusive = (g * excluded).to(DTYPE).to(XTYPE)
+    else:
+        divisor = winners + (x == result).to(tl.int32)
+        distributed = (g / divisor).to(DTYPE).to(XTYPE)
+        dx = ((x == result).to(XTYPE) * distributed).to(DTYPE).to(XTYPE)
+        exclusive = distributed
+    if WIDE and REDUCE == "prod":
+        start = tl.where(INCLUDE, x, 1.0)
+        dist_wide = g * start * product
+        excl_wide = g * start * nonzero
+        dx_wide = g * product
+        dx_wide = tl.where(count > 0, dx_wide, g)
+        # Near the fp16 subnormal floor the rounded forward result loses
+        # most mantissa bits; native autograd derives dx/ds from that rounded
+        # value, so mirror its DTYPE intermediate rounding there.  In the
+        # normal range the fp32 product matches native within tolerance and
+        # the float64 reference more closely.
+        mag = tl.where(result < 0.0, -result, result)
+        normal = mag >= 6.103515625e-05
+        dx = tl.where(normal, dx_wide, dx)
+        distributed = tl.where(normal, dist_wide, distributed)
+        exclusive = tl.where(normal, excl_wide, exclusive)
+    if not INCLUDE:
+        dx = tl.where(count > 0, 0, dx)
+    tl.store(DX + chunk + lane, dx)
+    tl.store(A + chunk + lane, distributed)
+    tl.store(A + N + chunk + lane, exclusive)
+    tl.store(A + 2 * N + chunk + lane, zeros)
+
+
 _REDUCTIONS = {"sum": 0, "prod": 1, "mean": 2, "amax": 3, "amin": 4}
+
+
+def _pow2_guard(value, limit):
+    return 2 <= value <= limit and (value & (value - 1)) == 0
 
 
 def _pad5(shape, fill=1):
@@ -545,12 +733,14 @@ def _pad5(shape, fill=1):
     return tuple(shape) + (fill,) * (5 - len(shape))
 
 
-def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
+def _scatter_reduce_forward_impl(inp, dim, index, src, reduce, include_self):
     logger.debug("GEMS_KUNLUNXIN SCATTER_REDUCE")
     if reduce not in _REDUCTIONS:
         raise RuntimeError(
             f"reduce argument must be either sum, prod, mean, amax or amin, got {reduce}"
         )
+    if _scalar_scatter_layout(inp, index, src):
+        return _scalar_scatter_forward(inp, dim, index, src, reduce, include_self)
     if inp.ndim == 0:
         raise RuntimeError(
             "scatter_reduce(): Expected self to have non-zero dimensionality"
@@ -704,16 +894,263 @@ def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
     return result
 
 
+def _scatter_reduce_backward_2d_fast(
+    grad_output, self, dim, index, src, reduce, include_self, result
+):
+    """Multi-row stats/dx kernel (V >= 64 lanes) + generic gather for ds."""
+    rows = self.shape[0]
+    width = self.shape[1]
+    k = index.shape[1]
+    rpp = (64 // width) if width < 64 else 1
+    tiles = (width // 64) if width > 64 else 1
+    wide = (
+        reduce == "prod" and self.dtype in (torch.float16, torch.bfloat16) and k >= 32
+    )
+    dx = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    ds = torch.empty(src.shape, dtype=src.dtype, device=src.device)
+    aux = torch.empty(
+        (3, self.numel()),
+        dtype=torch.float32 if wide else self.dtype,
+        device=self.device,
+    )
+    with torch_device_fn.device(self.device):
+        _scatter_reduce_backward_stats_kernel[(rows // rpp) * tiles,](
+            grad_output,
+            self,
+            index,
+            src,
+            result,
+            dx,
+            aux,
+            k,
+            self.numel(),
+            D=width,
+            RPP=rpp,
+            TILES=tiles,
+            REDUCE=reduce,
+            INCLUDE=include_self,
+            WIDE=wide,
+            enable_fp_fusion=False,
+        )
+        _reduce_src[triton.cdiv(src.numel(), 256),](
+            index,
+            src,
+            result,
+            aux,
+            ds,
+            src.numel(),
+            self.numel(),
+            tuple(self.shape),
+            tuple(src.shape),
+            index.stride(),
+            src.stride(),
+            result.stride(),
+            contiguous_strides(self.shape),
+            dim,
+            reduce,
+            256,
+            enable_fp_fusion=False,
+        )
+    return dx, ds
+
+
+def _scatter_reduce_backward_impl(
+    grad_output, self, dim, index, src, reduce, include_self, result, need_src=True
+):
+    if _scalar_scatter_layout(grad_output, self, index, src):
+        if need_src and index.ndim == 0 and src.ndim == 1:
+            raise RuntimeError(
+                "scatter backward requires compatible index and src shapes"
+            )
+        values = _scatter_reduce_backward_impl(
+            *(torch.as_strided(t, (1,), (1,)) for t in (grad_output, self)),
+            dim,
+            torch.as_strided(index, (1,), (1,)),
+            torch.as_strided(src, (1,), (1,)),
+            reduce,
+            include_self,
+            torch.as_strided(result, (1,), (1,)),
+            need_src=need_src,
+        )
+        return tuple(
+            (torch.as_strided(t, (), ()) if (t is not None and ref.ndim == 0) else t)
+            for (t, ref) in zip(values, (self, src))
+        )
+    if not need_src:
+        if reduce == "sum" and include_self:
+            return grad_output, None
+        src = src[tuple(slice(0, n) for n in index.shape)]
+    if reduce not in ("sum", "mean", "prod", "amax", "amin"):
+        raise ValueError("unsupported scatter reducer")
+    if index.shape != src.shape:
+        raise RuntimeError("scatter backward requires src.shape == index.shape")
+    dim %= self.ndim
+    width = self.shape[1] if self.ndim == 2 else 0
+    rpp = (64 // width) if 0 < width < 64 else 1
+    if (
+        need_src
+        and self.ndim == 2
+        and dim == 1
+        and self.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and src.dtype == self.dtype
+        and result.dtype == self.dtype
+        and grad_output.dtype == self.dtype
+        and index.dtype in (torch.int32, torch.int64)
+        and self.shape[0] == index.shape[0]
+        and self.shape[0] > 0
+        and width in (16, 32, 64, 128)
+        and self.shape[0] % rpp == 0
+        and _pow2_guard(index.shape[1], 128)
+        and grad_output.device == self.device
+        and index.device == self.device
+        and src.device == self.device
+        and result.device == self.device
+        and grad_output.is_contiguous()
+        and self.is_contiguous()
+        and index.is_contiguous()
+        and src.is_contiguous()
+        and result.is_contiguous()
+        and not grad_output.is_neg()
+        and not self.is_neg()
+        and not index.is_neg()
+        and not src.is_neg()
+        and not result.is_neg()
+    ):
+        return _scatter_reduce_backward_2d_fast(
+            grad_output, self, dim, index, src, reduce, include_self, result
+        )
+    dx = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    ds = (
+        torch.empty(src.shape, dtype=src.dtype, device=src.device) if need_src else None
+    )
+    wide = False
+    aux = torch.empty(
+        (3, self.numel()),
+        dtype=torch.float32 if wide else self.dtype,
+        device=self.device,
+    )
+    # Deterministic statistics kernels; the generic integer-atomic
+    # ``linear_stats`` shortcut is unreliable on XPU3.
+    with torch_device_fn.device(self.device):
+        if self.numel():
+            _reduce_stats[self.numel(),](
+                grad_output,
+                self,
+                index,
+                src,
+                result,
+                dx,
+                aux,
+                self.numel(),
+                tuple(self.shape),
+                tuple(src.shape),
+                grad_output.stride(),
+                self.stride(),
+                index.stride(),
+                src.stride(),
+                result.stride(),
+                dim,
+                reduce,
+                include_self,
+                wide,
+                min(256, triton.next_power_of_2(max(1, src.shape[dim]))),
+                enable_fp_fusion=False,
+            )
+        if need_src and src.numel():
+            _reduce_src[triton.cdiv(src.numel(), 256),](
+                index,
+                src,
+                result,
+                aux,
+                ds,
+                src.numel(),
+                self.numel(),
+                tuple(self.shape),
+                tuple(src.shape),
+                index.stride(),
+                src.stride(),
+                result.stride(),
+                contiguous_strides(self.shape),
+                dim,
+                reduce,
+                256,
+                enable_fp_fusion=False,
+            )
+    return dx, ds
+
+
+class _ScatterReduceFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, inp, dim, index, src, reduce, include_self):
+        result = _scatter_reduce_forward_impl(
+            inp, dim, index, src, reduce, include_self
+        )
+        ctx.save_for_backward(inp, index, src, result)
+        ctx.dim = dim
+        ctx.reduce = reduce
+        ctx.include_self = include_self
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        inp, index, src, result = ctx.saved_tensors
+        need_src = ctx.needs_input_grad[3]
+        dx, ds = _scatter_reduce_backward_impl(
+            grad_output,
+            inp,
+            ctx.dim,
+            index,
+            src,
+            ctx.reduce,
+            ctx.include_self,
+            result,
+            need_src=need_src,
+        )
+        return (
+            dx if ctx.needs_input_grad[0] else None,
+            None,
+            None,
+            ds if need_src else None,
+            None,
+            None,
+        )
+
+
+def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
+    logger.debug("GEMS_KUNLUNXIN SCATTER_REDUCE")
+    if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        return _ScatterReduceFunction.apply(inp, dim, index, src, reduce, include_self)
+    return _scatter_reduce_forward_impl(inp, dim, index, src, reduce, include_self)
+
+
+def scatter_reduce_backward(
+    grad_output, self, dim, index, src, reduce, include_self, result
+):
+    logger.debug("GEMS_KUNLUNXIN SCATTER_REDUCE_BACKWARD")
+    return _scatter_reduce_backward_impl(
+        grad_output,
+        self,
+        dim,
+        index,
+        src,
+        reduce,
+        include_self,
+        result,
+        need_src=True,
+    )
+
+
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
     logger.debug("GEMS_KUNLUNXIN SCATTER_REDUCE_")
-    result = scatter_reduce(inp, dim, index, src, reduce, include_self=include_self)
+    result = _scatter_reduce_forward_impl(inp, dim, index, src, reduce, include_self)
     inp.copy_(result)
     return inp
 
 
 def scatter_reduce_out(inp, dim, index, src, reduce, *, include_self=True, out=None):
     logger.debug("GEMS_KUNLUNXIN SCATTER_REDUCE_TWO_OUT")
-    result = scatter_reduce(inp, dim, index, src, reduce, include_self=include_self)
+    result = _scatter_reduce_forward_impl(inp, dim, index, src, reduce, include_self)
     if tuple(out.shape) != tuple(result.shape):
         out.resize_(result.shape)
     out.copy_(result)

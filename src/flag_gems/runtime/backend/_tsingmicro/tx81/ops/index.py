@@ -4,6 +4,8 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -594,8 +596,7 @@ def _cudagraph_index(inp, indices):
     return contiguous(out)
 
 
-def index(inp, indices):
-    logger.debug("GEMS_TSINGMICRO_TX81 INDEX")
+def _index_forward_impl(inp, indices):
     if _FORCE_CUDAGRAPH:
         return _cudagraph_index(inp, indices)
     indices = list(indices)
@@ -609,3 +610,136 @@ def index(inp, indices):
     # if _inp_nbytes(inp) > _INDEX_CPU_FALLBACK_MAX_BYTES:
     #     return _native_index(inp, indices)
     return _fallback_cpu(inp, indices)
+
+
+@triton.jit
+def _is_start_kernel(rows_ptr, is_start_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    r = tl.load(rows_ptr + offs, mask=mask, other=0)
+    has_prev = offs > 0
+    r_prev = tl.load(rows_ptr + offs - 1, mask=mask & has_prev, other=0)
+    diff = r != r_prev
+    s = tl.where(has_prev, diff.to(tl.int32), 1)
+    tl.store(is_start_ptr + offs, s, mask=mask)
+
+
+@triton.jit
+def _seg_sum_kernel(
+    g_ptr, starts_ptr, ends_ptr, rows_ptr, out_ptr, R, BLOCK: tl.constexpr
+):
+    k = tl.program_id(0)
+    blk = tl.program_id(1)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < R
+    s = tl.load(starts_ptr + k)
+    e = tl.load(ends_ptr + k)
+    row = tl.load(rows_ptr + k).to(tl.int64)
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for i in range(s, e):
+        acc += tl.load(g_ptr + i.to(tl.int64) * R + offs, mask=mask, other=0.0)
+    tl.store(out_ptr + row * R + offs, acc, mask=mask)
+
+
+def _scatter_add_rows(grad_flat, row_offsets, num_rows):
+    """out[row_offsets[i]] += grad_flat[i] without atomics.
+
+    Sorts the source rows by target row so equal targets become contiguous,
+    then takes the difference of a prefix sum over the sorted rows. This is
+    much faster than the ``index_put_(accumulate=True)`` kernel, which is
+    serialised on duplicate indices on this backend.
+    """
+    import flag_gems
+
+    n, row_numel = grad_flat.shape
+    sorted_rows, order = flag_gems.sort(row_offsets)
+    grad_sorted = _index_forward_impl(grad_flat, [order])
+    is_start = torch.empty(n, dtype=torch.int32, device=grad_flat.device)
+    BLOCK = 1024
+    _is_start_kernel[(triton.cdiv(n, BLOCK),)](sorted_rows, is_start, n, BLOCK=BLOCK)
+    starts = flag_gems.nonzero(is_start).reshape(-1).to(torch.int64)
+    ends = torch.cat(
+        [starts[1:], torch.full((1,), n, dtype=torch.int64, device=grad_flat.device)]
+    )
+    rows = _index_forward_impl(sorted_rows.unsqueeze(1), [starts.unsqueeze(1)]).reshape(
+        -1
+    )
+    out = torch.zeros(
+        (num_rows, row_numel), dtype=grad_flat.dtype, device=grad_flat.device
+    )
+    _seg_sum_kernel[(starts.shape[0], triton.cdiv(row_numel, BLOCK))](
+        grad_sorted, starts, ends, rows, out, row_numel, BLOCK=BLOCK
+    )
+    return out
+
+
+def index_backward(grad_output, indices, input_size):
+    """Scatter the output gradient back to the indexed rows, accumulating on
+    duplicate indices to match ``torch.ops.aten.index`` autograd."""
+    logger.debug("GEMS_TSINGMICRO_TX81 INDEX_BACKWARD")
+    compute_dtype = (
+        torch.float32
+        if grad_output.dtype in (torch.float16, torch.bfloat16)
+        else grad_output.dtype
+    )
+    grad = grad_output.to(compute_dtype).contiguous()
+    tensors = [t for t in indices if t is not None]
+    if (
+        not tensors
+        or any(t is None for t in indices[: len(tensors)])
+        or len(tensors) != len(indices)
+    ):
+        from .index_put import index_put_
+
+        inp = torch.zeros(input_size, dtype=compute_dtype, device=grad.device)
+        return index_put_(inp, list(indices), grad, accumulate=True).to(
+            grad_output.dtype
+        )
+
+    broadcasted = torch.broadcast_tensors(*tensors)
+    bshape = tuple(broadcasted[0].shape)
+    idx_numel = 1
+    for s in bshape:
+        idx_numel *= s
+    tail = tuple(input_size[len(tensors) :])
+    row_numel = 1
+    for s in tail:
+        row_numel *= s
+    num_rows = 1
+    for s in input_size[: len(tensors)]:
+        num_rows *= s
+
+    grad_flat = grad.reshape(idx_numel, row_numel)
+    row_offsets = torch.zeros(bshape, dtype=torch.int64, device=grad.device)
+    row_stride = 1
+    for dim in range(len(tensors) - 1, -1, -1):
+        row_offsets = row_offsets + broadcasted[dim].to(torch.int64) * row_stride
+        row_stride *= input_size[dim]
+    row_offsets = row_offsets.reshape(-1)
+
+    if idx_numel == 0 or row_numel == 0:
+        return torch.zeros(input_size, dtype=grad_output.dtype, device=grad.device)
+
+    out = _scatter_add_rows(grad_flat, row_offsets, num_rows)
+    return out.reshape(input_size).to(grad_output.dtype)
+
+
+class IndexFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, indices):
+        ctx.save_for_backward(inp)
+        ctx.indices = list(indices)
+        ctx.input_size = tuple(inp.shape)
+        return _index_forward_impl(inp, indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return index_backward(grad_output, ctx.indices, ctx.input_size), None
+
+
+def index(inp, indices):
+    logger.debug("GEMS_TSINGMICRO_TX81 INDEX")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return IndexFunction.apply(inp, list(indices))
+    return _index_forward_impl(inp, indices)

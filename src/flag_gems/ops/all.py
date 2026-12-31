@@ -105,8 +105,28 @@ def all_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
     tl.store(out, all_val)
 
 
+# (device, numel, input dtype, output dtype) -> pre-bound compiled launchers.
+# Repeated small reductions (model checks, masks) are launch-bound, and
+# re-binding the Triton kernel arguments on every call dominates their cost.
+_ALL_LAUNCHERS = {}
+_ALL_LAUNCHERS_MAX = 64
+
+
+def _all_aligned(*tensors):
+    for tensor in tensors:
+        if tensor.data_ptr() % 16 != 0:
+            return False
+    return True
+
+
 def all(inp):
     logger.debug("GEMS ALL")
+    # all_kernel_1 walks flat offsets over the full element count, so a
+    # non-contiguous view would reduce the wrong elements instead of the view's
+    # own. The dim/dims variants already normalize through `dim_compress`.
+    # See Issue #6961.
+    if not inp.is_contiguous():
+        inp = inp.contiguous()
     n_elements = inp.numel()
     dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
 
@@ -114,19 +134,31 @@ def all(inp):
         return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
 
     inp = contiguous_cast(inp)
-    if runtime.device.vendor_name == "nvidia" and n_elements <= 4096:
+    is_nvidia = runtime.device.vendor_name == "nvidia"
+    if is_nvidia and n_elements <= 4096:
+        block_size = triton.next_power_of_2(n_elements)
         out = torch.empty(
             [],
             dtype=dtype,
             device=inp.device,
         )
+        cache_key = (inp.device, n_elements, inp.dtype, dtype)
+        cacheable = _all_aligned(inp, out)
+        launchers = _ALL_LAUNCHERS.get(cache_key) if cacheable else None
+        if launchers is not None:
+            with torch_device_fn.device(inp.device):
+                launchers[0](inp, out, n_elements, 1, block_size)
+            return out
         with torch_device_fn.device(inp.device):
-            all_kernel_1[(1,)](
-                inp, out, n_elements, 1, triton.next_power_of_2(n_elements)
-            )
+            kernel = all_kernel_1[(1,)](inp, out, n_elements, 1, block_size)
+        if cacheable:
+            if len(_ALL_LAUNCHERS) >= _ALL_LAUNCHERS_MAX:
+                _ALL_LAUNCHERS.clear()
+            _ALL_LAUNCHERS[cache_key] = (kernel[0][(1, 1, 1)],)
         return out
+
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
-    if runtime.device.vendor_name == "nvidia":
+    if is_nvidia:
         block_size = max(2048, min(16384, block_size))
     mid_size = triton.cdiv(n_elements, block_size)
     block_mid = triton.next_power_of_2(mid_size)
@@ -137,6 +169,27 @@ def all(inp):
         dtype=dtype,
         device=inp.device,
     )
+
+    if is_nvidia:
+        cache_key = (inp.device, n_elements, inp.dtype, dtype)
+        cacheable = _all_aligned(inp, mid, out)
+        launchers = _ALL_LAUNCHERS.get(cache_key) if cacheable else None
+        if launchers is not None:
+            with torch_device_fn.device(inp.device):
+                launchers[0](inp, mid, n_elements, mid_size, block_size)
+                launchers[1](mid, out, mid_size, block_mid)
+            return out
+        with torch_device_fn.device(inp.device):
+            k1 = all_kernel_1[(mid_size, 1)](inp, mid, n_elements, mid_size, block_size)
+            k2 = all_kernel_2[(1, 1)](mid, out, mid_size, block_mid)
+        if cacheable:
+            if len(_ALL_LAUNCHERS) >= _ALL_LAUNCHERS_MAX:
+                _ALL_LAUNCHERS.clear()
+            _ALL_LAUNCHERS[cache_key] = (
+                k1[0][(mid_size, 1, 1)],
+                k2[0][(1, 1, 1)],
+            )
+        return out
 
     with torch_device_fn.device(inp.device):
         all_kernel_1[(mid_size, 1)](inp, mid, n_elements, mid_size, block_size)

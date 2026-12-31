@@ -67,6 +67,47 @@ def test_topk(batch_size, hiddensize, topk, largest, dtype):
 
 
 @pytest.mark.topk
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="XPU chunk merge")
+@pytest.mark.parametrize(
+    "width, k",
+    [(257, 5), (4097, 7), (8193, 128), (32768, 64), (65537, 3), (4097, 2049)],
+)
+@pytest.mark.parametrize("largest", [True, False])
+def test_topk_chunk_merge(width, k, largest):
+    # The tail must contribute its winner even if it contains fewer than k
+    # elements. Ties may be ordered differently, but cannot reuse an index.
+    x = torch.arange(width, dtype=torch.float32).remainder(13).repeat(6, 1)
+    x[0, -1] = float("inf") if largest else -float("inf")
+    x[1].fill_(-float("inf") if largest else float("inf"))
+    x[2, -1] = -float("nan")
+    x[3] = -x[3] - 1
+    x[4] += 1
+    x[5].fill_(float("nan"))
+    values, indices = flag_gems.topk(x.to(flag_gems.device), k, largest=largest)
+    values, indices = values.cpu(), indices.cpu()
+    expected = torch.topk(x, k, largest=largest).values
+    torch.testing.assert_close(values, expected, equal_nan=True, atol=0, rtol=0)
+    torch.testing.assert_close(
+        values, x.gather(-1, indices), equal_nan=True, atol=0, rtol=0
+    )
+    assert (indices.sort().values.diff() > 0).all()
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="XPU compaction")
+@pytest.mark.parametrize("rows, width", [(2, 128), (87, 8193)])
+def test_topk_spaced_winners(rows, width):
+    # Rejected lanes repeat the previous winner's prefix count. Exercise the
+    # compaction boundary and a larger grid that reuses scratch mid-row.
+    x = torch.arange(rows * width, dtype=torch.float32).reshape(rows, width)
+    x[:, ::4] += width
+    values, indices = flag_gems.topk(x.to(flag_gems.device), 32)
+    expected = torch.topk(x, 32)
+    torch.testing.assert_close(values.cpu(), expected.values, atol=0, rtol=0)
+    torch.testing.assert_close(indices.cpu(), expected.indices)
+
+
+@pytest.mark.topk
 @pytest.mark.skipif(
     flag_gems.vendor_name == "ascend",
     reason="Ascend overrides flag_gems.topk with the DSA-only op (no largest/dim/sorted); see test_topk_ascend_dsa",
@@ -104,7 +145,7 @@ def test_topk_3d_lastdim(shape, topk, dtype):
 
 @pytest.mark.topk
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia",
+    flag_gems.vendor_name not in ("nvidia", "kunlunxin"),
     reason="Vendor backends override topk with their own host functions",
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -415,3 +456,41 @@ def test_gfx938_bf16_topk_graph(rows, width):
             assert torch.equal(ids.cpu(), expected)
             bits = host.view(torch.int16).gather(1, expected)
             assert torch.equal(values.view(torch.int16).cpu(), bits)
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend overrides flag_gems.topk with the DSA-only op (no largest/dim/sorted); see test_topk_ascend_dsa",
+)
+@pytest.mark.parametrize(
+    "shape, k",
+    [
+        ((2, 3), 3),
+        ((2, 64), 4),
+        ((2, 256), 8),
+        ((2, 4096), 4),
+        ((2, 4097), 4),
+        ((2, 5000), 4),
+    ],
+)
+@pytest.mark.parametrize("largest", [True, False])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_topk_nan_handling(shape, k, largest, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    x[0, 1] = float("nan")
+    if shape[1] > 5:
+        x[0, 5] = float("nan")
+        x[1, shape[1] - 1] = float("nan")
+
+    ref_val, ref_idx = torch.topk(utils.to_reference(x), k=k, largest=largest)
+    res_val, res_idx = flag_gems.topk(x, k=k, largest=largest)
+
+    assert torch.equal(res_val.isnan().cpu(), ref_val.isnan().cpu())
+    valid = ~ref_val.isnan().cpu()
+    utils.gems_assert_close(res_val.cpu()[valid], ref_val.cpu()[valid], dtype)
+    # Every returned value must match x at the returned index (including NaNs).
+    gathered = x.gather(-1, res_idx).cpu()
+    assert torch.equal(gathered.isnan(), res_val.cpu().isnan())
+    assert torch.equal(gathered[valid], res_val.cpu()[valid])

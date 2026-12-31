@@ -84,7 +84,20 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
     if constant:
         inp.fill_(1)
     inp.requires_grad_()
-    ref_inp = utils.to_reference(inp, True)
+    # Ascend device ATen returns Inf/zero gradients for constant input with
+    # correction greater than the explicit reduction size. Validate the
+    # device result against CPU FP64 on that reference-limited case.
+    use_cpu_ref = (
+        flag_gems.vendor_name == "ascend"
+        and constant
+        and isinstance(dim, int)
+        and correction > inp.shape[dim]
+    )
+    ref_inp = (
+        inp.detach().to(device="cpu", dtype=torch.float64).requires_grad_()
+        if use_cpu_ref
+        else utils.to_reference(inp, True)
+    )
     ref = torch.std(ref_inp, dim=dim, keepdim=keepdim, correction=correction)
     lib = torch.library.Library("aten", "IMPL")
     try:
@@ -97,7 +110,16 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
     grads = (torch.randn_like(res),)
     actual = torch.autograd.grad(outputs, inp, grads)[0]
     expected = torch.autograd.grad(
-        refs, ref_inp, tuple(utils.to_reference(g, True) for g in grads)
+        refs,
+        ref_inp,
+        tuple(
+            (
+                g.to(device=ref_inp.device, dtype=ref_inp.dtype)
+                if use_cpu_ref
+                else utils.to_reference(g, True)
+            )
+            for g in grads
+        ),
     )[0]
     torch.testing.assert_close(
         actual.cpu(),
@@ -133,8 +155,15 @@ def test_std_backward_complex(dtype, dim, correction):
     try:
         flag_gems.only_enable(lib=lib, include=["std"])
         res = torch.std(inp, dim=dim, correction=correction)
+        with torch.no_grad():
+            inference = torch.std(inp, dim=dim, correction=correction)
     finally:
         lib._destroy()
+    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+    assert res.dtype == inference.dtype == real_dtype
+    expected_std = ref.detach().to(real_dtype)
+    utils.gems_assert_close(res.detach(), expected_std, real_dtype)
+    utils.gems_assert_close(inference, expected_std, real_dtype)
     grad = torch.randn_like(res)
     actual = torch.autograd.grad(res, inp, grad)[0]
     expected = torch.autograd.grad(ref, ref_inp, grad.to(ref))[0]

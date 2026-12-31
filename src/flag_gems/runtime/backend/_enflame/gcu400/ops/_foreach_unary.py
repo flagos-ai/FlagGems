@@ -78,7 +78,6 @@ from flag_gems.ops.frac_ import frac_func
 from flag_gems.ops.log import log_func
 from flag_gems.ops.log10 import log10_func
 from flag_gems.ops.neg import neg_func
-from flag_gems.ops.reciprocal import reciprocal_func
 from flag_gems.ops.sin import sin_func
 from flag_gems.ops.sqrt import sqrt_func
 from flag_gems.ops.tan import tan_func
@@ -465,6 +464,17 @@ def _round_func(x):
 
 
 @triton.jit
+def _reciprocal_func(x):
+    # ``ops/reciprocal.py``'s scalar body takes a separate ``DTYPE`` constexpr
+    # argument, which the foreach executor's single-argument ``fn(x)`` ABI
+    # cannot supply.  Inline the promotion the single-tensor path performs
+    # (fp16/bf16 compute in fp32, wider floats in their own dtype).
+    if x.dtype == tl.float64:
+        return 1.0 / x
+    return 1.0 / x.to(tl.float32)
+
+
+@triton.jit
 def _rsqrt_func(x):
     # ``tl.rsqrt`` measured bitwise identical to ``torch.rsqrt`` on fp32, fp16
     # and bf16 over the suite's sample range and on grids near 1e-6 and 1.0;
@@ -829,7 +839,7 @@ UNARY_OPS: Dict[str, UnaryOp] = {
         UnaryOp("neg", _scalar_fn(neg_func), same_dtype, NO_BOOL, c_neg),
         UnaryOp(
             "reciprocal",
-            _scalar_fn(reciprocal_func),
+            _reciprocal_func,
             int_to_float,
             NO_COMPLEX32,
             c_reciprocal,
