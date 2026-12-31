@@ -18,12 +18,13 @@ import importlib as _importlib
 import warnings
 
 import torch
+from packaging.version import parse as _parse_version
+
 from flag_gems import deprecated as _deprecated
 from flag_gems import ops as _ops
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
 from flag_gems.config import aten_patch_list, resolve_user_setting
-from packaging.version import parse as _parse_version
 
 # Re-export every module's declared public API (the previous `from ... import *`
 # behaviour) without star imports, so the exported namespace stays driven by each
