@@ -122,7 +122,7 @@ class SlowConv2dForwardBackwardBenchmark(base.Benchmark):
 @pytest.mark.parametrize("dtype", consts.FLOAT_DTYPES)
 def test_slow_conv2d_backward_autograd(dtype):
     bench = SlowConv2dForwardBackwardBenchmark(
-        op_name="slow_conv2d_backward",
+        op_name="slow_conv2d_forward_backward",
         torch_op=torch.ops.aten._slow_conv2d_forward,
         gems_op=flag_gems.ops._slow_conv2d_forward,
         dtypes=[dtype],
