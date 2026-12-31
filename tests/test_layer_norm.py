@@ -104,6 +104,84 @@ LAYER_NORM_FORWARD_SHAPES = LAYER_NORM_SHAPES + LAYER_NORM_MEDIUM_SHAPES
 LAYER_NORM_BACKWARD_CASES = [(shape, shape[1:]) for shape in LAYER_NORM_SHAPES]
 
 
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX dispatch")
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize(
+    "shape, dtype, affine, specialized",
+    [
+        ((4, 1280), torch.float16, True, True),
+        ((31, 1280), torch.float16, True, True),
+        ((5, 1500, 1280), torch.float16, True, True),
+        ((13, 768), torch.float16, True, False),
+        ((4, 1280), torch.float32, True, False),
+        ((4, 1280), torch.float16, False, False),
+    ],
+)
+def test_metax_native_layer_norm_dispatch(shape, dtype, affine, specialized, caplog):
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if shape[0] == 31:
+        x = x.T.contiguous().T
+    norm = shape[-1:]
+    weight = torch.randn(norm, dtype=dtype, device=x.device) if affine else None
+    bias = torch.randn_like(weight) if affine else None
+    expected = torch.ops.aten.native_layer_norm.default(
+        utils.to_reference(x, True),
+        norm,
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        1e-5,
+    )
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.native_layer_norm)
+    ):
+        result = flag_gems.native_layer_norm(x, norm, weight, bias, 1e-5)
+    used_fixed = "GEMS_METAX NATIVE_LAYER_NORM C550 FP16 1280" in caplog.text
+    on_c550 = "C550" in torch.cuda.get_device_name(x.device)
+    assert used_fixed == (specialized and on_c550)
+    for actual, reference, target_dtype in zip(
+        result, expected, (dtype, torch.float32, torch.float32)
+    ):
+        assert actual.dtype == target_dtype
+        assert actual.shape == reference.shape
+        utils.gems_assert_close(actual, reference, target_dtype)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX dispatch")
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize("operand", ["input", "weight", "bias"])
+def test_metax_native_layer_norm_neg_view(operand):
+    if "C550" not in torch.cuda.get_device_name():
+        pytest.skip("C550 FP16 specialization")
+
+    def to_device(tensor, name):
+        if operand == name:
+            view = (-tensor).to(flag_gems.device)._neg_view()
+            assert view.is_contiguous() and view.is_neg()
+            return view
+        return tensor.to(flag_gems.device)
+
+    width = 1280
+    x = (torch.arange(3 * width).reshape(3, width) % 31 - 9).half() / 8
+    weight = (torch.arange(width) % 17 + 1).half() / 16
+    bias = (torch.arange(width) % 13 - 3).half() / 8
+    ref = torch.ops.aten.native_layer_norm(
+        x.float(), (width,), weight.float(), bias.float(), 1e-5
+    )
+    result = flag_gems.native_layer_norm(
+        to_device(x, "input"),
+        (width,),
+        to_device(weight, "weight"),
+        to_device(bias, "bias"),
+        1e-5,
+    )
+    for actual, expected, dtype in zip(
+        result, ref, (torch.float16, torch.float32, torch.float32)
+    ):
+        assert actual.shape == expected.shape and actual.dtype == dtype
+        utils.gems_assert_close(actual.cpu(), expected, dtype)
+
+
 @pytest.mark.native_layer_norm
 # Cover one-, two-, and three-dimensional normalized suffixes of equal size.
 @pytest.mark.parametrize(

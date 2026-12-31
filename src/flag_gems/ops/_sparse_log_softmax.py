@@ -494,6 +494,10 @@ def _cast_strided_kernel(
     if RANK >= 8:
         lin += (rem % z7) * st7
     x = tl.load(src_ptr + lin, mask=mask, other=0.0)
+    if x.dtype.is_fp8() and dst_ptr.dtype.element_ty == tl.float64:
+        # FP32 represents every FP8 value exactly and avoids a direct
+        # FP8 to FP64 conversion that cannot be lowered on Hopper.
+        x = x.to(tl.float32)
     tl.store(dst_ptr + offs, x.to(dst_ptr.dtype.element_ty), mask=mask)
 
 

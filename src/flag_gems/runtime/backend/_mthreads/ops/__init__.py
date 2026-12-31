@@ -146,6 +146,7 @@ from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backwa
 from ._weight_norm import _weight_norm
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
+from .add import add, add_
 from .addmv_ import addmv_
 from .all import all, all_dim, all_dims
 from .amax import amax
@@ -334,6 +335,7 @@ from .special_ndtri import special_ndtri
 from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
+from .sub import sub, sub_
 from .tile import tile
 from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
@@ -343,6 +345,7 @@ from .true_divide_ import true_divide_, true_divide_tensor_
 from .trunc import trunc, trunc_
 from .uniform import uniform
 from .unique import _unique2
+from .unsafe_index_put import unsafe_index_put, unsafe_index_put_backward
 from .upsample_bilinear2d import upsample_bilinear2d
 from .upsample_linear1d_backward import upsample_linear1d_backward
 from .upsample_nearest3d_backward import upsample_nearest3d_backward
@@ -491,6 +494,8 @@ __all__ = [
     "_upsample_nearest_exact2d_backward",
     "_weight_norm",
     "adaptive_max_pool3d_backward",
+    "add",
+    "add_",
     "addmv_",
     "all",
     "all_dim",
@@ -707,6 +712,8 @@ __all__ = [
     "special_round",
     "special_round_out",
     "square_",
+    "sub",
+    "sub_",
     "tile",
     "topk",
     "topk_w8a16_fp8",
@@ -719,6 +726,8 @@ __all__ = [
     "trunc",
     "trunc_",
     "uniform",
+    "unsafe_index_put",
+    "unsafe_index_put_backward",
     "upsample_bilinear2d",
     "upsample_linear1d_backward",
     "upsample_nearest3d_backward",
