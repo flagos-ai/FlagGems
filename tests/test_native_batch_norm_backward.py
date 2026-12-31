@@ -517,6 +517,21 @@ def test_native_batch_norm_backward_preserves_eval_statistics(
         )
         for arg in args
     )
+    if flag_gems.vendor_name == "cambricon" and saved_mode != "saved":
+        # MLU's native backward requires defined, nonempty placeholders
+        # even in eval. Keep None/empty in the actual call, but obtain the
+        # native reference tensors from the matching inference forward.
+        _, native_mean, native_invstd = torch.ops.aten.native_batch_norm(
+            ref_args[1],
+            ref_args[2],
+            None,
+            ref_args[3],
+            ref_args[4],
+            False,
+            0.1,
+            args[8],
+        )
+        ref_args = (*ref_args[:5], native_mean, native_invstd, *ref_args[7:])
     expected = torch.ops.aten.native_batch_norm_backward(*ref_args)
     actual = flag_gems.batch_norm_backward(*args)
     for got, want in zip(actual, expected):

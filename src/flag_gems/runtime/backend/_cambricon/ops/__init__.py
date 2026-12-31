@@ -56,6 +56,7 @@ from .attention import (  # noqa: F401
 )
 from .avg_pool2d import avg_pool2d, avg_pool2d_backward
 from .avg_pool3d import avg_pool3d, avg_pool3d_backward
+from .batch_norm_backward import batch_norm_backward
 from .bernoulli import bernoulli
 from .bernoulli_ import bernoulli_
 from .binary_cross_entropy_backward import binary_cross_entropy_backward
@@ -393,6 +394,7 @@ __all__ = [
     "avg_pool2d_backward",
     "avg_pool3d",
     "avg_pool3d_backward",
+    "batch_norm_backward",
     "bernoulli",
     "bernoulli_",
     "binary_cross_entropy_backward",
