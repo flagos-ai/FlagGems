@@ -79,6 +79,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         continue-on-error: true
       - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+        # Queued Hygon jobs can outlive refs/pull/<id>/merge. Retry the exact
+        # merge commit used by the initial checkout, even after the PR merges.
+        with:
+          ref: ${{ github.event_name == 'pull_request' && startsWith(env.BACKEND, 'hygon-') && github.sha || '' }}
       - name: Preserve CI scripts before checking out another revision
         run: |
           scripts_dir=$(mktemp -d "$RUNNER_TEMP/backend-test.XXXXXX")
