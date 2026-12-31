@@ -355,8 +355,8 @@ def pack_awq_weight(
     wmin = wg.amin(dim=1, keepdim=True)
     wmax = wg.amax(dim=1, keepdim=True)
     scale = (wmax - wmin).clamp(min=1e-8) / 15.0
-    z_code = torch.clamp(torch.round(-wmin / scale), 0, 15)
-    w_code = torch.clamp(torch.round(wg / scale + z_code), 0, 15)
+    z_code = (-wmin / scale).round().clamp(0, 15)
+    w_code = (wg / scale + z_code).round().clamp(0, 15)
 
     w_code = w_code.reshape(K, N).to(torch.int32)
     z_code = z_code.reshape(G, N).to(torch.int32)
