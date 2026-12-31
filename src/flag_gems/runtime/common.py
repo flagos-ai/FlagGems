@@ -155,7 +155,7 @@ DEFAULT_STRATEGIES = {
     "mv_hygon": ["align32", "align32", "default", "default", "default"],
     "mul": ["align32", "default"],
     "mul_broadcast_tiled": ["default"] * 7,
-    "mul_broadcast_2d": ["align32", "default", "default"],
+    "mul_broadcast_2d": ["log", "log", "default"],
     "mul_broadcast_2d_dense_row": ["align32", "default", "default", "default"],
     "mul_broadcast_2d_metax": ["align32"] + ["default"] * 9,
     "sparse_attention": ["align32", "align32", "align32"],

@@ -49,7 +49,9 @@ _TRANSPOSE_MIN_SCORE = 1.5e11
 @libtuner(
     configs=runtime.get_tuned_config("linear"),
     key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
+    # Dynamic-serving row counts vary on every request; bucket M by powers of
+    # two so nearby shapes reuse a tuned config while N/K stay tile-aligned.
+    strategy=["log", "align32", "align32"],
     warmup=5,
     rep=10,
 )

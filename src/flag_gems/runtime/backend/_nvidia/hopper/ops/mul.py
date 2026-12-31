@@ -413,7 +413,9 @@ def mul_scalar_kernel(
 @libtuner(
     configs=_broadcast_configs(),
     key=["n_elements", "n_cols", "dtype"],
-    strategy=["align32", "default", "default"],
+    # Match the generic broadcast tuner: dynamic token counts should reuse the
+    # pow2-bucketed config instead of retuning at every exact element count.
+    strategy=["log", "log", "default"],
     warmup=5,
     rep=20,
     use_cuda_graph=True,
