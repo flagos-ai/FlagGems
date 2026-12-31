@@ -333,7 +333,7 @@ def test_baddbmm_backward_bias_layout_cache(dtype, needs):
         ]
         if IS_ASCEND:
             refs = [
-                x.detach().cpu().requires_grad_(need)
+                x.detach().cpu().double().requires_grad_(need)
                 for (x, need) in zip(tensors, needs)
             ]
         else:
@@ -347,8 +347,9 @@ def test_baddbmm_backward_bias_layout_cache(dtype, needs):
         actual = torch.autograd.grad(
             out, [x for x in tensors if x.requires_grad], incoming
         )
+        incoming_ref = incoming.cpu().double() if IS_ASCEND else incoming
         expected = torch.autograd.grad(
-            ref, [x for x in refs if x.requires_grad], _grad_for_refs(incoming)
+            ref, [x for x in refs if x.requires_grad], incoming_ref
         )
         assert [x.shape for x in actual] == [x.shape for x in expected]
         compare(actual, expected, dtype, 34)
