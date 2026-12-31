@@ -120,7 +120,14 @@ class ScaledGroupedMMBenchmark(base.Benchmark):
         ):
             return f"no native aten::_scaled_grouped_mm kernel for {key}"
 
-        # Keep the same grouped FP32 reference and FP8 error budget as accuracy.
+        out_dtype = kwargs["out_dtype"]
+        if result.dtype != out_dtype:
+            return (
+                "native result disagrees with reference: "
+                f"expected {out_dtype}, got {result.dtype}"
+            )
+
+        from tests import accuracy_utils as utils
         from tests.test_scaled_grouped_mm import _reference
 
         expected = _reference(
@@ -130,10 +137,17 @@ class ScaledGroupedMMBenchmark(base.Benchmark):
             scale_b,
             kwargs["offs"],
             kwargs["bias"],
-            kwargs["out_dtype"],
+            out_dtype,
         )
+        # Match the core accuracy test. BF16 can round the tolerance up.
         try:
-            torch.testing.assert_close(result.cpu(), expected, atol=0.25, rtol=0.5)
+            utils.gems_assert_close(
+                result.cpu().float(),
+                expected.float(),
+                torch.float32,
+                atol=0.25,
+                rtol=0.5,
+            )
         except AssertionError as exc:
             return f"native result disagrees with reference: {str(exc)[:200]}"
         return None
