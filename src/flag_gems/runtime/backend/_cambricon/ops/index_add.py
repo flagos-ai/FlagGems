@@ -338,6 +338,9 @@ def index_add_(inp, dim, index, src, alpha=1):
         ((inp.size(i) == src.size(i)) or i == dim) for i in range(0, inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"
 
+    if src.numel() == 0:
+        return inp
+
     dim %= inp.ndim
     inp_stride_dim = inp.stride(dim)
     src_shape_dim = src.size(dim)
