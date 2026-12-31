@@ -217,6 +217,19 @@ def _std_dim_kernel_non_inner(
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_CAMBRICON STD")
+    # The shared FP32 two-value identity avoids rounding away the centered
+    # residual in both the standard deviation and its gradient.
+    if x.dtype == torch.float32:
+        from flag_gems.ops.std import _std_pair_supported
+        from flag_gems.ops.std import std as generic_std
+
+        if _std_pair_supported(x, dim, correction):
+            return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
+
+    if x.is_complex():
+        from flag_gems.ops.std import std as generic_std
+
+        return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
     check_variance_dtype(x.dtype, "std")
     if x.ndim == 0 and dim is not None:
         # Scalars have no physical axis; the shared path validates 0/-1.

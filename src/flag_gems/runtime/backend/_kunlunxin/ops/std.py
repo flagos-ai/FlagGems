@@ -279,11 +279,20 @@ def _launch_std_flat(x, out, N, correction, mean=None):
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN STD")
-    check_variance_dtype(x.dtype, "std")
-    if torch.is_grad_enabled() and x.requires_grad:
+    # The shared FP32 two-value identity avoids rounding away the centered
+    # residual in both the standard deviation and its gradient.
+    if x.dtype == torch.float32:
+        from flag_gems.ops.std import _std_pair_supported
+        from flag_gems.ops.std import std as generic_std
+
+        if _std_pair_supported(x, dim, correction):
+            return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
+
+    if x.is_complex() or (torch.is_grad_enabled() and x.requires_grad):
         from flag_gems.ops.std import std as generic_std
 
         return generic_std(x, dim=dim, correction=correction, keepdim=keepdim)
+    check_variance_dtype(x.dtype, "std")
     dims = normalize_dims(x, dim)
     effective_correction = 1.0 if correction is None else float(correction)
     N = math.prod(x.shape[d] for d in dims)

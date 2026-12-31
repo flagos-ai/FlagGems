@@ -20,7 +20,11 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.std_mean import std_mean_correction
+from flag_gems.ops.std_mean import (
+    _has_names,
+    _std_backward_kunlun_grouped,
+    std_mean_correction,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.reduction_helpers import (
@@ -306,7 +310,107 @@ def _std_dim_kernel_non_inner(
 
 
 @triton.jit
-def _std_backward_kernel(
+def _std_pair_stats_kernel(
+    X,
+    Out,
+    Mean,
+    size,
+    scale,
+    KEEP_SHAPE: tl.constexpr,
+    INNER_SIZE: tl.constexpr,
+    X_STRIDE: tl.constexpr,
+    PAIR_AXIS: tl.constexpr,
+    STORE_MEAN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # For a real two-value group, std = abs(a - b) / sqrt(2 * dof).
+    # Neither the moment nor its VJP needs a rounded FP32 group mean.
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < size
+    x_offset = tl.full((BLOCK,), 0, tl.int64)
+    for i in tl.static_range(len(KEEP_SHAPE)):
+        coordinate = (offsets // INNER_SIZE[i]) % KEEP_SHAPE[i]
+        x_offset += coordinate * X_STRIDE[i]
+    a = tl.load(X + x_offset, mask=mask, other=0).to(tl.float32)
+    b = tl.load(X + x_offset + X_STRIDE[PAIR_AXIS], mask=mask, other=0).to(tl.float32)
+    difference = a - b
+    # Halve first only when subtraction overflows for finite opposite signs.
+    half_difference = a * 0.5 - b * 0.5
+    std = tl.where(
+        tl.abs(difference) < float("inf"),
+        tl.abs(difference) * scale,
+        tl.abs(half_difference) * (2.0 * scale),
+    )
+    finite = (tl.abs(a) < float("inf")) & (tl.abs(b) < float("inf"))
+    tl.store(Out + offsets, tl.where(finite, std, float("nan")), mask=mask)
+    if STORE_MEAN:
+        tl.store(Mean + offsets, a * 0.5 + b * 0.5, mask=mask)
+
+
+def _std_pair_axis(x, dims, dim, denominator):
+    # The exact identity is structural (any axes/strides with reduction size
+    # two). Keep existing empty-dim/DoF, named, lazy and other-dtype contracts.
+    # Check structure first; the shared names guard also supports vendor builds
+    # that do not expose the named-tensor API.
+    if (
+        x.dtype != torch.float32
+        or (isinstance(dim, (tuple, list)) and not dim)
+        or not math.isfinite(denominator)
+        or not 2.0**-126 <= denominator <= (2.0 - 2.0**-23) * 2.0**127
+        or math.prod(x.shape[d] for d in dims) != 2
+        or x.is_neg()
+        or _has_names(x)
+    ):
+        return -1
+    return next(d for d in dims if x.shape[d] == 2)
+
+
+def _std_pair_supported(x, dim, correction):
+    """Shared eligibility gate for vendor std wrappers."""
+    if x.dtype != torch.float32 or x.ndim == 0:
+        return False
+    if dim is not None and not isinstance(dim, (int, tuple, list)):
+        return False
+    if isinstance(dim, (tuple, list)) and any(not isinstance(d, int) for d in dim):
+        return False
+    dims = normalize_dims(x, dim)
+    dof = math.prod(x.shape[d] for d in dims) - (
+        1.0 if correction is None else float(correction)
+    )
+    return _std_pair_axis(x, dims, dim, dof) >= 0
+
+
+def _std_pair_stats(x, dims, keepdim, pair_axis, scale, store_mean):
+    keep_shape = tuple(1 if d in dims else n for d, n in enumerate(x.shape))
+    output_shape = (
+        keep_shape
+        if keepdim
+        else tuple(n for d, n in enumerate(x.shape) if d not in dims)
+    )
+    std = torch.empty(output_shape, device=x.device, dtype=x.dtype)
+    mean = torch.empty_like(std) if store_mean else std
+    if std.numel():
+        inner_size = tuple(math.prod(keep_shape[i + 1 :]) for i in range(x.ndim))
+        with torch_device_fn.device(x.device):
+            _std_pair_stats_kernel[(triton.cdiv(std.numel(), 256),)](
+                x,
+                std,
+                mean,
+                std.numel(),
+                scale,
+                KEEP_SHAPE=keep_shape,
+                INNER_SIZE=inner_size,
+                X_STRIDE=tuple(x.stride()),
+                PAIR_AXIS=pair_axis,
+                STORE_MEAN=store_mean,
+                BLOCK=256,
+            )
+    return std, mean
+
+
+@triton.jit
+def _std_backward_block(
+    block_id,
     x,
     mean,
     std,
@@ -315,6 +419,7 @@ def _std_backward_kernel(
     out,
     denominator,
     count,
+    pair_scale,
     SHAPE: tl.constexpr,
     size,
     INNER_SIZE: tl.constexpr,
@@ -327,10 +432,18 @@ def _std_backward_kernel(
     HAS_GRAD_MEAN: tl.constexpr,
     NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
     PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
-    ZERO_STD_GRAD: tl.constexpr,
+    GLOBAL_COMPLEX_NAN: tl.constexpr,
+    PAIR_AXIS: tl.constexpr,
+    ENFLAME_PAIR: tl.constexpr,
     BLOCK: tl.constexpr,
+    WIDE_BLOCK_ID: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if WIDE_BLOCK_ID:
+        offsets = tl.full((), block_id, tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    elif PAIR_AXIS >= 0:
+        offsets = block_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    else:
+        offsets = block_id * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < size
     x_offset = tl.full((BLOCK,), 0, tl.int64)
     mean_offset = tl.full((BLOCK,), 0, tl.int64)
@@ -369,21 +482,191 @@ def _std_backward_kernel(
             )
         else:
             std_value = tl.load(std + std_offset, mask=mask, other=0)
-            if ZERO_STD_GRAD:
-                std_part = tl.where(
-                    std_value == std_value,
-                    tl.full((BLOCK,), 0.0, compute_dtype),
-                    float("nan"),
-                )
+            if GLOBAL_COMPLEX_NAN:
+                # ATen promotes a real NaN to complex for a global reduction.
+                std_part = tl.where(offsets % 2 == 0, float("nan"), 0.0)
             else:
-                std_part = (
-                    grad_std_value.to(compute_dtype)
-                    * delta
-                    / (denominator * std_value.to(compute_dtype))
-                )
-                std_part = tl.where(std_value == 0, 0.0, std_part)
+                if ENFLAME_PAIR:
+                    # A std saved by _std_pair_stats is either zero, NaN,
+                    # positive finite (both inputs finite and unequal), or Inf.
+                    # In the last case the original quotient is numerator/Inf:
+                    # finite numerator gives a signed zero, otherwise NaN.
+                    # Keep the bit-level sign and avoid the redundant vector
+                    # divide in the Enflame pair path that failed ISA linking.
+                    numerator = grad_std_value.to(compute_dtype) * delta
+                    bits = numerator.to(tl.uint32, bitcast=True)
+                    signed_zero = (bits & 0x80000000).to(tl.float32, bitcast=True)
+                    finite = (bits & 0x7F800000) != 0x7F800000
+                    std_bits = std_value.to(tl.uint32, bitcast=True)
+                    std_is_zero = (std_bits & 0x7FFFFFFF) == 0
+                    std_part = tl.where(
+                        (std_bits == 0x7F800000) & finite,
+                        signed_zero,
+                        float("nan"),
+                    )
+                else:
+                    std_part = (
+                        grad_std_value.to(compute_dtype)
+                        * delta
+                        / (denominator * std_value.to(compute_dtype))
+                    )
+                if PAIR_AXIS >= 0:
+                    coordinate = (offsets // INNER_SIZE[PAIR_AXIS]) % 2
+                    other = tl.load(
+                        x + x_offset + (1 - 2 * coordinate) * X_STRIDE[PAIR_AXIS],
+                        mask=mask,
+                        other=0,
+                    ).to(compute_dtype)
+                    current = x_value.to(compute_dtype)
+                    if ENFLAME_PAIR:
+                        # The compiler can lower a vector float comparison to
+                        # unsupported isnormal/signbit library calls. Compare
+                        # IEEE FP32 encodings instead: normalize signed zeros,
+                        # exclude nonfinite inputs, then reverse negative keys.
+                        # This retains subnormals and the ordered finite result.
+                        current_bits = current.to(tl.uint32, bitcast=True)
+                        other_bits = other.to(tl.uint32, bitcast=True)
+                        current_abs = current_bits & 0x7FFFFFFF
+                        other_abs = other_bits & 0x7FFFFFFF
+                        current_bits = tl.where(current_abs == 0, 0, current_bits)
+                        other_bits = tl.where(other_abs == 0, 0, other_bits)
+                        valid_pair = (
+                            (std_bits > 0)
+                            & (std_bits < 0x7F800000)
+                            & (current_abs < 0x7F800000)
+                            & (other_abs < 0x7F800000)
+                        )
+                        current_key = tl.where(
+                            (current_bits & 0x80000000) != 0,
+                            current_bits ^ 0xFFFFFFFF,
+                            current_bits | 0x80000000,
+                        )
+                        other_key = tl.where(
+                            (other_bits & 0x80000000) != 0,
+                            other_bits ^ 0xFFFFFFFF,
+                            other_bits | 0x80000000,
+                        )
+                        greater = current_key > other_key
+                        unequal = current_bits != other_bits
+                    else:
+                        valid_pair = (
+                            (tl.abs(current) < float("inf"))
+                            & (tl.abs(other) < float("inf"))
+                            & (std_value > 0)
+                            & (std_value < float("inf"))
+                        )
+                        greater = current > other
+                        unequal = current != other
+                    # Use the exact pair VJP for finite unequal inputs.
+                    # Preserve the existing zero/nonfinite saved-state branch.
+                    direction = tl.where(greater, 1.0, -1.0)
+                    pair_part = (
+                        grad_std_value.to(compute_dtype) * direction * pair_scale
+                    )
+                    std_part = tl.where(valid_pair & unequal, pair_part, std_part)
+                if ENFLAME_PAIR:
+                    std_part = tl.where(std_is_zero, 0.0, std_part)
+                else:
+                    std_part = tl.where(std_value == 0, 0.0, std_part)
         result += std_part
     tl.store(out + offsets, result, mask=mask)
+
+
+@triton.jit
+def _std_backward_kernel(
+    x,
+    mean,
+    std,
+    grad_std,
+    grad_mean,
+    out,
+    denominator,
+    count,
+    pair_scale,
+    SHAPE: tl.constexpr,
+    size,
+    INNER_SIZE: tl.constexpr,
+    X_STRIDE: tl.constexpr,
+    MEAN_STRIDE: tl.constexpr,
+    STD_STRIDE: tl.constexpr,
+    GRAD_STD_STRIDE: tl.constexpr,
+    GRAD_MEAN_STRIDE: tl.constexpr,
+    HAS_GRAD_STD: tl.constexpr,
+    HAS_GRAD_MEAN: tl.constexpr,
+    NATIVE_EMPTY_DIM_CORRECTION_ONE: tl.constexpr,
+    PROPAGATE_EMPTY_DIM_NAN: tl.constexpr,
+    GLOBAL_COMPLEX_NAN: tl.constexpr,
+    PAIR_AXIS: tl.constexpr,
+    ENFLAME_PAIR: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GRID_STRIDE: tl.constexpr,
+):
+    if GRID_STRIDE:
+        # Enflame limits grid.x to 65535. Large real/complex view reductions
+        # distribute all logical blocks across the legal launch grid.
+        num_blocks = tl.cdiv(size.to(tl.int64), BLOCK)
+        for block_id in range(
+            tl.program_id(0).to(tl.int64), num_blocks, tl.num_programs(0)
+        ):
+            _std_backward_block(
+                block_id,
+                x,
+                mean,
+                std,
+                grad_std,
+                grad_mean,
+                out,
+                denominator,
+                count,
+                pair_scale,
+                SHAPE,
+                size,
+                INNER_SIZE,
+                X_STRIDE,
+                MEAN_STRIDE,
+                STD_STRIDE,
+                GRAD_STD_STRIDE,
+                GRAD_MEAN_STRIDE,
+                HAS_GRAD_STD,
+                HAS_GRAD_MEAN,
+                NATIVE_EMPTY_DIM_CORRECTION_ONE,
+                PROPAGATE_EMPTY_DIM_NAN,
+                GLOBAL_COMPLEX_NAN,
+                PAIR_AXIS,
+                ENFLAME_PAIR,
+                BLOCK,
+                True,
+            )
+    else:
+        _std_backward_block(
+            tl.program_id(0),
+            x,
+            mean,
+            std,
+            grad_std,
+            grad_mean,
+            out,
+            denominator,
+            count,
+            pair_scale,
+            SHAPE,
+            size,
+            INNER_SIZE,
+            X_STRIDE,
+            MEAN_STRIDE,
+            STD_STRIDE,
+            GRAD_STD_STRIDE,
+            GRAD_MEAN_STRIDE,
+            HAS_GRAD_STD,
+            HAS_GRAD_MEAN,
+            NATIVE_EMPTY_DIM_CORRECTION_ONE,
+            PROPAGATE_EMPTY_DIM_NAN,
+            GLOBAL_COMPLEX_NAN,
+            PAIR_AXIS,
+            ENFLAME_PAIR,
+            BLOCK,
+            False,
+        )
 
 
 def _std_backward_impl(
@@ -396,13 +679,46 @@ def _std_backward_impl(
     denominator,
     count,
     native_empty_dim_correction_one=False,
-    zero_std_grad=False,
+    global_complex_nan=False,
+    pair_axis=-1,
+    pair_scale=0.0,
 ):
     mean = mean.reshape(keep_shape)
     std = std.reshape(keep_shape)
     shape = tuple(x.shape)
     input_shape = shape
     is_complex = x.is_complex()
+    if (
+        x.dtype == torch.complex64
+        and runtime.device.vendor_name == "enflame"
+        and grad_mean is None
+        and grad_std is not None
+        and x.is_contiguous()
+        and grad_std.is_contiguous()
+        and runtime.backend.BackendArchEvent().arch == "gcu300"
+        and not native_empty_dim_correction_one
+        and not global_complex_nan
+        and pair_axis < 0
+    ):
+        reduced = [i for i, size in enumerate(shape) if size != keep_shape[i]]
+        if reduced and all(
+            size == 1 for size in keep_shape[reduced[0] : reduced[-1] + 1]
+        ):
+            from flag_gems.runtime.backend._enflame.gcu300.ops.std import (
+                _std_backward_complex_contiguous,
+            )
+
+            result = _std_backward_complex_contiguous(
+                x,
+                mean,
+                std,
+                grad_std.reshape(keep_shape),
+                reduced[0],
+                reduced[-1],
+                denominator,
+            )
+            if result is not None:
+                return result
     if is_complex:
         x = torch.view_as_real(x)
         mean = torch.view_as_real(mean)
@@ -422,9 +738,25 @@ def _std_backward_impl(
             grad_mean = torch.view_as_real(grad_mean)
         grad_mean = grad_mean.expand(expanded_shape)
     grad = torch.empty(shape, dtype=x.dtype, device=x.device)
+    if (
+        runtime.device.vendor_name == "kunlunxin"
+        and not is_complex
+        and count > 1
+        and grad.numel() > count
+        and not native_empty_dim_correction_one
+        and pair_axis < 0
+    ):
+        return _std_backward_kunlun_grouped(
+            x, mean, std, grad_std, grad_mean, grad, keep_shape, denominator, count
+        )
     if grad.numel():
         inner_size = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
-        _std_backward_kernel[(triton.cdiv(grad.numel(), 256),)](
+        num_blocks = triton.cdiv(grad.numel(), 256)
+        # Keep the existing single-block dispatch unless this backend's
+        # hardware limit requires a bounded grid-stride launch.
+        grid_stride = runtime.device.vendor_name == "enflame" and num_blocks > 65535
+        grid_x = 65535 if grid_stride else num_blocks
+        _std_backward_kernel[(grid_x,)](
             x,
             mean,
             std,
@@ -433,6 +765,7 @@ def _std_backward_impl(
             grad,
             denominator,
             count,
+            pair_scale,
             SHAPE=shape,
             size=grad.numel(),
             INNER_SIZE=inner_size,
@@ -451,12 +784,47 @@ def _std_backward_impl(
             HAS_GRAD_MEAN=grad_mean is not None,
             NATIVE_EMPTY_DIM_CORRECTION_ONE=native_empty_dim_correction_one,
             PROPAGATE_EMPTY_DIM_NAN=native_empty_dim_correction_one and not is_complex,
-            ZERO_STD_GRAD=zero_std_grad,
+            GLOBAL_COMPLEX_NAN=global_complex_nan,
+            PAIR_AXIS=pair_axis,
+            ENFLAME_PAIR=runtime.device.vendor_name == "enflame" and pair_axis >= 0,
             BLOCK=256,
+            GRID_STRIDE=grid_stride,
         )
     if is_complex:
         grad = torch.view_as_complex(grad)
     return grad
+
+
+def std_backward(
+    x,
+    mean,
+    std,
+    grad_output,
+    keep_shape,
+    denominator,
+    count,
+    *,
+    native_empty_dim_correction_one=False,
+    global_complex_nan=False,
+    pair_axis=-1,
+    pair_scale=0.0,
+):
+    """Compute the std VJP using tensors and reduction state saved in forward."""
+    logger.debug("GEMS STD_BACKWARD")
+    return _std_backward_impl(
+        x,
+        mean,
+        std,
+        grad_output,
+        None,
+        keep_shape,
+        denominator,
+        count,
+        native_empty_dim_correction_one=native_empty_dim_correction_one,
+        global_complex_nan=global_complex_nan,
+        pair_axis=pair_axis,
+        pair_scale=pair_scale,
+    )
 
 
 class _Std(torch.autograd.Function):
@@ -466,31 +834,48 @@ class _Std(torch.autograd.Function):
         n = 1
         for d in dims:
             n *= x.shape[d]
+        ctx.count = n if runtime.device.vendor_name == "kunlunxin" else 1
+        # Standalone std uses the signed explicit-axis divisor for both
+        # components. At N == correction the gradients are NaN, whereas
+        # N < correction and an infinite std give zero for finite gradients.
         (
             ctx.denominator,
             ctx.native_empty_dim_correction_one,
-            ctx.zero_std_grad,
             _,
-        ) = std_backward_contract(n, x.ndim, dim, dims, correction, x.is_complex())
+            _,
+        ) = std_backward_contract(n, x.ndim, dim, dims, correction, is_complex=False)
+        ctx.global_complex_nan = (
+            x.is_complex() and (dim is None or x.ndim == 0) and ctx.denominator == 0
+        )
         ctx.keep_shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
-        std, mean = std_mean_correction(x, dims, correction=correction, keepdim=keepdim)
+        ctx.pair_axis = _std_pair_axis(x, dims, dim, ctx.denominator)
+        ctx.pair_scale = math.sqrt(0.5 / ctx.denominator) if ctx.pair_axis >= 0 else 0.0
+        if ctx.pair_axis >= 0:
+            std, mean = _std_pair_stats(
+                x, dims, keepdim, ctx.pair_axis, ctx.pair_scale, True
+            )
+        else:
+            std, mean = std_mean_correction(
+                x, dims, correction=correction, keepdim=keepdim
+            )
         ctx.save_for_backward(x, mean, std)
         return std
 
     @staticmethod
     def backward(ctx, grad_output):
         x, mean, std = ctx.saved_tensors
-        grad = _std_backward_impl(
+        grad = std_backward(
             x,
             mean,
             std,
             grad_output,
-            None,
             ctx.keep_shape,
             ctx.denominator,
-            1,
+            ctx.count,
             native_empty_dim_correction_one=ctx.native_empty_dim_correction_one,
-            zero_std_grad=ctx.zero_std_grad,
+            global_complex_nan=ctx.global_complex_nan,
+            pair_axis=ctx.pair_axis,
+            pair_scale=ctx.pair_scale,
         )
         return grad, None, None, None
 
@@ -503,7 +888,18 @@ def std(x, dim=None, *, correction=None, keepdim=False):
     """
     logger.debug("GEMS STD")
     is_supported_complex = x.dtype in (torch.complex64, torch.complex128)
-    if not is_supported_complex:
+    if is_supported_complex:
+        # Std is invariant under conjugation and negation. Clear conjugation
+        # first because view_as_real cannot take an unresolved conjugate.
+        if x.is_conj():
+            x = x.conj()
+        if x.is_neg():
+            if runtime.device.vendor_name in ("enflame", "kunlunxin"):
+                # GCU and XPU lack complex negation in NegViewBackward.
+                x = torch.view_as_complex(torch.view_as_real(x)._neg_view())
+            else:
+                x = x._neg_view()
+    else:
         check_variance_dtype(x.dtype, "std")
     if torch.is_grad_enabled() and x.requires_grad:
         return _Std.apply(x, dim, correction, keepdim)
@@ -518,6 +914,13 @@ def _std_impl(x, dim=None, *, correction=None, keepdim=False):
 
     effective_correction = 1.0 if correction is None else float(correction)
     dims = normalize_dims(x, dim)
+    extent = math.prod(x.shape[d] for d in dims)
+    denominator = extent - effective_correction
+    pair_axis = _std_pair_axis(x, dims, dim, denominator)
+    if pair_axis >= 0:
+        return _std_pair_stats(
+            x, dims, keepdim, pair_axis, math.sqrt(0.5 / denominator), False
+        )[0]
     shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
     final_shape = (
         shape if keepdim else [s for d, s in enumerate(shape) if d not in dims]

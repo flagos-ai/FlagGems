@@ -229,6 +229,101 @@ def test_std_host_rejects_unsupported_dtype(dtype, error, message):
 
 
 @pytest.mark.std
+@pytest.mark.parametrize("dim", [None, -1, 0, []])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize(
+    "dtype", [torch.complex64, pytest.param(torch.complex128, marks=utils._SKIP_FP64)]
+)
+def test_std_complex_forward(dtype, dim, keepdim):
+    # Independent real and imaginary components catch dropping either lane
+    # or reducing the interleaved storage as a single real tensor.
+    source = torch.tensor(
+        [[1 + 2j, 1 - 3j, 4 + 2j], [2 + 2j, 3 + 1j, 4 - 1j]], dtype=dtype
+    )
+    parts = torch.view_as_real(source).to(flag_gems.device)
+    inp = torch.view_as_complex(parts).T
+    expected = torch.std(source.T, dim=dim, correction=0, keepdim=keepdim)
+    actual = flag_gems.std(inp, dim=dim, correction=0, keepdim=keepdim)
+    assert actual.device == inp.device and actual.shape == expected.shape
+    assert actual.dtype == expected.dtype == parts.dtype
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-6)
+
+
+@pytest.mark.std
+@pytest.mark.std_backward
+@pytest.mark.parametrize("dim", [0, -1, None])
+@pytest.mark.parametrize("extra", [0, 1])
+def test_std_complex_nonpositive_dof(dim, extra):
+    host = torch.tensor(
+        [[1 + 2j, 2 + 3j], [5 - 4j, -7 - 5j]], dtype=torch.complex64, requires_grad=True
+    )
+    parts = torch.view_as_real(host.detach()).to(flag_gems.device)
+    inp = torch.view_as_complex(parts).requires_grad_()
+    correction = (host.numel() if dim is None else host.size(dim)) + extra
+    expected = torch.std(host, dim=dim, correction=correction)
+    actual = flag_gems.std(inp, dim=dim, correction=correction)
+    utils.gems_assert_close(
+        actual.cpu(), expected, torch.float32, rtol=1.3e-6, atol=1e-5, equal_nan=True
+    )
+    weight = torch.ones_like(expected)
+    (want,) = torch.autograd.grad(expected, host, weight)
+    (got,) = torch.autograd.grad(actual, inp, weight.to(inp.device))
+    # Compare each component separately, including NaN + 0j for dim=None.
+    utils.gems_assert_close(
+        torch.view_as_real(got).cpu(),
+        torch.view_as_real(want),
+        torch.float32,
+        rtol=1.3e-6,
+        atol=1e-5,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.std
+@pytest.mark.std_backward
+@pytest.mark.parametrize(
+    "conjugate,negative", [(True, False), (False, True), (True, True)]
+)
+def test_std_complex_view_backward(conjugate, negative):
+    data = torch.tensor(
+        [[1 + 3j, 2 - 1j, 4 + 0j], [2 + 1j, -2 + 6j, 3 - 1j]], dtype=torch.complex64
+    )
+    weight = torch.tensor([1.0, -2.0])
+    host = data.clone().requires_grad_()
+    parts = torch.view_as_real(data).to(flag_gems.device)
+    inp = torch.view_as_complex(parts).requires_grad_()
+    ref_view = host.conj() if conjugate else host
+    view = inp
+    if negative:
+        ref_view = -ref_view
+        # Construct the lazy view without requiring native complex negation
+        # in the caller's backward graph on GCU and XPU.
+        if flag_gems.vendor_name in ("enflame", "kunlunxin"):
+            view = torch.view_as_complex(torch.view_as_real(inp)._neg_view())
+        else:
+            view = inp._neg_view()
+        assert view.is_neg()
+    if conjugate:
+        view = view.conj()
+    expected = torch.std(ref_view, dim=-1, correction=0)
+    actual = flag_gems.std(view, dim=-1, correction=0)
+    assert type(actual.grad_fn).__name__ == "_StdBackward"
+    assert actual.device == inp.device and actual.dtype == torch.float32
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-6)
+    # Check the gradient entering the view as well as the original leaf.
+    expected_grads = torch.autograd.grad(expected, (ref_view, host), weight)
+    actual_grads = torch.autograd.grad(actual, (view, inp), weight.to(inp.device))
+    for got, want in zip(actual_grads, expected_grads):
+        assert got.device == inp.device and got.dtype == inp.dtype
+        utils.gems_assert_close(
+            torch.view_as_real(got.cpu().resolve_conj().resolve_neg()),
+            torch.view_as_real(want.resolve_conj().resolve_neg()),
+            torch.float32,
+            atol=2e-5,
+        )
+
+
+@pytest.mark.std
 @pytest.mark.parametrize("layout", ["inner", "outer", "multi_dim"])
 def test_std_preserves_nonfinite_variance_for_dim_correction(layout):
     source = torch.tensor(
