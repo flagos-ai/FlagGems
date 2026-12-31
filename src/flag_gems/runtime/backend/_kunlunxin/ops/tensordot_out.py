@@ -12,15 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Kunlunxin tensordot: collapse the contraction into one 2D GEMM and run it
-on the backend's tile-aligned matrix-engine kernel.
+"""Kunlunxin ``tensordot_out``: collapse the contraction into one 2D GEMM and
+run it on the backend's tile-aligned matrix-engine kernel, writing the result
+straight into the caller's ``out``.
 
 The generic implementation (``flag_gems/ops/tensordot.py``) launches
 ``tensordot_mm_kernel``: a masked, int64-indexed tiled matmul tuned through
 LibTuner.  On this backend that kernel is 1.3-2.3x slower than the XPU
 matrix engine can go for the exact same GEMM, because the masked loads defeat
 the block-load hints and the 64-bit index math costs address ALU on every
-``tl.load``.
+``tl.load``.  The generic ``_tensordot_impl`` additionally materialises the
+result in a fresh temporary and copies it into ``out``, so every call pays one
+extra allocation plus a full round trip.
 
 ``mm_kernel_aligned`` (``backend/_kunlunxin/ops/mm.py``) already carries the
 fast path: unmasked loads, truthful ``max_contiguous``/``multiple_of`` hints,
@@ -34,14 +37,14 @@ axes are collapsed, so this override reuses that kernel:
   same guard mm.py applies in ``_padded_or_direct``);
 * otherwise fall back to the generic masked ``tensordot_mm_kernel`` so ragged
   shapes (odd M/N, ``K == 1`` outer products) stay correct;
-* ``tensordot_out`` writes straight into a compatible ``out`` instead of
-  materialising a temporary and copying it (the generic path pays one extra
-  kernel launch + round trip, which dominates at the small shapes), and keeps
-  the aten resize/copy contract for everything else.
+* write straight into ``out`` when it is a contiguous, row-major tensor with
+  the expected dtype/shape/device (zero temporary, zero copy), and keep the
+  generic ``_copy_tensordot_out`` path -- including the aten resize/copy
+  contract -- for every other layout.
 
 Measured on P800 OAM (XPU 3), benchmark shapes 64..1024, FP32/FP16/BF16:
-dtype-equal mean speedup vs ``torch.tensordot`` 1.0 -> 1.07 (aligned tiles),
-and tensordot_out 0.41 -> the same as tensordot.
+dtype-equal mean speedup vs ``torch.tensordot.out`` 0.4055 -> 1.2635
+(fp16 0.3527 -> 1.3851, fp32 0.4110 -> 1.3716, bf16 0.4528 -> 1.0338).
 """
 
 import logging
@@ -54,7 +57,6 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops.tensordot import (
     _copy_tensordot_out,
-    _invert_permutation,
     _resolve_contraction,
     get_higher_dtype,
     tensordot_mm_kernel,
@@ -269,79 +271,6 @@ def _tensordot_impl(self, other, dims_self, dims_other, out=None):
 
     res = _matmul_2d(a2d, b2d)
     return res.reshape(result_shape)
-
-
-class TensordotFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, self, other, dims_self, dims_other):
-        logger.debug("GEMS_KUNLUNXIN TENSORDOT_FORWARD")
-
-        dims_self_n, dims_other_n, _, _ = _resolve_contraction(
-            self, other, dims_self, dims_other
-        )
-        ctx.dims_self = dims_self_n
-        ctx.dims_other = dims_other_n
-        ctx.save_for_backward(self, other)
-
-        return _tensordot_impl(self, other, dims_self, dims_other)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        logger.debug("GEMS_KUNLUNXIN TENSORDOT_BACKWARD")
-
-        self, other = ctx.saved_tensors
-        dims_self = ctx.dims_self
-        dims_other = ctx.dims_other
-
-        self_orig_sizes = {d: self.shape[d] for d in dims_self}
-        other_orig_sizes = {d: other.shape[d] for d in dims_other}
-
-        _, _, self_e, other_e = _resolve_contraction(self, other, dims_self, dims_other)
-
-        grad_self = None
-        grad_other = None
-
-        free_self = [d for d in range(self_e.ndim) if d not in dims_self]
-        free_other = [d for d in range(other_e.ndim) if d not in dims_other]
-
-        free_self_sizes = [self_e.shape[d] for d in free_self]
-        free_other_sizes = [other_e.shape[d] for d in free_other]
-        M = math.prod(free_self_sizes) if free_self_sizes else 1
-        N = math.prod(free_other_sizes) if free_other_sizes else 1
-        K = math.prod([self_e.shape[d] for d in dims_self]) if dims_self else 1
-
-        grad_2d = grad_output.reshape(M, N)
-
-        if ctx.needs_input_grad[0]:
-            b2d = other_e.permute(dims_other + free_other).contiguous().reshape(K, N)
-            grad_a2d = _matmul_2d(grad_2d, b2d.transpose(0, 1))
-            grad_self = grad_a2d.reshape(self_e.permute(free_self + dims_self).shape)
-            grad_self = grad_self.permute(
-                _invert_permutation(free_self + dims_self)
-            ).contiguous()
-            for d in dims_self:
-                if self_orig_sizes[d] == 1 and self_e.shape[d] != 1:
-                    grad_self = grad_self.sum(d, keepdim=True)
-
-        if ctx.needs_input_grad[1]:
-            a2d = self_e.permute(free_self + dims_self).contiguous().reshape(M, K)
-            grad_b2d = _matmul_2d(a2d.transpose(0, 1), grad_2d)
-            grad_other = grad_b2d.reshape(
-                other_e.permute(dims_other + free_other).shape
-            )
-            grad_other = grad_other.permute(
-                _invert_permutation(dims_other + free_other)
-            ).contiguous()
-            for d in dims_other:
-                if other_orig_sizes[d] == 1 and other_e.shape[d] != 1:
-                    grad_other = grad_other.sum(d, keepdim=True)
-
-        return grad_self, grad_other, None, None
-
-
-def tensordot(self, other, dims_self, dims_other):
-    logger.debug("GEMS_KUNLUNXIN TENSORDOT")
-    return TensordotFunction.apply(self, other, dims_self, dims_other)
 
 
 def tensordot_out(self, other, dims_self, dims_other, *, out):
