@@ -29,6 +29,7 @@ from flag_gems.utils.tensor_wrapper import StridedBuffer
 from .argsort import _MAX_BATCH_PROGRAMS, _argsort_impl
 
 logger = logging.getLogger(__name__)
+_LONG_SORT_TILE = 2048
 
 
 @triton.jit
@@ -393,13 +394,20 @@ def _sort_impl(inp, dim, descending):
         validate_sort_extent(n, inp.numel() // n)
     if (
         inp.numel() > 0
-        and 2048 < n <= 262144
+        and n > 2048
+        and (
+            n <= 262144
+            or (
+                inp.dtype == torch.float32
+                and triton.cdiv(n, _LONG_SORT_TILE) <= _MAX_BATCH_PROGRAMS
+            )
+        )
         and dim == rank - 1
         and inp.is_contiguous()
         and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         with torch_device_fn.device(inp.device):
-            if n > 4096:
+            if 4096 < n <= 262144:
                 tle_sort = _tle_long_sort()
                 if tle_sort is not None:
                     return tle_sort(inp, descending)
@@ -485,7 +493,7 @@ def _sort_impl(inp, dim, descending):
 def _sort_long_rows(x, descending):
     n = x.shape[-1]
     rows = x.numel() // n
-    block = 2048
+    block = _LONG_SORT_TILE
     tiles = triton.cdiv(n, block)
     batch = min(
         rows, max(1, _MAX_BATCH_PROGRAMS // triton.cdiv(triton.next_power_of_2(n), 256))

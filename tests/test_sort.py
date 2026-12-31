@@ -556,3 +556,21 @@ def test_sort_stable_odd_hiddensize(dtype):
     res_value, res_index = flag_gems.sort(y, dim=-1)
     utils.gems_assert_close(res_value, ref_value, dtype)
     utils.gems_assert_equal(res_index, ref_index)
+
+
+@pytest.mark.sort_stable
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend tiled merge")
+@pytest.mark.parametrize("descending", [False, True])
+def test_ascend_long_fp32_stable_sort(descending):
+    # Use a partial final tile and ties across merge boundaries.
+    source = torch.arange(2 * 262145, device="cpu").reshape(2, 262145)
+    source = (source % 257 - 128).to(torch.float32)
+    source[:, ::4096] = float("nan")
+    source[:, 1::4096] = -0.0
+    source[:, 2::4096] = float("inf")
+    expected, indices = torch.sort(source, stable=True, descending=descending)
+    actual, actual_indices = flag_gems.sort_stable(
+        source.to(flag_gems.device), stable=True, descending=descending
+    )
+    utils.gems_assert_equal(actual.cpu(), expected, equal_nan=True)
+    utils.gems_assert_equal(actual_indices.cpu(), indices)
