@@ -24,6 +24,7 @@ from ._convolution_double_backward import _convolution_double_backward
 from ._cummin_helper import _cummin_helper
 from ._cummin_helper import _cummin_helper as cummin_helper
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
+from ._euclidean_dist import _euclidean_dist
 from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
@@ -724,6 +725,7 @@ __all__ = [
     "_embedding_bag_backward",
     "_embedding_bag_forward_only",
     "_embedding_bag_per_sample_weights_backward",
+    "_euclidean_dist",
     "_flash_attention_forward",
     "_foreach_clamp_max__ScalarList",
     "_foreach_copy_",
