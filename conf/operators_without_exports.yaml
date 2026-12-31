@@ -223,7 +223,6 @@
 - special_xlog1py_backward
 - special_zeta_backward
 - stack_backward
-- std_backward
 - std_mean_backward
 - sum_backward
 - take_backward
