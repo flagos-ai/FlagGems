@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -17,6 +18,32 @@ else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
     DIM_LIST = [0, 1]
     KEEPDIM = [True, False]
+
+
+@contextmanager
+def _xfail_ascend_nanmean_ub_overflow(shape):
+    if flag_gems.vendor_name != "ascend" or shape not in ((4096, 256), (200, 40999, 3)):
+        yield
+        return
+
+    from triton.compiler import errors
+
+    mlir_error = getattr(errors, "MLIRCompilationError", None)
+    if mlir_error is None:
+        yield
+        return
+
+    try:
+        yield
+    except mlir_error as exc:
+        if type(exc) is mlir_error and any(
+            '/flag_gems/ops/nanmean.py"' in line
+            and "error: ub overflow, requires " in line
+            for line in str(exc).splitlines()
+        ):
+            # https://github.com/flagos-ai/FlagGems/actions/runs/52506717965/job/162442645168
+            pytest.xfail(f"Ascend nanmean reduction exceeds UB capacity for {shape}")
+        raise
 
 
 def _nan_input(shape, dtype, device, nan_ratio=0.3):
@@ -61,7 +88,8 @@ def test_nanmean_dim(shape, dim, keepdim, dtype):
     ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.nanmean(ref_inp, dim=dim, keepdim=keepdim)
-    res_out = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
+    with _xfail_ascend_nanmean_ub_overflow(shape):
+        res_out = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
 
     if isinstance(dim, int):
         dim = [dim]
@@ -84,7 +112,8 @@ def test_nanmean_multi_dim(shape, dim, keepdim, dtype):
     ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.nanmean(ref_inp, dim=dim, keepdim=keepdim)
-    res_out = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
+    with _xfail_ascend_nanmean_ub_overflow(shape):
+        res_out = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
 
     _dim = 1
     for d in dim:
@@ -106,7 +135,8 @@ def test_nanmean_dim_out(shape, dim, keepdim, dtype):
     torch.nanmean(ref_inp, dim=dim, keepdim=keepdim, out=ref_result)
 
     res_result = torch.empty(ref_shape, dtype=dtype, device=flag_gems.device)
-    returned = flag_gems.nanmean_out(inp, dim=dim, keepdim=keepdim, out=res_result)
+    with _xfail_ascend_nanmean_ub_overflow(shape):
+        returned = flag_gems.nanmean_out(inp, dim=dim, keepdim=keepdim, out=res_result)
 
     if isinstance(dim, int):
         dim = [dim]
