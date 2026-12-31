@@ -25,9 +25,7 @@ from flag_gems.ops.__xor__ import (  # noqa: F401
     xor_scalar_tensor,
 )
 from flag_gems.ops._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
-from flag_gems.ops._adaptive_avg_pool3d import (
-    _adaptive_avg_pool3d,
-)
+from flag_gems.ops._adaptive_avg_pool3d import _adaptive_avg_pool3d
 from flag_gems.ops._adaptive_avg_pool3d import (
     _adaptive_avg_pool3d_out as adaptive_avg_pool3d_out,
 )
@@ -1459,9 +1457,7 @@ from flag_gems.ops.nested_from_padded_and_nested_example import (
     _nested_from_padded_and_nested_example,
     nested_from_padded_and_nested_example,
 )
-from flag_gems.ops.nested_from_padded_tensor import (
-    _nested_from_padded_tensor,
-)
+from flag_gems.ops.nested_from_padded_tensor import _nested_from_padded_tensor
 from flag_gems.ops.nested_from_padded_tensor import (
     _nested_from_padded_tensor_backward as nested_from_padded_tensor_backward,
 )
