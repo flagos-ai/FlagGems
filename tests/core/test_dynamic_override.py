@@ -216,16 +216,14 @@ class TestDynamicOpOverride:
         """Test loading implementation from a file"""
         # Create a temporary file with custom implementation
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write(
-                """
+            f.write("""
 import torch
 
 def my_custom_abs(input):
     result = torch.abs(input)
     result._file_marker = "loaded_from_file"
     return result
-"""
-            )
+""")
             temp_file = f.name
 
         try:
@@ -253,27 +251,23 @@ def my_custom_abs(input):
 
             # Create abs implementation
             abs_file = tmpdir / "custom_abs.py"
-            abs_file.write_text(
-                """
+            abs_file.write_text("""
 import torch
 def my_abs(input):
     result = torch.abs(input)
     result._marker = "abs_from_file"
     return result
-"""
-            )
+""")
 
             # Create neg implementation
             neg_file = tmpdir / "custom_neg.py"
-            neg_file.write_text(
-                """
+            neg_file.write_text("""
 import torch
 def my_neg(input):
     result = torch.neg(input)
     result._marker = "neg_from_file"
     return result
-"""
-            )
+""")
 
             registry = DynamicOpOverride()
 
@@ -314,12 +308,10 @@ def my_neg(input):
     def test_override_missing_function(self):
         """Test handling of missing function in file"""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write(
-                """
+            f.write("""
 def some_other_function():
     pass
-"""
-            )
+""")
             temp_file = f.name
 
         try:
@@ -394,7 +386,7 @@ def some_other_function():
         # Test with underscore-prefixed operator
         registry.override("_list_to_tensor", custom_list_to_tensor)
 
-        result = flag_gems.list_to_tensor([1, 2, 3], device=flag_gems.device)
+        result = flag_gems._list_to_tensor([1, 2, 3], device=flag_gems.device)
         assert hasattr(result, "_custom_marker")
         assert result._custom_marker == "custom_list_to_tensor"
 
@@ -452,8 +444,7 @@ class TestCLIOverride:
         from flag_gems.cli_override import load_override_config
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            f.write(
-                """
+            f.write("""
 overrides:
   softmax:
     file: ./custom_softmax.py
@@ -465,8 +456,7 @@ overrides:
   layer_norm: ./custom_layer_norm.py
 
   gelu: ./custom_gelu.py:my_gelu
-"""
-            )
+""")
             temp_file = f.name
 
         try:
@@ -491,8 +481,7 @@ overrides:
         from flag_gems.cli_override import load_override_config
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            f.write(
-                """
+            f.write("""
 {
   "overrides": {
     "softmax": {
@@ -502,8 +491,7 @@ overrides:
     "rms_norm": "./custom_rms_norm.py"
   }
 }
-"""
-            )
+""")
             temp_file = f.name
 
         try:
@@ -535,27 +523,23 @@ class TestIntegrationScenarios:
 
             # Create implementation A
             impl_a = tmpdir / "impl_a.py"
-            impl_a.write_text(
-                """
+            impl_a.write_text("""
 import torch
 def softmax_impl(input, dim=-1, dtype=None):
     result = torch.softmax(input, dim=dim, dtype=dtype)
     result._variant = "A"
     return result
-"""
-            )
+""")
 
             # Create implementation B
             impl_b = tmpdir / "impl_b.py"
-            impl_b.write_text(
-                """
+            impl_b.write_text("""
 import torch
 def softmax_impl(input, dim=-1, dtype=None):
     result = torch.softmax(input, dim=dim, dtype=dtype)
     result._variant = "B"
     return result
-"""
-            )
+""")
 
             x = torch.randn(10, 10, device=flag_gems.device)
 
@@ -625,14 +609,11 @@ class TestPytestIntegration:
 
     def test_override_option_registered(self, pytester):
         """--override/--override-config/--list-overrides show up in --help."""
-        pytester.makeini(
-            f"""
+        pytester.makeini(f"""
             [pytest]
             pythonpath = {self._repo_src_path()}
-            """
-        )
-        pytester.makeconftest(
-            """
+            """)
+        pytester.makeconftest("""
             from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 
             def pytest_addoption(parser):
@@ -644,8 +625,7 @@ class TestPytestIntegration:
             def pytest_unconfigure(config):
                 if hasattr(config, "_override_registry"):
                     config._override_registry.restore_all()
-            """
-        )
+            """)
 
         result = pytester.runpytest("--help")
         result.stdout.fnmatch_lines(["*--override=SPEC*"])
@@ -654,14 +634,11 @@ class TestPytestIntegration:
 
     def test_override_applied_through_cli(self, pytester):
         """A test file calling flag_gems.abs() sees the overridden impl."""
-        pytester.makeini(
-            f"""
+        pytester.makeini(f"""
             [pytest]
             pythonpath = {self._repo_src_path()}
-            """
-        )
-        pytester.makeconftest(
-            """
+            """)
+        pytester.makeconftest("""
             from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 
             def pytest_addoption(parser):
@@ -673,22 +650,18 @@ class TestPytestIntegration:
             def pytest_unconfigure(config):
                 if hasattr(config, "_override_registry"):
                     config._override_registry.restore_all()
-            """
-        )
+            """)
 
-        custom_impl = pytester.makepyfile(
-            custom_abs="""
+        custom_impl = pytester.makepyfile(custom_abs="""
             import torch
 
             def my_abs(input):
                 result = torch.abs(input)
                 result._custom_marker = "from_cli_override"
                 return result
-            """
-        )
+            """)
 
-        pytester.makepyfile(
-            test_uses_override="""
+        pytester.makepyfile(test_uses_override="""
             import torch
             import flag_gems
 
@@ -696,8 +669,7 @@ class TestPytestIntegration:
                 x = torch.tensor([-1.0, -2.0], device=flag_gems.device)
                 result = flag_gems.abs(x)
                 assert getattr(result, "_custom_marker", None) == "from_cli_override"
-            """
-        )
+            """)
 
         result = pytester.runpytest(
             "-p",
@@ -709,14 +681,11 @@ class TestPytestIntegration:
 
     def test_override_config_file_applied_through_cli(self, pytester):
         """--override-config loads a YAML file and applies the overrides."""
-        pytester.makeini(
-            f"""
+        pytester.makeini(f"""
             [pytest]
             pythonpath = {self._repo_src_path()}
-            """
-        )
-        pytester.makeconftest(
-            """
+            """)
+        pytester.makeconftest("""
             from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 
             def pytest_addoption(parser):
@@ -728,19 +697,16 @@ class TestPytestIntegration:
             def pytest_unconfigure(config):
                 if hasattr(config, "_override_registry"):
                     config._override_registry.restore_all()
-            """
-        )
+            """)
 
-        custom_impl = pytester.makepyfile(
-            custom_neg="""
+        custom_impl = pytester.makepyfile(custom_neg="""
             import torch
 
             def my_neg(input):
                 result = torch.neg(input)
                 result._custom_marker = "from_config_file"
                 return result
-            """
-        )
+            """)
 
         config_file = pytester.makefile(
             ".yaml",
@@ -752,8 +718,7 @@ class TestPytestIntegration:
             """,
         )
 
-        pytester.makepyfile(
-            test_uses_config_override="""
+        pytester.makepyfile(test_uses_config_override="""
             import torch
             import flag_gems
 
@@ -761,8 +726,7 @@ class TestPytestIntegration:
                 x = torch.tensor([1.0, -2.0], device=flag_gems.device)
                 result = flag_gems.neg(x)
                 assert getattr(result, "_custom_marker", None) == "from_config_file"
-            """
-        )
+            """)
 
         result = pytester.runpytest(
             "-p",
@@ -774,14 +738,11 @@ class TestPytestIntegration:
 
     def test_no_override_leaves_default_implementation(self, pytester):
         """Without --override, flag_gems ops run unmodified."""
-        pytester.makeini(
-            f"""
+        pytester.makeini(f"""
             [pytest]
             pythonpath = {self._repo_src_path()}
-            """
-        )
-        pytester.makeconftest(
-            """
+            """)
+        pytester.makeconftest("""
             from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 
             def pytest_addoption(parser):
@@ -793,11 +754,9 @@ class TestPytestIntegration:
             def pytest_unconfigure(config):
                 if hasattr(config, "_override_registry"):
                     config._override_registry.restore_all()
-            """
-        )
+            """)
 
-        pytester.makepyfile(
-            test_no_override="""
+        pytester.makepyfile(test_no_override="""
             import torch
             import flag_gems
 
@@ -805,8 +764,7 @@ class TestPytestIntegration:
                 x = torch.tensor([-1.0, -2.0], device=flag_gems.device)
                 result = flag_gems.abs(x)
                 assert not hasattr(result, "_custom_marker")
-            """
-        )
+            """)
 
         result = pytester.runpytest("-p", "no:cacheprovider", "test_no_override.py")
         result.assert_outcomes(passed=1)
@@ -817,8 +775,7 @@ class TestPytestIntegration:
     ):
         monkeypatch.delattr(flag_gems, "sparse_csr_tensor", raising=False)
         pytester.makeini(f"[pytest]\npythonpath = {self._repo_src_path()}\n")
-        pytester.makeconftest(
-            """
+        pytester.makeconftest("""
             import flag_gems
             from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 
@@ -831,19 +788,16 @@ class TestPytestIntegration:
             def pytest_unconfigure(config):
                 config._override_registry.restore_all()
                 assert not hasattr(flag_gems, "sparse_csr_tensor")
-            """
-        )
+            """)
         candidate = pytester.makepyfile(candidate="def run(value): return value + 3")
-        pytester.makepyfile(
-            test_candidate="""
+        pytester.makepyfile(test_candidate="""
             import flag_gems
 
             assert callable(flag_gems.sparse_csr_tensor)
 
             def test_direct_call():
                 assert flag_gems.sparse_csr_tensor(4) == 7
-            """
-        )
+            """)
         if configuration == "cli":
             option = f"--override=sparse_csr_tensor:{candidate}:run"
         else:
@@ -1081,8 +1035,7 @@ class TestRegistrarLiveOverrideResolution:
         candidate.write_text(
             'def run(x): raise AssertionError("CANDIDATE WAS CALLED")\n'
         )
-        (tmp_path / "conftest.py").write_text(
-            f"""
+        (tmp_path / "conftest.py").write_text(f"""
 import sys, types
 pkg = types.ModuleType("flag_gems")
 pkg.__path__ = [{str(ROOT / 'src/flag_gems')!r}]
@@ -1097,8 +1050,7 @@ def pytest_configure(config):
 
 def pytest_unconfigure(config):
     config._override_registry.restore_all()
-"""
-        )
+""")
         (tmp_path / "test_other.py").write_text(
             "import flag_gems\ndef test_other(): assert flag_gems.neg(1) == -1\n"
         )
