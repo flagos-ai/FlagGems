@@ -48,6 +48,13 @@ def _padded_shape(shape, padding):
     )
 
 
+def _reference_input(tensor):
+    # Sunrise's native PyTorch has no aten::reflection_pad3d_backward on ptpu.
+    if flag_gems.vendor_name == "sunrise":
+        tensor = tensor.cpu()
+    return utils.to_reference(tensor)
+
+
 @pytest.mark.reflection_pad3d_backward
 @pytest.mark.parametrize("shape", REFLECTION_PAD3D_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -63,8 +70,8 @@ def test_reflection_pad3d_backward(shape, dtype, padding):
     grad_output = torch.ones(padded_shape, dtype=dtype, device=flag_gems.device)
 
     # Reference backward
-    ref_x = utils.to_reference(x)
-    ref_grad = utils.to_reference(grad_output)
+    ref_x = _reference_input(x)
+    ref_grad = _reference_input(grad_output)
     ref_out = torch.ops.aten.reflection_pad3d_backward(ref_grad, ref_x, padding)
 
     # Gems backward on GPU
@@ -95,7 +102,7 @@ def test_reflection_pad3d_backward_axes_differ(shape, dtype, padding):
     grad_output = _gradient(_padded_shape(shape, padding), dtype)
 
     ref_out = torch.ops.aten.reflection_pad3d_backward(
-        utils.to_reference(grad_output), utils.to_reference(x), padding
+        _reference_input(grad_output), _reference_input(x), padding
     )
     res_out = flag_gems.reflection_pad3d_backward(grad_output, x, padding)
 
