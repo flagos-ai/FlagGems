@@ -22,13 +22,16 @@ from packaging.version import parse as parse_version
 from torch import Tensor
 
 from flag_gems.ops.topk import argsort
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 INTERPOLATION_METHOD = ("linear", "lower", "higher", "nearest", "midpoint")
-MAX_BITONIC_M = 1024
+# The in-register bitonic sort produces incorrect finite values on 910B3.
+# A single element needs no sort; larger Ascend rows use sort_stable below.
+MAX_BITONIC_M = 1 if runtime_device.vendor_name == "ascend" else 1024
 MAX_REDUCTION_SIZE = 1 << 24
 _DOUBLE_RANKS = parse_version(torch.__version__) >= parse_version("2.14")
 
