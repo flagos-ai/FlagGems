@@ -8,6 +8,7 @@ from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmv_ import addmv_
 from .alpha_dropout import alpha_dropout
 from .amax import amax
+from .any import any
 from .arange import arange, arange_start
 from .arccosh_ import arccosh_
 from .argmax import argmax
@@ -227,6 +228,7 @@ except ImportError:
     # Skip the MetaX-only module when its backend is absent; the other modules
     # import normally and MetaX behaviour is unchanged.
     pass
+from .linspace import linspace
 from .mode import mode
 from .mul import mul, mul_
 from .mv import mv
@@ -235,9 +237,11 @@ from .mvlgamma_ import mvlgamma_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nanquantile import nanquantile
 from .nansum import nansum, nansum_out
+from .native_layer_norm import native_layer_norm
 from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
+from .normal import normal_, normal_float_float_
 from .nuclear_norm import nuclear_norm
 from .one_hot import one_hot
 from .ones import ones
@@ -247,6 +251,7 @@ from .outer import outer
 from .pad_sequence import pad_sequence
 from .polar import polar
 from .prod import prod, prod_dim
+from .randperm import randperm
 from .renorm import renorm, renorm_
 from .repeat import repeat
 from .repeat_interleave import repeat_interleave_self_tensor
@@ -294,15 +299,17 @@ from .special_shifted_chebyshev_polynomial_w import (
 )
 from .standard_gamma_grad import standard_gamma_grad
 from .tanh import tanh
+from .tile import tile
 from .to_copy import to_copy
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .triplet_margin_loss import triplet_margin_loss
-from .unique import _unique2
+from .unique import _unique2, unique2
 from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
+from .var_mean import var_mean
 from .weight_int8pack_mm import weight_int8pack_mm
 from .weight_norm_interface_backward import weight_norm_interface_backward
 from .zero import zero, zero_, zero_out
@@ -332,6 +339,7 @@ __all__ = [
     "addmv_",
     "alpha_dropout",
     "amax",
+    "any",
     "arange",
     "arange_start",
     "arccosh_",
@@ -520,6 +528,7 @@ __all__ = [
     "linalg_solve_triangular_out",
     "linalg_svdvals",
     "linear",
+    "linspace",
     "log_normal_",
     "log_sigmoid_forward",
     "log_softmax",
@@ -559,9 +568,12 @@ __all__ = [
     "nanquantile",
     "nansum",
     "nansum_out",
+    "native_layer_norm",
     "new_ones",
     "nonzero",
     "nonzero_numpy",
+    "normal_",
+    "normal_float_float_",
     "nuclear_norm",
     "one_hot",
     "ones",
@@ -572,6 +584,7 @@ __all__ = [
     "polar",
     "prod",
     "prod_dim",
+    "randperm",
     "renorm",
     "renorm_",
     "repeat",
@@ -614,13 +627,16 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_w",
     "standard_gamma_grad",
     "tanh",
+    "tile",
     "to_copy",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
     "triplet_margin_loss",
+    "unique2",
     "upsample_linear1d",
     "upsample_nearest2d",
+    "var_mean",
     "weight_int8pack_mm",
     "weight_norm_interface_backward",
     "zero",
