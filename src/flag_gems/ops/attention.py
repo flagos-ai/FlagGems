@@ -105,14 +105,15 @@ def _attn_fwd_inner(
                 other=0.0,
             )
 
-            if attn_mask.dtype == tl.int1:
-                attn_mask = tl.where(attn_mask, 0.0, -float("inf"))
-
         if STAGE == 2:
             mask = offs_m[:, None] >= (start_n + offs_n[None, :])
 
             if HAS_ATTN_MASK:
-                qk = qk * qk_scale + attn_mask
+                qk *= qk_scale
+                if attn_mask.dtype == tl.int1:
+                    qk = tl.where(attn_mask, qk, -float("inf"))
+                else:
+                    qk += attn_mask
                 qk *= LOG2E
                 qk = qk + tl.where(mask, 0, -1.0e6)
             else:
@@ -122,7 +123,10 @@ def _attn_fwd_inner(
         else:
             qk *= qk_scale * LOG2E
             if HAS_ATTN_MASK:
-                qk = qk + attn_mask * LOG2E
+                if attn_mask.dtype == tl.int1:
+                    qk = tl.where(attn_mask, qk, -float("inf"))
+                else:
+                    qk += attn_mask * LOG2E
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
 
         # Keep the running maximum at -inf until a visible key arrives.
