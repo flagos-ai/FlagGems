@@ -895,7 +895,21 @@ def _index_impl(inp, indices):
     return out
 
 
+class IndexFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, indices):
+        ctx.indices = list(indices)
+        ctx.input_size = tuple(inp.shape)
+        with torch_device_fn.device(inp.device):
+            return _index_impl(inp, list(indices))
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.index import index_backward
+
+        return index_backward(grad_output, ctx.indices, ctx.input_size), None
+
+
 def index(inp, indices):
     logger.debug("GEMS_ASCEND INDEX")
-    with torch_device_fn.device(inp.device):
-        return _index_impl(inp, indices)
+    return IndexFunction.apply(inp, list(indices))

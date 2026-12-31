@@ -313,11 +313,10 @@ def test_index_1d_special_case(dtype):
 def test_index_1d_multi_dim_index(dtype):
     """`x[idx]` on a 1-D `x` must keep the shape of `idx` (issue #9126).
 
-    The Ascend backend lowers the 1-D input case to `torch.gather`, which
-    rejects an index whose ndim differs from the input's, so a 2-D index used
-    to raise "Index tensor must have the same number of dimensions as input
-    tensor". The float path below exercises the specialised adjacent kernel,
-    the int64 path the gather lowering.
+    A 2-D index used to raise "Index tensor must have the same number of
+    dimensions as input tensor" on Ascend. The float path below exercises the
+    specialised adjacent-index kernel, the int64 path the general gather
+    kernel.
     """
     if dtype == torch.int64:
         inp = torch.randint(0, 512, (512,), dtype=dtype, device=flag_gems.device)
@@ -364,16 +363,6 @@ def test_index_error_too_many_indices(dtype):
 
     with pytest.raises(IndexError, match="too many indices"):
         flag_gems.index(inp, indices)
-
-
-def _free_device_bytes():
-    """Free memory of the active device, whatever the vendor namespace is."""
-    if flag_gems.device == "cuda":
-        return torch.cuda.mem_get_info(flag_gems.device)
-    mem_get_info = getattr(getattr(torch, flag_gems.device), "mem_get_info", None)
-    if mem_get_info is None:
-        pytest.skip(f"no mem_get_info() for device {flag_gems.device}")
-    return mem_get_info()
 
 
 @pytest.mark.index
