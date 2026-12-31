@@ -36,6 +36,7 @@ from flag_gems.ops._addmm_activation import _addmm_activation, _addmm_activation
 from flag_gems.ops._aminmax import _aminmax, _aminmax_out
 from flag_gems.ops._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
+    amp_foreach_non_finite_check_and_unscale_,
 )
 from flag_gems.ops._amp_update_scale_ import _amp_update_scale_  # noqa: F401
 from flag_gems.ops._batch_norm_impl_index import batch_norm_impl_index  # noqa: F401
@@ -2560,6 +2561,7 @@ __all__ = [
     "aminmax",
     "aminmax_backward",
     "aminmax_out",
+    "amp_foreach_non_finite_check_and_unscale_",
     "and_scalar",
     "and_tensor",
     "angle",

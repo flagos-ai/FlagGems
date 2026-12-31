@@ -139,3 +139,8 @@ def _amp_foreach_non_finite_check_and_unscale_(
             if not torch.all(torch.isfinite(tensor)):
                 found_inf.fill_(1.0)
                 return
+
+
+# The conf/operators.yaml id omits the leading underscore used by the ATen
+# symbol; expose the declared id as a public alias.
+amp_foreach_non_finite_check_and_unscale_ = _amp_foreach_non_finite_check_and_unscale_
