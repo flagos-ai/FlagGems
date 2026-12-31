@@ -752,10 +752,12 @@ def test_bmm_empty_expanded_output(shape):
 def hopper_tf32(request):
     if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
-    from flag_gems.runtime.backend._nvidia.hopper._layout import _supported
+    from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
-    if not _supported(torch.device("cuda", torch.cuda.current_device())):
-        pytest.skip("requires supported Hopper stack")
+    if torch.cuda.get_device_capability() != (9, 0) or not _triton_version_at_least(
+        3, 2
+    ):
+        pytest.skip("requires SM90 and Triton >= 3.2")
     matmul = torch.backends.cuda.matmul
     previous = matmul.allow_tf32
     request.addfinalizer(lambda: setattr(matmul, "allow_tf32", previous))

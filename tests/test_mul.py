@@ -1293,10 +1293,12 @@ def test_mul_wide_nd_stride_after_narrow_layout():
 def hopper_device():
     if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
-    from flag_gems.runtime.backend._nvidia.hopper._layout import _supported
+    from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
-    if not _supported(torch.device("cuda", torch.cuda.current_device())):
-        pytest.skip("requires supported Hopper stack")
+    if torch.cuda.get_device_capability() != (9, 0) or not _triton_version_at_least(
+        3, 2
+    ):
+        pytest.skip("requires SM90 and Triton >= 3.2")
     return flag_gems.device
 
 
@@ -1334,6 +1336,7 @@ def test_train_heads(hopper_device):
         w = torch.randn((1025, 1, 64), device=a.device)
         w = torch.nn.Parameter(w)
         assert try_train_head_mul(a[:1023], w[:1023]) is None
+        assert try_train_head_mul(a, w) is not None
         for left, right in [(True, True), (False, True), (True, False)]:
             a.requires_grad_(left)
             w.requires_grad_(right)

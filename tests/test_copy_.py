@@ -24,10 +24,12 @@ import flag_gems
 def test_hopper_plane_copy(caplog):
     if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
-    from flag_gems.runtime.backend._nvidia.hopper._layout import _supported
+    from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
-    if not _supported(torch.device("cuda", torch.cuda.current_device())):
-        pytest.skip("requires supported Hopper stack")
+    if torch.cuda.get_device_capability() != (9, 0) or not _triton_version_at_least(
+        3, 2
+    ):
+        pytest.skip("requires SM90 and Triton >= 3.2")
     from flag_gems.runtime.backend._nvidia.hopper.ops.copy_ import try_plane_copy_ as fn
 
     d = flag_gems.device
@@ -59,6 +61,11 @@ def test_hopper_plane_copy(caplog):
     src = torch.randn((1, 1, 2049, 2049), device=d).expand(1, 10, -1, -1)
     dst = torch.empty(src.shape, device=d, dtype=torch.bool)
     ver = dst._version
-    assert flag_gems.copy_(dst, src) is dst and dst._version == ver + 1
+    caplog.clear()
+    with caplog.at_level("DEBUG"):
+        assert flag_gems.copy_(dst, src) is dst
+    assert "GEMS_NVIDIA_HOPPER COPY_" in caplog.messages
+    assert "GEMS COPY_" not in caplog.messages
+    assert dst._version == ver + 1
     assert torch.equal(dst.cpu(), src.cpu().bool())
     assert fn(dst[:, :9], src[:, :9]) is None
