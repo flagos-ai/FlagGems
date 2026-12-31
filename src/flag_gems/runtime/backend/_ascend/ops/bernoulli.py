@@ -192,10 +192,11 @@ def _sample(x, p, generator):
 
 @libentry()
 @triton.jit
-def _bernoulli_zero_kernel(out, n, BLOCK: tl.constexpr):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    tl.store(out + offs, tl.full((BLOCK,), 0, out.dtype.element_ty), mask=mask)
+def _bernoulli_zero_kernel(out, n, BLOCK: tl.constexpr, NUM_PROGRAMS: tl.constexpr):
+    pid = tl.program_id(0)
+    for start in range(pid * BLOCK, n, NUM_PROGRAMS * BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        tl.store(out + offs, tl.full((BLOCK,), 0, out.dtype.element_ty), mask=offs < n)
 
 
 class _Bernoulli(torch.autograd.Function):
@@ -217,9 +218,10 @@ class _Bernoulli(torch.autograd.Function):
         out = torch.empty(shape, dtype=dtype, device=device)
         n = out.numel()
         if n:
-            grid = (triton.cdiv(n, 1024),)
+            block = 2048
+            grid = (min(triton.cdiv(n, block), 1024),)
             with torch_device_fn.device(device):
-                _bernoulli_zero_kernel[grid](out, n, BLOCK=1024)
+                _bernoulli_zero_kernel[grid](out, n, BLOCK=block, NUM_PROGRAMS=grid[0])
         return out, None, None
 
 
