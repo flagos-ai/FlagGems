@@ -854,3 +854,13 @@ def test_bmm_large_batch_stride():
     dx, dw = torch.autograd.grad(y, (a, w), torch.ones_like(y))
     assert torch.all(dx == 3072)
     assert torch.all(dw == batch * 14)
+
+
+@pytest.mark.bmm
+def test_hopper_interleaved_heads(hopper_tf32):
+    q = torch.randn(1024, 8, 64, device=flag_gems.device).transpose(0, 1)
+    k = torch.randn_like(q)
+    p = torch.randn(8, 1024, 1024, device=q.device)
+    for a, b in ((q, k.mT), (p, k), (p.mT, k)):
+        ref = torch.bmm(_attention_reference(a), _attention_reference(b))
+        utils.gems_assert_close(flag_gems.bmm(a, b), ref, a.dtype, reduce_dim=a.size(2))

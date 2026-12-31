@@ -316,6 +316,13 @@ def test_hopper_attention_product(request):
             x = torch.randn(8, 128, 1024, device=self.device, dtype=dtype)
             w = torch.randn(3072, 1024, device=self.device, dtype=dtype)
             yield x.transpose(0, 1), w.T.expand(128, -1, -1)
+            q = torch.randn(1024, 16, 64, device=self.device, dtype=dtype).transpose(
+                0, 1
+            )
+            p = torch.randn(16, 1024, 1024, device=self.device, dtype=dtype)
+            yield q, q.mT
+            yield p, q
+            yield p.mT, q
 
     HopperBmm(
         op_name="bmm", torch_op=torch.bmm, gems_op=flag_gems.bmm, dtypes=[torch.float32]
