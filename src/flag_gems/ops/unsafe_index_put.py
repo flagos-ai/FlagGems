@@ -224,9 +224,13 @@ def generate_index_put_kernel(
             )
         code.newline()
         code.writeline("cur_idx = offset0")
-        for i in range(index_rank - 1, -1, -1):
-            code.writeline(f"indices_idx{i} = cur_idx % indices0_shape{i}")
-            code.writeline(f"cur_idx = cur_idx // indices0_shape{i}")
+        if index_rank == 1:
+            # A single 1-D index tensor is already linear in offset0.
+            code.writeline("indices_idx0 = cur_idx")
+        else:
+            for i in range(index_rank - 1, -1, -1):
+                code.writeline(f"indices_idx{i} = cur_idx % indices0_shape{i}")
+                code.writeline(f"cur_idx = cur_idx // indices0_shape{i}")
         code.newline()
         code.writeline("cur_idx = offset1")
         for i in range(inp_rank - 1, indices_len - 1, -1):
@@ -294,6 +298,17 @@ def generate_index_put_wrapper(
         code.writeline("values_stride = values.stride()")
         code.writeline("M = indices[0].numel()")
         code.writeline(f"N = volume(input_shape[{indices_len}: ])")
+        code.writeline(
+            "block_size0 = 256 if "
+            + ("True" if inp_rank == indices_len else "False")
+            + " else 2"
+        )
+        code.writeline(
+            "max_block1 = 512 if runtime.device.vendor_name == 'mthreads' else 2048"
+        )
+        code.writeline(
+            "block_size1 = max(16, min(max_block1, triton.next_power_of_2(N)))"
+        )
         code.newline()
         code.writeline("grid = lambda meta: (")
         with code.indent():
@@ -321,6 +336,8 @@ def generate_index_put_wrapper(
                 "N,",
                 "accumulate==True,",
                 "M == 1," if inp_rank == indices_len else "False,",
+                "block_size0,",
+                "block_size1,",
             ]
             code.writelines(args)
         code.writeline(")")
@@ -413,7 +430,7 @@ def unsafe_index_put(inp, indices, values, accumulate=False):
     )
 
 
-def unsafe_index_put_impl(inp, indices, values, accumulate=False):
+def _prepare_index_put_args(inp, indices, values, accumulate=False):
     indices = list(indices)
 
     if not indices:
@@ -495,12 +512,26 @@ def unsafe_index_put_impl(inp, indices, values, accumulate=False):
         # direct broadcast
         values = values.broadcast_to(target_shape)
 
-    _unsafe_index_put_func(inp_view, tensors, values, accumulate)
+    return inp_view, tensors, values
 
+
+def unsafe_index_put_impl(inp, indices, values, accumulate=False):
+    inp_view, tensors, values = _prepare_index_put_args(
+        inp, indices, values, accumulate
+    )
+    _unsafe_index_put_func(inp_view, tensors, values, accumulate)
     return inp
 
 
 def _unsafe_index_put_forward_impl(inp, indices, values, accumulate=False):
+    # fp16/bf16 in-place atomic adds round the result on every addition. With
+    # repeated indices (especially combined with cancellation) that drift can
+    # exceed the tolerance from ATen, which accumulates in wider precision.
+    # Accumulate low-precision inputs in an fp32 buffer and cast once at the end.
+    if accumulate and inp.dtype in (torch.float16, torch.bfloat16):
+        work = inp.to(torch.float32)
+        unsafe_index_put_impl(work, indices, values.to(torch.float32), accumulate)
+        return work.to(inp.dtype)
     out = inp.clone()
     return unsafe_index_put_impl(out, indices, values, accumulate)
 

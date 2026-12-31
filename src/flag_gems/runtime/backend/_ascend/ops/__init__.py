@@ -378,6 +378,7 @@ from .hardsigmoid_backward import hardsigmoid_backward
 from .hardsigmoid_out import hardsigmoid_out
 from .hardswish import hardswish
 from .hardswish_ import hardswish_
+from .hardswish_backward import hardswish_backward
 from .hardswish_out import hardswish_out
 from .hardtanh import hardtanh
 from .hardtanh_ import hardtanh_
@@ -1075,6 +1076,7 @@ __all__ = [
     "hardsigmoid_out",
     "hardswish",
     "hardswish_",
+    "hardswish_backward",
     "hardswish_out",
     "hardtanh",
     "hardtanh_",
