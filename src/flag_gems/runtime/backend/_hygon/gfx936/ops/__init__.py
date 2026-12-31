@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from .arange import arange
-from .avg_pool2d import avg_pool2d
+from .avg_pool2d import avg_pool2d, avg_pool2d_backward
 from .flash_attention_backward import flash_attention_backward
 from .linspace import linspace
 from .ones import ones
@@ -23,6 +23,7 @@ from .select_backward import select_backward
 __all__ = [
     "arange",
     "avg_pool2d",
+    "avg_pool2d_backward",
     "flash_attention_backward",
     "linspace",
     "ones",
