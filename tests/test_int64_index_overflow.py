@@ -130,9 +130,7 @@ def test_weight_norm_use_i64_matches_reference(monkeypatch):
     small = torch.empty((2, 3), device="cuda", dtype=torch.float32)
     assert wn_mod._needs_i64(small) is False
     assert wn_mod._needs_i64(small, extra_elems=2**31) is True
-    strided = SimpleNamespace(
-        numel=lambda: 4, shape=(2, 2), stride=lambda: (2**31, 1)
-    )
+    strided = SimpleNamespace(numel=lambda: 4, shape=(2, 2), stride=lambda: (2**31, 1))
     assert wn_mod._needs_i64(strided) is True
 
     cases = [
