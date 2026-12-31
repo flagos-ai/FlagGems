@@ -199,6 +199,7 @@ from ._fused_adagrad_ import _fused_adagrad_  # noqa: F401
 from ._fused_adam import _fused_adam, _fused_adam_
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward  # noqa: F401
 from ._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr  # noqa: F401
+from ._gather_sparse_backward import _gather_sparse_backward  # noqa: F401
 from ._is_all_true import _is_all_true
 from ._is_any_true import _is_any_true
 from ._jagged_to_padded_dense_forward import (  # noqa: F401
@@ -1640,6 +1641,7 @@ __all__ = [
     "_fused_adam_",
     "_fused_sgd_",
     "_fused_sgd__tensor_lr",
+    "_gather_sparse_backward",
     "_histogramdd_from_bin_cts",
     "_histogramdd_from_bin_cts_out",
     "_index_put_impl_",
