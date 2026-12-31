@@ -166,7 +166,9 @@ def test_mm_streamk_low_precision_partial_accumulation(dtype, m, n, k):
     utils.gems_assert_close(first, reference, dtype, reduce_dim=k, atol=_mm_atol_base())
     for _ in range(3):
         actual = flag_gems.mm(a, b)
-        utils.gems_assert_equal(actual, first)
+        # Compare on CPU so quick-cpu (--ref=cpu) mode does not mix a
+        # CPU-converted result with the CUDA reference tensor.
+        utils.gems_assert_equal(actual.cpu(), first.cpu())
     # Also keep the non-contiguous, caller-owned mm_out storage contract.
     backing = torch.full((m, 2 * n), 123, dtype=dtype, device=a.device)
     out = backing[:, ::2]
