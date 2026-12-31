@@ -20,7 +20,33 @@ import triton.language as tl
 
 from flag_gems.utils import libentry
 
+from ..utils.tle_copy import tle_dma_available
+
+try:
+    # `tle.dsa` is the 2D row-DMA surface the cluster xpu3 build exposes; the
+    # row copy below is the only way a roll gets contiguous GM traffic (a flat
+    # Triton load of the rolled offsets lowers to a discrete gather, ~10x off).
+    import triton.experimental.tle.language as tle
+
+    _HAS_TLE_DSA = hasattr(tle, "dsa") and all(
+        hasattr(tle.dsa, attr) for attr in ("UNI_SRAM", "alloc", "copy")
+    )
+except ImportError:  # triton without the XPU tile-language extension
+    tle = None
+    _HAS_TLE_DSA = False
+
 logger = logging.getLogger(__name__)
+
+_DSA_BUF = {
+    1: tl.int8,
+    2: tl.int16,
+    4: tl.float32,
+}
+_DSA_MOVE = {
+    1: torch.int8,
+    2: torch.int16,
+    4: torch.float32,
+}
 
 
 @libentry()
@@ -66,6 +92,120 @@ def _fft_ifftshift_permute(
         tl.store(Y + off, value)
 
 
+@triton.jit(
+    # None of these change the code, only the data it moves or the extent it
+    # clamps to; specializing on them would compile one kernel per alignment
+    # class of the freshly allocated output pointer.
+    do_not_specialize=["X", "Y", "rows", "L", "R"]
+)
+def _fft_ifftshift_roll_dsa(
+    X,
+    Y,
+    rows,
+    L,
+    R,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    DTYPE: tl.constexpr,
+):
+    """Roll each row of length `L` left by `R`, 2D row DMA through uni_sram.
+
+    One launch moves both halves of the rotation (`[R, L) -> [0, L-R)` and
+    `[0, R) -> [L-R, L)`); each half is one 2D DMA in and one out, so the
+    engine sees unit-stride rows instead of a per-element gather. `sizes`
+    carries the tail extents (a masked pointer load would hide them from the
+    DMA rewrite).
+    """
+    row0 = tl.program_id(0) * ROWS
+    col0 = tl.program_id(1) * COLS
+    r = row0 + tl.arange(0, ROWS)
+    c = col0 + tl.arange(0, COLS)
+    row_tail = tl.minimum(rows - row0, ROWS)
+    la = L - R
+    buf = tle.dsa.alloc([ROWS, COLS], DTYPE, tle.dsa.UNI_SRAM)
+    if col0 < la:
+        la_tail = tl.minimum(la - col0, COLS)
+        src_a = X + r[:, None] * L + R + c[None, :]
+        tle.dsa.copy(src_a, buf, sizes=[row_tail, la_tail])
+        dst_a = Y + r[:, None] * L + c[None, :]
+        tle.dsa.copy(buf, dst_a, sizes=[row_tail, la_tail])
+    if col0 < R:
+        lb_tail = tl.minimum(R - col0, COLS)
+        src_b = X + r[:, None] * L + c[None, :]
+        tle.dsa.copy(src_b, buf, sizes=[row_tail, lb_tail])
+        dst_b = Y + r[:, None] * L + la + c[None, :]
+        tle.dsa.copy(buf, dst_b, sizes=[row_tail, lb_tail])
+
+
+_DSA_AVAILABLE = None
+
+
+def _dsa_available():
+    global _DSA_AVAILABLE
+    if _DSA_AVAILABLE is None:
+        _DSA_AVAILABLE = _HAS_TLE_DSA and tle_dma_available()
+    return _DSA_AVAILABLE
+
+
+def _fft_ifftshift_roll(self, out, d, add):
+    """Run the single-shifted-dim contiguous fast path; False if not eligible."""
+    if not _dsa_available() or not self.is_contiguous():
+        return False
+    shape = tuple(self.shape)
+    inner = 1
+    for size in shape[d + 1 :]:
+        inner *= size
+    L_elems = shape[d] * inner
+    R_elems = add * inner
+    n = self.numel()
+    rows = n // L_elems
+    es = self.element_size()
+    if es <= 4:
+        mv = _DSA_MOVE.get(es)
+        if mv is None:
+            return False
+        dtype = _DSA_BUF[es]
+        width = es
+    else:
+        # 8/16-byte elements have no DMA move width: move each as float32
+        # lanes (the last extent grows by es // 4, strides follow).
+        if es % 4:
+            return False
+        mv = torch.float32
+        dtype = tl.float32
+        width = 4
+    L = L_elems * es // width
+    R = R_elems * es // width
+    if R <= 0 or R >= L or rows * L >= 2**31 - 1:
+        return False
+    src = self if self.dtype == mv else self.view(mv)
+    dst = out if out.dtype == mv else out.view(mv)
+    # One 2D DMA row is one descriptor (~90ns each), so cap the row width at
+    # the engine's 4KB row budget and the tile at 32KB, and let the grid cover
+    # the rest; `next_power_of_2` keeps the tile extents static.
+    seg = max(L - R, R)
+    cols = min(triton.next_power_of_2(seg), max(4096 // width, 1))
+    rows_cap = min(64, max(32768 // (cols * width), 1))
+    block_rows = min(triton.next_power_of_2(rows), rows_cap)
+    grid = (
+        triton.cdiv(rows, block_rows),
+        triton.cdiv(seg, cols),
+    )
+    _fft_ifftshift_roll_dsa[grid](
+        src,
+        dst,
+        rows,
+        L,
+        R,
+        block_rows,
+        cols,
+        dtype,
+        is_sdnn=True,
+        num_stages=2,
+    )
+    return True
+
+
 def fft_ifftshift(self, dim=None):
     logger.debug("GEMS_KUNLUNXIN FFT_IFFTSHIFT")
     shape = tuple(self.shape)
@@ -84,6 +224,16 @@ def fft_ifftshift(self, dim=None):
     out = torch.empty(shape, dtype=self.dtype, device=self.device)
     n = self.numel()
     if n == 0:
+        return out
+    active_d = -1
+    active_add = 0
+    n_active = 0
+    for d, a in enumerate(adds):
+        if a:
+            n_active += 1
+            active_d = d
+            active_add = a
+    if n_active == 1 and _fft_ifftshift_roll(self, out, active_d, active_add):
         return out
     strides = tuple(self.stride())
     element_size = self.element_size()

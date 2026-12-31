@@ -972,3 +972,15 @@ max_pool2d_with_indices:
     - [64, 256, 14, 14]
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
+
+# fft_ifftshift generic benchmark has no shape-file entry in core_shapes.yaml,
+# so without this the platform file falls back to consts.DEFAULT_SHAPES
+# (including 1B-element and 1024^3 tensors). Mirror the test matrix.
+fft_ifftshift:
+  shapes:
+    - [2, 3]
+    - [128, 256]
+    - [512, 512]
+    - [1024]
+    - [16, 17, 18]
+  shape_desc: input shape
