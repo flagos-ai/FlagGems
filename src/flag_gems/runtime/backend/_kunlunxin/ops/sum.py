@@ -240,12 +240,16 @@ def _tle_sum_row_kernel(
     a_lmem = tle.gpu.alloc(
         [XBLOCK, YBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
     )
-    c_lmem = tle.gpu.alloc([XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem)
+    # Stage the result in cluster-shared SM, not the LM strip: the LM writeback
+    # drops the row index and narrows to one element per core, which costs ~12us
+    # for a 64-row result (vs ~0.7us from SM, where the local_ptr honours the
+    # index and the store leaves as one coalesced run).
+    c_smem = tle.gpu.alloc([XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.smem)
 
     row_ids = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
     col_ids = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
     a_ptrs = tle.gpu.local_ptr(a_lmem, (row_ids, col_ids))
-    c_ptrs = tle.gpu.local_ptr(c_lmem, (tl.arange(0, XBLOCK),))
+    c_ptrs = tle.gpu.local_ptr(c_smem, (tl.arange(0, XBLOCK),))
 
     acc = tl.zeros([XBLOCK], ACC_DTYPE)
     for coff in tl.range(0, N, YBLOCK):
@@ -257,7 +261,7 @@ def _tle_sum_row_kernel(
         tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
         acc = acc + tl.sum(tl.load(a_ptrs).to(ACC_DTYPE), axis=1)
     tl.store(c_ptrs, (acc * SCALE).to(OUT_DTYPE))
-    tle.gpu.copy(c_lmem, c_desc, [XBLOCK], [row_off])
+    tle.gpu.copy(c_smem, c_desc, [XBLOCK], [row_off])
 
 
 def _tle_row_geom(M, N, itemsize):
@@ -301,6 +305,17 @@ def _tle_row_geom(M, N, itemsize):
         xblock = max(_TLE_CORE_NUM, xblock // 4)
     elif row_bytes <= _TLE_NARROW_ROW_BYTES:
         xblock = _TLE_XBLOCK if M > _TLE_CORE_NUM else 256
+    # The tile must not be wider than M: rows past M would make the launch
+    # unaligned (M % xblock != 0 faults). With XBLOCK snapped to 64 the SM-staged
+    # writeback keeps a 64-row result at ~5us.
+    npo2_m = _npo2(M)
+    if npo2_m >= _TLE_CORE_NUM:
+        xblock = min(xblock, npo2_m)
+    # With the result staged in SM, many narrow programs are no longer dominated
+    # by the writeback: on a wide row with M >= 4096, XBLOCK 128 (YBLOCK 1024 for
+    # f16 / 512 for f32) runs 28.9us / 43.1us against 35.7us / 48.6us at 512.
+    if row_bytes > _TLE_NARROW_ROW_BYTES and M >= 4096:
+        xblock = min(xblock, 128)
     tile_elems = _TLE_LM_BYTES_PER_CORE * _TLE_CORE_NUM // itemsize
     yblock = max(1, min(_npo2(N), tile_elems // xblock))
     while yblock > N and yblock > 1:
@@ -621,12 +636,17 @@ def _flat_stage(inp, acc_dtype, use_tle):
     while cur.numel() > _TLE_FLAT_ONESHOT:
         n = cur.numel()
         # Wide tiles while there is a lot left; once the tensor is within a couple of
-        # tiles, narrow them so the grid still covers the cores.
-        cols = (
-            _TLE_FLAT_COLS
-            if n >= 2 * _TLE_FLAT_COLS
-            else max(2, _npo2(n) // _TLE_CORE_NUM)
-        )
+        # tiles, narrow them so the grid still covers the cores. Around 1M elements
+        # the wide 4096-column split only fills 2 programs and takes 17-20us; a
+        # 256-column split fills 8 and lands at ~10us.
+        if 512 * 1024 <= n <= 2 * 1024 * 1024:
+            cols = max(256, _npo2(n) // 4096)
+        else:
+            cols = (
+                _TLE_FLAT_COLS
+                if n >= 2 * _TLE_FLAT_COLS
+                else max(2, _npo2(n) // _TLE_CORE_NUM)
+            )
         rows = n // cols
         if rows < 2:
             break

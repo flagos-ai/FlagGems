@@ -412,10 +412,15 @@ def _needs_cpu_bf16_ref(dtype):
     in) only when the harness would otherwise run the reference on the KLX
     device. Other vendors and the --ref cpu path are unchanged.
     """
+    # enflame GCU device aten lacks both the Half and BFloat16 forward kernel.
     return (
         flag_gems.vendor_name == "kunlunxin"
         and not utils.TO_CPU
         and dtype == torch.bfloat16
+    ) or (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype in (torch.float16, torch.bfloat16)
     )
 
 
@@ -818,7 +823,11 @@ def test_multilabel_margin_loss_empty_batch(dtype, reduction):
 
     assert res_out.shape == (0,)
 
-    if reduction != 0 and (utils.TO_CPU or flag_gems.vendor_name == "kunlunxin"):
+    if reduction != 0 and (
+        utils.TO_CPU
+        or flag_gems.vendor_name == "kunlunxin"
+        or flag_gems.vendor_name == "enflame"
+    ):
         # The CPU reference and the kunlunxin device aten reference both
         # return a 0-dim (uninitialised) scalar for the empty-batch scalar
         # reductions, not the (0,) shape the device contract requires.

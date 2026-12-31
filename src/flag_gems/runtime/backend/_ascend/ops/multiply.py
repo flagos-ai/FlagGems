@@ -22,6 +22,7 @@ import triton.experimental.tle as tle
 import triton.language as tl
 
 from .mul import mul_broadcast_func
+from .mul import mul
 
 logger = logging.getLogger(__name__)
 

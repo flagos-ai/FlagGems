@@ -456,3 +456,94 @@ def test_out(shape, dtype, ord, keepdim):
         reduce_dim=_reduce_dim(shape, ord) if _is_svd(ord) else 1,
         atol=_get_atol(dtype, ord),
     )
+
+
+# ===========================================================================
+# Rank-2 numerical stability (Issue #13043)
+# ===========================================================================
+
+
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name in ("ascend", "enflame", "kunlunxin"),
+    reason="Vendor-specific rank-2 matrix_norm kernel uses unscaled Gram determinant",
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "scale_1e20_ord2",
+        "nearly_collinear_ord_neg2",
+        "nearly_collinear_wide_ord_neg2",
+        "batched_blockb_16x16x2_ord_neg2",
+        "batched_wide_16x2x16_ord_neg2",
+        "imbalanced_2p28_2m52_ord_neg2",
+        "tiny_scale_1e_neg30_ord_neg2",
+        "single_zero_column",
+    ],
+)
+def test_rank2_numerical_stability(case):
+    from .conftest import TO_CPU
+
+    dtype = torch.float32
+    expect_positive = True
+    if case == "scale_1e20_ord2":
+        A = torch.zeros((128, 2), device=flag_gems.device, dtype=dtype)
+        A[0, 0] = 1e20
+        A[1, 1] = 0.5e20
+        ord_val = 2
+    elif case == "nearly_collinear_ord_neg2":
+        A = torch.zeros((128, 2), device=flag_gems.device, dtype=dtype)
+        A[0, 0] = 1.0
+        A[0, 1] = 1.0
+        A[1, 0] = 1e-4
+        ord_val = -2
+    elif case == "nearly_collinear_wide_ord_neg2":
+        A = torch.zeros((2, 128), device=flag_gems.device, dtype=dtype)
+        A[0, 0] = 1.0
+        A[1, 0] = 1.0
+        A[0, 1] = 1e-4
+        ord_val = -2
+    elif case == "batched_blockb_16x16x2_ord_neg2":
+        A = torch.zeros((16, 16, 2), device=flag_gems.device, dtype=dtype)
+        A[:, 0, 0] = 1.0
+        A[:, 0, 1] = 1.0
+        A[:, 1, 0] = 1e-4
+        ord_val = -2
+    elif case == "batched_wide_16x2x16_ord_neg2":
+        A = torch.zeros((16, 2, 16), device=flag_gems.device, dtype=dtype)
+        A[:, 0, 0] = 1.0
+        A[:, 1, 0] = 1.0
+        A[:, 0, 1] = 1e-4
+        ord_val = -2
+    elif case == "imbalanced_2p28_2m52_ord_neg2":
+        A = torch.zeros((128, 2), device=flag_gems.device, dtype=dtype)
+        A[0, 0] = 2.0**28
+        A[1, 1] = 2.0**-52
+        ord_val = -2
+    elif case == "tiny_scale_1e_neg30_ord_neg2":
+        A = torch.zeros((128, 2), device=flag_gems.device, dtype=dtype)
+        A[0, 0] = 1e-30
+        A[1, 1] = 0.5e-30
+        ord_val = -2
+    elif case == "single_zero_column":
+        A = torch.zeros((128, 2), device=flag_gems.device, dtype=dtype)
+        A[3, 1] = 5.0
+        ord_val = -2
+        expect_positive = False
+    else:
+        raise ValueError(f"Unknown case: {case}")
+
+    # Compute CPU fp64 reference (matching _compute_ref's SVD gold-standard
+    # path without touching device fp64), then narrow back to fp32 on CPU so
+    # atol=0.0 checks true relative accuracy instead of letting 1e-4 accept 0.
+    ref_in = utils.to_reference(A, False).cpu().double()
+    ref = torch.linalg.matrix_norm(ref_in, ord=ord_val).to(dtype=dtype)
+    if not TO_CPU:
+        ref = ref.to(device=A.device)
+
+    res = _call_op(A, ord_val)
+    if expect_positive:
+        assert bool(
+            torch.all(res > 0)
+        ), f"Expected positive singular value for {case}, got {res}"
+    utils.gems_assert_close(res, ref, dtype, atol=0.0)

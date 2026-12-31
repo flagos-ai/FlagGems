@@ -1210,6 +1210,8 @@ def _pad_impl(self, pad, mode="constant", value=None):
 
 def pad(self, pad, mode="constant", value=None):
     logger.debug("GEMS_ASCEND PAD")
+    if mode == "circular" and any(amount < 0 for amount in pad):
+        return _ORIGINAL_PAD(self, pad, mode, value)
     return _pad_impl(self, pad, mode, value)
 
 

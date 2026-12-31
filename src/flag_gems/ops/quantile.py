@@ -142,8 +142,24 @@ def quantile_bitonic_kernel(
     lower_rank = tl.floor(ranks).to(tl.int32)
     upper_rank = tl.ceil(ranks).to(tl.int32)
     # A register gather does not multiply unselected infinities/NaNs by zero.
-    lower = tl.gather(sorted_values, lower_rank, axis=0)
-    upper = tl.gather(sorted_values, upper_rank, axis=0)
+    # Some Triton backends (e.g. MetaX) fail to compile tl.gather when the
+    # source tensor spans fewer than 128 elements (the lowering emits a warp
+    # shuffle the backend cannot map), so fall back to a masked select-sum
+    # there. tl.where never multiplies, so unselected +inf/NaN lanes stay
+    # inert and the selected value (even inf) is preserved exactly.
+    src_small: tl.constexpr = BLOCK_M < 128
+    if src_small:
+        lower = tl.sum(
+            tl.where(lane[None, :] == lower_rank[:, None], sorted_values[None, :], 0.0),
+            1,
+        )
+        upper = tl.sum(
+            tl.where(lane[None, :] == upper_rank[:, None], sorted_values[None, :], 0.0),
+            1,
+        )
+    else:
+        lower = tl.gather(sorted_values, lower_rank, axis=0)
+        upper = tl.gather(sorted_values, upper_rank, axis=0)
     result = _quantile_interpolate(lower, upper, ranks, lower_rank, interpolation)
     result = tl.where(has_nan | ~in_range, float("nan"), result)
     tl.store(out + row * Q + q_offsets, result, valid_q)
