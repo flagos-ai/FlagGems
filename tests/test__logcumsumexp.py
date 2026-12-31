@@ -419,6 +419,10 @@ def test__logcumsumexp_out_resizes(dtype):
     inp = torch.randn(3, 4, dtype=dtype, device=flag_gems.device)
     out = torch.empty(17, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native _logcumsumexp.out falls back to CPU and rejects
+        # resizing a non-empty NPU buffer; compute the reference on CPU.
+        ref_inp = ref_inp.cpu()
 
     ref_out_buf = torch.empty(17, dtype=ref_inp.dtype, device=ref_inp.device)
     ref_out = torch.ops.aten._logcumsumexp.out(ref_inp, 1, out=ref_out_buf)
