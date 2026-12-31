@@ -22,6 +22,7 @@ In-place: the kernel reads and writes the same tensor A and run() returns A itse
 """
 
 import logging
+import math
 
 import torch
 
@@ -103,13 +104,11 @@ def hardtanh_kernel(A_ptr, n, lo, hi, BLOCK: tl.constexpr):
 
         # clamp(x, lo, hi) written with comparisons so NaN propagates and the
         # IEEE minNum/maxNum slow path (tl.minimum/tl.maximum) is avoided.
+        # A NaN *limit* is handled host-side in hardtanh_(): the in-kernel
+        # scalar NaN compare (lo_c != lo_c) segfaults the bisheng clang
+        # frontend when the scalar is cast to bf16 (CANN 9.1.1, Ascend910B3).
         y = tl.where(x > hi_c, hi_c, x)
         y = tl.where(y < lo_c, lo_c, y)
-        # ATen clamp propagates NaN *limits* too: a NaN min or max makes the
-        # whole output NaN, whereas the comparison chain above silently keeps
-        # the input when the limit is NaN.
-        y = tl.where(lo_c != lo_c, lo_c, y)
-        y = tl.where(hi_c != hi_c, hi_c, y)
 
         # Computed-value store: masked tl.store is the correct primitive.
         tl.store(A_ptr + offs, y, mask=offs < n32)
@@ -123,6 +122,14 @@ def hardtanh_(A, min_val=-1.0, max_val=1.0):
     n = A.numel()
     lo = float(min_val)
     hi = float(max_val)
+
+    # ATen clamp propagates NaN *limits*: a NaN min or max makes the whole
+    # output NaN. Judge it host-side (two float checks per launch, only the
+    # NaN-limit path pays for fill_) so the kernel keeps the compare-chain
+    # fast path; the in-kernel scalar NaN compare segfaults bisheng on bf16.
+    if math.isnan(lo) or math.isnan(hi):
+        A.fill_(float("nan"))
+        return A
 
     # ATen hardtanh_ accepts non-contiguous in-place tensors; run the kernel
     # on a contiguous materialization and copy back so the caller's view
