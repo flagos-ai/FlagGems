@@ -96,7 +96,7 @@ def test_nested_from_padded():
     bench = NestedFromPaddedBenchmark(
         op_name="nested_from_padded",
         torch_op=torch.ops.aten._nested_from_padded,
-        gems_op=flag_gems._nested_from_padded,
+        gems_op=flag_gems.nested_from_padded,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
@@ -112,7 +112,7 @@ def test_nested_from_padded_backward():
     bench = NestedFromPaddedBenchmark(
         op_name="nested_from_padded",
         torch_op=torch.ops.aten._nested_from_padded,
-        gems_op=flag_gems._nested_from_padded,
+        gems_op=flag_gems.nested_from_padded,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

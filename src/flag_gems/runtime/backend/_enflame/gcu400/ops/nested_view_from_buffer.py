@@ -35,6 +35,7 @@ No aten registration happens here: the native kernel is only called directly.
 """
 
 import logging
+import warnings
 
 import torch
 
@@ -54,7 +55,7 @@ except Exception:  # pragma: no cover - older torch builds without the CPU kerne
     _NATIVE_KEYSET = None
 
 
-def _nested_view_from_buffer(
+def nested_view_from_buffer(
     self: torch.Tensor,
     nested_size: torch.Tensor,
     nested_strides: torch.Tensor,
@@ -74,7 +75,7 @@ def _nested_view_from_buffer(
     Returns:
         A nested tensor aliasing ``self``'s storage.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _NESTED_VIEW_FROM_BUFFER")
+    logger.debug("GEMS_ENFLAME_GCU400 NESTED_VIEW_FROM_BUFFER")
 
     # The native kernel reads the metadata on the host, so device resident
     # metadata is staged to the CPU first.
@@ -95,4 +96,19 @@ def _nested_view_from_buffer(
     )
 
 
-__all__ = ["_nested_view_from_buffer"]
+def _nested_view_from_buffer(
+    self: torch.Tensor,
+    nested_size: torch.Tensor,
+    nested_strides: torch.Tensor,
+    offsets: torch.Tensor,
+):
+    warnings.warn(
+        "_nested_view_from_buffer is deprecated and will be removed in a future release; "
+        "use nested_view_from_buffer instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return nested_view_from_buffer(self, nested_size, nested_strides, offsets)
+
+
+__all__ = ["_nested_view_from_buffer", "nested_view_from_buffer"]

@@ -14,6 +14,7 @@
 # limitations under the License.
 #
 import logging
+import warnings
 
 import torch
 import triton
@@ -121,7 +122,7 @@ def _nested_sum_backward_lastdim_kernel(
     )
 
 
-def _nested_sum_backward(grad, self, dim=None, keepdim=False):
+def nested_sum_backward(grad, self, dim=None, keepdim=False):
     """Backward of the (nested) tensor `sum` over a single dimension.
 
     Given the gradient `grad` of the summed output, broadcast it back to the
@@ -138,7 +139,7 @@ def _nested_sum_backward(grad, self, dim=None, keepdim=False):
     Returns:
         Tensor: the gradient broadcast back to the shape of `self`.
     """
-    logger.debug("GEMS _NESTED_SUM_BACKWARD")
+    logger.debug("GEMS_ASCEND NESTED_SUM_BACKWARD")
 
     shape = list(self.shape)
     ndim = self.dim()
@@ -212,3 +213,13 @@ def _nested_sum_backward(grad, self, dim=None, keepdim=False):
         warmup=False,
     )
     return out
+
+
+def _nested_sum_backward(grad, self, dim=None, keepdim=False):
+    warnings.warn(
+        "_nested_sum_backward is deprecated and will be removed in a future release; "
+        "use nested_sum_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return nested_sum_backward(grad, self, dim, keepdim)

@@ -1,4 +1,5 @@
 import logging
+import warnings
 from typing import List, Optional
 
 import torch
@@ -58,7 +59,7 @@ def _build_nested(values: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _nested_tensor_from_tensor_list(
+def nested_tensor_from_tensor_list(
     tensor_list: List[torch.Tensor],
     dtype: Optional[torch.dtype] = None,
     layout: Optional[torch.layout] = None,
@@ -69,7 +70,7 @@ def _nested_tensor_from_tensor_list(
     tensors. Each element of ``tensor_list`` becomes a component of the
     resulting nested tensor."""
 
-    logger.debug("GEMS_KUNLUNXIN _NESTED_TENSOR_FROM_TENSOR_LIST")
+    logger.debug("GEMS_KUNLUNXIN NESTED_TENSOR_FROM_TENSOR_LIST")
     components = []
     for t in tensor_list:
         comp = t
@@ -106,4 +107,22 @@ def _nested_tensor_from_tensor_list(
     return result
 
 
-__all__ = ["_nested_tensor_from_tensor_list"]
+def _nested_tensor_from_tensor_list(
+    tensor_list: List[torch.Tensor],
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+):
+    warnings.warn(
+        "_nested_tensor_from_tensor_list is deprecated and will be removed in a future release; "
+        "use nested_tensor_from_tensor_list instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return nested_tensor_from_tensor_list(
+        tensor_list, dtype, layout, device, pin_memory
+    )
+
+
+__all__ = ["_nested_tensor_from_tensor_list", "nested_tensor_from_tensor_list"]

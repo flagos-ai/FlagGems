@@ -34,6 +34,7 @@ Three branch-free kernels cover the layouts:
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -281,7 +282,7 @@ def _view_as_bits(tensor, dtype):
         return None
 
 
-def _nested_view_from_buffer_backward(
+def nested_view_from_buffer_backward(
     grad_output: torch.Tensor,
     self_: torch.Tensor,
     nested_size: torch.Tensor,
@@ -295,7 +296,7 @@ def _nested_view_from_buffer_backward(
     buffer at ``(sizes[c], strides[c], offsets[c])``; buffer positions that no
     component covers keep a zero gradient.
     """
-    logger.debug("GEMS_KUNLUNXIN _NESTED_VIEW_FROM_BUFFER_BACKWARD")
+    logger.debug("GEMS_KUNLUNXIN NESTED_VIEW_FROM_BUFFER_BACKWARD")
 
     if grad_output.dtype not in _SUPPORTED_DTYPES:
         raise TypeError(
@@ -432,4 +433,22 @@ def _nested_view_from_buffer_backward(
     return out
 
 
-__all__ = ["_nested_view_from_buffer_backward"]
+def _nested_view_from_buffer_backward(
+    grad_output: torch.Tensor,
+    self_: torch.Tensor,
+    nested_size: torch.Tensor,
+    nested_strides: torch.Tensor,
+    offsets: torch.Tensor,
+):
+    warnings.warn(
+        "_nested_view_from_buffer_backward is deprecated and will be removed in a future release; "
+        "use nested_view_from_buffer_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return nested_view_from_buffer_backward(
+        grad_output, self_, nested_size, nested_strides, offsets
+    )
+
+
+__all__ = ["_nested_view_from_buffer_backward", "nested_view_from_buffer_backward"]

@@ -16,6 +16,7 @@
 import logging
 import sys
 import types  # noqa: F401
+import warnings
 from typing import List, Optional
 
 import torch
@@ -293,7 +294,7 @@ def _build_jagged_nested(values, offsets):
     return torch.nested.nested_tensor_from_jagged(values, offsets=offsets)
 
 
-def _nested_tensor_from_tensor_list(
+def nested_tensor_from_tensor_list(
     tensor_list: List[torch.Tensor],
     dtype: Optional[torch.dtype] = None,
     layout: Optional[torch.layout] = None,
@@ -304,7 +305,7 @@ def _nested_tensor_from_tensor_list(
     tensors. Each element of ``tensor_list`` becomes a component of the
     resulting nested tensor."""
 
-    logger.debug("GEMS_ENFLAME_GCU400 _NESTED_TENSOR_FROM_TENSOR_LIST")
+    logger.debug("GEMS_ENFLAME_GCU400 NESTED_TENSOR_FROM_TENSOR_LIST")
     # Build each component honouring the optional dtype/device overrides. The
     # default strided construction ``torch.nested.nested_tensor`` re-dispatches
     # into this same aten op (infinite recursion once FlagGems overrides it), so
@@ -436,10 +437,28 @@ def _aten_nested_tensor_from_tensor_list_bridge(
                 fn = item[1]
                 break
     if fn is None:
-        fn = getattr(flag_gems, "_nested_tensor_from_tensor_list", None)
+        fn = getattr(flag_gems, "nested_tensor_from_tensor_list", None)
     if fn is None:
-        fn = _nested_tensor_from_tensor_list
+        fn = nested_tensor_from_tensor_list
     return fn(list, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory)
 
 
-__all__ = ["_nested_tensor_from_tensor_list"]
+def _nested_tensor_from_tensor_list(
+    tensor_list: List[torch.Tensor],
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+):
+    warnings.warn(
+        "_nested_tensor_from_tensor_list is deprecated and will be removed in a future release; "
+        "use nested_tensor_from_tensor_list instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return nested_tensor_from_tensor_list(
+        tensor_list, dtype, layout, device, pin_memory
+    )
+
+
+__all__ = ["_nested_tensor_from_tensor_list", "nested_tensor_from_tensor_list"]
