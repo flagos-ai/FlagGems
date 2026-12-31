@@ -113,7 +113,9 @@ def randn_kernel(
 UNROLL = 4
 
 
-def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
+def randn(
+    size, *, dtype=None, layout=None, device=None, pin_memory=None, generator=None
+):
     logger.debug("GEMS RANDN")
     if dtype is None:
         dtype = torch.get_default_dtype()
@@ -134,9 +136,12 @@ def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
         N = volume(real_size)
         grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
         increment = triton.cdiv(N, UNROLL)
-        philox_seed, philox_offset = philox_backend_seed_offset(increment)
-        with torch_device_fn.device(device):
-            randn_kernel[grid_fn](real_out, N, philox_seed, philox_offset)
+        if N:
+            with torch_device_fn.device(device):
+                philox_seed, philox_offset = philox_backend_seed_offset(
+                    increment, generator=generator
+                )
+                randn_kernel[grid_fn](real_out, N, philox_seed, philox_offset)
         return torch.view_as_complex(real_out.contiguous())
 
     out = torch.empty(size, device=device, dtype=dtype)
@@ -145,7 +150,10 @@ def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
     # hence we cannot obtain the per thread offset as in Pytorch.
     increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(increment)
-    with torch_device_fn.device(device):
-        randn_kernel[grid_fn](out, N, philox_seed, philox_offset)
+    if N:
+        with torch_device_fn.device(device):
+            philox_seed, philox_offset = philox_backend_seed_offset(
+                increment, generator=generator
+            )
+            randn_kernel[grid_fn](out, N, philox_seed, philox_offset)
     return out

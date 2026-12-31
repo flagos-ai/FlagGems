@@ -72,6 +72,8 @@ _SCAN_R_MIN = 8
 _SCAN_MIN_BLOCKS = 16
 # dsm is what bounds R at a given V: a 256-wide tri already needs >1 MB at R=16.
 _SCAN_R_CAP = {256: 8, 128: 32}
+# Masked 4096-lane tiles exceed the GCU400 dsm budget and return nondeterministic values.
+_SCAN_MASKED_LANES = 2048
 
 
 @triton.jit
@@ -519,7 +521,11 @@ def _scan_tile(rows, N):
     )
     # A 1-row dot is degenerate and came back all-NaN, so never go below _SCAN_R_MIN;
     # the row mask covers the extra rows.
-    return scan_v, max(_SCAN_R_MIN, scan_r)
+    scan_r = max(_SCAN_R_MIN, scan_r)
+    masked = rows % scan_r != 0 or N % scan_v != 0
+    if masked and scan_v * scan_r > _SCAN_MASKED_LANES:
+        scan_r = max(_SCAN_R_MIN, min(scan_r, _SCAN_MASKED_LANES // scan_v))
+    return scan_v, scan_r
 
 
 def _resolve_dtype(inp, dtype):

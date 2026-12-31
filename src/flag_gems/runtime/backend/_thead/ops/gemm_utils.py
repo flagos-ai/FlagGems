@@ -42,6 +42,7 @@ _LOAD_REGULAR = 3
 _AIU_LOAD_A = 1
 _AIU_LOAD_B = 2
 _SMALL_M_TILE = 16
+_MAX_MASKED_ROW_TILE_RATIO = 4
 _PPU_SMS = 64
 _PPU_GEMM_FLOPS_PER_US = 64_000_000
 _SPLIT_K_SETUP_US = 2
@@ -683,7 +684,12 @@ def _prune_grouped_row_gemv_configs(configs, named_args, **kwargs):
     return filtered or configs
 
 
-def _prune_gemm_configs(configs, named_args, **kwargs):
+def _prune_small_m_configs(configs, named_args, **kwargs):
+    """Allow pointer-loaded A in the fixed BM16 kernel for very small M."""
+    return _prune_gemm_configs(configs, named_args, fixed_m_tile=True, **kwargs)
+
+
+def _prune_gemm_configs(configs, named_args, *, fixed_m_tile=False, **kwargs):
     """Apply only generic PPU legality checks to GEMM candidates.
 
     Candidate selection belongs to LibTuner.  In particular, do not encode
@@ -716,8 +722,17 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
         # M=32). Such severely under-filled tiles are not useful GEMM
         # candidates and must be removed before benchmarking because a device
         # launch fault poisons the CUDA context instead of failing one config.
-        if M is not None and int(M) * 4 < bm:
-            continue
+        if M is not None and int(M) * _MAX_MASKED_ROW_TILE_RATIO < bm:
+            # The small-M kernel keeps a literal BM16 dot tile and can zero
+            # the unused rows with masked pointer loads of A. B's descriptor
+            # does not depend on M, so it remains usable when aligned.
+            if not (
+                fixed_m_tile
+                and int(M) > 0
+                and bm == _SMALL_M_TILE
+                and load_mode in (_LOAD_REGULAR, _LOAD_B_AIU)
+            ):
+                continue
 
         # Very tall launches exceed the PPU address/launch safety envelope
         # with narrow row tiles.  Keep BM128+ for M above 32K; for smaller

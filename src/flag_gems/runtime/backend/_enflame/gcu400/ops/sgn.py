@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 logger = logging.getLogger(__name__)
 
@@ -335,6 +336,39 @@ def sgn(x: torch.Tensor):
     return _sgn_impl(x, out)
 
 
+def _sgn_resize_alias(x, out):
+    """Check the original views before resize_ can change their overlap."""
+    if has_internal_overlapping(out) == MemOverlap.Yes:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
+    if not torch._C._overlaps(x, out):
+        return False
+    if (
+        x.numel()
+        and out.numel()
+        and torch.ops.aten.is_non_overlapping_and_dense(x)
+        and torch.ops.aten.is_non_overlapping_and_dense(out)
+    ):
+        src, dst = x.data_ptr(), out.data_ptr()
+        if (
+            src < dst + out.nbytes
+            and dst < src + x.nbytes
+            and (src != dst or x.shape != out.shape or x.stride() != out.stride())
+        ):
+            raise RuntimeError(
+                "unsupported operation: some elements of the input tensor and the "
+                "written-to tensor refer to a single memory location. Please clone() "
+                "the tensor before performing the operation."
+            )
+    # An empty or disjoint out can grow into the input after resize_.
+    return x.shape != out.shape
+
+
 def sgn_out(x: torch.Tensor, *, out: torch.Tensor):
     logger.debug("GEMS_ENFLAME_GCU400 SGN_OUT")
+    if x.device == out.device and x.dtype == out.dtype and _sgn_resize_alias(x, out):
+        x = x.clone(memory_format=torch.contiguous_format)
     return _sgn_impl(x, out)

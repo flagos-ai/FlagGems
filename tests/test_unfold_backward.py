@@ -71,20 +71,27 @@ def test_metax_overlap_add(batch, width, dim, layout):
     else:
         grad = torch.randn(batch, frames, 16, device=device)
     sizes = (batch, width)
-    expected = torch.ops.aten.unfold_backward.default(grad.cpu(), sizes, dim, 16, 4)
+    expected = torch.ops.aten.unfold_backward.default(
+        utils.to_reference(grad), sizes, dim % len(sizes), 16, 4
+    )
     actual = flag_gems.unfold_backward(grad, sizes, dim, 16, 4)
     assert actual.is_contiguous() and actual.dtype == torch.float32
-    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-6, atol=1e-6)
+    utils.gems_assert_close(
+        actual, expected, torch.float32, reduce_dim=16, atol=1e-6, rtol=1e-6
+    )
 
 
 @pytest.mark.unfold_backward
 @pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX strided windows")
 def test_metax_overlap_add_other_window():
     grad = torch.randn(2, 5, 5, device=flag_gems.device).transpose(1, 2)
-    args = ((2, 13), 1, 5, 2)
-    expected = torch.ops.aten.unfold_backward.default(grad.cpu(), *args)
+    size = 5
+    args = ((2, 13), 1, size, 2)
+    expected = torch.ops.aten.unfold_backward.default(utils.to_reference(grad), *args)
     actual = flag_gems.unfold_backward(grad, *args)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-6, atol=1e-6)
+    utils.gems_assert_close(
+        actual, expected, torch.float32, reduce_dim=size, atol=1e-6, rtol=1e-6
+    )
 
 
 @pytest.mark.unfold_backward
@@ -99,8 +106,12 @@ def test_metax_overlap_add_neg_view(layout):
         grad = grad.transpose(1, 2)
         if layout == "dense":
             grad = grad.contiguous()
-    expected = torch.ops.aten.unfold_backward.default(-grad.cpu(), (2, 32), 1, 16, 4)
+    expected = torch.ops.aten.unfold_backward.default(
+        utils.to_reference(-grad), (2, 32), 1, 16, 4
+    )
     view = grad._neg_view()
     assert view.is_neg()
     output = flag_gems.unfold_backward(view, (2, 32), 1, 16, 4)
-    torch.testing.assert_close(output.cpu(), expected, rtol=1e-6, atol=1e-6)
+    utils.gems_assert_close(
+        output, expected, torch.float32, reduce_dim=16, atol=1e-6, rtol=1e-6
+    )
