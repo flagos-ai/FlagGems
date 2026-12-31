@@ -90,6 +90,14 @@ _generic_cholesky_solve = cholesky_solve
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
+# Keep the shared graph and autograd entry points. Their raw forward paths
+# call the Ascend kernels after tracing and gradient dispatch.
+if vendor_name == "ascend":
+    pow_scalar = _ops.pow_scalar
+    pow_tensor_scalar = _ops.pow_tensor_scalar
+    pow_tensor_tensor = _ops.pow_tensor_tensor
+
+
 # Generic and NVIDIA Hopper sqrt already handle autograd. Only wrap the
 # forward-only implementations supplied by other backends.
 if sqrt is not _ops.sqrt and vendor_name != "nvidia":
