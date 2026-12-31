@@ -26,6 +26,21 @@ MNK_SHAPES = [
 ]
 
 
+# Ascend Triton (BiShengHIR) miscompiles the scalar kernel's coefficient row
+# addressing for M > 1: every output row collapses to row 0, so the byte
+# cases disagree with ATen. The whole file is already quarantined in the
+# Ascend daily blacklist; gate the int8/uint8 cases here so per-PR runs skip
+# them too.
+_SKIP_BYTE_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend Triton miscompiles the scalar kernel's coefficient row "
+        "addressing for M>1 (all output rows collapse to row 0); this file "
+        "is quarantined in the Ascend daily blacklist"
+    ),
+)
+
+
 @pytest.mark.compute_linear_combination
 @pytest.mark.parametrize("m, n, k", MNK_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -96,6 +111,7 @@ def test_compute_linear_combination_out(m, n, k, dtype):
 
 
 @pytest.mark.compute_linear_combination_out
+@_SKIP_BYTE_ON_ASCEND
 @pytest.mark.parametrize("m, n, k", MNK_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 def test_compute_linear_combination_out_byte(m, n, k, dtype):
@@ -159,6 +175,7 @@ def test_compute_linear_combination_out_fp8(m, n, k, dtype):
 
 
 @pytest.mark.compute_linear_combination
+@_SKIP_BYTE_ON_ASCEND
 @pytest.mark.parametrize("m, n, k", MNK_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 def test_compute_linear_combination_byte(m, n, k, dtype):
@@ -255,6 +272,7 @@ def test_compute_linear_combination_mnk_grid(m, n, k, dtype):
 
 
 @pytest.mark.compute_linear_combination
+@_SKIP_BYTE_ON_ASCEND
 @pytest.mark.parametrize(
     "m, n, k", CLC_MNK_GRID, ids=[f"m{c[0]}-n{c[1]}-k{c[2]}" for c in CLC_MNK_GRID]
 )
