@@ -51,7 +51,9 @@ def test_accuracy_fractional_max_pool3d_backward(
     random_samples = torch.rand(N, C, 3, dtype=dtype, device=flag_gems.device)
     # Ascend selects pooling windows at the input precision. Match the native
     # forward oracle before widening the backward accumulation.
-    index_input = ref_inp.to(inp.dtype) if flag_gems.vendor_name == "ascend" else ref_inp
+    index_input = (
+        ref_inp.to(inp.dtype) if flag_gems.vendor_name == "ascend" else ref_inp
+    )
     ref_random_samples = random_samples.to(index_input)
 
     # Run the native forward to obtain independent reference indices.
