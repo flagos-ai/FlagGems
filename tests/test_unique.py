@@ -51,7 +51,13 @@ def test_unique2(shape, dtype, sorted, return_inverse, return_counts):
     else:
         inp = torch.randint(-10, 10, shape, device=flag_gems.device).to(dtype)
 
-    ref_inp = utils.to_reference(inp, False)
+    # Native torch.unique on GCU300 rejects int16 inputs; compare against
+    # the CPU reference for that backend.
+    ref_inp = (
+        inp.cpu()
+        if flag_gems.vendor_name == "enflame"
+        else utils.to_reference(inp, False)
+    )
 
     if return_counts:
         if return_inverse:
