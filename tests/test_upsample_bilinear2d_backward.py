@@ -108,6 +108,12 @@ def _reference_grad(grad, input_size=None, output_size=None):
     ):
         # The task requires identity to copy even when ATen applies scales.
         return grad.cpu().to(torch.float64)
+    if flag_gems.vendor_name == "kunlunxin" and not TO_CPU:
+        # XPU device-native backward disagrees with the CPU/PyTorch oracle on
+        # explicit non-identity scales and single-element spatial geometry;
+        # keep the device candidate that follows the CPU contract but compute
+        # the reference on CPU (the same oracle used by --ref cpu).
+        return grad.cpu().to(torch.float64)
     reference = to_reference(grad, upcast=TO_CPU)
     if not TO_CPU and grad.dtype in (torch.float16, torch.bfloat16):
         # The kernel accumulates low-precision gradients in FP32. Native scatter
@@ -303,7 +309,15 @@ def test_upsample_bilinear2d_backward_grad_input_errors(mismatch):
         device="cpu" if mismatch == "device" else grad.device,
         dtype=torch.float16 if mismatch == "dtype" else grad.dtype,
     )
-    with pytest.raises(RuntimeError):
+    # The kunlunxin torch build reports ATen argument dtype checks as ValueError
+    # while the device-side contract violations stay RuntimeError. Keep the
+    # Gems implementation on the strict RuntimeError contract below.
+    native_error = (
+        (RuntimeError, ValueError)
+        if flag_gems.vendor_name == "kunlunxin" and mismatch == "dtype"
+        else RuntimeError
+    )
+    with pytest.raises(native_error):
         torch.ops.aten.upsample_bilinear2d_backward.grad_input(
             grad,
             (5, 7),
@@ -726,3 +740,26 @@ def test_upsample_bilinear2d_backward_extreme_positive_scales(
             grad, output_size, input_size, align_corners, scale, scale
         )
     gems_assert_close(result.cpu(), reference, dtype)
+
+
+@pytest.mark.upsample_bilinear2d_backward
+@pytest.mark.upsample_bilinear2d_backward_grad_input
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX explicit scale kernels"
+)
+@pytest.mark.parametrize("ni,no,scale", [(2, 4, 1.0), (4, 1, 1.5)])
+@pytest.mark.parametrize("out_variant", [False, True])
+def test_klx_explicit_scale_edges(ni, no, scale, out_variant):
+    g = torch.ones((1, 1, no, no), device=flag_gems.device)
+    shape = (1, 1, ni, ni)
+    args = ((no, no), shape, False, scale, scale)
+    ref = torch.ops.aten.upsample_bilinear2d_backward.default(g.cpu(), *args)
+    if out_variant:
+        out = torch.empty(shape, device=g.device)
+        got = flag_gems.ops.upsample_bilinear2d_backward_grad_input(
+            g, *args, grad_input=out
+        )
+        assert got is out
+    else:
+        got = flag_gems.ops.upsample_bilinear2d_backward(g, *args)
+    gems_assert_close(got.cpu(), ref, g.dtype)

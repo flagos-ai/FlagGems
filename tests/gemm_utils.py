@@ -17,6 +17,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 if __package__ == "flaggems_tests":
     from flaggems_benchmark.gemm_shapes import accuracy_cases, accuracy_shapes
 else:
@@ -74,4 +76,30 @@ def accuracy_dtype_cases(op, quick, *, scalars=None):
     return params
 
 
-__all__ = ["GEMM_DTYPES", "accuracy_cases", "accuracy_dtype_cases", "accuracy_shapes"]
+def check_gemm_replay(call, a, b, reference):
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            call()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = call()
+        for _ in range(2):
+            b.normal_()
+            output.fill_(float("nan"))
+            graph.replay()
+            expected = reference(
+                utils.to_reference(a, upcast=True), utils.to_reference(b, upcast=True)
+            )
+            utils.gems_assert_close(output, expected, a.dtype, reduce_dim=a.shape[1])
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+__all__ = [
+    "GEMM_DTYPES",
+    "accuracy_cases",
+    "accuracy_dtype_cases",
+    "accuracy_shapes",
+    "check_gemm_replay",
+]

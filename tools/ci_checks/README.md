@@ -17,6 +17,7 @@ rule-check.yaml (GitHub Actions workflow)
     ├── check-operator-markers     [blocking]  test file + marker
     ├── check-aten-operators       [blocking]  aten name format
     ├── check-no-torch-fallback    [blocking]  no torch compute calls on added lines
+    ├── check-operator-paths       [blocking]  backend operator files under ops/ or deprecated/
     ├── check-api-logs             [blocking]  logger.debug convention
     └── check-benchmark-coverage   [warning]   benchmark file existence
 ```
@@ -69,6 +70,11 @@ python tools/ci_checks/check_operators_yaml.py --all
 ```
 
 ## Pre-commit Integration
+
+The no-Torch-compute check rejects calls to all `torch._refs` APIs and their
+submodules in operator code, including calls through imports or aliases.
+Neither `# allow-torch-compute` nor per-file exemptions allow these calls.
+The PR check applies to added lines.
 
 Two checks run as local pre-commit hooks:
 
@@ -127,6 +133,11 @@ pre-commit install
 - Tests and benchmarks must reach dispatchable ops via `flag_gems.<name>` so vendor overrides are not bypassed
 - Flags any direct import of `flag_gems.ops.*` in `tests/` or `benchmark/`
 - Opt out per line with `# noqa: flag_gems_dispatch`
+
+### check_operator_paths.py (blocking)
+
+- Checks changed `.py` files under `src/flag_gems/runtime/backend/` against `--base` and `--head`
+- Rejects files outside `ops/` or `deprecated/` (including grouped subpackages such as `ops/fla/`) that declare a top-level function matching an `id` in `conf/operators.yaml` or `conf/deprecated_operators.yaml`
 
 ### check_api_logs.py (blocking)
 
