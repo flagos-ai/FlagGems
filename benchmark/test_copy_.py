@@ -31,8 +31,7 @@ def test_hopper_plane_copy():
 
     class PlaneCopy(base.Benchmark):
         def get_input_iter(self, dtype):
-            shapes = [(8, 1025, 1024)]
-            shapes.append((10, 2049, 2049))
+            shapes = [(8, 1025, 1024), (10, 2049, 2049)]
             for heads, h, w in shapes:
                 plane = torch.randn(1, 1, h, w, device=self.device, dtype=dtype)
                 plane[0, 0, 0, :4] = plane.new_tensor(
