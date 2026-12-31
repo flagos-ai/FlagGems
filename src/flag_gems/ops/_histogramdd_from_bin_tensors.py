@@ -242,7 +242,10 @@ def _run_histogram(self, bins, weight, density, out):
     # the limit for the smaller blocks that do not need chunking at all, so the
     # slab is capped at the largest power of two that always fits.
     EDGE_CHUNK = min(1024, 2**20 // BLOCK_SIZE)
-    if device.vendor_name == "ascend":
+    if device.vendor_name == "nvidia":
+        # Avoid compiling a 256 x 1024 comparison for small edge arrays.
+        EDGE_CHUNK = min(EDGE_CHUNK, triton.next_power_of_2(max(bin_counts)))
+    elif device.vendor_name == "ascend":
         BLOCK_SIZE, EDGE_CHUNK = 32, 64
     elif device.vendor_name == "metax":
         # MACA compiles the (points x 1024-edge) int64 comparison tensor very
