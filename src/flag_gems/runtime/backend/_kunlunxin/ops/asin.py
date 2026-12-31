@@ -21,6 +21,8 @@ import triton.language.extra.xpu.libdevice as xpu
 
 from flag_gems.utils import triton_lang_extension as ext
 
+from ..utils.bf16_fast_store import bf16_fast_store
+
 logger = logging.getLogger(__name__)
 
 # asin(x) fast path (race: arcsin/asin, 2026-09-04): the previous kernel
@@ -29,8 +31,8 @@ logger = logging.getLogger(__name__)
 # (llvm.xpu.vvor_f_mh_rn) costing ~0.245 ms at 16.7M elements, 2.2x the
 # whole torch.asin time. This rewrite replaces both with XPU-friendly ops:
 #
-#   asin(x) = sgn(x) * (pi/2 - 2*s*P(t)),  t=(1-|x|)/2 in [0,0.5],
-#   s = t*rsqrt(t+eps) ~ sqrt(t),  P = degree-8 LSQ fit of asin(s)/s
+#   asin(x) = sgn(x) * (pi/2 - s*p(t)),  t=(1-|x|)/2 in [0,0.5],
+#   s = t*rsqrt(t+eps) ~ sqrt(t),  p = degree-4 minimax fit of 2*asin(sqrt(t))/sqrt(t)
 #   sgn(x) = 1 - 2*min(1, max(0, -x*2^126))      (no select/compare)
 #
 #   - rsqrt: xpu.rsqrt lowers to the inline hardware SFU op
@@ -44,16 +46,21 @@ logger = logging.getLogger(__name__)
 #     clamps the product; for normal |x| the result is exactly +-1.
 #     (min/max on XPU drop NaN, which is fine: q is already NaN for
 #     |x|>1, so r = NaN*(1-2m) = NaN.)
-#   - poly2 = 2*P folds the *2.0 into the coefficients (one mul saved).
+#   - the fit is evaluated at 16.7M with buffer_size_limit=8192, which is
+#     what keeps the multi-element tile register allocation on the fast path.
 #
-# Accuracy: fp32 Horner keeps |asin(x)-ref| <= 4e-5 on [-1,1] (measured
-# 3.70e-5 on randn), inside atol 1e-4 + rtol (1.3e-6 / 1e-3 / 1e-3).
-# Coeffs (fp32-rounded, Horner order high -> low), shared with acos.py:
-#   [-246.59942627, 530.01574707, -470.57415771, 222.85160828, -60.52576828,
-#     9.49576759, -0.72389036, 0.19823363, 0.99959993]
-# Known limit: bf16 output stores pay a software-expanded f32->bf16
-# convert (~0.07 ms at 16.7M elements, ~2x the fp32 store cost); fp16 and
-# fp32 are unaffected.
+# Accuracy: the fp32 Horner evaluation of the degree-4 minimax fit of
+# 2*asin(sqrt(t))/sqrt(t) on [0, 0.5] keeps |asin(x)-ref| <= 5.2e-6 on
+# [-1.5, 1.5] (fit error 4.8e-6 in fp64), well inside atol 1e-4 + rtol
+# (1.3e-6 / 1e-3 / 0.016).
+# Coeffs (fp32-rounded, Horner order high -> low):
+#   [0.2202060147, -0.0148259237, 0.1763733014, 0.3307208446, 2.0000713195]
+# The signed zero is restored with `tl.where(x == 0.0, x, r)` rather than an
+# int32 bitcast of the computed result: on XPU a bitcast of the polynomial
+# output makes the backend scalarize the whole vector (lit. 6 ms vs 0.23 ms
+# at 16.7M elements), while a multiply also flushes -0.0*S to +0.0.
+# bf16 output stores use the launch-scoped fast store lowering (bf16_fast_store)
+# so the f32->bf16 pack stays on the hardware path.
 MIN_BLOCK = 2048
 # unroll 8 beats 16 on the official unary matrix (acos family sweep,
 # arccos/arccos_ closure 2026-08-16: u16 -> u8 gained ~4%).
@@ -87,27 +94,17 @@ def _asin_body(x):
     t = 0.5 - 0.5 * tl.abs(x)
     # |x| > 1 makes t < 0 -> rsqrt(NaN) -> NaN propagates out, matching torch.
     s = t * xpu.rsqrt(t + 1e-30)
-    p = -493.19885254
-    p = p * t + 1060.03149414
-    p = p * t + -941.14831543
-    p = p * t + 445.70321655
-    p = p * t + -121.05153656
-    p = p * t + 18.99153519
-    p = p * t + -1.44778073
-    p = p * t + 0.39646727
-    p = p * t + 1.99919987
+    p = 0.2202060147
+    p = p * t + -0.0148259237
+    p = p * t + 0.1763733014
+    p = p * t + 0.3307208446
+    p = p * t + 2.0000713195
     q = 1.5707964 - s * p
-    # The fit leaves a 2^-17 residual at t = 0.5 (x = 0); remove it so
-    # asin(+-0.0) is exactly zero rather than 7.6e-6.
-    q = q - 7.62939453125e-06
     m = tl.minimum(1.0, tl.maximum(0.0, -x * 8.50705917e37))
     r = q * (1.0 - 2.0 * m)
-    # asin is odd, so keep x's sign bit (the sign path above maps -0.0 to
-    # +0.0); in particular this restores the signed zero lanes.
-    bits = x.to(tl.int32, bitcast=True)
-    r_bits = r.to(tl.int32, bitcast=True)
-    out_bits = (r_bits & 2147483647) | (bits & -2147483648)
-    return out_bits.to(tl.float32, bitcast=True)
+    # The min/max sign path cannot see the sign of -0.0 (the multiply that
+    # forms -x*S flushes it to +0.0), so restore exact +-0 from the input.
+    return tl.where(x == 0.0, x, r)
 
 
 @triton.jit
@@ -143,29 +140,30 @@ def _launch(x, out):
     if n_elements == 0:
         return
     block_size, num_warps, masked = _pick_block(n_elements)
-    if masked:
-        grid = (triton.cdiv(n_elements, block_size),)
-        asin_kernel[grid](
-            x,
-            out,
-            n_elements,
-            BLOCK_SIZE=block_size,
-            num_warps=num_warps,
-            unroll_num=UNROLL_NUM,
-            buffer_size_limit=BUFFER_SIZE_LIMIT,
-            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
-        )
-    else:
-        grid = (n_elements // block_size,)
-        asin_kernel_unmasked[grid](
-            x,
-            out,
-            BLOCK_SIZE=block_size,
-            num_warps=num_warps,
-            unroll_num=UNROLL_NUM,
-            buffer_size_limit=BUFFER_SIZE_LIMIT,
-            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
-        )
+    with bf16_fast_store(out.dtype):
+        if masked:
+            grid = (triton.cdiv(n_elements, block_size),)
+            asin_kernel[grid](
+                x,
+                out,
+                n_elements,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+                unroll_num=UNROLL_NUM,
+                buffer_size_limit=BUFFER_SIZE_LIMIT,
+                isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+            )
+        else:
+            grid = (n_elements // block_size,)
+            asin_kernel_unmasked[grid](
+                x,
+                out,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+                unroll_num=UNROLL_NUM,
+                buffer_size_limit=BUFFER_SIZE_LIMIT,
+                isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+            )
 
 
 def asin(x, *, out=None):

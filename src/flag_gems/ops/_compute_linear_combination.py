@@ -165,23 +165,26 @@ def _compute_linear_combination_kernel(
         r3 = r2 // T3D
         in_off_p = (offs_p % T1D) * T1S + (r1 % T2D) * T2S + (r2 % T3D) * T3S + r3 * T4S
 
-    coeff_base = Coeff + offs_m * COEFF_SM
-    in_base = In + in_off_p
-
+    # NOTE: like the dot kernel above, the coefficient/input addresses are
+    # recomputed from the absolute loop index on every iteration instead of a
+    # pointer tensor being advanced in place across loop iterations, which
+    # miscompiles on this backend (silently wrong rows for M > BLOCK_M).
     acc = tl.zeros((BLOCK_M, BLOCK_P), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         for kk in tl.static_range(0, BLOCK_K):
             k = k0 + kk
             k_mask = k < K
             av = tl.load(
-                coeff_base + kk * COEFF_SK, mask=m_mask & k_mask, other=0.0
+                Coeff + offs_m * COEFF_SM + k * COEFF_SK,
+                mask=m_mask & k_mask,
+                other=0.0,
             ).to(tl.float32)
-            bv = tl.load(in_base + kk * IN_S0, mask=p_mask & k_mask, other=0.0).to(
-                tl.float32
-            )
+            bv = tl.load(
+                In + in_off_p + k * IN_S0,
+                mask=p_mask & k_mask,
+                other=0.0,
+            ).to(tl.float32)
             acc += av[:, None] * bv[None, :]
-        coeff_base += BLOCK_K * COEFF_SK
-        in_base += BLOCK_K * IN_S0
 
     # The output is always contiguous, i.e. flat (M, P) with row stride P.
     out_ptrs = Out + offs_m[:, None] * P + offs_p[None, :]

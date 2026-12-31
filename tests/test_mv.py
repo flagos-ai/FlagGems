@@ -19,7 +19,7 @@ import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
-from .gemm_utils import accuracy_dtype_cases
+from .gemm_utils import GEMM_DTYPES, accuracy_dtype_cases, check_gemm_replay
 
 
 @pytest.mark.mv
@@ -41,6 +41,22 @@ def test_mv(N, K, dtype, column_major):
     res_out = flag_gems.mv(matrix, vector)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
+
+
+@pytest.mark.mv
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon graph replay")
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+@pytest.mark.parametrize(
+    "m,k,column_major", [(300, 1536, False), (157, 2053, False), (97, 3967, True)]
+)
+def test_hygon_mv_replay(m, k, column_major, dtype):
+    matrix = torch.randn(
+        (k, m) if column_major else (m, k), device=flag_gems.device, dtype=dtype
+    )
+    if column_major:
+        matrix = matrix.t()
+    vector = torch.randn(k, device=flag_gems.device, dtype=dtype)
+    check_gemm_replay(lambda: flag_gems.mv(matrix, vector), matrix, vector, torch.mv)
 
 
 # Odd sizes exercise partial row/column tiles; both layouts cover explicit
