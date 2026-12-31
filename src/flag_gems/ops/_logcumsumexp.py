@@ -19,11 +19,18 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
+
+# On Ascend, ``tl.associative_scan`` lowers the combine function's math to
+# scalar ``expf``/``cosf``/``floorf`` calls which the device linker cannot
+# resolve (or cannot select); a lane-wise Hillis-Steele scan built from
+# ``tl.gather`` avoids the scalar lowering and stays in the vector pipe.
+_ASCEND_SCAN = tl.constexpr(runtime_device.vendor_name == "ascend")
 
 _INT_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
@@ -133,6 +140,47 @@ def _complex_logaddexp(ar, ai, br, bi):
     return out_r, out_i
 
 
+@triton.jit
+def _ascend_lane_scan_real(x, BLOCK_SIZE: tl.constexpr):
+    """Hillis-Steele inclusive prefix scan with the logaddexp combine.
+
+    ``tl.gather`` keeps the combine in the vector pipe, avoiding the scalar
+    ``expf`` lowering that ``tl.associative_scan`` triggers on Ascend.
+    """
+    if BLOCK_SIZE > 1:
+        lane = tl.arange(0, BLOCK_SIZE)
+        local = x
+        d = 1
+        while d < BLOCK_SIZE:
+            prev = tl.gather(local, tl.maximum(lane - d, 0), axis=0)
+            merged = _logaddexp(prev, local)
+            local = tl.where(lane >= d, merged, local)
+            d = d * 2
+        x = local
+    return x
+
+
+@triton.jit
+def _ascend_lane_scan_complex(xr, xi, BLOCK_SIZE: tl.constexpr):
+    """Complex counterpart of :func:`_ascend_lane_scan_real`."""
+    if BLOCK_SIZE > 1:
+        lane = tl.arange(0, BLOCK_SIZE)
+        lr = xr
+        li = xi
+        d = 1
+        while d < BLOCK_SIZE:
+            idx = tl.maximum(lane - d, 0)
+            pr = tl.gather(lr, idx, axis=0)
+            pi = tl.gather(li, idx, axis=0)
+            mr, mi = _complex_logaddexp(pr, pi, lr, li)
+            keep = lane >= d
+            lr = tl.where(keep, mr, lr)
+            li = tl.where(keep, mi, li)
+            d = d * 2
+        xr, xi = lr, li
+    return xr, xi
+
+
 @libentry()
 @triton.jit
 def _logcumsumexp_kernel(
@@ -162,7 +210,10 @@ def _logcumsumexp_kernel(
     # Padding lanes must not contribute to the scan.
     x = tl.where(mask, x, float("-inf"))
 
-    result = tl.associative_scan(x, 0, _logaddexp)
+    if _ASCEND_SCAN:
+        result = _ascend_lane_scan_real(x, BLOCK_SIZE)
+    else:
+        result = tl.associative_scan(x, 0, _logaddexp)
     tl.store(out + base + offsets * S, result.to(out.dtype.element_ty), mask=mask)
 
 
@@ -186,6 +237,7 @@ def _logcumsumexp_chunk_kernel(
     N,
     K,
     num_chunks,
+    ROW_BASE: tl.constexpr,
     CHUNK: tl.constexpr,
     IS_FP64: tl.constexpr,
 ):
@@ -199,7 +251,7 @@ def _logcumsumexp_chunk_kernel(
     ``chunk_total[r, j]`` holds the logaddexp total of chunks ``0..j`` of row
     ``r``, which is what the fan-in pass consumes.
     """
-    pid_r = tle.program_id(0)
+    pid_r = tle.program_id(0) + ROW_BASE
     pid_j = tle.program_id(1)
     base = _row_base(pid_r, N, K)
 
@@ -213,7 +265,10 @@ def _logcumsumexp_chunk_kernel(
     # Padding lanes are the identity of logaddexp, so the scan is unaffected.
     x = tl.where(mask, x, float("-inf"))
 
-    res = tl.associative_scan(x, 0, _logaddexp)
+    if _ASCEND_SCAN:
+        res = _ascend_lane_scan_real(x, CHUNK)
+    else:
+        res = tl.associative_scan(x, 0, _logaddexp)
     tl.store(out + base + offsets * K, res.to(out.dtype.element_ty), mask=mask)
     # The chunk total is the inclusive scan's last lane. It is picked by a
     # masked sum rather than by ``tl.max``, which would be wrong here: max
@@ -235,6 +290,7 @@ def _logcumsumexp_fanin_kernel(
     N,
     K,
     num_chunks,
+    ROW_BASE: tl.constexpr,
     CHUNK: tl.constexpr,
     IS_FP64: tl.constexpr,
 ):
@@ -245,7 +301,7 @@ def _logcumsumexp_fanin_kernel(
     single combine is exact, so the chunked result is the value a whole-row scan
     would produce.
     """
-    pid_r = tle.program_id(0)
+    pid_r = tle.program_id(0) + ROW_BASE
     pid_j = tle.program_id(1)
     base = _row_base(pid_r, N, K)
     acc_ty = tl.float64 if IS_FP64 else tl.float32
@@ -272,6 +328,7 @@ def _logcumsumexp_complex_chunk_kernel(
     N,
     K,
     num_chunks,
+    ROW_BASE: tl.constexpr,
     CHUNK: tl.constexpr,
     IS_FP64: tl.constexpr,
     REAL_INPUT: tl.constexpr,
@@ -284,7 +341,7 @@ def _logcumsumexp_complex_chunk_kernel(
     garbage (complex64 N=8192 disagreed with ATen by ~9.6, complex128 N=5000 by
     ~5.5e5). Each chunk therefore scans pairs through ``_complex_logaddexp``.
     """
-    pid_r = tle.program_id(0)
+    pid_r = tle.program_id(0) + ROW_BASE
     pid_j = tle.program_id(1)
     base = _row_base(pid_r, N, K)
 
@@ -311,7 +368,10 @@ def _logcumsumexp_complex_chunk_kernel(
     xr = tl.where(mask, xr, float("-inf"))
     xi = tl.where(mask, xi, 0.0)
 
-    res_r, res_i = tl.associative_scan((xr, xi), 0, _complex_logaddexp)
+    if _ASCEND_SCAN:
+        res_r, res_i = _ascend_lane_scan_complex(xr, xi, CHUNK)
+    else:
+        res_r, res_i = tl.associative_scan((xr, xi), 0, _complex_logaddexp)
     tl.store(out + dst, res_r.to(out.dtype.element_ty), mask=mask)
     tl.store(out + dst + 1, res_i.to(out.dtype.element_ty), mask=mask)
     # Same masked-sum extraction of the last lane as the real chunk kernel: a
@@ -334,11 +394,12 @@ def _logcumsumexp_complex_fanin_kernel(
     N,
     K,
     num_chunks,
+    ROW_BASE: tl.constexpr,
     CHUNK: tl.constexpr,
     IS_FP64: tl.constexpr,
 ):
     """Shift each complex chunk by the complex logaddexp of the earlier chunks."""
-    pid_r = tle.program_id(0)
+    pid_r = tle.program_id(0) + ROW_BASE
     pid_j = tle.program_id(1)
     base = _row_base(pid_r, N, K)
     acc_ty = tl.float64 if IS_FP64 else tl.float32
@@ -403,7 +464,10 @@ def _logcumsumexp_complex_kernel(
     xr = tl.where(mask, xr, float("-inf"))
     xi = tl.where(mask, xi, 0.0)
 
-    res_r, res_i = tl.associative_scan((xr, xi), 0, _complex_logaddexp)
+    if _ASCEND_SCAN:
+        res_r, res_i = _ascend_lane_scan_complex(xr, xi, BLOCK_SIZE)
+    else:
+        res_r, res_i = tl.associative_scan((xr, xi), 0, _complex_logaddexp)
     tl.store(out + dst, res_r.to(out.dtype.element_ty), mask=mask)
     tl.store(out + dst + 1, res_i.to(out.dtype.element_ty), mask=mask)
 
@@ -444,7 +508,10 @@ _MAX_SINGLE_BLOCK = 4096
 
 # Elements per chunk on the chunked path. Each chunk scans one block of this
 # width, and the inter-chunk carry is applied by a second pass.
-_CHUNK_ELEMS = 4096
+# Ascend's 192 KiB unified buffer cannot hold the live scan temporaries at
+# 4096 lanes ("ub overflow, requires 1835264 bits" for the fan-in kernel and
+# 3276800 bits for the chunk kernel); 1024 fits both.
+_CHUNK_ELEMS = 1024 if _ASCEND_SCAN.value else 4096
 
 # The complex chunked path uses a narrower tile: the complex combine's compile
 # time grows much more steeply with the block width than the real one's (~20 s
@@ -483,66 +550,107 @@ def _chunked_scan(
     chunk_total = torch.empty(rows, num_chunks, dtype=total_dtype, device=inp.device)
 
     warps = 8 if chunk > 2048 else 4
+    # Ascend caps the flattened launch grid (coreDim) at 65535 programs, so
+    # long rows with many chunks need several launches over row slices.
+    max_rows_per_launch = (
+        max(1, 65535 // max(1, num_chunks)) if _ASCEND_SCAN.value else rows
+    )
     with torch_device_fn.device(inp.device):
-        if is_complex:
-            # The imaginary totals are a separate buffer rather than a second
-            # row of ``chunk_total``: the two are consumed as distinct kernel
-            # arguments by the fan-in.
-            chunk_total_i = torch.empty(
-                rows, num_chunks, dtype=total_dtype, device=inp.device
-            )
-            _logcumsumexp_complex_chunk_kernel[(rows, num_chunks)](
-                src_view,
-                dst_view,
-                chunk_total,
-                chunk_total_i,
-                N,
-                K,
-                num_chunks,
-                CHUNK=chunk,
-                IS_FP64=acc_is_fp64,
-                REAL_INPUT=real_input,
-                num_warps=warps,
-            )
-            _logcumsumexp_complex_fanin_kernel[(rows, num_chunks)](
-                dst_view,
-                chunk_total,
-                chunk_total_i,
-                N,
-                K,
-                num_chunks,
-                CHUNK=chunk,
-                IS_FP64=acc_is_fp64,
-                num_warps=warps,
-            )
-            return
-        _logcumsumexp_chunk_kernel[(rows, num_chunks)](
-            src_view,
-            dst_view,
-            chunk_total,
-            N,
-            K,
-            num_chunks,
-            CHUNK=chunk,
-            IS_FP64=acc_is_fp64,
-            num_warps=warps,
-        )
-        _logcumsumexp_fanin_kernel[(rows, num_chunks)](
-            dst_view,
-            chunk_total,
-            N,
-            K,
-            num_chunks,
-            CHUNK=chunk,
-            IS_FP64=acc_is_fp64,
-            num_warps=warps,
-        )
+        for row0 in range(0, rows, max_rows_per_launch):
+            nrows = min(max_rows_per_launch, rows - row0)
+            if is_complex:
+                # The imaginary totals are a separate buffer rather than a second
+                # row of ``chunk_total``: the two are consumed as distinct kernel
+                # arguments by the fan-in.  The chunk kernels index rows by
+                # ``pid_r * num_chunks``; with ROW_BASE they address the full
+                # buffer, so allocate one per launch and slice it.
+                chunk_total_i = torch.empty(
+                    rows, num_chunks, dtype=total_dtype, device=inp.device
+                )
+                _logcumsumexp_complex_chunk_kernel[(nrows, num_chunks)](
+                    src_view,
+                    dst_view,
+                    chunk_total,
+                    chunk_total_i,
+                    N,
+                    K,
+                    num_chunks,
+                    ROW_BASE=row0,
+                    CHUNK=chunk,
+                    IS_FP64=acc_is_fp64,
+                    REAL_INPUT=real_input,
+                    num_warps=warps,
+                )
+                _logcumsumexp_complex_fanin_kernel[(nrows, num_chunks)](
+                    dst_view,
+                    chunk_total,
+                    chunk_total_i,
+                    N,
+                    K,
+                    num_chunks,
+                    ROW_BASE=row0,
+                    CHUNK=chunk,
+                    IS_FP64=acc_is_fp64,
+                    num_warps=warps,
+                )
+            else:
+                _logcumsumexp_chunk_kernel[(nrows, num_chunks)](
+                    src_view,
+                    dst_view,
+                    chunk_total,
+                    N,
+                    K,
+                    num_chunks,
+                    ROW_BASE=row0,
+                    CHUNK=chunk,
+                    IS_FP64=acc_is_fp64,
+                    num_warps=warps,
+                )
+                _logcumsumexp_fanin_kernel[(nrows, num_chunks)](
+                    dst_view,
+                    chunk_total,
+                    N,
+                    K,
+                    num_chunks,
+                    ROW_BASE=row0,
+                    CHUNK=chunk,
+                    IS_FP64=acc_is_fp64,
+                    num_warps=warps,
+                )
 
 
 def _logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
     if not isinstance(dim, int):
         raise TypeError(f"dim must be an int, but got {type(dim).__name__}")
     dim = _normalize_dim(inp, dim)
+
+    # On Ascend the lane-wise scan reads one block per row; a scan over a
+    # non-last dim yields a strided block whose vector layout ``tl.gather``
+    # miscompiles, so move the scanned axis last and copy back (the same
+    # density trick ``logcumsumexp_wrapper`` uses on npu).
+    if _ASCEND_SCAN.value and inp.ndim > 1 and dim != inp.ndim - 1:
+        moved = inp.movedim(dim, -1)
+        result = _logcumsumexp_wrapper(moved, moved.ndim - 1, dtype, None)
+        result = result.movedim(-1, dim)
+        if out is None:
+            return result.contiguous()
+        if out.device != inp.device:
+            raise RuntimeError(
+                "Expected all tensors to be on the same device, but got self "
+                f"is on {inp.device}, different from other tensors on {out.device}"
+            )
+        if out.dtype != result.dtype:
+            raise RuntimeError(
+                f"out must have dtype {result.dtype}, but got {out.dtype}"
+            )
+        if tuple(out.shape) != tuple(inp.shape):
+            out.resize_(inp.shape)
+        if out.is_contiguous():
+            out.copy_(result)
+        else:
+            tmp = out.transpose(dim, -1)
+            tmp.copy_(result.transpose(dim, -1))
+        return out
 
     result_dtype = _resolve_dtype(inp, dtype)
     if inp.is_complex() and not result_dtype.is_complex:

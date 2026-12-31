@@ -20,12 +20,41 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.contiguous import contiguous
-from flag_gems.ops.copy import copy_
-from flag_gems.ops.sort import sort_stable
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+# Ascend's msort_kernel cannot compile (the masked load's runtime ``other``
+# value is unsupported by TritonToLinalg there), and its vendor sort_stable
+# already sorts all the supported dtypes (including NaN payloads) correctly.
+_USE_VENDOR_SORT = runtime_device.vendor_name == "ascend"
+
 logger = logging.getLogger(__name__)
+
+
+def _vendor_copy_(dst, src):
+    """Resolve ``copy_`` through the vendor-aware ``flag_gems`` namespace.
+
+    The generic ``flag_gems.ops.copy.copy_`` mishandles strided 1-byte sources
+    (e.g. bool), which the Ascend override fixes; call the bound function so
+    the override is honoured.
+    """
+    import flag_gems
+
+    return flag_gems.copy_(dst, src)
+
+
+def _vendor_sort_stable(*args, **kwargs):
+    """Resolve ``sort_stable`` through the vendor-aware ``flag_gems`` namespace.
+
+    ``flag_gems.ops.sort`` is the generic CUDA-oriented radix sorter; on
+    backends that override ``sort_stable`` (e.g. Ascend), the override is bound
+    onto ``flag_gems.sort_stable`` at package import.  Calling the generic
+    module directly bypasses that override and fails to compile there.
+    """
+    import flag_gems
+
+    return flag_gems.sort_stable(*args, **kwargs)
 
 
 @libentry()
@@ -133,17 +162,33 @@ def _pad_value(dtype):
 
 def _msort_contiguous(inp, out):
     if inp.ndim == 0:
-        copy_(out, inp)
+        _vendor_copy_(out, inp)
         return
 
+    if inp.numel() == 0:
+        return
     n_rows = inp.shape[0]
-    if inp.numel() == 0 or n_rows == 1:
-        copy_(out, inp)
+    if n_rows == 1:
+        _vendor_copy_(out, inp)
+        return
+
+    # On Ascend, sort with the sorted axis last so the vendor sort_stable
+    # takes its vectorized row kernel (al.sort) for short rows; sorting dim=0
+    # directly falls back to the slow generic argsort path.
+    if _USE_VENDOR_SORT and n_rows <= 2048 and n_rows != 1:
+        transposed = inp.transpose(0, -1)
+        sorted_t, _ = _vendor_sort_stable(
+            transposed.contiguous(), stable=False, dim=-1, descending=False
+        )
+        # Write the transposed result back: the device transpose copy
+        # (out.copy_) is ~50x faster than the generic strided copy on Ascend
+        # for 2-byte / 1-byte layouts.
+        out.copy_(sorted_t.transpose(0, -1))
         return
 
     # Triton's bitonic sort is fastest for the common, bounded first dimension.
     # Keep the existing radix implementation as the large-dimension fallback.
-    if n_rows > 512:
+    if n_rows > 512 or _USE_VENDOR_SORT:
         radix_inp = inp
         if inp.dtype.is_floating_point:
             radix_inp = torch.empty_like(inp)
@@ -152,7 +197,9 @@ def _msort_contiguous(inp, out):
                 canonicalize_nan_kernel[(triton.cdiv(inp.numel(), block_size),)](
                     inp, radix_inp, inp.numel(), BLOCK_SIZE=block_size
                 )
-        values, indices = sort_stable(radix_inp, stable=False, dim=0, descending=False)
+        values, indices = _vendor_sort_stable(
+            radix_inp, stable=False, dim=0, descending=False
+        )
         if inp.dtype.is_floating_point:
             indices = contiguous(indices)
             with torch_device_fn.device(inp.device):
@@ -165,7 +212,7 @@ def _msort_contiguous(inp, out):
                     BLOCK_SIZE=1024,
                 )
         else:
-            copy_(out, values)
+            _vendor_copy_(out, values)
         return
 
     n_cols = inp.numel() // n_rows
@@ -211,7 +258,7 @@ def msort_out(inp, *, out):
     ):
         # Preserve all source values before resize or any cross-program stores.
         source = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
-        copy_(source, inp)
+        _vendor_copy_(source, inp)
         inp = source
     if out.shape != inp.shape:
         out.resize_(inp.shape)
@@ -222,5 +269,5 @@ def msort_out(inp, *, out):
         contiguous_inp = contiguous(inp)
         contiguous_out = torch.empty_like(contiguous_inp)
         _msort_contiguous(contiguous_inp, contiguous_out)
-        copy_(out, contiguous_out)
+        _vendor_copy_(out, contiguous_out)
     return out

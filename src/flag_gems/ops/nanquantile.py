@@ -22,12 +22,31 @@ from torch import Tensor
 
 from flag_gems.ops.contiguous import contiguous
 from flag_gems.ops.copy import copy_
-from flag_gems.ops.sort import sort_stable
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
+
+# Ascend's tl.sort miscompiles masked/partially-filled tiles and the int64
+# binary search in the gather kernel does not lower; on Ascend every reduction
+# length goes through the vendor sort_stable plus a count/gather pair.
+_USE_VENDOR_SORT = runtime_device.vendor_name == "ascend"
+
+
+def _vendor_sort_stable(*args, **kwargs):
+    """Resolve ``sort_stable`` through the vendor-aware ``flag_gems`` namespace.
+
+    ``flag_gems.ops.sort`` is the generic CUDA-oriented radix sorter; on
+    backends that override ``sort_stable`` (e.g. Ascend), the override is bound
+    onto ``flag_gems.sort_stable`` at package import.  Calling the generic
+    module directly bypasses that override and fails to compile there.
+    """
+    import flag_gems
+
+    return flag_gems.sort_stable(*args, **kwargs)
+
 
 INTERPOLATION_METHODS = ("linear", "lower", "higher", "nearest", "midpoint")
 INTERPOLATION_CODES = {name: code for code, name in enumerate(INTERPOLATION_METHODS)}
@@ -210,6 +229,74 @@ def _nanquantile_gather_kernel(
     )
 
 
+@libentry()
+@triton.jit
+def _nanquantile_ascend_prepare_kernel(
+    inp,
+    keys,
+    counts,
+    reduction_size,
+    BLOCK: tl.constexpr,
+):
+    """Replace NaN with +inf (sorts last) and record the valid count per row."""
+    row = ext.program_id(0)
+    base = row.to(tl.int64) * reduction_size
+    nan_acc = tl.zeros((BLOCK,), dtype=tl.int32)
+    for start in range(0, reduction_size, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < reduction_size
+        v = tl.load(inp + base + offs, mask=mask, other=0.0)
+        is_nan = mask & (v != v)
+        nan_acc += is_nan.to(tl.int32)
+        tl.store(keys + base + offs, tl.where(is_nan, float("inf"), v), mask=mask)
+    tl.store(counts + row, reduction_size - tl.sum(nan_acc, axis=0))
+
+
+@libentry()
+@triton.jit
+def _nanquantile_ascend_gather_kernel(
+    sorted_inp,
+    counts,
+    q,
+    out,
+    reduction_size,
+    q_size,
+    BLOCK_Q: tl.constexpr,
+    interpolation: tl.constexpr,
+):
+    row = ext.program_id(0)
+    q_offsets = ext.program_id(1) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    compute_type = sorted_inp.dtype.element_ty
+    valid_q = q_offsets < q_size
+    count = tl.load(counts + row)
+    q_values = tl.load(q + q_offsets, mask=valid_q, other=0.0).to(compute_type)
+    last_valid = tl.maximum(count - 1, 0).to(compute_type)
+    ranks = last_valid * q_values
+    lower = tl.floor(ranks).to(tl.int64)
+    upper = tl.ceil(ranks).to(tl.int64)
+    base = row.to(tl.int64) * reduction_size
+    lower_values = tl.load(sorted_inp + base + lower, mask=valid_q, other=0.0)
+    upper_values = tl.load(sorted_inp + base + upper, mask=valid_q, other=0.0)
+
+    if interpolation == 0:
+        result = lower_values + (upper_values - lower_values) * (
+            ranks - lower.to(compute_type)
+        )
+    elif interpolation == 1:
+        result = lower_values
+    elif interpolation == 2:
+        result = upper_values
+    elif interpolation == 3:
+        rounded = tl_extra_shim.rint(ranks).to(tl.int64)
+        result = tl.where(rounded == upper, upper_values, lower_values)
+    else:
+        result = lower_values + (upper_values - lower_values) * 0.5
+
+    result = tl.where(count == 0, float("nan"), result)
+    out_offsets = row.to(tl.int64) * q_size + q_offsets
+    tl.store(out + out_offsets, result, mask=valid_q)
+
+
 def _validate_args(inp, q, dim, interpolation, out):
     if inp.dtype not in (torch.float32, torch.float64):
         raise RuntimeError(
@@ -332,7 +419,33 @@ def _nanquantile_impl(
     if q_size:
         if reduction_size:
             with torch_device_fn.device(inp.device):
-                if reduction_size <= MAX_BITONIC_SIZE:
+                if _USE_VENDOR_SORT:
+                    keys = torch.empty_like(reduced)
+                    counts = torch.empty(n_rows, dtype=torch.int32, device=inp.device)
+                    _nanquantile_ascend_prepare_kernel[(n_rows,)](
+                        reduced,
+                        keys,
+                        counts,
+                        reduction_size,
+                        BLOCK=min(triton.next_power_of_2(reduction_size), 1024),
+                    )
+                    sorted_values, _ = _vendor_sort_stable(
+                        keys, stable=False, dim=-1, descending=False
+                    )
+                    block_q = min(triton.next_power_of_2(q_size), 16)
+                    _nanquantile_ascend_gather_kernel[
+                        (n_rows, triton.cdiv(q_size, block_q))
+                    ](
+                        sorted_values,
+                        counts,
+                        q_contiguous,
+                        internal,
+                        reduction_size,
+                        q_size,
+                        BLOCK_Q=block_q,
+                        interpolation=INTERPOLATION_CODES[interpolation],
+                    )
+                elif reduction_size <= MAX_BITONIC_SIZE:
                     block_m = triton.next_power_of_2(reduction_size)
                     block_q = min(triton.next_power_of_2(q_size), 16)
                     _nanquantile_bitonic_kernel[(n_rows, triton.cdiv(q_size, block_q))](
@@ -351,7 +464,7 @@ def _nanquantile_impl(
                     _sort_keys_kernel[(triton.cdiv(reduced.numel(), 1024),)](
                         reduced, keys, reduced.numel(), BLOCK_SIZE=1024
                     )
-                    sorted_values, _ = sort_stable(
+                    sorted_values, _ = _vendor_sort_stable(
                         keys, stable=False, dim=-1, descending=False
                     )
                     grid = lambda meta: (
@@ -379,7 +492,8 @@ def _nanquantile_impl(
         if direct_out:
             return out
         out.resize_(result.shape)
-        copy_(out, result)
+        if result.numel():
+            copy_(out, result)
         return out
     return result
 

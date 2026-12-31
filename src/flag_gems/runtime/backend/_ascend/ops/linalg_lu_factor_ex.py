@@ -6,11 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.linalg_lu_factor_ex import _LU_BWD_BLOCK
 from flag_gems.ops.linalg_lu_factor_ex import (
-    _linalg_lu_factor_ex_impl as _generic_lu_factor_ex_impl,
-)
-from flag_gems.ops.linalg_lu_factor_ex import (
+    _LU_BWD_BLOCK,
     _lu_factor_ex_assemble_tall_kernel,
     _lu_factor_ex_assemble_wide_kernel,
     _lu_factor_ex_batched_matmul,
@@ -504,7 +501,10 @@ def linalg_lu_factor_ex_backward(grad, LU, pivots, *, pivot=True):
 class _LinalgLUFactorExBackward(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, pivot):
-        res = _generic_lu_factor_ex_impl(input, pivot=pivot)
+        # Use the Ascend implementation: the generic kernel does not compile
+        # on Ascend (BiShengHIR) and its blocked path bypasses the Ascend
+        # linalg_lu_factor override.
+        res = _linalg_lu_factor_ex_impl(input, pivot=pivot)
         lu, pivots, info = res.LU, res.pivots, res.info
         ctx.save_for_backward(lu, pivots)
         ctx.pivot = pivot

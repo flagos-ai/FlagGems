@@ -391,9 +391,13 @@ def _sort_impl(inp, dim, descending):
     n = inp.shape[dim] if rank else 1
     if inp.numel() > 0:
         validate_sort_extent(n, inp.numel() // n)
+    # _sort_long_rows tiles the row in 2048-wide blocks and merges in fixed
+    # passes, so its memory use does not grow with n; the generic merge sorter
+    # falls over on long rows (argsort_tiles uint32->uint64 cast on Ascend), so
+    # route every long row through it.
     if (
         inp.numel() > 0
-        and 2048 < n <= 262144
+        and n > 2048
         and dim == rank - 1
         and inp.is_contiguous()
         and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -463,14 +467,19 @@ def _sort_impl(inp, dim, descending):
                 num_stages=1,
             )
         return out, indices
+    # The argsort kernels cannot take i1 storage (the TritonToLinalg store
+    # verifier rejects i1 stores), so sort bools as uint8 and restore the bool
+    # output view.
+    bool_input = inp.dtype == torch.bool
+    work_inp = inp.view(torch.uint8) if bool_input else inp
     # A stable ordering also satisfies the unstable interface. Keep both entry
     # points on the existing Ascend argsort paths, including their tie handling.
-    indices = _argsort_impl(inp, dim, descending, allow_ascendc=False)
+    indices = _argsort_impl(work_inp, dim, descending, allow_ascendc=False)
     with torch_device_fn.device(inp.device):
         sort_gather_kernel[(min(triton.cdiv(inp.numel(), 1024), 32768),)](
-            inp,
+            work_inp,
             indices,
-            out,
+            out.view(torch.uint8) if bool_input else out,
             inp.numel(),
             tuple(inp.shape),
             tuple(inp.stride()),
