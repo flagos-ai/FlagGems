@@ -112,11 +112,9 @@ def test_fake_quantize_tensor_qparams_extreme_values(dtype, enabled):
             (QUANT_MAX - zero.item()) * scale.item(), dtype=dtype
         )
     else:
-        expected_out = expected[0].cpu()
-    torch.testing.assert_close(
-        actual[0].cpu(), expected_out, rtol=0, atol=0, equal_nan=True
-    )
-    torch.testing.assert_close(actual[1].cpu(), expected[1].cpu(), rtol=0, atol=0)
+        expected_out = expected[0]
+    utils.gems_assert_equal(actual[0], expected_out, equal_nan=True)
+    utils.gems_assert_equal(actual[1], expected[1])
     if not enabled:
         bits = torch.int32 if dtype == torch.float32 else torch.int16
         assert torch.equal(actual[0].cpu().view(bits), inp.view(bits))
