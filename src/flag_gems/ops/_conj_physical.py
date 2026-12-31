@@ -23,6 +23,29 @@ from flag_gems.ops.copy import copy_
 logger = logging.getLogger(__name__)
 
 
+def _copy_into(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Copy ``src`` into ``dst`` via Triton ``copy_``, preserving complex bits.
+
+    Complex tensors are copied through ``torch.view_as_real`` (and ``int64``
+    for ``float64`` components) so they stay on the Triton path instead of
+    falling back to ``aten::_copy_from`` (unsupported on Ascend) or hitting
+    64-bit float vector-broadcast limits. Non-contiguous sources are
+    materialized first so ``copy_`` avoids strided pointwise loads on gappy
+    views (e.g. ``base[:, ::2]``).
+    """
+    if dst.numel() == 0:
+        return
+    if dst.is_complex():
+        dst = torch.view_as_real(dst)
+        src = torch.view_as_real(src)
+        if dst.dtype == torch.float64:
+            dst = dst.view(torch.int64)
+            src = src.view(torch.int64)
+    if not src.is_contiguous():
+        src = src.contiguous()
+    copy_(dst, src)
+
+
 def _materialize(input: torch.Tensor) -> torch.Tensor:
     """Copy ``input`` into a fresh tensor with the layout ATen would produce.
 
@@ -34,8 +57,7 @@ def _materialize(input: torch.Tensor) -> torch.Tensor:
     expanded views) come back contiguous.
     """
     out = torch.empty_like(input)
-    if out.numel() != 0:
-        copy_(out, input)
+    _copy_into(out, input)
     return out
 
 
@@ -67,8 +89,7 @@ def _conj_physical(input: torch.Tensor) -> torch.Tensor:
         # the FlagGems copy.
         tmp = torch.empty_like(src)
         launch_conj_physical(src, tmp)
-        if tmp.numel() != 0:
-            copy_(output, tmp)
+        _copy_into(output, tmp)
 
     return output
 
@@ -82,13 +103,11 @@ def _conj_physical_out(input: torch.Tensor, *, out: torch.Tensor) -> torch.Tenso
         out.resize_(input.shape)
 
     if input.is_conj():
-        if out.numel() != 0:
-            copy_(out, input.conj())
+        _copy_into(out, input.conj())
         return out
 
     if not input.is_complex():
-        if out.numel() != 0:
-            copy_(out, input)
+        _copy_into(out, input)
         return out
 
     src = input if input.is_contiguous() else input.contiguous()
@@ -100,8 +119,7 @@ def _conj_physical_out(input: torch.Tensor, *, out: torch.Tensor) -> torch.Tenso
         # through them), which the flat kernel cannot address directly.
         tmp = torch.empty_like(src)
         launch_conj_physical(src, tmp)
-        if tmp.numel() != 0:
-            copy_(out, tmp)
+        _copy_into(out, tmp)
 
     return out
 
