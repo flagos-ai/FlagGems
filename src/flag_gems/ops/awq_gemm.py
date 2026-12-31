@@ -157,71 +157,71 @@ def awq_gemm_kernel(
 ):
     BLOCK_SIZE_K_PACK: tl.constexpr = BLOCK_SIZE_K // 8
 
-    pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    num_pid_in_group = GROUP_SIZE_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_SIZE_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
+    num_tiles = num_pid_m * num_pid_n
+    for pid in range(tl.program_id(axis=0), num_tiles, tl.num_programs(axis=0)):
+        num_pid_in_group = GROUP_SIZE_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_SIZE_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
 
-    # Modulo offsets keep out-of-range loads in-bounds; stores are masked.
-    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
-    offs_k = tl.arange(0, BLOCK_SIZE_K)
-    offs_kp = tl.arange(0, BLOCK_SIZE_K_PACK)
+        # Modulo offsets keep out-of-range loads in-bounds; stores are masked.
+        offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
+        offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        offs_k = tl.arange(0, BLOCK_SIZE_K)
+        offs_kp = tl.arange(0, BLOCK_SIZE_K_PACK)
 
-    a_ptrs = A + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
-    b_ptrs = Qweight + offs_kp[:, None] * stride_qk + offs_bn[None, :] * stride_qn
+        a_ptrs = A + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = Qweight + offs_kp[:, None] * stride_qk + offs_bn[None, :] * stride_qn
 
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for k0 in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        k_start = k0 * BLOCK_SIZE_K
-        a = tl.load(a_ptrs).to(COMPUTE_DTYPE)
-        b_packed = tl.load(b_ptrs)  # (BLOCK_SIZE_K // 8, BLOCK_SIZE_N) int32
-        b_codes = _unpack_k8(b_packed, BLOCK_SIZE_K_PACK, BLOCK_SIZE_N)
-        b = b_codes.to(COMPUTE_DTYPE)  # (BLOCK_SIZE_K, BLOCK_SIZE_N)
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        for k0 in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+            k_start = k0 * BLOCK_SIZE_K
+            a = tl.load(a_ptrs).to(COMPUTE_DTYPE)
+            b_packed = tl.load(b_ptrs)  # (BLOCK_SIZE_K // 8, BLOCK_SIZE_N) int32
+            b_codes = _unpack_k8(b_packed, BLOCK_SIZE_K_PACK, BLOCK_SIZE_N)
+            b = b_codes.to(COMPUTE_DTYPE)  # (BLOCK_SIZE_K, BLOCK_SIZE_N)
 
-        g = k_start // group_size
-        if HAS_ZEROS:
-            # Per-column zero codes: nibble (offs_bn % 8) of the packed word
-            # at column offs_bn // 8. `offs_bn` is wrapped so loads stay
-            # in-bounds even when BLOCK_SIZE_N > N.
-            z_packed = tl.load(Qzeros + g * stride_zg + (offs_bn // 8) * stride_zn)
-            z_codes = (z_packed >> (4 * (offs_bn % 8))) & 0xF  # (BLOCK_SIZE_N,)
-            z = tl.broadcast_to(
-                tl.reshape(z_codes.to(COMPUTE_DTYPE), (1, BLOCK_SIZE_N)),
-                (BLOCK_SIZE_K, BLOCK_SIZE_N),
+            g = k_start // group_size
+            if HAS_ZEROS:
+                # Per-column zero codes: nibble (offs_bn % 8) of the packed word
+                # at column offs_bn // 8. `offs_bn` is wrapped so loads stay
+                # in-bounds even when BLOCK_SIZE_N > N.
+                z_packed = tl.load(Qzeros + g * stride_zg + (offs_bn // 8) * stride_zn)
+                z_codes = (z_packed >> (4 * (offs_bn % 8))) & 0xF  # (BLOCK_SIZE_N,)
+                z = tl.broadcast_to(
+                    tl.reshape(z_codes.to(COMPUTE_DTYPE), (1, BLOCK_SIZE_N)),
+                    (BLOCK_SIZE_K, BLOCK_SIZE_N),
+                )
+            else:
+                z = tl.zeros((BLOCK_SIZE_K, BLOCK_SIZE_N), dtype=COMPUTE_DTYPE)
+
+            scale = tl.load(Scales + g * stride_sg + offs_bn * stride_sn)  # (N,)
+            s = tl.broadcast_to(
+                tl.reshape(scale, (1, BLOCK_SIZE_N)), (BLOCK_SIZE_K, BLOCK_SIZE_N)
             )
+
+            w = (b - z) * s  # (BLOCK_SIZE_K, BLOCK_SIZE_N)
+            accumulator = tl.dot(a, w, acc=accumulator)
+
+            a_ptrs += BLOCK_SIZE_K * stride_ak
+            b_ptrs += BLOCK_SIZE_K_PACK * stride_qk
+
+        if C.dtype.element_ty == tl.bfloat16:
+            c = accumulator.to(tl.bfloat16)
+        elif C.dtype.element_ty == tl.float16:
+            c = accumulator.to(tl.float16)
         else:
-            z = tl.zeros((BLOCK_SIZE_K, BLOCK_SIZE_N), dtype=COMPUTE_DTYPE)
+            c = accumulator.to(tl.float32)
 
-        scale = tl.load(Scales + g * stride_sg + offs_bn * stride_sn)  # (N,)
-        s = tl.broadcast_to(
-            tl.reshape(scale, (1, BLOCK_SIZE_N)), (BLOCK_SIZE_K, BLOCK_SIZE_N)
-        )
-
-        w = (b - z) * s  # (BLOCK_SIZE_K, BLOCK_SIZE_N)
-        accumulator = tl.dot(a, w, acc=accumulator)
-
-        a_ptrs += BLOCK_SIZE_K * stride_ak
-        b_ptrs += BLOCK_SIZE_K_PACK * stride_qk
-
-    if C.dtype.element_ty == tl.bfloat16:
-        c = accumulator.to(tl.bfloat16)
-    elif C.dtype.element_ty == tl.float16:
-        c = accumulator.to(tl.float16)
-    else:
-        c = accumulator.to(tl.float32)
-
-    offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = C + offs_cm[:, None] * stride_cm + offs_cn[None, :] * stride_cn
-    c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, c, mask=c_mask)
-
+        offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        c_ptrs = C + offs_cm[:, None] * stride_cm + offs_cn[None, :] * stride_cn
+        c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+        tl.store(c_ptrs, c, mask=c_mask)
 
 def awq_gemm(
     input: torch.Tensor,
@@ -288,9 +288,14 @@ def awq_gemm(
         config["num_stages"] = min(config["num_stages"], 2)
 
     def grid(META):
-        return (
-            triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+        total = triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(
+            N, META["BLOCK_SIZE_N"]
         )
+        # Ascend caps coreDim at 65535; the kernel grid-strides the remaining
+        # tiles so large M/N shapes still cover every output block.
+        if input.device.type != "cuda":
+            return (min(total, 65535),)
+        return (total,)
 
     awq_gemm_kernel[grid](
         input,
