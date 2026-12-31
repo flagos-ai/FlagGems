@@ -224,9 +224,12 @@ def masked_scatter(inp, mask, source):
         inp.shape, mask.shape
     ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
 
-    mask = mask.expand_as(inp)
-
-    out = inp.clone()
+    # The result takes the broadcast shape of `inp` and `mask` (mask may be
+    # larger than inp, e.g. inp (1, 3) vs mask (2, 3)); expanding mask to inp
+    # fails in that case.
+    shape = torch.broadcast_shapes(inp.shape, mask.shape)
+    out = inp.expand(shape).clone()
+    mask = mask.expand(shape)
     if not out.is_contiguous():
         out = out.contiguous()
     if not mask.is_contiguous():
