@@ -1020,10 +1020,10 @@ def test_div_cpu_0dim_tensor(order, rounding_mode, dtype):
     ref_inp = utils.to_reference(inp, False)
     ref_other = utils.to_reference(other, False)
     if order == "tensor_first":
-        ref_out = torch.div(ref_inp, ref_other, rounding_mode=rounding_mode)
+        ref_out = utils.ref_div_rounding(ref_inp, ref_other, rounding_mode)
         res_out = flag_gems.ops.div_mode(inp, other, rounding_mode=rounding_mode)
     else:
-        ref_out = torch.div(ref_other, ref_inp, rounding_mode=rounding_mode)
+        ref_out = utils.ref_div_rounding(ref_other, ref_inp, rounding_mode)
         res_out = flag_gems.ops.div_mode(other, inp, rounding_mode=rounding_mode)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
