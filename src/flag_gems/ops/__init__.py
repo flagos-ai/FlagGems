@@ -420,6 +420,9 @@ from flag_gems.ops._scaled_grouped_mm_v2 import _scaled_grouped_mm_v2
 from flag_gems.ops._scaled_mm_v2 import _scaled_mm_v2
 from flag_gems.ops._slow_conv2d_backward import _slow_conv2d_backward
 from flag_gems.ops._slow_conv2d_backward import (
+    _slow_conv2d_backward as slow_conv2d_backward,
+)
+from flag_gems.ops._slow_conv2d_backward import (
     _slow_conv2d_backward as slow_conv2d_forward_backward,
 )
 from flag_gems.ops._slow_conv2d_forward import _slow_conv2d_forward
@@ -460,6 +463,9 @@ from flag_gems.ops._sparse_semi_structured_apply_dense import (
     _sparse_semi_structured_apply_dense,
 )
 from flag_gems.ops._sparse_semi_structured_linear import _sparse_semi_structured_linear
+from flag_gems.ops._sparse_semi_structured_linear import (
+    _sparse_semi_structured_linear as sparse_semi_structured_linear,
+)
 from flag_gems.ops._sparse_semi_structured_mm import _sparse_semi_structured_mm
 from flag_gems.ops._sparse_semi_structured_mm import (
     _sparse_semi_structured_mm as sparse_semi_structured_mm,
@@ -3751,6 +3757,7 @@ __all__ = [
     "slice_scatter",
     "slice_scatter_backward",
     "slogdet",
+    "slow_conv2d_backward",
     "slow_conv2d_forward_backward",
     "slow_conv_dilated2d",
     "slow_conv_dilated2d_backward",
@@ -3817,6 +3824,7 @@ __all__ = [
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
     "sparse_semi_structured_addmm",
+    "sparse_semi_structured_linear",
     "sparse_semi_structured_mm",
     "sparse_softmax_backward_data",
     "sparse_sparse_matmul_backward",
