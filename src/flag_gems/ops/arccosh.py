@@ -104,6 +104,12 @@ def arccosh(A):
 
 def arccosh_out(A, out):
     logger.debug("GEMS ARCCOSH_OUT")
+    if not out.dtype.is_floating_point:
+        # ATen rejects an integer/bool out buffer for the float result
+        # (INT_TO_FLOAT promotion), exactly like arctanh.out.
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{out.dtype}"
+        )
     x = A.contiguous()
     n_elements = x.numel()
     if out.is_contiguous():

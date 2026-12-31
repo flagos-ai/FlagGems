@@ -36,6 +36,26 @@ def test_true_divide(shape, dtype):
 
 
 @pytest.mark.div_tensor
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_true_divide_small_int(shape, dtype):
+    # ATen true_divide promotes integer inputs to float32 (INT_TO_FLOAT);
+    # divisors stay non-zero so the quotient is finite.
+    inp1 = torch.randint(-128, 128, shape, dtype=torch.int32, device=flag_gems.device)
+    inp2 = torch.randint(1, 9, shape, dtype=torch.int32, device=flag_gems.device)
+    inp1 = inp1.to(dtype)
+    inp2 = inp2.to(dtype)
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.true_divide(ref_inp1, ref_inp2)
+    res_out = flag_gems.true_divide(inp1, inp2)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.div_tensor
 @pytest.mark.parametrize("reverse", [False, True])
 def test_true_divide_broadcast_singleton_axis(reverse):
     # Keep distinct values behind the view so a nonzero broadcast stride

@@ -30,8 +30,6 @@
 - cholesky_solve_helper
 - clone_backward
 - coalesced_
-- compute_linear_combination
-- compute_linear_combination_out
 - conj_copy
 - conj_copy_out
 - conv1d_padding

@@ -2074,6 +2074,11 @@ from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
 
 # Keep the operator IDs and the ATen overload names bound to the same kernels.
+# Public aliases: the conf/operators.yaml ids compute_linear_combination{,_out}
+# require same-named __all__ exports once their operator is touched by a PR
+# (tools/ci_checks/check_exported_symbols.py).
+compute_linear_combination = _compute_linear_combination
+compute_linear_combination_out = _compute_linear_combination_out
 foreach_acos = _foreach_acos
 foreach_add_tensor = _foreach_add_Tensor
 foreach_add_tensor_ = _foreach_add__Tensor
@@ -2754,6 +2759,8 @@ __all__ = [
     "column_stack_out",
     "combinations",
     "complex_backward",
+    "compute_linear_combination",
+    "compute_linear_combination_out",
     "concat",
     "concatenate",
     "conj",
