@@ -59,6 +59,7 @@ from .avg_pool3d import avg_pool3d, avg_pool3d_backward
 from .bernoulli import bernoulli
 from .bernoulli_ import bernoulli_
 from .binary_cross_entropy_backward import binary_cross_entropy_backward
+from .bincount import bincount
 from .bitwise_and import (
     bitwise_and_scalar,
     bitwise_and_scalar_,
@@ -396,6 +397,7 @@ __all__ = [
     "bernoulli",
     "bernoulli_",
     "binary_cross_entropy_backward",
+    "bincount",
     "bitwise_and_scalar",
     "bitwise_and_scalar_",
     "bitwise_and_scalar_tensor",
