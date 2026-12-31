@@ -37,12 +37,17 @@ except ImportError:
     VLLM_AVAILABLE = False
 
 
-FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported else []
+ASCEND_FP8 = (
+    flag_gems.vendor_name == "ascend"
+    and hasattr(torch, "float8_e4m3fn")
+    and flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+)
+FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported or ASCEND_FP8 else []
 
 # Vendors listed here have no vLLM/DeepGEMM reference kernel (it is CUDA Hopper
 # only), so they are validated against the dequantized torch reference instead
 # of being skipped as a whole file.
-TORCH_REFERENCE_VENDORS = ("enflame",)
+TORCH_REFERENCE_VENDORS = ("enflame", "ascend")
 USE_DEEPGEMM_REFERENCE = flag_gems.vendor_name not in TORCH_REFERENCE_VENDORS
 
 pytestmark = pytest.mark.skipif(
@@ -153,7 +158,7 @@ def test_fp8_mqa_logits(clean_logits: bool):
     ref_ks = utils.to_reference(cu_seqlen_ks)
     ref_ke = utils.to_reference(cu_seqlen_ke)
 
-    if DEEPGEMM_AVAILABLE and ref_q.device.type == "cuda":
+    if DEEPGEMM_AVAILABLE and fp8_mqa_logits is not None and ref_q.is_cuda:
         ref_out = fp8_mqa_logits(
             ref_q, ref_kv, ref_weights, ref_ks, ref_ke, clean_logits
         )
@@ -213,7 +218,7 @@ def test_fp8_mqa_logits_param(M: int, N: int, H: int, D: int):
     ref_ks = utils.to_reference(cu_seqlen_ks)
     ref_ke = utils.to_reference(cu_seqlen_ke)
 
-    if DEEPGEMM_AVAILABLE and ref_q.device.type == "cuda":
+    if DEEPGEMM_AVAILABLE and fp8_mqa_logits is not None and ref_q.is_cuda:
         ref_out = fp8_mqa_logits(
             ref_q, ref_kv, ref_weights, ref_ks, ref_ke, clean_logits
         )

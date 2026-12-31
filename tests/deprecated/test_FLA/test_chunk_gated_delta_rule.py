@@ -22,14 +22,17 @@ import flag_gems
 _TRITON_ALLOCATOR_READY = False
 
 
-def _cuda_available() -> bool:
+def _device_available() -> bool:
+    if flag_gems.vendor_name == "ascend":
+        return flag_gems.runtime.torch_device_fn.is_available()
     return torch.cuda.is_available() and flag_gems.device == "cuda"
 
 
 pytestmark = [
     pytest.mark.chunk_gated_delta_rule,
     pytest.mark.skipif(
-        not _cuda_available(), reason="chunk gated delta rule tests require CUDA"
+        not _device_available(),
+        reason="chunk gated delta rule tests require CUDA or NPU",
     ),
 ]
 
@@ -39,7 +42,7 @@ def _install_triton_allocator():
     global _TRITON_ALLOCATOR_READY
     if (
         _TRITON_ALLOCATOR_READY
-        or not _cuda_available()
+        or not _device_available()
         or not hasattr(triton, "set_allocator")
     ):
         return

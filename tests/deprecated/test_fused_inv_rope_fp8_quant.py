@@ -62,6 +62,9 @@ def _pack_ue8m0_scales(scales):
 
 
 def _unpack_ue8m0_scales(scale_packed, chunks_per_head):
+    original_device = scale_packed.device
+    if flag_gems.vendor_name == "ascend":
+        scale_packed = scale_packed.cpu()
     shifts = (
         torch.arange(chunks_per_head, device=scale_packed.device, dtype=torch.int32) * 8
     )
@@ -69,7 +72,7 @@ def _unpack_ue8m0_scales(scale_packed, chunks_per_head):
     scale_bits = (ue8m0_bytes << 23).contiguous().view(torch.float32)
     return scale_bits.reshape(
         *scale_packed.shape[:-1], scale_packed.shape[-1] * chunks_per_head
-    )
+    ).to(original_device)
 
 
 def _dequantize(o_fp8, scale, heads_per_group, quant_group_size):
@@ -180,15 +183,20 @@ def _unfused_inv_rope_fp8_quant(
     quant_group_size=QUANT_GROUP_SIZE,
     tma_aligned_scales=False,
 ):
-    cos = cos_sin_cache[:, : rope_dim // 2]
-    sin = -cos_sin_cache[:, rope_dim // 2 :]
+    if flag_gems.vendor_name == "ascend":
+        o_rot = _reference_inv_rope(
+            o, positions, cos_sin_cache, nope_dim=nope_dim, rope_dim=rope_dim
+        )
+    else:
+        cos = cos_sin_cache[:, : rope_dim // 2]
+        sin = -cos_sin_cache[:, rope_dim // 2 :]
 
-    o_nope = o[..., :nope_dim]
-    o_rope = o[..., nope_dim:]
-    o_rope_rot, _ = flag_gems.apply_rotary_pos_emb(
-        o_rope, o_rope, cos, sin, position_ids=positions, rotary_interleaved=True
-    )
-    o_rot = torch.cat((o_nope, o_rope_rot), dim=-1)
+        o_nope = o[..., :nope_dim]
+        o_rope = o[..., nope_dim:]
+        o_rope_rot, _ = flag_gems.apply_rotary_pos_emb(
+            o_rope, o_rope, cos, sin, position_ids=positions, rotary_interleaved=True
+        )
+        o_rot = torch.cat((o_nope, o_rope_rot), dim=-1)
 
     num_tokens = o.shape[0]
     d = heads_per_group * o.shape[-1]

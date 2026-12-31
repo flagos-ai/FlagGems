@@ -421,3 +421,18 @@ def test_argsort_merge_buffer_parity(n, dtype):
     expected = torch.argsort(host, dim=0, descending=True)
     actual = flag_gems.argsort(inp, dim=0, descending=True)
     utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.argsort
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend short-row sort")
+@pytest.mark.parametrize("n", [16, 17, 32, 33, 64, 65])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_argsort_bitonic_n(n, dtype):
+    torch.manual_seed(42)
+    x = torch.randn(n, dtype=dtype, device=flag_gems.device)
+
+    ref_value, ref_index = torch.sort(utils.to_reference(x), stable=True)
+    res_value, res_index = flag_gems.sort(x, dim=-1, descending=False)
+    utils.gems_assert_close(res_value, ref_value, dtype)
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(flag_gems.argsort(x, dim=-1, descending=False), ref_index)

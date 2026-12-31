@@ -26,7 +26,44 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.utils.triton_version_utils import has_triton_tle
+
+# On Ascend NPU, the Unified Buffer (UB) is limited to 216 KB (1769472 bits).
+# Three write-level optimizations reduce UB without changing tile size:
+#   1. Transposed acc ([BDP, BH] / [HEAD_DIM_V, BLOCK_H]) avoids kv_blk.trans()
+#      / v_c.trans() copies in P@V.  Only tiny exp_qk_t ([BK, BH]) is transposed.
+#   2. Interleaved dequant + QK^T: half0 fp32 temporaries (kv_fp8_f32, scale_01)
+#      are freed before half1 dequant begins, halving the dequant peak UB.
+#   3. Single .to(float32) + single multiply in dequant (no branch duplication).
+_IS_ASCEND = _runtime_device.vendor_name == "ascend"
+
+if _IS_ASCEND:
+    _SPARSE_DECODE_CONFIGS = [
+        triton.Config({"BK": 32, "BH": 16}, num_warps=4, num_stages=1),
+    ]
+    _DENSE_DECODE_CONFIGS = [
+        triton.Config({"BLOCK_H": 16, "BLOCK_N": 32}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_H": 8, "BLOCK_N": 32}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_H": 4, "BLOCK_N": 32}, num_warps=2, num_stages=1),
+        triton.Config({"BLOCK_H": 8, "BLOCK_N": 16}, num_warps=2, num_stages=1),
+        triton.Config({"BLOCK_H": 4, "BLOCK_N": 16}, num_warps=2, num_stages=1),
+    ]
+else:
+    _SPARSE_DECODE_CONFIGS = [
+        triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=4),
+    ]
+    _DENSE_DECODE_CONFIGS = [
+        triton.Config({"BLOCK_H": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_H": 64, "BLOCK_N": 64}, num_warps=8, num_stages=3),
+    ]
+
+# MODEL1 kernel is overridden by the Ascend backend at dispatch time.
+_SPARSE_DECODE_MODEL1_CONFIGS = [
+    triton.Config({"BK": 32, "BH": 64}, num_warps=4, num_stages=1),
+    triton.Config({"BK": 32, "BH": 64}, num_warps=8, num_stages=1),
+]
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -107,10 +144,7 @@ def get_mla_metadata(*args, **kwargs) -> Tuple[FlashMLASchedMeta, None]:
 
 
 @triton.autotune(
-    configs=[
-        triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=2),
-        triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=4),
-    ],
+    configs=_SPARSE_DECODE_CONFIGS,
     key=["HQ", "DQK", "TOPK", "HAVE_ATTN_SINK", "HAVE_TOPK_LENGTH", "IS_FP8"],
 )
 @triton.jit
@@ -197,11 +231,14 @@ def _sparse_decode_kernel(
         tq_ptr = q_base + DP + offs_h[:, None] * stride_qh + offs_td[None, :]
         tq_blk = tl.load(tq_ptr, eviction_policy="evict_first")
 
-    # Online softmax accumulators
+    # Online softmax accumulators.
+    # Layout [BDP, BH] (transposed) avoids kv_blk.trans() copies in P@V:
+    #   P@V = dot(kv_blk[BDP, BK], exp_qk_t[BK, BH]) -> acc[BDP, BH]
+    # exp_qk_t is tiny ([BK, BH]) vs kv_blk.trans() ([BDP, BK]).
     max_log = tl.full([BH], float("-inf"), dtype=tl.float32)
     sum_exp = tl.full([BH], 0.0, dtype=tl.float32)
-    acc0 = tl.zeros([BH, BDP], dtype=tl.float32)
-    acc1 = tl.zeros([BH, BDP], dtype=tl.float32)
+    acc0 = tl.zeros([BDP, BH], dtype=tl.float32)
+    acc1 = tl.zeros([BDP, BH], dtype=tl.float32)
 
     topk_len = tl.load(topk_length_ptr) if HAVE_TOPK_LENGTH else TOPK
     NK = tl.cdiv(topk_len, BK)
@@ -215,44 +252,36 @@ def _sparse_decode_kernel(
         kv_ids = tl.where(mask_ids, kv_ids, 0)
 
         if IS_FP8:
-            # FP8 mode: load FP8 values and dequantize with per-128-element scales
-            # Load NoPE FP8 data: [BDP, BK] for each half
+            # FP8 mode: interleave dequant with QK^T so half0 fp32 temporaries
+            # (kv_fp8_f32, scale_01) can be freed before half1 dequant begins.
+            # This halves the dequant peak UB vs doing both halves then both dots.
             kv_ptr = kv_base + offs_d[:, None] + kv_ids[None, :] * stride_kvn
             kv_fp8_0 = tl.load(kv_ptr, cache_modifier=".cg")  # [256, BK] float8
             kv_fp8_1 = tl.load(kv_ptr + BDP, cache_modifier=".cg")  # [256, BK] float8
-
-            # Load 4 scales per token separately
-            # Scale layout: [num_tokens, 4] float32
             scale0 = tl.load(kv_scales + kv_ids * stride_scales_n + 0)  # [BK]
             scale1 = tl.load(kv_scales + kv_ids * stride_scales_n + 1)  # [BK]
             scale2 = tl.load(kv_scales + kv_ids * stride_scales_n + 2)  # [BK]
             scale3 = tl.load(kv_scales + kv_ids * stride_scales_n + 3)  # [BK]
-
-            # Dequantize first half [256, BK]:
-            #   elements [0:128] use scale0, elements [128:256] use scale1
             mask_lo = offs_d[:, None] < 128
-            kv_blk0 = tl.where(
-                mask_lo,
-                kv_fp8_0.to(tl.float32) * scale0[None, :],
-                kv_fp8_0.to(tl.float32) * scale1[None, :],
-            ).to(tl.bfloat16)
 
-            # Dequantize second half [256, BK]:
-            #   elements [0:128] use scale2, elements [128:256] use scale3
-            kv_blk1 = tl.where(
-                mask_lo,
-                kv_fp8_1.to(tl.float32) * scale2[None, :],
-                kv_fp8_1.to(tl.float32) * scale3[None, :],
-            ).to(tl.bfloat16)
+            # Dequant half0 + QK^T half0
+            kv_fp8_0_f32 = kv_fp8_0.to(tl.float32)
+            scale_01 = tl.where(mask_lo, scale0[None, :], scale1[None, :])
+            kv_blk0 = (kv_fp8_0_f32 * scale_01).to(tl.bfloat16)
+            qk = tl.dot(q_blk0, kv_blk0, out_dtype=tl.float32)
+
+            # Dequant half1 + QK^T half1 (half0 temporaries freed)
+            kv_fp8_1_f32 = kv_fp8_1.to(tl.float32)
+            scale_23 = tl.where(mask_lo, scale2[None, :], scale3[None, :])
+            kv_blk1 = (kv_fp8_1_f32 * scale_23).to(tl.bfloat16)
+            qk = tl.dot(q_blk1, kv_blk1, qk, out_dtype=tl.float32)
         else:
             # BF16 mode: load directly
             kv_ptr = kv_base + offs_d[:, None] + kv_ids[None, :] * stride_kvn
             kv_blk0 = tl.load(kv_ptr, cache_modifier=".cg")  # [BDP, BK]
             kv_blk1 = tl.load(kv_ptr + BDP, cache_modifier=".cg")  # [BDP, BK]
-
-        # Compute QK^T
-        qk = tl.dot(q_blk0, kv_blk0, out_dtype=tl.float32)
-        qk = tl.dot(q_blk1, kv_blk1, qk, out_dtype=tl.float32)
+            qk = tl.dot(q_blk0, kv_blk0, out_dtype=tl.float32)
+            qk = tl.dot(q_blk1, kv_blk1, qk, out_dtype=tl.float32)
         if DQK == 576:
             if IS_FP8:
                 # RoPE part from separate tensor
@@ -274,17 +303,20 @@ def _sparse_decode_kernel(
         alpha = tl.math.exp(max_log - new_max)
         sum_exp = sum_exp * alpha + sum_qk
 
-        # Accumulate P @ V (V = K NoPE for MLA)
+        # Accumulate P @ V (V = K NoPE for MLA).
+        # acc is [BDP, BH], so P@V = dot(kv_blk[BDP, BK], exp_qk_t[BK, BH]).
+        # Only exp_qk_t ([BK, BH], tiny) needs trans, not kv_blk ([BDP, BK]).
+        exp_qk_t = tl.trans(exp_qk.to(tl.bfloat16))  # [BK, BH]
         acc0 = tl.dot(
-            exp_qk.to(tl.bfloat16),
-            kv_blk0.trans(),
-            acc0 * alpha[:, None],
+            kv_blk0,
+            exp_qk_t,
+            acc0 * alpha[None, :],
             out_dtype=tl.float32,
         )
         acc1 = tl.dot(
-            exp_qk.to(tl.bfloat16),
-            kv_blk1.trans(),
-            acc1 * alpha[:, None],
+            kv_blk1,
+            exp_qk_t,
+            acc1 * alpha[None, :],
             out_dtype=tl.float32,
         )
         max_log = new_max
@@ -304,8 +336,11 @@ def _sparse_decode_kernel(
     else:
         factor = 1.0 / sum_exp
 
-    out_vals0 = tl.where(valid_mask[:, None], acc0 * factor[:, None], 0.0)
-    out_vals1 = tl.where(valid_mask[:, None], acc1 * factor[:, None], 0.0)
+    # Transpose acc [BDP, BH] -> [BH, BDP] for output (done once outside loop)
+    acc0_t = tl.trans(acc0)  # [BH, BDP]
+    acc1_t = tl.trans(acc1)  # [BH, BDP]
+    out_vals0 = tl.where(valid_mask[:, None], acc0_t * factor[:, None], 0.0)
+    out_vals1 = tl.where(valid_mask[:, None], acc1_t * factor[:, None], 0.0)
 
     # Store output
     o_ptr = o_base + offs_h[:, None] * stride_oh + offs_d[None, :]
@@ -329,10 +364,7 @@ def _sparse_decode_kernel(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config({"BK": 32, "BH": 64}, num_warps=4, num_stages=1),
-        triton.Config({"BK": 32, "BH": 64}, num_warps=8, num_stages=1),
-    ],
+    configs=_SPARSE_DECODE_MODEL1_CONFIGS,
     key=[
         "HQ",
         "TOPK",
@@ -430,8 +462,9 @@ def _sparse_decode_model1_kernel(
 
     max_log = tl.full([BH], float("-inf"), dtype=tl.float32)
     sum_exp = tl.full([BH], 0.0, dtype=tl.float32)
-    acc0 = tl.zeros([BH, BDP], dtype=tl.float32)
-    acc1 = tl.zeros([BH, BDP], dtype=tl.float32)
+    # acc is [BDP, BH] (transposed) to avoid kv_blk.trans() in P@V.
+    acc0 = tl.zeros([BDP, BH], dtype=tl.float32)
+    acc1 = tl.zeros([BDP, BH], dtype=tl.float32)
 
     topk_len = tl.load(topk_length_ptr) if HAVE_TOPK_LENGTH else TOPK
     NK = tl.cdiv(topk_len, BK)
@@ -494,7 +527,8 @@ def _sparse_decode_model1_kernel(
                 tl.where(offs_d[:, None] < 192, scale2[None, :], scale3[None, :]),
             ),
         )
-        kv_blk0 = (kv_fp8_0 * scale_0).to(tl.bfloat16)
+        kv_blk0 = kv_fp8_0 * scale_0
+        qk = tl.dot(q_blk0, kv_blk0, out_dtype=tl.float32)
 
         kv_fp8_1 = kv_fp8_1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale_1 = tl.where(
@@ -502,7 +536,8 @@ def _sparse_decode_model1_kernel(
             scale4[None, :],
             tl.where(offs_d[:, None] < 128, scale5[None, :], scale6[None, :]),
         )
-        nope_tail = (kv_fp8_1 * scale_1).to(tl.bfloat16)
+        nope_tail = kv_fp8_1 * scale_1
+        qk = tl.dot(q_blk1_nope, nope_tail, qk, out_dtype=tl.float32)
 
         rope_ptr = (token_base + NOPE).to(tl.pointer_type(tl.bfloat16))
         rope_blk = tl.load(
@@ -511,7 +546,11 @@ def _sparse_decode_model1_kernel(
             other=0.0,
             cache_modifier=".cg",
         )
+        qk = tl.dot(q_rope, rope_blk, qk, out_dtype=tl.float32)
+        qk *= sm_scale
+        qk = tl.where(valid_ids[None, :], qk, float("-inf"))
 
+        # Build kv_blk1 [BDP, BK] from nope_tail + rope (for P@V).
         kv_blk1 = tl.where(
             offs_d[:, None] < (NOPE - BDP),
             nope_tail,
@@ -523,27 +562,23 @@ def _sparse_decode_model1_kernel(
             ),
         )
 
-        qk = tl.dot(q_blk0, kv_blk0, out_dtype=tl.float32)
-        qk = tl.dot(q_blk1_nope, nope_tail, qk, out_dtype=tl.float32)
-        qk = tl.dot(q_rope, rope_blk, qk, out_dtype=tl.float32)
-        qk *= sm_scale
-        qk = tl.where(valid_ids[None, :], qk, float("-inf"))
-
         new_max = tl.maximum(max_log, tl.max(qk, axis=1))
         exp_qk = tl.math.exp(qk - new_max[:, None])
         sum_qk = tl.sum(exp_qk, axis=1)
         alpha = tl.math.exp(max_log - new_max)
         sum_exp = sum_exp * alpha + sum_qk
+        # acc [BDP, BH]: P@V = dot(kv_blk[BDP, BK], exp_qk_t[BK, BH])
+        exp_qk_t = tl.trans(exp_qk.to(tl.bfloat16))  # [BK, BH]
         acc0 = tl.dot(
-            exp_qk.to(tl.bfloat16),
-            kv_blk0.trans(),
-            acc0 * alpha[:, None],
+            kv_blk0,
+            exp_qk_t,
+            acc0 * alpha[None, :],
             out_dtype=tl.float32,
         )
         acc1 = tl.dot(
-            exp_qk.to(tl.bfloat16),
-            kv_blk1.trans(),
-            acc1 * alpha[:, None],
+            kv_blk1,
+            exp_qk_t,
+            acc1 * alpha[None, :],
             out_dtype=tl.float32,
         )
         max_log = new_max
@@ -614,7 +649,8 @@ def _sparse_decode_model1_kernel(
                     tl.where(offs_d[:, None] < 192, scale2[None, :], scale3[None, :]),
                 ),
             )
-            kv_blk0 = (kv_fp8_0 * scale_0).to(tl.bfloat16)
+            kv_blk0 = kv_fp8_0 * scale_0
+            qk = tl.dot(q_blk0, kv_blk0, out_dtype=tl.float32)
 
             kv_fp8_1 = kv_fp8_1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
             scale_1 = tl.where(
@@ -622,7 +658,8 @@ def _sparse_decode_model1_kernel(
                 scale4[None, :],
                 tl.where(offs_d[:, None] < 128, scale5[None, :], scale6[None, :]),
             )
-            nope_tail = (kv_fp8_1 * scale_1).to(tl.bfloat16)
+            nope_tail = kv_fp8_1 * scale_1
+            qk = tl.dot(q_blk1_nope, nope_tail, qk, out_dtype=tl.float32)
 
             rope_ptr = (token_base + NOPE).to(tl.pointer_type(tl.bfloat16))
             rope_blk = tl.load(
@@ -631,6 +668,11 @@ def _sparse_decode_model1_kernel(
                 other=0.0,
                 cache_modifier=".cg",
             )
+            qk = tl.dot(q_rope, rope_blk, qk, out_dtype=tl.float32)
+            qk *= sm_scale
+            qk = tl.where(valid_ids[None, :], qk, float("-inf"))
+
+            # Build kv_blk1 for P@V
             kv_blk1 = tl.where(
                 offs_d[:, None] < (NOPE - BDP),
                 nope_tail,
@@ -642,27 +684,23 @@ def _sparse_decode_model1_kernel(
                 ),
             )
 
-            qk = tl.dot(q_blk0, kv_blk0, out_dtype=tl.float32)
-            qk = tl.dot(q_blk1_nope, nope_tail, qk, out_dtype=tl.float32)
-            qk = tl.dot(q_rope, rope_blk, qk, out_dtype=tl.float32)
-            qk *= sm_scale
-            qk = tl.where(valid_ids[None, :], qk, float("-inf"))
-
             new_max = tl.maximum(max_log, tl.max(qk, axis=1))
             exp_qk = tl.math.exp(qk - new_max[:, None])
             sum_qk = tl.sum(exp_qk, axis=1)
             alpha = tl.math.exp(max_log - new_max)
             sum_exp = sum_exp * alpha + sum_qk
+            # acc [BDP, BH]: P@V = dot(kv_blk[BDP, BK], exp_qk_t[BK, BH])
+            exp_qk_t = tl.trans(exp_qk.to(tl.bfloat16))  # [BK, BH]
             acc0 = tl.dot(
-                exp_qk.to(tl.bfloat16),
-                kv_blk0.trans(),
-                acc0 * alpha[:, None],
+                kv_blk0,
+                exp_qk_t,
+                acc0 * alpha[None, :],
                 out_dtype=tl.float32,
             )
             acc1 = tl.dot(
-                exp_qk.to(tl.bfloat16),
-                kv_blk1.trans(),
-                acc1 * alpha[:, None],
+                kv_blk1,
+                exp_qk_t,
+                acc1 * alpha[None, :],
                 out_dtype=tl.float32,
             )
             max_log = new_max
@@ -679,8 +717,11 @@ def _sparse_decode_model1_kernel(
     else:
         factor = 1.0 / sum_exp
 
-    out_vals0 = tl.where(valid_mask[:, None], acc0 * factor[:, None], 0.0)
-    out_vals1 = tl.where(valid_mask[:, None], acc1 * factor[:, None], 0.0)
+    # Transpose acc [BDP, BH] -> [BH, BDP] for output
+    acc0_t = tl.trans(acc0)  # [BH, BDP]
+    acc1_t = tl.trans(acc1)  # [BH, BDP]
+    out_vals0 = tl.where(valid_mask[:, None], acc0_t * factor[:, None], 0.0)
+    out_vals1 = tl.where(valid_mask[:, None], acc1_t * factor[:, None], 0.0)
     o_ptr = o_base + offs_h[:, None] * stride_oh + offs_d[None, :]
     tl.store(o_ptr, out_vals0.to(tl.bfloat16))
     tl.store(o_ptr + BDP, out_vals1.to(tl.bfloat16))
@@ -692,10 +733,7 @@ def _sparse_decode_model1_kernel(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_H": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_H": 64, "BLOCK_N": 64}, num_warps=8, num_stages=3),
-    ],
+    configs=_DENSE_DECODE_CONFIGS,
     key=["HQ", "DQK", "HAVE_CAUSAL"],
 )
 @triton.jit
@@ -757,10 +795,13 @@ def _dense_decode_kernel(
     )
     q_pe = tl.load(Q_ptr + offs_q_pe, mask=mask_head[:, None], other=0.0)
 
-    # Online softmax accumulators
+    # Online softmax accumulators.
+    # acc is [HEAD_DIM_V, BLOCK_H] (transposed) to avoid v_c.trans() copies:
+    #   QK^T = dot(q_nope[BH, HDV], v_c[HDV, BN])  -- no trans needed
+    #   P@V  = dot(v_c[HDV, BN], p_t[BN, BH])      -- only p_t is tiny
     e_max = tl.full([BLOCK_H], value=float("-inf"), dtype=tl.float32)
     e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
-    acc = tl.zeros([BLOCK_H, HEAD_DIM_V], dtype=tl.float32)
+    acc = tl.zeros([HEAD_DIM_V, BLOCK_H], dtype=tl.float32)
 
     cur_batch_seq_len = tl.load(Seq_lens + i_b)
     Block_table += i_b * stride_bt_b
@@ -773,13 +814,12 @@ def _dense_decode_kernel(
         kv_page_number = tl.load(Block_table + offs_n // PAGE_SIZE)
         kv_loc = kv_page_number * PAGE_SIZE + offs_n % PAGE_SIZE
 
-        # Load V (NoPE part)
-        offs_v_c = kv_loc[:, None] * stride_kv_bs + offs_d_nope[None, :]
+        # Load V (NoPE part) as [HEAD_DIM_V, BLOCK_N] so QK^T needs no trans.
+        offs_v_c = kv_loc[None, :] * stride_kv_bs + offs_d_nope[:, None]
         v_c = tl.load(KV_cache + offs_v_c)
-        k_c = tl.trans(v_c)
 
-        # QK = q_nope @ k_nope^T
-        qk = tl.dot(q_nope, k_c)
+        # QK = q_nope @ v_c  (v_c is already [HEAD_DIM_V, BLOCK_N])
+        qk = tl.dot(q_nope, v_c)
 
         # Add RoPE contribution
         offs_k_pe = kv_loc[None, :] * stride_kv_bs + offs_d_pe[:, None]
@@ -791,8 +831,10 @@ def _dense_decode_kernel(
         n_e_max = tl.maximum(tl.max(qk, 1), e_max)
         re_scale = tl.exp(e_max - n_e_max)
         p = tl.exp(qk - n_e_max[:, None])
-        acc *= re_scale[:, None]
-        acc = tl.dot(p.to(v_c.dtype), v_c, acc=acc)
+        acc *= re_scale[None, :]
+        # P@V = dot(v_c[HDV, BN], p_t[BN, BH]) -> acc[HDV, BH], no v_c trans
+        p_t = tl.trans(p.to(v_c.dtype))  # [BLOCK_N, BLOCK_H], tiny
+        acc = tl.dot(v_c, p_t, acc=acc)
         e_sum = e_sum * re_scale + tl.sum(p, 1)
         e_max = n_e_max
         offs_n += BLOCK_N
@@ -804,11 +846,10 @@ def _dense_decode_kernel(
         )
         kv_loc = kv_page_number * PAGE_SIZE + offs_n % PAGE_SIZE
 
-        offs_v_c = kv_loc[:, None] * stride_kv_bs + offs_d_nope[None, :]
-        v_c = tl.load(KV_cache + offs_v_c, mask=mask_kvsplit[:, None], other=0.0)
-        k_c = tl.trans(v_c)
+        offs_v_c = kv_loc[None, :] * stride_kv_bs + offs_d_nope[:, None]
+        v_c = tl.load(KV_cache + offs_v_c, mask=mask_kvsplit[None, :], other=0.0)
 
-        qk = tl.dot(q_nope, k_c)
+        qk = tl.dot(q_nope, v_c)
 
         offs_k_pe = kv_loc[None, :] * stride_kv_bs + offs_d_pe[:, None]
         k_pe = tl.load(KV_cache + offs_k_pe, mask=mask_kvsplit[None, :], other=0.0)
@@ -820,11 +861,14 @@ def _dense_decode_kernel(
         n_e_max = tl.maximum(tl.max(qk, 1), e_max)
         re_scale = tl.exp(e_max - n_e_max)
         p = tl.exp(qk - n_e_max[:, None])
-        acc *= re_scale[:, None]
-        acc = tl.dot(p.to(v_c.dtype), v_c, acc=acc)
+        acc *= re_scale[None, :]
+        p_t = tl.trans(p.to(v_c.dtype))  # [BLOCK_N, BLOCK_H], tiny
+        acc = tl.dot(v_c, p_t, acc=acc)
         e_sum = e_sum * re_scale + tl.sum(p, 1)
         e_max = n_e_max
 
+    # Transpose acc [HEAD_DIM_V, BLOCK_H] -> [BLOCK_H, HEAD_DIM_V] for output
+    acc_t = tl.trans(acc)
     # Store output
     offs_o = (
         i_b * stride_o_b
@@ -834,7 +878,7 @@ def _dense_decode_kernel(
     )
     tl.store(
         Out + offs_o,
-        (acc / e_sum[:, None]).to(Out.dtype.element_ty),
+        (acc_t / e_sum[:, None]).to(Out.dtype.element_ty),
         mask=mask_head[:, None],
     )
 
@@ -1145,9 +1189,7 @@ def _sparse_decode_dispatch(
     is_fp8_kvcache,
 ):
     """Launch sparse decode kernel."""
-    BH = 64
-    num_head_blocks = (num_heads_q + BH - 1) // BH
-    grid = (batch_size * seq_q * num_head_blocks,)
+    grid = lambda META: (batch_size * seq_q * triton.cdiv(num_heads_q, META["BH"]),)
 
     skv = kv.shape[0] * page_block_size
 
@@ -1169,6 +1211,33 @@ def _sparse_decode_dispatch(
                 out=out,
                 lse=lse,
                 sm_scale=softmax_scale,
+            )
+            return
+
+        # On Ascend, delegate MODEL1 sparse decode to the backend which
+        # implements a two-pass workaround for UB overflow with extra KV.
+        if _IS_ASCEND:
+            from flag_gems.runtime.backend._ascend.deprecated.flash_mla_with_kvcache import (
+                ascend_sparse_decode_model1,
+            )
+
+            ascend_sparse_decode_model1(
+                q,
+                kv,
+                indices,
+                out,
+                lse,
+                attn_sink,
+                topk_length,
+                extra_kv,
+                extra_indices,
+                extra_topk_length,
+                batch_size,
+                seq_q,
+                num_heads_q,
+                topk,
+                page_block_size,
+                softmax_scale,
             )
             return
 
@@ -1322,9 +1391,6 @@ def _dense_decode_dispatch(
     causal,
 ):
     """Launch dense decode kernel."""
-    BLOCK_H = 64
-    num_head_blocks = (num_heads_q + BLOCK_H - 1) // BLOCK_H
-
     # KV cache: [num_blocks, page_block_size, num_heads_k, head_dim_k]
     # Flatten to [num_tokens_total, head_dim_k] for paged access
     kv_flat = kv_cache.view(-1, head_dim_k).contiguous()
@@ -1350,7 +1416,7 @@ def _dense_decode_dispatch(
         )
         return
 
-    grid = (num_head_blocks, batch_size * seq_q)
+    grid = lambda META: (triton.cdiv(num_heads_q, META["BLOCK_H"]), batch_size * seq_q)
 
     _dense_decode_kernel[grid](
         q,

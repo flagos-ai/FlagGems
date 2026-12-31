@@ -31,7 +31,12 @@ import flag_gems
 from .. import accuracy_utils as utils
 from ..accuracy_utils import gems_assert_close, to_reference
 
-FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported else []
+ASCEND_FP8 = (
+    flag_gems.vendor_name == "ascend"
+    and hasattr(torch, "float8_e4m3fn")
+    and flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+)
+FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported or ASCEND_FP8 else []
 
 pytestmark = pytest.mark.skipif(
     not FP8_DTYPES,
@@ -64,7 +69,13 @@ def _build_inputs(M, N, device):
     weights = torch.randn(M, H, device=device, dtype=torch.float32).abs()
 
     q_fp8 = q_bf16.to(torch.float8_e4m3fn)
-    k_fp8, k_scale = per_custom_dims_cast_to_fp8(k_bf16, (0,), False)
+    if ASCEND_FP8:
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        k_scale = k_bf16.float().abs().amax(dim=1).clamp_min(1e-4) / fp8_max
+        k_fp8 = (k_bf16.float() / k_scale[:, None]).clamp(-fp8_max, fp8_max)
+        k_fp8 = k_fp8.to(torch.float8_e4m3fn)
+    else:
+        k_fp8, k_scale = per_custom_dims_cast_to_fp8(k_bf16, (0,), False)
 
     ks = torch.zeros(M, dtype=torch.int32, device=device)
     ke = torch.full((M,), N, dtype=torch.int32, device=device)
@@ -72,13 +83,29 @@ def _build_inputs(M, N, device):
     return q_fp8, k_fp8, k_scale, weights, ks, ke
 
 
+def _torch_mqa_logits(q, k, scales, weights, ks, ke, clean_logits):
+    # Bound the temporary [queries, heads, keys] tensor for prefill shapes.
+    rows = []
+    k = k.float()
+    for q_chunk, w_chunk in zip(q.split(64), weights.split(64)):
+        dots = torch.einsum("mhd,nd->mhn", q_chunk.float(), k)
+        scores = torch.relu(dots * scales[None, None, :])
+        rows.append((scores * w_chunk[:, :, None]).sum(dim=1))
+    logits = torch.cat(rows)
+    if clean_logits:
+        cols = torch.arange(k.shape[0], device=q.device)
+        inside = (cols[None, :] >= ks[:, None]) & (cols[None, :] < ke[:, None])
+        logits = logits.masked_fill(~inside, float("-inf"))
+    return logits
+
+
 @pytest.mark.fp8_fp4_mqa_logits
 @pytest.mark.skipif(
-    not (torch.cuda.is_available() and SM90_AVAILABLE),
+    not ASCEND_FP8 and not (torch.cuda.is_available() and SM90_AVAILABLE),
     reason="requires CUDA with Hopper architecture (SM90+)",
 )
 @pytest.mark.skipif(
-    not VLLM_AVAILABLE,
+    not ASCEND_FP8 and not VLLM_AVAILABLE,
     reason="requires vLLM with DeepGEMM and FP8 quantization support",
 )
 @pytest.mark.parametrize(
@@ -90,14 +117,25 @@ def _build_inputs(M, N, device):
 def test_fp8_fp4_mqa_logits(M, N, clean_logits):
     q_fp8, k_fp8, k_scale, weights, ks, ke = _build_inputs(M, N, device)
 
-    ref_out = vllm_fp8_fp4_mqa_logits(
-        q=(q_fp8, None),
-        kv=(k_fp8, k_scale),
-        weights=weights,
-        cu_seqlen_ks=ks,
-        cu_seqlen_ke=ke,
-        clean_logits=clean_logits,
-    )
+    if ASCEND_FP8:
+        ref_out = _torch_mqa_logits(
+            to_reference(q_fp8),
+            to_reference(k_fp8),
+            to_reference(k_scale),
+            to_reference(weights),
+            to_reference(ks),
+            to_reference(ke),
+            clean_logits,
+        )
+    else:
+        ref_out = vllm_fp8_fp4_mqa_logits(
+            q=(q_fp8, None),
+            kv=(k_fp8, k_scale),
+            weights=weights,
+            cu_seqlen_ks=ks,
+            cu_seqlen_ke=ke,
+            clean_logits=clean_logits,
+        )
     ref_out = to_reference(ref_out)
 
     res_out = flag_gems.fp8_fp4_mqa_logits(

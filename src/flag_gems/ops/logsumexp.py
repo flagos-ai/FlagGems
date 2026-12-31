@@ -22,8 +22,10 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
+_IS_ASCEND = tl.constexpr(runtime.device.vendor_name == "ascend")
 
 
 # Tile sizes for the fused first-order backward. The backward pass is a pure
@@ -57,8 +59,21 @@ _NON_INNER_CONFIGS = [
 ]
 
 
+def _logsumexp_heuristics(name):
+    config = runtime.get_heuristic_config(name)
+    if runtime.device.vendor_name != "ascend":
+        return config
+    # Use the streaming reduction even on short rows. Its running maximum
+    # and normalizer need more UB space than a single softmax tile.
+    config = {**config, "ONE_TILE_PER_CTA": lambda args: False}
+    if name == "softmax_inner":
+        tile_n = config["TILE_N"]
+        config["TILE_N"] = lambda args: min(4096, tile_n(args))
+    return config
+
+
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("softmax_non_inner"))
+@triton.heuristics(_logsumexp_heuristics("softmax_non_inner"))
 @triton.jit
 def logsumexp_kernel_non_inner(
     output_ptr,
@@ -106,7 +121,14 @@ def logsumexp_kernel_non_inner(
             )
             m_new = tl.maximum(m, inp)
             all_neg_inf = m_new == float("-inf")
-            z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
+            if _IS_ASCEND:
+                # Avoid inf - inf on padded lanes before evaluating exp.
+                safe_m = tl.where(all_neg_inf, 0.0, m_new)
+                z = z * tl.exp(m - safe_m) + tl.exp(inp - safe_m)
+            else:
+                z = tl.where(
+                    all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new)
+                )
             m = m_new
 
         m_reduced = tl.max(m, axis=0, keep_dims=True)
@@ -120,7 +142,7 @@ def logsumexp_kernel_non_inner(
 
 
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("softmax_inner"))
+@triton.heuristics(_logsumexp_heuristics("softmax_inner"))
 @triton.jit
 def logsumexp_kernel_inner(
     output_ptr,
@@ -222,6 +244,15 @@ def logsumexp(inp, dim, keepdim=False):
         return out if keepdim else out.squeeze(dim)
     K = inp.numel() // M // N
 
+    # Avoid narrow input loads on Ascend when columns are far apart. Keep
+    # both the input and the reduction result in FP32 until the final cast.
+    output_dtype = inp.dtype
+    if runtime.device.vendor_name == "ascend" and output_dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        inp = contiguous_cast(inp, torch.float32)
+
     # Output shape with reduction dimension set to 1
     shape = list(inp.shape)
     shape[dim] = 1
@@ -246,6 +277,8 @@ def logsumexp(inp, dim, keepdim=False):
                 N,
             )
 
+    if out.dtype != output_dtype:
+        out = contiguous_cast(out, output_dtype)
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out

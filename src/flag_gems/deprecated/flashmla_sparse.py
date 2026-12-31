@@ -45,7 +45,12 @@ _FLASH_MLA_SPARSE_CONFIGS = [
     triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=2),
     triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=4),
 ]
-if runtime.device.vendor_name == "amd":
+if runtime.device.vendor_name == "ascend":
+    # Smaller tiles keep both the KV block and its transpose in the unified buffer.
+    _FLASH_MLA_SPARSE_CONFIGS = [
+        triton.Config({"BK": 32, "BH": 16}, num_warps=4, num_stages=1),
+    ]
+elif runtime.device.vendor_name == "amd":
     # The BK=64/BH=64 tiles need 80KB of shared memory; RDNA has 64KB. The
     # autotuner skips configs that do not fit, so offer smaller tiles too.
     _FLASH_MLA_SPARSE_CONFIGS += [

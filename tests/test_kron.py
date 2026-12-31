@@ -48,7 +48,11 @@ def test_kron(shape, dtype):
     ref_inp1 = utils.to_reference(inp1)
     ref_inp2 = utils.to_reference(inp2)
 
-    ref_out = torch.kron(ref_inp1, ref_inp2)
+    if flag_gems.vendor_name == "ascend":
+        # The native broadcast intermediate can exceed the NPU rank limit.
+        ref_out = torch.kron(ref_inp1.cpu(), ref_inp2.cpu())
+    else:
+        ref_out = torch.kron(ref_inp1, ref_inp2)
     res_out = flag_gems.kron(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)

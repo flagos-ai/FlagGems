@@ -168,18 +168,28 @@ def test_accuracy_as_strided_copy_out_dtype_mismatch_raises():
         flag_gems.as_strided_copy_out(inp, (4,), (1,), 0, out=out)
 
 
+def _make_float8_input(dtype):
+    device = flag_gems.device
+    if flag_gems.vendor_name == "ascend":
+        if dtype == getattr(torch, "float8_e8m0fnu", None):
+            pytest.skip("Ascend AICPU does not support float8_e8m0fnu")
+        device = "cpu"
+    inp = torch.arange(24, dtype=torch.uint8, device=device).reshape(4, 6)
+    return inp.to(flag_gems.device).view(dtype)
+
+
 @pytest.mark.as_strided_copy
 @pytest.mark.skipif(
-    flag_gems.device != "cuda" or not FLOAT8_DTYPES,
-    reason="float8 accuracy coverage requires CUDA and PyTorch float8 support",
+    (flag_gems.device != "cuda" and flag_gems.vendor_name != "ascend")
+    or not FLOAT8_DTYPES,
+    reason="requires CUDA or Ascend and PyTorch float8 support",
 )
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 @pytest.mark.parametrize("dtype", FLOAT8_DTYPES)
 def test_accuracy_as_strided_copy_float8_byte_path(dtype):
-    inp = torch.arange(24, dtype=torch.uint8, device=flag_gems.device).reshape(4, 6)
-    inp = inp.view(dtype)
+    inp = _make_float8_input(dtype)
     if flag_gems.vendor_name == "kunlunxin":
         # KLX native as_strided_copy rejects float8 ([NOT IMPLEMENTED]), so
         # compute the reference from the identical byte view.  This is a pure
@@ -198,16 +208,16 @@ def test_accuracy_as_strided_copy_float8_byte_path(dtype):
 
 @pytest.mark.as_strided_copy_out
 @pytest.mark.skipif(
-    flag_gems.device != "cuda" or not FLOAT8_DTYPES,
-    reason="float8 accuracy coverage requires CUDA and PyTorch float8 support",
+    (flag_gems.device != "cuda" and flag_gems.vendor_name != "ascend")
+    or not FLOAT8_DTYPES,
+    reason="requires CUDA or Ascend and PyTorch float8 support",
 )
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 @pytest.mark.parametrize("dtype", FLOAT8_DTYPES)
 def test_accuracy_as_strided_copy_out_float8_byte_path(dtype):
-    inp = torch.arange(24, dtype=torch.uint8, device=flag_gems.device).reshape(4, 6)
-    inp = inp.view(dtype)
+    inp = _make_float8_input(dtype)
     if flag_gems.vendor_name == "kunlunxin":
         # KLX native as_strided_copy.out also rejects float8 ([NOT IMPLEMENTED]);
         # use the identical byte view for the reference and keep every

@@ -18,7 +18,14 @@ import torch
 import flag_gems
 from flag_gems import fp8_fp4_paged_mqa_logits
 
+from ..accuracy_utils import to_reference
+
 device = flag_gems.device
+ASCEND_FP8 = (
+    flag_gems.vendor_name == "ascend"
+    and hasattr(torch, "float8_e4m3fn")
+    and flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+)
 
 # DeepSeek-V4 model parameters
 NUM_HEADS = 64
@@ -150,6 +157,71 @@ def _reference_fn(q_fp8, kv_fp8, weights, context_lens, block_table):
     )
 
 
+def _native_paged_mqa_logits_ref(q_fp8, kv_fp8, weights, context_lens, block_table):
+    """Native PyTorch reference for fp8_fp4_paged_mqa_logits.
+
+    Computes: logits[row, pos] = sum_h(ReLU(sum_d(q[row,h,d] * k[pos,d]) * k_scale[pos])
+                                        * weights[row, h])
+
+    Uses paged KV cache with block_table mapping logical blocks to physical blocks.
+    """
+    q_values = q_fp8  # [B, next_n, H, D] float8_e4m3fn
+    B, next_n, H, D = q_values.shape
+    total_rows = B * next_n
+    block_size = kv_fp8.shape[1]  # BLOCK_KV
+    assert kv_fp8.shape[3] == D + 4
+
+    q_f = q_values.reshape(total_rows, H, D).to(torch.float32)  # [total_rows, H, D]
+    w_f = weights.to(torch.float32)  # [total_rows, H]
+
+    logits = torch.zeros(
+        (total_rows, MAX_MODEL_LEN), device=q_values.device, dtype=torch.float32
+    )
+
+    ctx_flat = context_lens.reshape(-1)[:total_rows]
+
+    for row in range(total_rows):
+        ctx_len = int(ctx_flat[row].item())
+        if ctx_len == 0:
+            continue
+        num_blocks = _ceil_div(ctx_len, block_size)
+        batch_idx = row // next_n
+
+        # Gather KV pages for this row
+        # Layout per block: [block_size * D bytes data | block_size * 4 bytes scales]
+        k_chunks = []
+        scale_chunks = []
+        for blk in range(num_blocks):
+            phys = int(block_table[batch_idx, blk].item())
+            kv_block_flat = kv_fp8[phys].reshape(-1)  # [block_size * (D+4)] uint8
+            kv_data = (
+                kv_block_flat[: block_size * D]
+                .reshape(block_size, D)
+                .view(torch.float8_e4m3fn)
+            )
+            kv_scale = (
+                kv_block_flat[block_size * D :]
+                .reshape(block_size, 4)
+                .view(torch.float32)
+                .squeeze(-1)
+            )
+            k_chunks.append(kv_data.to(torch.float32))
+            scale_chunks.append(kv_scale)
+
+        k_all = torch.cat(k_chunks, dim=0)[:ctx_len]  # [ctx_len, D]
+        scale_all = torch.cat(scale_chunks, dim=0)[:ctx_len]  # [ctx_len]
+
+        # dot: [H, D] @ [ctx_len, D]^T -> [H, ctx_len]
+        dots = torch.matmul(q_f[row], k_all.T)  # [H, ctx_len]
+
+        # Apply scale, relu, weight, reduce over heads
+        scores = torch.relu(dots * scale_all[None, :])  # [H, ctx_len]
+        weighted = scores * w_f[row, :, None]  # [H, ctx_len]
+        logits[row, :ctx_len] = weighted.sum(dim=0)  # [ctx_len]
+
+    return logits
+
+
 @pytest.mark.fp8_fp4_paged_mqa_logits
 @pytest.mark.parametrize(
     "batch_size, next_n, avg_kv",
@@ -157,8 +229,8 @@ def _reference_fn(q_fp8, kv_fp8, weights, context_lens, block_table):
     ids=[f"B{b}_N{n}_L{l}" for b, n, l in TEST_SHAPES],
 )
 @pytest.mark.skipif(
-    not _HAS_VLLM,
-    reason="vLLM not available",
+    not ASCEND_FP8 if flag_gems.vendor_name == "ascend" else not _HAS_VLLM,
+    reason="requires FP8 on Ascend or vLLM on other backends",
 )
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
@@ -170,9 +242,10 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv):
         batch_size, next_n, avg_kv
     )
 
-    # Run Triton kernel
-    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
-    schedule_meta = _vllm_get_metadata(context_lens, BLOCK_KV, num_sms)
+    schedule_meta = None
+    if not ASCEND_FP8:
+        num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+        schedule_meta = _vllm_get_metadata(context_lens, BLOCK_KV, num_sms)
     q_input = (q_fp8, None)
     triton_out = fp8_fp4_paged_mqa_logits(
         q=q_input,
@@ -185,8 +258,17 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv):
         clean_logits=False,
     )
 
-    # Run reference (vLLM DeepGEMM CUDA)
-    ref_out = _reference_fn(q_fp8, kv_fp8, weights, context_lens, block_table)
+    if ASCEND_FP8:
+        ref_out = _native_paged_mqa_logits_ref(
+            to_reference(q_fp8),
+            to_reference(kv_fp8),
+            to_reference(weights),
+            to_reference(context_lens),
+            to_reference(block_table),
+        )
+        triton_out = to_reference(triton_out)
+    else:
+        ref_out = _reference_fn(q_fp8, kv_fp8, weights, context_lens, block_table)
 
     # Compare valid positions only (up to each row's context length)
     total_rows = batch_size * next_n

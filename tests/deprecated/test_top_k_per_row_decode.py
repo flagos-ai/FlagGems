@@ -14,7 +14,7 @@
 
 """Accuracy tests for top_k_per_row_decode (DeepSeek V4 decode-phase top-K).
 
-Tests the Triton radix-select kernel against the vLLM CUDA reference.
+Uses the vLLM CUDA reference when available and PyTorch on Ascend.
 Uses value-based comparison (sorted selected values must match) to handle
 non-deterministic tie-breaking between implementations.
 """
@@ -30,8 +30,8 @@ from .. import conftest as cfg
 device = flag_gems.device
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="CUDA device required",
+    flag_gems.vendor_name != "ascend" and not torch.cuda.is_available(),
+    reason="CUDA or Ascend device required",
 )
 
 
@@ -56,7 +56,7 @@ try:
             logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
         )
 
-    HAS_VLLM = True
+    HAS_VLLM = flag_gems.vendor_name != "ascend"
 except (ImportError, AttributeError):
     HAS_VLLM = False
     _vllm_top_k_per_row_decode = None

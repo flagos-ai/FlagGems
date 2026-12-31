@@ -32,7 +32,12 @@ from tests.deprecated.fp8_fp4_mega_moe_ref import fp8_fp4_mega_moe_torch_ref
 from .. import accuracy_utils as utils
 from ..accuracy_utils import gems_assert_close, to_reference
 
-FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported else []
+ASCEND_FP8 = (
+    flag_gems.vendor_name == "ascend"
+    and hasattr(torch, "float8_e4m3fn")
+    and flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+)
+FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported or ASCEND_FP8 else []
 
 pytestmark = pytest.mark.skipif(
     not FP8_DTYPES or flag_gems.vendor_name == "enflame",
@@ -52,7 +57,9 @@ TEST_SHAPES = [
 
 
 def _has_native_fp8():
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
+    return ASCEND_FP8 or (
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
+    )
 
 
 def _pack_fp4_e2m1(x):
@@ -130,7 +137,7 @@ def test_fp8_fp4_mega_moe():
 @pytest.mark.fp8_fp4_mega_moe
 @pytest.mark.skipif(
     not _has_native_fp8(),
-    reason="requires CUDA with native FP8 support (SM90+)",
+    reason="requires FP8 on Ascend or CUDA SM90+",
 )
 @pytest.mark.parametrize(
     "num_tokens, hidden, intermediate, num_experts, top_k",

@@ -22,6 +22,8 @@ import flag_gems
 from flag_gems import bucket_sort_topk
 from flag_gems.deprecated.DSA.bin_topk import HAS_TLE
 
+from ...accuracy_utils import to_reference
+
 
 def assert_set_similar(actual, expected, dtype, equal_nan=False):
     """Accuracy check function, optimized for topk testing"""
@@ -66,14 +68,7 @@ def init_seed(seed):
     np.random.seed(seed)
 
 
-def to_reference(tensor, requires_grad=False):
-    result = tensor.detach().clone()
-    if requires_grad:
-        result.requires_grad_()
-    return result
-
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = flag_gems.device
 
 
 # """Create input data for topk operator"""
@@ -139,7 +134,7 @@ def debug_topk_results(actual, expected, inputs, test_name=""):
 
         # Check quality of actually selected values
         actual_values = inputs[i, actual[i]].cpu().numpy()
-        expected_values = inputs[i, expected[i]].cpu().numpy()
+        expected_values = inputs[i, expected[i].to(inputs.device)].cpu().numpy()
 
         print(
             f"  Actual top values: {np.sort(actual_values)[-m:][::-1]}"
@@ -151,8 +146,10 @@ def debug_topk_results(actual, expected, inputs, test_name=""):
     flag_gems.vendor_name == "tsingmicro",
     reason="Not Implement yet",
 )
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
-@pytest.mark.skipif(not HAS_TLE, reason="TLE bucket_sort_topk is unavailable")
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend" and not (torch.cuda.is_available() and HAS_TLE),
+    reason="Ascend or CUDA with TLE is required",
+)
 @pytest.mark.bucket_sort_topk
 @pytest.mark.parametrize(
     ("starts_list", "ends_list"),

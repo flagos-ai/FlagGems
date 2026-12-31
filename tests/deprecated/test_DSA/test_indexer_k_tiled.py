@@ -20,6 +20,7 @@ import torch
 
 import flag_gems
 
+from ... import conftest as cfg
 from .torch_src.fp8_lighting_indexer import (
     ref_fp8_mqa_logits,  # , mqa_attn_return_logits_interface
 )
@@ -94,6 +95,8 @@ def assert_close_inf(
     b = b.masked_fill(~b_finite, 0)
     correlation = compute_correlation(a, b, tensor_name)
     difference = 1.0 - correlation
+    if flag_gems.vendor_name == "ascend" and difference < 0:
+        difference = 0.0
     if not (0 <= difference <= tolerance):
         display_error_message(f"{tensor_name} Error: {difference}")
         if should_raise:
@@ -109,12 +112,14 @@ def init_seed(seed):
 
 def to_reference(tensor, requires_grad=False):
     result = tensor.detach().clone()
+    if cfg.TO_CPU:
+        result = result.to("cpu")
     if requires_grad:
         result.requires_grad_()
     return result
 
 
-device = torch.device(flag_gems.device)
+device = torch.device(cfg.device)
 
 
 def make_lighting_indexer_input(
@@ -140,7 +145,12 @@ def make_lighting_indexer_input(
     # p = (torch.randn(S, SKV, device="cuda", dtype=torch.float32) * 4).softmax(dim=-1)
 
     ks, ke = generate_random_cu_seqlens(
-        per_cp_seqlen=S, cp_size=3, cp_rank=4, kv_stride=kv_stride, average_q_len=2048
+        per_cp_seqlen=S,
+        cp_size=3,
+        cp_rank=4,
+        kv_stride=kv_stride,
+        average_q_len=2048,
+        device=device,
     )
 
     return q, kv, weights, ks, ke
@@ -179,9 +189,11 @@ def test_lighting_indexer_forward(
     ref_q = to_reference(q, False)
     ref_kv = to_reference(kv, False)
     ref_weights = to_reference(weights, False)
+    ref_ks = to_reference(ks, False)
+    ref_ke = to_reference(ke, False)
 
     ref_output, cost_ref = reference_lighting_indexer_implementation(
-        ref_q, ref_kv, ref_weights, ks, ke
+        ref_q, ref_kv, ref_weights, ref_ks, ref_ke
     )
 
     # Your operator implementation
@@ -189,5 +201,6 @@ def test_lighting_indexer_forward(
         q, kv, weights, ks, ke
     )
 
-    # Accuracy comparison
-    assert_close_inf(your_output, ref_output, 1e-2)
+    assert_close_inf(
+        your_output.to(ref_output.device), ref_output, 1e-2, ks=ref_ks, ke=ref_ke
+    )

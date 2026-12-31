@@ -276,7 +276,10 @@ def test_accuracy_logsumexp(shape, dtype, dim, keepdim):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = to_reference(inp)
 
-    ref_out = torch.logsumexp(ref_inp, dim=dim, keepdim=keepdim)
+    if flag_gems.vendor_name == "ascend":
+        ref_out = torch.logsumexp(ref_inp.float(), dim=dim, keepdim=keepdim).to(dtype)
+    else:
+        ref_out = torch.logsumexp(ref_inp, dim=dim, keepdim=keepdim)
     res_out = flag_gems.logsumexp(inp, dim=dim, keepdim=keepdim)
 
     gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim], atol=5e-3)

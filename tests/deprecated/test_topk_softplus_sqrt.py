@@ -38,6 +38,9 @@ else:
     RENORMALIZE_LIST = [True, False]
     RSF_LIST = [1.0, 1.5]
 
+if flag_gems.vendor_name == "ascend":
+    NUM_TOKENS_LIST.insert(1, 10)
+
 # Hash mode configurations
 HASH_NUM_TOKENS_LIST = [1, 33, 128] if not cfg.QUICK_MODE else [1, 33]
 HASH_NUM_EXPERTS_LIST = [256, 384, 512] if not cfg.QUICK_MODE else [256]
@@ -109,7 +112,10 @@ def _check_topk_results(
 
 
 @pytest.mark.topk_softplus_sqrt
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend" and not torch.cuda.is_available(),
+    reason="CUDA or Ascend device required",
+)
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS_LIST)
 @pytest.mark.parametrize("num_experts", NUM_EXPERTS_LIST)
 @pytest.mark.parametrize("topk", TOPK_LIST)
@@ -153,7 +159,10 @@ def test_topk_softplus_sqrt(
 
 
 @pytest.mark.topk_softplus_sqrt
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend" and not torch.cuda.is_available(),
+    reason="CUDA or Ascend device required",
+)
 @pytest.mark.parametrize("num_tokens", HASH_NUM_TOKENS_LIST)
 @pytest.mark.parametrize("num_experts", HASH_NUM_EXPERTS_LIST)
 @pytest.mark.parametrize("topk", HASH_TOPK_LIST)
@@ -205,7 +214,10 @@ def test_topk_softplus_sqrt_hash(
 
 
 @pytest.mark.topk_softplus_sqrt
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend" or not torch.cuda.is_available(),
+    reason="vLLM comparison requires CUDA",
+)
 @pytest.mark.skipif(not HAS_VLLM, reason="vLLM is not installed")
 @pytest.mark.parametrize("num_tokens", [1, 10, 128])
 @pytest.mark.parametrize("num_experts", [256])

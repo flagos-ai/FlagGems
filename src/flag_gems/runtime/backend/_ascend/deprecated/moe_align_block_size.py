@@ -210,9 +210,12 @@ def moe_align_block_size_tle_atomic_fused_coop(
     for base in range(pid * BLOCK_TOKENS, numel, NUM_BLOCKS * BLOCK_TOKENS):
         offs = base + token_offsets
         mask = offs < numel
-        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-        count_ptrs = tle.gpu.local_ptr(local_counts, (expert_id,))
-        tl.atomic_add(count_ptrs, 1, mask=mask, sem="relaxed", scope="cta")
+        # Padding routes carry expert_id == -1; ignore out-of-range ids.
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+        safe_expert = tl.where(valid, expert_id, 0)
+        count_ptrs = tle.gpu.local_ptr(local_counts, (safe_expert,))
+        tl.atomic_add(count_ptrs, 1, mask=valid, sem="relaxed", scope="cta")
 
     local_counts_vals = tl.load(local_counts_ptrs, mask=expert_mask, other=0)
     prefix_before = tl.atomic_add(
@@ -270,16 +273,19 @@ def moe_align_block_size_tle_atomic_fused_coop(
     for base in range(pid * BLOCK_TOKENS, numel, NUM_BLOCKS * BLOCK_TOKENS):
         offs = base + token_offsets
         mask = offs < numel
-        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-        count_ptrs = tle.gpu.local_ptr(local_counts, (expert_id,))
+        # Scatter only routes with a valid expert id.
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+        safe_expert = tl.where(valid, expert_id, 0)
+        count_ptrs = tle.gpu.local_ptr(local_counts, (safe_expert,))
         rank_with_prefix = tl.atomic_add(
-            count_ptrs, 1, mask=mask, sem="relaxed", scope="cta"
+            count_ptrs, 1, mask=valid, sem="relaxed", scope="cta"
         )
         rank_base = tl.load(
-            tle.gpu.local_ptr(expert_starts_local, (expert_id,)), mask=mask, other=0
+            tle.gpu.local_ptr(expert_starts_local, (safe_expert,)), mask=valid, other=0
         )
         rank_post_pad = rank_with_prefix + rank_base
-        tl.store(sorted_token_ids_ptr + rank_post_pad, offs, mask=mask)
+        tl.store(sorted_token_ids_ptr + rank_post_pad, offs, mask=valid)
 
 
 @libentry()
@@ -350,9 +356,12 @@ def moe_align_block_size_tle_cluster_fused(
     for base in range(cluster_rank * BLOCK_TOKENS, numel, CLUSTER_SIZE * BLOCK_TOKENS):
         offs = base + init_offsets
         mask = offs < numel
-        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-        count_ptrs = tle.gpu.local_ptr(local_counts, (expert_id,))
-        tl.atomic_add(count_ptrs, 1, mask=mask, sem="relaxed", scope="cta")
+        # Padding routes carry expert_id == -1; ignore out-of-range ids.
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+        safe_expert = tl.where(valid, expert_id, 0)
+        count_ptrs = tle.gpu.local_ptr(local_counts, (safe_expert,))
+        tl.atomic_add(count_ptrs, 1, mask=valid, sem="relaxed", scope="cta")
 
     local_counts_vals = tl.load(local_counts_ptrs, mask=expert_mask, other=0)
     rank0_cumsum_remote = tle.remote(cumsum_local, 0, scope=mesh)
@@ -410,15 +419,18 @@ def moe_align_block_size_tle_cluster_fused(
     for base in range(cluster_rank * BLOCK_TOKENS, numel, CLUSTER_SIZE * BLOCK_TOKENS):
         offs = base + init_offsets
         mask = offs < numel
-        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-        count_ptrs = tle.gpu.local_ptr(local_counts, (expert_id,))
+        # Scatter only routes with a valid expert id.
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+        safe_expert = tl.where(valid, expert_id, 0)
+        count_ptrs = tle.gpu.local_ptr(local_counts, (safe_expert,))
         rank_with_prefix = tl.atomic_add(
-            count_ptrs, 1, mask=mask, sem="relaxed", scope="cta"
+            count_ptrs, 1, mask=valid, sem="relaxed", scope="cta"
         )
-        base_ptrs = tle.gpu.local_ptr(cumsum_local, (expert_id,))
-        rank_base = tl.load(base_ptrs, mask=mask, other=0)
+        base_ptrs = tle.gpu.local_ptr(cumsum_local, (safe_expert,))
+        rank_base = tl.load(base_ptrs, mask=valid, other=0)
         rank_post_pad = rank_with_prefix + rank_base
-        tl.store(sorted_token_ids_ptr + rank_post_pad, offs, mask=mask)
+        tl.store(sorted_token_ids_ptr + rank_post_pad, offs, mask=valid)
 
 
 @triton.jit(do_not_specialize=["numel"])
@@ -443,7 +455,7 @@ def moe_align_block_size_stage1(
 
     offsets_expert = pid * block_size_expert + tl.arange(0, block_size_expert)
     mask_expert = offsets_expert < numel_expert_ids
-    tl.store(expert_ids_ptr + offsets_expert, 0, mask=mask_expert)
+    tl.store(expert_ids_ptr + offsets_expert, -1, mask=mask_expert)
 
     start_idx = pid * tokens_per_thread
 
@@ -456,7 +468,8 @@ def moe_align_block_size_stage1(
         offset = start_idx + i
         if offset < numel:
             expert_id = tl.load(topk_ids_ptr + offset)
-            tl.atomic_add(tokens_cnts_ptr + off_c + expert_id, 1)
+            if (expert_id >= 0) & (expert_id < num_experts):
+                tl.atomic_add(tokens_cnts_ptr + off_c + expert_id, 1)
 
 
 @triton.jit
@@ -538,10 +551,13 @@ def moe_align_block_size_stage4(
         offset = start_idx + i
         if offset < numel:
             expert_id = tl.load(topk_ids_ptr + offset)
-            tl.atomic_add(tokens_cnts_ptr + off_t + expert_id, 1)
-            token_idx_in_expert = tl.load(tokens_cnts_ptr + off_t + expert_id)
-            rank_post_pad = token_idx_in_expert + tl.load(cumsum_ptr + expert_id) - 1
-            tl.store(sorted_token_ids_ptr + rank_post_pad, offset)
+            if (expert_id >= 0) & (expert_id < num_experts):
+                tl.atomic_add(tokens_cnts_ptr + off_t + expert_id, 1)
+                token_idx_in_expert = tl.load(tokens_cnts_ptr + off_t + expert_id)
+                rank_post_pad = (
+                    token_idx_in_expert + tl.load(cumsum_ptr + expert_id) - 1
+                )
+                tl.store(sorted_token_ids_ptr + rank_post_pad, offset)
 
 
 def moe_align_block_size_triton(

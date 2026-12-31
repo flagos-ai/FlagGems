@@ -352,7 +352,10 @@ def _mha_varlan_fwd(
         # A single pipeline stage also avoids multiplying local buffers.
         cfg_params = {
             "BLOCK_M": 16 if max_seqlen_q <= 16 or is_dropout else 32,
-            "BLOCK_N": 32,
+            # Paged load_from_kvcache materializes [BLOCK_K, BLOCK_N] int64
+            # offset arrays. head_size > 128 gives BLOCK_K=256, where
+            # BLOCK_N=32 alone is 64 KiB per array and overflows UB.
+            "BLOCK_N": 16 if head_size > 128 else 32,
             "BLOCK_K": max(16, triton.next_power_of_2(head_size)),
             "num_warps": 4,
             "num_stages": 1,

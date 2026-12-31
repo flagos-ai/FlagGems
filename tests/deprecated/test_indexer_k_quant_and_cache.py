@@ -29,6 +29,11 @@ _NEXT_VLLM_VERSION = Version("0.21.0")
 
 
 def _is_fp8e4nv_supported():
+    if flag_gems.vendor_name == "ascend":
+        return (
+            hasattr(torch, "float8_e4m3fn")
+            and flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+        )
     if not torch.cuda.is_available():
         return False
     major, minor = torch.cuda.get_device_capability()
@@ -52,12 +57,8 @@ else:
 
 pytestmark = [
     pytest.mark.skipif(
-        not torch.cuda.is_available(),
-        reason="CUDA device required",
-    ),
-    pytest.mark.skipif(
         not _is_fp8e4nv_supported(),
-        reason="fp8e4nv requires device capability >= 8.9",
+        reason="requires FP8 on Ascend or CUDA capability >= 8.9",
     ),
     pytest.mark.skipif(
         flag_gems.vendor_name == "enflame",
@@ -93,7 +94,10 @@ def _check_target_vllm_version(vllm):
 
 def _load_vllm_cuda_op():
     os.environ.setdefault("VLLM_CONFIGURE_LOGGING", "0")
-    if getattr(torch.version, "cuda", None) is None:
+    if (
+        flag_gems.vendor_name == "ascend"
+        or getattr(torch.version, "cuda", None) is None
+    ):
         return None, False
     try:
         import vllm
@@ -215,7 +219,7 @@ def test_indexer_k_quant_and_cache_matches_reference(
     vllm_op, has_vllm = _load_vllm_cuda_op()
 
     torch.manual_seed(0)
-    device = torch.device("cuda")
+    device = flag_gems.device
     k = torch.randn(num_tokens, head_dim, device=device, dtype=dtype)
     slot_mapping = _make_slot_mapping(num_tokens, num_blocks, block_size, device)
 
@@ -239,6 +243,6 @@ def test_indexer_k_quant_and_cache_matches_reference(
         quant_block_size,
         scale_fmt,
     )
-    torch.cuda.synchronize()
+    flag_gems.runtime.torch_device_fn.synchronize()
 
     utils.gems_assert_equal(gems_cache, utils.to_reference(reference_cache))

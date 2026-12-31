@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils.triton_version_utils import HAS_TLE
 
 if HAS_TLE:
@@ -27,10 +28,18 @@ else:
 
 logger = logging.getLogger(__name__)
 
-spar_mla_fwd_configs = [
-    triton.Config({"num_stages": 4}, num_warps=8),
-    triton.Config({"num_stages": 2}, num_warps=4),
-]
+_IS_ASCEND = runtime.device.vendor_name == "ascend"
+
+if _IS_ASCEND:
+    spar_mla_fwd_configs = [
+        triton.Config({}, num_stages=1, num_warps=4),
+        triton.Config({}, num_stages=1, num_warps=8),
+    ]
+else:
+    spar_mla_fwd_configs = [
+        triton.Config({"num_stages": 4}, num_warps=8),
+        triton.Config({"num_stages": 2}, num_warps=4),
+    ]
 
 
 @triton.autotune(  # Decorate the kernel
@@ -326,9 +335,13 @@ def triton_sparse_mla_fwd_interface(
     G = H // VG
     if sm_scale is None:
         sm_scale = DT**-0.5
-    BH = max(16, min(64, triton.next_power_of_2(G)))
+    if _IS_ASCEND:
+        BH = 16
+        BK = 16
+    else:
+        BH = max(16, min(64, triton.next_power_of_2(G)))
+        BK = 32
     NH = triton.cdiv(G, BH)
-    BK = 32
     output = torch.zeros((B, SQ, H, D), device=q.device, dtype=q.dtype)
     lse = torch.full((B, SQ, H), float("-inf"), device=q.device, dtype=q.dtype)
     grid = (B, SQ, VG * NH)  # (SQ//BQ, B*H)

@@ -39,19 +39,26 @@ TLE_RADIX_FINAL_SEQ_LEN_THRESHOLD = 12288
 
 @triton.jit
 def convert_to_uint16(x):
-    bits_uint = convert_to_uint32(x)
-    return ((bits_uint >> 24) & 0xFF).to(tl.uint16)
+    # Returns top 8 bits as int32 in [0, 255].
+    # Uses int32 throughout because uint16/uint32 are not supported on Ascend NPU.
+    bits_int = convert_to_uint32(x)
+    return (bits_int >> 24) & 0xFF
 
 
 @triton.jit
 def convert_to_uint32(x):
-    bits_uint = x.to(tl.uint32, bitcast=True)
-    bits_uint = tl.where(
+    # Convert float32 to a sortable int32 (monotonically increasing with float value).
+    # Uses int32 instead of uint32 because uint32 is not supported on Ascend NPU.
+    # The & 0xFF mask in convert_to_uint16 handles the arithmetic right shift correctly.
+    bits = x.to(tl.int32, bitcast=True)
+    sign_flip = tl.full(bits.shape, -2147483648, tl.int32)  # 0x80000000 as int32
+    bits = tl.where(
         x < 0,
-        ~bits_uint & tl.full(bits_uint.shape, 0xFFFFFFFF, tl.uint32),
-        bits_uint | tl.full(bits_uint.shape, 0x80000000, tl.uint32),
+        ~bits,  # Flip all bits for negative numbers
+        bits
+        | sign_flip,  # Set sign bit for positive numbers (OR, not XOR, to handle -0.0)
     )
-    return bits_uint
+    return bits
 
 
 @triton.autotune(
@@ -141,23 +148,22 @@ def kernel_bucket_sort_topk(  # grid(B, BS)
         # inval_int16 = tl.where(input_mask, inval_int16, 0)
         # This method would slow down the speed, so using other=float("-inf") saves time.
 
-        over_thre = inval_int16.to(tl.int32) > l_threshold_bin_id
+        over_thre = input_mask & (inval_int16.to(tl.int32) > l_threshold_bin_id)
         cur_sum = over_thre.to(tl.int32).sum(-1)
 
-        eq_thre = inval_int16.to(tl.int32) == l_threshold_bin_id
+        eq_thre = input_mask & (inval_int16.to(tl.int32) == l_threshold_bin_id)
         thre_bin_cur_sum = eq_thre.to(tl.int32).sum(-1)
 
         topk_idx = over_thre.to(tl.int32).cumsum(-1)
         thre_bin_idx = eq_thre.to(tl.int32).cumsum(-1)
 
-        concat_mask = tl.cat(over_thre, eq_thre, True)
-        concat_input = tl.cat(input_idx, input_idx, True)
-        concat_pointer_matrix = tl.cat(
-            indices_base + sum + topk_idx - 1,
+        # Use separate stores instead of tl.cat (not supported on Ascend NPU)
+        tl.store(indices_base + sum + topk_idx - 1, input_idx, mask=over_thre)
+        tl.store(
             s_input_ids_base + thre_bin_sum + thre_bin_idx - 1,
-            True,
+            input_idx,
+            mask=eq_thre,
         )
-        tl.store(concat_pointer_matrix, concat_input, mask=concat_mask)
 
         thre_bin_sum += thre_bin_cur_sum
         sum += cur_sum
@@ -224,23 +230,21 @@ def kernel_bucket_sort_topk(  # grid(B, BS)
             )
             inval_int32 = (convert_to_uint32(s_input) >> (24 - round * 8)) & 0xFF
 
-            over_thre = inval_int32.to(tl.int32) > l_threshold_bin_id
+            over_thre = s_input_mask & (inval_int32.to(tl.int32) > l_threshold_bin_id)
             cur_sum = over_thre.to(tl.int32).sum(-1)
-            eq_thre = inval_int32.to(tl.int32) == l_threshold_bin_id
+            eq_thre = s_input_mask & (inval_int32.to(tl.int32) == l_threshold_bin_id)
             thre_bin_cur_sum = eq_thre.to(tl.int32).sum(-1)
 
             topk_idx = over_thre.to(tl.int32).cumsum(-1)
             thre_bin_idx = eq_thre.to(tl.int32).cumsum(-1)
 
-            concat_mask = tl.cat(over_thre, eq_thre, True)
-            concat_input = tl.cat(input_idx, input_idx, True)
-            concat_pointer_matrix = tl.cat(
-                indices_base + sum + topk_idx - 1,
+            # Use separate stores instead of tl.cat (not supported on Ascend NPU)
+            tl.store(indices_base + sum + topk_idx - 1, input_idx, mask=over_thre)
+            tl.store(
                 s_input_ids_base + thre_bin_sum + thre_bin_idx - 1,
-                True,
+                input_idx,
+                mask=eq_thre,
             )
-
-            tl.store(concat_pointer_matrix, concat_input, mask=concat_mask)
 
             thre_bin_sum += thre_bin_cur_sum
             sum += cur_sum
@@ -248,6 +252,7 @@ def kernel_bucket_sort_topk(  # grid(B, BS)
         round += 1
 
     if l_new_topk > 0:
+        l_new_topk = tl.minimum(l_new_topk, thre_bin_sum)
         ss = tl.cdiv(l_new_topk, BSS)
         for s in range(ss):
             s_input_idx = s * BSS + tl.arange(0, BSS)
@@ -266,7 +271,8 @@ def bucket_sort_topk_triton(inputs, starts, ends, topk):
     B, S = inputs.shape
     K = topk
     HISTOGRAM_SIZE = 256
-    SMEM_INPUT_SIZE = 4096
+    # All valid tokens can tie in a single radix bucket.
+    SMEM_INPUT_SIZE = S
     indices = torch.full((B, topk), -1, dtype=torch.int32, device=inputs.device)
     s_input_idx = torch.zeros(
         B, SMEM_INPUT_SIZE, dtype=torch.int32, device=inputs.device

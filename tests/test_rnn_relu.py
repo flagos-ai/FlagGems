@@ -42,7 +42,7 @@ def _metax_full_precision():
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("mthreads", "enflame")
+    flag_gems.vendor_name not in ("mthreads", "enflame", "ascend")
     and (
         (cfg.TO_CPU and flag_gems.vendor_name != "metax")
         or flag_gems.device != "cuda"
@@ -91,16 +91,16 @@ def test_rnn_relu(seq_len, batch_size, input_size, hidden_size, dtype, batch_fir
         input_tensor, hx, params, True, 1, 0.0, False, False, batch_first
     )
 
-    # Compare outputs against the double-precision reference, with a per-dtype
-    # tolerance sized for the low-precision rounding of the kernel.
     assert all(result.device == input_tensor.device for result in res_out)
-    atol = {torch.float32: 1e-4, torch.float16: 5e-3, torch.bfloat16: 3e-2}[dtype]
+    # The native Ascend reference uses FP32 instead of FP64.
+    fp32_atol = 2e-3 if flag_gems.vendor_name == "ascend" and not cfg.TO_CPU else 1e-4
+    atol = {torch.float32: fp32_atol, torch.float16: 5e-3, torch.bfloat16: 3e-2}[dtype]
     utils.gems_assert_close(res_out[0], ref_out[0], dtype, atol=atol)
     utils.gems_assert_close(res_out[1], ref_out[1], dtype, atol=atol)
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("mthreads", "enflame")
+    flag_gems.vendor_name not in ("mthreads", "enflame", "ascend")
     and (
         (cfg.TO_CPU and flag_gems.vendor_name != "metax")
         or flag_gems.device != "cuda"
@@ -160,7 +160,7 @@ def test_rnn_relu_direct_wrapper(
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("mthreads", "enflame")
+    flag_gems.vendor_name not in ("mthreads", "enflame", "ascend")
     and (
         (cfg.TO_CPU and flag_gems.vendor_name != "metax")
         or flag_gems.device != "cuda"
@@ -221,7 +221,7 @@ def test_rnn_relu_direct_backward():
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("mthreads", "enflame")
+    flag_gems.vendor_name not in ("mthreads", "enflame", "ascend")
     and (
         (cfg.TO_CPU and flag_gems.vendor_name != "metax")
         or flag_gems.device != "cuda"

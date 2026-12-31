@@ -208,6 +208,34 @@ mm:
     BLOCK_N: 128
     BLOCK_K: 128
     SPLIT_K: 1
+fp8_mqa_logits:
+- META:
+    BLOCK_M: 4
+    BLOCK_N: 128
+    BLOCK_D: 128
+  num_warps: 4
+  num_stages: 1
+- META:
+    BLOCK_M: 8
+    BLOCK_N: 128
+    BLOCK_D: 128
+  num_warps: 4
+  num_stages: 1
+fp8_paged_mqa_logits:
+- META:
+    BLOCK_KV: 64
+    BLOCK_D: 128
+    NUM_D_TILES: 1
+    BLOCK_H: 32
+  num_warps: 4
+  num_stages: 1
+- META:
+    BLOCK_KV: 64
+    BLOCK_D: 128
+    NUM_D_TILES: 1
+    BLOCK_H: 16
+  num_warps: 4
+  num_stages: 1
 mul_flat:
 - META:
     BLOCK_SIZE: 64

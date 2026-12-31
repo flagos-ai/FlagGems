@@ -28,11 +28,12 @@ def ref_fp8_mqa_logits(
     k = k.float()
 
     seq_len_kv = kv.shape[0]
+    device = kv.device
     mask_lo = (
-        torch.arange(0, seq_len_kv, device="cuda")[None, :] >= cu_seqlen_ks[:, None]
+        torch.arange(0, seq_len_kv, device=device)[None, :] >= cu_seqlen_ks[:, None]
     )
     mask_hi = (
-        torch.arange(0, seq_len_kv, device="cuda")[None, :] < cu_seqlen_ke[:, None]
+        torch.arange(0, seq_len_kv, device=device)[None, :] < cu_seqlen_ke[:, None]
     )
     mask = mask_lo & mask_hi
 
@@ -41,7 +42,7 @@ def ref_fp8_mqa_logits(
     # tensor (its fp32 peak is ~8.6 GiB at the largest test shapes and OOMs
     # the GPU; issue #2353). Per-iteration peak is a single [S, SKV] block.
     S, H, _ = q.shape
-    logits = torch.zeros((S, seq_len_kv), dtype=torch.float32, device="cuda")
+    logits = torch.zeros((S, seq_len_kv), dtype=torch.float32, device=device)
     for h in range(H):
         score_h = torch.einsum("md,nd->mn", q[:, h, :], k)
         logits += score_h.relu() * weights[:, h].unsqueeze(-1)

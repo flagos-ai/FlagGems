@@ -32,6 +32,16 @@ PDIST_SHAPES = [
 ]
 
 
+def _pdist_forward_inputs(inp, ref_inp, p):
+    if flag_gems.vendor_name == "ascend":
+        # Native pdist is unavailable for some p values on NPU. Keep all
+        # reference inputs together on CPU, including under --ref cpu.
+        ref_inp = ref_inp.cpu()
+        dist = torch.pdist(ref_inp, p=p)
+        return ref_inp, dist, dist.to(inp.device)
+    return ref_inp, torch.pdist(ref_inp, p=p), torch.pdist(inp, p=p)
+
+
 @pytest.mark.pdist_backward
 @pytest.mark.parametrize("shape", PDIST_SHAPES)
 # pdist_backward limited to float32 for numerical stability
@@ -44,8 +54,7 @@ def test_pdist_backward(shape, dtype):
 
     # Compute pdist forward
     p = 2.0
-    pdist_out = torch.pdist(ref_inp, p=p)
-    pdist_out_gems = torch.pdist(inp, p=p)
+    ref_inp, pdist_out, pdist_out_gems = _pdist_forward_inputs(inp, ref_inp, p)
 
     # Compute backward with gradient of ones
     ref_grad_output = torch.ones_like(pdist_out)
@@ -69,8 +78,7 @@ def test_pdist_backward_p1(shape, dtype):
 
     # Compute pdist forward with p=1
     p = 1.0
-    pdist_out = torch.pdist(ref_inp, p=p)
-    pdist_out_gems = torch.pdist(inp, p=p)
+    ref_inp, pdist_out, pdist_out_gems = _pdist_forward_inputs(inp, ref_inp, p)
 
     # Compute backward with gradient of ones
     ref_grad_output = torch.ones_like(pdist_out)
@@ -120,6 +128,12 @@ def test_pdist_backward_pinf(shape, dtype):
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
+    if flag_gems.vendor_name == "ascend":
+        # Also check backward in isolation with CPU distances.
+        dist = pdist_out.to(inp.device)
+        result = flag_gems._pdist_backward(grad_output, inp, p, dist)
+        utils.gems_assert_close(result, ref_out, dtype)
+
 
 @pytest.mark.pdist_backward
 @pytest.mark.parametrize("shape", PDIST_SHAPES)
@@ -138,8 +152,7 @@ def test_pdist_backward_general(shape, dtype, p):
     ref_inp = utils.to_reference(inp)
 
     # Compute pdist forward with the general p value
-    pdist_out = torch.pdist(ref_inp, p=p)
-    pdist_out_gems = torch.pdist(inp, p=p)
+    ref_inp, pdist_out, pdist_out_gems = _pdist_forward_inputs(inp, ref_inp, p)
 
     ref_grad_output = torch.randn_like(pdist_out)
     grad_output = ref_grad_output.to(flag_gems.device)
