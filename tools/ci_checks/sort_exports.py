@@ -292,6 +292,127 @@ def sort_operators_yaml(
     return False
 
 
+def _find_full_config_node(tree: ast.Module) -> ast.Assign | None:
+    """Find the Tuple-valued `_FULL_CONFIG = (...)` assignment node."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "_FULL_CONFIG"
+                    and isinstance(node.value, ast.Tuple)
+                ):
+                    return node
+    return None
+
+
+def _collect_module_config_vars(
+    tree: ast.Module, stop_lineno: int
+) -> dict[str, list[ast.expr]]:
+    """Collect module-level assignments before `stop_lineno`, including if/else."""
+    var_defs: dict[str, list[ast.expr]] = {}
+
+    def _visit_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if stmt.lineno >= stop_lineno:
+                break
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        var_defs.setdefault(target.id, []).append(stmt.value)
+            elif isinstance(stmt, ast.If):
+                _visit_stmts(stmt.body)
+                _visit_stmts(stmt.orelse)
+
+    _visit_stmts(tree.body)
+    return var_defs
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _extract_keys_from_expr(
+    expr: ast.expr,
+    var_defs: dict[str, list[ast.expr]],
+    _seen_vars: set[str] | None = None,
+) -> list[str]:
+    """Extract operator key names from a `_FULL_CONFIG` entry expression.
+
+    Handles plain `(op_name, ...)` tuples, tuples of entries, conditional
+    expressions (`IfExp`), and starred expressions (`*var` or `*(...)`).
+    Returns an empty list for unrecognized expressions so callers can fail closed.
+    """
+    if isinstance(expr, ast.Tuple):
+        if (
+            len(expr.elts) >= 2
+            and isinstance(expr.elts[0], ast.Constant)
+            and isinstance(expr.elts[0].value, str)
+        ):
+            return [expr.elts[0].value]
+        keys: list[str] = []
+        for sub in expr.elts:
+            keys.extend(_extract_keys_from_expr(sub, var_defs, _seen_vars))
+        return _dedupe_preserve_order(keys)
+
+    if isinstance(expr, ast.IfExp):
+        body_keys = _extract_keys_from_expr(expr.body, var_defs, _seen_vars)
+        else_keys = _extract_keys_from_expr(expr.orelse, var_defs, _seen_vars)
+        return _dedupe_preserve_order(body_keys + else_keys)
+
+    if isinstance(expr, ast.Starred):
+        if isinstance(expr.value, ast.Name):
+            name = expr.value.id
+            seen = set() if _seen_vars is None else set(_seen_vars)
+            if name in seen or name not in var_defs:
+                return []
+            seen.add(name)
+            keys = []
+            for value_expr in var_defs[name]:
+                keys.extend(_extract_keys_from_expr(value_expr, var_defs, seen))
+            return _dedupe_preserve_order(keys)
+        return _extract_keys_from_expr(expr.value, var_defs, _seen_vars)
+
+    return []
+
+
+def _ensure_trailing_comma(line: str) -> str:
+    """Append a trailing comma before any inline comment if missing."""
+    stripped = line.rstrip()
+    if stripped.endswith(","):
+        return stripped
+    in_quote = None
+    escaped = False
+    comment_idx = None
+    for idx, ch in enumerate(stripped):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        elif ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "#":
+            comment_idx = idx
+            break
+    if comment_idx is None:
+        return stripped + ","
+    code = stripped[:comment_idx].rstrip()
+    if code.endswith(","):
+        return stripped
+    gap = stripped[len(code) : comment_idx]
+    return code + "," + gap + stripped[comment_idx:]
+
+
 def sort_full_config(file_path: Path, fix: bool = False, dry_run: bool = False) -> bool:
     """Sort _FULL_CONFIG tuple in __init__.py by key (casefold).
 
@@ -332,46 +453,58 @@ def sort_full_config(file_path: Path, fix: bool = False, dry_run: bool = False) 
     if config_node is None:
         return True  # No _FULL_CONFIG tuple
 
-    # Extract entries with full source text (including multi-line tuples)
+    var_defs = _collect_module_config_vars(tree, config_node.lineno)
+
+    # Extract entries with full source text (including multi-line tuples,
+    # parenthesized conditional expressions, and starred config unpacks).
     entries = []
     lines = content.splitlines()
     # Track how far back the previous entry's source reached so a comment
-    # block doesn't get claimed by two entries at once.
+    # block or wrapping parenthesis doesn't get claimed by two entries at once.
     prev_end_line = config_node.lineno - 1  # 0-indexed line of "_FULL_CONFIG = ("
+    config_end_idx = config_node.end_lineno - 1  # 0-indexed line of closing ")"
 
     for elt in config_node.value.elts:
-        if isinstance(elt, ast.Tuple) and len(elt.elts) >= 2:
-            key_node = elt.elts[0]
-            if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
-                key = key_node.value
-                # Get the full source text for this tuple (may span multiple lines)
-                start_line = elt.lineno - 1  # 0-indexed
-                end_line = elt.end_lineno - 1  # 0-indexed
+        elt_keys = _extract_keys_from_expr(elt, var_defs)
+        if not elt_keys:
+            print(
+                f"❌ {file_path}: unrecognized _FULL_CONFIG entry at line "
+                f"{elt.lineno}; refusing to sort to avoid dropping entries",
+                file=sys.stderr,
+            )
+            return False
 
-                # Walk backward over contiguous comment-only lines immediately
-                # above the entry so explanatory comments (e.g. "why this
-                # entry registers an extra dispatch key") move with it when
-                # entries get reordered, instead of being orphaned in place
-                # and silently dropped.
-                comment_start = start_line
-                while comment_start - 1 > prev_end_line and lines[
-                    comment_start - 1
-                ].strip().startswith("#"):
-                    comment_start -= 1
-                start_line = comment_start
+        key = elt_keys[0]
+        start_line = elt.lineno - 1  # 0-indexed
+        end_line = elt.end_lineno - 1  # 0-indexed
 
-                if start_line == end_line:
-                    # Single-line entry
-                    source_text = lines[start_line].rstrip()
-                else:
-                    # Multi-line entry - preserve all lines
-                    source_lines = [lines[start_line].rstrip()]
-                    for i in range(start_line + 1, end_line + 1):
-                        source_lines.append(lines[i].rstrip())
-                    source_text = "\n".join(source_lines)
+        # In Python's AST, a parenthesized `ast.IfExp` spans inside its outer
+        # `(` and `),` lines. Expand outward across any wrapping paren lines
+        # belonging to this element so they stay attached during sorting.
+        while (
+            start_line - 1 > prev_end_line
+            and lines[start_line - 1].strip() == "("
+            and end_line + 1 < config_end_idx
+            and lines[end_line + 1].strip() in (")", "),")
+        ):
+            start_line -= 1
+            end_line += 1
 
-                entries.append((key, source_text))
-                prev_end_line = elt.end_lineno - 1
+        # Walk backward over contiguous comment-only lines immediately above
+        # the entry so explanatory comments move with it when reordered.
+        comment_start = start_line
+        while comment_start - 1 > prev_end_line and lines[
+            comment_start - 1
+        ].strip().startswith("#"):
+            comment_start -= 1
+        start_line = comment_start
+
+        source_lines = [lines[i].rstrip() for i in range(start_line, end_line + 1)]
+        source_lines[-1] = _ensure_trailing_comma(source_lines[-1])
+        source_text = "\n".join(source_lines)
+
+        entries.append((key, source_text))
+        prev_end_line = end_line
 
     if not entries:
         return True
@@ -406,10 +539,8 @@ def sort_full_config(file_path: Path, fix: bool = False, dry_run: bool = False) 
     new_lines = lines[:start_line]
     new_lines.append("_FULL_CONFIG = (")
     for entry in sorted_entries:
-        # entry[1] may have multiple lines
         source_text = entry[1]
         if "\n" in source_text:
-            # Multi-line entry
             new_lines.extend(source_text.split("\n"))
         else:
             new_lines.append(source_text)
@@ -417,6 +548,32 @@ def sort_full_config(file_path: Path, fix: bool = False, dry_run: bool = False) 
     new_lines.extend(lines[end_line + 1 :])
 
     new_content = "\n".join(new_lines) + "\n"
+
+    # Verify the rewritten file parses cleanly and keeps every entry.
+    try:
+        new_tree = ast.parse(new_content)
+    except SyntaxError as exc:
+        print(
+            f"❌ {file_path}: sorted _FULL_CONFIG failed to parse ({exc}); "
+            f"refusing to write",
+            file=sys.stderr,
+        )
+        return False
+
+    new_config_node = _find_full_config_node(new_tree)
+    if new_config_node is None or len(new_config_node.value.elts) != len(
+        config_node.value.elts
+    ):
+        new_count = (
+            len(new_config_node.value.elts) if new_config_node is not None else 0
+        )
+        print(
+            f"❌ {file_path}: _FULL_CONFIG element count mismatch after sorting "
+            f"({len(config_node.value.elts)} -> {new_count}); refusing to write",
+            file=sys.stderr,
+        )
+        return False
+
     file_path.write_text(new_content)
     print(f"✅ {file_path}: sorted _FULL_CONFIG")
     return True
@@ -513,6 +670,7 @@ def main():
     print(f"Processing {len(files_to_check)} file(s)...\n")
 
     all_sorted = True
+    failed = False
 
     for file_path in files_to_check:
         if file_path.name in ("operators.yaml", "deprecated_operators.yaml"):
@@ -527,9 +685,14 @@ def main():
                 config_sorted = sort_full_config(
                     file_path, fix=args.fix, dry_run=args.dry_run
                 )
+                if args.fix and not args.dry_run and not config_sorted:
+                    failed = True
                 sorted_ok = sorted_ok and config_sorted
 
         all_sorted = all_sorted and sorted_ok
+
+    if failed:
+        sys.exit(1)
 
     if not all_sorted:
         if args.check:

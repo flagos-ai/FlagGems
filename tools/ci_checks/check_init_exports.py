@@ -102,31 +102,134 @@ def extract_all_list(tree: ast.Module) -> list[str] | None:
     return None
 
 
-def extract_full_config_keys(source: str) -> list[tuple[str, int]]:
-    """Extract the first element (aten op name) from each tuple in _FULL_CONFIG.
+def _find_full_config_node(tree: ast.Module) -> ast.Assign | None:
+    """Find the Tuple-valued `_FULL_CONFIG = (...)` assignment node.
 
-    Returns list of (key, line_number) tuples.
-
-    Uses AST to find the _FULL_CONFIG assignment and extract string keys
-    from the tuple-of-tuples structure.
+    Ignores later conditional augmentations such as
+    `_FULL_CONFIG = _FULL_CONFIG + (...)` whose value is a BinOp.
     """
-    tree = ast.parse(source)
-    keys = []
-
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "_FULL_CONFIG":
-                    # _FULL_CONFIG is a tuple of tuples
-                    if isinstance(node.value, ast.Tuple):
-                        for elt in node.value.elts:
-                            if isinstance(elt, ast.Tuple) and len(elt.elts) >= 2:
-                                first = elt.elts[0]
-                                if isinstance(first, ast.Constant) and isinstance(
-                                    first.value, str
-                                ):
-                                    keys.append((first.value, first.lineno))
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "_FULL_CONFIG"
+                    and isinstance(node.value, ast.Tuple)
+                ):
+                    return node
+    return None
+
+
+def _collect_module_config_vars(
+    tree: ast.Module, stop_lineno: int
+) -> dict[str, list[ast.expr]]:
+    """Collect module-level assignments before `stop_lineno`, including if/else."""
+    var_defs: dict[str, list[ast.expr]] = {}
+
+    def _visit_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if stmt.lineno >= stop_lineno:
+                break
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        var_defs.setdefault(target.id, []).append(stmt.value)
+            elif isinstance(stmt, ast.If):
+                _visit_stmts(stmt.body)
+                _visit_stmts(stmt.orelse)
+
+    _visit_stmts(tree.body)
+    return var_defs
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _extract_keys_from_expr(
+    expr: ast.expr,
+    var_defs: dict[str, list[ast.expr]],
+    _seen_vars: set[str] | None = None,
+) -> list[str]:
+    """Extract operator key names from a `_FULL_CONFIG` entry expression.
+
+    Handles plain `(op_name, ...)` tuples, tuples of entries, conditional
+    expressions (`IfExp`), and starred expressions (`*var` or `*(...)`).
+    Returns an empty list for unrecognized expressions so callers can fail closed.
+    """
+    if isinstance(expr, ast.Tuple):
+        if (
+            len(expr.elts) >= 2
+            and isinstance(expr.elts[0], ast.Constant)
+            and isinstance(expr.elts[0].value, str)
+        ):
+            return [expr.elts[0].value]
+        keys: list[str] = []
+        for sub in expr.elts:
+            keys.extend(_extract_keys_from_expr(sub, var_defs, _seen_vars))
+        return _dedupe_preserve_order(keys)
+
+    if isinstance(expr, ast.IfExp):
+        body_keys = _extract_keys_from_expr(expr.body, var_defs, _seen_vars)
+        else_keys = _extract_keys_from_expr(expr.orelse, var_defs, _seen_vars)
+        return _dedupe_preserve_order(body_keys + else_keys)
+
+    if isinstance(expr, ast.Starred):
+        if isinstance(expr.value, ast.Name):
+            name = expr.value.id
+            seen = set() if _seen_vars is None else set(_seen_vars)
+            if name in seen or name not in var_defs:
+                return []
+            seen.add(name)
+            keys = []
+            for value_expr in var_defs[name]:
+                keys.extend(_extract_keys_from_expr(value_expr, var_defs, seen))
+            return _dedupe_preserve_order(keys)
+        return _extract_keys_from_expr(expr.value, var_defs, _seen_vars)
+
+    return []
+
+
+def extract_full_config_keys(source: str) -> list[tuple[str, int]]:
+    """Extract aten op name keys from every recognized entry in _FULL_CONFIG.
+
+    Returns list of (key, line_number) tuples.
+    """
+    tree = ast.parse(source)
+    config_node = _find_full_config_node(tree)
+    if config_node is None:
+        return []
+
+    var_defs = _collect_module_config_vars(tree, config_node.lineno)
+    keys: list[tuple[str, int]] = []
+    for elt in config_node.value.elts:
+        for key in _extract_keys_from_expr(elt, var_defs):
+            keys.append((key, elt.lineno))
     return keys
+
+
+def check_unrecognized_config_entries(source: str) -> list[str]:
+    """Report any `_FULL_CONFIG` entry whose operator key cannot be extracted."""
+    tree = ast.parse(source)
+    config_node = _find_full_config_node(tree)
+    if config_node is None:
+        return []
+
+    var_defs = _collect_module_config_vars(tree, config_node.lineno)
+    errors: list[str] = []
+    for elt in config_node.value.elts:
+        if not _extract_keys_from_expr(elt, var_defs):
+            errors.append(
+                f"_FULL_CONFIG has unrecognized entry at line {elt.lineno} "
+                f"(cannot extract operator key)"
+            )
+    return errors
 
 
 def check_all_sorted(all_list: list[str]) -> list[str]:
@@ -223,6 +326,7 @@ def check_single_file(file_path: Path) -> list[str]:
 
     # Check _FULL_CONFIG (only in main __init__.py)
     if file_path.name == "__init__.py" and "_FULL_CONFIG" in source:
+        errors.extend(check_unrecognized_config_entries(source))
         config_keys = extract_full_config_keys(source)
         if config_keys:
             errors.extend(check_config_duplicates(config_keys))
@@ -276,6 +380,7 @@ def main():
 
         # Check _FULL_CONFIG (only in main package __init__.py)
         if str(init_file) == "src/flag_gems/__init__.py":
+            file_errors.extend(check_unrecognized_config_entries(source))
             config_keys = extract_full_config_keys(source)
             if config_keys:
                 print(f"  _FULL_CONFIG has {len(config_keys)} entries")
