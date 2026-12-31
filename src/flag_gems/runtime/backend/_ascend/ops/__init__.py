@@ -414,7 +414,7 @@ from .le_ import le_
 from .le_scalar import le_scalar
 from .leaky_relu import leaky_relu
 from .leaky_relu_out import leaky_relu_out
-from .lerp_tensor import lerp_tensor
+from .lerp_tensor import lerp_tensor, lerp_tensor_
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
@@ -1118,6 +1118,7 @@ __all__ = [
     "leaky_relu",
     "leaky_relu_out",
     "lerp_tensor",
+    "lerp_tensor_",
     "less_",
     "less_equal",
     "less_equal_",
