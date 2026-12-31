@@ -75,12 +75,19 @@ def rms_norm_kernel(
     x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
 
     var = tl.sum(x * x, axis=0) / N
-    rrms = 1 / tl.sqrt(var + eps)
+    if var == float("inf"):
+        row_scale = tl.max(tl.abs(x), axis=0)
+        x_scaled = x / row_scale
+        inv_rms_scaled = 1 / tl.sqrt(tl.sum(x_scaled * x_scaled, axis=0) / N)
+        rrms = inv_rms_scaled / row_scale
+        x_normed = (x_scaled * inv_rms_scaled).to(in_ptr.dtype.element_ty)
+    else:
+        rrms = 1 / tl.sqrt(var + eps)
+        x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
 
     w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
     # Cast x_normed back to input dtype before multiplying with weight
     # to align with vLLM native: x.to(weight.dtype) * weight
-    x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
     y = x_normed * w
     tl.store(out_ptr + cols * y_stride_c, y, mask=mask)
     tl.store(INV_RMS + pid, rrms)
@@ -130,7 +137,30 @@ def rms_norm_loop_kernel(
     acc += x * x
 
     var = tl.sum(acc) / N
-    rrms = 1 / tl.sqrt(var + eps)
+    row_scale = tl.full((), 1.0, dtype=cdtype)
+    inv_rms_scaled = tl.full((), 0.0, dtype=cdtype)
+    if var == float("inf"):
+        row_scale = tl.full((), 0.0, dtype=cdtype)
+        for step in range(0, num_steps):
+            start_n = step * TILE_N
+            n_offsets = start_n + tl.arange(0, TILE_N)
+            mask = n_offsets < N
+            x = tl.load(in_ptr + pid * N + n_offsets, mask=mask, other=0.0).to(cdtype)
+            row_scale = tl.maximum(row_scale, tl.max(tl.abs(x), axis=0))
+        acc_scaled = tl.zeros((TILE_N,), dtype=cdtype)
+        for step in range(0, num_steps):
+            start_n = step * TILE_N
+            n_offsets = start_n + tl.arange(0, TILE_N)
+            mask = n_offsets < N
+            x = (
+                tl.load(in_ptr + pid * N + n_offsets, mask=mask, other=0.0).to(cdtype)
+                / row_scale
+            )
+            acc_scaled += x * x
+        inv_rms_scaled = 1 / tl.sqrt(tl.sum(acc_scaled) / N)
+        rrms = inv_rms_scaled / row_scale
+    else:
+        rrms = 1 / tl.sqrt(var + eps)
     tl.store(INV_RMS + pid, rrms)
 
     # Pass 2: normalize in reverse order (better L2 cache reuse)
@@ -146,7 +176,10 @@ def rms_norm_loop_kernel(
             other=0.0,
             eviction_policy="evict_first",
         ).to(cdtype)
-        y = x * rrms
+        if var == float("inf"):
+            y = (x / row_scale) * inv_rms_scaled
+        else:
+            y = x * rrms
         if HAS_WEIGHT:
             w = tl.load(w_ptr + n_offsets, mask=mask, other=0.0)
             if ROUND_BEFORE_WEIGHT:
@@ -160,7 +193,10 @@ def rms_norm_loop_kernel(
             in_ptr + pid * N + n_offsets,
             eviction_policy="evict_first",
         ).to(cdtype)
-        y = x * rrms
+        if var == float("inf"):
+            y = (x / row_scale) * inv_rms_scaled
+        else:
+            y = x * rrms
         if HAS_WEIGHT:
             w = tl.load(w_ptr + n_offsets)
             if ROUND_BEFORE_WEIGHT:
