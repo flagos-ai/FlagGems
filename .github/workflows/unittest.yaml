@@ -1,68 +1,61 @@
-name: Isolate strided quantile stages on Ascend
+name: Verify the Ascend quantile repair
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   ascend:
     runs-on: cann9
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash --login -e -o pipefail {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d961f49f7e409dd5eb25a5700e4c885a305c7b96
+          ref: af409b350c7bdc2d92c81503740df1093193052a
       - uses: flagos-ai/FlagOps/actions/setup-project@main
         with:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Inspect original input at each stage
+      - name: Reproduce original quantile regression
         run: |
           source .venv/bin/activate
-          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
-          export TRITON_CACHE_DIR="$(mktemp -d)"
           git rev-parse HEAD
+          python -m pytest -v 'tests/test_quantile_contract.py::test_quantile_strides_and_shape[False-False--1]'
+      - name: Check representative short-row timings
+        if: success()
+        run: |
+          source .venv/bin/activate
           python -u - <<'PY'
-          from importlib import import_module
-          import logging
+          import importlib
+          from statistics import median
+          from time import perf_counter_ns
           import torch
           import flag_gems
-          from flag_gems.ops.contiguous import contiguous
-
-          qt = import_module("flag_gems.ops.quantile")
-          device = flag_gems.device
-          cpu = torch.arange(105, dtype=torch.float32).reshape(7, 5, 3)
-          view = cpu.to(device).transpose(0, 2)[:, ::2, :]
-          expected_rows = cpu.transpose(0, 2)[:, ::2, :].contiguous()
-          q_source = torch.tensor([0.25, 0.875, 0.75])
-          q = q_source.to(device)[::2]
-          expected = torch.quantile(expected_rows, q_source[::2], dim=-1)
-
-          def inspect_stage(label, actual, expected):
-              try:
-                  out = actual().detach().cpu()
-                  delta = (out - expected).abs()
-                  print(label, "matches", torch.allclose(out, expected, atol=1e-5), "maxdiff", delta.max().item(), "first row", out.flatten()[:8].tolist(), flush=True)
-              except Exception:
-                  logging.exception(label)
-
-          print("input layout", view.size(), view.stride(), "q stride", q.stride(), flush=True)
-          inspect_stage("gems-contiguous", lambda: contiguous(view), expected_rows)
-          inspect_stage("device-native-contiguous", lambda: view.contiguous(), expected_rows)
-          for label, x in [("strided", view), ("host-packed", expected_rows.to(device))]:
-              for q_label, qs in [("strided-q", q), ("packed-q", q.contiguous())]:
-                  inspect_stage(label + "/" + q_label, lambda: qt.quantile(x, qs, dim=-1), expected)
-
-          rows = expected_rows.to(device).reshape(9, 7)
-          def bitonic(output_stride):
-              storage = torch.full((9 * output_stride + 64,), -999., dtype=torch.float32, device=device)
-              out = storage[:18].view(9, 2)
-              qt.quantile_bitonic_kernel[(9,)](rows, q, out, 7, 2, 2, WIDE=qt._DOUBLE_RANKS, BLOCK_Q=2, BLOCK_M=8, interpolation="linear", enable_fp_fusion=False)
-              print("canary overwritten", (storage[18:].cpu() != -999.).sum().item(), flush=True)
-              return out.t().reshape(2,3,3)
-          inspect_stage("bitonic-only-prepacked", lambda: bitonic(2), expected)
-          qt.MAX_BITONIC_M = 0
-          inspect_stage("generic-sort/tiled-gather", lambda: qt.quantile(view, q, dim=-1), expected)
+          quantile = importlib.import_module("flag_gems.ops.quantile")
+          source = torch.arange(105, dtype=torch.float32).reshape(7, 5, 3)
+          view = source.transpose(0, 2)[:, ::2, :]
+          x = source.to(flag_gems.device).transpose(0, 2)[:, ::2, :]
+          q_cpu = torch.tensor([0.25, 0.875, 0.75])
+          q = q_cpu.to(flag_gems.device)[::2]
+          ref = torch.quantile(view, q_cpu[::2], dim=-1)
+          for mode, cutoff in [("previous", 1024), ("candidate", quantile.MAX_BITONIC_M)]:
+              quantile.MAX_BITONIC_M = cutoff
+              for _ in range(5):
+                  out = quantile.quantile(x, q, dim=-1)
+              torch.npu.synchronize()
+              correct = torch.allclose(out.cpu(), ref)
+              times = []
+              for _ in range(30):
+                  tic = perf_counter_ns()
+                  quantile.quantile(x, q, dim=-1)
+                  torch.npu.synchronize()
+                  times.append((perf_counter_ns() - tic) / 1000)
+              print(mode, "correct", correct, "median_us", median(times))
           PY
+      - name: Run quantile contract suite
+        if: always() && !cancelled()
+        run: |
+          source .venv/bin/activate
+          python -m pytest -v tests/test_quantile_contract.py
