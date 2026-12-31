@@ -17,6 +17,14 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
+
+def _snake_reference(x, alpha, eps=1e-9):
+    x = utils.to_reference(x).float()
+    a = utils.to_reference(alpha)[None, :, None]
+    return x + torch.sin(x * a).square() / (a + eps)
+
 
 @pytest.mark.snake
 @pytest.mark.parametrize(
@@ -35,9 +43,10 @@ import flag_gems
 def test_snake(shape):
     x = torch.randn(shape, device=flag_gems.device, dtype=torch.float16)
     alpha = torch.rand(shape[1], device=x.device, dtype=torch.float32) + 0.25
-    a = alpha[None, :, None]
-    ref = x.float() + (a + 1e-9).reciprocal() * torch.sin(x.float() * a).square()
-    torch.testing.assert_close(flag_gems.snake(x, alpha), ref, rtol=1e-5, atol=1e-5)
+    ref = _snake_reference(x, alpha)
+    utils.gems_assert_close(
+        flag_gems.snake(x, alpha), ref, torch.float32, atol=1e-5, rtol=1e-5
+    )
 
 
 @pytest.mark.snake
@@ -48,11 +57,9 @@ def test_snake_noncontiguous():
     alpha = torch.tensor(
         [0.0, 5.0, -0.75, 5.0, 1.5], device=x.device, dtype=torch.float32
     )[::2]
-    a = alpha.cpu()[None, :, None]
-    ref = x.cpu().float()
-    ref = ref + torch.sin(ref * a).square() / (a + 1e-4)
-    torch.testing.assert_close(
-        flag_gems.snake(x, alpha, 1e-4).cpu(), ref, rtol=1e-5, atol=1e-5
+    ref = _snake_reference(x, alpha, 1e-4)
+    utils.gems_assert_close(
+        flag_gems.snake(x, alpha, 1e-4), ref, torch.float32, atol=1e-5, rtol=1e-5
     )
 
 
@@ -61,8 +68,7 @@ def test_snake_noncontiguous():
 def test_snake_neg_view(operand):
     x = torch.linspace(-1, 1, 102, dtype=torch.float16).reshape(2, 3, 17)
     alpha = torch.tensor([0.25, 1.0, 1.5])
-    a = alpha[None, :, None]
-    ref = x.float() + torch.sin(x.float() * a).square() / (a + 1e-9)
+    ref = _snake_reference(x, alpha)
     args = [
         (
             (-v).to(flag_gems.device)._neg_view()
@@ -72,7 +78,9 @@ def test_snake_neg_view(operand):
         for name, v in (("x", x), ("alpha", alpha))
     ]
     assert all(v.is_contiguous() for v in args) and any(v.is_neg() for v in args)
-    torch.testing.assert_close(flag_gems.snake(*args).cpu(), ref, rtol=1e-5, atol=1e-5)
+    utils.gems_assert_close(
+        flag_gems.snake(*args), ref, torch.float32, atol=1e-5, rtol=1e-5
+    )
 
 
 @pytest.mark.snake
