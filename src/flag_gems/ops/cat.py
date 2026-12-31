@@ -232,10 +232,8 @@ def _cat_run_kernel(
         or any(not t.is_contiguous() or t.dtype != out.dtype for t in A)
     ):
         if out.device.type == "npu":
-            from flag_gems.runtime.backend._ascend.ops.copy import (
-                _gather_copy,
-                copy_ as npu_copy_,
-            )
+            from flag_gems.runtime.backend._ascend.ops.copy import _gather_copy
+            from flag_gems.runtime.backend._ascend.ops.copy import copy_ as npu_copy_
 
             copy_fn = npu_copy_
         else:
