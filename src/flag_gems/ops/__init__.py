@@ -78,10 +78,6 @@ from flag_gems.ops._dimI import _dimI
 from flag_gems.ops._dirichlet_grad import _dirichlet_grad
 from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from flag_gems.ops._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
-from flag_gems.ops._efficientzerotensor import (
-    _efficientzerotensor,
-    _efficientzerotensor_out,
-)
 from flag_gems.ops._embedding_bag_dense_backward import _embedding_bag_dense_backward
 from flag_gems.ops._embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
@@ -948,6 +944,11 @@ from flag_gems.ops.dot_backward import dot_backward
 from flag_gems.ops.dropout import dropout, dropout_backward  # noqa: F401
 from flag_gems.ops.dropout_ import dropout_
 from flag_gems.ops.dstack import run as dstack
+from flag_gems.ops.efficientzerotensor import (
+    _efficientzerotensor,
+    _efficientzerotensor_out,
+    efficientzerotensor,
+)
 from flag_gems.ops.elu import elu, elu_, elu_backward, elu_backward_out
 from flag_gems.ops.embedding import embedding, embedding_backward
 from flag_gems.ops.embedding_bag import (
@@ -1834,7 +1835,7 @@ from flag_gems.ops.special_hermite_polynomial_he import special_hermite_polynomi
 from flag_gems.ops.special_i0 import special_i0, special_i0_out
 from flag_gems.ops.special_i0e import special_i0e, special_i0e_out
 from flag_gems.ops.special_i1 import special_i1, special_i1_out
-from flag_gems.ops.special_i1e import special_i1e, special_i1e_out
+from flag_gems.ops.special_i1e import special_i1e, special_i1e_backward, special_i1e_out
 from flag_gems.ops.special_laguerre_polynomial_l import (
     special_laguerre_polynomial_l,
     special_laguerre_polynomial_l_out,
@@ -2097,6 +2098,7 @@ fused_sgd_ = _fused_sgd_
 fake_quantize_per_tensor_affine_cachemask_tensor_qparams = (
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams
 )
+sparse_mask_projection = _sparse_mask_projection
 
 __all__ = [
     "__iand___scalar",
@@ -2890,6 +2892,7 @@ __all__ = [
     "dropout_",
     "dstack",
     "efficient_attention_backward",
+    "efficientzerotensor",
     "elu",
     "elu_",
     "elu_backward",
@@ -3819,6 +3822,7 @@ __all__ = [
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
+    "sparse_mask_projection",
     "sparse_resize_",
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
@@ -3866,6 +3870,7 @@ __all__ = [
     "special_i1",
     "special_i1_out",
     "special_i1e",
+    "special_i1e_backward",
     "special_i1e_out",
     "special_laguerre_polynomial_l",
     "special_laguerre_polynomial_l_out",
