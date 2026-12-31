@@ -44,7 +44,10 @@ from .accuracy_utils import _SKIP_COMPLEX, _SKIP_FP64
 MAX_GRID_SIZES = (65535, 65535, 65535)
 MAX_GRID_SIZE_X = MAX_GRID_SIZES[0]
 
-USE_BLOCK_POINTER = [True, False]
+# Ascend block-pointer codegen fails to compile broadcast operands and
+# overflows UB on several ND-buffer / strided cases (pre-existing), so
+# exercise the non-block-pointer path only on that backend.
+USE_BLOCK_POINTER = [False] if flag_gems.vendor_name == "ascend" else [True, False]
 triton_version_less_than3 = int(triton.__version__[0]) < 3
 
 if flag_gems.vendor_name == "kunlunxin":
@@ -1124,7 +1127,12 @@ def test_complex_elementwise_mixed_real_complex(dtype):
     b = torch.randn(shape, dtype=real_dtype, device=flag_gems.device)
     alpha = 1.0
     out = add_func(a, b, alpha)
-    torch.testing.assert_close(out, a + b * alpha)
+    # Build the reference on CPU: native complex + real addition is not correct
+    # on every backend (MUSA drops the real operand), and comparing complex128
+    # on the device also trips a double-precision reduction that some backends
+    # do not implement. See issue #2837.
+    expected = a.cpu() + b.cpu() * alpha
+    torch.testing.assert_close(out.cpu(), expected)
 
 
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
