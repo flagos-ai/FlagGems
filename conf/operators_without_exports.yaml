@@ -143,7 +143,6 @@
 - native_dropout
 - native_group_norm_backward
 - native_layer_norm_backward
-- native_multi_head_attention
 - ne_backward_
 - neg_backward
 - neg_view_copy
