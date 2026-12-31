@@ -235,7 +235,16 @@ def msort(inp):
     logger.debug("GEMS MSORT")
     if inp.is_complex():
         raise RuntimeError('"msort" not implemented for complex dtypes')
-    out = torch.empty_like(inp, memory_format=torch.preserve_format)
+    if inp.is_contiguous() or 0 in inp.stride():
+        out = torch.empty_like(inp, memory_format=torch.preserve_format)
+    else:
+        # Ascend's empty_like drops preserve_format for non-contiguous dense
+        # inputs (a transposed (7, 19) view gets a (19, 1) stride), while
+        # native msort keeps the input stride; allocate the same layout
+        # explicitly.
+        out = torch.empty_strided(
+            inp.shape, inp.stride(), dtype=inp.dtype, device=inp.device
+        )
     msort_out(inp, out=out)
     return out
 
