@@ -86,6 +86,7 @@ flaggems-setup --list
 | :--- | :--- | :--- |
 | `USE_C_EXTENSION` | `1` | 激活 C++ 加速调度链路。开启后，在 `flag_gems.enable()` 时会优先通过 C++ 封装层进行 ATen 拦截派发，降低 Python 层的调度与参数解析开销。 |
 | | `0` 或 *(未设置)* | **默认值**：使用 Python 层的 ATen 调度分发。 |
+| `TRITON_HIP_USE_NEW_STREAM_PIPELINE` | `0` | 在海光 DCU 上，使用 `TRITON_HIP_USE_NEW_STREAM_PIPELINE=0 python app.py` 启动应用，可与 `conv2d` 和 `scaled_dot_product_attention` 的精度测试及基准测试使用相同的 HIP 流水线配置。FlagGems 不会自动为应用设置该变量。 |
 
 ### 2.3 多后端设备可见性隔离
 

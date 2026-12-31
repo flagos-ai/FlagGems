@@ -48,6 +48,37 @@ def test_unique2(shape, dtype, return_inverse, return_counts):
 
 
 @pytest.mark.unique2
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+@pytest.mark.parametrize(
+    "return_inverse, return_counts",
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_unique2_small_int(shape, dtype, return_inverse, return_counts):
+    # ATen _unique2 accepts int8/uint8 and keeps the integer output dtype;
+    # inverse_indices/counts stay int64. Byte values span -128..127 (int8)
+    # or 0..255 (uint8) to exercise signedness handling in sort/compare.
+    if dtype == torch.uint8:
+        res_inp = torch.randint(
+            0, 256, shape, dtype=torch.int32, device=flag_gems.device
+        ).to(dtype)
+    else:
+        res_inp = torch.randint(
+            -128, 128, shape, dtype=torch.int32, device=flag_gems.device
+        ).to(dtype)
+    ref_inp = utils.to_reference(res_inp)
+
+    ref = torch._unique2(
+        ref_inp, return_inverse=return_inverse, return_counts=return_counts
+    )
+    res = flag_gems._unique2(
+        res_inp, return_inverse=return_inverse, return_counts=return_counts
+    )
+    assert res[0].dtype == dtype
+    _assert_unique2(res, ref, dtype)
+
+
+@pytest.mark.unique2
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.INT_DTYPES)
 @pytest.mark.parametrize(
     "return_inverse, return_counts",

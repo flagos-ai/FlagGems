@@ -73,6 +73,8 @@ def test_cudnn_affine_grid_generator(shape, dtype):
         pytest.skip(
             "cudnn_affine_grid_generator is CUDA-only, cannot run in quick-cpu mode"
         )
+    if ATEN_REFERENCE_UNSUPPORTED:
+        pytest.skip(ATEN_REFERENCE_SKIP_REASON)
 
     N, H, W, C = shape
     theta = torch.randn((N, 2, 3), dtype=dtype, device=flag_gems.device)
@@ -166,6 +168,8 @@ def test_cudnn_affine_grid_generator_non_contiguous(dtype):
         pytest.skip(
             "cudnn_affine_grid_generator is CUDA-only, cannot run in quick-cpu mode"
         )
+    if ATEN_REFERENCE_UNSUPPORTED:
+        pytest.skip(ATEN_REFERENCE_SKIP_REASON)
 
     # Fixed shape (N, C, H, W) so theta can be made non-contiguous.
     N, C, H, W = 3, 4, 9, 13
@@ -192,6 +196,8 @@ def test_cudnn_affine_grid_generator_fp64_precision(shape):
         pytest.skip(
             "cudnn_affine_grid_generator is CUDA-only, cannot run in quick-cpu mode"
         )
+    if ATEN_REFERENCE_UNSUPPORTED:
+        pytest.skip(ATEN_REFERENCE_SKIP_REASON)
 
     N, H, W, C = shape
     theta = torch.randn((N, 2, 3), dtype=torch.float64, device=flag_gems.device)

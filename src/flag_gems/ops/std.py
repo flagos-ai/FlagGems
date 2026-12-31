@@ -459,6 +459,34 @@ def _std_backward_impl(
     return grad
 
 
+def std_backward(
+    x,
+    mean,
+    std,
+    grad_output,
+    keep_shape,
+    denominator,
+    count,
+    *,
+    native_empty_dim_correction_one=False,
+    zero_std_grad=False,
+):
+    """Compute the std gradient from tensors and reduction state saved in forward."""
+    logger.debug("GEMS STD_BACKWARD")
+    return _std_backward_impl(
+        x,
+        mean,
+        std,
+        grad_output,
+        None,
+        keep_shape,
+        denominator,
+        count,
+        native_empty_dim_correction_one=native_empty_dim_correction_one,
+        zero_std_grad=zero_std_grad,
+    )
+
+
 class _Std(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dim, correction, keepdim):
@@ -496,14 +524,19 @@ class _Std(torch.autograd.Function):
 
 
 def std(x, dim=None, *, correction=None, keepdim=False):
-    """Compute std for FP16, BF16, FP32 or FP64. None or empty dims reduce all.
+    """Compute std for FP16, BF16, FP32, FP64, complex64 or complex128.
 
+    None or empty dims reduce all. Complex inputs produce real outputs.
     The variance divisor is max(reduction size - correction, 0).
     """
     logger.debug("GEMS STD")
-    check_variance_dtype(x.dtype, "std")
+    is_supported_complex = x.dtype in (torch.complex64, torch.complex128)
+    if not is_supported_complex:
+        check_variance_dtype(x.dtype, "std")
     if torch.is_grad_enabled() and x.requires_grad:
         return _Std.apply(x, dim, correction, keepdim)
+    if is_supported_complex:
+        return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
     return _std_impl(x, dim=dim, correction=correction, keepdim=keepdim)
 
 
