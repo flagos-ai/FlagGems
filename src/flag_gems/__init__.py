@@ -2662,7 +2662,16 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("mvlgamma", mvlgamma),
+    (
+        "mvlgamma",
+        mvlgamma,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if mvlgamma is _ops.mvlgamma
+            else ()
+        ),
+    ),
     ("mvlgamma_", mvlgamma_),
     (
         "nan_to_num",
@@ -2881,8 +2890,18 @@ _FULL_CONFIG = (
     ("put_", put_),
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
-    ("quantize_per_tensor", quantize_per_tensor),
-    ("quantize_per_tensor.out", quantize_per_tensor_out),
+    (
+        "quantize_per_tensor",
+        quantize_per_tensor,
+        None,
+        QUANTIZED_KEYS,
+    ),
+    (
+        "quantize_per_tensor.out",
+        quantize_per_tensor_out,
+        None,
+        QUANTIZED_KEYS,
+    ),
     (
         "quantized_batch_norm",
         quantized_batch_norm,
