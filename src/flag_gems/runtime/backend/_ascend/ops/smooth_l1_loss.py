@@ -12,116 +12,352 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ascend TLE implementation of ``aten::smooth_l1_loss`` and ``smooth_l1_loss.out``.
-
-Active dynamic kernel set (3 kernels, zero shape/stride constexpr):
-  1. ``_smooth_l1_loss_contig_tle_kernel``: flat 1-D contiguous fast path for
-     ``none``/``mean``/``sum`` reductions using ``tle.dsa`` explicit UB
-     allocation, double-buffered ``tle.dsa.pipeline``, ``tle.dsa.hint``, and
-     ``tle.dsa.copy`` DMA. For ``mean``/``sum`` with normal ``beta``, hoists
-     ``0.5 / beta`` out of the tile loop via split linear/quadratic FP32
-     accumulators (``acc_lin += d - q``, ``acc_sq += q * q`` where
-     ``q = where(d < beta, d, beta)``).
-  2. ``_smooth_l1_loss_finalize_kernel``: single-program reduction finalize
-     kernel summing per-core FP32 partial sums and applying ``scale``.
-  3. ``_smooth_l1_loss_strided_kernel``: zero-copy N-D broadcast path using
-     scalar outer-row decoding and contiguous-inner burst DMA / scalar
-     broadcast loads (zero vector gather).
-"""
+"""Ascend Triton implementation of aten::smooth_l1_loss and aten::smooth_l1_loss.out."""
 
 import logging
 import math
+import numbers
 
 import torch
-import torch_npu  # noqa: F401
 import triton
-import triton.experimental.tle as tle
 import triton.language as tl
 
-from flag_gems.runtime import device as flag_gems_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
 
-_DEVICE_TYPE = flag_gems_device.name
-_NCORES = {}
-_MAX_OUTER_RANK = 7
-_STRIDED_BLOCK = 2048
-_SPLIT_BETA_MIN = 1e-15
-_SPLIT_BETA_MAX = 1e12
+_MAX_RANK = 8
+_BLOCK_NONE = 4096
+_BLOCK_REDUCE = 4096
+_BLOCK_GENERIC = 2048
+_FINALIZE_BLOCK = 64
+_VC_CACHE: dict[int, int] = {}
 
 
-def _vector_cores(dev_obj):
-    dev = dev_obj.index
-    if dev is None:
-        dev = torch.npu.current_device()
-    n = _NCORES.get(dev)
-    if n is None:
-        n = 0
-        try:
-            n = int(torch.npu.get_device_properties(dev).vector_core_num or 0)
-        except Exception:
-            n = 0
-        if n <= 0:
-            try:
-                props = triton.runtime.driver.active.utils.get_device_properties(dev)
-                n = int(props.get("num_vectorcore", props.get("num_aicore", 0)) or 0)
-            except Exception:
-                n = 0
-        if n <= 0:
-            n = 20
-        _NCORES[dev] = n
-    return n
+@libentry()
+@triton.jit(
+    do_not_specialize=["n_elements", "beta", "inv_2beta", "half_beta"],
+)
+def _smooth_l1_loss_none_flat_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    beta,
+    inv_2beta,
+    half_beta,
+    BETA_ZERO: tl.constexpr,
+    WIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    if WIDE:
+        lane = tl.arange(0, BLOCK).to(tl.int64)
+        pid_i = pid.to(tl.int64)
+        nprog_i = nprog.to(tl.int64)
+        n_el = n_elements.to(tl.int64)
+    else:
+        lane = tl.arange(0, BLOCK)
+        pid_i = pid
+        nprog_i = nprog
+        n_el = n_elements
+
+    n_tiles = n_el // BLOCK
+    n_full = n_tiles * BLOCK
+    out_ty = out_ptr.dtype.element_ty
+
+    for off in range(pid_i * BLOCK, n_full, nprog_i * BLOCK):
+        offs = off + lane
+        x = tl.load(x_ptr + offs).to(tl.float32)
+        y = tl.load(y_ptr + offs).to(tl.float32)
+        diff = tl.abs(x - y)
+        if BETA_ZERO:
+            loss = diff
+        else:
+            loss = tl.where(diff < beta, diff * diff * inv_2beta, diff - half_beta)
+        tl.store(out_ptr + offs, loss.to(out_ty))
+
+    if n_full < n_el and (n_tiles % nprog_i) == pid_i:
+        offs = n_full + lane
+        mask = offs < n_el
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        diff = tl.abs(x - y)
+        if BETA_ZERO:
+            loss = diff
+        else:
+            loss = tl.where(diff < beta, diff * diff * inv_2beta, diff - half_beta)
+        tl.store(out_ptr + offs, loss.to(out_ty), mask=mask)
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=["n_elements", "beta", "inv_2beta", "half_beta", "scale"],
+)
+def _smooth_l1_loss_reduce_flat_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    beta,
+    inv_2beta,
+    half_beta,
+    scale,
+    BETA_ZERO: tl.constexpr,
+    SINGLE: tl.constexpr,
+    WIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    if WIDE:
+        lane = tl.arange(0, BLOCK).to(tl.int64)
+        pid_i = pid.to(tl.int64)
+        nprog_i = nprog.to(tl.int64)
+        n_el = n_elements.to(tl.int64)
+    else:
+        lane = tl.arange(0, BLOCK)
+        pid_i = pid
+        nprog_i = nprog
+        n_el = n_elements
+
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    n_tiles = n_el // BLOCK
+    n_full = n_tiles * BLOCK
+
+    for off in range(pid_i * BLOCK, n_full, nprog_i * BLOCK):
+        offs = off + lane
+        x = tl.load(x_ptr + offs).to(tl.float32)
+        y = tl.load(y_ptr + offs).to(tl.float32)
+        diff = tl.abs(x - y)
+        if BETA_ZERO:
+            loss = diff
+        else:
+            loss = tl.where(diff < beta, diff * diff * inv_2beta, diff - half_beta)
+        acc += loss
+
+    if n_full < n_el and (n_tiles % nprog_i) == pid_i:
+        offs = n_full + lane
+        mask = offs < n_el
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        diff = tl.abs(x - y)
+        if BETA_ZERO:
+            loss = diff
+        else:
+            loss = tl.where(diff < beta, diff * diff * inv_2beta, diff - half_beta)
+        acc += tl.where(mask, loss, 0.0)
+
+    total = tl.sum(acc, axis=0)
+    if SINGLE:
+        tl.store(out_ptr, (total * scale).to(out_ptr.dtype.element_ty))
+    else:
+        tl.store(out_ptr + pid, total)
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=[
+        "n_elements",
+        "beta",
+        "inv_2beta",
+        "half_beta",
+        "p0",
+        "p1",
+        "p2",
+        "p3",
+        "p4",
+        "p5",
+        "p6",
+        "p7",
+        "xs0",
+        "xs1",
+        "xs2",
+        "xs3",
+        "xs4",
+        "xs5",
+        "xs6",
+        "xs7",
+        "ys0",
+        "ys1",
+        "ys2",
+        "ys3",
+        "ys4",
+        "ys5",
+        "ys6",
+        "ys7",
+    ],
+)
+def _smooth_l1_loss_generic_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    beta,
+    inv_2beta,
+    half_beta,
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    xs0,
+    xs1,
+    xs2,
+    xs3,
+    xs4,
+    xs5,
+    xs6,
+    xs7,
+    ys0,
+    ys1,
+    ys2,
+    ys3,
+    ys4,
+    ys5,
+    ys6,
+    ys7,
+    RANK: tl.constexpr,
+    MODE: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    lane = tl.arange(0, BLOCK).to(tl.int64)
+    n_el = n_elements.to(tl.int64)
+    out_ty = out_ptr.dtype.element_ty
+
+    if MODE != 0:
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+
+    for start in range(pid.to(tl.int64) * BLOCK, n_el, nprog.to(tl.int64) * BLOCK):
+        offsets = start + lane
+        mask = offsets < n_el
+        rem = tl.minimum(offsets, n_el - 1)
+        xoff = tl.zeros([BLOCK], dtype=tl.int64)
+        yoff = tl.zeros([BLOCK], dtype=tl.int64)
+        if RANK >= 1:
+            d = rem % p7
+            rem = rem // p7
+            xoff += d * xs7
+            yoff += d * ys7
+        if RANK >= 2:
+            d = rem % p6
+            rem = rem // p6
+            xoff += d * xs6
+            yoff += d * ys6
+        if RANK >= 3:
+            d = rem % p5
+            rem = rem // p5
+            xoff += d * xs5
+            yoff += d * ys5
+        if RANK >= 4:
+            d = rem % p4
+            rem = rem // p4
+            xoff += d * xs4
+            yoff += d * ys4
+        if RANK >= 5:
+            d = rem % p3
+            rem = rem // p3
+            xoff += d * xs3
+            yoff += d * ys3
+        if RANK >= 6:
+            d = rem % p2
+            rem = rem // p2
+            xoff += d * xs2
+            yoff += d * ys2
+        if RANK >= 7:
+            d = rem % p1
+            rem = rem // p1
+            xoff += d * xs1
+            yoff += d * ys1
+        if RANK >= 8:
+            d = rem % p0
+            rem = rem // p0
+            xoff += d * xs0
+            yoff += d * ys0
+
+        x = tl.load(x_ptr + xoff, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + yoff, mask=mask, other=0.0).to(tl.float32)
+        diff = tl.abs(x - y)
+        if BETA_ZERO:
+            loss = diff
+        else:
+            loss = tl.where(diff < beta, diff * diff * inv_2beta, diff - half_beta)
+        if MODE == 0:
+            tl.store(out_ptr + offsets, loss.to(out_ty), mask=mask)
+        else:
+            acc += tl.where(mask, loss, 0.0)
+
+    if MODE != 0:
+        tl.store(out_ptr + pid, tl.sum(acc, axis=0))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["n_parts", "scale"])
+def _smooth_l1_loss_finalize_kernel(
+    part_ptr, out_ptr, n_parts, scale, BLOCK: tl.constexpr
+):
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for start in range(0, n_parts, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < n_parts
+        acc += tl.load(part_ptr + offs, mask=mask, other=0.0)
+    total = tl.sum(acc, axis=0) * scale
+    tl.store(out_ptr, total.to(out_ptr.dtype.element_ty))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["value"])
+def _smooth_l1_loss_fill_kernel(out_ptr, value):
+    tl.store(out_ptr, value.to(out_ptr.dtype.element_ty))
 
 
 def _normalize_reduction(reduction):
     if isinstance(reduction, str):
-        if reduction == "none":
+        key = reduction.lower()
+        if key == "none":
             return 0
-        if reduction == "mean":
+        if key == "mean":
             return 1
-        if reduction == "sum":
+        if key == "sum":
             return 2
-    elif isinstance(reduction, int) and reduction in (0, 1, 2):
-        return reduction
+        raise ValueError("reduction must be one of 'none', 'mean', or 'sum'")
+    if isinstance(reduction, numbers.Integral) and not isinstance(reduction, bool):
+        value = int(reduction)
+        if value in (0, 1, 2):
+            return value
     raise ValueError("reduction must be one of 'none', 'mean', or 'sum'")
 
 
-def _collapse_broadcast(shape, x_strides, y_strides):
-    """Collapse adjacent contiguous dimensions without materializing copies."""
-    dims = []
-    xs = []
-    ys = []
-    for d, s_x, s_y in zip(shape, x_strides, y_strides):
-        if d == 1:
-            continue
-        if (
-            dims
-            and s_x == xs[-1] // d
-            and (xs[-1] == 0 or xs[-1] == d * s_x)
-            and s_y == ys[-1] // d
-            and (ys[-1] == 0 or ys[-1] == d * s_y)
-        ):
-            dims[-1] *= d
-            xs[-1] = s_x
-            ys[-1] = s_y
-        else:
-            dims.append(d)
-            xs.append(s_x)
-            ys.append(s_y)
-    if not dims:
-        return [1], [0], [0]
-    return dims, xs, ys
+def _vector_core_count(device_index):
+    idx = (
+        int(torch_device_fn.current_device())
+        if device_index is None
+        else int(device_index)
+    )
+    cached = _VC_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    props = triton.runtime.driver.active.utils.get_device_properties(idx)
+    raw = int(props.get("num_vectorcore") or props.get("num_aicore") or 1)
+    max_grid = int(get_codegen_config().max_grid_size[0])
+    count = max(1, min(raw, max_grid))
+    _VC_CACHE[idx] = count
+    return count
 
 
-def _select_contig_block(n_elements, elem_bytes, ncores):
-    """Select power-of-two UB tile capacity tier based on hardware UB & waves."""
-    max_block = 2048 if elem_bytes >= 8 else 4096
-    block = max_block
-    while block > 1024 and n_elements < ncores * block:
-        block //= 2
-    return block
+def _program_count(tiles, device_index):
+    if tiles <= 0:
+        return 0
+    return min(tiles, _vector_core_count(device_index))
 
 
 def _tensors_alias(a, b):
@@ -131,704 +367,300 @@ def _tensors_alias(a, b):
     return a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
 
 
-@libentry()
-@triton.jit(do_not_specialize=["n", "beta", "inv_2beta", "half_beta", "scale"])
-def _smooth_l1_loss_contig_tle_kernel(
-    x_ptr,
-    y_ptr,
-    out_ptr,
-    n,
-    beta,
-    inv_2beta,
-    half_beta,
-    scale,
-    BLOCK: tl.constexpr,
-    MODE: tl.constexpr,
-    SINGLE: tl.constexpr,
-    BETA_ZERO: tl.constexpr,
-    USE_SPLIT: tl.constexpr,
-    HAS_TAIL: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    nprog = tl.num_programs(0).to(tl.int64)
-    n64 = n.to(tl.int64)
-    lanes = tl.arange(0, BLOCK)
-
-    nfull = n64 // BLOCK
-    rem_el = n64 - nfull * BLOCK
-    q_tiles = nfull // nprog
-    r_tiles = nfull % nprog
-    start_tile = pid * q_tiles + tl.minimum(pid, r_tiles)
-    cnt = q_tiles + tl.where(pid < r_tiles, 1, 0)
-
-    x_dt = x_ptr.dtype.element_ty
-    y_dt = y_ptr.dtype.element_ty
-    out_dt = out_ptr.dtype.element_ty
-
-    x_ub = tle.dsa.alloc([BLOCK], dtype=x_dt, mem_addr_space=tle.dsa.ascend.UB)
-    y_ub = tle.dsa.alloc([BLOCK], dtype=y_dt, mem_addr_space=tle.dsa.ascend.UB)
-
-    if MODE == 0:
-        for i in tle.dsa.pipeline(0, cnt, 1, num_stages=2):
-            base = (start_tile + i.to(tl.int64)) * BLOCK
-            xp = (x_ptr + base) + lanes
-            yp = (y_ptr + base) + lanes
-            op = (out_ptr + base) + lanes
-            with tle.dsa.hint(inter_no_alias=True):
-                tle.dsa.copy(xp, x_ub, [BLOCK])
-                tle.dsa.copy(yp, y_ub, [BLOCK])
-            xf = tle.dsa.to_tensor(x_ub, writable=False).to(tl.float32)
-            yf = tle.dsa.to_tensor(y_ub, writable=False).to(tl.float32)
-            d = tl.abs(xf - yf)
-            if BETA_ZERO:
-                loss = d
-            else:
-                loss = tl.where(d < beta, d * (d * inv_2beta), d - half_beta)
-            out_buf = tle.dsa.to_buffer(loss.to(out_dt), tle.dsa.ascend.UB)
-            tle.dsa.copy(out_buf, op, [BLOCK])
-
-        if HAS_TAIL:
-            if (pid == 0) and (rem_el > 0):
-                base = nfull * BLOCK
-                mask = lanes < rem_el
-                xf = tl.load((x_ptr + base) + lanes, mask=mask, other=0.0).to(
-                    tl.float32
-                )
-                yf = tl.load((y_ptr + base) + lanes, mask=mask, other=0.0).to(
-                    tl.float32
-                )
-                d = tl.abs(xf - yf)
-                if BETA_ZERO:
-                    loss = d
-                else:
-                    loss = tl.where(d < beta, d * (d * inv_2beta), d - half_beta)
-                tl.store((out_ptr + base) + lanes, loss.to(out_dt), mask=mask)
-    else:
-        acc_lin = tl.zeros([BLOCK], dtype=tl.float32)
-        if USE_SPLIT and (not BETA_ZERO):
-            acc_sq = tl.zeros([BLOCK], dtype=tl.float32)
-            for i in tle.dsa.pipeline(0, cnt, 1, num_stages=2):
-                base = (start_tile + i.to(tl.int64)) * BLOCK
-                with tle.dsa.hint(inter_no_alias=True):
-                    tle.dsa.copy((x_ptr + base) + lanes, x_ub, [BLOCK])
-                    tle.dsa.copy((y_ptr + base) + lanes, y_ub, [BLOCK])
-                xf = tle.dsa.to_tensor(x_ub, writable=False).to(tl.float32)
-                yf = tle.dsa.to_tensor(y_ub, writable=False).to(tl.float32)
-                d = tl.abs(xf - yf)
-                q = tl.where(d < beta, d, beta)
-                acc_lin += d - q
-                acc_sq += q * q
-
-            if HAS_TAIL:
-                if (pid == 0) and (rem_el > 0):
-                    base = nfull * BLOCK
-                    mask = lanes < rem_el
-                    xf = tl.load((x_ptr + base) + lanes, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    yf = tl.load((y_ptr + base) + lanes, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    d = tl.abs(xf - yf)
-                    q = tl.where(d < beta, d, beta)
-                    acc_lin += tl.where(mask, d - q, 0.0)
-                    acc_sq += tl.where(mask, q * q, 0.0)
-
-            total = tl.sum(acc_lin, axis=0) + tl.sum(acc_sq, axis=0) * inv_2beta
+def _expanded_strides(tensor, shape):
+    if tensor.dim() > len(shape):
+        raise RuntimeError(
+            f"The expanded size of the tensor ({len(shape)}D) must match "
+            f"the existing dimensions ({tensor.dim()}D)."
+        )
+    pad = len(shape) - tensor.dim()
+    strides = (0,) * pad + tuple(tensor.stride())
+    sizes = (1,) * pad + tuple(tensor.shape)
+    out = []
+    for dim, (size, out_size, stride) in enumerate(zip(sizes, shape, strides)):
+        if size == out_size:
+            out.append(stride)
+        elif size == 1:
+            out.append(0)
         else:
-            for i in tle.dsa.pipeline(0, cnt, 1, num_stages=2):
-                base = (start_tile + i.to(tl.int64)) * BLOCK
-                with tle.dsa.hint(inter_no_alias=True):
-                    tle.dsa.copy((x_ptr + base) + lanes, x_ub, [BLOCK])
-                    tle.dsa.copy((y_ptr + base) + lanes, y_ub, [BLOCK])
-                xf = tle.dsa.to_tensor(x_ub, writable=False).to(tl.float32)
-                yf = tle.dsa.to_tensor(y_ub, writable=False).to(tl.float32)
-                d = tl.abs(xf - yf)
-                if BETA_ZERO:
-                    acc_lin += d
-                else:
-                    acc_lin += tl.where(d < beta, d * (d * inv_2beta), d - half_beta)
-
-            if HAS_TAIL:
-                if (pid == 0) and (rem_el > 0):
-                    base = nfull * BLOCK
-                    mask = lanes < rem_el
-                    xf = tl.load((x_ptr + base) + lanes, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    yf = tl.load((y_ptr + base) + lanes, mask=mask, other=0.0).to(
-                        tl.float32
-                    )
-                    d = tl.abs(xf - yf)
-                    if BETA_ZERO:
-                        tail_loss = d
-                    else:
-                        tail_loss = tl.where(
-                            d < beta, d * (d * inv_2beta), d - half_beta
-                        )
-                    acc_lin += tl.where(mask, tail_loss, 0.0)
-
-            total = tl.sum(acc_lin, axis=0)
-
-        if SINGLE:
-            tl.store(out_ptr, (total * scale).to(out_dt))
-        else:
-            tl.store(out_ptr + pid, total)
+            raise RuntimeError(
+                f"The size of tensor a ({out_size}) must match the size of "
+                f"tensor b ({size}) at non-singleton dimension {dim}"
+            )
+    return tuple(out)
 
 
-@libentry()
-@triton.jit(do_not_specialize=["mid_size", "scale"])
-def _smooth_l1_loss_finalize_kernel(
-    mid_ptr,
-    out_ptr,
-    mid_size,
-    scale,
-    BLOCK_MID: tl.constexpr,
-):
-    offs = tl.arange(0, BLOCK_MID)
-    mask = offs < mid_size
-    vals = tl.load(mid_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    total = tl.sum(vals, axis=0) * scale
-    tl.store(out_ptr, total.to(out_ptr.dtype.element_ty))
-
-
-@libentry()
-@triton.jit(
-    do_not_specialize=[
-        "outer_rows",
-        "cols",
-        "beta",
-        "inv_2beta",
-        "half_beta",
-        "scale",
-        "p0",
-        "p1",
-        "p2",
-        "p3",
-        "p4",
-        "p5",
-        "p6",
-        "xs0",
-        "xs1",
-        "xs2",
-        "xs3",
-        "xs4",
-        "xs5",
-        "xs6",
-        "ys0",
-        "ys1",
-        "ys2",
-        "ys3",
-        "ys4",
-        "ys5",
-        "ys6",
+def _collapse_dims(shape, x_strides, y_strides):
+    dims = [
+        (int(size), int(xs), int(ys))
+        for size, xs, ys in zip(shape, x_strides, y_strides)
+        if int(size) != 1
     ]
-)
-def _smooth_l1_loss_strided_kernel(
-    x_ptr,
-    y_ptr,
-    out_ptr,
-    outer_rows,
-    cols,
-    beta,
-    inv_2beta,
-    half_beta,
-    scale,
-    p0,
-    p1,
-    p2,
-    p3,
-    p4,
-    p5,
-    p6,
-    xs0,
-    xs1,
-    xs2,
-    xs3,
-    xs4,
-    xs5,
-    xs6,
-    ys0,
-    ys1,
-    ys2,
-    ys3,
-    ys4,
-    ys5,
-    ys6,
-    OUTER_RANK: tl.constexpr,
-    X_INNER_BCAST: tl.constexpr,
-    Y_INNER_BCAST: tl.constexpr,
-    MODE: tl.constexpr,
-    SINGLE: tl.constexpr,
-    BETA_ZERO: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    nprog = tl.num_programs(0).to(tl.int64)
-    rows64 = outer_rows.to(tl.int64)
-    cols64 = cols.to(tl.int64)
-    lanes = tl.arange(0, BLOCK)
-    out_dt = out_ptr.dtype.element_ty
-
-    col_tiles = (cols64 + BLOCK - 1) // BLOCK
-    ntiles = rows64 * col_tiles
-    q_tiles = ntiles // nprog
-    r_tiles = ntiles % nprog
-    start_tile = pid * q_tiles + tl.minimum(pid, r_tiles)
-    cnt = q_tiles + tl.where(pid < r_tiles, 1, 0)
-
-    acc = tl.zeros([BLOCK], dtype=tl.float32)
-    for i in range(0, cnt):
-        tid = start_tile + i.to(tl.int64)
-        row = tid // col_tiles
-        ct = tid - row * col_tiles
-        c_base = ct * BLOCK
-        col_offs = c_base + lanes
-        mask = col_offs < cols64
-
-        rem = row
-        x_base = tl.zeros((), dtype=tl.int64)
-        y_base = tl.zeros((), dtype=tl.int64)
-        if OUTER_RANK >= 1:
-            c = rem % p6
-            rem = rem // p6
-            x_base += c * xs6
-            y_base += c * ys6
-        if OUTER_RANK >= 2:
-            c = rem % p5
-            rem = rem // p5
-            x_base += c * xs5
-            y_base += c * ys5
-        if OUTER_RANK >= 3:
-            c = rem % p4
-            rem = rem // p4
-            x_base += c * xs4
-            y_base += c * ys4
-        if OUTER_RANK >= 4:
-            c = rem % p3
-            rem = rem // p3
-            x_base += c * xs3
-            y_base += c * ys3
-        if OUTER_RANK >= 5:
-            c = rem % p2
-            rem = rem // p2
-            x_base += c * xs2
-            y_base += c * ys2
-        if OUTER_RANK >= 6:
-            c = rem % p1
-            rem = rem // p1
-            x_base += c * xs1
-            y_base += c * ys1
-        if OUTER_RANK >= 7:
-            x_base += rem * xs0
-            y_base += rem * ys0
-
-        if X_INNER_BCAST:
-            xf = tl.load(x_ptr + x_base).to(tl.float32)
+    if not dims:
+        return [(1, 0, 0)]
+    merged = [dims[-1]]
+    for size, xs, ys in reversed(dims[:-1]):
+        inner_size, inner_xs, inner_ys = merged[-1]
+        if xs == inner_xs * inner_size and ys == inner_ys * inner_size:
+            merged[-1] = (size * inner_size, inner_xs, inner_ys)
         else:
-            xf = tl.load((x_ptr + x_base) + col_offs, mask=mask, other=0.0).to(
-                tl.float32
-            )
-        if Y_INNER_BCAST:
-            yf = tl.load(y_ptr + y_base).to(tl.float32)
-        else:
-            yf = tl.load((y_ptr + y_base) + col_offs, mask=mask, other=0.0).to(
-                tl.float32
-            )
-
-        d = tl.abs(xf - yf)
-        if BETA_ZERO:
-            loss = d
-        else:
-            loss = tl.where(d < beta, d * (d * inv_2beta), d - half_beta)
-
-        if MODE == 0:
-            tl.store((out_ptr + row * cols64) + col_offs, loss.to(out_dt), mask=mask)
-        else:
-            acc += tl.where(mask, loss, 0.0)
-
-    if MODE != 0:
-        total = tl.sum(acc, axis=0)
-        if SINGLE:
-            tl.store(out_ptr, (total * scale).to(out_dt))
-        else:
-            tl.store(out_ptr + pid, total)
+            merged.append((size, xs, ys))
+    merged.reverse()
+    return merged
 
 
-def _check_inputs(input, target, beta):
+def _generic_args(dims):
+    rank = len(dims)
+    pad = _MAX_RANK - rank
+    sizes = [1] * pad + [d[0] for d in dims]
+    x_strides = [0] * pad + [d[1] for d in dims]
+    y_strides = [0] * pad + [d[2] for d in dims]
+    return rank, sizes + x_strides + y_strides
+
+
+def _smooth_l1_loss_impl(input, target, reduction, beta, out=None):
+    red = _normalize_reduction(reduction)
     b = float(beta)
     if b < 0.0:
         raise RuntimeError("smooth_l1_loss does not support negative values for beta.")
-    if input.device.type != _DEVICE_TYPE or target.device.type != _DEVICE_TYPE:
-        raise AssertionError(
-            "smooth_l1_loss: input and target must be on the active device."
-        )
     if input.device != target.device:
         raise AssertionError(
             "smooth_l1_loss: input and target must be on the same device."
         )
-    return b
-
-
-def _launch_contig(
-    x_v,
-    y_v,
-    dst,
-    n_elements,
-    b,
-    inv_2beta,
-    half_beta,
-    scale,
-    red,
-    beta_zero,
-    use_split,
-    ncores,
-):
-    elem_bytes = max(x_v.element_size(), y_v.element_size())
-    block = _select_contig_block(n_elements, elem_bytes, ncores)
-    has_tail = (n_elements % block) != 0
-    ntiles = max(1, n_elements // block)
-    nprog = min(ncores, ntiles)
-    if red == 0:
-        _smooth_l1_loss_contig_tle_kernel[(nprog,)](
-            x_v,
-            y_v,
-            dst,
-            n_elements,
-            b,
-            inv_2beta,
-            half_beta,
-            scale,
-            BLOCK=block,
-            MODE=0,
-            SINGLE=True,
-            BETA_ZERO=beta_zero,
-            USE_SPLIT=False,
-            HAS_TAIL=has_tail,
-        )
-    elif nprog == 1:
-        _smooth_l1_loss_contig_tle_kernel[(1,)](
-            x_v,
-            y_v,
-            dst,
-            n_elements,
-            b,
-            inv_2beta,
-            half_beta,
-            scale,
-            BLOCK=block,
-            MODE=1,
-            SINGLE=True,
-            BETA_ZERO=beta_zero,
-            USE_SPLIT=use_split,
-            HAS_TAIL=has_tail,
-        )
-    else:
-        mid = torch.empty((nprog,), device=x_v.device, dtype=torch.float32)
-        _smooth_l1_loss_contig_tle_kernel[(nprog,)](
-            x_v,
-            y_v,
-            mid,
-            n_elements,
-            b,
-            inv_2beta,
-            half_beta,
-            scale,
-            BLOCK=block,
-            MODE=1,
-            SINGLE=False,
-            BETA_ZERO=beta_zero,
-            USE_SPLIT=use_split,
-            HAS_TAIL=has_tail,
-        )
-        block_mid = triton.next_power_of_2(max(nprog, 16))
-        _smooth_l1_loss_finalize_kernel[(1,)](
-            mid, dst, nprog, scale, BLOCK_MID=block_mid
-        )
-
-
-def _launch_broadcast(
-    x_v,
-    y_v,
-    dst,
-    out_shape,
-    n_elements,
-    b,
-    inv_2beta,
-    half_beta,
-    scale,
-    red,
-    beta_zero,
-    use_split,
-    ncores,
-):
-    dims, xs, ys = _collapse_broadcast(out_shape, x_v.stride(), y_v.stride())
-    if len(dims) == 1 and xs[0] == 1 and ys[0] == 1:
-        _launch_contig(
-            x_v,
-            y_v,
-            dst,
-            n_elements,
-            b,
-            inv_2beta,
-            half_beta,
-            scale,
-            red,
-            beta_zero,
-            use_split,
-            ncores,
-        )
-        return
-
-    outer_dims = dims[:-1]
-    outer_xs = xs[:-1]
-    outer_ys = ys[:-1]
-    if (
-        len(outer_dims) > _MAX_OUTER_RANK
-        or xs[-1] not in (0, 1)
-        or ys[-1] not in (0, 1)
-    ):
-        _launch_contig(
-            x_v.contiguous(),
-            y_v.contiguous(),
-            dst,
-            n_elements,
-            b,
-            inv_2beta,
-            half_beta,
-            scale,
-            red,
-            beta_zero,
-            use_split,
-            ncores,
-        )
-        return
-
-    cols = dims[-1]
-    outer_rows = 1
-    for d in outer_dims:
-        outer_rows *= d
-
-    outer_rank = len(outer_dims)
-    pad = _MAX_OUTER_RANK - outer_rank
-    p = [1] * pad + outer_dims
-    xsp = [0] * pad + outer_xs
-    ysp = [0] * pad + outer_ys
-
-    x_inner_bcast = xs[-1] == 0
-    y_inner_bcast = ys[-1] == 0
-    block = _STRIDED_BLOCK if cols > 1024 else 1024
-    col_tiles = triton.cdiv(cols, block)
-    ntiles = outer_rows * col_tiles
-    nprog = min(ncores, ntiles)
-    mode = 0 if red == 0 else 1
-
-    if mode == 0 or nprog == 1:
-        _smooth_l1_loss_strided_kernel[(nprog,)](
-            x_v,
-            y_v,
-            dst,
-            outer_rows,
-            cols,
-            b,
-            inv_2beta,
-            half_beta,
-            scale,
-            p[0],
-            p[1],
-            p[2],
-            p[3],
-            p[4],
-            p[5],
-            p[6],
-            xsp[0],
-            xsp[1],
-            xsp[2],
-            xsp[3],
-            xsp[4],
-            xsp[5],
-            xsp[6],
-            ysp[0],
-            ysp[1],
-            ysp[2],
-            ysp[3],
-            ysp[4],
-            ysp[5],
-            ysp[6],
-            OUTER_RANK=outer_rank,
-            X_INNER_BCAST=x_inner_bcast,
-            Y_INNER_BCAST=y_inner_bcast,
-            MODE=mode,
-            SINGLE=True,
-            BETA_ZERO=beta_zero,
-            BLOCK=block,
-        )
-    else:
-        mid = torch.empty((nprog,), device=x_v.device, dtype=torch.float32)
-        _smooth_l1_loss_strided_kernel[(nprog,)](
-            x_v,
-            y_v,
-            mid,
-            outer_rows,
-            cols,
-            b,
-            inv_2beta,
-            half_beta,
-            scale,
-            p[0],
-            p[1],
-            p[2],
-            p[3],
-            p[4],
-            p[5],
-            p[6],
-            xsp[0],
-            xsp[1],
-            xsp[2],
-            xsp[3],
-            xsp[4],
-            xsp[5],
-            xsp[6],
-            ysp[0],
-            ysp[1],
-            ysp[2],
-            ysp[3],
-            ysp[4],
-            ysp[5],
-            ysp[6],
-            OUTER_RANK=outer_rank,
-            X_INNER_BCAST=x_inner_bcast,
-            Y_INNER_BCAST=y_inner_bcast,
-            MODE=1,
-            SINGLE=False,
-            BETA_ZERO=beta_zero,
-            BLOCK=block,
-        )
-        block_mid = triton.next_power_of_2(max(nprog, 16))
-        _smooth_l1_loss_finalize_kernel[(1,)](
-            mid, dst, nprog, scale, BLOCK_MID=block_mid
-        )
-
-
-def _run_smooth_l1_loss(input, target, reduction, beta, out=None):
-    red = _normalize_reduction(reduction)
-    b = _check_inputs(input, target, beta)
-
     if out is not None and out.device != input.device:
         raise AssertionError("smooth_l1_loss.out: out must be on the same device.")
 
-    in_shape = input.shape
-    tg_shape = target.shape
-    out_shape = (
-        in_shape if in_shape == tg_shape else torch.broadcast_shapes(in_shape, tg_shape)
-    )
-    # result_type preserves ATen's wrapped-number/scalar promotion.  A 0-D
-    # FP32 target with an FP16 vector therefore keeps the FP16 result dtype,
-    # while promote_types would incorrectly allocate FP32.
+    # result_type preserves ATen wrapped-scalar promotion (e.g., 0-D FP32 target
+    # with FP16 input keeps FP16 output, matching torch.ops.aten.smooth_l1_loss).
     out_dtype = out.dtype if out is not None else torch.result_type(input, target)
-
+    shape = torch.broadcast_shapes(tuple(input.shape), tuple(target.shape))
     n_elements = 1
-    for s in out_shape:
-        n_elements *= s
+    for size in shape:
+        n_elements *= int(size)
 
-    if n_elements == 0:
-        if red == 0:
-            if out is None:
-                return torch.empty(out_shape, device=input.device, dtype=out_dtype)
-            if tuple(out.shape) != tuple(out_shape):
-                out.resize_(out_shape)
-            return out
-        val = float("nan") if red == 1 else 0.0
-        res = torch.full((), val, device=input.device, dtype=out_dtype)
-        if out is None:
-            return res
-        if out.dim() != 0:
-            out.resize_(())
-        out.copy_(res)
-        return out
-
+    device = input.device
     beta_zero = b == 0.0
     inv_2beta = 0.0 if beta_zero else (0.5 / b)
     if (not beta_zero) and (not math.isfinite(inv_2beta)):
         beta_zero = True
         inv_2beta = 0.0
     half_beta = 0.5 * b
-    use_split = (not beta_zero) and (_SPLIT_BETA_MIN <= b <= _SPLIT_BETA_MAX)
-    scale = (1.0 / n_elements) if red == 1 else 1.0
-    ncores = _vector_cores(input.device)
+    wide = n_elements >= (1 << 31)
 
-    need_copy = False
-    if red == 0:
-        if out is None:
-            dst = torch.empty(out_shape, device=input.device, dtype=out_dtype)
-        else:
-            aliased = _tensors_alias(out, input) or _tensors_alias(out, target)
-            if tuple(out.shape) != tuple(out_shape) and not aliased:
-                out.resize_(out_shape)
-            if out.is_contiguous() and not aliased:
-                dst = out
+    fast = (
+        tuple(input.shape) == shape
+        and tuple(target.shape) == shape
+        and input.is_contiguous()
+        and target.is_contiguous()
+    )
+    aliased = out is not None and (
+        _tensors_alias(out, input) or _tensors_alias(out, target)
+    )
+
+    with torch_device_fn.device(device):
+        if red == 0:
+            if out is None:
+                out = torch.empty(shape, dtype=out_dtype, device=device)
+                out_contig = out
+                need_copy = False
             else:
-                dst = torch.empty(out_shape, device=input.device, dtype=out_dtype)
-                need_copy = True
-    else:
-        aliased = out is not None and (
-            _tensors_alias(out, input) or _tensors_alias(out, target)
-        )
+                if tuple(out.shape) != shape and not aliased:
+                    out.resize_(shape)
+                if out.is_contiguous() and not aliased:
+                    out_contig = out
+                    need_copy = False
+                else:
+                    out_contig = torch.empty(shape, dtype=out.dtype, device=device)
+                    need_copy = True
+
+            if n_elements == 0:
+                if tuple(out.shape) != shape:
+                    out.resize_(shape)
+                return out
+
+            if fast:
+                tiles = (n_elements + _BLOCK_NONE - 1) // _BLOCK_NONE
+                n_progs = _program_count(tiles, device.index)
+                _smooth_l1_loss_none_flat_kernel[(n_progs,)](
+                    input,
+                    target,
+                    out_contig,
+                    n_elements,
+                    b,
+                    inv_2beta,
+                    half_beta,
+                    BETA_ZERO=beta_zero,
+                    WIDE=wide,
+                    BLOCK=_BLOCK_NONE,
+                )
+            else:
+                dims = _collapse_dims(
+                    shape,
+                    _expanded_strides(input, shape),
+                    _expanded_strides(target, shape),
+                )
+                if len(dims) > _MAX_RANK:
+                    x_c, y_c = torch.broadcast_tensors(input, target)
+                    x_c = x_c.contiguous()
+                    y_c = y_c.contiguous()
+                    tiles = (n_elements + _BLOCK_NONE - 1) // _BLOCK_NONE
+                    n_progs = _program_count(tiles, device.index)
+                    _smooth_l1_loss_none_flat_kernel[(n_progs,)](
+                        x_c,
+                        y_c,
+                        out_contig,
+                        n_elements,
+                        b,
+                        inv_2beta,
+                        half_beta,
+                        BETA_ZERO=beta_zero,
+                        WIDE=wide,
+                        BLOCK=_BLOCK_NONE,
+                    )
+                else:
+                    rank, extra = _generic_args(dims)
+                    tiles = (n_elements + _BLOCK_GENERIC - 1) // _BLOCK_GENERIC
+                    n_progs = _program_count(tiles, device.index)
+                    _smooth_l1_loss_generic_kernel[(n_progs,)](
+                        input,
+                        target,
+                        out_contig,
+                        n_elements,
+                        b,
+                        inv_2beta,
+                        half_beta,
+                        *extra,
+                        RANK=rank,
+                        MODE=0,
+                        BETA_ZERO=beta_zero,
+                        BLOCK=_BLOCK_GENERIC,
+                    )
+
+            if need_copy:
+                if tuple(out.shape) != shape:
+                    out.resize_(shape)
+                out.copy_(out_contig)
+            return out
+
         if out is None or aliased:
-            dst = torch.empty((), device=input.device, dtype=out_dtype)
+            dst = torch.empty((), dtype=out_dtype, device=device)
             need_copy = aliased
         else:
             if out.dim() != 0:
                 out.resize_(())
             dst = out
+            need_copy = False
 
-    # Normalize non-contiguous base tensors BEFORE broadcast expansion so we
-    # never materialize broadcasts while avoiding slow scalar-gather loads.
-    x_base = input if input.is_contiguous() else input.contiguous()
-    y_base = target if target.is_contiguous() else target.contiguous()
-    x_v = x_base if in_shape == out_shape else x_base.expand(out_shape)
-    y_v = y_base if tg_shape == out_shape else y_base.expand(out_shape)
+        if n_elements == 0:
+            fill = float("nan") if red == 1 else 0.0
+            _smooth_l1_loss_fill_kernel[(1,)](dst, fill)
+            if need_copy:
+                if out.dim() != 0:
+                    out.resize_(())
+                out.copy_(dst)
+                return out
+            return dst
 
-    with torch_device_fn.device(input.device):
-        if x_v.is_contiguous() and y_v.is_contiguous():
-            _launch_contig(
-                x_v,
-                y_v,
-                dst,
+        scale = (1.0 / n_elements) if red == 1 else 1.0
+        if fast:
+            tiles = (n_elements + _BLOCK_REDUCE - 1) // _BLOCK_REDUCE
+            if tiles <= 2:
+                _smooth_l1_loss_reduce_flat_kernel[(1,)](
+                    input,
+                    target,
+                    dst,
+                    n_elements,
+                    b,
+                    inv_2beta,
+                    half_beta,
+                    scale,
+                    BETA_ZERO=beta_zero,
+                    SINGLE=True,
+                    WIDE=wide,
+                    BLOCK=_BLOCK_REDUCE,
+                )
+                if need_copy:
+                    if out.dim() != 0:
+                        out.resize_(())
+                    out.copy_(dst)
+                    return out
+                return dst
+            n_parts = _program_count(tiles, device.index)
+            partials = torch.empty((n_parts,), dtype=torch.float32, device=device)
+            _smooth_l1_loss_reduce_flat_kernel[(n_parts,)](
+                input,
+                target,
+                partials,
                 n_elements,
                 b,
                 inv_2beta,
                 half_beta,
-                scale,
-                red,
-                beta_zero,
-                use_split,
-                ncores,
+                1.0,
+                BETA_ZERO=beta_zero,
+                SINGLE=False,
+                WIDE=wide,
+                BLOCK=_BLOCK_REDUCE,
             )
         else:
-            _launch_broadcast(
-                x_v,
-                y_v,
-                dst,
-                out_shape,
-                n_elements,
-                b,
-                inv_2beta,
-                half_beta,
-                scale,
-                red,
-                beta_zero,
-                use_split,
-                ncores,
+            dims = _collapse_dims(
+                shape,
+                _expanded_strides(input, shape),
+                _expanded_strides(target, shape),
             )
+            if len(dims) > _MAX_RANK:
+                x_c, y_c = torch.broadcast_tensors(input, target)
+                x_c = x_c.contiguous()
+                y_c = y_c.contiguous()
+                tiles = (n_elements + _BLOCK_REDUCE - 1) // _BLOCK_REDUCE
+                n_parts = _program_count(tiles, device.index)
+                partials = torch.empty((n_parts,), dtype=torch.float32, device=device)
+                _smooth_l1_loss_reduce_flat_kernel[(n_parts,)](
+                    x_c,
+                    y_c,
+                    partials,
+                    n_elements,
+                    b,
+                    inv_2beta,
+                    half_beta,
+                    1.0,
+                    BETA_ZERO=beta_zero,
+                    SINGLE=False,
+                    WIDE=wide,
+                    BLOCK=_BLOCK_REDUCE,
+                )
+            else:
+                rank, extra = _generic_args(dims)
+                tiles = (n_elements + _BLOCK_GENERIC - 1) // _BLOCK_GENERIC
+                n_parts = _program_count(tiles, device.index)
+                partials = torch.empty((n_parts,), dtype=torch.float32, device=device)
+                _smooth_l1_loss_generic_kernel[(n_parts,)](
+                    input,
+                    target,
+                    partials,
+                    n_elements,
+                    b,
+                    inv_2beta,
+                    half_beta,
+                    *extra,
+                    RANK=rank,
+                    MODE=1,
+                    BETA_ZERO=beta_zero,
+                    BLOCK=_BLOCK_GENERIC,
+                )
 
-    if need_copy:
-        target_shape = out_shape if red == 0 else ()
-        if tuple(out.shape) != tuple(target_shape):
-            out.resize_(target_shape)
-        out.copy_(dst)
-        return out
-    return dst
+        _smooth_l1_loss_finalize_kernel[(1,)](
+            partials,
+            dst,
+            n_parts,
+            scale,
+            BLOCK=_FINALIZE_BLOCK,
+        )
+        if need_copy:
+            if out.dim() != 0:
+                out.resize_(())
+            out.copy_(dst)
+            return out
+        return dst
 
 
 def smooth_l1_loss(
@@ -838,7 +670,7 @@ def smooth_l1_loss(
     beta: float = 1.0,
 ) -> torch.Tensor:
     logger.debug("GEMS_ASCEND SMOOTH_L1_LOSS")
-    return _run_smooth_l1_loss(input, target, reduction, beta, out=None)
+    return _smooth_l1_loss_impl(input, target, reduction, beta, out=None)
 
 
 def smooth_l1_loss_out(
@@ -850,4 +682,4 @@ def smooth_l1_loss_out(
     out: torch.Tensor,
 ) -> torch.Tensor:
     logger.debug("GEMS_ASCEND SMOOTH_L1_LOSS_OUT")
-    return _run_smooth_l1_loss(input, target, reduction, beta, out=out)
+    return _smooth_l1_loss_impl(input, target, reduction, beta, out=out)
