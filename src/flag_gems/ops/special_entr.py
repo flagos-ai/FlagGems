@@ -150,8 +150,3 @@ def special_entr(A):
 
 
 special_entr.attaches_autograd = True
-
-
-def special_entr_backward(grad: torch.Tensor, x: torch.Tensor):
-    logger.debug("GEMS SPECIAL_ENTR_BACKWARD")
-    return _special_entr_backward(grad, x)

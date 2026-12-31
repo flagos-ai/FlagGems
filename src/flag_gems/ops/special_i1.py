@@ -319,9 +319,4 @@ def special_i1_out(self: torch.Tensor, out: torch.Tensor):
     return out
 
 
-def special_i1_backward(grad: torch.Tensor, x: torch.Tensor):
-    logger.debug("GEMS SPECIAL_I1_BACKWARD")
-    return _special_i1_backward(grad, x)
-
-
 special_i1.attaches_autograd = True

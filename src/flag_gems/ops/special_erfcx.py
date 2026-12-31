@@ -158,8 +158,3 @@ def special_erfcx(x):
 
 
 special_erfcx.attaches_autograd = True
-
-
-def special_erfcx_backward(grad: torch.Tensor, x: torch.Tensor, result: torch.Tensor):
-    logger.debug("GEMS SPECIAL_ERFCX_BACKWARD")
-    return _special_erfcx_backward(grad, x, result)
