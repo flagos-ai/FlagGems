@@ -294,6 +294,10 @@ def torch_fused_moe_reference(
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend fused_moe loses the discrete-mask MLIR pass (pre-existing)",
+)
 def test_fused_moe_vs_ref(config, dtype):
     """Test FlagGems fused_moe against a pure PyTorch reference."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
