@@ -62,11 +62,13 @@ def _select_config(M: int, N: int, group_size: int, device: str) -> dict:
         # Non-NVIDIA backends (e.g. Ascend NPU) have a much smaller on-chip
         # buffer; a 64x64 tile with pipelining overflows the unified buffer.
         # Keep the tile, K-tile and pipeline small so the dequantized tiles fit.
-        if block_size_k > 32 and group_size % 32 == 0:
-            block_size_k = 32
+        # K=32/N=32 still needed 2.4M bits vs the 1.57M-bit unified buffer;
+        # drop to a 16-wide K/N tile (group sizes are multiples of 16).
+        if block_size_k > 16 and group_size % 16 == 0:
+            block_size_k = 16
         return {
             "BLOCK_SIZE_M": 16,
-            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_N": 16,
             "BLOCK_SIZE_K": block_size_k,
             "GROUP_SIZE_M": 1,
             "num_warps": 4,
