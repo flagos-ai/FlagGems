@@ -29,7 +29,7 @@ def _to_reference(inp, upcast=False):
         if inp.requires_grad:
             ref.requires_grad_(True)
         return ref
-    return _to_reference(inp, upcast)
+    return utils.to_reference(inp, upcast)
 
 
 # Lengths of the 1-D input vectors. Covers the single-tensor pass-through, the

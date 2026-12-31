@@ -166,8 +166,6 @@
 - norm_backward
 - normal_backward
 - normal_backward_
-- normal_float_float_
-- ormqr_backward
 - pack_padded_sequence
 - pad_circular
 - pad_enum
