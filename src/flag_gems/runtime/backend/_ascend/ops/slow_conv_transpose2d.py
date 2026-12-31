@@ -14,15 +14,15 @@
 
 """Ascend NPU implementation of ``aten::slow_conv_transpose2d``.
 
-Uses a 3-kernel NHWC Cube + TLE pipeline for contiguous fp16/bf16/fp32
-tensors with unit dilation and stride (1, 1) or (2, 2):
-1. ``_pack_nhwc_kernel``: parallel 2D contiguous-burst weight packing (with
-   one packed matrix per real tap), border zeroing, and NCHW->NHWC packing.
-2. ``_cube_nhwc_to_nchw_kernel``: Cube GEMM with peeled step 0
-   writing ``W_T @ X_nhwc^T`` directly in NCHW ``raw`` layout.
-3. ``_store_or_direct_tle_kernel``: TLE-pipelined output extraction & bias
-   epilogue (``MODE`` 0/1/2). Nonfinite weights, fp64, dilation > 1, general
-   strides and strided inputs use the masked direct FMA path.
+For contiguous FP16, BF16 and FP32 inputs with unit dilation and stride
+one or two, pack the input in NHWC order and group the weights by kernel
+position. Cube computes each output phase separately. The final kernel
+gathers the results in NCHW order and adds the bias.
+
+Padding must not introduce products with NaN or Inf. If the packer finds
+nonfinite weights, the final kernel recomputes the output with explicit
+spatial masks. The same masked computation handles unsupported layouts,
+strides and dilations.
 """
 
 import logging
@@ -43,8 +43,8 @@ logger = logging.getLogger(__name__)
 _CORE_CACHE = {}
 _MAX_WS_BYTES = 128 * 1024 * 1024
 
-_PACK_DNS = ("N Cin Hin Win Cout KH KW PC PO START WP SP t_groups pack_w").split()
-_CUBE_DNS = ("total_tiles PC PO SP Q ORIGIN WP KH KW tiles_m tiles_n").split()
+_PACK_DNS = "N Cin Hin Win Cout KH KW PC PO START WP SP t_groups pack_w".split()
+_CUBE_DNS = "total_tiles PC PO SP Q ORIGIN WP KH KW tiles_m tiles_n".split()
 _FMA_DNS = (
     "N Cout Hout Wout ph pw bs Cin Hin Win KH KW sh sw dh dw "
     "xs0 xs1 xs2 xs3 ws0 ws1 ws2 ws3 os0 os1 os2 os3"
@@ -711,7 +711,7 @@ def _store_or_direct_tle_kernel(
 
 
 def _select_store_mode(stack4, wp, hout, wout):
-    """Pick (mode, out_blk, win_blk, raw_guard) or None if fallback needed."""
+    """Select the output tile and its input window, or use direct FMA."""
     plane_out = hout * wout
     if stack4:
         for out_blk, win_blk, min_p in (
@@ -723,17 +723,17 @@ def _select_store_mode(stack4, wp, hout, wout):
             if plane_out < min_p:
                 continue
             if (((out_blk + wout - 1) // wout + 1) // 2 + 2) * wp <= win_blk:
-                return 2, out_blk, win_blk, win_blk
+                return 2, out_blk, win_blk
         return None
     if wp == wout:
         out_blk = 2048 if plane_out >= 1024 else 1024
-        return 0, out_blk, out_blk, out_blk
+        return 0, out_blk, out_blk
     diff_w = wp - wout
     for out_blk, win_blk in ((2048, 4096), (1024, 2048), (512, 2048)):
         if out_blk == 2048 and plane_out < 2048:
             continue
         if (triton.cdiv(out_blk, wout) + 1) * diff_w + out_blk <= win_blk:
-            return 1, out_blk, win_blk, win_blk
+            return 1, out_blk, win_blk
     return None
 
 
@@ -751,9 +751,6 @@ def _run_direct_fma(x, weight, bias, out, st, pd, dl, aliased):
     acc64 = x.dtype == torch.float64
     out_blk = 128 if acc64 else 256
     total_blks = n * triton.cdiv(cout * hout * wout, out_blk)
-    xs = x.stride()
-    ws = weight.stride()
-    os_ = dst.stride()
     b_ptr = bias if has_bias else x
     bs = bias.stride(0) if has_bias else 0
 
@@ -778,9 +775,9 @@ def _run_direct_fma(x, weight, bias, out, st, pd, dl, aliased):
         st[1],
         dl[0],
         dl[1],
-        *xs,
-        *ws,
-        *os_,
+        *x.stride(),
+        *weight.stride(),
+        *dst.stride(),
         HAS_BIAS=has_bias,
         OUT_BLK=out_blk,
         ACC64=acc64,
@@ -814,7 +811,7 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
         x.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and dh == 1
         and dw == 1
-        and (st == (1, 1) or st == (2, 2))
+        and st in ((1, 1), (2, 2))
         # Every phase needs a first dot product. Smaller kernels leave
         # whole output phases empty and use the masked direct path.
         and kh >= sh
@@ -822,29 +819,29 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
         and x.is_contiguous()
         and weight.is_contiguous()
         and 16 * taps <= 1024
-        and (cin >= 16 and cout >= 16 or hout * wout >= 256)
+        and ((cin >= 16 and cout >= 16) or hout * wout >= 256)
     )
 
     store_cfg = None
     if use_fast:
-        stack4 = sh == 2 and sw == 2
+        stack4 = st == (2, 2)
         qh_min, qh_max = ph // sh, (hout - 1 + ph) // sh
         qw_min, qw_max = pw // sw, (wout - 1 + pw) // sw
         qh = qh_max - qh_min + 1
-        num_th, num_tw = (kh + sh - 1) // sh, (kw + sw - 1) // sw
+        num_th, num_tw = triton.cdiv(kh, sh), triton.cdiv(kw, sw)
         pad_top = max(0, (num_th - 1) - qh_min)
         pad_left = max(0, (num_tw - 1) - qw_min)
         wp = max(win + pad_left, qw_max + 1)
         store_cfg = _select_store_mode(stack4, wp, hout, wout)
 
-    if not use_fast or store_cfg is None:
+    if store_cfg is None:
         return _run_direct_fma(x, weight, bias, out, st, pd, dl, aliased)
 
-    mode, out_blk, win_blk, raw_guard = store_cfg
+    mode, out_blk, win_blk = store_cfg
     # A wider gather amortizes the conversion and bias work on long BF16 planes.
     if mode == 2 and x.dtype == torch.bfloat16 and hout * wout >= 8192:
         if ((triton.cdiv(4096, wout) + 1) // 2 + 2) * wp <= 2048:
-            out_blk, win_blk, raw_guard = 4096, 2048, 2048
+            out_blk, win_blk = 4096, 2048
     n_ai, n_vec = _device_cores(x.device)
 
     align_pc = 32 if elem_bytes == 2 else 16
@@ -875,7 +872,8 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
     start = pad_top * wp + pad_left
     origin = start + qh_min * wp + qw_min
     q_compute = triton.cdiv(qh * wp, bn) * bn
-    q_stride = q_compute + raw_guard
+    # The final gather can read a full window past the last computed tile.
+    q_stride = q_compute + win_blk
     sp = max(origin + q_compute, start + hin * wp)
 
     per_n_bytes = (sp * pc + po_eff * q_stride) * elem_bytes
@@ -899,7 +897,7 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
     if flatten:
         sp = compact_sp
         q_compute = triton.cdiv((n_chunk - 1) * sp + qh * wp, bn) * bn
-        q_stride = q_compute + raw_guard
+        q_stride = q_compute + win_blk
     tail_len = sp - (start + hin * wp)
     batch_stride = sp if flatten else po_eff * q_stride
     # Reserve the last rounded tile. Its extra columns are never selected.
@@ -1077,28 +1075,32 @@ def _forward_on_device(x, weight, bias, out, st, pd, dl):
 
 class _SlowConvTranspose2dAscend(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, st, pd, op, dl, kh, kw, has_bias):
-        hin, win = x.shape[2], x.shape[3]
-        cout = weight.shape[1]
-        hout = (hin - 1) * st[0] - 2 * pd[0] + dl[0] * (kh - 1) + op[0] + 1
-        wout = (win - 1) * st[1] - 2 * pd[1] + dl[1] * (kw - 1) + op[1] + 1
-        out = torch.empty(
-            (x.shape[0], cout, hout, wout), device=x.device, dtype=x.dtype
-        )
-        _forward(x, weight, bias, out, st, pd, dl)
+    def forward(ctx, x, weight, bias, stride, padding, dilation, output_shape):
         ctx.save_for_backward(x, weight)
-        ctx.has_bias = has_bias
-        ctx.cout = cout
-        ctx.params = (st, pd, dl, kh, kw)
-        return out
+        ctx.params = (stride, padding, dilation)
+        out = torch.empty(output_shape, device=x.device, dtype=x.dtype)
+        return _forward(x, weight, bias, out, stride, padding, dilation)
 
     @staticmethod
     def backward(ctx, grad_out):
         x, weight = ctx.saved_tensors
-        st, pd, dl, kh, kw = ctx.params
-        gi, gw = _backward(grad_out, x, weight, st, pd, dl, kh, kw)
-        gb = _grad_bias(grad_out, ctx.cout) if ctx.has_bias else None
-        return gi, gw, gb, None, None, None, None, None, None, None
+        needs_bias_grad = ctx.needs_input_grad[2]
+        if x.shape[0] == 0:
+            # A zero-sized grid is invalid on Ascend. No samples contribute
+            # to the parameter gradients in an empty batch.
+            grad_input = torch.empty_like(x)
+            grad_weight = torch.zeros_like(weight)
+            grad_bias = (
+                weight.new_zeros((weight.shape[1],)) if needs_bias_grad else None
+            )
+        else:
+            grad_input, grad_weight = _backward(
+                grad_out, x, weight, *ctx.params, *weight.shape[2:]
+            )
+            grad_bias = (
+                _grad_bias(grad_out, weight.shape[1]) if needs_bias_grad else None
+            )
+        return grad_input, grad_weight, grad_bias, None, None, None, None
 
 
 def slow_conv_transpose2d(
@@ -1181,13 +1183,15 @@ def slow_conv_transpose2d(
     if hout <= 0 or wout <= 0:
         raise RuntimeError("slow_conv_transpose2d(): computed an empty output")
 
-    has_bias = bias is not None
-    if has_bias:
-        if bias.numel() != cout:
-            raise RuntimeError("slow_conv_transpose2d(): bias size mismatch")
+    if bias is not None and bias.numel() != cout:
+        raise RuntimeError("slow_conv_transpose2d(): bias size mismatch")
+
+    output_shape = (n, cout, hout, wout)
 
     needs_grad = torch.is_grad_enabled() and (
-        x.requires_grad or weight.requires_grad or (has_bias and bias.requires_grad)
+        x.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
     )
     if out is not None:
         if needs_grad or (torch.is_grad_enabled() and out.requires_grad):
@@ -1195,19 +1199,15 @@ def slow_conv_transpose2d(
                 "slow_conv_transpose2d(): functions with out=... arguments "
                 "don't support automatic differentiation"
             )
-        if tuple(out.shape) != (n, cout, hout, wout):
+        if out.shape != output_shape:
             raise RuntimeError(
                 "slow_conv_transpose2d(): out shape %s does not match expected %s"
-                % (tuple(out.shape), (n, cout, hout, wout))
+                % (tuple(out.shape), output_shape)
             )
-        _forward(x, weight, bias, out, st, pd, dl)
-        return out
-
-    if needs_grad:
+    elif needs_grad:
         return _SlowConvTranspose2dAscend.apply(
-            x, weight, bias, st, pd, op, dl, kh, kw, has_bias
+            x, weight, bias, st, pd, dl, output_shape
         )
-
-    res = torch.empty((n, cout, hout, wout), device=x.device, dtype=x.dtype)
-    _forward(x, weight, bias, res, st, pd, dl)
-    return res
+    else:
+        out = torch.empty(output_shape, device=x.device, dtype=x.dtype)
+    return _forward(x, weight, bias, out, st, pd, dl)

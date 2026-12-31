@@ -21,10 +21,8 @@ import flag_gems
 
 from . import base, consts
 
-# Shape tuples are (N, C_in, H, W, C_out, K_h, K_w, stride, padding): the
-# sizes follow the conv_transpose2d core shapes, with C_in < C_out as a
-# transposed convolution expects (weight is stored (C_in, C_out, kH, kW)).
-# Channel counts stay >= 16 so the dot-based forward kernel is exercised.
+# (N, C_in, H, W, C_out, kH, kW, stride, padding[, output_padding])
+# Weights have shape (C_in, C_out, kH, kW).
 SLOW_CONV_TRANSPOSE2D_SHAPES = [
     (1, 64, 128, 128, 64, 3, 3, 1, 1),
     (1, 64, 64, 64, 32, 3, 3, 2, 1),
@@ -55,7 +53,7 @@ class SlowConvTranspose2dBenchmark(base.Benchmark):
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
-            n, cin, h, w, cout, kh, kw, stride, padding, *extra = shape
+            n, cin, h, w, cout, kh, kw, stride, padding, *output_padding = shape
             inp = torch.randn((n, cin, h, w), dtype=cur_dtype, device=self.device)
             weight = torch.randn(
                 (cin, cout, kh, kw), dtype=cur_dtype, device=self.device
@@ -65,7 +63,7 @@ class SlowConvTranspose2dBenchmark(base.Benchmark):
             stride_pair = [stride, stride]
             padding_pair = [padding, padding]
             args = (inp, weight, kernel_size, bias, stride_pair, padding_pair)
-            yield (*args, list(extra[0])) if extra else args
+            yield (*args, list(output_padding[0])) if output_padding else args
 
 
 @pytest.mark.slow_conv_transpose2d

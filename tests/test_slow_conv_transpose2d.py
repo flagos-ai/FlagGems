@@ -48,8 +48,7 @@ CONV_TRANSPOSE2D_CASES = [
     ((1, 4, 4, 4), (4, 8, 3, 3), False, 1, 0, 0, 1),
 ]
 
-# Keep the original low-precision tolerances for randomized comparisons.
-# Explicit propagation and boundary tests below use zero tolerance.
+# Nonfinite propagation tests below require exact equality.
 CONV_TRANSPOSE2D_ATOL = {torch.float16: 2e-2, torch.bfloat16: 2e-2}
 
 
@@ -204,7 +203,7 @@ def test_slow_conv_transpose2d_out_variant(dtype):
 def test_slow_conv_transpose2d_fast_path(
     input_shape, weight_shape, use_bias, stride, padding, output_padding, dtype, caplog
 ):
-    ks = (weight_shape[2], weight_shape[3])
+    kernel_size = weight_shape[2:]
     inp = torch.randn(input_shape, dtype=dtype, device=flag_gems.device)
     weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
     bias = (
@@ -216,7 +215,7 @@ def test_slow_conv_transpose2d_fast_path(
         utils.to_reference(inp, True),
         utils.to_reference(weight, True),
         utils.to_reference(bias, True),
-        ks,
+        kernel_size,
         stride,
         padding,
         output_padding,
@@ -224,13 +223,18 @@ def test_slow_conv_transpose2d_fast_path(
     ).to(dtype)
     op = flag_gems.slow_conv_transpose2d
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
-        res_out = op(inp, weight, ks, bias, stride, padding, output_padding, (1, 1))
-    assert f"{utils.gems_log_prefix(op)} SLOW_CONV_TRANSPOSE2D" in caplog.text
+        res_out = op(
+            inp, weight, kernel_size, bias, stride, padding, output_padding, (1, 1)
+        )
+    prefix = utils.gems_log_prefix(op)
+    if flag_gems.vendor_name == "ascend":
+        assert prefix == "GEMS_ASCEND"
+    assert f"{prefix} SLOW_CONV_TRANSPOSE2D" in caplog.messages
     utils.gems_assert_close(
         res_out,
         ref_out,
         dtype,
-        reduce_dim=weight_shape[0] * ks[0] * ks[1],
+        reduce_dim=weight_shape[0] * kernel_size[0] * kernel_size[1],
         atol=CONV_TRANSPOSE2D_ATOL.get(dtype, 1e-4),
     )
 
@@ -254,7 +258,7 @@ def test_slow_conv_transpose2d_invalid_tap_does_not_propagate_nan(
     out = flag_gems.slow_conv_transpose2d(
         x, weight, kernel_size, stride=(2, 2), output_padding=output_padding
     )
-    torch.testing.assert_close(out.cpu(), ref, equal_nan=True, rtol=0, atol=0)
+    utils.gems_assert_equal(out, ref, equal_nan=True)
 
 
 @pytest.mark.slow_conv_transpose2d
@@ -279,7 +283,7 @@ def test_slow_conv_transpose2d_nonfinite_weight(dtype, value):
     out = flag_gems.slow_conv_transpose2d(
         x, weight, (3, 3), stride=(2, 2), output_padding=(1, 1)
     )
-    torch.testing.assert_close(out.cpu(), ref.to(dtype), equal_nan=True, rtol=0, atol=0)
+    utils.gems_assert_equal(out, ref.to(dtype), equal_nan=True)
 
 
 @pytest.mark.slow_conv_transpose2d
@@ -292,7 +296,7 @@ def test_slow_conv_transpose2d_batch_boundary(dtype):
     params = ((5, 5), (2, 2), (2, 2), (0, 1), (1, 1))
     ref = _reference(x.cpu().float(), weight.cpu().float(), None, *params)
     out = flag_gems.slow_conv_transpose2d(x, weight, params[0], None, *params[1:])
-    torch.testing.assert_close(out.cpu(), ref.to(dtype), equal_nan=True, rtol=0, atol=0)
+    utils.gems_assert_equal(out, ref.to(dtype), equal_nan=True)
 
 
 @pytest.mark.slow_conv_transpose2d
@@ -309,7 +313,7 @@ def test_slow_conv_transpose2d_out_autograd(grad_arg):
         flag_gems.slow_conv_transpose2d(x, weight, (1, 1), out=out)
     with torch.no_grad():
         assert flag_gems.slow_conv_transpose2d(x, weight, (1, 1), out=out) is out
-    torch.testing.assert_close(out.cpu(), torch.full(out.shape, 2.0))
+    utils.gems_assert_equal(out, torch.full(out.shape, 2.0))
 
 
 @pytest.mark.slow_conv_transpose2d
@@ -326,6 +330,21 @@ def test_slow_conv_transpose2d_empty_batch():
 
 
 @pytest.mark.slow_conv_transpose2d
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_slow_conv_transpose2d_empty_batch_backward(use_bias):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("torch_npu accepts zero batch size on Ascend")
+    x = torch.empty((0, 3, 5, 6), device=flag_gems.device, requires_grad=True)
+    weight = x.new_ones((3, 4, 3, 2), requires_grad=True)
+    bias = x.new_ones((4,), requires_grad=True) if use_bias else None
+    inputs = (x, weight, bias) if use_bias else (x, weight)
+    out = flag_gems.slow_conv_transpose2d(x, weight, (3, 2), bias)
+    grads = torch.autograd.grad(out, inputs, torch.empty_like(out))
+    for grad, tensor in zip(grads, inputs):
+        utils.gems_assert_equal(grad, torch.zeros_like(tensor, device="cpu"))
+
+
+@pytest.mark.slow_conv_transpose2d
 @pytest.mark.parametrize("cin, cout, height, width", [(17, 33, 6, 6), (64, 64, 2, 128)])
 def test_slow_conv_transpose2d_nonfinite_weight_tail(cin, cout, height, width):
     # The last weight tile can be partial or part of a full packing wave.
@@ -334,7 +353,7 @@ def test_slow_conv_transpose2d_nonfinite_weight_tail(cin, cout, height, width):
     weight[-1, -1, -1, -1] = float("nan")
     ref = torch.ops.aten.slow_conv_transpose2d(x.cpu(), weight.cpu(), [3, 3])
     out = flag_gems.slow_conv_transpose2d(x, weight, (3, 3))
-    torch.testing.assert_close(out.cpu(), ref, equal_nan=True, rtol=0, atol=0)
+    utils.gems_assert_equal(out, ref, equal_nan=True)
 
 
 @pytest.mark.slow_conv_transpose2d
@@ -348,22 +367,25 @@ def test_slow_conv_transpose2d_out_layout(alias):
     out = x if alias else x.new_empty((1, 16, 17, 15)).transpose(2, 3)
     res = flag_gems.slow_conv_transpose2d(x, w, (3, 3), padding=(1, 1), out=out)
     assert res.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(out.cpu(), ref, rtol=1.3e-6, atol=1e-4)
+    utils.gems_assert_close(out, ref, torch.float32, rtol=1.3e-6, atol=1e-4)
 
 
 @pytest.mark.slow_conv_transpose2d
-def test_slow_conv_transpose2d_autograd():
-    inputs = tuple(
+@pytest.mark.parametrize("strided", [False, True])
+def test_slow_conv_transpose2d_autograd(strided):
+    x, weight, bias = (
         torch.randn(shape, device=flag_gems.device, requires_grad=True)
         for shape in ((1, 3, 5, 6), (3, 4, 3, 2), (4,))
     )
+    if strided:
+        x = x[..., ::2]
+    inputs = (x, weight, bias)
     refs = tuple(t.detach().cpu().double().requires_grad_() for t in inputs)
     params = ((2, 2), (1, 0), (1, 0), (1, 1))
-    x, w, bias = inputs
-    out = flag_gems.slow_conv_transpose2d(x, w, (3, 2), bias, *params)
+    out = flag_gems.slow_conv_transpose2d(x, weight, (3, 2), bias, *params)
     ref = _reference(*refs, (3, 2), *params)
     grad = torch.randn_like(out)
     actual = torch.autograd.grad(out, inputs, grad)
     expected = torch.autograd.grad(ref, refs, grad.cpu().double())
     for result, golden in zip(actual, expected):
-        torch.testing.assert_close(result.cpu(), golden.float(), rtol=1.3e-6, atol=1e-4)
+        utils.gems_assert_close(result, golden, torch.float32, rtol=1.3e-6, atol=1e-4)
