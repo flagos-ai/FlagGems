@@ -173,7 +173,9 @@ def test_remainder_scalar_tensor(shape, dtype):
     ref_inp = _reference(inp, False)
 
     scalar = 7
-    ref_out = torch.remainder(torch.tensor(scalar, dtype=dtype), ref_inp)
+    ref_out = torch.remainder(
+        torch.tensor(scalar, dtype=dtype, device=ref_inp.device), ref_inp
+    )
     res_out = flag_gems.remainder(scalar, inp)
 
     utils.gems_assert_equal(res_out, ref_out)
