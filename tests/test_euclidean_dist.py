@@ -55,3 +55,33 @@ def test_euclidean_dist(shape, dtype):
     res_out = flag_gems._euclidean_dist(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.euclidean_dist
+@pytest.mark.parametrize(
+    "shape",
+    [
+        # Non-multiple of the 512-wide chunk tile exercises the masked tail.
+        ((8, 777), (12, 777)),
+        # Issue #13025 reproducer: D > 512 takes the chunked path.
+        ((16, 1024), (32, 1024)),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_euclidean_dist_large_d_and_fp32_accum(shape, dtype):
+    (n1, d), (n2, d2) = shape
+    assert d == d2, "Inner dimensions must match"
+
+    # Large finite coordinates whose squared distance overflows fp16 if the
+    # subtraction/squaring/accumulation stays in the input dtype.
+    inp1 = (torch.randn(n1, d, dtype=torch.float32) * 100.0).to(dtype)
+    inp2 = (torch.randn(n2, d, dtype=torch.float32) * 100.0).to(dtype)
+    ref_out = torch._euclidean_dist(inp1.float(), inp2.float())
+    # On Ascend the backend-specific ``euclidean_dist`` entry carries the
+    # fp32-cast/chunked implementation; other backends expose only the generic
+    # ``_euclidean_dist`` symbol.
+    op = getattr(flag_gems, "euclidean_dist", flag_gems._euclidean_dist)
+    res_out = op(inp1.to(flag_gems.device), inp2.to(flag_gems.device))
+
+    assert torch.isfinite(res_out).all()
+    utils.gems_assert_close(res_out, ref_out, dtype)
