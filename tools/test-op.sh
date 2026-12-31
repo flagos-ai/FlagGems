@@ -97,6 +97,7 @@ NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_rms_norm_w8a16_fp8.py"
   "benchmark/test_clone_backward.py" # Native backward returns the upstream gradient.
   "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
+  "benchmark/test_sparse_compressed_tensor.py" # Explicit-size container build is host-side metadata only (no device kernel).
 )
 
 # Extract test cases from CHANGED_FILES
