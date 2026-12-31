@@ -74,6 +74,11 @@ def _to_aten_compressed(dense_mat1, bool_meta, mat2):
     masked_mat1 = (dense_mat1 * keep)[:, perm]
     permuted_mat2 = mat2[perm]
 
+    # On Hopper CUTLASS sparse MM is unavailable. Time the equivalent dense
+    # product with the mask already applied, just as packing is outside timing.
+    if not _ATEN_CC_SUPPORTED:
+        return masked_mat1, None, permuted_mat2
+
     prev_force = SparseSemiStructuredTensor._FORCE_CUTLASS
     SparseSemiStructuredTensor._FORCE_CUTLASS = True
     try:
@@ -125,6 +130,8 @@ class _AtenSparseMMAdapter:
     consumed here."""
 
     def __call__(self, mat1, mat1_meta, mat2, packed, meta, permuted_mat2):
+        if meta is None:
+            return torch.mm(packed, permuted_mat2)
         return torch.ops.aten._sparse_semi_structured_mm(packed, meta, permuted_mat2)
 
 
@@ -138,7 +145,7 @@ class _GemsSparseMMAdapter:
 
 @pytest.mark.sparse_semi_structured_mm
 @pytest.mark.skipif(
-    not _ATEN_CC_SUPPORTED,
+    not _ATEN_CC_SUPPORTED and flag_gems.vendor_name != "nvidia",
     reason="aten::_sparse_semi_structured_mm CUDA kernel only supports compute capability 8.x",
 )
 def test_sparse_semi_structured_mm():
@@ -146,6 +153,11 @@ def test_sparse_semi_structured_mm():
     bench = SparseSemiStructuredMMBenchmark(
         op_name="sparse_semi_structured_mm",
         torch_op=_AtenSparseMMAdapter(),
+        baseline_note=(
+            None
+            if _ATEN_CC_SUPPORTED
+            else "Dense torch.mm with the sparsity mask applied before timing"
+        ),
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.set_gems(_GemsSparseMMAdapter())
