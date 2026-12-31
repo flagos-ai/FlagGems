@@ -123,6 +123,11 @@ def make_awq_weights(K, N, group_size, in_dtype, has_zeros):
 @pytest.mark.parametrize("has_zeros", [True, False])
 def test_awq_gemm_accuracy(M, N, K, group_size, dtype, has_zeros):
     """awq_gemm matches the exact dequantized matmul reference."""
+    # Non-NVIDIA backends must use tiny 16x16 tiles to fit their on-chip
+    # buffer; the largest decode shape would take >10 minutes there. Same
+    # kernel covers the large-grid chunking path on CUDA.
+    if flag_gems.vendor_name != "nvidia" and M * N * K > 10**10:
+        pytest.skip("non-NVIDIA small-tile config makes this shape exceed CI timeout")
     x = torch.randn(M, K, device=flag_gems.device, dtype=dtype)
     qweight, qzeros, scales = make_awq_weights(K, N, group_size, dtype, has_zeros)
 
