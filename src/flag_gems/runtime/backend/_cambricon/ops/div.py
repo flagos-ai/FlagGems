@@ -142,7 +142,10 @@ def true_divide_(A, B):
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def trunc_div_func(x, y, inplace):
-    return trunc(div_rn(x, y))
+    if x.dtype.is_int() or y.dtype.is_int() or x.dtype != y.dtype:
+        return trunc(div_rn(x.to(tl.float32), y.to(tl.float32)))
+    else:
+        return trunc(div_rn(x, y))
 
 
 @pointwise_dynamic(
@@ -150,7 +153,10 @@ def trunc_div_func(x, y, inplace):
 )
 @triton.jit
 def trunc_div_func_tensor_scalar(x, y, inplace):
-    return trunc(div_rn(x, tl.cast(y, x.dtype)))
+    if x.dtype.is_int():
+        return trunc(div_rn(x.to(tl.float32), y.to(tl.float32)))
+    else:
+        return trunc(div_rn(x, tl.cast(y, x.dtype)))
 
 
 @pointwise_dynamic(
@@ -158,7 +164,10 @@ def trunc_div_func_tensor_scalar(x, y, inplace):
 )
 @triton.jit
 def trunc_div_func_scalar_tensor(x, y, inplace):
-    return trunc(div_rn(tl.cast(x, y.dtype), y))
+    if y.dtype.is_int():
+        return trunc(div_rn(x.to(tl.float32), y.to(tl.float32)))
+    else:
+        return trunc(div_rn(tl.cast(x, y.dtype), y))
 
 
 # Integer truncation division: Triton's // on integers is C-style (truncates toward zero)
@@ -186,23 +195,20 @@ def trunc_div_int_func_scalar_tensor(x, y, inplace):
 
 def trunc_divide(A, B):
     logger.debug("GEMS_CAMBRICON TRUNC_DIVIDE")
-    # Integer types: use dedicated int kernels (Triton // is C-style truncation)
-    if isinstance(A, torch.Tensor) and not A.is_floating_point():
-        if isinstance(B, torch.Tensor):
-            return trunc_div_int_func(A, B, False)
-        else:
-            return trunc_div_int_func_tensor_scalar(A, B, False)
-    if isinstance(B, torch.Tensor) and not B.is_floating_point():
-        return trunc_div_int_func_scalar_tensor(A, B, False)
+    floating = torch.result_type(A, B).is_floating_point
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return trunc_div_func(A, B, False)
-    elif isinstance(A, torch.Tensor):
-        return trunc_div_func_tensor_scalar(A, B, False)
-    elif isinstance(B, torch.Tensor):
-        return trunc_div_func_scalar_tensor(A, B, False)
-    else:
-        # Both scalar
-        return torch.tensor(A / B)
+        if floating:
+            return trunc_div_func(A, B, False)
+        return trunc_div_int_func(A, B, False)
+    if isinstance(A, torch.Tensor):
+        if floating:
+            return trunc_div_func_tensor_scalar(A, B, False)
+        return trunc_div_int_func_tensor_scalar(A, B, False)
+    if isinstance(B, torch.Tensor):
+        if floating:
+            return trunc_div_func_scalar_tensor(A, B, False)
+        return trunc_div_int_func_scalar_tensor(A, B, False)
+    return torch.tensor(A // B)
 
 
 def trunc_divide_(A, B):
