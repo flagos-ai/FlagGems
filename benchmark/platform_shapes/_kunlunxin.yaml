@@ -972,3 +972,13 @@ max_pool2d_with_indices:
     - [64, 256, 14, 14]
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
+
+# sparse_compressed_tensor benchmark builds a 1-row CSR with nnz = shape[0].
+# GenericBenchmark has no generic entry, so without this the platform file
+# falls back to consts.DEFAULT_SHAPES (which includes 1024^3 nnz).
+sparse_compressed_tensor:
+  shapes:
+    - [256]
+    - [1024]
+    - [4096]
+  shape_desc: "nnz (1-row CSR nnz)"

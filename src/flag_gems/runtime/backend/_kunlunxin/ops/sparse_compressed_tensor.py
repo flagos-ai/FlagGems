@@ -60,8 +60,6 @@ _FACTORY = {
     _SPARSE_BSC: torch.sparse_bsc_tensor,
 }
 
-_FLOAT32 = torch.float32
-
 
 def sparse_compressed_tensor(
     compressed_indices,
@@ -76,10 +74,10 @@ def sparse_compressed_tensor(
 ):
     """Build a sparse compressed tensor from its component buffers.
 
-    Mirrors ``aten::sparse_compressed_tensor.comp_plain_value[_size]``:
-    ``layout`` is mandatory and must be one of csr/csc/bsr/bsc, ``dtype`` is
-    never inferred from ``values`` (the ATen factory defaults it to float32 and
-    rejects a mismatch), and ``values`` is retained by reference.
+    Mirrors ``torch.sparse_compressed_tensor``: ``layout`` is mandatory and
+    must be one of csr/csc/bsr/bsc, ``dtype`` is inferred from ``values`` when
+    omitted and an explicit dtype must match ``values.dtype`` (the ATen
+    factory rejects a mismatch), and ``values`` is retained by reference.
     """
     logger.debug("GEMS_KUNLUNXIN SPARSE_COMPRESSED_TENSOR")
     try:
@@ -94,19 +92,23 @@ def sparse_compressed_tensor(
             " but got " + got
         ) from None
 
-    # dtype is never inferred from values: the factory defaults to float32 and
-    # requires values.dtype to match the requested dtype exactly.
-    requested = _FLOAT32 if dtype is None else dtype
-    if values.dtype is not requested:
-        raise RuntimeError(
-            "dtype of values (%s) must match dtype of sparse tensor (%s)"
-            % (
-                str(values.dtype).rsplit(".", 1)[-1],
-                str(requested).rsplit(".", 1)[-1],
+    # ``torch.sparse_compressed_tensor`` infers the dtype from ``values`` when
+    # ``dtype`` is omitted (the low-level ATen overload defaults to float32 and
+    # rejects a mismatch, which is what the layout factories do).
+    if dtype is None:
+        requested = values.dtype
+    else:
+        requested = dtype
+        if values.dtype is not requested:
+            raise RuntimeError(
+                "dtype of values (%s) must match dtype of sparse tensor (%s)"
+                % (
+                    str(values.dtype).rsplit(".", 1)[-1],
+                    str(requested).rsplit(".", 1)[-1],
+                )
             )
-        )
 
-    if size is not None and type(size) is not list:
+    if size is not None and type(size) is not list and type(size) is not tuple:
         size = list(size)
 
     # ``size is None`` must be *omitted* from the factory call: XPyTorch's
@@ -114,9 +116,38 @@ def sparse_compressed_tensor(
     # accepts either a tuple of ints or no size argument at all).  Omission
     # makes the factory re-derive the dense extents natively (see the module
     # docstring for why the generic Triton scan cannot be used on XPU).
-    kwargs = {"dtype": requested, "device": device}
-    if pin_memory is not False:
-        kwargs["pin_memory"] = pin_memory
+    if pin_memory is False:
+        if size is None:
+            return factory(
+                compressed_indices,
+                plain_indices,
+                values,
+                dtype=requested,
+                device=device,
+            )
+        return factory(
+            compressed_indices,
+            plain_indices,
+            values,
+            size,
+            dtype=requested,
+            device=device,
+        )
     if size is None:
-        return factory(compressed_indices, plain_indices, values, **kwargs)
-    return factory(compressed_indices, plain_indices, values, size, **kwargs)
+        return factory(
+            compressed_indices,
+            plain_indices,
+            values,
+            dtype=requested,
+            device=device,
+            pin_memory=pin_memory,
+        )
+    return factory(
+        compressed_indices,
+        plain_indices,
+        values,
+        size,
+        dtype=requested,
+        device=device,
+        pin_memory=pin_memory,
+    )
