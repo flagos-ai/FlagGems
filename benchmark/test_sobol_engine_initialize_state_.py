@@ -57,8 +57,8 @@ def test_sobol_engine_initialize_state_perf():
     # used as the baseline; the benchmark documents its latency/speedup record.
     bench = SobolInitBenchmark(
         op_name="sobol_engine_initialize_state_",
-        torch_op=flag_gems._sobol_engine_initialize_state_,
+        torch_op=flag_gems.sobol_engine_initialize_state_,
         dtypes=[torch.int64],
     )
-    bench.set_gems(flag_gems._sobol_engine_initialize_state_)
+    bench.set_gems(flag_gems.sobol_engine_initialize_state_)
     bench.run()

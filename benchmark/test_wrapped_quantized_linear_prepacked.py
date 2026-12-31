@@ -65,7 +65,7 @@ class WrappedQuantizedLinearPrepackedBenchmark(base.Benchmark):
             weight_zero_point = torch.tensor(-3, device=self.device)
             output_scale = torch.tensor(0.08, dtype=dtype, device=self.device)
             output_zero_point = torch.tensor(121, device=self.device)
-            packed_weight = flag_gems._wrapped_linear_prepack(
+            packed_weight = flag_gems.wrapped_linear_prepack(
                 weight, weight_scale, weight_zero_point, bias
             )
             yield (
@@ -86,5 +86,5 @@ def test_wrapped_quantized_linear_prepacked_benchmark():
         torch_op=torch_wrapped_quantized_linear_prepacked,
         dtypes=[torch.float32],
     )
-    bench.set_gems(flag_gems._wrapped_quantized_linear_prepacked)
+    bench.set_gems(flag_gems.wrapped_quantized_linear_prepacked)
     bench.run()

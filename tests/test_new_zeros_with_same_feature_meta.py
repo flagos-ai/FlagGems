@@ -46,7 +46,7 @@ def test_new_zeros_with_same_feature_meta(dtype, batch_dims, layout):
     native = torch.ops.aten._new_zeros_with_same_feature_meta.default(
         inp, other, self_num_batch_dims=batch_dims
     )
-    res = flag_gems._new_zeros_with_same_feature_meta(
+    res = flag_gems.new_zeros_with_same_feature_meta(
         inp, other, self_num_batch_dims=batch_dims
     )
     utils.gems_assert_equal(res, ref)
@@ -64,4 +64,4 @@ def test_new_zeros_with_same_feature_meta(dtype, batch_dims, layout):
 def test_new_zeros_with_same_feature_meta_invalid_batch_dims():
     inp = torch.empty((2, 3), device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._new_zeros_with_same_feature_meta(inp, inp, self_num_batch_dims=-1)
+        flag_gems.new_zeros_with_same_feature_meta(inp, inp, self_num_batch_dims=-1)

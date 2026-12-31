@@ -9,6 +9,78 @@ ops:
   - Tensor
   stages:
   - alpha: 5.5.0
+- id: _native_batch_norm_legit
+  description: Deprecated alias of native_batch_norm_legit (kept for v5.5.0 compatibility).
+  for:
+  - _native_batch_norm_legit
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _native_batch_norm_legit_no_stats
+  description: Deprecated alias of native_batch_norm_legit_no_stats (kept for v5.5.0
+    compatibility).
+  for:
+  - _native_batch_norm_legit.no_stats
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _native_batch_norm_legit_no_stats_out
+  description: Deprecated alias of native_batch_norm_legit_no_stats_out (kept for
+    v5.5.0 compatibility).
+  for:
+  - _native_batch_norm_legit.no_stats_out
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _native_batch_norm_legit_out
+  description: Deprecated alias of native_batch_norm_legit_out (kept for v5.5.0 compatibility).
+  for:
+  - _native_batch_norm_legit.out
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _native_multi_head_attention
+  description: Deprecated alias of native_multi_head_attention (kept for v5.5.0 compatibility).
+  for:
+  - _native_multi_head_attention
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _neg_view_copy
+  description: Deprecated alias of neg_view_copy (kept for v5.5.0 compatibility).
+  for:
+  - _neg_view_copy
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: _neg_view_copy_out
+  description: Deprecated alias of neg_view_copy_out (kept for v5.5.0 compatibility).
+  for:
+  - _neg_view_copy.out
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: _nested_from_padded
   description: Deprecated alias of nested_from_padded (kept for v5.5.0 compatibility).
   for:
@@ -154,6 +226,612 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: _new_zeros_with_same_feature_meta
+  description: Deprecated alias of new_zeros_with_same_feature_meta (kept for v5.5.0
+    compatibility).
+  for:
+  - _new_zeros_with_same_feature_meta
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _nnz
+  description: Deprecated alias of nnz (kept for v5.5.0 compatibility).
+  for:
+  - _nnz
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _pack_padded_sequence
+  description: Deprecated alias of pack_padded_sequence (kept for v5.5.0 compatibility).
+  for:
+  - _pack_padded_sequence
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _pad_circular
+  description: Deprecated alias of pad_circular (kept for v5.5.0 compatibility).
+  for:
+  - _pad_circular
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _pad_enum
+  description: Deprecated alias of pad_enum (kept for v5.5.0 compatibility).
+  for:
+  - _pad_enum
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: 5.5.0
+- id: _pad_packed_sequence
+  description: Deprecated alias of pad_packed_sequence (kept for v5.5.0 compatibility).
+  for:
+  - _pad_packed_sequence
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _philox_normal_
+  description: Deprecated alias of philox_normal_ (kept for v5.5.0 compatibility).
+  for:
+  - _philox_normal_
+  labels:
+  - aten
+  kind:
+  - Distribution
+  stages:
+  - alpha: 5.5.0
+- id: _resize_output
+  description: Deprecated alias of resize_output (kept for v5.5.0 compatibility).
+  for:
+  - _resize_output
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.3'
+- id: _resize_output_
+  description: Deprecated alias of resize_output_ (kept for v5.5.0 compatibility).
+  for:
+  - _resize_output_
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: _rowwise_prune
+  description: Deprecated alias of rowwise_prune (kept for v5.5.0 compatibility).
+  for:
+  - _rowwise_prune
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _sample_dirichlet
+  description: Deprecated alias of sample_dirichlet (kept for v5.5.0 compatibility).
+  for:
+  - _sample_dirichlet
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: _scaled_dot_product_attention_math
+  description: Deprecated alias of scaled_dot_product_attention_math (kept for v5.5.0
+    compatibility).
+  for:
+  - _scaled_dot_product_attention_math
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _scaled_dot_product_attention_math_for_mps
+  description: Deprecated alias of scaled_dot_product_attention_math_for_mps (kept
+    for v5.5.0 compatibility).
+  for:
+  - _scaled_dot_product_attention_math_for_mps
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: 5.5.0
+- id: _scaled_dot_product_cudnn_attention
+  description: Deprecated alias of scaled_dot_product_cudnn_attention (kept for v5.5.0
+    compatibility).
+  for:
+  - _scaled_dot_product_cudnn_attention
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _scaled_dot_product_efficient_attention
+  description: Deprecated alias of scaled_dot_product_efficient_attention (kept for
+    v5.5.0 compatibility).
+  for:
+  - _scaled_dot_product_efficient_attention
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _scaled_dot_product_fused_attention_overrideable
+  description: Deprecated alias of scaled_dot_product_fused_attention_overrideable
+    (kept for v5.5.0 compatibility).
+  for:
+  - _scaled_dot_product_fused_attention_overrideable
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _scaled_grouped_mm_v2
+  description: Deprecated alias of scaled_grouped_mm_v2 (kept for v5.5.0 compatibility).
+  for:
+  - _scaled_grouped_mm_v2
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: 5.5.0
+- id: _slow_conv2d_backward
+  description: Deprecated alias of slow_conv2d_backward (kept for v5.5.0 compatibility).
+  for:
+  - _slow_conv2d_backward.output_mask
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: 5.5.0
+- id: _slow_conv2d_forward
+  description: Deprecated alias of slow_conv2d_forward (kept for v5.5.0 compatibility).
+  for:
+  - _slow_conv2d_forward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: 5.5.0
+- id: _sobol_engine_ff_
+  description: Deprecated alias of sobol_engine_ff_ (kept for v5.5.0 compatibility).
+  for:
+  - _sobol_engine_ff_
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _sobol_engine_initialize_state_
+  description: Deprecated alias of sobol_engine_initialize_state_ (kept for v5.5.0
+    compatibility).
+  for:
+  - _sobol_engine_initialize_state_
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
+- id: _sparse_addmm
+  description: Deprecated alias of sparse_addmm (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_addmm
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: 5.5.0
+- id: _sparse_addmm_out
+  description: Deprecated alias of sparse_addmm_out (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_addmm.out
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: 5.5.0
+- id: _sparse_mask_projection
+  description: Deprecated alias of sparse_mask_projection (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_mask_projection
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _sparse_mm
+  description: Deprecated alias of sparse_mm (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_mm
+  - _sparse_mm.reduce
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: 5.5.0
+- id: _sparse_mm_reduce_impl
+  description: Deprecated alias of sparse_mm_reduce_impl (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_mm_reduce_impl
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
+- id: _sparse_mm_reduce_impl_backward
+  description: Deprecated alias of sparse_mm_reduce_impl_backward (kept for v5.5.0
+    compatibility).
+  for:
+  - _sparse_mm_reduce_impl_backward
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: 5.5.0
+- id: _sparse_semi_structured_addmm
+  description: Deprecated alias of sparse_semi_structured_addmm (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_semi_structured_addmm
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.4'
+- id: _sparse_semi_structured_apply_dense
+  description: Deprecated alias of sparse_semi_structured_apply_dense (kept for v5.5.0
+    compatibility).
+  for:
+  - _sparse_semi_structured_apply_dense
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
+- id: _sparse_semi_structured_linear
+  description: Deprecated alias of sparse_semi_structured_linear (kept for v5.5.0
+    compatibility).
+  for:
+  - _sparse_semi_structured_linear
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
+- id: _sparse_semi_structured_mm
+  description: Deprecated alias of sparse_semi_structured_mm (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_semi_structured_mm
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.4'
+- id: _sparse_semi_structured_tile
+  description: Deprecated alias of sparse_semi_structured_tile (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_semi_structured_tile
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
+- id: _sparse_softmax_backward_data
+  description: Deprecated alias of sparse_softmax_backward_data (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_softmax_backward_data
+  labels:
+  - aten
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.5'
+- id: _sparse_sparse_matmul
+  description: Deprecated alias of sparse_sparse_matmul (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_sparse_matmul
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: 5.5.0
+- id: _sparse_sum
+  description: Deprecated alias of sparse_sum (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_sum
+  labels:
+  - aten
+  kind:
+  - Reduction
+  stages:
+  - alpha: 5.5.0
+- id: _sparse_sum_backward
+  description: Deprecated alias of sparse_sum_backward (kept for v5.5.0 compatibility).
+  for:
+  - _sparse_sum_backward
+  labels:
+  - aten
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.5'
+- id: _thnn_differentiable_gru_cell_backward
+  description: Deprecated alias of thnn_differentiable_gru_cell_backward (kept for
+    v5.5.0 compatibility).
+  for:
+  - _thnn_differentiable_gru_cell_backward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _thnn_fused_gru_cell
+  description: Deprecated alias of thnn_fused_gru_cell (kept for v5.5.0 compatibility).
+  for:
+  - _thnn_fused_gru_cell
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _thnn_fused_gru_cell_out
+  description: Deprecated alias of thnn_fused_gru_cell_out (kept for v5.5.0 compatibility).
+  for:
+  - _thnn_fused_gru_cell.out
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _thnn_fused_lstm_cell_backward
+  description: Deprecated alias of thnn_fused_lstm_cell_backward (kept for v5.5.0
+    compatibility).
+  for:
+  - _thnn_fused_lstm_cell_backward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _unsafe_masked_index_put_accumulate
+  description: Deprecated alias of unsafe_masked_index_put_accumulate (kept for v5.5.0
+    compatibility).
+  for:
+  - _unsafe_masked_index_put_accumulate
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: _upsample_bilinear2d_aa
+  description: Deprecated alias of upsample_bilinear2d_aa (kept for v5.5.0 compatibility).
+  for:
+  - _upsample_bilinear2d_aa
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.1'
+- id: _upsample_bilinear2d_aa_backward
+  description: Deprecated alias of upsample_bilinear2d_aa_backward (kept for v5.5.0
+    compatibility).
+  for:
+  - _upsample_bilinear2d_aa_backward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _upsample_nearest_exact1d_backward
+  description: Deprecated alias of upsample_nearest_exact1d_backward (kept for v5.5.0
+    compatibility).
+  for:
+  - _upsample_nearest_exact1d_backward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _upsample_nearest_exact1d_backward_grad_input
+  description: Deprecated alias of upsample_nearest_exact1d_backward_grad_input (kept
+    for v5.5.0 compatibility).
+  for:
+  - _upsample_nearest_exact1d_backward.grad_input
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _upsample_nearest_exact2d
+  description: Deprecated alias of upsample_nearest_exact2d (kept for v5.5.0 compatibility).
+  for:
+  - _upsample_nearest_exact2d
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - stable: '5.3'
+- id: _upsample_nearest_exact2d_out
+  description: Deprecated alias of upsample_nearest_exact2d_out (kept for v5.5.0 compatibility).
+  for:
+  - _upsample_nearest_exact2d.out
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - stable: '5.3'
+- id: _upsample_nearest_exact3d
+  description: Deprecated alias of upsample_nearest_exact3d (kept for v5.5.0 compatibility).
+  for:
+  - _upsample_nearest_exact3d
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.1'
+- id: _upsample_nearest_exact3d_backward
+  description: Deprecated alias of upsample_nearest_exact3d_backward (kept for v5.5.0
+    compatibility).
+  for:
+  - _upsample_nearest_exact3d_backward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _validate_compressed_sparse_indices
+  description: Deprecated alias of validate_compressed_sparse_indices (kept for v5.5.0
+    compatibility).
+  for:
+  - _validate_compressed_sparse_indices
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _validate_sparse_bsc_tensor_args
+  description: Deprecated alias of validate_sparse_bsc_tensor_args (kept for v5.5.0
+    compatibility).
+  for:
+  - _validate_sparse_bsc_tensor_args
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _validate_sparse_bsr_tensor_args
+  description: Deprecated alias of validate_sparse_bsr_tensor_args (kept for v5.5.0
+    compatibility).
+  for:
+  - _validate_sparse_bsr_tensor_args
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _validate_sparse_compressed_tensor_args
+  description: Deprecated alias of validate_sparse_compressed_tensor_args (kept for
+    v5.5.0 compatibility).
+  for:
+  - _validate_sparse_compressed_tensor_args
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _validate_sparse_coo_tensor_args
+  description: Deprecated alias of validate_sparse_coo_tensor_args (kept for v5.5.0
+    compatibility).
+  for:
+  - _validate_sparse_coo_tensor_args
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _validate_sparse_csc_tensor_args
+  description: Deprecated alias of validate_sparse_csc_tensor_args (kept for v5.5.0
+    compatibility).
+  for:
+  - _validate_sparse_csc_tensor_args
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _weight_int4pack_mm_with_scales_and_zeros
+  description: Deprecated alias of weight_int4pack_mm_with_scales_and_zeros (kept
+    for v5.5.0 compatibility).
+  for:
+  - _weight_int4pack_mm_with_scales_and_zeros
+  labels:
+  - aten
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.4'
+- id: _wrapped_linear_prepack
+  description: Deprecated alias of wrapped_linear_prepack (kept for v5.5.0 compatibility).
+  for:
+  - _wrapped_linear_prepack
+  labels:
+  - aten
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.5'
+- id: _wrapped_quantized_linear_prepacked
+  description: Deprecated alias of wrapped_quantized_linear_prepacked (kept for v5.5.0
+    compatibility).
+  for:
+  - _wrapped_quantized_linear_prepacked
+  labels:
+  - aten
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.5'
 - id: apply_rotary_pos_emb
   description: 'A method to incorporate positional information into the Transformer
     architecture.

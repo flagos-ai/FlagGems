@@ -126,7 +126,7 @@ def test_validate_sparse_compressed_tensor_args(
     ref = torch.ops.aten._validate_sparse_compressed_tensor_args.default(
         comp, plain, values, size, layout, check_pinning=False
     )
-    res = flag_gems._validate_sparse_compressed_tensor_args(
+    res = flag_gems.validate_sparse_compressed_tensor_args(
         comp, plain, values, size, layout, check_pinning=False
     )
     assert res is ref is None
@@ -173,7 +173,7 @@ else: plain[1] = plain[0]
 values = torch.zeros(3, device=flag_gems.device)
 size = (2, 3)
 layout = torch.sparse_csr
-flag_gems._validate_sparse_compressed_tensor_args(comp, plain, values, size, layout)
+flag_gems.validate_sparse_compressed_tensor_args(comp, plain, values, size, layout)
 flag_gems.runtime.torch_device_fn.synchronize()
 """
     # pytest.ini adds src to this interpreter only; child Python processes
@@ -213,7 +213,7 @@ def test_validate_sparse_compressed_tensor_args_invalid_metadata():
             comp, plain, values, size, layout, check_pinning=False
         )
     with pytest.raises(RuntimeError):
-        flag_gems._validate_sparse_compressed_tensor_args(
+        flag_gems.validate_sparse_compressed_tensor_args(
             comp, plain, values, size, layout, check_pinning=False
         )
 
@@ -253,7 +253,7 @@ def test_validate_sparse_compressed_tensor_args_empty_nonunit_stride(layout):
     else:
         assert native is None
     assert (
-        flag_gems._validate_sparse_compressed_tensor_args(
+        flag_gems.validate_sparse_compressed_tensor_args(
             comp,
             plain,
             values,
@@ -266,7 +266,7 @@ def test_validate_sparse_compressed_tensor_args_empty_nonunit_stride(layout):
     # The CSC entry must observe the same shared metadata rule.
     if layout == torch.sparse_csc:
         assert (
-            flag_gems._validate_sparse_csc_tensor_args(
+            flag_gems.validate_sparse_csc_tensor_args(
                 comp, plain, values, size, check_pinning=False
             )
             is None
@@ -294,7 +294,7 @@ def test_validate_sparse_compressed_tensor_args_zero_batch_compressed_stride(lay
             (comp, plain, values, size, layout),
         ),
         (
-            flag_gems._validate_sparse_compressed_tensor_args,
+            flag_gems.validate_sparse_compressed_tensor_args,
             (comp, plain, values, size, layout),
         ),
     ):
@@ -311,7 +311,7 @@ def test_validate_sparse_compressed_tensor_args_nonempty_plain_stride():
     values = torch.zeros(1, device=flag_gems.device)
     for op in (
         torch.ops.aten._validate_sparse_compressed_tensor_args.default,
-        flag_gems._validate_sparse_compressed_tensor_args,
+        flag_gems.validate_sparse_compressed_tensor_args,
     ):
         with pytest.raises(RuntimeError, match="contiguous tensor per batch"):
             op(comp, plain, values, (1, 1), torch.sparse_csr, check_pinning=False)
@@ -325,7 +325,7 @@ def test_validate_sparse_compressed_tensor_args_dispatch(caplog):
     library = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     caplog.set_level(
-        logging.DEBUG, logger="flag_gems.ops._validate_sparse_compressed_tensor_args"
+        logging.DEBUG, logger="flag_gems.ops.validate_sparse_compressed_tensor_args"
     )
     try:
         flag_gems.only_enable(
@@ -355,7 +355,7 @@ def test_validate_sparse_compressed_tensor_args_dispatch(caplog):
             else "GEMS _VALIDATE_SPARSE_COMPRESSED_TENSOR_ARGS"
         )
         assert any(
-            record.name == "flag_gems.ops._validate_sparse_compressed_tensor_args"
+            record.name == "flag_gems.ops.validate_sparse_compressed_tensor_args"
             and record.getMessage() == expected_message
             for record in caplog.records
         ), "the ATen call did not reach the registered FlagGems implementation"
@@ -399,7 +399,7 @@ def test_validate_sparse_compressed_tensor_args_zero_compressed_axis(
     reference = torch.ops.aten._validate_sparse_compressed_tensor_args.default(
         comp, plain, values, size, layout, check_pinning=False
     )
-    result = flag_gems._validate_sparse_compressed_tensor_args(
+    result = flag_gems.validate_sparse_compressed_tensor_args(
         comp, plain, values, size, layout, check_pinning=False
     )
     flag_gems.runtime.torch_device_fn.synchronize()
@@ -444,7 +444,7 @@ def test_validate_sparse_compressed_tensor_args_zero_axis_metadata(layout, case)
             comp, plain, values, size, layout, check_pinning=False
         )
     with pytest.raises(RuntimeError):
-        flag_gems._validate_sparse_compressed_tensor_args(
+        flag_gems.validate_sparse_compressed_tensor_args(
             comp, plain, values, size, layout, check_pinning=False
         )
 
@@ -475,7 +475,7 @@ plain = torch.tensor([0, 1], dtype=torch.int64, device=flag_gems.device)
 plain[0 if sys.argv[1] == "negative" else 1] = -1 if sys.argv[1] == "negative" else 3
 values = torch.zeros((2, 2, 3) if blocked else (2,), device=flag_gems.device)
 size = (0, 3) if row_major else ((6, 0) if blocked else (3, 0))
-flag_gems._validate_sparse_compressed_tensor_args(comp, plain, values, size, layout, check_pinning=False)
+flag_gems.validate_sparse_compressed_tensor_args(comp, plain, values, size, layout, check_pinning=False)
 flag_gems.runtime.torch_device_fn.synchronize()
 """
     child_env = os.environ.copy()
@@ -521,7 +521,7 @@ def test_validate_sparse_compressed_tensor_args_large_batch(layout):
         is None
     )
     assert (
-        flag_gems._validate_sparse_compressed_tensor_args(
+        flag_gems.validate_sparse_compressed_tensor_args(
             comp, plain, values, size, layout, check_pinning=False
         )
         is None

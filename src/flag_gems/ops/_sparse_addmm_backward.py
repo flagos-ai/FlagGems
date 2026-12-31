@@ -681,7 +681,7 @@ class _SparseAddmmFunction(torch.autograd.Function):
         ctx.save_for_backward(self, mat1, mat2)
         ctx.beta = beta
         ctx.alpha = alpha
-        from flag_gems.ops._sparse_addmm import _sparse_addmm_impl
+        from flag_gems.ops.sparse_addmm import _sparse_addmm_impl
 
         return _sparse_addmm_impl(self, mat1, mat2, beta=beta, alpha=alpha)
 

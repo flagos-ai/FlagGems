@@ -49,7 +49,7 @@ def _naive_dequant_mm(A, mat2, qGroupSize, qScale, qZeros):
 def _gems_op(A, mat2, qGroupSize, qScale, qZeros):
     """Call the GEMS registered operator within use_gems context."""
     if flag_gems.vendor_name == "enflame":
-        return flag_gems._weight_int4pack_mm_with_scales_and_zeros(
+        return flag_gems.weight_int4pack_mm_with_scales_and_zeros(
             A, mat2, qGroupSize, qScale, qZeros
         )
     with flag_gems.use_gems():

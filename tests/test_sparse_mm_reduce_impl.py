@@ -159,7 +159,7 @@ def test_sparse_mm_reduce_impl(M, N, K, layout, sparsity, dtype):
             if IS_KUNLUNXIN
             else _reduce_reference(sparse, mat2, reduce)
         )
-        res_out, res_arg = flag_gems._sparse_mm_reduce_impl(sparse, mat2, reduce)
+        res_out, res_arg = flag_gems.sparse_mm_reduce_impl(sparse, mat2, reduce)
 
         # arg_out is not deterministic across backends: aten only fills it in
         # grad mode for amax/amin (with backend-specific tie-breaking), so only
@@ -186,7 +186,7 @@ def test_sparse_mm_reduce_impl_selector(M, N, K, reduce, dtype):
         if IS_KUNLUNXIN
         else _reduce_reference(sparse, mat2, reduce)
     )
-    res_out, res_arg = flag_gems._sparse_mm_reduce_impl(sparse, mat2, reduce)
+    res_out, res_arg = flag_gems.sparse_mm_reduce_impl(sparse, mat2, reduce)
 
     assert res_arg.dtype == torch.int64
     assert res_arg.numel() == 0
@@ -211,7 +211,7 @@ def test_sparse_mm_reduce_impl_dense_noncontiguous(dtype):
         if IS_KUNLUNXIN
         else _reduce_reference(sparse, mat2, "sum")
     )
-    res_out, _ = flag_gems._sparse_mm_reduce_impl(sparse, mat2, "sum")
+    res_out, _ = flag_gems.sparse_mm_reduce_impl(sparse, mat2, "sum")
 
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
@@ -236,7 +236,7 @@ def test_sparse_mm_reduce_impl_uncoalesced_coo(reduce, dtype):
     mat2 = torch.randn((3, 5), dtype=dtype, device=device)
 
     ref_out, _ = _cpu_reduce_reference(sparse, mat2, reduce)
-    res_out, _ = flag_gems._sparse_mm_reduce_impl(sparse, mat2, reduce)
+    res_out, _ = flag_gems.sparse_mm_reduce_impl(sparse, mat2, reduce)
 
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
@@ -270,7 +270,7 @@ def test_sparse_mm_reduce_impl_duplicate_columns(reduce, dtype):
         dtype=dtype,
         device=device,
     )
-    res_out, res_arg = flag_gems._sparse_mm_reduce_impl(sparse, mat2, reduce)
+    res_out, res_arg = flag_gems.sparse_mm_reduce_impl(sparse, mat2, reduce)
 
     assert res_arg.dtype == torch.int64
     assert res_arg.numel() == 0
@@ -307,7 +307,7 @@ def test_sparse_mm_reduce_impl_unsorted_columns(reduce, dtype):
         dtype=dtype,
         device=device,
     )
-    res_out, res_arg = flag_gems._sparse_mm_reduce_impl(sparse, mat2, reduce)
+    res_out, res_arg = flag_gems.sparse_mm_reduce_impl(sparse, mat2, reduce)
 
     assert res_arg.dtype == torch.int64
     assert res_arg.numel() == 0
@@ -347,7 +347,7 @@ def test_sparse_mm_reduce_impl_nonfinite_other(nonfinite, reduce, dtype):
         device=device,
     )
     mat2 = mat2_cpu.to(dtype).to(device)
-    res_out, _ = flag_gems._sparse_mm_reduce_impl(sparse, mat2, reduce)
+    res_out, _ = flag_gems.sparse_mm_reduce_impl(sparse, mat2, reduce)
 
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(
@@ -367,7 +367,7 @@ def test_sparse_mm_reduce_impl_rejects_block_layouts(layout):
     mat2 = torch.randn((4, 4), device=device)
 
     with pytest.raises(NotImplementedError):
-        flag_gems._sparse_mm_reduce_impl(sparse, mat2, "sum")
+        flag_gems.sparse_mm_reduce_impl(sparse, mat2, "sum")
 
 
 @pytest.mark.sparse_mm_reduce_impl
@@ -376,7 +376,7 @@ def test_sparse_mm_reduce_impl_rejects_strided_self():
     dense = torch.randn((4, 4), device=device)
     mat2 = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm_reduce_impl(dense, mat2, "sum")
+        flag_gems.sparse_mm_reduce_impl(dense, mat2, "sum")
 
 
 @pytest.mark.sparse_mm_reduce_impl
@@ -385,7 +385,7 @@ def test_sparse_mm_reduce_impl_rejects_shape_mismatch():
     sparse = torch.randn((4, 4), device=device).to_sparse_csr()
     mat2 = torch.randn((3, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm_reduce_impl(sparse, mat2, "sum")
+        flag_gems.sparse_mm_reduce_impl(sparse, mat2, "sum")
 
 
 @pytest.mark.sparse_mm_reduce_impl
@@ -394,7 +394,7 @@ def test_sparse_mm_reduce_impl_rejects_unknown_reduce():
     sparse = torch.randn((4, 4), device=device).to_sparse_csr()
     mat2 = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm_reduce_impl(sparse, mat2, "argmax")
+        flag_gems.sparse_mm_reduce_impl(sparse, mat2, "argmax")
 
 
 @pytest.mark.sparse_mm_reduce_impl
@@ -403,4 +403,4 @@ def test_sparse_mm_reduce_impl_rejects_prod():
     sparse = torch.randn((4, 4), device=device).to_sparse_csr()
     mat2 = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm_reduce_impl(sparse, mat2, "prod")
+        flag_gems.sparse_mm_reduce_impl(sparse, mat2, "prod")

@@ -35,6 +35,7 @@ def _flat_to_per_dim_indices(flat_indices, inp_shape):
 
 
 @pytest.mark.unsafe_masked_index_put_accumulate
+@pytest.mark.underscore_unsafe_masked_index_put_accumulate
 @pytest.mark.parametrize("shape", utils._UNSAFE_MASKED_INDEX_PUT_SHAPES)
 @pytest.mark.parametrize(
     "dtype", [d for d in utils.FLOAT_DTYPES if d != torch.bfloat16]
@@ -64,7 +65,7 @@ def test_unsafe_masked_index_put_accumulate(shape, dtype):
     ref_out = torch._unsafe_masked_index_put_accumulate(
         ref_inp, ref_mask.clone(), ref_idx_tuple, ref_values
     )
-    res_out = flag_gems._unsafe_masked_index_put_accumulate(
+    res_out = flag_gems.unsafe_masked_index_put_accumulate(
         inp.clone(), mask, idx_tuple, values
     )
 

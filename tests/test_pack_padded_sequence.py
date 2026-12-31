@@ -60,7 +60,7 @@ def test_pack_padded_sequence(time_steps, batch_size, feat_size, batch_first, dt
     ref_data, ref_batch_sizes = torch.ops.aten._pack_padded_sequence(
         ref_inp, lengths, batch_first
     )
-    res_data, res_batch_sizes = flag_gems._pack_padded_sequence(
+    res_data, res_batch_sizes = flag_gems.pack_padded_sequence(
         inp, lengths, batch_first
     )
 
@@ -89,7 +89,7 @@ def test_pack_padded_sequence_ragged_lengths(batch_first):
     ref_data, ref_batch_sizes = torch.ops.aten._pack_padded_sequence(
         ref_inp, lengths, batch_first
     )
-    res_data, res_batch_sizes = flag_gems._pack_padded_sequence(
+    res_data, res_batch_sizes = flag_gems.pack_padded_sequence(
         inp, lengths, batch_first
     )
 

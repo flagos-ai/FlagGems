@@ -230,7 +230,7 @@ def test_sparse_semi_structured_tile(shape, dtype, algorithm):
     dense = torch.randn((rows, cols), dtype=torch.float32, device=flag_gems.device)
     dense = dense.to(dtype)
 
-    packed, meta, packed_t, meta_t, masks = flag_gems._sparse_semi_structured_tile(
+    packed, meta, packed_t, meta_t, masks = flag_gems.sparse_semi_structured_tile(
         dense, algorithm, True
     )
 

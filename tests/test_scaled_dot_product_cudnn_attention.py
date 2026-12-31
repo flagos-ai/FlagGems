@@ -8,6 +8,7 @@ from .conftest import TO_CPU
 
 
 @pytest.mark.scaled_dot_product_cudnn_attention
+@pytest.mark.underscore_scaled_dot_product_cudnn_attention
 @pytest.mark.skipif(
     flag_gems.device != "cuda" and flag_gems.vendor_name != "enflame",
     reason=(
@@ -75,7 +76,7 @@ def test_scaled_dot_product_cudnn_attention(
         philox_seed,
         philox_offset,
         debug_attn_mask,
-    ) = flag_gems._scaled_dot_product_cudnn_attention(
+    ) = flag_gems.scaled_dot_product_cudnn_attention(
         q,
         k,
         v,
@@ -165,7 +166,7 @@ def test_scaled_dot_product_cudnn_attention_with_attn_bias(
         philox_seed,
         philox_offset,
         debug_attn_mask,
-    ) = flag_gems._scaled_dot_product_cudnn_attention(
+    ) = flag_gems.scaled_dot_product_cudnn_attention(
         q,
         k,
         v,
@@ -226,7 +227,7 @@ def test_scaled_dot_product_cudnn_attention_logsumexp(dtype, is_causal):
         gems_out,
         gems_lse,
         *_,
-    ) = flag_gems._scaled_dot_product_cudnn_attention(
+    ) = flag_gems.scaled_dot_product_cudnn_attention(
         q,
         k,
         v,

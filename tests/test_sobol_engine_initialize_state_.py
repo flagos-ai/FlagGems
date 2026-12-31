@@ -45,7 +45,7 @@ def test_sobol_engine_initialize_state_(dimension):
     ref_out = utils.to_reference(ref_state.to(flag_gems.device))
 
     # gems implementation (modifies state in place and returns it)
-    res_out = flag_gems.ops._sobol_engine_initialize_state_(state, dimension)
+    res_out = flag_gems.ops.sobol_engine_initialize_state_(state, dimension)
 
     # Operator is in-place: the returned tensor must be the same object
     assert res_out is state, "Result should be the same object (in-place)"

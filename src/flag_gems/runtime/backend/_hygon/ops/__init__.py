@@ -181,9 +181,6 @@ from ._fused_rms_norm_backward import (
 # Hygon internal implementation for attention
 from ._masked_scale import _masked_scale
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
-from ._scaled_dot_product_attention_math_for_mps import (
-    _scaled_dot_product_attention_math_for_mps,
-)
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
 from .adaptive_avg_pool2d_backward import adaptive_avg_pool2d_backward
@@ -366,6 +363,10 @@ from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
 from .router_gemm import router_gemm
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scalar_tensor import scalar_tensor
+from .scaled_dot_product_attention_math_for_mps import (
+    _scaled_dot_product_attention_math_for_mps,
+    scaled_dot_product_attention_math_for_mps,
+)
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
@@ -766,6 +767,7 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
+    "scaled_dot_product_attention_math_for_mps",
     "scatter",
     "scatter_",
     "scatter_add",

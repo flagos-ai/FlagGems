@@ -72,7 +72,7 @@ def test_validate_sparse_csc_tensor_args():
     bench = SparseValidationBenchmark(
         op_name="validate_sparse_csc_tensor_args",
         torch_op=torch.ops.aten._validate_sparse_csc_tensor_args.default,
-        gems_op=flag_gems._validate_sparse_csc_tensor_args,
+        gems_op=flag_gems.validate_sparse_csc_tensor_args,
         dtypes=dtypes,
     )
     bench.run()

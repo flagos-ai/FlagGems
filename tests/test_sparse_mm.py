@@ -137,7 +137,7 @@ def test_sparse_mm(M, N, K, layout, sparsity, dtype):
     mat2 = torch.randn((K, N), dtype=dtype, device=device)
 
     ref = _reference(sparse, mat2)
-    res = flag_gems._sparse_mm(sparse, mat2)
+    res = flag_gems.sparse_mm(sparse, mat2)
 
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(res, ref, dtype, atol=atol)
@@ -156,7 +156,7 @@ def test_sparse_mm_reduce(M, N, K, reduce, dtype):
     mat2 = torch.randn((K, N), dtype=dtype, device=device)
 
     ref = _reduce_reference(sparse, mat2, reduce)
-    res = flag_gems._sparse_mm(sparse, mat2, reduce)
+    res = flag_gems.sparse_mm(sparse, mat2, reduce)
 
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(res, ref, dtype, atol=atol)
@@ -174,7 +174,7 @@ def test_sparse_mm_dense_noncontiguous(dtype):
     mat2 = pool[:, ::2]
 
     ref = _reference(sparse, mat2)
-    res = flag_gems._sparse_mm(sparse, mat2)
+    res = flag_gems.sparse_mm(sparse, mat2)
 
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(res, ref, dtype, atol=atol)
@@ -186,7 +186,7 @@ def test_sparse_mm_rejects_dense_sparse():
     sparse = torch.randn((4, 4), device=device)
     mat2 = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm(sparse, mat2)
+        flag_gems.sparse_mm(sparse, mat2)
 
 
 @pytest.mark.sparse_mm
@@ -195,7 +195,7 @@ def test_sparse_mm_rejects_shape_mismatch():
     sparse = torch.randn((4, 4), device=device).to_sparse()
     mat2 = torch.randn((3, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm(sparse, mat2)
+        flag_gems.sparse_mm(sparse, mat2)
 
 
 @pytest.mark.sparse_mm
@@ -204,7 +204,7 @@ def test_sparse_mm_reduce_rejects_non_csr():
     sparse = torch.randn((4, 4), device=device).to_sparse()
     mat2 = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm(sparse, mat2, "sum")
+        flag_gems.sparse_mm(sparse, mat2, "sum")
 
 
 @pytest.mark.sparse_mm
@@ -213,7 +213,7 @@ def test_sparse_mm_reduce_rejects_unknown_reduce():
     sparse = torch.randn((4, 4), device=device).to_sparse_csr()
     mat2 = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm(sparse, mat2, "argmax")
+        flag_gems.sparse_mm(sparse, mat2, "argmax")
 
 
 @pytest.mark.sparse_mm
@@ -225,7 +225,7 @@ def test_dispatch_reaches_gems_impl():
     import unittest.mock
 
     calls = {"count": 0}
-    real_impl = flag_gems._sparse_mm
+    real_impl = flag_gems.sparse_mm
 
     def spy(*args, **kwargs):
         calls["count"] += 1
@@ -272,10 +272,10 @@ def test_cpu_inputs_fall_back_without_recursing():
     values[0, 0], values[2, 3] = 1.0, 2.0
     sparse = values.to_sparse_csr()
     dense = torch.randn(4, 4)
-    res = flag_gems._sparse_mm(sparse, dense)
+    res = flag_gems.sparse_mm(sparse, dense)
     utils.gems_assert_close(res, sparse.to_dense() @ dense, torch.float32, atol=1e-5)
     for reduce in ("mean", "amax", "amin"):
-        res = flag_gems._sparse_mm(sparse, dense, reduce)
+        res = flag_gems.sparse_mm(sparse, dense, reduce)
         ref = torch.ops.aten._sparse_mm.reduce(sparse, dense, reduce)
         utils.gems_assert_close(res, ref, torch.float32, atol=1e-5)
 
@@ -288,7 +288,7 @@ def test_requires_grad_rejected():
     sparse = torch.eye(4, device=flag_gems.device, dtype=torch.float32).to_sparse_csr()
     dense = torch.randn(4, 4, device=flag_gems.device, requires_grad=True)
     try:
-        flag_gems._sparse_mm(sparse, dense)
+        flag_gems.sparse_mm(sparse, dense)
         raise AssertionError("expected NotImplementedError for requires_grad input")
     except NotImplementedError:
         pass
@@ -312,7 +312,7 @@ def test_reduce_against_aten_cpu(reduce):
     sparse = torch.sparse_csr_tensor(crow, col, vals, size=(4, 3))
     mat2 = torch.randn(3, 4, device=device)
 
-    res = flag_gems._sparse_mm(sparse, mat2, reduce=reduce)
+    res = flag_gems.sparse_mm(sparse, mat2, reduce=reduce)
     ref = torch.ops.aten._sparse_mm(sparse.cpu(), mat2.cpu(), reduce=reduce)
     utils.gems_assert_close(
         res.cpu(), utils.to_reference(ref, True), torch.float32, atol=1e-5

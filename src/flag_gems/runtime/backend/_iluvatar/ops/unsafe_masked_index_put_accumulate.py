@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+import warnings
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _FUSED_LIMIT = 1024
@@ -213,7 +218,8 @@ def _strides(shape):
     return strides
 
 
-def _unsafe_masked_index_put_accumulate(inp, mask, indices, values):
+def unsafe_masked_index_put_accumulate(inp, mask, indices, values):
+    logger.debug("GEMS_ILUVATAR UNSAFE_MASKED_INDEX_PUT_ACCUMULATE")
     out = torch.empty_like(inp)
     N = inp.numel()
     M = mask.numel()
@@ -279,3 +285,14 @@ def _unsafe_masked_index_put_accumulate(inp, mask, indices, values):
             num_warps=4,
         )
     return out
+
+
+def _unsafe_masked_index_put_accumulate(inp, mask, indices, values):
+    warnings.warn(
+        "_unsafe_masked_index_put_accumulate is deprecated "
+        "and will be removed in a future release; "
+        "use unsafe_masked_index_put_accumulate instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return unsafe_masked_index_put_accumulate(inp, mask, indices, values)

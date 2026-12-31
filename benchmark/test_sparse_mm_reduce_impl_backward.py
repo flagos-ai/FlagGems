@@ -133,7 +133,7 @@ def test_sparse_mm_reduce_impl_backward(monkeypatch):
         op_name="sparse_mm_reduce_impl_backward",
         input_fn=_input_fn,
         torch_op=_TorchSparseMmReduceImplBackward(),
-        gems_op=flag_gems._sparse_mm_reduce_impl_backward,
+        gems_op=flag_gems.sparse_mm_reduce_impl_backward,
         dtypes=consts.FLOAT_DTYPES,
     )
 

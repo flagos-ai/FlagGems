@@ -65,7 +65,7 @@ def gems_cudnn_attention(
     return_debug_mask=False,
     scale=None,
 ):
-    result = flag_gems.ops._scaled_dot_product_cudnn_attention(
+    result = flag_gems.ops.scaled_dot_product_cudnn_attention(
         query,
         key,
         value,

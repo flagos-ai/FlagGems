@@ -115,8 +115,8 @@ def test_wrapped_quantized_linear_prepacked(leading_shape, N, K, noncontiguous):
             )
         raise
 
-    packed = flag_gems._wrapped_linear_prepack(weight, weight_scale, weight_zp, bias)
-    actual = flag_gems._wrapped_quantized_linear_prepacked(
+    packed = flag_gems.wrapped_linear_prepack(weight, weight_scale, weight_zp, bias)
+    actual = flag_gems.wrapped_quantized_linear_prepacked(
         input,
         input_scale,
         input_zp,
@@ -146,8 +146,8 @@ def test_wrapped_quantized_linear_prepacked_empty_batch():
         _make_qparams(flag_gems.device)
     )
 
-    packed = flag_gems._wrapped_linear_prepack(weight, weight_scale, weight_zp, bias)
-    actual = flag_gems._wrapped_quantized_linear_prepacked(
+    packed = flag_gems.wrapped_linear_prepack(weight, weight_scale, weight_zp, bias)
+    actual = flag_gems.wrapped_quantized_linear_prepacked(
         input,
         input_scale,
         input_zp,
@@ -193,8 +193,8 @@ def test_wrapped_quantized_linear_prepacked_empty_weight_dimension(N, K):
             )
         raise
 
-    packed = flag_gems._wrapped_linear_prepack(weight, weight_scale, weight_zp, bias)
-    actual = flag_gems._wrapped_quantized_linear_prepacked(
+    packed = flag_gems.wrapped_linear_prepack(weight, weight_scale, weight_zp, bias)
+    actual = flag_gems.wrapped_quantized_linear_prepacked(
         input,
         input_scale,
         input_zp,
@@ -228,10 +228,10 @@ def test_wrapped_quantized_linear_prepacked_rejects_vector_input():
     input_scale, input_zp, weight_scale, weight_zp, output_scale, output_zp = (
         _make_qparams(flag_gems.device)
     )
-    packed = flag_gems._wrapped_linear_prepack(weight, weight_scale, weight_zp, bias)
+    packed = flag_gems.wrapped_linear_prepack(weight, weight_scale, weight_zp, bias)
 
     with pytest.raises(RuntimeError):
-        flag_gems._wrapped_quantized_linear_prepacked(
+        flag_gems.wrapped_quantized_linear_prepacked(
             input,
             input_scale,
             input_zp,

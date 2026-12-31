@@ -78,7 +78,7 @@ def test_slow_conv2d_backward(dtype):
     bench = SlowConv2dBackwardBenchmark(
         op_name="slow_conv2d_backward",
         torch_op=torch.ops.aten._slow_conv2d_backward.output_mask,
-        gems_op=flag_gems.ops._slow_conv2d_backward,
+        gems_op=flag_gems.ops.slow_conv2d_backward,
         dtypes=[dtype],
     )
     bench.run()
@@ -124,7 +124,7 @@ def test_slow_conv2d_backward_autograd(dtype):
     bench = SlowConv2dForwardBackwardBenchmark(
         op_name="slow_conv2d_backward",
         torch_op=torch.ops.aten._slow_conv2d_forward,
-        gems_op=flag_gems.ops._slow_conv2d_forward,
+        gems_op=flag_gems.ops.slow_conv2d_forward,
         dtypes=[dtype],
         is_backward=True,
     )

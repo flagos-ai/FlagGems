@@ -152,7 +152,7 @@ def test_sparse_sparse_matmul(M, N, K, sparsity, dtype):
     b = _make_sparse(K, N, dtype, device, sparsity, seed=22)
 
     ref = _reference(a, b)
-    res = flag_gems._sparse_sparse_matmul(a, b)
+    res = flag_gems.sparse_sparse_matmul(a, b)
     _compare(res, ref, dtype)
 
 
@@ -183,7 +183,7 @@ def test_sparse_sparse_matmul_structure_and_zeros(dtype):
         torch.stack([rows2, cols2]), values2, (2, 4), device=device
     ).coalesce()
 
-    res = flag_gems._sparse_sparse_matmul(a, b)
+    res = flag_gems.sparse_sparse_matmul(a, b)
     if flag_gems.vendor_name in ("kunlunxin", "ascend") and dtype in _LOW_PREC_DTYPES:
         # aten has no Half/BFloat16 kernel for this operator on any backend
         # (the CPU kernel is float/double only), and the XPU backend has no
@@ -222,7 +222,7 @@ def test_sparse_sparse_matmul_structure_and_zeros(dtype):
         a.shape,
         device=device,
     )
-    res2 = flag_gems._sparse_sparse_matmul(a_unc, b)
+    res2 = flag_gems.sparse_sparse_matmul(a_unc, b)
     assert res2._nnz() == 1
 
 
@@ -234,7 +234,7 @@ def test_sparse_sparse_matmul_out(dtype):
     b = _make_sparse(12, 8, dtype, device, 0.5, seed=44)
 
     ref = _reference(a, b)
-    res = flag_gems._sparse_sparse_matmul(a, b)
+    res = flag_gems.sparse_sparse_matmul(a, b)
     out = torch.empty(res.shape, layout=torch.sparse_coo, dtype=dtype, device=device)
     flag_gems._sparse_sparse_matmul_out(a, b, out=out)
     got64 = utils.to_reference(_dense_reference(out), True).to(torch.float64)
@@ -253,7 +253,7 @@ def test_sparse_sparse_matmul_rejects_shape_mismatch():
     a = torch.randn(4, 4, device=device).to_sparse()
     b = torch.randn(3, 4, device=device).to_sparse()
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_sparse_matmul(a, b)
+        flag_gems.sparse_sparse_matmul(a, b)
 
 
 @pytest.mark.sparse_sparse_matmul
@@ -266,7 +266,7 @@ def test_sparse_sparse_matmul_rejects_dtype_mismatch():
     mismatch_dtype = torch.float64 if utils.fp64_is_supported else torch.float16
     b = torch.randn(4, 4, device=device).to_sparse().to(mismatch_dtype)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_sparse_matmul(a, b)
+        flag_gems.sparse_sparse_matmul(a, b)
 
 
 @pytest.mark.sparse_sparse_matmul
@@ -275,7 +275,7 @@ def test_sparse_sparse_matmul_rejects_dense_operand():
     a = torch.randn(4, 4, device=device)
     b = torch.randn(4, 4, device=device).to_sparse()
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_sparse_matmul(a, b)
+        flag_gems.sparse_sparse_matmul(a, b)
 
 
 @pytest.mark.sparse_sparse_matmul
@@ -287,7 +287,7 @@ def test_dispatch_reaches_gems_impl():
     import unittest.mock
 
     calls = {"count": 0}
-    real_impl = flag_gems._sparse_sparse_matmul
+    real_impl = flag_gems.sparse_sparse_matmul
 
     def spy(*args, **kwargs):
         calls["count"] += 1
@@ -419,7 +419,7 @@ def _reference_grads(grad, ref_a, ref_b):
 def _gems_grads(grad, a, b):
     a = a.detach().clone().coalesce().requires_grad_()
     b = b.detach().clone().coalesce().requires_grad_()
-    out = flag_gems._sparse_sparse_matmul(a, b)
+    out = flag_gems.sparse_sparse_matmul(a, b)
     return torch.autograd.grad(out, (a, b), grad.detach().coalesce())
 
 
@@ -492,7 +492,7 @@ def test_sparse_sparse_matmul_backward_partial_requires_grad(dtype):
 
     a_only = a.detach().clone().coalesce().requires_grad_()
     b_frozen = b.detach().clone().coalesce()
-    out = flag_gems._sparse_sparse_matmul(a_only, b_frozen)
+    out = flag_gems.sparse_sparse_matmul(a_only, b_frozen)
     (grad_a,) = torch.autograd.grad(out, (a_only,), grad.detach().coalesce())
 
     ref_grad_a, _ = _reference_grads(grad, a, b)
@@ -514,7 +514,7 @@ def test_sparse_sparse_matmul_backward_uses_custom_node(dtype):
     a = a.detach().clone().coalesce().requires_grad_()
     b = b.detach().clone().coalesce().requires_grad_()
 
-    out = flag_gems._sparse_sparse_matmul(a, b)
+    out = flag_gems.sparse_sparse_matmul(a, b)
     assert out.grad_fn is not None
     assert type(out.grad_fn).__name__ == "_SparseSparseMatmulFunctionBackward", (
         "FlagGems forward did not attach the Gems autograd node, got "
@@ -526,9 +526,9 @@ def test_sparse_sparse_matmul_backward_uses_custom_node(dtype):
     # backward calls.  The product has more stored entries than the saved
     # operands here, which selects ATen's ``sparse_mask`` branch, so spy on both.
     calls = {"project": 0, "mask": 0, "fast": 0}
-    proj_module = importlib.import_module("flag_gems.ops._sparse_mask_projection")
+    proj_module = importlib.import_module("flag_gems.ops.sparse_mask_projection")
     mask_module = importlib.import_module("flag_gems.ops.sparse_mask")
-    op_module = importlib.import_module("flag_gems.ops._sparse_sparse_matmul")
+    op_module = importlib.import_module("flag_gems.ops.sparse_sparse_matmul")
     real_project = proj_module._sparse_mask_projection
     real_mask = mask_module.sparse_mask
     real_fast = op_module._mask_coalesced_fast
@@ -565,7 +565,7 @@ def test_sparse_sparse_matmul_backward_uses_custom_node(dtype):
 )
 def test_coalesced_backward_mask_with_strided_storage(dtype):
     """The fast projection preserves missing entries and strided COO storage."""
-    op = importlib.import_module("flag_gems.ops._sparse_sparse_matmul")
+    op = importlib.import_module("flag_gems.ops.sparse_sparse_matmul")
     device = flag_gems.device
     xi = torch.tensor([[0, 0, 2, 0, 4, 0], [1, 0, 3, 0, 5, 0]], device=device)[:, ::2]
     gi = torch.tensor(
@@ -602,7 +602,7 @@ def test_sparse_sparse_matmul_backward_through_to_dense(dtype):
 
     a_g = a.detach().clone().coalesce().requires_grad_()
     b_g = b.detach().clone().coalesce().requires_grad_()
-    out = flag_gems._sparse_sparse_matmul(a_g, b_g)
+    out = flag_gems.sparse_sparse_matmul(a_g, b_g)
     out.to_dense().sum().backward()
     gems_a, gems_b = a_g.grad, b_g.grad
 
@@ -648,7 +648,7 @@ def test_sparse_sparse_matmul_backward_structural_zeros():
     ).coalesce()
 
     a_g = a.detach().clone().requires_grad_()
-    out = flag_gems._sparse_sparse_matmul(a_g, b)
+    out = flag_gems.sparse_sparse_matmul(a_g, b)
     (g,) = torch.autograd.grad(out, (a_g,), grad)
     assert g._nnz() == 1
     assert torch.equal(g._indices(), torch.tensor([[0], [1]], device=device))
@@ -687,7 +687,7 @@ def test_sparse_sparse_matmul_backward_coalesced_strided_grad():
     assert grad_out.is_coalesced()
     assert grad_out._values().stride(0) == 2
 
-    out = flag_gems._sparse_sparse_matmul(a, b)
+    out = flag_gems.sparse_sparse_matmul(a, b)
     ga, gb = torch.autograd.grad(out, (a, b), grad_out)
     expected = torch.tensor([1.0, 2.0], dtype=torch.float32, device=device)
     utils.gems_assert_close(

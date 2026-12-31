@@ -70,7 +70,7 @@ def test_scaled_dot_product_efficient_attention(shape, dtype):
 
     ref_out = utils.to_reference(_sdpa_reference(query, key, value, is_causal=False))
 
-    res_out, _, _, _ = flag_gems._scaled_dot_product_efficient_attention(
+    res_out, _, _, _ = flag_gems.scaled_dot_product_efficient_attention(
         query,
         key,
         value,
@@ -104,7 +104,7 @@ def test_scaled_dot_product_efficient_attention_causal(shape, dtype):
 
     ref_out = utils.to_reference(_sdpa_reference(query, key, value, is_causal=True))
 
-    res_out, _, _, _ = flag_gems._scaled_dot_product_efficient_attention(
+    res_out, _, _, _ = flag_gems.scaled_dot_product_efficient_attention(
         query,
         key,
         value,
@@ -167,7 +167,7 @@ def test_scaled_dot_product_efficient_attention_logsumexp(shape, dtype):
         res_log_sumexp,
         _,
         _,
-    ) = flag_gems._scaled_dot_product_efficient_attention(
+    ) = flag_gems.scaled_dot_product_efficient_attention(
         query,
         key,
         value,

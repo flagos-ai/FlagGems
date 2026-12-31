@@ -30,13 +30,13 @@ from flag_gems.logging_utils import setup_flaggems_logging, teardown_flaggems_lo
 from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
-from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
 from flag_gems.ops.conv_depthwise3d import conv_depthwise3d as _generic_conv_depthwise3d
 from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sgn import _sgn_view_keys
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
+from flag_gems.ops.upsample_nearest_exact2d import upsample_nearest_exact2d_out
 from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
@@ -657,13 +657,13 @@ _FULL_CONFIG = (
     ("_masked_softmax", _masked_softmax),
     ("_masked_softmax_backward", _masked_softmax_backward),
     ("_mixed_dtypes_linear", mixed_dtypes_linear),
-    ("_native_batch_norm_legit", _native_batch_norm_legit),
+    ("_native_batch_norm_legit", native_batch_norm_legit),
     ("_native_batch_norm_legit.no_stats", _native_batch_norm_legit_no_stats),
     (
         "_native_batch_norm_legit.no_stats_out",
         _native_batch_norm_legit_no_stats_out,
     ),
-    ("_native_batch_norm_legit.out", _native_batch_norm_legit_out),
+    ("_native_batch_norm_legit.out", native_batch_norm_legit_out),
     (
         "_native_batch_norm_legit_functional",
         _native_batch_norm_legit_functional,
@@ -679,9 +679,9 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("_native_multi_head_attention", _native_multi_head_attention),
-    ("_neg_view_copy", _neg_view_copy),
-    ("_neg_view_copy.out", _neg_view_copy_out),
+    ("_native_multi_head_attention", native_multi_head_attention),
+    ("_neg_view_copy", neg_view_copy),
+    ("_neg_view_copy.out", neg_view_copy_out),
     (
         "_nested_compute_contiguous_strides_offsets",
         nested_compute_contiguous_strides_offsets,
@@ -707,19 +707,19 @@ _FULL_CONFIG = (
     ("_nested_view_from_buffer_copy", _nested_view_from_buffer_copy),
     ("_nested_view_from_jagged", nested_view_from_jagged),
     ("_nested_view_from_jagged_copy", _nested_view_from_jagged_copy),
-    ("_new_zeros_with_same_feature_meta", _new_zeros_with_same_feature_meta),
+    ("_new_zeros_with_same_feature_meta", new_zeros_with_same_feature_meta),
     ("_nnpack_spatial_convolution", nnpack_spatial_convolution),
     ("_nnpack_spatial_convolution.out", nnpack_spatial_convolution),
     (
         "_nnz",
-        _nnz,
+        nnz,
         None,
         (SPARSE_DISPATCH_KEY, SPARSE_CSR_DISPATCH_KEY),
     ),
-    ("_pack_padded_sequence", _pack_padded_sequence),
-    ("_pad_circular", _pad_circular, None, ["CompositeImplicitAutograd"]),
-    ("_pad_enum", _pad_enum),
-    ("_pad_packed_sequence", _pad_packed_sequence),
+    ("_pack_padded_sequence", pack_padded_sequence),
+    ("_pad_circular", pad_circular, None, ["CompositeImplicitAutograd"]),
+    ("_pad_enum", pad_enum),
+    ("_pad_packed_sequence", pad_packed_sequence),
     ("_padded_dense_to_jagged_forward", _padded_dense_to_jagged_forward),
     ("_pdist_backward", _pdist_backward),
     ("_pdist_forward", _pdist_forward),
@@ -731,28 +731,28 @@ _FULL_CONFIG = (
     ("_reshape_alias_copy", _reshape_alias_copy),
     ("_reshape_copy", _reshape_copy),
     ("_reshape_from_tensor", _reshape_from_tensor),
-    ("_resize_output", _resize_output),
-    ("_resize_output_", _resize_output_),
-    ("_rowwise_prune", _rowwise_prune),
+    ("_resize_output", resize_output),
+    ("_resize_output_", resize_output_),
+    ("_rowwise_prune", rowwise_prune),
     ("_safe_softmax", _safe_softmax),
-    ("_sample_dirichlet", _sample_dirichlet),
+    ("_sample_dirichlet", sample_dirichlet),
     ("_saturate_weight_to_fp16", _saturate_weight_to_fp16),
     (
         "_scaled_dot_product_attention_math",
-        _scaled_dot_product_attention_math,
+        scaled_dot_product_attention_math,
     ),
     (
         "_scaled_dot_product_attention_math_for_mps",
-        _scaled_dot_product_attention_math_for_mps,
+        scaled_dot_product_attention_math_for_mps,
     ),
-    ("_scaled_dot_product_cudnn_attention", _scaled_dot_product_cudnn_attention),
+    ("_scaled_dot_product_cudnn_attention", scaled_dot_product_cudnn_attention),
     (
         "_scaled_dot_product_cudnn_attention_backward",
         scaled_dot_product_cudnn_attention_backward,
     ),
     (
         "_scaled_dot_product_efficient_attention",
-        _scaled_dot_product_efficient_attention,
+        scaled_dot_product_efficient_attention,
     ),
     (
         "_scaled_dot_product_efficient_attention_backward",
@@ -768,14 +768,14 @@ _FULL_CONFIG = (
     ),
     (
         "_scaled_dot_product_fused_attention_overrideable",
-        _scaled_dot_product_fused_attention_overrideable,
+        scaled_dot_product_fused_attention_overrideable,
     ),
     (
         "_scaled_dot_product_fused_attention_overrideable_backward",
         scaled_dot_product_fused_attention_overrideable_backward,
     ),
     ("_scaled_grouped_mm", scaled_grouped_mm, lambda: torch_ge("2.8")),
-    ("_scaled_grouped_mm_v2", _scaled_grouped_mm_v2),
+    ("_scaled_grouped_mm_v2", scaled_grouped_mm_v2),
     ("_scaled_mm", scaled_mm, lambda: torch_ge("2.5")),
     ("_scaled_mm.out", scaled_mm_out, lambda: torch_ge("2.5")),
     ("_scaled_mm_v2", _scaled_mm_v2),
@@ -788,12 +788,12 @@ _FULL_CONFIG = (
         (SPARSE_DISPATCH_KEY, SPARSE_CSR_DISPATCH_KEY),
     ),
     ("_slow_conv2d_backward.output_mask", _slow_conv2d_backward),
-    ("_slow_conv2d_forward", _slow_conv2d_forward),
+    ("_slow_conv2d_forward", slow_conv2d_forward),
     ("_sobol_engine_draw", underscore_sobol_engine_draw),
-    ("_sobol_engine_ff_", _sobol_engine_ff_),
+    ("_sobol_engine_ff_", sobol_engine_ff_),
     (
         "_sobol_engine_initialize_state_",
-        _sobol_engine_initialize_state_,
+        sobol_engine_initialize_state_,
     ),
     ("_sobol_engine_scramble_", _sobol_engine_scramble_),
     ("_softmax", _softmax),
@@ -811,7 +811,7 @@ _FULL_CONFIG = (
     # "_sparse_addmm.autograd" does not name a real operator.
     (
         "_sparse_addmm",
-        _sparse_addmm,
+        sparse_addmm,
         None,
         (
             (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
@@ -821,7 +821,7 @@ _FULL_CONFIG = (
     ),
     (
         "_sparse_addmm.out",
-        _sparse_addmm_out,
+        sparse_addmm_out,
         None,
         (SPARSE_DISPATCH_KEY, SPARSE_CSR_DISPATCH_KEY),
     ),
@@ -931,7 +931,7 @@ _FULL_CONFIG = (
     ),
     (
         "_sparse_mask_projection",
-        _sparse_mask_projection,
+        sparse_mask_projection,
         None,
         (SPARSE_DISPATCH_KEY,),
     ),
@@ -950,7 +950,7 @@ _FULL_CONFIG = (
     # intercept the operator.
     (
         "_sparse_mm",
-        _sparse_mm,
+        sparse_mm,
         None,
         (
             SPARSE_DISPATCH_KEY,
@@ -966,28 +966,28 @@ _FULL_CONFIG = (
     ),
     (
         "_sparse_mm_reduce_impl",
-        _sparse_mm_reduce_impl,
+        sparse_mm_reduce_impl,
         None,
         (SPARSE_CSR_DISPATCH_KEY,),
     ),
     (
         "_sparse_mm_reduce_impl_backward",
-        _sparse_mm_reduce_impl_backward,
+        sparse_mm_reduce_impl_backward,
         None,
         (SPARSE_CSR_DISPATCH_KEY,),
     ),
-    ("_sparse_semi_structured_addmm", _sparse_semi_structured_addmm),
+    ("_sparse_semi_structured_addmm", sparse_semi_structured_addmm),
     (
         "_sparse_semi_structured_apply",
         _sparse_semi_structured_apply,
     ),
     (
         "_sparse_semi_structured_apply_dense",
-        _sparse_semi_structured_apply_dense,
+        sparse_semi_structured_apply_dense,
     ),
-    ("_sparse_semi_structured_linear", _sparse_semi_structured_linear),
-    ("_sparse_semi_structured_mm", _sparse_semi_structured_mm),
-    ("_sparse_semi_structured_tile", _sparse_semi_structured_tile),
+    ("_sparse_semi_structured_linear", sparse_semi_structured_linear),
+    ("_sparse_semi_structured_mm", sparse_semi_structured_mm),
+    ("_sparse_semi_structured_tile", sparse_semi_structured_tile),
     (
         "_sparse_softmax",
         _sparse_softmax,
@@ -1008,7 +1008,7 @@ _FULL_CONFIG = (
     ),
     (
         "_sparse_softmax_backward_data",
-        _sparse_softmax_backward_data,
+        sparse_softmax_backward_data,
         None,
         (SPARSE_DISPATCH_KEY,),
     ),
@@ -1020,7 +1020,7 @@ _FULL_CONFIG = (
     ),
     (
         "_sparse_sparse_matmul",
-        _sparse_sparse_matmul,
+        sparse_sparse_matmul,
         None,
         (SPARSE_DISPATCH_KEY,),
     ),
@@ -1032,7 +1032,7 @@ _FULL_CONFIG = (
     ),
     (
         "_sparse_sum",
-        _sparse_sum,
+        sparse_sum,
         None,
         (SPARSE_DISPATCH_KEY,),
     ),
@@ -1062,7 +1062,7 @@ _FULL_CONFIG = (
     ),
     (
         "_sparse_sum_backward",
-        _sparse_sum_backward,
+        sparse_sum_backward,
         None,
         (SPARSE_DISPATCH_KEY,),
     ),
@@ -1079,18 +1079,18 @@ _FULL_CONFIG = (
     ("_standard_gamma_grad", standard_gamma_grad),
     (
         "_thnn_differentiable_gru_cell_backward",
-        _thnn_differentiable_gru_cell_backward,
+        thnn_differentiable_gru_cell_backward,
     ),
     (
         "_thnn_differentiable_lstm_cell_backward",
         _thnn_differentiable_lstm_cell_backward,
     ),
-    ("_thnn_fused_gru_cell", _thnn_fused_gru_cell),
-    ("_thnn_fused_gru_cell.out", _thnn_fused_gru_cell_out),
+    ("_thnn_fused_gru_cell", thnn_fused_gru_cell),
+    ("_thnn_fused_gru_cell.out", thnn_fused_gru_cell_out),
     ("_thnn_fused_gru_cell_backward", _thnn_fused_gru_cell_backward),
     ("_thnn_fused_gru_cell_backward.out", _thnn_fused_gru_cell_backward_out),
     ("_thnn_fused_lstm_cell", _thnn_fused_lstm_cell),
-    ("_thnn_fused_lstm_cell_backward", _thnn_fused_lstm_cell_backward),
+    ("_thnn_fused_lstm_cell_backward", thnn_fused_lstm_cell_backward),
     ("_thnn_fused_lstm_cell_backward_impl", _thnn_fused_lstm_cell_backward_impl),
     (
         "_to_copy",
@@ -1146,15 +1146,15 @@ _FULL_CONFIG = (
     ),
     (
         "_unsafe_masked_index_put_accumulate",
-        _unsafe_masked_index_put_accumulate,
+        unsafe_masked_index_put_accumulate,
         None,
         (f"Autograd{backend_info.dispatch_key}",),
     ),
     ("_unsafe_view", unsafe_view, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("_upsample_bicubic2d_aa", _upsample_bicubic2d_aa),
     ("_upsample_bicubic2d_aa_backward", _upsample_bicubic2d_aa_backward),
-    ("_upsample_bilinear2d_aa", _upsample_bilinear2d_aa),
-    ("_upsample_bilinear2d_aa_backward", _upsample_bilinear2d_aa_backward),
+    ("_upsample_bilinear2d_aa", upsample_bilinear2d_aa),
+    ("_upsample_bilinear2d_aa_backward", upsample_bilinear2d_aa_backward),
     ("_upsample_lanczos2d_aa", _upsample_lanczos2d_aa),
     ("_upsample_lanczos2d_aa.out", _upsample_lanczos2d_aa_out),
     ("_upsample_lanczos2d_aa.vec", _upsample_lanczos2d_aa_vec),
@@ -1167,32 +1167,32 @@ _FULL_CONFIG = (
         upsample_lanczos2d_aa_backward_grad_input,
     ),
     ("_upsample_nearest_exact1d", _upsample_nearest_exact1d),
-    ("_upsample_nearest_exact1d_backward", _upsample_nearest_exact1d_backward),
+    ("_upsample_nearest_exact1d_backward", upsample_nearest_exact1d_backward),
     (
         "_upsample_nearest_exact1d_backward.grad_input",
-        _upsample_nearest_exact1d_backward_grad_input,
+        upsample_nearest_exact1d_backward_grad_input,
     ),
-    ("_upsample_nearest_exact2d", _upsample_nearest_exact2d),
-    ("_upsample_nearest_exact2d.out", _upsample_nearest_exact2d_out),
+    ("_upsample_nearest_exact2d", upsample_nearest_exact2d),
+    ("_upsample_nearest_exact2d.out", upsample_nearest_exact2d_out),
     ("_upsample_nearest_exact2d_backward", _upsample_nearest_exact2d_backward),
-    ("_upsample_nearest_exact3d", _upsample_nearest_exact3d),
+    ("_upsample_nearest_exact3d", upsample_nearest_exact3d),
     (
         "_upsample_nearest_exact3d_backward",
-        _upsample_nearest_exact3d_backward,
+        upsample_nearest_exact3d_backward,
     ),
     (
         "_upsample_nearest_exact3d_backward.grad_input",
         _upsample_nearest_exact3d_backward_grad_input,
     ),
-    ("_validate_compressed_sparse_indices", _validate_compressed_sparse_indices),
-    ("_validate_sparse_bsc_tensor_args", _validate_sparse_bsc_tensor_args),
-    ("_validate_sparse_bsr_tensor_args", _validate_sparse_bsr_tensor_args),
+    ("_validate_compressed_sparse_indices", validate_compressed_sparse_indices),
+    ("_validate_sparse_bsc_tensor_args", validate_sparse_bsc_tensor_args),
+    ("_validate_sparse_bsr_tensor_args", validate_sparse_bsr_tensor_args),
     (
         "_validate_sparse_compressed_tensor_args",
-        _validate_sparse_compressed_tensor_args,
+        validate_sparse_compressed_tensor_args,
     ),
-    ("_validate_sparse_coo_tensor_args", _validate_sparse_coo_tensor_args),
-    ("_validate_sparse_csc_tensor_args", _validate_sparse_csc_tensor_args),
+    ("_validate_sparse_coo_tensor_args", validate_sparse_coo_tensor_args),
+    ("_validate_sparse_csc_tensor_args", validate_sparse_csc_tensor_args),
     ("_validate_sparse_csr_tensor_args", _validate_sparse_csr_tensor_args),
     (
         "_values",
@@ -1206,7 +1206,7 @@ _FULL_CONFIG = (
     ("_weight_int4pack_mm", weight_int4pack_mm),
     (
         "_weight_int4pack_mm_with_scales_and_zeros",
-        _weight_int4pack_mm_with_scales_and_zeros,
+        weight_int4pack_mm_with_scales_and_zeros,
     ),
     ("_weight_int8pack_mm", weight_int8pack_mm),
     ("_weight_norm", _weight_norm),
@@ -1216,10 +1216,10 @@ _FULL_CONFIG = (
     ),
     ("_weight_norm_interface", weight_norm_interface),
     ("_weight_norm_interface_backward", weight_norm_interface_backward),
-    ("_wrapped_linear_prepack", _wrapped_linear_prepack),
+    ("_wrapped_linear_prepack", wrapped_linear_prepack),
     (
         "_wrapped_quantized_linear_prepacked",
-        _wrapped_quantized_linear_prepacked,
+        wrapped_quantized_linear_prepacked,
     ),
     (
         "abs",
@@ -3877,7 +3877,7 @@ for _item in _FULL_CONFIG:
 
 # Friendly names for only_enable(include=[...]) when the registered impl is *.out
 for _alias, _target in (
-    ("_philox_normal_", _philox_normal_),
+    ("_philox_normal_", philox_normal_),
     ("softmax", "softmax_out"),
     ("softmax_backward", "softmax_backward_out"),
     ("log_softmax", "log_softmax_out"),

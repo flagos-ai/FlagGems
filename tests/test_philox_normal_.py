@@ -175,7 +175,7 @@ def test_philox_normal_(shape, dtype):
     key = _make_key(seed, offset, flag_gems.device)
     numel = torch.Size(shape).numel()
 
-    res_out = flag_gems._philox_normal_(
+    res_out = flag_gems.philox_normal_(
         torch.empty(shape, dtype=dtype, device=flag_gems.device), key, mean, std
     )
 
@@ -193,7 +193,7 @@ def test_philox_normal_default_params(shape, dtype):
     key = _make_key(seed, offset, flag_gems.device)
     numel = torch.Size(shape).numel()
 
-    res_out = flag_gems._philox_normal_(
+    res_out = flag_gems.philox_normal_(
         torch.empty(shape, dtype=dtype, device=flag_gems.device), key
     )
 
@@ -213,7 +213,7 @@ def test_philox_normal_mean_std(dtype, mean, std):
     key = _make_key(seed, offset, flag_gems.device)
     numel = 4096
 
-    res_out = flag_gems._philox_normal_(
+    res_out = flag_gems.philox_normal_(
         torch.empty(numel, dtype=dtype, device=flag_gems.device), key, mean, std
     )
 
@@ -228,7 +228,7 @@ def test_philox_normal_inplace_semantics():
     inp = torch.empty(128, dtype=torch.float32, device=flag_gems.device)
     original_ptr = inp.data_ptr()
 
-    res_out = flag_gems._philox_normal_(inp, key, 1.0, 2.0)
+    res_out = flag_gems.philox_normal_(inp, key, 1.0, 2.0)
 
     assert res_out.data_ptr() == original_ptr
     ref_out = _reference_normal(128, 99, 0, 1.0, 2.0, torch.float32, flag_gems.device)
@@ -244,7 +244,7 @@ def test_philox_normal_non_contiguous():
     inp = base.t()
     assert not inp.is_contiguous()
 
-    res_out = flag_gems._philox_normal_(inp, key, 0.0, 1.0)
+    res_out = flag_gems.philox_normal_(inp, key, 0.0, 1.0)
 
     assert res_out.data_ptr() == inp.data_ptr()
     ref_out = _reference_normal(
@@ -259,7 +259,7 @@ def test_philox_normal_empty():
     key = _make_key(1, 0, flag_gems.device)
     inp = torch.empty(0, dtype=torch.float32, device=flag_gems.device)
 
-    res_out = flag_gems._philox_normal_(inp, key)
+    res_out = flag_gems.philox_normal_(inp, key)
 
     assert res_out.data_ptr() == inp.data_ptr()
     assert res_out.numel() == 0
@@ -282,7 +282,7 @@ def test_philox_normal_batched_key():
         (num_keys, elems_per_key), dtype=torch_dtype, device=flag_gems.device
     )
 
-    res_out = flag_gems._philox_normal_(out, key, 0.0, 1.0)
+    res_out = flag_gems.philox_normal_(out, key, 0.0, 1.0)
 
     expected = torch.cat(
         [
@@ -302,10 +302,10 @@ def test_philox_normal_stream_continuity():
     key_a = _make_key(4242, 0, flag_gems.device)
     key_b = _make_key(4242, 32, flag_gems.device)
 
-    first = flag_gems._philox_normal_(
+    first = flag_gems.philox_normal_(
         torch.empty(128, dtype=torch_dtype, device=flag_gems.device), key_a
     )
-    second = flag_gems._philox_normal_(
+    second = flag_gems.philox_normal_(
         torch.empty(128, dtype=torch_dtype, device=flag_gems.device), key_b
     )
 
@@ -327,7 +327,7 @@ def test_philox_normal_large_offset():
     offset = (1 << 40) + 12345
     key = _make_key(seed, offset, flag_gems.device)
 
-    res_out = flag_gems._philox_normal_(
+    res_out = flag_gems.philox_normal_(
         torch.empty(256, dtype=torch_dtype, device=flag_gems.device), key
     )
 
@@ -350,7 +350,7 @@ def test_philox_normal_statistics(dtype):
     numel = 1 << 16
     key = _make_key(31337, 4, flag_gems.device)
 
-    res_out = flag_gems._philox_normal_(
+    res_out = flag_gems.philox_normal_(
         torch.empty(numel, dtype=dtype, device=flag_gems.device), key, mean, std
     )
 

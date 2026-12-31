@@ -84,7 +84,7 @@ def test_validate_sparse_bsc_tensor_args(index_dtype, shape, strided_batch, dtyp
     ref = torch.ops.aten._validate_sparse_bsc_tensor_args.default(
         comp, plain, values, size, check_pinning=False
     )
-    res = flag_gems._validate_sparse_bsc_tensor_args(
+    res = flag_gems.validate_sparse_bsc_tensor_args(
         comp, plain, values, size, check_pinning=False
     )
     assert res is ref is None
@@ -129,7 +129,7 @@ elif case == "bounds": plain[0] = 3
 else: plain[1] = plain[0]
 values = torch.zeros((3, 2, 3), device=flag_gems.device)
 size = (6, 6)
-flag_gems._validate_sparse_bsc_tensor_args(comp, plain, values, size)
+flag_gems.validate_sparse_bsc_tensor_args(comp, plain, values, size)
 flag_gems.runtime.torch_device_fn.synchronize()
 """
     # pytest.ini adds src to this interpreter only; child Python processes
@@ -169,7 +169,7 @@ def test_validate_sparse_bsc_tensor_args_invalid_metadata():
             comp, plain, values, size, check_pinning=False
         )
     with pytest.raises(RuntimeError):
-        flag_gems._validate_sparse_bsc_tensor_args(
+        flag_gems.validate_sparse_bsc_tensor_args(
             comp, plain, values, size, check_pinning=False
         )
 
@@ -182,7 +182,7 @@ def test_validate_sparse_bsc_tensor_args_dispatch(caplog):
     library = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     caplog.set_level(
-        logging.DEBUG, logger="flag_gems.ops._validate_sparse_bsc_tensor_args"
+        logging.DEBUG, logger="flag_gems.ops.validate_sparse_bsc_tensor_args"
     )
     try:
         flag_gems.only_enable(lib=library, include=["_validate_sparse_bsc_tensor_args"])
@@ -197,7 +197,7 @@ def test_validate_sparse_bsc_tensor_args_dispatch(caplog):
         )
         flag_gems.runtime.torch_device_fn.synchronize()
         assert any(
-            record.name == "flag_gems.ops._validate_sparse_bsc_tensor_args"
+            record.name == "flag_gems.ops.validate_sparse_bsc_tensor_args"
             and record.getMessage() == "GEMS _VALIDATE_SPARSE_BSC_TENSOR_ARGS"
             for record in caplog.records
         ), "the ATen call did not reach the registered FlagGems implementation"
@@ -239,7 +239,7 @@ def test_validate_sparse_bsc_tensor_args_zero_compressed_axis(
     reference = torch.ops.aten._validate_sparse_bsc_tensor_args.default(
         comp, plain, values, size, check_pinning=False
     )
-    result = flag_gems._validate_sparse_bsc_tensor_args(
+    result = flag_gems.validate_sparse_bsc_tensor_args(
         comp, plain, values, size, check_pinning=False
     )
     flag_gems.runtime.torch_device_fn.synchronize()
@@ -282,7 +282,7 @@ def test_validate_sparse_bsc_tensor_args_zero_axis_metadata(case):
             comp, plain, values, size, check_pinning=False
         )
     with pytest.raises(RuntimeError):
-        flag_gems._validate_sparse_bsc_tensor_args(
+        flag_gems.validate_sparse_bsc_tensor_args(
             comp, plain, values, size, check_pinning=False
         )
 
@@ -313,7 +313,7 @@ plain = torch.tensor([0, 1], dtype=torch.int64, device=flag_gems.device)
 plain[0 if sys.argv[1] == "negative" else 1] = -1 if sys.argv[1] == "negative" else 3
 values = torch.zeros((2, 2, 3) if blocked else (2,), device=flag_gems.device)
 size = (0, 3) if row_major else ((6, 0) if blocked else (3, 0))
-flag_gems._validate_sparse_bsc_tensor_args(comp, plain, values, size, check_pinning=False)
+flag_gems.validate_sparse_bsc_tensor_args(comp, plain, values, size, check_pinning=False)
 flag_gems.runtime.torch_device_fn.synchronize()
 """
     child_env = os.environ.copy()
@@ -357,7 +357,7 @@ def test_validate_sparse_bsc_tensor_args_empty_plain_stride():
     else:
         assert reference is None
     assert (
-        flag_gems._validate_sparse_bsc_tensor_args(
+        flag_gems.validate_sparse_bsc_tensor_args(
             comp, plain, values, size, check_pinning=False
         )
         is None
@@ -375,7 +375,7 @@ def test_validate_sparse_bsc_tensor_args_zero_batch_compressed_stride():
     values = torch.empty((0, 0, 2, 3), device=flag_gems.device)
     for operation in (
         torch.ops.aten._validate_sparse_bsc_tensor_args.default,
-        flag_gems._validate_sparse_bsc_tensor_args,
+        flag_gems.validate_sparse_bsc_tensor_args,
     ):
         with pytest.raises(RuntimeError, match="contiguous tensor per batch"):
             operation(comp, plain, values, (0, 6, 0), check_pinning=False)
@@ -401,7 +401,7 @@ def test_validate_sparse_bsc_tensor_args_large_batch():
         is None
     )
     assert (
-        flag_gems._validate_sparse_bsc_tensor_args(
+        flag_gems.validate_sparse_bsc_tensor_args(
             comp, plain, values, size, check_pinning=False
         )
         is None

@@ -65,7 +65,5 @@ def test_sparse_semi_structured_tile():
         ),
         dtypes=DTYPES,
     )
-    bench.set_gems(
-        lambda dense: flag_gems._sparse_semi_structured_tile(dense, "", True)
-    )
+    bench.set_gems(lambda dense: flag_gems.sparse_semi_structured_tile(dense, "", True))
     bench.run()

@@ -66,7 +66,7 @@ def test_scaled_dot_product_attention_math():
         torch_op=sdpa_math,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems._scaled_dot_product_attention_math)
+    bench.set_gems(flag_gems.scaled_dot_product_attention_math)
     bench.run()
 
 
@@ -80,5 +80,5 @@ def test_scaled_dot_product_attention_math_gqa():
         torch_op=sdpa_math,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems._scaled_dot_product_attention_math)
+    bench.set_gems(flag_gems.scaled_dot_product_attention_math)
     bench.run()

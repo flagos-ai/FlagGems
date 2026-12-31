@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -64,11 +65,12 @@ def _scatter_accumulate_kernel(
     tl.atomic_add(out_ptr + tgt, v, mask=ok, sem="relaxed")
 
 
-def _unsafe_masked_index_put_accumulate(inp, mask, indices, values):
+def unsafe_masked_index_put_accumulate(inp, mask, indices, values):
+    logger.debug("GEMS_METAX UNSAFE_MASKED_INDEX_PUT_ACCUMULATE")
     if torch.is_grad_enabled() and (inp.requires_grad or values.requires_grad):
         # The in-place scatter returns the input tensor itself, which drops
         # the autograd graph; delegate to the generic autograd wrapper.
-        from flag_gems.ops._unsafe_masked_index_put_accumulate import (
+        from flag_gems.ops.unsafe_masked_index_put_accumulate import (
             _unsafe_masked_index_put_accumulate as generic,
         )
 
@@ -146,3 +148,14 @@ def _unsafe_masked_index_put_accumulate(inp, mask, indices, values):
             f"unsafe_masked_index_put_accumulate rank {rank} not supported"
         )
     return dst
+
+
+def _unsafe_masked_index_put_accumulate(inp, mask, indices, values):
+    warnings.warn(
+        "_unsafe_masked_index_put_accumulate is deprecated "
+        "and will be removed in a future release; "
+        "use unsafe_masked_index_put_accumulate instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return unsafe_masked_index_put_accumulate(inp, mask, indices, values)

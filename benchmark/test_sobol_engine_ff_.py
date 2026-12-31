@@ -72,7 +72,7 @@ def test_benchmark_sobol_engine_ff_():
     bench = SobolEngineFfBenchmark(
         op_name="sobol_engine_ff_",
         torch_op=_sobol_ff_baseline,
-        gems_op=flag_gems._sobol_engine_ff_,
+        gems_op=flag_gems.sobol_engine_ff_,
         input_fn=_input_fn,
         dtypes=[torch.int64],
     )

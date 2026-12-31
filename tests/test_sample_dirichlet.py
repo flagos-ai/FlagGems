@@ -17,7 +17,7 @@ def test_sample_dirichlet(shape, dtype):
     torch.manual_seed(42)
     alpha = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.5
 
-    res_out = flag_gems._sample_dirichlet(alpha)
+    res_out = flag_gems.sample_dirichlet(alpha)
 
     assert res_out.shape == shape
     assert res_out.dtype == dtype
@@ -38,7 +38,7 @@ def test_sample_dirichlet_uniform_alpha(dtype):
     shape = (1000, 5)
     alpha = torch.ones(shape, dtype=dtype, device=flag_gems.device)
 
-    res_out = flag_gems._sample_dirichlet(alpha)
+    res_out = flag_gems.sample_dirichlet(alpha)
 
     mean_vals = res_out.float().mean(dim=0)
     expected_mean = utils.to_reference(torch.full_like(mean_vals, 1.0 / shape[-1]))
@@ -57,7 +57,7 @@ def test_sample_dirichlet_skewed_alpha(dtype):
         [[10.0, 1.0, 1.0]], dtype=dtype, device=flag_gems.device
     ).expand(shape)
 
-    res_out = flag_gems._sample_dirichlet(alpha)
+    res_out = flag_gems.sample_dirichlet(alpha)
 
     mean_vals = res_out.float().mean(dim=0)
     assert mean_vals[0] > mean_vals[1]
@@ -71,7 +71,7 @@ def test_sample_dirichlet_1d(dtype):
     torch.manual_seed(42)
     alpha = torch.tensor([2.0, 3.0, 5.0], dtype=dtype, device=flag_gems.device)
 
-    res_out = flag_gems._sample_dirichlet(alpha)
+    res_out = flag_gems.sample_dirichlet(alpha)
 
     assert res_out.shape == (3,)
     total = res_out.sum().reshape(1)
@@ -87,7 +87,7 @@ def test_sample_dirichlet_k1(dtype):
     shape = (64, 1)
     alpha = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.5
 
-    res_out = flag_gems._sample_dirichlet(alpha)
+    res_out = flag_gems.sample_dirichlet(alpha)
 
     assert res_out.shape == shape
     assert res_out.dtype == dtype
@@ -108,7 +108,7 @@ def test_sample_dirichlet_large_k(dtype):
     shape = (4, 4096)
     alpha = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.5
 
-    res_out = flag_gems._sample_dirichlet(alpha)
+    res_out = flag_gems.sample_dirichlet(alpha)
 
     assert res_out.shape == shape
     assert res_out.dtype == dtype
@@ -131,7 +131,7 @@ def test_sample_dirichlet_tiny_alpha(dtype):
     shape = (256, 8)
     alpha = torch.full(shape, 1e-3, dtype=dtype, device=flag_gems.device)
 
-    res_out = flag_gems._sample_dirichlet(alpha)
+    res_out = flag_gems.sample_dirichlet(alpha)
 
     assert res_out.shape == shape
     assert res_out.dtype == dtype

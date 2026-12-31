@@ -98,7 +98,7 @@ def _run(
         average_attn_weights,
         mask_type,
     )
-    res = flag_gems._native_multi_head_attention(
+    res = flag_gems.native_multi_head_attention(
         query,
         key,
         value,

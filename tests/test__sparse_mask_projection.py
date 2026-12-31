@@ -274,6 +274,7 @@ def _assert_projection(res_out, ref_out, operand, *, arithmetic=False):
 
 
 @pytest.mark.sparse_mask_projection
+@pytest.mark.underscore_sparse_mask_projection
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("value_range", tu.selected_ranges())
 @pytest.mark.parametrize("shape", tu.selected_shapes())
@@ -283,7 +284,7 @@ def test_sparse_mask_projection_value_range(dtype, shape, value_range):
     ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask, False)
-    res_out = flag_gems._sparse_mask_projection(inp, mask, False)
+    res_out = flag_gems.sparse_mask_projection(inp, mask, False)
 
     _assert_projection(res_out, ref_out, inp)
     _assert_untouched(inp, inp_before)
@@ -313,7 +314,7 @@ def test_sparse_mask_projection_wide_values(dtype):
     ref_out = torch.ops.aten._sparse_mask_projection(
         _to_reference(inp), _to_reference(mask), False
     )
-    res_out = flag_gems._sparse_mask_projection(inp, mask, False)
+    res_out = flag_gems.sparse_mask_projection(inp, mask, False)
     _assert_projection(res_out, ref_out, inp)
 
 
@@ -351,7 +352,7 @@ def test_sparse_mask_projection_accumulate_matches(
     )
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask, **kwargs)
-    res_out = flag_gems._sparse_mask_projection(inp, mask, **kwargs)
+    res_out = flag_gems.sparse_mask_projection(inp, mask, **kwargs)
 
     # Only a floating repeated sum can round; an int64 accumulation is exact.
     _assert_projection(
@@ -418,7 +419,7 @@ def test_sparse_mask_projection_stored_layout(row, accumulate_matches, dtype):
     ref_out = torch.ops.aten._sparse_mask_projection(
         ref_inp, ref_mask, accumulate_matches
     )
-    res_out = flag_gems._sparse_mask_projection(inp, mask, accumulate_matches)
+    res_out = flag_gems.sparse_mask_projection(inp, mask, accumulate_matches)
 
     _assert_projection(res_out, ref_out, inp)
     _assert_untouched(inp, inp_before)
@@ -484,7 +485,7 @@ def test_sparse_mask_projection_hybrid_coo(row):
     ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask)
-    res_out = flag_gems._sparse_mask_projection(inp, mask)
+    res_out = flag_gems.sparse_mask_projection(inp, mask)
 
     _assert_projection(res_out, ref_out, inp)
     _assert_untouched(inp, inp_before)
@@ -530,7 +531,7 @@ def test_sparse_mask_projection_strided_storage(case, mask_flags, dtype):
     ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask)
-    res_out = flag_gems._sparse_mask_projection(inp, mask)
+    res_out = flag_gems.sparse_mask_projection(inp, mask)
 
     _assert_projection(res_out, ref_out, inp)
     # Matched entries keep the value behind the strided view, unmatched ones become
@@ -558,7 +559,7 @@ def test_sparse_mask_projection_special_values(dtype, scenario, shape):
     ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask)
-    res_out = flag_gems._sparse_mask_projection(inp, mask)
+    res_out = flag_gems.sparse_mask_projection(inp, mask)
 
     _assert_projection(res_out, ref_out, inp)
     _assert_untouched(inp, inp_before)
@@ -596,7 +597,7 @@ def test_sparse_mask_projection_out(shape, accumulate_matches, dtype):
     ref_ret = torch.ops.aten._sparse_mask_projection(
         ref_inp, ref_mask, accumulate_matches, out=ref_out
     )
-    res_ret = flag_gems._sparse_mask_projection(inp, mask, accumulate_matches, out=out)
+    res_ret = flag_gems.sparse_mask_projection(inp, mask, accumulate_matches, out=out)
 
     # ``self`` and ``mask`` each store every coordinate at most once, so
     # accumulate_matches relocates each value exactly once and the result is an
@@ -667,7 +668,7 @@ def test_sparse_mask_projection_out_stored_layout(
     ref_ret = torch.ops.aten._sparse_mask_projection(
         ref_inp, ref_mask, accumulate_matches, out=ref_out
     )
-    res_ret = flag_gems._sparse_mask_projection(inp, mask, accumulate_matches, out=out)
+    res_ret = flag_gems.sparse_mask_projection(inp, mask, accumulate_matches, out=out)
 
     assert res_ret is out
     _assert_projection(res_ret, ref_ret, inp)
@@ -687,7 +688,7 @@ def _valid_pair(dtype, shape=(8,)):
 def test_sparse_mask_projection_rejects_dense_self(dtype):
     _, mask = _valid_pair(dtype)
     with pytest.raises((TypeError, RuntimeError)):
-        flag_gems._sparse_mask_projection(
+        flag_gems.sparse_mask_projection(
             torch.zeros(8, dtype=dtype, device=flag_gems.device), mask
         )
 
@@ -697,7 +698,7 @@ def test_sparse_mask_projection_rejects_dense_self(dtype):
 def test_sparse_mask_projection_rejects_dense_mask(dtype):
     operand, _ = _valid_pair(dtype)
     with pytest.raises((TypeError, RuntimeError)):
-        flag_gems._sparse_mask_projection(
+        flag_gems.sparse_mask_projection(
             operand, torch.zeros(8, dtype=dtype, device=flag_gems.device)
         )
 
@@ -708,7 +709,7 @@ def test_sparse_mask_projection_rejects_size_mismatch(dtype):
     operand, _ = _valid_pair(dtype)
     other, _ = _valid_pair(dtype, shape=(9,))
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mask_projection(operand, other)
+        flag_gems.sparse_mask_projection(operand, other)
 
 
 @pytest.mark.sparse_mask_projection
@@ -727,7 +728,7 @@ def test_sparse_mask_projection_rejects_sparse_dim_mismatch(dtype):
         (4, 4),
     )
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mask_projection(self_operand, mask)
+        flag_gems.sparse_mask_projection(self_operand, mask)
 
 
 @pytest.mark.sparse_mask_projection
@@ -735,7 +736,7 @@ def test_sparse_mask_projection_rejects_sparse_dim_mismatch(dtype):
 def test_sparse_mask_projection_rejects_invalid_accumulate(dtype):
     operand, mask = _valid_pair(dtype)
     with pytest.raises((TypeError, RuntimeError)):
-        flag_gems._sparse_mask_projection(operand, mask, "yes")
+        flag_gems.sparse_mask_projection(operand, mask, "yes")
 
 
 @pytest.mark.sparse_mask_projection
@@ -743,7 +744,7 @@ def test_sparse_mask_projection_rejects_invalid_accumulate(dtype):
 def test_sparse_mask_projection_rejects_dense_out(dtype):
     operand, mask = _valid_pair(dtype)
     with pytest.raises((TypeError, RuntimeError)):
-        flag_gems._sparse_mask_projection(
+        flag_gems.sparse_mask_projection(
             operand, mask, out=torch.zeros(8, dtype=dtype, device=flag_gems.device)
         )
 
@@ -774,7 +775,7 @@ def test_sparse_mask_projection_rejects_fp8(dtype):
         index, torch.ones(4, dtype=dtype, device=flag_gems.device), shape
     )
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mask_projection(operand, mask)
+        flag_gems.sparse_mask_projection(operand, mask)
 
 
 def test_sparse_mask_projection_dispatch():
@@ -792,7 +793,7 @@ def test_sparse_mask_projection_dispatch():
     else:
         mask = torch.ops.aten._sparse_mask_projection(inp, inp)
         o = torch.empty_like(mask)
-    res = flag_gems._sparse_mask_projection(inp, inp)
+    res = flag_gems.sparse_mask_projection(inp, inp)
     res_out = flag_gems._sparse_mask_projection_out(inp, inp, out=o)
     if flag_gems.vendor_name == "kunlunxin":
         inp_ref = inp.detach().cpu()

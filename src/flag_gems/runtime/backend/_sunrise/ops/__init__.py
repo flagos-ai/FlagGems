@@ -15,7 +15,6 @@
 from .. import _install_typed_ptr_device_patch
 from ._linalg_eigvals import _linalg_eigvals
 from ._safe_softmax import _safe_softmax
-from ._sparse_semi_structured_mm import _sparse_semi_structured_mm
 from ._upsample_nearest_exact1d import _upsample_nearest_exact1d
 from .abs import abs, abs_
 from .add import add, add_
@@ -171,6 +170,10 @@ from .sinc import sinc, sinc_
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out  # noqa: F401
 from .softmax import softmax, softmax_backward
 from .sort import sort, sort_stable
+from .sparse_semi_structured_mm import (
+    _sparse_semi_structured_mm,
+    sparse_semi_structured_mm,
+)
 from .special_chebyshev_polynomial_v import special_chebyshev_polynomial_v
 from .special_chebyshev_polynomial_w import (
     special_chebyshev_polynomial_w,
@@ -382,6 +385,7 @@ __all__ = [
     "softmax_backward",
     "sort",
     "sort_stable",
+    "sparse_semi_structured_mm",
     "special_chebyshev_polynomial_v",
     "special_chebyshev_polynomial_w",
     "special_chebyshev_polynomial_w_out",

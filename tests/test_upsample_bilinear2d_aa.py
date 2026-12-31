@@ -42,7 +42,7 @@ def test_upsample_bilinear2d_aa(dtype, shape, scale, align_corners):
     ref_out = torch.ops.aten._upsample_bilinear2d_aa(
         ref_i, output_size=output_size, align_corners=align_corners
     )
-    res_out = flag_gems._upsample_bilinear2d_aa(
+    res_out = flag_gems.upsample_bilinear2d_aa(
         input, output_size=output_size, align_corners=align_corners
     )
 
@@ -71,7 +71,7 @@ def test_upsample_bilinear2d_aa_downsampling(dtype, shape, scale, align_corners)
     ref_out = torch.ops.aten._upsample_bilinear2d_aa(
         ref_i, output_size=output_size, align_corners=align_corners
     )
-    res_out = flag_gems._upsample_bilinear2d_aa(
+    res_out = flag_gems.upsample_bilinear2d_aa(
         input, output_size=output_size, align_corners=align_corners
     )
 
@@ -102,7 +102,7 @@ def test_upsample_bilinear2d_aa_non_contiguous(dtype, scale, layout):
     ref_out = torch.ops.aten._upsample_bilinear2d_aa(
         ref_i, output_size=output_size, align_corners=False
     )
-    res_out = flag_gems._upsample_bilinear2d_aa(
+    res_out = flag_gems.upsample_bilinear2d_aa(
         input, output_size=output_size, align_corners=False
     )
 
@@ -120,7 +120,7 @@ def test_upsample_bilinear2d_aa_non_contiguous(dtype, scale, layout):
 @pytest.mark.upsample_bilinear2d_aa
 def test_upsample_bilinear2d_aa_empty_and_singleton():
     empty_in = torch.empty((0, 3, 16, 16), dtype=torch.float32, device=flag_gems.device)
-    empty_out = flag_gems._upsample_bilinear2d_aa(empty_in, (8, 8))
+    empty_out = flag_gems.upsample_bilinear2d_aa(empty_in, (8, 8))
     assert empty_out.shape == (0, 3, 8, 8)
 
     singleton_in = torch.rand(
@@ -128,7 +128,5 @@ def test_upsample_bilinear2d_aa_empty_and_singleton():
     )
     ref_in = utils.to_reference(singleton_in, True)
     ref_out = torch.ops.aten._upsample_bilinear2d_aa(ref_in, (1, 1), align_corners=True)
-    res_out = flag_gems._upsample_bilinear2d_aa(
-        singleton_in, (1, 1), align_corners=True
-    )
+    res_out = flag_gems.upsample_bilinear2d_aa(singleton_in, (1, 1), align_corners=True)
     utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=25)

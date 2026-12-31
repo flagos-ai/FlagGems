@@ -82,7 +82,7 @@ def test_validate_sparse_bsr_tensor_args(index_dtype, shape, strided_batch, dtyp
     ref = torch.ops.aten._validate_sparse_bsr_tensor_args.default(
         comp, plain, values, size, check_pinning=False
     )
-    res = flag_gems._validate_sparse_bsr_tensor_args(
+    res = flag_gems.validate_sparse_bsr_tensor_args(
         comp, plain, values, size, check_pinning=False
     )
     assert res is ref is None
@@ -107,7 +107,7 @@ def test_validate_sparse_bsr_tensor_args_invalid_metadata():
             comp, plain, values, size, check_pinning=False
         )
     with pytest.raises(RuntimeError):
-        flag_gems._validate_sparse_bsr_tensor_args(
+        flag_gems.validate_sparse_bsr_tensor_args(
             comp, plain, values, size, check_pinning=False
         )
 
@@ -185,7 +185,7 @@ import flag_gems
         + inspect.getsource(_invalid_inputs)
         + """
 args = _invalid_inputs(sys.argv[1], getattr(torch, sys.argv[2]), flag_gems.device)
-flag_gems._validate_sparse_bsr_tensor_args(*args)
+flag_gems.validate_sparse_bsr_tensor_args(*args)
 flag_gems.runtime.torch_device_fn.synchronize()
 """
     )
@@ -235,7 +235,7 @@ def test_validate_sparse_bsr_tensor_args_blocks_and_long_rows(
         )
         is None
     )
-    assert flag_gems._validate_sparse_bsr_tensor_args(comp, plain, values, size) is None
+    assert flag_gems.validate_sparse_bsr_tensor_args(comp, plain, values, size) is None
     flag_gems.runtime.torch_device_fn.synchronize()
 
 
@@ -288,7 +288,7 @@ def test_validate_sparse_bsr_tensor_args_metadata_parity(case):
         values = torch.zeros(values.shape, dtype=values.dtype, device="cpu")
     for function in (
         torch.ops.aten._validate_sparse_bsr_tensor_args.default,
-        flag_gems._validate_sparse_bsr_tensor_args,
+        flag_gems.validate_sparse_bsr_tensor_args,
     ):
         with pytest.raises(RuntimeError):
             function(comp, plain, values, size, check_pinning=False)
@@ -302,7 +302,7 @@ def test_validate_sparse_bsr_tensor_args_dispatch():
     def registered_impl(crow_indices, col_indices, values, size, check_pinning=None):
         nonlocal calls
         calls += 1
-        return flag_gems._validate_sparse_bsr_tensor_args(
+        return flag_gems.validate_sparse_bsr_tensor_args(
             crow_indices, col_indices, values, size, check_pinning
         )
 

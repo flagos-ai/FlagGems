@@ -46,7 +46,7 @@ def test_sobol_engine_ff_(dimension, n, num_generated):
     torch._sobol_engine_ff_(quasi_ref, n, sobolstate_ref, dimension, num_generated)
 
     # Run gems kernel
-    res_out = flag_gems.ops._sobol_engine_ff_(
+    res_out = flag_gems.ops.sobol_engine_ff_(
         quasi_gems, n, sobolstate_gems, dimension, num_generated
     )
 

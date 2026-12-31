@@ -107,7 +107,7 @@ def test_native_batch_norm_legit():
             else "native_batch_norm_legit"
         ),
         torch.ops.aten._native_batch_norm_legit.default,
-        flag_gems._native_batch_norm_legit,
+        flag_gems.native_batch_norm_legit,
         _default_input_fn,
     )
 
@@ -125,7 +125,7 @@ def test_native_batch_norm_legit_no_stats():
     _run_benchmark(
         "native_batch_norm_legit_no_stats",
         torch.ops.aten._native_batch_norm_legit.no_stats,
-        flag_gems._native_batch_norm_legit_no_stats,
+        flag_gems.native_batch_norm_legit_no_stats,
         _no_stats_input_fn,
     )
 
@@ -142,7 +142,7 @@ def test_native_batch_norm_legit_out():
     _run_benchmark(
         "native_batch_norm_legit_out",
         torch.ops.aten._native_batch_norm_legit.out,
-        flag_gems._native_batch_norm_legit_out,
+        flag_gems.native_batch_norm_legit_out,
         _out_input_fn,
     )
 
@@ -159,7 +159,7 @@ def test_native_batch_norm_legit_no_stats_out():
     _run_benchmark(
         "native_batch_norm_legit_no_stats_out",
         torch.ops.aten._native_batch_norm_legit.no_stats_out,
-        flag_gems._native_batch_norm_legit_no_stats_out,
+        flag_gems.native_batch_norm_legit_no_stats_out,
         _no_stats_out_input_fn,
     )
 
@@ -219,5 +219,5 @@ def test_native_batch_norm_legit_backward():
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
-    bench.set_gems(flag_gems._native_batch_norm_legit)
+    bench.set_gems(flag_gems.native_batch_norm_legit)
     bench.run()

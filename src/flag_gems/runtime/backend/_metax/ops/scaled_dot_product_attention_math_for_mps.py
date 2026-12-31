@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+import warnings
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -423,7 +428,7 @@ def _dense_mask(mask, shape):
     return m4
 
 
-def _scaled_dot_product_attention_math_for_mps(
+def scaled_dot_product_attention_math_for_mps(
     query,
     key,
     value,
@@ -435,6 +440,7 @@ def _scaled_dot_product_attention_math_for_mps(
     scale=None,
     enable_gqa=False,
 ):
+    logger.debug("GEMS_METAX SCALED_DOT_PRODUCT_ATTENTION_MATH_FOR_MPS")
     assert dropout_p == 0.0, "Only dropout_p=0.0 is supported"
 
     q = query.contiguous()
@@ -548,3 +554,35 @@ def _scaled_dot_product_attention_math_for_mps(
         num_stages=stages,
     )
     return out, attn
+
+
+def _scaled_dot_product_attention_math_for_mps(
+    query,
+    key,
+    value,
+    attn_mask=None,
+    dropout_p=0.0,
+    is_causal=False,
+    dropout_mask=None,
+    *,
+    scale=None,
+    enable_gqa=False,
+):
+    warnings.warn(
+        "_scaled_dot_product_attention_math_for_mps is deprecated "
+        "and will be removed in a future release; "
+        "use scaled_dot_product_attention_math_for_mps instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return scaled_dot_product_attention_math_for_mps(
+        query,
+        key,
+        value,
+        attn_mask,
+        dropout_p,
+        is_causal,
+        dropout_mask,
+        scale=scale,
+        enable_gqa=enable_gqa,
+    )

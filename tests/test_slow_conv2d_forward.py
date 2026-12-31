@@ -107,7 +107,7 @@ def test_slow_conv2d_forward(shape, kernel_size, stride, padding, has_bias, dtyp
         [padding[0], padding[1]],
     )
 
-    res_out = flag_gems._slow_conv2d_forward(
+    res_out = flag_gems.slow_conv2d_forward(
         inp,
         weight,
         [kh, kw],

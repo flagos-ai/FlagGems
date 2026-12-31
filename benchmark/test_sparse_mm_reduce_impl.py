@@ -131,7 +131,7 @@ def test_sparse_mm_reduce_impl(monkeypatch):
             op_name="sparse_mm_reduce_impl",
             input_fn=_input_fn,
             torch_op=_DeviceSparseMmReduceImpl(),
-            gems_op=flag_gems._sparse_mm_reduce_impl,
+            gems_op=flag_gems.sparse_mm_reduce_impl,
             dtypes=consts.FLOAT_DTYPES,
         )
     else:
@@ -139,7 +139,7 @@ def test_sparse_mm_reduce_impl(monkeypatch):
             op_name="sparse_mm_reduce_impl",
             input_fn=_input_fn,
             torch_op=_TorchSparseMmReduceImpl(),
-            gems_op=flag_gems._sparse_mm_reduce_impl,
+            gems_op=flag_gems.sparse_mm_reduce_impl,
             dtypes=consts.FLOAT_DTYPES,
         )
 

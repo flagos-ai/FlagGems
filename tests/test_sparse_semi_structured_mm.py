@@ -24,7 +24,7 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("shape", [(64, 64), (128, 128), (256, 128)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_semi_structured_mm(shape, dtype):
-    from flag_gems.ops._sparse_semi_structured_mm import _sparse_semi_structured_mm_ref
+    from flag_gems.ops.sparse_semi_structured_mm import _sparse_semi_structured_mm_ref
 
     M, N = shape
     K4 = 32  # K = 4 * K4
@@ -42,7 +42,7 @@ def test_sparse_semi_structured_mm(shape, dtype):
     ref_out = _sparse_semi_structured_mm_ref(ref_mat1, ref_meta, ref_mat2)
 
     # GEMS implementation
-    res_out = flag_gems._sparse_semi_structured_mm(mat1, mat1_meta, mat2)
+    res_out = flag_gems.sparse_semi_structured_mm(mat1, mat1_meta, mat2)
 
     # Use more permissive tolerance for this operator due to numerical precision differences
     # between reference and Triton implementations

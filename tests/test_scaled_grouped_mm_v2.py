@@ -241,7 +241,7 @@ def test_scaled_grouped_mm_v2(case_name, dtype):
     lst_a, recipe_a, swizzle_a, lst_b, recipe_b, swizzle_b = _row_wise_scales(
         mat_a, mat_b, scale_a, scale_b
     )
-    res = flag_gems._scaled_grouped_mm_v2(
+    res = flag_gems.scaled_grouped_mm_v2(
         mat_a,
         mat_b,
         lst_a,
@@ -293,7 +293,7 @@ def test_scaled_grouped_mm_v2_tensor_wise(dtype):
         .float()
     )
 
-    res = flag_gems._scaled_grouped_mm_v2(
+    res = flag_gems.scaled_grouped_mm_v2(
         mat_a,
         mat_b,
         [scale_a],
@@ -323,7 +323,7 @@ def test_scaled_grouped_mm_v2_out_dtype_default(dtype):
 
     ref = _reference(mat_a, mat_b, scale_a, scale_b, offs).to(torch.bfloat16).float()
 
-    res = flag_gems._scaled_grouped_mm_v2(
+    res = flag_gems.scaled_grouped_mm_v2(
         mat_a,
         mat_b,
         lst_a,
@@ -352,7 +352,7 @@ def test_scaled_grouped_mm_v2_use_fast_accum(dtype):
         mat_a, mat_b, scale_a, scale_b
     )
 
-    res_slow = flag_gems._scaled_grouped_mm_v2(
+    res_slow = flag_gems.scaled_grouped_mm_v2(
         mat_a,
         mat_b,
         lst_a,
@@ -367,7 +367,7 @@ def test_scaled_grouped_mm_v2_use_fast_accum(dtype):
         [],
         False,
     )
-    res_fast = flag_gems._scaled_grouped_mm_v2(
+    res_fast = flag_gems.scaled_grouped_mm_v2(
         mat_a,
         mat_b,
         lst_a,
@@ -398,7 +398,7 @@ def test_scaled_grouped_mm_v2_rejects_bias():
         mat_a, mat_b, scale_a, scale_b
     )
     with pytest.raises(ValueError, match="Bias not supported"):
-        flag_gems._scaled_grouped_mm_v2(
+        flag_gems.scaled_grouped_mm_v2(
             mat_a,
             mat_b,
             lst_a,
@@ -460,7 +460,7 @@ def test_scaled_grouped_mm_v2_matches_native(case_name, dtype):
             pytest.skip(f"native aten::_scaled_grouped_mm_v2 unavailable on GCU: {exc}")
     else:
         ref = torch._scaled_grouped_mm_v2(*native_args)
-    res = flag_gems._scaled_grouped_mm_v2(
+    res = flag_gems.scaled_grouped_mm_v2(
         mat_a,
         mat_b,
         lst_a,

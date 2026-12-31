@@ -16,11 +16,10 @@
 from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._conv_depthwise2d import _conv_depthwise2d
 from ._flash_attention_forward import _flash_attention_forward
-from ._resize_output_ import _resize_output_
-from ._scaled_dot_product_fused_attention_overrideable import (
-    _scaled_dot_product_fused_attention_overrideable,
+from ._unsafe_masked_index_put_accumulate import (
+    _unsafe_masked_index_put_accumulate,
+    unsafe_masked_index_put_accumulate,
 )
-from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
@@ -62,6 +61,11 @@ from .gcd_ import gcd, gcd_
 from .geometric import geometric_
 from .greater_ import greater_
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
+from .resize_output_ import _resize_output_, resize_output_
+from .scaled_dot_product_fused_attention_overrideable import (
+    _scaled_dot_product_fused_attention_overrideable,
+    scaled_dot_product_fused_attention_overrideable,
+)
 
 try:
     from .grouped_gemm_w8a8 import grouped_gemm_w8a8
@@ -237,8 +241,10 @@ __all__ = [
     "repeat",
     "replication_pad2d",
     "replication_pad3d_backward",
+    "resize_output_",
     "rms_norm_w8a16_fp8",
     "router_gemm",
+    "scaled_dot_product_fused_attention_overrideable",
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
@@ -268,4 +274,5 @@ __all__ = [
     "triangular_solve",
     "triangular_solve_out",
     "unbind_copy",
+    "unsafe_masked_index_put_accumulate",
 ]

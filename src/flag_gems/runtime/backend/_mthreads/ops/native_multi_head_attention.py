@@ -14,6 +14,7 @@
 
 import logging
 import math
+import warnings
 
 import torch
 import triton
@@ -359,7 +360,7 @@ def _launch_config(bm: int, bn: int, bk: int, num_warps: int, num_stages):
     return kwargs
 
 
-def _native_multi_head_attention(
+def native_multi_head_attention(
     query: Tensor,
     key: Tensor,
     value: Tensor,
@@ -374,7 +375,7 @@ def _native_multi_head_attention(
     average_attn_weights: bool = True,
     mask_type=None,
 ):
-    logger.debug("GEMS_MTHREADS _NATIVE_MULTI_HEAD_ATTENTION")
+    logger.debug("GEMS_MTHREADS NATIVE_MULTI_HEAD_ATTENTION")
 
     B, T, D = query.shape
     head_dim = D // num_head
@@ -678,3 +679,42 @@ def _native_multi_head_attention(
             return out, weights
     else:
         return out, None
+
+
+def _native_multi_head_attention(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    embed_dim: int,
+    num_head: int,
+    qkv_weight: Tensor,
+    qkv_bias: Tensor,
+    proj_weight: Tensor,
+    proj_bias: Tensor,
+    mask: Tensor = None,
+    need_weights: bool = True,
+    average_attn_weights: bool = True,
+    mask_type=None,
+):
+    warnings.warn(
+        "_native_multi_head_attention is deprecated "
+        "and will be removed in a future release; "
+        "use native_multi_head_attention instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return native_multi_head_attention(
+        query,
+        key,
+        value,
+        embed_dim,
+        num_head,
+        qkv_weight,
+        qkv_bias,
+        proj_weight,
+        proj_bias,
+        mask,
+        need_weights,
+        average_attn_weights,
+        mask_type,
+    )

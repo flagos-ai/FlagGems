@@ -96,9 +96,6 @@ from ._foreach_unary_extra import _foreach_asin_, _foreach_erfc_
 from ._philox_uniform_ import _philox_uniform_
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._stack import _stack
-from ._thnn_differentiable_gru_cell_backward import (
-    _thnn_differentiable_gru_cell_backward,
-)
 from ._unsafe_masked_index import _unsafe_masked_index
 from .abs import abs, abs_
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
@@ -388,6 +385,10 @@ from .sum import sum, sum_dim, sum_dim_out, sum_out
 from .take import take, take_out
 from .take_along_dim import take_along_dim, take_along_dim_out
 from .tanh import tanh, tanh_, tanh_backward
+from .thnn_differentiable_gru_cell_backward import (
+    _thnn_differentiable_gru_cell_backward,
+    thnn_differentiable_gru_cell_backward,
+)
 from .threshold import threshold, threshold_backward
 from .tile import tile
 from .to import to_copy
@@ -867,6 +868,7 @@ __all__ = [
     "tanh",
     "tanh_",
     "tanh_backward",
+    "thnn_differentiable_gru_cell_backward",
     "threshold",
     "threshold_backward",
     "tile",
