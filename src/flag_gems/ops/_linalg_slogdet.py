@@ -324,7 +324,9 @@ def linalg_slogdet_backward(grad_logabsdet, A):
     block_n = _slogdet_backward_block(n)
     warps = _slogdet_backward_warps(block_n)
     dev_idx = A.device.index
-    needs_dev_guard = dev_idx is not None and dev_idx != torch_device_fn.current_device()
+    needs_dev_guard = (
+        dev_idx is not None and dev_idx != torch_device_fn.current_device()
+    )
     if batch_size <= _SLOGDET_BACKWARD_MAX_GRID:
         if needs_dev_guard:
             with torch_device_fn.device(A.device):
