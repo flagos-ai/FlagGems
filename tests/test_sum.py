@@ -749,8 +749,11 @@ def test_reduction_empty_reduction_identity(name, shape, dim):
 @pytest.mark.parametrize("shape", [(2, 3), (2, 0)])
 @pytest.mark.parametrize("source_complex", [False, True])
 @pytest.mark.skipif(
-    not utils.complex_is_supported,
-    reason="backend does not advertise complex tensor storage support",
+    not utils.complex_is_supported or flag_gems.vendor_name == "enflame",
+    reason=(
+        "backend does not advertise complex tensor storage support; "
+        "enflame GCU Triton frontend cannot lower complex dtypes"
+    ),
 )
 def test_review_reduction_complex_public_contract(
     name, dim, shape, source_complex, monkeypatch
@@ -843,6 +846,10 @@ def _bool_reduction_reference(op, inp, *args, **kwargs):
     if flag_gems.vendor_name == "kunlunxin" and kwargs.get("dtype") is torch.bool:
         # Native XPU rejects an explicit bool reduction dtype. Keep the device
         # result and use the corresponding CPU ATen operation as its reference.
+        expected = op(inp.cpu(), *args, **kwargs)
+        return expected if utils.TO_CPU else expected.to(inp.device)
+    if flag_gems.vendor_name == "enflame" and kwargs.get("dtype") is torch.bool:
+        # Native GCU aten bool reduction aborts the process; use the CPU ATen reference.
         expected = op(inp.cpu(), *args, **kwargs)
         return expected if utils.TO_CPU else expected.to(inp.device)
     try:

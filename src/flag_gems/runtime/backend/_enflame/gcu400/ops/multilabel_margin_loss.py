@@ -163,7 +163,7 @@ def _safe_class_index(ids, C):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows", "C", "trs", "tcs"])
 def _prepare_kernel(
     t_ptr,
     prep_ptr,
@@ -215,7 +215,7 @@ def _prepare_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["N", "C", "cstride", "n_ct", "srs", "scs", "trs", "tcs"])
 def _row_loss_kernel(
     x_ptr,
     t_ptr,
@@ -352,7 +352,7 @@ def _row_loss_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["N", "C", "n_ct"])
 def _finish_kernel(
     part_ptr,
     out_ptr,
@@ -386,7 +386,7 @@ def _finish_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["N"])
 def _reduce_rows_kernel(
     rows_ptr,
     out_ptr,
@@ -411,7 +411,7 @@ def _reduce_rows_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["N", "n_ct", "C"])
 def _fold_reduce_kernel(
     part_ptr,
     out_ptr,
@@ -461,7 +461,7 @@ def _fold_reduce_kernel(
 # backward kernels
 # ---------------------------------------------------------------------------
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["C", "trs", "tcs"])
 def _membership_kernel(
     t_ptr,
     m_ptr,
@@ -495,7 +495,7 @@ def _membership_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["C", "srs", "scs", "gos", "n_mean"])
 def _grad_kernel(
     x_ptr,
     m_ptr,

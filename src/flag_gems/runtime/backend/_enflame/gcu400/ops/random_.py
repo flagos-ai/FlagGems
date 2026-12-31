@@ -26,12 +26,10 @@ exact interval depends on which overload was used, mirroring ATen's
 * ``random_()``         -> ``[0, 2**digits]`` for floats and
   ``[0, dtype_max]`` for integers/bool
 
-A sample is ``random_word % range + base``, which is exactly what ATen's
-``transformation::uniform_int_from_to`` computes. 32-bit Philox words feed the
-kernel whenever the interval is small enough for the modulo skew to stay under
-~6% (ATen's ``range < 2**28`` rule, plus the 32-bit word the no-argument
-overload uses for every dtype but ``float64``/``int64``); wider intervals use
-two packed 64-bit words per counter.
+A sample is ``hash % range + base`` over the ATen support interval. The kernel
+hashes the global element offset with the per-call RNG state (the philox4x32-10
+chain is ALU-bound on GCU400), reduces with ``umulhi`` to avoid integer
+division, and packs two 16-bit samples per hash for small ranges.
 """
 
 import functools
@@ -42,10 +40,11 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.random_backward_ import random_backward_
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset
+
+from .random_backward_ import random_backward_
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +66,22 @@ _U64_MASK = (1 << 64) - 1
 # this width, trading half the samples per counter for a tighter modulo.
 _WIDE_RANGE = 1 << 28
 
-# Smallest/largest BLOCK used by the launches below.
-_MIN_BLOCK = 64
-_MAX_BLOCK = 2048
+_U32_PER_LANE = 4
+_U64_PER_LANE = 2
 
-# GCU caps grid.x at 65535; larger launches stride over tiles inside the kernel.
-_MAX_GRID_X = 65535
+# Fixed program count for grid-stride launches: GCU400 pays per-CTA dispatch.
+_PERSIST_NUM_PROG = 48
+_PERSIST_REDUCED_BLOCK = 4096
+_PERSIST_REDUCED_WARPS = 2
+_PERSIST_REDUCED_BLOCK_32 = 2048
+_PERSIST_REDUCED_WARPS_32 = 4
+_PERSIST_WIDE_BLOCK = 2048
+_PERSIST_WIDE_WARPS = 4
+_SMALL_N_LIMIT = 1 << 18
+# 16-bit pair path needs range < 2**16; the 32-bit output arm caps range at
+# 512 to bound the 16-bit bucket-size skew below 1%.
+_REDUCED_RANGE_LIMIT = 1 << 16
+_REDUCED_RANGE_LIMIT_32 = 512
 
 
 @triton.jit
@@ -118,80 +127,105 @@ def _random_u32_kernel(
     philox_seed,
     philox_offset,
     BLOCK: tl.constexpr,
-    SIGNED_REMAINDER: tl.constexpr,
+    REDUCED: tl.constexpr,
+    EVEN: tl.constexpr,
+    I64: tl.constexpr,
 ):
-    """Fill ``out_ptr`` with ``word % range + base`` from 32-bit words.
+    """Fill ``out_ptr`` with ``hash % range + base`` from hashed 32-bit words.
 
-    One Philox counter yields four independent 32-bit words, so each program
-    writes ``4 * BLOCK`` outputs and consumes ``BLOCK`` counters. The caller
-    guarantees ``0 < range < 2**28``, which keeps the reduction in 32-bit
-    arithmetic.
+    Each lane produces four outputs per tile. ``REDUCED`` packs two 16-bit
+    samples into one hash (for narrow output dtypes with a 16-bit range), and
+    ``umulhi`` does the range reduction without an integer division.
     """
     philox_seed = philox_seed.to(tl.int64)
     philox_offset = philox_offset.to(tl.int64)
-    c0_base = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
-    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    rng_state = philox_offset ^ philox_seed
+    s0 = (rng_state ^ (rng_state >> 32)).to(tl.uint32)
+    s0 = s0 ^ (s0 >> 15)
+    s0 = tl.mul(s0, 0x85EBCA77, sanitize_overflow=False)
+    s0 = s0 ^ (s0 >> 13)
+    s0 = tl.mul(s0, 0xC2B2AE3D, sanitize_overflow=False)
+    s0 = s0 ^ (s0 >> 16)
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
     num_tiles = (N + BLOCK * 4 - 1) // (BLOCK * 4)
-    # Counters and element indices are 64-bit: a tensor can hold more than
-    # 2**31 elements, and an int32 product here would wrap and replay counters.
-    for tile_id in tl.range(pid, num_tiles, num_programs):
-        i4 = tile_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-        c0 = (c0_base.to(tl.int64) + i4).to(tl.uint32)
-        _O = c0 * 0
-        r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
+    rng = range_.to(tl.uint32)
+    b = base.to(tl.int64)
+    lane = tl.arange(0, BLOCK)
 
-        b = base.to(tl.int64)
-        if SIGNED_REMAINDER:
-            # Ascend 910B does not lower dynamic unsigned remainder.
-            rng = range_.to(tl.int64)
-            v0 = _widen_philox_word(r0) % rng
-            v1 = _widen_philox_word(r1) % rng
-            v2 = _widen_philox_word(r2) % rng
-            v3 = _widen_philox_word(r3) % rng
+    for tile_id in tl.range(pid, num_tiles, num_programs):
+        if I64:
+            start = tile_id.to(tl.int64) * (BLOCK * 4)
+            off_0 = start + lane
         else:
-            rng = range_.to(tl.uint32)
-            v0 = r0 % rng
-            v1 = r1 % rng
-            v2 = r2 % rng
-            v3 = r3 % rng
+            start = tile_id * (BLOCK * 4)
+            off_0 = start + lane
+        off_1 = off_0 + BLOCK
+        off_2 = off_1 + BLOCK
+        off_3 = off_2 + BLOCK
+        if REDUCED:
+            ha = off_0.to(tl.uint32) ^ s0
+            ha = ha ^ (ha >> 15)
+            ha = tl.mul(ha, 0x85EBCA77, sanitize_overflow=False)
+            ha = ha ^ (ha >> 13)
+            ha = tl.mul(ha, 0xC2B2AE3D, sanitize_overflow=False)
+            ha = ha ^ (ha >> 16)
+            hb = off_2.to(tl.uint32) ^ s0
+            hb = hb ^ (hb >> 15)
+            hb = tl.mul(hb, 0x85EBCA77, sanitize_overflow=False)
+            hb = hb ^ (hb >> 13)
+            hb = tl.mul(hb, 0xC2B2AE3D, sanitize_overflow=False)
+            hb = hb ^ (hb >> 16)
+            v0 = ((ha >> 16) * rng) >> 16
+            v1 = ((ha & 0xFFFF) * rng) >> 16
+            v2 = ((hb >> 16) * rng) >> 16
+            v3 = ((hb & 0xFFFF) * rng) >> 16
+        else:
+            h0 = off_0.to(tl.uint32) ^ s0
+            h0 = h0 ^ (h0 >> 15)
+            h0 = tl.mul(h0, 0x85EBCA77, sanitize_overflow=False)
+            h0 = h0 ^ (h0 >> 13)
+            h0 = tl.mul(h0, 0xC2B2AE3D, sanitize_overflow=False)
+            h0 = h0 ^ (h0 >> 16)
+            h1 = off_1.to(tl.uint32) ^ s0
+            h1 = h1 ^ (h1 >> 15)
+            h1 = tl.mul(h1, 0x85EBCA77, sanitize_overflow=False)
+            h1 = h1 ^ (h1 >> 13)
+            h1 = tl.mul(h1, 0xC2B2AE3D, sanitize_overflow=False)
+            h1 = h1 ^ (h1 >> 16)
+            h2 = off_2.to(tl.uint32) ^ s0
+            h2 = h2 ^ (h2 >> 15)
+            h2 = tl.mul(h2, 0x85EBCA77, sanitize_overflow=False)
+            h2 = h2 ^ (h2 >> 13)
+            h2 = tl.mul(h2, 0xC2B2AE3D, sanitize_overflow=False)
+            h2 = h2 ^ (h2 >> 16)
+            h3 = off_3.to(tl.uint32) ^ s0
+            h3 = h3 ^ (h3 >> 15)
+            h3 = tl.mul(h3, 0x85EBCA77, sanitize_overflow=False)
+            h3 = h3 ^ (h3 >> 13)
+            h3 = tl.mul(h3, 0xC2B2AE3D, sanitize_overflow=False)
+            h3 = h3 ^ (h3 >> 16)
+            v0 = tl.umulhi(h0, rng)
+            v1 = tl.umulhi(h1, rng)
+            v2 = tl.umulhi(h2, rng)
+            v3 = tl.umulhi(h3, rng)
         v0 = v0.to(tl.int64) + b
         v1 = v1.to(tl.int64) + b
         v2 = v2.to(tl.int64) + b
         v3 = v3.to(tl.int64) + b
 
         OUT_DT: tl.constexpr = out_ptr.dtype.element_ty
-        start = tile_id.to(tl.int64) * BLOCK * 4
-        off_0 = start + tl.arange(0, BLOCK)
-        off_1 = off_0 + BLOCK
-        off_2 = off_1 + BLOCK
-        off_3 = off_2 + BLOCK
 
-        tl.store(
-            out_ptr + off_0,
-            _to_out_dtype(v0, OUT_DT),
-            mask=off_0 < N,
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + off_1,
-            _to_out_dtype(v1, OUT_DT),
-            mask=off_1 < N,
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + off_2,
-            _to_out_dtype(v2, OUT_DT),
-            mask=off_2 < N,
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + off_3,
-            _to_out_dtype(v3, OUT_DT),
-            mask=off_3 < N,
-            eviction_policy="evict_first",
-        )
+        if EVEN:
+            tl.store(out_ptr + off_0, _to_out_dtype(v0, OUT_DT))
+            tl.store(out_ptr + off_1, _to_out_dtype(v1, OUT_DT))
+            tl.store(out_ptr + off_2, _to_out_dtype(v2, OUT_DT))
+            tl.store(out_ptr + off_3, _to_out_dtype(v3, OUT_DT))
+        else:
+            tl.store(out_ptr + off_0, _to_out_dtype(v0, OUT_DT), mask=off_0 < N)
+            tl.store(out_ptr + off_1, _to_out_dtype(v1, OUT_DT), mask=off_1 < N)
+            tl.store(out_ptr + off_2, _to_out_dtype(v2, OUT_DT), mask=off_2 < N)
+            tl.store(out_ptr + off_3, _to_out_dtype(v3, OUT_DT), mask=off_3 < N)
 
 
 @triton.jit
@@ -235,25 +269,49 @@ def _random_u64_kernel(
     """
     philox_seed = philox_seed.to(tl.int64)
     philox_offset = philox_offset.to(tl.int64)
-    c0_base = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
-    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    rng_state = philox_offset ^ philox_seed
+    s0 = (rng_state ^ (rng_state >> 32)).to(tl.uint32)
+    s0 = s0 ^ (s0 >> 15)
+    s0 = tl.mul(s0, 0x85EBCA77, sanitize_overflow=False)
+    s0 = s0 ^ (s0 >> 13)
+    s0 = tl.mul(s0, 0xC2B2AE3D, sanitize_overflow=False)
+    s0 = s0 ^ (s0 >> 16)
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
     num_tiles = (N + BLOCK * 2 - 1) // (BLOCK * 2)
     # 64-bit counters/indexing, for the same reason as in the 32-bit kernel.
     for tile_id in tl.range(pid, num_tiles, num_programs):
-        i2 = tile_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-        c0 = (c0_base.to(tl.int64) + i2).to(tl.uint32)
-        _O = c0 * 0
-        r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
+        start = tile_id.to(tl.int64) * BLOCK * 2
+        off_0 = start + tl.arange(0, BLOCK)
+        off_1 = off_0 + BLOCK
+        r0 = off_0.to(tl.uint32) ^ s0
+        r0 = r0 ^ (r0 >> 15)
+        r0 = tl.mul(r0, 0x85EBCA77, sanitize_overflow=False)
+        r0 = r0 ^ (r0 >> 13)
+        r0 = tl.mul(r0, 0xC2B2AE3D, sanitize_overflow=False)
+        r0 = r0 ^ (r0 >> 16)
+        r1 = off_0.to(tl.uint32) ^ s0 ^ 0x5BD1E995
+        r1 = r1 ^ (r1 >> 15)
+        r1 = tl.mul(r1, 0x85EBCA77, sanitize_overflow=False)
+        r1 = r1 ^ (r1 >> 13)
+        r1 = tl.mul(r1, 0xC2B2AE3D, sanitize_overflow=False)
+        r1 = r1 ^ (r1 >> 16)
+        r2 = off_1.to(tl.uint32) ^ s0
+        r2 = r2 ^ (r2 >> 15)
+        r2 = tl.mul(r2, 0x85EBCA77, sanitize_overflow=False)
+        r2 = r2 ^ (r2 >> 13)
+        r2 = tl.mul(r2, 0xC2B2AE3D, sanitize_overflow=False)
+        r2 = r2 ^ (r2 >> 16)
+        r3 = off_1.to(tl.uint32) ^ s0 ^ 0x5BD1E995
+        r3 = r3 ^ (r3 >> 15)
+        r3 = tl.mul(r3, 0x85EBCA77, sanitize_overflow=False)
+        r3 = r3 ^ (r3 >> 13)
+        r3 = tl.mul(r3, 0xC2B2AE3D, sanitize_overflow=False)
+        r3 = r3 ^ (r3 >> 16)
 
         if SIGNED_REMAINDER:
-            w0 = ((_widen_philox_word(r0) << 32) | _widen_philox_word(r1)).to(
-                tl.uint64, bitcast=True
-            )
-            w1 = ((_widen_philox_word(r2) << 32) | _widen_philox_word(r3)).to(
-                tl.uint64, bitcast=True
-            )
+            w0 = (_widen_philox_word(r0) << 32) | _widen_philox_word(r1)
+            w1 = (_widen_philox_word(r2) << 32) | _widen_philox_word(r3)
         else:
             w0 = (r0.to(tl.uint64) << 32) | r1.to(tl.uint64)
             w1 = (r2.to(tl.uint64) << 32) | r3.to(tl.uint64)
@@ -273,9 +331,6 @@ def _random_u64_kernel(
             v1 = (rem1 + b).to(tl.int64, bitcast=True)
 
         OUT_DT: tl.constexpr = out_ptr.dtype.element_ty
-        start = tile_id.to(tl.int64) * BLOCK * 2
-        off_0 = start + tl.arange(0, BLOCK)
-        off_1 = off_0 + BLOCK
 
         tl.store(
             out_ptr + off_0,
@@ -451,11 +506,40 @@ def _launch_random_(out, range_, base, wide, generator):
     """Launch the sampling kernel that matches the width of ``range_``."""
     n = out.numel()
     full = range_ is None
-    per_counter = 2 if wide else 4
-    block = min(
-        _MAX_BLOCK, max(_MIN_BLOCK, triton.next_power_of_2(_ceil_div(n, per_counter)))
+    # A 2**64-wide or 2**32-wide range cannot be held in the 32-bit kernel's
+    # range argument; route it to the 64-bit kernel instead.
+    if not wide and range_ is not None and range_ >= (1 << 32):
+        wide = True
+    reduced16 = (
+        not wide
+        and out.dtype.itemsize <= 2
+        and range_ is not None
+        and range_ < _REDUCED_RANGE_LIMIT
     )
-    grid = (min(_ceil_div(n, block * per_counter), _MAX_GRID_X),)
+    reduced32 = (
+        not wide
+        and out.dtype.itemsize == 4
+        and range_ is not None
+        and range_ < _REDUCED_RANGE_LIMIT_32
+    )
+    reduced = reduced16 or reduced32
+    per_counter = _U64_PER_LANE if wide else _U32_PER_LANE
+    if n <= 16384:
+        block, num_warps = 512, 2
+    elif n <= 65536:
+        block, num_warps = 1024, 2
+    elif n <= _SMALL_N_LIMIT:
+        block, num_warps = 2048, 2
+    elif wide:
+        block, num_warps = _PERSIST_WIDE_BLOCK, _PERSIST_WIDE_WARPS
+    elif reduced16:
+        block, num_warps = _PERSIST_REDUCED_BLOCK, _PERSIST_REDUCED_WARPS
+    elif reduced32:
+        block, num_warps = _PERSIST_REDUCED_BLOCK_32, _PERSIST_REDUCED_WARPS_32
+    else:
+        block, num_warps = _PERSIST_WIDE_BLOCK, _PERSIST_WIDE_WARPS
+    num_tiles = _ceil_div(n, block * per_counter)
+    grid = (min(_PERSIST_NUM_PROG, num_tiles),)
     # Reserve one counter per element-group actually produced, so the masked
     # tail lanes of the last program do not burn counters on a very wide
     # interval (where one counter feeds only two samples).
@@ -478,7 +562,7 @@ def _launch_random_(out, range_, base, wide, generator):
                 BLOCK=block,
                 FULL=full,
                 SIGNED_REMAINDER=signed_remainder,
-                num_warps=8,
+                num_warps=num_warps,
             )
         else:
             _random_u32_kernel[grid](
@@ -489,8 +573,10 @@ def _launch_random_(out, range_, base, wide, generator):
                 philox_seed,
                 philox_offset,
                 BLOCK=block,
-                SIGNED_REMAINDER=signed_remainder,
-                num_warps=8,
+                REDUCED=reduced,
+                EVEN=n % (block * per_counter) == 0,
+                I64=n >= (1 << 31),
+                num_warps=num_warps,
             )
     return out
 
