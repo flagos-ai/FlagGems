@@ -326,40 +326,7 @@ from flag_gems.ops._native_batch_norm_legit_no_training import (
 )
 from flag_gems.ops._native_multi_head_attention import _native_multi_head_attention
 from flag_gems.ops._neg_view_copy import _neg_view_copy, _neg_view_copy_out
-from flag_gems.ops._nested_from_padded import (
-    _nested_from_padded,
-    nested_from_padded_backward,
-)
-from flag_gems.ops._nested_from_padded_and_nested_example import (
-    _nested_from_padded_and_nested_example,
-)
-from flag_gems.ops._nested_from_padded_tensor import _nested_from_padded_tensor
-from flag_gems.ops._nested_from_padded_tensor import (
-    _nested_from_padded_tensor_backward as nested_from_padded_tensor_backward,
-)
-from flag_gems.ops._nested_select_backward import _nested_select_backward
-from flag_gems.ops._nested_sum_backward import _nested_sum_backward
-from flag_gems.ops._nested_tensor_from_mask import (
-    _nested_tensor_from_mask,
-    nested_tensor_from_mask_backward,
-)
-from flag_gems.ops._nested_tensor_from_mask_left_aligned import (
-    _nested_tensor_from_mask_left_aligned,
-)
-from flag_gems.ops._nested_tensor_from_tensor_list import (
-    _nested_tensor_from_tensor_list,
-)
-from flag_gems.ops._nested_tensor_size import _nested_tensor_size
-from flag_gems.ops._nested_tensor_softmax_with_shape import (
-    _nested_tensor_softmax_with_shape,
-)
-from flag_gems.ops._nested_tensor_strides import _nested_tensor_strides
-from flag_gems.ops._nested_view_from_buffer import _nested_view_from_buffer
-from flag_gems.ops._nested_view_from_buffer_backward import (  # noqa: F401
-    _nested_view_from_buffer_backward,
-)
 from flag_gems.ops._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
-from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
 from flag_gems.ops._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from flag_gems.ops._new_zeros_with_same_feature_meta import (
     _new_zeros_with_same_feature_meta,
@@ -1482,8 +1449,61 @@ from flag_gems.ops.negative_ import negative_
 from flag_gems.ops.nested_compute_contiguous_strides_offsets import (
     nested_compute_contiguous_strides_offsets,
 )
+from flag_gems.ops.nested_from_padded import (
+    _nested_from_padded,
+    nested_from_padded,
+    nested_from_padded_backward,
+)
+from flag_gems.ops.nested_from_padded_and_nested_example import (
+    _nested_from_padded_and_nested_example,
+    nested_from_padded_and_nested_example,
+)
+from flag_gems.ops.nested_from_padded_tensor import _nested_from_padded_tensor
+from flag_gems.ops.nested_from_padded_tensor import (
+    _nested_from_padded_tensor_backward as nested_from_padded_tensor_backward,
+)
+from flag_gems.ops.nested_from_padded_tensor import nested_from_padded_tensor
+from flag_gems.ops.nested_select_backward import (
+    _nested_select_backward,
+    nested_select_backward,
+)
+from flag_gems.ops.nested_sum_backward import _nested_sum_backward, nested_sum_backward
+from flag_gems.ops.nested_tensor_from_mask import (
+    _nested_tensor_from_mask,
+    nested_tensor_from_mask,
+    nested_tensor_from_mask_backward,
+)
+from flag_gems.ops.nested_tensor_from_mask_left_aligned import (
+    _nested_tensor_from_mask_left_aligned,
+    nested_tensor_from_mask_left_aligned,
+)
+from flag_gems.ops.nested_tensor_from_tensor_list import (
+    _nested_tensor_from_tensor_list,
+    nested_tensor_from_tensor_list,
+)
+from flag_gems.ops.nested_tensor_size import _nested_tensor_size, nested_tensor_size
+from flag_gems.ops.nested_tensor_softmax_with_shape import (
+    _nested_tensor_softmax_with_shape,
+    nested_tensor_softmax_with_shape,
+)
 from flag_gems.ops.nested_tensor_storage_offsets import nested_tensor_storage_offsets
+from flag_gems.ops.nested_tensor_strides import (
+    _nested_tensor_strides,
+    nested_tensor_strides,
+)
 from flag_gems.ops.nested_to_padded_tensor import nested_to_padded_tensor
+from flag_gems.ops.nested_view_from_buffer import (
+    _nested_view_from_buffer,
+    nested_view_from_buffer,
+)
+from flag_gems.ops.nested_view_from_buffer_backward import (  # noqa: F401
+    _nested_view_from_buffer_backward,
+    nested_view_from_buffer_backward,
+)
+from flag_gems.ops.nested_view_from_jagged import (
+    _nested_view_from_jagged,
+    nested_view_from_jagged,
+)
 from flag_gems.ops.new_full import new_full
 from flag_gems.ops.new_ones import new_ones
 from flag_gems.ops.new_zeros import new_zeros, new_zeros_out
@@ -3473,11 +3493,25 @@ __all__ = [
     "negative",
     "negative_",
     "nested_compute_contiguous_strides_offsets",
+    "nested_from_padded",
+    "nested_from_padded_and_nested_example",
     "nested_from_padded_backward",
+    "nested_from_padded_tensor",
     "nested_from_padded_tensor_backward",
+    "nested_select_backward",
+    "nested_sum_backward",
+    "nested_tensor_from_mask",
     "nested_tensor_from_mask_backward",
+    "nested_tensor_from_mask_left_aligned",
+    "nested_tensor_from_tensor_list",
+    "nested_tensor_size",
+    "nested_tensor_softmax_with_shape",
     "nested_tensor_storage_offsets",
+    "nested_tensor_strides",
     "nested_to_padded_tensor",
+    "nested_view_from_buffer",
+    "nested_view_from_buffer_backward",
+    "nested_view_from_jagged",
     "new_full",
     "new_ones",
     "new_zeros",

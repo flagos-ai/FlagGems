@@ -216,12 +216,6 @@ from ._native_batch_norm_legit import (
 )
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
 from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
-from ._nested_select_backward import _nested_select_backward  # noqa: F401
-from ._nested_tensor_from_mask_left_aligned import (  # noqa: F401
-    _nested_tensor_from_mask_left_aligned,
-)
-from ._nested_tensor_from_tensor_list import _nested_tensor_from_tensor_list
-from ._nested_view_from_buffer_backward import _nested_view_from_buffer_backward
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._nested_view_from_buffer_copy import (
     _nested_view_from_buffer_copy as nested_view_from_buffer_copy,
@@ -976,7 +970,23 @@ from .ne import ne, ne_, ne_scalar, ne_scalar_
 from .neg import neg, neg_
 from .negative import negative
 from .negative_ import negative_
-from .nested_tensor_from_mask import _nested_tensor_from_mask
+from .nested_select_backward import (  # noqa: F401
+    _nested_select_backward,
+    nested_select_backward,
+)
+from .nested_tensor_from_mask import _nested_tensor_from_mask, nested_tensor_from_mask
+from .nested_tensor_from_mask_left_aligned import (  # noqa: F401
+    _nested_tensor_from_mask_left_aligned,
+    nested_tensor_from_mask_left_aligned,
+)
+from .nested_tensor_from_tensor_list import (
+    _nested_tensor_from_tensor_list,
+    nested_tensor_from_tensor_list,
+)
+from .nested_view_from_buffer_backward import (
+    _nested_view_from_buffer_backward,
+    nested_view_from_buffer_backward,
+)
 from .new_full import new_full
 from .new_ones import new_ones
 from .new_zeros import new_zeros
@@ -2393,6 +2403,11 @@ __all__ = [
     "neg_",
     "negative",
     "negative_",
+    "nested_select_backward",
+    "nested_tensor_from_mask",
+    "nested_tensor_from_mask_left_aligned",
+    "nested_tensor_from_tensor_list",
+    "nested_view_from_buffer_backward",
     "nested_view_from_buffer_copy",
     "new_full",
     "new_ones",
