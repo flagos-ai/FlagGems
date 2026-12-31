@@ -415,7 +415,7 @@ from .avg_pool1d import avg_pool1d
 from .avg_pool2d import avg_pool2d, avg_pool2d_backward
 from .avg_pool3d import avg_pool3d
 from .avg_pool3d_backward import avg_pool3d_backward
-from .baddbmm import baddbmm, baddbmm_, baddbmm_out
+from .baddbmm import baddbmm, baddbmm_, baddbmm_backward, baddbmm_out
 from .batch_norm import batch_norm, batch_norm_backward
 from .batch_norm_backward_elemt import batch_norm_backward_elemt  # noqa: F401
 from .batch_norm_backward_reduce import batch_norm_backward_reduce  # noqa: F401
@@ -1172,6 +1172,7 @@ from .sparse_coo_tensor_with_dims_and_tensors import (  # noqa: F401
     sparse_coo_tensor_with_dims_and_tensors_out,
 )
 from .sparse_csr_prod import sparse_csr_prod, sparse_csr_prod_out  # noqa: F401
+from .sparse_mask import sparse_mask, sparse_mask_out  # noqa: F401
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
     sparse_sampled_addmm_out,
@@ -1850,6 +1851,7 @@ __all__ = [
     "avg_pool3d_backward",
     "baddbmm",
     "baddbmm_",
+    "baddbmm_backward",
     "baddbmm_out",
     "batch_norm",
     "batch_norm_backward",
@@ -2616,6 +2618,8 @@ __all__ = [
     "sparse_coo_tensor_with_dims_and_tensors_out",
     "sparse_csr_prod",
     "sparse_csr_prod_out",
+    "sparse_mask",
+    "sparse_mask_out",
     "sparse_softmax",
     "special_bessel_j0",
     "special_bessel_j1",
