@@ -6,6 +6,7 @@
 import copy
 import logging
 import os
+from functools import lru_cache
 
 import torch
 import triton
@@ -531,6 +532,33 @@ def _bmm_dual_n(
     tl.store(C + mi[:, None] * N + n1[None, :], c1, mi[:, None] < M)
 
 
+@lru_cache(maxsize=16)
+def _is_c588(device):
+    return "C588" in torch_device_fn.get_device_name(device)
+
+
+@libentry()
+@triton.jit
+def _bmm_4x4_kernel(
+    A, B, C, N, SAM: tl.constexpr, SAK: tl.constexpr, BLOCK: tl.constexpr
+):
+    # One warp owns a strip of columns and reuses it for all four output rows.
+    batch = tl.program_id(1)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offset = batch * 4 * N + col
+    x0 = tl.load(B + offset)
+    x1 = tl.load(B + offset + N)
+    x2 = tl.load(B + offset + 2 * N)
+    x3 = tl.load(B + offset + 3 * N)
+    for i in tl.static_range(4):
+        row = A + batch * 16 + i * SAM
+        acc = tl.load(row) * x0
+        acc = tl.fma(tl.load(row + SAK), x1, acc)
+        acc = tl.fma(tl.load(row + 2 * SAK), x2, acc)
+        acc = tl.fma(tl.load(row + 3 * SAK), x3, acc)
+        tl.store(C + offset + i * N, acc)
+
+
 @libentry()
 @triton.jit
 def _bmm_small_kernel(
@@ -779,6 +807,21 @@ def _select_bmm_route(a, b, out=None):
     half = a.dtype in (torch.float16, torch.bfloat16)
     out_dtype = a.dtype if out is None else out.dtype
     contiguous_out = out is None or out.is_contiguous()
+    # Keep narrow matrices on the existing GEMM path. The strip kernel uses
+    # a two-dimensional grid, full 256-column tiles and signed 32-bit offsets.
+    if (
+        m == k == 4
+        and 128 <= batch <= 65535
+        and n >= 3072
+        and n % 256 == 0
+        and b.numel() <= 2**31 - 1
+        and a.dtype == b.dtype == out_dtype == torch.float32
+        and a_strides in ((16, 4, 1), (16, 1, 4))
+        and b.is_contiguous()
+        and contiguous_out
+        and _is_c588(a.device)
+    ):
+        return "4x4", 1, False
     if (
         a.dtype == torch.float32
         and torch.backends.cuda.matmul.allow_tf32
@@ -932,6 +975,11 @@ def _launch_bmm(a, b, out, batch, m, n, k):
         if not k:
             return out.zero_()
         route, split, column = _select_bmm_route(a, b, out)
+        if route == "4x4":
+            _bmm_4x4_kernel[(n // 256, batch)](
+                a, b, out, n, a_strides[1], a_strides[2], BLOCK=256, num_warps=1
+            )
+            return out
         if route == "long_k_tf32":
             _bmm_long_k_tf32[(batch * triton.cdiv(m, 128) * triton.cdiv(n, 128),)](
                 a,
