@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from ._op_spec_utils import SPEC_SHAPES, spec_int_input
 
 
 @pytest.mark.nan_to_num_
@@ -200,3 +201,162 @@ def test_nan_to_num__noncontiguous_complex():
     res_out = flag_gems.nan_to_num_(inp1)
     assert res_out is inp1
     utils.gems_assert_equal(storage.cpu(), ref.t().contiguous())
+
+
+# ---------------------------------------------------------------------------
+# Spec-grid expansion: value ranges x 0-5 dim shapes x dtype sweeps, NaN/inf
+# payloads and parameter grids (operator-test spec types 1-3 + 5).
+# ---------------------------------------------------------------------------
+
+SPEC_FLOAT_DTYPES = [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+SPEC_INT_DTYPES = [torch.int8, torch.uint8, torch.int32, torch.int64]
+
+_PARAM_GRID = [
+    {},
+    {"nan": 0.0},
+    {"nan": 2.3},
+    {"posinf": 999.0},
+    {"neginf": -999.0},
+    {"nan": 0.0, "posinf": 999.0, "neginf": -999.0},
+    {"nan": -1.5, "posinf": 0.0, "neginf": 0.0},
+]
+
+
+def _special_base(shape, dtype):
+    # NaN / ±inf / ±0.0 / finite extremes tiled across the buffer.
+    base = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    flat = base.view(-1)
+    numel = flat.numel()
+    if numel == 0:
+        return base.to(dtype)
+    specials = [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0.0,
+        -0.0,
+        torch.finfo(torch.float32).max,
+        torch.finfo(torch.float32).min,
+        1.0,
+    ]
+    for i, v in enumerate(specials):
+        if i < numel:
+            flat[i] = v
+    return base.to(dtype)
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+@pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES)
+@pytest.mark.parametrize("kwargs", _PARAM_GRID, ids=lambda k: str(sorted(k)))
+def test_nan_to_num__spec_param_grid(shape, dtype, kwargs):
+    # Type-5 parameter grid (nan/posinf/neginf combinations incl. defaults)
+    # across 0-5 dim shapes; NaN is injected near the front of the buffer.
+    base = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    flat = base.view(-1)
+    if flat.numel() > 0:
+        flat[0] = float("nan")
+    if flat.numel() > 1:
+        flat[1] = float("inf")
+    if flat.numel() > 2:
+        flat[2] = float("-inf")
+
+    ref_input = utils.to_reference(base.clone())
+    ref_out = ref_input.nan_to_num_(**kwargs)
+    inp1 = base.clone()
+    res_out = flag_gems.nan_to_num_(inp1, **kwargs)
+
+    assert res_out is inp1
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(inp1, ref_input)
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+@pytest.mark.parametrize("dtype", SPEC_INT_DTYPES)
+@pytest.mark.parametrize("kwargs", [{}, {"nan": 5, "posinf": 7, "neginf": -7}])
+def test_nan_to_num__spec_int_grid(shape, dtype, kwargs):
+    # Integer tensors have no NaN/inf: the op is the identity and fills are
+    # ignored, regardless of the parameters.
+    info = torch.iinfo(dtype)
+    inp1 = spec_int_input(dtype, shape, int(info.min), int(info.max))
+    ref_input = utils.to_reference(inp1.clone())
+
+    ref_out = ref_input.nan_to_num_(**kwargs)
+    res_out = flag_gems.nan_to_num_(inp1, **kwargs)
+
+    assert res_out is inp1
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(inp1, ref_input)
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_nan_to_num__spec_fp8(shape, dtype):
+    # fp8 has no native CUDA kernel; the wrapper must still handle the dtype
+    # with fp32-upcast reference semantics (fills at the fp8 dtype extremes).
+    base = _special_base(shape, dtype)
+    inp1 = base.clone()
+    res_out = flag_gems.nan_to_num_(inp1)
+    # fp32-upcast reference computed through the reference pipeline so the
+    # result lands on the reference device in TO_CPU mode.
+    ref_base = utils.to_reference(base.float())
+    ref = ref_base.nan_to_num(
+        nan=0.0, posinf=torch.finfo(dtype).max, neginf=torch.finfo(dtype).min
+    ).to(dtype)
+    assert res_out is inp1
+    utils.gems_assert_equal(res_out.float(), ref.float())
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.parametrize("shape", SPEC_SHAPES)
+@pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES)
+def test_nan_to_num__special_payload(shape, dtype):
+    # Every special value (NaN/±inf/±0.0/finite extremes/subnormal) must
+    # survive unchanged where finite and be filled where not.
+    base = _special_base(shape, dtype)
+    ref_input = utils.to_reference(base.clone())
+    ref_out = ref_input.nan_to_num_()
+    inp1 = base.clone()
+    res_out = flag_gems.nan_to_num_(inp1)
+    assert res_out is inp1
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES)
+def test_nan_to_num__out_of_range_fill(dtype):
+    # Fill values beyond the dtype range: finite values pass through the
+    # kernel's clamp exactly like ATen (may saturate to inf), so the compare
+    # is against the ATen result, not hand-derived expectations.
+    base = torch.tensor(
+        [1.0, float("nan"), float("inf"), float("-inf"), 0.0],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    ref_out = utils.to_reference(base.clone()).nan_to_num_(posinf=1e10, neginf=-1e10)
+    res_out = flag_gems.nan_to_num_(base.clone(), posinf=1e10, neginf=-1e10)
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES + SPEC_INT_DTYPES)
+@pytest.mark.parametrize("shape", [s for s in SPEC_SHAPES if len(s) >= 2])
+def test_nan_to_num__noncontiguous_grid(shape, dtype):
+    # Transposed views: in-place strided stores must update the same storage.
+    rows, cols = shape[0], shape[-1]
+    if dtype.is_floating_point:
+        base = torch.randn(rows, cols, dtype=torch.float32, device=flag_gems.device).to(
+            dtype
+        )
+        base.view(-1)[0] = float("nan")
+        base.view(-1)[min(5, base.numel() - 1)] = float("inf")
+    else:
+        base = spec_int_input(dtype, (rows, cols), -100, 100)
+    inp = base.t()
+    ref_out = utils.to_reference(base.t().clone()).nan_to_num_()
+    res_out = flag_gems.nan_to_num_(inp)
+    assert res_out is inp
+    assert not res_out.is_contiguous()
+    utils.gems_assert_equal(res_out, ref_out)

@@ -16,7 +16,7 @@ import logging
 
 import torch
 
-from flag_gems.ops.nan_to_num import nan_to_num_func
+from flag_gems.ops.nan_to_num import _nan_to_num_payloads, nan_to_num_func
 
 logger = logging.getLogger(__name__)
 
@@ -27,14 +27,6 @@ def _nan_to_num_args(A, nan, posinf, neginf):
             posinf = torch.finfo(A.dtype).max
         if neginf is None:
             neginf = torch.finfo(A.dtype).min
-    else:
-        # Integer tensors have no NaN/inf representation, so the where never
-        # selects these; they only need to be valid scalars for the kernel.
-        info = torch.iinfo(A.dtype)
-        if posinf is None:
-            posinf = float(info.max)
-        if neginf is None:
-            neginf = float(info.min)
     if nan is None:
         nan = 0.0
     return nan, posinf, neginf
@@ -42,5 +34,12 @@ def _nan_to_num_args(A, nan, posinf, neginf):
 
 def nan_to_num_(A, nan=None, posinf=None, neginf=None):
     logger.debug("GEMS NAN_TO_NUM_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        # Integer/bool tensors have no NaN or inf, so the op is the identity.
+        # Routing them through the kernel would promote the int64 payload to
+        # the float fill scalars and silently truncate values above 2**24
+        # (2**40+123 came back as 2**40).
+        return A
     nan, posinf, neginf = _nan_to_num_args(A, nan, posinf, neginf)
-    return nan_to_num_func(A, nan, posinf, neginf, out0=A)
+    nan, posinf, neginf, is_bits = _nan_to_num_payloads(A, nan, posinf, neginf)
+    return nan_to_num_func(A, nan, posinf, neginf, is_bits, out0=A)
