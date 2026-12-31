@@ -12,40 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark placeholder for ``le_backward_``.
-
-``le`` (and therefore its in-place backward form) produces a boolean
-comparison that carries no gradient; ``tests/test_le.py`` pins that
-non-differentiability. There is no device kernel to time, so this file only
-records the operator's absence from the performance surface rather than
-timing a fabricated implementation.
-"""
-
 import pytest
-import torch
-
-from . import base, consts, utils
 
 
-def _le_backward__input_fn(shape, cur_dtype, device):
-    # the "backward" of a comparison has no meaningful numeric contract; feed
-    # the forward operands so the placeholder still exercises the harness
-    inp = utils.generate_tensor_input(shape, cur_dtype, device)
-    other = utils.generate_tensor_input(shape, cur_dtype, device)
-    yield inp, other
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-@pytest.mark.skip(
-    reason="le_backward_ has no gradient to compute: le returns a boolean "
-    "comparison and is non-differentiable (see tests/test_le.py)"
-)
 @pytest.mark.le_backward_
+@pytest.mark.skip(
+    reason="le_backward_ checks non-differentiability and has no backward kernel. "
+    "Use the le_ benchmark for in-place forward throughput."
+)
 def test_le_backward_():
-    bench = base.GenericBenchmark(
-        op_name="le_backward_",
-        input_fn=_le_backward__input_fn,
-        torch_op=torch.le,
-        dtypes=consts.FLOAT_DTYPES,
-    )
-    bench.run()
+    """Keep the accuracy-only contract visible in the weekly report."""
