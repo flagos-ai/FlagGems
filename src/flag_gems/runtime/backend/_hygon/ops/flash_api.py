@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 
 import torch
 import triton
@@ -21,12 +22,14 @@ import triton
 import flag_gems
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.exp2_fp32 import exp2_corrections
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 
 from .flash_kernel import (
     block_m_splitkv_heuristic,
     block_n_splitkv_heuristic,
     flash_fwd_kernel,
+    flash_fwd_kernel_wide_k,
     flash_fwd_splitkv_combine_kernel,
     flash_fwd_splitkv_kernel,
     flash_varlen_fwd_kernel,
@@ -37,7 +40,8 @@ _debug = False
 
 
 def CHECK_DEVICE(x):
-    assert x.device.type == flag_gems.device
+    # Torch-FL can present the same Hygon device as CUDA inside a boxed call.
+    assert x.device.type in (flag_gems.device, "cuda")
 
 
 class fwd_params:
@@ -415,7 +419,7 @@ def mha_varlan_fwd(
         is_alibi = False
 
     # Prepare params to kernel
-    with torch_device_fn.device(q_device):
+    with torch_device_fn.device(q_device.index):
         if out is not None:
             out_ = out
             if seqlenq_ngroups_swapped:
@@ -538,7 +542,7 @@ def mha_varlan_fwd(
         # We assess which phase the requests are likely to be in and set the config accordingly.
         total_rows = total_q * num_heads
         num_sms = torch_device_fn.get_device_properties(
-            flag_gems.device
+            q_device.index
         ).multi_processor_count
         avg_rows_per_sm = total_rows / num_sms
         avg_rows_per_batch = total_q / batch_size
@@ -683,7 +687,7 @@ def mha_fwd(
 
         return best_splits
 
-    with torch_device_fn.device(q_device):
+    with torch_device_fn.device(q_device.index):
         # Set softmax params
         lse = torch.empty(
             (batch_size, num_heads, seqlen_q), dtype=torch.float, device=q_device
@@ -756,8 +760,44 @@ def mha_fwd(
 
         # Do kernel dispatching
         def dispatch(B, H, Q, K, D, params):
+            if (
+                q_dtype == torch.bfloat16
+                and D == 96
+                and Q >= 1024
+                and Q % 64 == 0
+                and K >= 1024
+                and K % 128 == 0
+                and not (is_causal or is_local or is_dropout or is_alibi or is_softcap)
+                and softmax_scale > 0
+                and k.stride() == v.stride()
+            ):
+                # BF16 softmax rounding depends on the key-block boundaries.
+                # Match an explicitly pinned peer launch during cross-backend
+                # comparison. The existing 128-key mode remains the default.
+                block_n = int(
+                    os.environ.get("FLAGGEMS_HYGON_BF16_FLASH_BLOCK_N", "128")
+                )
+                if block_n not in (32, 128):
+                    raise ValueError(
+                        "FLAGGEMS_HYGON_BF16_FLASH_BLOCK_N must be 32 or 128"
+                    )
+                return flash_fwd_kernel_wide_k[(Q // 64, H * B)](
+                    *params.args(),
+                    BLOCK_M=64,
+                    BLOCK_N=block_n,
+                    num_warps=4,
+                    num_stages=1,
+                    MATCH_BF16_ROUNDING=True,
+                    exp2_table=(
+                        exp2_corrections(q_device)
+                        if block_n == 32
+                        and os.environ.get("FLAGGEMS_HYGON_FULL_FLASH_SM90") == "1"
+                        else None
+                    ),
+                    enable_fp_fusion=False,
+                )
             num_sms = torch_device_fn.get_device_properties(
-                "cuda"
+                q_device.index
             ).multi_processor_count
 
             # Try bh parallel
