@@ -234,6 +234,17 @@ def reference_output(op, case, refs):
     return result
 
 
+def _randn(shape, dtype, device):
+    # Ascend's aclnnInplaceNormal has no complex64 kernel; build complex
+    # samples from real random components instead.
+    if flag_gems.vendor_name == "ascend" and dtype.is_complex:
+        real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+        return torch.view_as_complex(
+            torch.randn((*shape, 2), dtype=real_dtype, device=device)
+        )
+    return torch.randn(shape, dtype=dtype, device=device)
+
+
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -247,13 +258,9 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
     expected = reference_output(op, case, refs)
     expected_forward = expected
     if differentiable:
-        grad = torch.randn(
-            (*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device
-        )[..., 1]
+        grad = _randn(expected.shape, expected.dtype, flag_gems.device)
         if variant == 1:
-            grad = torch.randn(
-                (), dtype=expected.dtype, device=flag_gems.device
-            ).expand(expected.shape)
+            grad = _randn((), expected.dtype, flag_gems.device).expand(expected.shape)
         if case.grad_nan and grad.numel():
             grad = torch.full_like(grad, float("nan"))
         expected_grad = torch.autograd.grad(

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -478,6 +480,40 @@ def test_accuracy_moe_align_block_size_small_grouped_invalid_ids(topk_ids_shape)
     torch.testing.assert_close(actual[0][:num_tokens], expected[0][:num_tokens])
     torch.testing.assert_close(actual[1][:num_blocks], expected[1][:num_blocks])
     torch.testing.assert_close(actual[2], expected[2])
+
+
+@pytest.mark.moe_align_block_size
+def test_tle_fused_paths_respect_backend_whitelist():
+    mod = importlib.import_module("flag_gems.deprecated.moe_align_block_size")
+    if not mod.HAS_TLE:
+        assert not mod.HAS_TLE_ATOMIC_FUSED
+        assert not mod.HAS_TLE_CLUSTER_FUSED
+        return
+    try:
+        from triton.experimental.tle import is_tle_supported
+    except ImportError:
+        assert mod.HAS_TLE_ATOMIC_FUSED
+        assert mod.HAS_TLE_CLUSTER_FUSED
+        return
+    assert mod.HAS_TLE_ATOMIC_FUSED == is_tle_supported(
+        mod._TLE_ATOMIC_FUSED_PRIMITIVES
+    )
+    assert mod.HAS_TLE_CLUSTER_FUSED == is_tle_supported(
+        mod._TLE_CLUSTER_FUSED_PRIMITIVES
+    )
+
+
+@pytest.mark.moe_align_block_size
+def test_tle_unsupported_backend_has_no_failed_config_noise(capsys):
+    mod = importlib.import_module("flag_gems.deprecated.moe_align_block_size")
+    if not mod.HAS_TLE or mod.HAS_TLE_ATOMIC_FUSED or mod.HAS_TLE_CLUSTER_FUSED:
+        pytest.skip("backend supports the fused TLE primitives or lacks TLE")
+    device = flag_gems.device
+    topk_ids = torch.randint(0, 64, (128, 8), dtype=torch.int32, device=device)
+    flag_gems.moe_align_block_size(topk_ids, 16, 64)
+    captured = capsys.readouterr()
+    assert "[libentry] config" not in captured.out
+    assert "failed to compile" not in captured.out
 
 
 @pytest.mark.moe_align_block_size_triton

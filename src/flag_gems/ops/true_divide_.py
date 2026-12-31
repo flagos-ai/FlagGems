@@ -24,8 +24,9 @@ from flag_gems.runtime import device, torch_device_fn
 
 logger = logging.getLogger(__name__)
 
-# Large masked division tiles exceed the per-thread private-memory limit on C550.
-_BLOCK = 4096 if device.vendor_name == "metax" else 16384
+# Large masked division tiles exceed the per-thread private-memory limit on C550
+# and hang ppu-llc compilation at BLOCK=16384 on T-Head PPU.
+_BLOCK = 4096 if device.vendor_name in ("metax", "thead") else 16384
 _NUM_WARPS = 1
 _MAXD = 8
 _MAX_GRID = 48

@@ -95,5 +95,5 @@ def test_nested_tensor_from_mask_backward(dtype):
         dtypes=[dtype],
         is_backward=True,
     )
-    bench.set_gems(flag_gems._nested_tensor_from_mask)
+    bench.set_gems(flag_gems.nested_tensor_from_mask)
     bench.run()

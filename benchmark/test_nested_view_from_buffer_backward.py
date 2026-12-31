@@ -100,5 +100,5 @@ def test_nested_view_from_buffer_backward(dtype):
         torch_op=_eager_reference,
         dtypes=[dtype],
     )
-    bench.set_gems(flag_gems._nested_view_from_buffer_backward)
+    bench.set_gems(flag_gems.nested_view_from_buffer_backward)
     bench.run()

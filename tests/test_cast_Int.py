@@ -35,6 +35,19 @@ DTYPES = [
 
 TARGET = torch.int32
 
+# The reference leg of these cases calls the device-side aten _cast_Int, which
+# goes through the backend cast kernel. On kunlunxin that kernel reports
+# complex64 -> int32 as unsupported (NOT IMPLEMENTED, copy_kernel.cpp), so no
+# device reference exists and the complex cases cannot be exercised there.
+_SKIP_COMPLEX_ON_DEVICE = pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "kunlunxin: native aten::_cast_Int on complex64 is NOT IMPLEMENTED "
+        "(xdnn cast kcomplex64->kint32 unsupported), so the reference leg has "
+        "no result"
+    ),
+)
+
 
 def make_input(shape, dtype):
     if dtype.is_floating_point:
@@ -88,7 +101,10 @@ def test_cast_Int_strided(dtype, layout):
 
 
 @pytest.mark.cast_Int
-@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, pytest.param(torch.complex64, marks=_SKIP_COMPLEX_ON_DEVICE)],
+)
 @pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice"])
 def test_cast_Int_dense_extra(dtype, layout):
     if flag_gems.vendor_name == "enflame" and dtype == torch.complex64:
