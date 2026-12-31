@@ -231,6 +231,12 @@ def _cat_run_kernel(
         or not out.is_contiguous()
         or any(not t.is_contiguous() or t.dtype != out.dtype for t in A)
     ):
+        if out.device.type == "npu":
+            from flag_gems.runtime.backend._ascend.ops.copy import copy_ as npu_copy_
+
+            copy_fn = npu_copy_
+        else:
+            copy_fn = copy_
         offset = 0
         for tensor in A:
             dest = out.narrow(dim, offset, tensor.shape[dim])
@@ -238,7 +244,7 @@ def _cat_run_kernel(
                 # Keep promotion out of the Ascend pointwise copy kernel.
                 dest.copy_(tensor.to(dtype=out.dtype))
             else:
-                copy_(dest, tensor)
+                copy_fn(dest, tensor)
             offset += tensor.shape[dim]
         return
     BLOCK = 1024
