@@ -874,7 +874,17 @@ def _load_registrar(device=None):
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
     )
+    # The include and exclude filters share the module's overload mapping.
+    parents = next(
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(t, ast.Name) and t.id == "OVERLOAD_PARENTS" for t in node.targets
+        )
+    )
     scope = {
+        "OVERLOAD_PARENTS": ast.literal_eval(parents),
         "DeviceDetector": lambda: device,
         "common": common,
         "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
@@ -973,6 +983,40 @@ class TestRegistrarLiveOverrideResolution:
                 {"allow_override": True},
             )
         ]
+
+    @pytest.mark.parametrize(
+        "installed", [None, False, True], ids=["no_hook", "declined", "installed"]
+    )
+    def test_ascend_typed_registration_preserves_other_keys(self, installed):
+        registrar_cls = _load_registrar()
+        registrar = registrar_cls.__new__(registrar_cls)
+        calls = []
+        registrar.device = types.SimpleNamespace(vendor=common.vendors.ASCEND)
+        registrar.lib = types.SimpleNamespace(
+            impl=lambda key, fn, dispatch, **kwargs: calls.append((key, fn, dispatch))
+        )
+        registrar.reg_key = "PrivateUse1"
+        registrar.all_ops = []
+        registrar.all_keys = []
+
+        def candidate(x):
+            return x
+
+        def install(lib, key, dispatch):
+            assert lib is registrar.lib
+            calls.append((key, "typed", dispatch))
+            return installed
+
+        if installed is not None:
+            candidate._register_ascend_impl = install
+        registrar.register_impl("matrix_power.out", candidate, ("AutogradPrivateUse1",))
+        expected = []
+        if installed is not None:
+            expected.append(("matrix_power.out", "typed", "PrivateUse1"))
+        if not installed:
+            expected.append(("matrix_power.out", candidate, "PrivateUse1"))
+        expected.append(("matrix_power.out", candidate, "AutogradPrivateUse1"))
+        assert calls == expected
 
     def test_kunlunxin_python_shim_override_only_for_cudnn_batch_norm(self):
         registrar_cls = _load_registrar()

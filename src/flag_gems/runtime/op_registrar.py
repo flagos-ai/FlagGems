@@ -300,11 +300,17 @@ class GeneralOpRegistrar:
             common.vendors.ASCEND,
             common.vendors.CAMBRICON,
         ):
-            try:
-                self.lib.impl(key, device_fn, device_key, allow_override=True)
-            except TypeError:
-                # Older torch versions don't support allow_override
-                self.lib.impl(key, device_fn, device_key)
+            # A native installer must use this Library so that scoped
+            # registrations are removed together on context exit.
+            install = None
+            if self.device.vendor == common.vendors.ASCEND:
+                install = getattr(device_fn, "_register_ascend_impl", None)
+            if install is None or not install(self.lib, key, device_key):
+                try:
+                    self.lib.impl(key, device_fn, device_key, allow_override=True)
+                except TypeError:
+                    # Older torch versions don't support allow_override
+                    self.lib.impl(key, device_fn, device_key)
         else:
             try:
                 self.lib.impl(key, device_fn, device_key)
