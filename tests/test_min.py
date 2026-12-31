@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+
 import pytest
 import torch
 
@@ -139,6 +141,63 @@ def test_min_dim(shape, dim, keepdim, dtype):
     utils.gems_assert_equal(res_out_value, ref_out_value)
 
 
+@pytest.mark.min_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="exercises the Ascend min_dim grid-stride path",
+)
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        # Issue #10257: 70000 rows must not be dropped when the M grid is
+        # larger than the historical 65535 launch limit.
+        ((70000, 16), 1),
+        # K=256 caps axis 0 at 65535 // 256 = 255, forcing the grid-stride
+        # loop to cover the remaining row blocks.
+        ((70000, 1, 256), 1),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_min_dim_large_m_grid_stride(shape, dim, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    # Put the row minimum in the last reduced column so a skipped block or
+    # partial fan-in cannot hide behind an earlier minimum.
+    inp[..., -1] = -7.0
+    ref_value, ref_index = torch.min(inp.cpu(), dim=dim)
+    res_value, res_index = flag_gems.min_dim(inp, dim=dim)
+
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(res_value, ref_value)
+
+
+@pytest.mark.min_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="exercises the Ascend min_dim K > 65535 fallback",
+)
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_min_dim_large_k_fallback(keepdim, monkeypatch):
+    module = sys.modules["flag_gems.ops.min"]
+    real_min_dim = module.min_dim
+    calls = []
+
+    def spy_min_dim(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_min_dim(*args, **kwargs)
+
+    monkeypatch.setattr(module, "min_dim", spy_min_dim)
+
+    shape = (2, 3, 66000)
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    inp[:, :, 65999] = -9.0
+    ref_value, ref_index = torch.min(inp.cpu(), dim=1, keepdim=keepdim)
+    res_value, res_index = flag_gems.min_dim(inp, dim=1, keepdim=keepdim)
+
+    assert len(calls) == 1, "K > 65535 must delegate to the generic min_dim"
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(res_value, ref_value)
+
+
 # ---------------------------------------------------------------------------
 # Backward
 #
@@ -185,8 +244,6 @@ def _nan_input(shape, dtype, stride=7):
 
 
 def _grad_global(inp, dtype):
-    if flag_gems.vendor_name == "ascend":
-        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     grad = torch.randn((), dtype=dtype, device=flag_gems.device)
     res_inp = inp.detach().clone().requires_grad_()
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
@@ -202,8 +259,6 @@ def _grad_global(inp, dtype):
 
 
 def _grad_dim(inp, dim, keepdim, dtype, equal_nan=False):
-    if flag_gems.vendor_name == "ascend":
-        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     if (
         flag_gems.vendor_name == "enflame"
         and not cfg.TO_CPU
@@ -255,8 +310,6 @@ def test_min_backward_ties(shape, dtype):
 @pytest.mark.parametrize("shape", [(2, 32), (4096, 256)])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_min_backward_nan_forward_gap(shape, dtype):
-    if flag_gems.vendor_name == "ascend":
-        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     # Known pre-existing limitation, not introduced by the backward: the
     # FlagGems forward reductions use `tl.min`, whose combine rule drops NaN, so
     # `flag_gems.min` returns the minimum of the non-NaN entries while
@@ -271,6 +324,18 @@ def test_min_backward_nan_forward_gap(shape, dtype):
     res_inp = inp.detach().clone().requires_grad_(True)
     grad = torch.randn((), dtype=dtype, device=flag_gems.device)
     res_out = flag_gems.min(res_inp)
+    if flag_gems.vendor_name == "ascend":
+        # The Ascend min reduction propagates NaN like ATen, so verify the
+        # adjoint split against the native NaN rule instead of the dropped-NaN
+        # generic forward behavior.
+        assert bool(torch.isnan(res_out))
+        ref_inp = utils.to_reference(inp.detach()).requires_grad_(True)
+        ref_out = torch.min(ref_inp)
+        (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))
+        (res_dx,) = torch.autograd.grad(res_out, res_inp, grad)
+        assert int(torch.count_nonzero(res_dx)) == int(torch.isnan(inp).sum())
+        utils.gems_assert_close(res_dx, ref_dx, dtype, equal_nan=True)
+        return
     assert not bool(
         torch.isnan(res_out)
     ), "forward NaN handling changed; update this test"
@@ -320,8 +385,6 @@ def test_min_backward_dim_non_contiguous(dtype):
 
 @pytest.mark.min_backward
 def test_min_backward_grid_stride_and_large_grid_limit(monkeypatch):
-    if flag_gems.vendor_name == "ascend":
-        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     import importlib
 
     module = importlib.import_module(flag_gems.min.__module__)
