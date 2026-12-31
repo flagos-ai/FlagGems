@@ -1,85 +1,68 @@
-name: December 31 DailyBuild regression verification
+name: Isolate strided quantile stages on Ascend
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  resolve:
-    runs-on: ubuntu-latest
-    outputs:
-      runs_on: ${{ steps.resolve.outputs.runs_on }}
-      container_image: ${{ steps.resolve.outputs.container_image }}
-      container_options: ${{ steps.resolve.outputs.container_options }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          sparse-checkout: |
-            .github/backends.json
-            .github/actions/resolve-nvidia-a100
-          sparse-checkout-cone-mode: false
-      - id: resolve
-        uses: ./.github/actions/resolve-nvidia-a100
-
-  a100:
-    needs: resolve
-    runs-on: ${{ needs.resolve.outputs.runs_on }}
-    container:
-      image: ${{ needs.resolve.outputs.container_image }}
-      options: ${{ needs.resolve.outputs.container_options }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: d961f49f7e409dd5eb25a5700e4c885a305c7b96
-        continue-on-error: true
-        timeout-minutes: 20
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-        with:
-          ref: d961f49f7e409dd5eb25a5700e4c885a305c7b96
-
-      - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
-      - name: Install FlagGems and test dependencies
-        shell: bash
-        # Keep the image's torch/triton; the base and [test] extras do not pin them.
-        run: pip install -e ".[test]"
-
-      - name: Verify original dispatch cases
-        shell: bash
-        run: |
-          git rev-parse HEAD
-          python -m pytest -v tests/test_bernoulli_backward_.py::test_bernoulli_tensor_real_dispatch tests/test_asinh_backward.py::test_asinh_backward_registered_dispatch 'tests/test_asinh_backward.py::test_backward_real_dispatch[asinh]' 'tests/test_quantile_contract.py::test_quantile_native_out_under_registration[False]'
   ascend:
     runs-on: cann9
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: control
-            ref: d961f49f7e409dd5eb25a5700e4c885a305c7b96
-          - variant: runtime-strides
-            ref: a358ddddbff9616c854fb86aa76b2b28b245eaaf
     defaults:
       run:
         shell: bash --login -e -o pipefail {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ matrix.ref }}
+          ref: d961f49f7e409dd5eb25a5700e4c885a305c7b96
       - uses: flagos-ai/FlagOps/actions/setup-project@main
         with:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Replay strided inputs in separate processes
+      - name: Inspect original input at each stage
         run: |
           source .venv/bin/activate
-          git rev-parse HEAD
           export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
           export TRITON_CACHE_DIR="$(mktemp -d)"
-          failures=0
-          for node in 'tests/test_quantile_contract.py::test_quantile_strides_and_shape[False-False--1]' 'tests/test_asinh_backward.py::test_asinh_backward_layouts[slice-dtype0]' 'tests/test_quantile_contract.py::test_quantile_infinities[False-linear]'; do
-            python -m pytest -v "$node" || failures=1
-          done
-          exit "$failures"
+          git rev-parse HEAD
+          python -u - <<'PY'
+          from importlib import import_module
+          import logging
+          import torch
+          import flag_gems
+          from flag_gems.ops.contiguous import contiguous
+
+          qt = import_module("flag_gems.ops.quantile")
+          device = flag_gems.device
+          cpu = torch.arange(105, dtype=torch.float32).reshape(7, 5, 3)
+          view = cpu.to(device).transpose(0, 2)[:, ::2, :]
+          expected_rows = cpu.transpose(0, 2)[:, ::2, :].contiguous()
+          q_source = torch.tensor([0.25, 0.875, 0.75])
+          q = q_source.to(device)[::2]
+          expected = torch.quantile(expected_rows, q_source[::2], dim=-1)
+
+          def inspect_stage(label, actual, expected):
+              try:
+                  out = actual().detach().cpu()
+                  delta = (out - expected).abs()
+                  print(label, "matches", torch.allclose(out, expected, atol=1e-5), "maxdiff", delta.max().item(), "first row", out.flatten()[:8].tolist(), flush=True)
+              except Exception:
+                  logging.exception(label)
+
+          print("input layout", view.size(), view.stride(), "q stride", q.stride(), flush=True)
+          inspect_stage("gems-contiguous", lambda: contiguous(view), expected_rows)
+          inspect_stage("device-native-contiguous", lambda: view.contiguous(), expected_rows)
+          for label, x in [("strided", view), ("host-packed", expected_rows.to(device))]:
+              for q_label, qs in [("strided-q", q), ("packed-q", q.contiguous())]:
+                  inspect_stage(label + "/" + q_label, lambda: qt.quantile(x, qs, dim=-1), expected)
+
+          rows = expected_rows.to(device).reshape(9, 7)
+          def bitonic(output_stride):
+              storage = torch.full((9 * output_stride + 64,), -999., dtype=torch.float32, device=device)
+              out = storage[:18].view(9, 2)
+              qt.quantile_bitonic_kernel[(9,)](rows, q, out, 7, 2, 2, WIDE=qt._DOUBLE_RANKS, BLOCK_Q=2, BLOCK_M=8, interpolation="linear", enable_fp_fusion=False)
+              print("canary overwritten", (storage[18:].cpu() != -999.).sum().item(), flush=True)
+              return out.t().reshape(2,3,3)
+          inspect_stage("bitonic-only-prepacked", lambda: bitonic(2), expected)
+          qt.MAX_BITONIC_M = 0
+          inspect_stage("generic-sort/tiled-gather", lambda: qt.quantile(view, q, dim=-1), expected)
+          PY
