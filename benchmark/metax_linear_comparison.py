@@ -1,9 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Complete-call MetaX Linear comparisons.
+"""Supplementary Graph and eager comparisons with PyTorch and stock FlagGems.
+
+The CI kernel benchmark is test_metax_linear_specializations_perf.py.
 
 Pass unmodified MetaX and generic Linear source files from
-199f594eb9c3e8a0d301becd1c68ed9bc4a1612f via --native-source and
+e5b809b02bd2e7a80dd21b86c348f485132fbcd1 via --native-source and
 --generic-source. Their exact hashes are checked before benchmarking.
 """
 
@@ -88,7 +90,7 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = False
-    expected_sha = "0af7af2855357dbcab4b82629f829728a746e1c5a3bdffae39169b9a67ec960d"
+    expected_sha = "0834d62e1b28891e0c96280903414798f08ed6a45c1b02b7780c9a41962a727f"
     if hashlib.sha256(args.native_source.read_bytes()).hexdigest() != expected_sha:
         raise ValueError("Expected the pinned, unmodified MetaX Linear source")
     spec = importlib.util.spec_from_file_location(
@@ -99,7 +101,7 @@ def main():
     spec.loader.exec_module(reference)
     if (
         hashlib.sha256(args.generic_source.read_bytes()).hexdigest()
-        != "564f52ffba1f50da4c47fe07c01b90d63164a326779078f8234571b4e7fbb0b7"
+        != "fdd3dba2d2bf340dadbfa4d70d72e282b37e573ec537d6b4bc9cc698de1758a3"
     ):
         raise ValueError("Expected the pinned generic Linear source")
     generic_spec = importlib.util.spec_from_file_location(
@@ -111,7 +113,7 @@ def main():
     rows = []
     for m, n, k, qualified in [
         (1, 384, 6144, True),
-        (1, 768, 6144, False),
+        (1, 768, 6144, True),
         (8192, 1024, 6144, True),
         (2, 384, 6144, False),
         (1, 1024, 6144, False),
@@ -123,6 +125,7 @@ def main():
         candidate = lambda: flag_gems.linear(x, w)
         expected = torch.nn.functional.linear(x.cpu().float(), w.cpu().float())
         for name, fn in [
+            ("pytorch", lambda: torch.nn.functional.linear(x, w)),
             ("metax_native", lambda: reference.linear(x, w)),
             ("shared_generic", lambda: generic.linear(x, w)),
         ]:

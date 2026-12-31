@@ -35,10 +35,14 @@ Design:
   * the tail mask is compiled out when numel is a multiple of BLOCK.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.runtime import driver as _tr_driver
+
+logger = logging.getLogger(__name__)
 
 _MAXK = 4
 _NDMAX = 5
@@ -436,6 +440,7 @@ def _launch_nd(s, o, nelem, alpha_v, is_f64, is_int):
 # entry point
 # --------------------------------------------------------------------------- #
 def foreach_sub_list_(self, other, alpha=1):
+    logger.debug("GEMS_METAX FOREACH_SUB_LIST_")
     if isinstance(self, (list, tuple)):
         sel = self
         nlist = len(sel)

@@ -19,14 +19,8 @@ import logging
 
 import torch
 
-# The generic implementation (reduce_then_scan) is only a fallback for edge cases: on GCU its long-row splitting is
-# worse than
-# the gcu400-specific implementation, and its kernel does not accept out aliasing inp, so it cannot be used for in-place
-# writes.
-from flag_gems.ops.cumsum import cumsum_wrapper as generic_cumsum_wrapper
-
 # gcu400-specific implementation: two passes of intra-block cumsum + cross-block prefix, with BLOCK adaptive up to 8192.
-from .cumsum import cumsum_wrapper
+from .cumsum import _general_cumsum_wrapper, cumsum_wrapper
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +38,7 @@ def _trailing_dims_product(inp, dim):
 
 
 def cumsum_(inp, dim, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMSUM_")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMSUM_")
     if dtype is not None and dtype != inp.dtype:
         raise RuntimeError(
             "Bad in-place call: input tensor dtype and output tensor dtype should match"
@@ -53,19 +47,27 @@ def cumsum_(inp, dim, *, dtype=None):
         torch.float16,
         torch.float32,
         torch.bfloat16,
+        torch.bool,
+        torch.int8,
+        torch.uint8,
         torch.int16,
         torch.int32,
+        torch.int64,
     ), f"cumsum_ only supports float/int dtypes, got {inp.dtype}"
+    if not isinstance(dim, int):
+        raise TypeError("scan dim must be an integer")
     # Accumulating along a dimension of length 1 is an identity operation and needs no computation or copy under
     # in-place semantics.
     # On the generic path this degenerates into an extremely inefficient launch of "A programs each handling 1 element"
     # (measured [10000,1] takes 2.2ms), so it is short-circuited separately. Out-of-range dim still raises an error as
     # before.
-    assert -inp.ndim <= dim < inp.ndim, "Invalid dim"
-    if inp.shape[dim] == 1:
+    rank = max(inp.ndim, 1)
+    assert -rank <= dim < rank, "Invalid dim"
+    dim %= rank
+    if inp.ndim == 0 or inp.numel() == 0 or inp.shape[dim] <= 1:
         return inp
-
-    dim %= inp.ndim
+    if inp.dtype == torch.bool:
+        raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
     if inp.is_contiguous() and _trailing_dims_product(inp, dim) <= GRID_Z_LIMIT:
         # In-place write: for contiguous input, use inp directly as the output buffer, saving a full-tensor intermediate
         # result
@@ -76,10 +78,5 @@ def cumsum_(inp, dim, *, dtype=None):
         # so aliasing inp with out is safe.
         cumsum_wrapper(inp, dim, dtype, out=inp)
     else:
-        # Two cases that fall back to "compute into a temporary tensor, then copy back":
-        # 1) Non-contiguous input - the wrapper first makes a contiguous() copy, so aliasing directly would write to the
-        # wrong memory;
-        # 2) More than 255 elements after the scan dimension - the gcu400 kernel's grid.z would exceed the hardware
-        # limit.
-        inp.copy_(generic_cumsum_wrapper(inp, dim, dtype))
+        _general_cumsum_wrapper(inp, dim, dtype, out=inp)
     return inp

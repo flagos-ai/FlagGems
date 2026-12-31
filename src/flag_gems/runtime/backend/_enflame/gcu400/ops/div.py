@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils.scalar_promotion import promoted_dtypes
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -173,8 +174,94 @@ _TRUE_DIV_FLAT_DTYPES = (torch.float16, torch.bfloat16)
 _TRUNC_FLAT_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 
 
+def _is_fp8(value):
+    return (
+        isinstance(value, torch.Tensor)
+        and value.dtype.is_floating_point
+        and value.dtype.itemsize == 1
+    )
+
+
+def _promote_int_tensor_scalar(A, B):
+    # gcu400 Triton rejects `/` on integer operands of differing signedness;
+    # ATen promotes int tensor/scalar division to fp32.
+    if (
+        isinstance(A, torch.Tensor)
+        and not A.is_floating_point()
+        and not A.is_complex()
+        and isinstance(B, (bool, int, float))
+    ):
+        return A.to(torch.float32), float(B)
+    return A, B
+
+
+_ATEN_DTYPE_NAMES = {
+    torch.bool: "Bool",
+    torch.uint8: "Byte",
+    torch.int8: "Char",
+    torch.int16: "Short",
+    torch.int32: "Int",
+    torch.int64: "Long",
+    torch.float16: "Half",
+    torch.bfloat16: "BFloat16",
+    torch.float32: "Float",
+    torch.float64: "Double",
+    torch.complex64: "ComplexFloat",
+    torch.complex128: "ComplexDouble",
+}
+
+
+def _true_divide_result_dtype(A, B):
+    """Result dtype of true division for dtype checking only."""
+    dtype = torch.result_type(A, B)
+    if not dtype.is_floating_point and not dtype.is_complex:
+        dtype = torch.get_default_dtype()
+    return dtype
+
+
+def _validate_true_divide_inplace(A, B):
+    # ATen true division promotes integer/bool inputs to a floating dtype and
+    # rejects in-place casts that would lose that result type.
+    if not isinstance(A, torch.Tensor):
+        return
+    result_dtype = _true_divide_result_dtype(A, B)
+    if torch.can_cast(result_dtype, A.dtype):
+        return
+    result_name = _ATEN_DTYPE_NAMES.get(result_dtype, str(result_dtype))
+    output_name = _ATEN_DTYPE_NAMES.get(A.dtype, str(A.dtype))
+    raise RuntimeError(
+        f"result type {result_name} can't be cast to the desired output "
+        f"type {output_name}"
+    )
+
+
+def _validate_rounding_divide_inplace(A, B):
+    # ATen rounding-mode division rejects in-place casts that change the result dtype.
+    if not isinstance(A, torch.Tensor):
+        return
+    result_dtype = torch.result_type(A, B)
+    if torch.can_cast(result_dtype, A.dtype):
+        return
+    result_name = _ATEN_DTYPE_NAMES.get(result_dtype, str(result_dtype))
+    output_name = _ATEN_DTYPE_NAMES.get(A.dtype, str(A.dtype))
+    raise RuntimeError(
+        f"result type {result_name} can't be cast to the desired output "
+        f"type {output_name}"
+    )
+
+
 def true_divide(A, B):
-    logger.debug("GEMS_ENFLAME TRUE_DIVIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE")
+    # gcu400 has no linkable fp8 division builtin; fp32 upcast matches ATen.
+    if _is_fp8(A):
+        A = A.to(torch.float32)
+    if _is_fp8(B):
+        B = B.to(torch.float32)
+    # gcu400: pointwise_dynamic's block_ptr store mis-addresses non-dense stride orders.
+    if isinstance(A, torch.Tensor) and not A.is_contiguous():
+        A = A.contiguous()
+    if isinstance(B, torch.Tensor) and not B.is_contiguous():
+        B = B.contiguous()
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         flat = _try_flat_tensor(
             A,
@@ -188,6 +275,7 @@ def true_divide(A, B):
             return flat
         return true_div_func(A, B)
     elif isinstance(A, torch.Tensor):
+        A, B = _promote_int_tensor_scalar(A, B)
         return true_div_func_tensor_scalar(A, B)
     elif isinstance(B, torch.Tensor):
         return true_div_func_scalar_tensor(A, B)
@@ -197,7 +285,12 @@ def true_divide(A, B):
 
 
 def true_divide_(A, B):
-    logger.debug("GEMS_ENFLAME TRUE_DIVIDE_")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE_")
+    _validate_true_divide_inplace(A, B)
+    if isinstance(A, torch.Tensor) and not A.is_contiguous():
+        # gcu400: non-dense destination stores are corrupted by the block_ptr path.
+        A.copy_(true_divide(A, B))
+        return A
     if isinstance(B, torch.Tensor):
         flat = _try_flat_tensor(
             A,
@@ -211,6 +304,7 @@ def true_divide_(A, B):
             return flat
         return true_div_func(A, B, out0=A)
     else:
+        A, B = _promote_int_tensor_scalar(A, B)
         return true_div_func_tensor_scalar(A, B, out0=A)
 
 
@@ -253,16 +347,16 @@ def trunc_div_int_func_scalar_tensor(x, y):
 
 
 def trunc_divide(A, B):
-    logger.debug("GEMS_ENFLAME TRUNC_DIVIDE")
-    # Integer types: dedicated int kernels (Triton // is C-style truncation)
-    if isinstance(A, torch.Tensor) and not A.is_floating_point():
-        if isinstance(B, torch.Tensor):
-            return trunc_div_int_func(A, B)
-        else:
-            return trunc_div_int_func_tensor_scalar(A, B)
-    if isinstance(B, torch.Tensor) and not B.is_floating_point():
-        return trunc_div_int_func_scalar_tensor(A, B)
+    logger.debug("GEMS_ENFLAME_GCU400 TRUNC_DIVIDE")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if not A.is_floating_point() and not B.is_floating_point():
+            return trunc_div_int_func(A, B)
+        if A.dtype != B.dtype:
+            dtype = torch.promote_types(A.dtype, B.dtype)
+            if A.dtype != dtype:
+                A = A.to(dtype)
+            if B.dtype != dtype:
+                B = B.to(dtype)
         flat = _try_flat_tensor(
             A,
             B,
@@ -274,7 +368,11 @@ def trunc_divide(A, B):
         if flat is not None:
             return flat
         return trunc_div_func(A, B)
-    elif isinstance(A, torch.Tensor):
+    if isinstance(A, torch.Tensor):
+        if not A.is_floating_point() and not isinstance(B, float):
+            return trunc_div_int_func_tensor_scalar(A, B)
+        if not A.is_floating_point():
+            A = A.to(torch.result_type(A, B))
         flat = _try_flat_scalar(
             A,
             B,
@@ -286,10 +384,14 @@ def trunc_divide(A, B):
         if flat is not None:
             return flat
         return trunc_div_func_tensor_scalar(A, B)
-    elif isinstance(B, torch.Tensor):
+    if isinstance(B, torch.Tensor):
+        if not B.is_floating_point() and isinstance(A, int):
+            return trunc_div_int_func_scalar_tensor(A, B)
+        dtype = torch.result_type(A, B)
+        if B.dtype != dtype:
+            B = B.to(dtype)
         return trunc_div_func_scalar_tensor(A, B)
-    else:
-        return _trunc_divide_scalars(A, B)
+    return _trunc_divide_scalars(A, B)
 
 
 def _trunc_divide_scalars(A, B):
@@ -308,10 +410,14 @@ def _trunc_divide_scalars(A, B):
 
 
 def trunc_divide_(A, B):
-    logger.debug("GEMS_ENFLAME TRUNC_DIVIDE_")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUNC_DIVIDE_")
+    _validate_rounding_divide_inplace(A, B)
     # Integer types: dedicated int kernels (Triton // is C-style truncation)
     if not A.is_floating_point():
         if isinstance(B, torch.Tensor):
+            dtype = torch.promote_types(A.dtype, B.dtype)
+            if dtype != A.dtype:
+                return trunc_div_int_func(A.to(dtype), B.to(dtype), out0=A)
             return trunc_div_int_func(A, B, out0=A)
         else:
             return trunc_div_int_func_tensor_scalar(A, B, out0=A)
@@ -773,7 +879,7 @@ def _try_flat_scalar(A, B, out, kernel=None, wide16=False, dtypes=None):
 
 
 def floor_divide(A, B):
-    logger.debug("GEMS_ENFLAME FLOOR_DIVIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR_DIVIDE")
     # gcu400: pointwise_dynamic allocates its output with ``empty_like`` of the
     # first input, so a non-contiguous input makes the store use a
     # non-contiguous block_ptr.  The backend's block_ptr store lowering writes
@@ -791,15 +897,14 @@ def floor_divide(A, B):
     # "unexpected type fp32" and _float_floordiv's fmod has no mixed-type
     # signature.  Normalise with torch's promotion rules before dispatch.
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if A.dtype != B.dtype:
+            # Rounded float division evaluates in opmath, not the promoted storage dtype.
+            from flag_gems.ops.div import floor_divide as _common_floor_divide
+
+            return _common_floor_divide(A, B)
         flat = _try_flat_tensor(A, B, None)
         if flat is not None:
             return flat
-        if A.dtype != B.dtype:
-            dtype = torch.promote_types(A.dtype, B.dtype)
-            if A.dtype != dtype:
-                A = A.to(dtype)
-            if B.dtype != dtype:
-                B = B.to(dtype)
         return floor_div_func(A, B)
     elif isinstance(A, torch.Tensor):
         # The scalar specialisation of _float_floordiv used to be wrong on this
@@ -811,12 +916,22 @@ def floor_divide(A, B):
         # the input is needed, and dropping the extra tensor plus the
         # broadcasted tensor/tensor kernel took the 4096x4096 int cases from
         # 4.8ms/11.5ms to 0.24ms/0.15ms.
+        if not A.is_floating_point() and isinstance(B, (bool, int, float)):
+            dtype = torch.result_type(A, B)
+            if dtype.is_floating_point:
+                A = A.to(dtype)
         flat = _try_flat_scalar(A, B, None)
         if flat is not None:
             return flat
         return floor_div_func_tensor_scalar(A, B)
     elif isinstance(B, torch.Tensor):
-        A = torch.as_tensor(A, dtype=B.dtype, device=B.device)
+        if not B.is_floating_point() and isinstance(A, (bool, int, float)):
+            dtype = torch.result_type(A, B)
+        else:
+            dtype = B.dtype
+        A = torch.as_tensor(A, dtype=dtype, device=B.device)
+        if B.dtype != dtype:
+            B = B.to(dtype)
         return floor_div_func(A, B)
     else:
         # Both scalar
@@ -824,7 +939,8 @@ def floor_divide(A, B):
 
 
 def floor_divide_(A, B):
-    logger.debug("GEMS_ENFLAME FLOOR_DIVIDE_")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR_DIVIDE_")
+    _validate_rounding_divide_inplace(A, B)
     if isinstance(A, torch.Tensor) and not A.is_contiguous():
         # Same block_ptr store issue as floor_divide: writing into a
         # non-contiguous destination corrupts the result, so compute into a
@@ -850,6 +966,41 @@ def _any_complex(A, B):
     )
 
 
+def _needs_mixed_div_promotion(A, B):
+    if not (isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor)):
+        return False
+    if _any_complex(A, B):
+        return False
+    dtype = torch.result_type(A, B)
+    return A.dtype != dtype or B.dtype != dtype
+
+
+def _mixed_div_mode(A, B, rounding_mode):
+    kind = "INT_TO_FLOAT" if rounding_mode is None else "DEFAULT"
+    compute, result = promoted_dtypes(A, B, kind=kind)
+    out = torch.empty(
+        torch.broadcast_shapes(A.shape, B.shape),
+        dtype=result,
+        device=A.device,
+    )
+    if rounding_mode is None:
+        true_div_func(A, B, out0=out)
+    elif rounding_mode == "trunc":
+        if compute.is_floating_point:
+            trunc_div_func(A, B, out0=out)
+        else:
+            trunc_div_int_func(A, B, out0=out)
+    elif rounding_mode == "floor":
+        floor_div_func(A, B, out0=out)
+    else:
+        msg = (
+            f"div expected rounding_mode to be one of None, 'trunc', or 'floor' "
+            f"but found {rounding_mode}."
+        )
+        raise ValueError(msg)
+    return out
+
+
 def div_mode(A, B, rounding_mode=None):
     # trunc and floor both need the gcu400-specific IEEE arithmetic above.
     # None (plain true division) also routes through this module's own
@@ -859,6 +1010,8 @@ def div_mode(A, B, rounding_mode=None):
     # backend's launch shape on the same `x / y` body (1G fp32 14.7ms vs
     # 4.8ms, 1G fp16 13.9ms vs 2.8ms; probe 2026-11-18).  Complex inputs
     # keep the generic route for its registered complex kernels.
+    if _needs_mixed_div_promotion(A, B):
+        return _mixed_div_mode(A, B, rounding_mode)
     if rounding_mode == "trunc":
         return trunc_divide(A, B)
     if rounding_mode == "floor":
@@ -910,7 +1063,7 @@ def rem_st(x, y):
 
 
 def remainder(A, B):
-    logger.debug("GEMS_ENFLAME FLOOR_DIVIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 REMAINDER")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return rem_tt(A, B)
     elif isinstance(A, torch.Tensor):
@@ -923,7 +1076,7 @@ def remainder(A, B):
 
 
 def remainder_(A, B):
-    logger.debug("GEMS_ENFLAME REMAINDER_")
+    logger.debug("GEMS_ENFLAME_GCU400 REMAINDER_")
     if isinstance(B, torch.Tensor):
         return rem_tt(A, B, out0=A)
     else:

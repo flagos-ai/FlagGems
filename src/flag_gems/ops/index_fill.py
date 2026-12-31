@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.full import full
 from flag_gems.ops.index_select import index_select
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
@@ -49,6 +50,14 @@ def _native_clone(inp):
 
 def _native_copy_(out, src):
     return torch.ops.aten.copy_.default.redispatch(_FALLBACK_KEYSET, out, src, False)
+
+
+def _int64_needs_unmasked_store(out):
+    # Backends without int64 support (e.g. Enflame GCU300) lower a masked
+    # 64-bit store so its inactive lanes still write zeros into neighbouring
+    # elements. Keep int64 stores unmasked there and finish the partial block
+    # with scalar stores.
+    return out.dtype == torch.int64 and not runtime_device.support_int64
 
 
 @libentry()
@@ -135,6 +144,92 @@ def index_fill_kernel(
 
 @libentry()
 @triton.jit
+def index_fill_tail_kernel(
+    out,
+    index,
+    value,
+    tail_start,
+    total,
+    index_len,
+    dim_size,
+    shape_0,
+    shape_1,
+    shape_2,
+    shape_3,
+    shape_4,
+    shape_5,
+    shape_6,
+    shape_7,
+    stride_0,
+    stride_1,
+    stride_2,
+    stride_3,
+    stride_4,
+    stride_5,
+    stride_6,
+    stride_7,
+    DIM: tl.constexpr,
+    RANK: tl.constexpr,
+    VALUE_IS_TENSOR: tl.constexpr,
+    INT64_OFFSETS: tl.constexpr,
+):
+    # Finish the fill-space elements that do not fill a whole BLOCK_SIZE block.
+    # One program writes one element with an unmasked scalar store; a masked
+    # store would be wrong on backends that write zeros into inactive int64
+    # lanes. The launch grid is the exact tail size, below BLOCK_SIZE.
+    pid = tl.program_id(axis=0)
+    linear = tail_start + pid
+    if linear < total:
+        shapes = (
+            shape_0,
+            shape_1,
+            shape_2,
+            shape_3,
+            shape_4,
+            shape_5,
+            shape_6,
+            shape_7,
+        )
+        strides = (
+            stride_0,
+            stride_1,
+            stride_2,
+            stride_3,
+            stride_4,
+            stride_5,
+            stride_6,
+            stride_7,
+        )
+        if VALUE_IS_TENSOR:
+            fill_value = tl.load(value)
+        else:
+            fill_value = value
+        if INT64_OFFSETS:
+            linear_wide = linear.to(tl.int64)
+        else:
+            linear_wide = linear
+        # Seed both accumulators with linear_wide's dtype; `valid` is replaced
+        # when the DIM coordinate is visited.
+        valid = linear_wide >= 0
+        out_offset = linear_wide * 0
+        for i in tl.static_range(RANK):
+            size = index_len if i == DIM else shapes[i]
+            coord = linear_wide % size
+            linear_wide = linear_wide // size
+            if i == DIM:
+                if INT64_OFFSETS:
+                    raw_index = tl.load(index + coord).to(tl.int64)
+                else:
+                    raw_index = tl.load(index + coord)
+                valid = (raw_index >= -dim_size) & (raw_index < dim_size)
+                coord = tl.where(raw_index < 0, raw_index + dim_size, raw_index)
+            out_offset += coord * strides[i]
+        if valid:
+            tl.store(out + out_offset, fill_value)
+
+
+@libentry()
+@triton.jit
 def index_fill_contiguous_kernel(
     out,
     index,
@@ -195,11 +290,92 @@ def index_fill_copy_kernel(out, inp, N, BLOCK_SIZE: tl.constexpr):
     # Flat copy for the out-of-place fast path. Inside a fully registered
     # FlagGems context, a native clone routes its internal copy_ to the
     # generic pointwise copy kernel (~2.7 TB/s), while this dedicated kernel
-    # reaches ~3.4 TB/s.
+    # reaches ~3.4 TB/s. Launches are capped at the call site and walked with
+    # a grid-stride loop, like the fill kernels.
     pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < N
-    tl.store(out + offsets, tl.load(inp + offsets, mask=mask), mask=mask)
+    block_stride = tl.num_programs(axis=0) * BLOCK_SIZE
+    for block_start in range(pid * BLOCK_SIZE, N, block_stride):
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < N
+        tl.store(out + offsets, tl.load(inp + offsets, mask=mask), mask=mask)
+
+
+@libentry()
+@triton.jit
+def index_fill_copy_tail_kernel(out, inp, tail_start, total):
+    # Scalar tail of the 64-bit copy path; see _int64_needs_unmasked_store.
+    pid = tl.program_id(axis=0)
+    offset = tail_start + pid
+    if offset < total:
+        tl.store(out + offset, tl.load(inp + offset))
+
+
+def _launch_fill_with_scalar_tail(
+    out,
+    index,
+    value,
+    value_is_tensor,
+    fill_numel,
+    dim_size,
+    shapes,
+    strides,
+    dim,
+    rank,
+):
+    # Full blocks are launched through the generic kernel with an exact
+    # multiple of BLOCK_SIZE as N, so every lane of every store is active.
+    # The leftover partial block goes to the scalar tail kernel.
+    int64_offsets = bool(runtime_device.support_int64)
+    full_numel = fill_numel - fill_numel % _BLOCK_SIZE
+    if full_numel:
+        grid = (min(full_numel // _BLOCK_SIZE, _MAX_GRID),)
+        index_fill_kernel[grid](
+            out,
+            index,
+            value,
+            full_numel,
+            index.numel(),
+            dim_size,
+            *shapes,
+            *strides,
+            DIM=dim,
+            RANK=rank,
+            VALUE_IS_TENSOR=value_is_tensor,
+            INT64_OFFSETS=int64_offsets,
+            BLOCK_SIZE=_BLOCK_SIZE,
+        )
+    tail_numel = fill_numel - full_numel
+    if tail_numel:
+        index_fill_tail_kernel[(tail_numel,)](
+            out,
+            index,
+            value,
+            full_numel,
+            fill_numel,
+            index.numel(),
+            dim_size,
+            *shapes,
+            *strides,
+            DIM=dim,
+            RANK=rank,
+            VALUE_IS_TENSOR=value_is_tensor,
+            INT64_OFFSETS=int64_offsets,
+        )
+
+
+def _launch_copy(out, inp):
+    total = out.numel()
+    if _int64_needs_unmasked_store(out):
+        full = total - total % _COPY_BLOCK_SIZE
+        if full:
+            grid = (min(full // _COPY_BLOCK_SIZE, _MAX_GRID),)
+            index_fill_copy_kernel[grid](out, inp, full, BLOCK_SIZE=_COPY_BLOCK_SIZE)
+        tail = total - full
+        if tail:
+            index_fill_copy_tail_kernel[(tail,)](out, inp, full, total)
+        return
+    grid = (min(triton.cdiv(total, _COPY_BLOCK_SIZE), _MAX_GRID),)
+    index_fill_copy_kernel[grid](out, inp, total, BLOCK_SIZE=_COPY_BLOCK_SIZE)
 
 
 def _index_fill_contiguous_launch(out, dim, index, value, value_is_tensor, fill_numel):
@@ -207,6 +383,27 @@ def _index_fill_contiguous_launch(out, dim, index, value, value_is_tensor, fill_
     inner_size = 1
     for i in range(dim + 1, out.ndim):
         inner_size *= out.shape[i]
+    if _int64_needs_unmasked_store(out):
+        # Use the generic flat kernel with the innermost dimension varying
+        # fastest so the contiguous tensor is still accessed in order, and
+        # keep partial blocks out of the int64 store path.
+        index_len = index.numel()
+        outer_size = out.numel() // (dim_size * inner_size)
+        shapes = [inner_size, index_len, outer_size] + [1] * (_MAX_RANK - 3)
+        strides = [1, inner_size, dim_size * inner_size] + [0] * (_MAX_RANK - 3)
+        _launch_fill_with_scalar_tail(
+            out,
+            index,
+            value,
+            value_is_tensor,
+            fill_numel,
+            dim_size,
+            shapes,
+            strides,
+            1,
+            3,
+        )
+        return
     block_n = 1
     block_m = _BLOCK_SIZE
     if inner_size > 1:
@@ -279,22 +476,36 @@ def _index_fill_impl(out, dim, index, value, value_is_tensor):
             while len(shapes) < _MAX_RANK:
                 shapes.append(1)
                 strides.append(0)
-            grid = (min(triton.cdiv(fill_numel, _BLOCK_SIZE), _MAX_GRID),)
-            index_fill_kernel[grid](
-                out,
-                index,
-                value,
-                fill_numel,
-                index.numel(),
-                dim_size,
-                *shapes,
-                *strides,
-                DIM=dim,
-                RANK=out.ndim,
-                VALUE_IS_TENSOR=value_is_tensor,
-                INT64_OFFSETS=bool(runtime_device.support_int64),
-                BLOCK_SIZE=_BLOCK_SIZE,
-            )
+            if _int64_needs_unmasked_store(out):
+                _launch_fill_with_scalar_tail(
+                    out,
+                    index,
+                    value,
+                    value_is_tensor,
+                    fill_numel,
+                    dim_size,
+                    shapes,
+                    strides,
+                    dim,
+                    out.ndim,
+                )
+            else:
+                grid = (min(triton.cdiv(fill_numel, _BLOCK_SIZE), _MAX_GRID),)
+                index_fill_kernel[grid](
+                    out,
+                    index,
+                    value,
+                    fill_numel,
+                    index.numel(),
+                    dim_size,
+                    *shapes,
+                    *strides,
+                    DIM=dim,
+                    RANK=out.ndim,
+                    VALUE_IS_TENSOR=value_is_tensor,
+                    INT64_OFFSETS=bool(runtime_device.support_int64),
+                    BLOCK_SIZE=_BLOCK_SIZE,
+                )
     return out
 
 
@@ -370,6 +581,11 @@ def index_fill_backward(grad_output, dim, index, value_is_tensor):
     gradient sums the output gradient over the filled positions.
     """
     logger.debug("GEMS INDEX_FILL_BACKWARD")
+    if index.numel() == 0:
+        grad_value = None
+        if value_is_tensor:
+            grad_value = full((), 0, dtype=grad_output.dtype, device=grad_output.device)
+        return grad_output, grad_value
     grad_input = index_fill(grad_output, dim, index, 0)
     grad_value = None
     if value_is_tensor:
@@ -394,10 +610,7 @@ def _index_fill_forward(inp, dim, index, value):
         # fill the selected positions. Any rank works here.
         out = torch.empty_like(inp)
         with torch_device_fn.device(inp.device):
-            grid = (triton.cdiv(out.numel(), _COPY_BLOCK_SIZE),)
-            index_fill_copy_kernel[grid](
-                out, inp, out.numel(), BLOCK_SIZE=_COPY_BLOCK_SIZE
-            )
+            _launch_copy(out, inp)
         return _index_fill_impl(out, dim, index, value, value_is_tensor)
     out = _native_clone(inp)
     return _index_fill_impl(out, dim, index, value, value_is_tensor)

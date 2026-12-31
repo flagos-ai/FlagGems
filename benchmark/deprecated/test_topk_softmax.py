@@ -16,11 +16,26 @@ import pytest
 import torch
 
 import flag_gems
-import flag_gems.deprecated as deprecated
 
-from .. import base, utils
+from .. import base
 
 vendor_name = flag_gems.vendor_name
+
+
+def _torch_topk_softmax(
+    topk_weights, topk_indices, token_expert_indices, gating_output, renormalize=False
+):
+    num_tokens = gating_output.size(0)
+    k = topk_weights.size(-1)
+    probs = torch.softmax(gating_output.float(), dim=-1)
+    vals, idx = torch.topk(probs, k=k, dim=-1, sorted=True)
+    if renormalize:
+        vals = vals / vals.sum(dim=-1, keepdim=True)
+    topk_weights.copy_(vals)
+    topk_indices.copy_(idx.to(topk_indices.dtype))
+    rows = torch.arange(num_tokens, device=gating_output.device, dtype=torch.int32)
+    ks = torch.arange(k, device=gating_output.device, dtype=torch.int32)
+    token_expert_indices.copy_(ks.unsqueeze(0) * num_tokens + rows.unsqueeze(1))
 
 
 class TopKSoftmaxBenchmark(base.Benchmark):
@@ -70,30 +85,21 @@ class TopKSoftmaxBenchmark(base.Benchmark):
 
 
 @pytest.mark.topk_softmax
-@pytest.mark.skipif(
-    utils.SkipVersion("vllm", "<0.9"),
-    reason="vLLM prior to 0.9 does not include the topk_softmax kernel in vllm._custom_ops.",
-)
-@pytest.mark.skipif(
-    utils.SkipVersion("torch", "<2.7"),
-    reason="The version prior to 2.7 is not compatible with VLLM.",
-)
 @pytest.mark.skipif(vendor_name == "metax", reason="#2857: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="#2880: Not working")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="#2881: Not working")
-@pytest.mark.skipif(vendor_name == "hygon", reason="#2882: RuntimeError")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="#2883: TypeError")
 def test_topk_softmax(monkeypatch):
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
     try:
         from vllm._custom_ops import topk_softmax as vllm_topk_softmax
-    except (ImportError, AttributeError) as e:
-        pytest.skip(f"Skipped due to missing vLLM topk_softmax: {e}")
+    except (ImportError, AttributeError):
+        vllm_topk_softmax = _torch_topk_softmax
 
     bench = TopKSoftmaxBenchmark(
         op_name="topk_softmax",
         torch_op=vllm_topk_softmax,
-        gems_op=deprecated.topk_softmax,
+        gems_op=flag_gems.topk_softmax,
         dtypes=[torch.float32, torch.float16, torch.bfloat16],
     )
 

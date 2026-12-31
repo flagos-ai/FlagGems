@@ -165,7 +165,7 @@ def _seed_int_run(A, B):
 
 
 def greater_(A, B):
-    logger.debug("GEMS_ENFLAME GREATER_")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_")
     n = A.numel()
     if n == 0:
         return A

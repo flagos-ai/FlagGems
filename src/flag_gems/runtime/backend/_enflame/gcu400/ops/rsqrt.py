@@ -128,8 +128,123 @@ def _flat_path_ok(A):
     )
 
 
+@libentry()
+@triton.jit(do_not_specialize=["N_total"])
+def rsqrt_backward_flat_kernel(
+    grad_ptr,
+    result_ptr,
+    out_ptr,
+    N_total,
+    BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    arange = tl.arange(0, BLOCK)
+
+    num_blocks = (N_total + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        off = block_id * BLOCK + arange
+        if EVEN:
+            g = tl.load(grad_ptr + off).to(tl.float32)
+            r = tl.load(result_ptr + off).to(tl.float32)
+            out = -0.5 * g * r * r * r
+            tl.store(out_ptr + off, out)
+        else:
+            mask = off < N_total
+            g = tl.load(grad_ptr + off, mask=mask).to(tl.float32)
+            r = tl.load(result_ptr + off, mask=mask).to(tl.float32)
+            out = -0.5 * g * r * r * r
+            tl.store(out_ptr + off, out, mask=mask)
+
+
+def _choose_bwd_launch(n_total, itemsize):
+    if n_total <= 8192:
+        return max(256, min(4096, triton.next_power_of_2(n_total))), 2
+    if n_total <= 65536:
+        return 8192, 2
+    if itemsize == 4:
+        return 32768, 2
+    if n_total > (1 << 28):
+        return 131072, 2
+    return 32768, 2
+
+
+def _launch_rsqrt_backward(grad, result, out):
+    n_total = grad.numel()
+    if n_total == 0:
+        return
+    block, num_warps = _choose_bwd_launch(n_total, grad.element_size())
+    grid_size = min(triton.cdiv(n_total, block), NUM_SIPS * 2)
+    even = n_total % block == 0
+    for attempt in range(3):
+        try:
+            with torch_device_fn.device(grad.device):
+                rsqrt_backward_flat_kernel[(grid_size,)](
+                    grad,
+                    result,
+                    out,
+                    n_total,
+                    BLOCK=block,
+                    EVEN=even,
+                    num_warps=num_warps,
+                )
+            return
+        except Exception as exc:
+            if attempt == 2:
+                raise
+            logger.warning(
+                "GEMS_ENFLAME rsqrt_backward flat kernel launch failed (attempt %d): %s",
+                attempt + 1,
+                exc,
+            )
+
+
+def _backward_flat_path_ok(grad, result):
+    return (
+        grad.is_contiguous()
+        and result.is_contiguous()
+        and grad.dtype == result.dtype
+        and grad.dtype in _FLAT_DTYPES
+        and grad.shape == result.shape
+        and grad.numel() < _INT32_SAFE_LIMIT
+    )
+
+
+def rsqrt_backward(grad, result):
+    logger.debug("GEMS_ENFLAME_GCU400 RSQRT_BACKWARD")
+    if not _backward_flat_path_ok(grad, result):
+        from flag_gems.ops.rsqrt import rsqrt_backward as _generic_backward
+
+        return _generic_backward(grad, result)
+    out = torch.empty_like(grad)
+    _launch_rsqrt_backward(grad, result, out)
+    return out
+
+
+class RsqrtAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        if _flat_path_ok(A):
+            out = torch.empty_like(A)
+            _launch_rsqrt(A, out, False)
+        else:
+            from flag_gems.ops.rsqrt import rsqrt_func as _generic_rsqrt
+
+            out = _generic_rsqrt(A)
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (result,) = ctx.saved_tensors
+        return rsqrt_backward(grad_output, result)
+
+
 def rsqrt(A):
-    logger.debug("GEMS_ENFLAME RSQRT")
+    logger.debug("GEMS_ENFLAME_GCU400 RSQRT")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return RsqrtAutogradFunction.apply(A)
     if not _flat_path_ok(A):
         from flag_gems.ops.rsqrt import rsqrt as _public
 
@@ -140,7 +255,7 @@ def rsqrt(A):
 
 
 def rsqrt_(A):
-    logger.debug("GEMS_ENFLAME RSQRT_")
+    logger.debug("GEMS_ENFLAME_GCU400 RSQRT_")
     if not _flat_path_ok(A):
         from flag_gems.ops.rsqrt import rsqrt_ as _public
 

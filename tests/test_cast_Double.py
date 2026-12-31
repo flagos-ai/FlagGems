@@ -24,6 +24,17 @@ _SKIP_FP64 = pytest.mark.skipif(
     reason="enflame/GCU does not support FP64/FP4/COMPLEX128",
 )
 
+
+@pytest.fixture(autouse=True)
+def _skip_ascend_double(request):
+    if (
+        flag_gems.vendor_name == "ascend"
+        and not utils.fp64_is_supported
+        and request.node.originalname != "test_cast_Double_cpu"
+    ):
+        pytest.skip("_cast_Double requires an FP64 output on the device")
+
+
 # The reference leg of this module always calls the device-side aten
 # _cast_Double, which goes through the backend copy kernel.  For complex input
 # that copy is reported as unsupported and the backend aborts the whole process
@@ -68,7 +79,13 @@ def make_input(shape, dtype):
 
 
 def assert_cast(x, non_blocking=False):
-    expected = torch.ops.aten._cast_Double(x, non_blocking)
+    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU and x.is_complex():
+        # Expected-value oracle only (CPU-ref mode): the device aten complex
+        # cast lacks native support. Not an operator fallback; the actual call
+        # below still runs on device.
+        expected = torch.ops.aten._cast_Double(x.cpu(), non_blocking).to(x.device)
+    else:
+        expected = torch.ops.aten._cast_Double(x, non_blocking)
     actual = flag_gems.cast_Double(x, non_blocking)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
     assert actual.stride() == expected.stride()
@@ -195,7 +212,11 @@ def test_cast_Double_negative_view():
 @pytest.mark.cast_Double
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_cast_Double_cpu(dtype):
-    assert_cast(make_input((17,), dtype).cpu())
+    if dtype.is_floating_point:
+        inp = torch.randn(17, dtype=dtype, device="cpu")
+    else:
+        inp = torch.randint(-512, 512, (17,), device="cpu").to(dtype)
+    assert_cast(inp)
 
 
 @pytest.mark.cast_Double

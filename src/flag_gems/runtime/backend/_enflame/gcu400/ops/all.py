@@ -248,6 +248,10 @@ def _to_u8_if_bool(inp):
     return inp
 
 
+def _out_dtype(inp):
+    return torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+
+
 def _block_decompose(inp, red_dims):
     # Copy-free [O, B, C] view of a contiguous input whose reduction dims (with
     # size > 1) form one contiguous block of positions in the (original) dim
@@ -365,11 +369,14 @@ def _launch_block_all(inp, out, O, B, C):  # noqa: E741
 
 
 def all(inp):
-    logger.debug("GEMS_ENFLAME ALL")
+    logger.debug("GEMS_ENFLAME_GCU400 ALL")
+    out_dtype = _out_dtype(inp)
+    if not inp.is_contiguous():
+        inp = inp.contiguous()
     inp = _to_u8_if_bool(inp)
     N_total = inp.numel()
     if N_total == 0:
-        return torch.tensor(True, dtype=torch.bool, device=inp.device)
+        return torch.tensor(True, dtype=out_dtype, device=inp.device)
 
     if N_total <= 4096:
         BLOCK = max(triton.next_power_of_2(N_total), 1024)
@@ -389,7 +396,7 @@ def all(inp):
     # blocks nw=4 cost fp16 -4% and was reverted).
     num_warps = 4 if (inp.element_size() <= 2 and BLOCK <= 32768) else 2
 
-    out = torch.empty([], dtype=torch.bool, device=inp.device)
+    out = torch.empty([], dtype=out_dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
         even = N_total % BLOCK == 0
@@ -417,6 +424,7 @@ def _all_dim_impl(inp, dims, keepdim):
     for d in dims:
         N *= shape[d]
     out_shape = [1 if i in dims else s for i, s in enumerate(shape)]
+    out_dtype = _out_dtype(inp)
 
     if numel > 0 and N == numel:
         # Full reduction: reuse the tuned global two-stage path. Non-reduced
@@ -430,6 +438,15 @@ def _all_dim_impl(inp, dims, keepdim):
             out = torch.reshape(out, [1] * surviving)
         return out
 
+    if numel == 0:
+        # Empty inputs never launch; zero-sized reduction dims yield the AND identity.
+        out = torch.empty(out_shape, dtype=out_dtype, device=inp.device)
+        if N == 0 and out.numel() > 0:
+            out = torch.ones(out_shape, dtype=out_dtype, device=inp.device)
+        if not keepdim:
+            out = out.squeeze(dim=list(dims))
+        return out
+
     inp_u8 = _to_u8_if_bool(inp)
     dec = None
     if 0 < numel <= INT32_LIMIT:
@@ -441,7 +458,7 @@ def _all_dim_impl(inp, dims, keepdim):
 
     if dec is not None:
         O, B, C = dec
-        out = torch.empty(out_shape, dtype=torch.bool, device=inp.device)
+        out = torch.empty(out_shape, dtype=out_dtype, device=inp.device)
         if C == 1 and (O >= NUM_SIPS * 2 or B <= 65536):
             # Reduction block at the end: contiguous row reduction. With very
             # few rows and a huge row length, route to the chunked block path
@@ -453,7 +470,7 @@ def _all_dim_impl(inp, dims, keepdim):
         inp_c = dim_compress(inp, dims)
         inp_c = _to_u8_if_bool(inp_c)
         M = inp_c.numel() // N
-        out = torch.empty(out_shape, dtype=torch.bool, device=inp.device)
+        out = torch.empty(out_shape, dtype=out_dtype, device=inp.device)
         _launch_row_all(inp_c, out, M, N)
     if not keepdim:
         out = out.squeeze(dim=list(dims))
@@ -461,22 +478,26 @@ def _all_dim_impl(inp, dims, keepdim):
 
 
 def all_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME ALL_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 ALL_DIM")
     if dim is None:
         out = all(inp)
         if keepdim:
             out = torch.reshape(out, [1] * inp.ndim)
         return out
+    if inp.ndim == 0:
+        return all(inp)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     dim = dim % inp.ndim
     return _all_dim_impl(inp, (dim,), keepdim)
 
 
 def all_dims(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME ALL_DIMS")
+    logger.debug("GEMS_ENFLAME_GCU400 ALL_DIMS")
 
     if dim is None or isinstance(dim, int):
         return all_dim(inp, dim=dim, keepdim=keepdim)
+    if inp.ndim == 0:
+        return all(inp)
     assert ((i >= -inp.ndim and i < inp.ndim) for i in dim), "Invalid dim"
 
     dims = tuple(d % inp.ndim for d in dim)

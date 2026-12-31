@@ -18,11 +18,14 @@ foreach_clamp_min_list_(self, other) mutates every tensor in ``self`` as ``self[
 and returns ``None`` (ATen schema ``_foreach_clamp_min_`` -> ``()``).
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # device helpers
@@ -741,6 +744,7 @@ def _fused_scalar_list(tensors, bounds):
 
 
 def foreach_clamp_min_list_(self, other):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MIN_LIST_")
     tensors = self if type(self) is list else list(self)
     n_t = len(tensors)
     if n_t == 0:

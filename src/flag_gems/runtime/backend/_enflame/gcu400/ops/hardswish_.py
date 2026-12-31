@@ -142,7 +142,7 @@ def _launch_hardswish_(inp):
 
 
 def hardswish_(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME HARDSWISH_")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSWISH_")
     if len(args) >= 1:
         x = args[0]
     else:

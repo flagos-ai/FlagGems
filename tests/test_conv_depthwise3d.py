@@ -11,12 +11,13 @@ SHAPE_DEPTHWISE = [
     ((2, 8, 5, 7, 9), (8, 1, 3, 3, 3), (3, 3, 3)),
 ]
 
-# torch_gcu provides no PrivateUse1 kernel for aten::conv_depthwise3d, and the
-# operator has no CPU implementation at all (see the comment on the reference
-# call below), so on that backend there is no way to build the golden value:
-# the PrivateUse1 fallback lands on a missing CPU kernel and raises. Skip the
-# module there rather than comparing against a different operator.
-ATEN_REFERENCE_UNSUPPORTED = flag_gems.vendor_name == "enflame"
+# Skip only on an enflame build lacking the PrivateUse1 conv_depthwise3d
+# kernel: the operator has no CPU kernel either, so there is no golden value.
+ATEN_REFERENCE_UNSUPPORTED = flag_gems.vendor_name == "enflame" and not (
+    torch._C._dispatch_has_kernel_for_dispatch_key(
+        "aten::conv_depthwise3d", "PrivateUse1"
+    )
+)
 
 
 @pytest.mark.skipif(
@@ -45,15 +46,20 @@ def test_conv_depthwise3d(
     # aten::conv_depthwise3d has no CPU implementation, so the reference has to
     # run on the device even under --ref cpu; gems_assert_close moves both
     # tensors to the CPU before comparing.
-    ref_out = torch.ops.aten.conv_depthwise3d(
-        inp,
-        weight,
-        kernel,
-        bias_tensor,
-        stride,
-        padding,
-        dilation,
-    )
+    if flag_gems.vendor_name == "ascend":
+        ref_out = torch.nn.functional.conv3d(
+            inp.cpu().float(),
+            weight.cpu().float(),
+            bias_tensor.cpu().float() if bias else None,
+            stride,
+            padding,
+            dilation,
+            groups=shape_input[1],
+        ).to(dtype)
+    else:
+        ref_out = torch.ops.aten.conv_depthwise3d(
+            inp, weight, kernel, bias_tensor, stride, padding, dilation
+        )
 
     res_out = flag_gems.conv_depthwise3d(
         inp, weight, kernel, bias_tensor, stride, padding, dilation

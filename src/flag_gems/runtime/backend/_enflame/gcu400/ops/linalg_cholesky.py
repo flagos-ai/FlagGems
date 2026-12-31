@@ -343,7 +343,7 @@ def _strides(t):
 
 def linalg_cholesky(A, upper=False):
     """Cholesky factorisation on Enflame GCU."""
-    logger.debug("GEMS_ENFLAME LINALG_CHOLESKY")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_CHOLESKY")
     if not isinstance(A, torch.Tensor):
         A = torch.as_tensor(A)
     if A.dtype not in (torch.float32, torch.float64):

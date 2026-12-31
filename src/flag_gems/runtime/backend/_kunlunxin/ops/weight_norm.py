@@ -250,6 +250,7 @@ class WeightNorm(torch.autograd.Function):
 
 
 def weight_norm(v, g, dim=0):
+    logger.debug("GEMS_KUNLUNXIN WEIGHT_NORM")
     return WeightNorm.apply(v, g, dim)
 
 

@@ -268,6 +268,10 @@ def _pad8(seq, fill):
 def special_bessel_y0(A):
     logger.debug("GEMS SPECIAL_BESSEL_Y0")
     x = A
+    # ATen promotes integral inputs to float32 (wrapped-number semantics) and
+    # only rejects non-floating dtypes; fp8 has no CUDA kernel in ATen either.
+    if x.dtype in (torch.int8, torch.uint8):
+        x = x.float()
     if x.dtype not in (torch.float32, torch.float64):
         raise TypeError(
             f"special_bessel_y0: unsupported dtype {x.dtype}, only float32 and float64 are supported"

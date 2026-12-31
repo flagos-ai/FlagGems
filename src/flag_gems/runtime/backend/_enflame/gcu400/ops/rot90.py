@@ -249,10 +249,9 @@ def _rot90_k3_tile_kernel(
     BLOCK_R: tl.constexpr,
     BLOCK_C: tl.constexpr,
     U: tl.constexpr,
+    NEW_FORM: tl.constexpr,
 ):
-    # out[i, j] = in[M-1-j, i], out shape [N, M].  Raw load [BLOCK_C,
-    # BLOCK_R] with an ascending fast dim, tl.trans, then a positive-stride
-    # block-pointer store.
+    # out[i, j] = in[M-1-j, i], out shape [N, M].
     pid = tl.program_id(0)
     num_ctas = tl.num_programs(0)
     ir = tl.arange(0, BLOCK_R)
@@ -265,25 +264,65 @@ def _rot90_k3_tile_kernel(
         cta = ta - rta * num_c_tiles
         r0a = tl.minimum(rta * BLOCK_R, N - BLOCK_R)
         c0a = tl.minimum(cta * BLOCK_C, M - BLOCK_C)
-        va = tl.load(in_ptr + (M - 1 - (c0a + ic))[:, None] * N + (r0a + ir)[None, :])
+        if NEW_FORM:
+            va = tl.load(
+                tl.make_block_ptr(
+                    in_ptr,
+                    (M, N),
+                    (N, 1),
+                    (M - BLOCK_C - c0a, r0a),
+                    (BLOCK_C, BLOCK_R),
+                    (1, 0),
+                )
+            )
+        else:
+            va = tl.load(
+                in_ptr + (M - 1 - (c0a + ic))[:, None] * N + (r0a + ir)[None, :]
+            )
         if U == 2:
             tb = tl.minimum(t0 + 1, t_last)
             rtb = tb // num_c_tiles
             ctb = tb - rtb * num_c_tiles
             r0b = tl.minimum(rtb * BLOCK_R, N - BLOCK_R)
             c0b = tl.minimum(ctb * BLOCK_C, M - BLOCK_C)
-            vb = tl.load(
-                in_ptr + (M - 1 - (c0b + ic))[:, None] * N + (r0b + ir)[None, :]
+            if NEW_FORM:
+                vb = tl.load(
+                    tl.make_block_ptr(
+                        in_ptr,
+                        (M, N),
+                        (N, 1),
+                        (M - BLOCK_C - c0b, r0b),
+                        (BLOCK_C, BLOCK_R),
+                        (1, 0),
+                    )
+                )
+            else:
+                vb = tl.load(
+                    in_ptr + (M - 1 - (c0b + ic))[:, None] * N + (r0b + ir)[None, :]
+                )
+        if NEW_FORM:
+            tl.store(
+                out_ptr + (r0a + ir)[:, None] * M + (c0a + BLOCK_C - 1 - ic)[None, :],
+                tl.trans(va),
             )
-        dst_a = tl.make_block_ptr(
-            out_ptr, (N, M), (M, 1), (r0a, c0a), (BLOCK_R, BLOCK_C), (1, 0)
-        )
-        tl.store(dst_a, tl.trans(va))
+        else:
+            dst_a = tl.make_block_ptr(
+                out_ptr, (N, M), (M, 1), (r0a, c0a), (BLOCK_R, BLOCK_C), (1, 0)
+            )
+            tl.store(dst_a, tl.trans(va))
         if U == 2:
-            dst_b = tl.make_block_ptr(
-                out_ptr, (N, M), (M, 1), (r0b, c0b), (BLOCK_R, BLOCK_C), (1, 0)
-            )
-            tl.store(dst_b, tl.trans(vb))
+            if NEW_FORM:
+                tl.store(
+                    out_ptr
+                    + (r0b + ir)[:, None] * M
+                    + (c0b + BLOCK_C - 1 - ic)[None, :],
+                    tl.trans(vb),
+                )
+            else:
+                dst_b = tl.make_block_ptr(
+                    out_ptr, (N, M), (M, 1), (r0b, c0b), (BLOCK_R, BLOCK_C), (1, 0)
+                )
+                tl.store(dst_b, tl.trans(vb))
 
 
 def _prev_pow2(value):
@@ -303,10 +342,11 @@ def _launch_tiled(inp, out, k_norm, M, N):
     num_r_tiles = triton.cdiv(r_dim, block_r)
     num_c_tiles = triton.cdiv(c_dim, block_c)
     num_tiles = num_r_tiles * num_c_tiles
-    # pair tiles per program only where it won the sweep: 2048^2-class
-    # grids, and 1024^2-class grids for 4-byte dtypes (fp32); anywhere else
-    # the halved grid costs more than the pairing saves
-    if num_tiles >= _PAIR_TILES or (
+    # k3 pairs tiles from 1024^2-class grids on; k1/k2 pair from 2048^2-class
+    # grids, plus 1024^2-class for 4-byte dtypes
+    if k_norm == 3:
+        unroll = 2 if num_tiles >= _PAIR_TILES_WIDE else 1
+    elif num_tiles >= _PAIR_TILES or (
         num_tiles >= _PAIR_TILES_WIDE and inp.element_size() == 4
     ):
         unroll = 2
@@ -320,18 +360,33 @@ def _launch_tiled(inp, out, k_norm, M, N):
     else:
         kernel = _rot90_k3_tile_kernel
     with torch_device_fn.device(inp.device):
-        kernel[grid](
-            inp,
-            out,
-            M,
-            N,
-            num_c_tiles,
-            num_tiles,
-            BLOCK_R=block_r,
-            BLOCK_C=block_c,
-            U=unroll,
-            num_warps=_TILE_WARPS,
-        )
+        if k_norm == 3:
+            kernel[grid](
+                inp,
+                out,
+                M,
+                N,
+                num_c_tiles,
+                num_tiles,
+                BLOCK_R=block_r,
+                BLOCK_C=block_c,
+                U=unroll,
+                NEW_FORM=unroll == 2 or inp.element_size() == 4,
+                num_warps=_TILE_WARPS,
+            )
+        else:
+            kernel[grid](
+                inp,
+                out,
+                M,
+                N,
+                num_c_tiles,
+                num_tiles,
+                BLOCK_R=block_r,
+                BLOCK_C=block_c,
+                U=unroll,
+                num_warps=_TILE_WARPS,
+            )
 
 
 def rot90_2d(inp, k, dims, out):
@@ -372,24 +427,34 @@ def rot90_2d(inp, k, dims, out):
         _launch_tiled(inp, out, k_norm, M, N)
 
 
-def rot90(input, k=1, dims=[0, 1]):
-    """
-    Rotate an n-D tensor by 90 degrees in the plane specified by dims.
+def _normalize_dims(dims):
+    if isinstance(dims, int):
+        raise TypeError("rot90(): argument 'dims' must be tuple of ints, not int")
+    return tuple(dims)
 
-    Args:
-        input: the input tensor
-        k: number of times to rotate (default: 1)
-        dims: axis to rotate (default: [0, 1])
 
-    Returns:
-        Rotated tensor
-    """
-    logger.debug("GEMS_ENFLAME ROT90")
+def _rot90_impl(input, k, dims):
+    """Rotate the input tensor without attaching an autograd node."""
+    dims = _normalize_dims(dims)
+    ndim = input.ndim
+    if ndim < 2 or len(dims) != 2:
+        raise RuntimeError(
+            "rot90 requires at least two dimensions and two rotation axes"
+        )
+    dim0, dim1 = dims
+    if not -ndim <= dim0 < ndim or not -ndim <= dim1 < ndim:
+        raise RuntimeError("rot90 rotation axes are out of range")
+    # ATen accepts negative plane indices; the permute bookkeeping below indexes lists directly.
+    dim0 %= ndim
+    dim1 %= ndim
+    if dim0 == dim1:
+        raise RuntimeError("rot90 rotation axes must be different")
+
+    logger.debug("GEMS_ENFLAME_GCU400 ROT90")
     x = input
     if not x.is_contiguous():
         x = x.contiguous()
 
-    dim0, dim1 = dims[0], dims[1]
     M = x.shape[dim0]
     N = x.shape[dim1]
 
@@ -409,7 +474,7 @@ def rot90(input, k=1, dims=[0, 1]):
 
     if dim0 == 0 and dim1 == 1:
         # Direct path for dims = [0, 1]
-        rot90_2d(x, k, dims, out)
+        rot90_2d(x, k, (0, 1), out)
     else:
         # General case: transpose to bring dims to [0, 1], rotate, transpose back
         ndim = x.ndim
@@ -432,8 +497,52 @@ def rot90(input, k=1, dims=[0, 1]):
 
         # Transpose, rotate 2D plane, transpose back
         x_transposed = x.permute(perm)
-        out_transposed = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        rot90_2d(x_transposed, k, [0, 1], out_transposed)
+        # The swapped plane dims (k=1/3) land on axes 0/1 in permuted space.
+        transposed_shape = [x.shape[d] for d in perm]
+        if k_norm == 1 or k_norm == 3:
+            transposed_shape[0], transposed_shape[1] = (
+                transposed_shape[1],
+                transposed_shape[0],
+            )
+        out_transposed = torch.empty(transposed_shape, device=x.device, dtype=x.dtype)
+        rot90_2d(x_transposed.contiguous(), k, [0, 1], out_transposed)
         out.copy_(out_transposed.permute(inverse_perm))
 
     return out
+
+
+def rot90_backward(grad, k=1, dims=[0, 1]):
+    """Rotate the output gradient in the opposite direction in one launch."""
+    logger.debug("GEMS_ENFLAME_GCU400 ROT90_BACKWARD")
+    return _rot90_impl(grad.resolve_neg(), -k, dims)
+
+
+class Rot90AutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, k, dims):
+        ctx.k = k
+        ctx.dims = dims
+        return _rot90_impl(input, k, dims)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return rot90_backward(grad_output, ctx.k, ctx.dims), None, None
+
+
+def rot90(input, k=1, dims=[0, 1]):
+    """
+    Rotate an n-D tensor by 90 degrees in the plane specified by dims.
+
+    Args:
+        input: the input tensor
+        k: number of times to rotate (default: 1)
+        dims: axis to rotate (default: [0, 1])
+
+    Returns:
+        Rotated tensor
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 ROT90")
+    dims = _normalize_dims(dims)
+    if torch.is_grad_enabled() and input.requires_grad:
+        return Rot90AutogradFunction.apply(input, k, dims)
+    return _rot90_impl(input, k, dims)

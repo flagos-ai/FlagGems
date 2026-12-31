@@ -43,7 +43,7 @@ _PRELU_TILE_BYTES_MAX = 262144
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _prelu_kernel_func(x, weight):
-    return tl.where(x >= 0, x, weight * x)
+    return tl.where(x > 0, x, weight * x)
 
 
 # libentry caches the launch metadata: the JIT dispatch path costs ~20us of host
@@ -58,7 +58,7 @@ def _prelu_flat_kernel(
     BLOCK: tl.constexpr,
     MASKED: tl.constexpr,
 ):
-    """Elementwise PReLU for identical shapes: out = x >= 0 ? x : weight * x.
+    """Elementwise PReLU for identical shapes: out = x > 0 ? x : weight * x.
 
     An elementwise op has no cross-element dependency, so blocking the elements
     contiguously gives the widest vectorization and avoids the index computation
@@ -79,11 +79,11 @@ def _prelu_flat_kernel(
             mask = offsets < numel
             x = tl.load(x_ptr + offsets, mask=mask)
             weight = tl.load(weight_ptr + offsets, mask=mask)
-            tl.store(out_ptr + offsets, tl.where(x >= 0, x, weight * x), mask=mask)
+            tl.store(out_ptr + offsets, tl.where(x > 0, x, weight * x), mask=mask)
         else:
             x = tl.load(x_ptr + offsets)
             weight = tl.load(weight_ptr + offsets)
-            tl.store(out_ptr + offsets, tl.where(x >= 0, x, weight * x))
+            tl.store(out_ptr + offsets, tl.where(x > 0, x, weight * x))
 
 
 def _choose_launch(numel, itemsize):
@@ -97,7 +97,7 @@ def _choose_launch(numel, itemsize):
 
 
 def _prelu_kernel(A, B):
-    logger.debug("GEMS_ENFLAME _PRELU_KERNEL")
+    logger.debug("GEMS_ENFLAME_GCU400 _PRELU_KERNEL")
     # Fall back to the generic pointwise template when shapes or dtypes differ
     # (broadcast / type promotion needed)
     if A.shape != B.shape or A.dtype != B.dtype:

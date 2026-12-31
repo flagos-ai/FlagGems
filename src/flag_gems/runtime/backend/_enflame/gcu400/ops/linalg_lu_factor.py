@@ -796,7 +796,12 @@ def _linalg_lu_factor_impl(input, *, pivot=True, LU=None, pivots=None):
                 block_m,
                 block_n,
                 pivot,
-                num_warps=4 if block_m * block_n >= _FAST_TILE_NW_AREA else 1,
+                # BLOCK_N=128 tiles fail kernel load (Sip efi_module alloc error) at num_warps=1.
+                num_warps=(
+                    4
+                    if block_m * block_n >= _FAST_TILE_NW_AREA or block_n >= 128
+                    else 1
+                ),
             )
         return LinalgLUFactorResult(lu, piv)
     elif _can_use_panel_cascade(input_contiguous):
@@ -808,7 +813,7 @@ def _linalg_lu_factor_impl(input, *, pivot=True, LU=None, pivots=None):
 
 
 def linalg_lu_factor(input, *, pivot=True):
-    logger.debug("GEMS_ENFLAME LINALG_LU_FACTOR")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR")
     return _linalg_lu_factor_impl(input, pivot=pivot)
 
 
@@ -837,6 +842,6 @@ def _resolve_linalg_lu_factor_out_args(LU, pivots, out):
 
 
 def linalg_lu_factor_out(input, *, pivot=True, LU=None, pivots=None, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_LU_FACTOR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR_OUT")
     lu_out, pivots_out = _resolve_linalg_lu_factor_out_args(LU, pivots, out)
     return _linalg_lu_factor_impl(input, pivot=pivot, LU=lu_out, pivots=pivots_out)
