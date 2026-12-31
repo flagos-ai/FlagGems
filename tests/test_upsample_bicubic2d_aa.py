@@ -221,7 +221,10 @@ def test_upsample_bicubic2d_aa_noncontiguous(layout, output_size, align_corners,
     ).to(dtype)
     actual = flag_gems._upsample_bicubic2d_aa(value, output_size, align_corners)
     utils.gems_assert_close(actual, expected, dtype)
-    torch.testing.assert_close(value.cpu(), before, atol=0, rtol=0)
+    # A zero reference also cancels the helper's dtype-specific relative tolerance.
+    utils.gems_assert_close(
+        value.cpu() - before, torch.zeros_like(before), dtype, atol=0
+    )
 
 
 @pytest.mark.upsample_bicubic2d_aa
