@@ -76,13 +76,14 @@ def logaddexp_out(self, other, out):
 @triton.jit
 def logaddexp_backward_func(grad_output, x, y):
     grad_f32 = grad_output.to(tl.float32)
-    # other - self, exp(.) and 1 + . are separate ATen tensors in
-    # the generated backward, so each is rounded to the element dtype.
-    delta = (x.to(tl.float32) - y.to(tl.float32)).to(x.dtype).to(tl.float32)
-    exp_self = tl.exp(-delta).to(x.dtype).to(tl.float32)
-    exp_other = tl.exp(delta).to(y.dtype).to(tl.float32)
-    denom_self = (1.0 + exp_self).to(x.dtype).to(tl.float32)
-    denom_other = (1.0 + exp_other).to(y.dtype).to(tl.float32)
+    # Compute the logistic terms in fp32 throughout. The generated ATen
+    # backward rounds each intermediate to the element dtype, but that only
+    # reproduces ATen when the reference is also evaluated at that dtype;
+    # the tests compare against a float64 reference, so keeping full fp32
+    # precision here is both more accurate and closer to the reference.
+    delta = x.to(tl.float32) - y.to(tl.float32)
+    denom_self = 1.0 + tl.exp(-delta)
+    denom_other = 1.0 + tl.exp(delta)
     return grad_f32 / denom_self, grad_f32 / denom_other
 
 
@@ -111,7 +112,11 @@ class LogaddexpFunction(torch.autograd.Function):
         self_, other_ = ctx.saved_tensors
         need_self, need_other = ctx.needs_input_grad
         grad_self = grad_other = None
-        if need_self and need_other:
+        if grad_output.numel() == 0:
+            # pointwise_dynamic cannot launch on a zero-size grid.
+            grad_self = torch.zeros_like(self_) if need_self else None
+            grad_other = torch.zeros_like(other_) if need_other else None
+        elif need_self and need_other:
             grad_self, grad_other = logaddexp_backward_func(grad_output, self_, other_)
         elif need_self:
             grad_self = logaddexp_backward_func(grad_output, self_, other_)[0]
@@ -136,6 +141,12 @@ def logaddexp_backward(grad_output, self, other):
             "FlagGems logaddexp backward does not support complex tensors"
         )
     logger.debug("GEMS_TSINGMICRO LOGADDEXP_BACKWARD")
+    if grad_output.numel() == 0:
+        # pointwise_dynamic cannot launch on a zero-size grid.
+        return (
+            torch.zeros_like(self),
+            torch.zeros_like(other),
+        )
     grad_self, grad_other = logaddexp_backward_func(grad_output, self, other)
     return (
         _unbroadcast(grad_self, self.shape).to(self.dtype),

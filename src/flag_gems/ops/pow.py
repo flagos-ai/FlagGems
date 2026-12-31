@@ -27,6 +27,7 @@ from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils import tl_extra_shim as libdevice
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.type_utils import type_promotion
 
 
 @triton.jit
@@ -184,6 +185,8 @@ def pow_func(x, exponent):
 
 
 def pow_tensor_tensor(A, exponent):
+    if _needs_graph_op((A, exponent)):
+        return torch.ops.flag_gems._pow_tensor_tensor_graph_v1.default(A, exponent)
     if torch.is_grad_enabled() and (A.requires_grad or exponent.requires_grad):
         return _PowTensorTensor.apply(A, exponent)
     return _pow_tensor_tensor_raw(A, exponent)
@@ -201,6 +204,8 @@ def pow_func_tensor_scalar(x, exponent):
 
 
 def pow_tensor_scalar(A, exponent):
+    if _needs_graph_op((A,)):
+        return torch.ops.flag_gems._pow_tensor_scalar_graph_v1.default(A, exponent)
     if torch.is_grad_enabled() and (A.requires_grad):
         return _PowTensorScalar.apply(A, exponent)
     return _pow_tensor_scalar_raw(A, exponent)
@@ -218,6 +223,8 @@ def pow_func_scalar_tensor(x, exponent):
 
 
 def pow_scalar(A, exponent):
+    if _needs_graph_op((exponent,)):
+        return torch.ops.flag_gems._pow_scalar_graph_v1.default(A, exponent)
     if torch.is_grad_enabled() and (exponent.requires_grad):
         return _PowScalarTensor.apply(A, exponent)
     return _pow_scalar_raw(A, exponent)
@@ -365,6 +372,12 @@ class _PowTensorTensor(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, exponent, result = ctx.saved_tensors
+        if device.vendor_name == "kunlunxin":
+            from _kunlunxin.utils.pow_backward import _tensor_tensor_backward
+
+            return _tensor_tensor_backward(
+                x, exponent, result, grad, ctx.needs_input_grad
+            )
         # A frozen operand does not need its derivative, temporary buffer, or
         # broadcast reduction. Keep the established arithmetic/rounding order.
         need_x, need_exponent = ctx.needs_input_grad
@@ -373,11 +386,9 @@ class _PowTensorTensor(torch.autograd.Function):
             if values is not None:
                 return values
         if not need_exponent:
-            dx = tensor_tensor_base_gradient(x, exponent, grad)
-            return sum_to_shape(dx, x.shape), None
+            return _tensor_tensor_base_grad(x, exponent, grad), None
         if not need_x:
-            de = tensor_tensor_exponent_gradient(x, exponent, result, grad)
-            return None, sum_to_shape(de, exponent.shape)
+            return None, _tensor_tensor_exponent_grad(x, exponent, result, grad)
         dx, de = tensor_tensor_gradient(x, exponent, result, grad)
         return (sum_to_shape(dx, x.shape), sum_to_shape(de, exponent.shape))
 
@@ -388,6 +399,35 @@ def _half_scalar(value):
         return struct.unpack("e", struct.pack("e", value))[0]
     except OverflowError:
         return math.copysign(math.inf, value)
+
+
+def _tensor_tensor_base_grad(x, exponent, grad):
+    return sum_to_shape(tensor_tensor_base_gradient(x, exponent, grad), x.shape)
+
+
+def _tensor_tensor_exponent_grad(x, exponent, result, grad):
+    return sum_to_shape(
+        tensor_tensor_exponent_gradient(x, exponent, result, grad), exponent.shape
+    )
+
+
+def _tensor_scalar_grad(x, exponent, grad):
+    # CANN converts e and e-1 to half independently. Materialize both
+    # scalar operands before fusion so the compiler cannot elide a cast.
+    multiplier = exponent
+    power_exponent = 0.0
+    if x.device.type == "npu" and grad.dtype == torch.float16:
+        multiplier = _half_scalar(exponent)
+        power_exponent = _half_scalar(exponent - 1)
+    return tensor_scalar_gradient(x, exponent, grad, multiplier, power_exponent)
+
+
+def _scalar_tensor_grad(base, exponent, result, grad):
+    # The NPU multiplies by a scalar log(base) cast to the output dtype.
+    # Keep zero and negative bases on the device path for IEEE semantics.
+    use_half = grad.device.type == "npu" and grad.dtype == torch.float16 and base > 0
+    logbase = _half_scalar(math.log(base)) if use_half else 0.0
+    return scalar_tensor_gradient(base, exponent, result, grad, logbase, use_half)
 
 
 class _PowTensorScalar(torch.autograd.Function):
@@ -401,17 +441,7 @@ class _PowTensorScalar(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (x,) = ctx.saved_tensors
-        # CANN converts e and e-1 to half independently. Materialize both
-        # scalar operands before fusion so the compiler cannot elide a cast.
-        multiplier = ctx.exponent
-        power_exponent = 0.0
-        if x.device.type == "npu" and grad.dtype == torch.float16:
-            multiplier = _half_scalar(ctx.exponent)
-            power_exponent = _half_scalar(ctx.exponent - 1)
-        return (
-            tensor_scalar_gradient(x, ctx.exponent, grad, multiplier, power_exponent),
-            None,
-        )
+        return _tensor_scalar_grad(x, ctx.exponent, grad), None
 
 
 class _PowScalarTensor(torch.autograd.Function):
@@ -426,13 +456,246 @@ class _PowScalarTensor(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         exponent, result = ctx.saved_tensors
-        # The NPU multiplies by a scalar log(base) cast to the output dtype.
-        # Keep zero and negative bases on the device path for IEEE semantics.
-        use_half = (
-            grad.device.type == "npu" and grad.dtype == torch.float16 and ctx.base > 0
+        return None, _scalar_tensor_grad(ctx.base, exponent, result, grad)
+
+
+try:
+    from torch._subclasses.functional_tensor import FunctionalTensor
+except ImportError:
+    FunctionalTensor = ()
+try:
+    from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+except ImportError:
+    _is_fake_tensor = None
+
+
+def _is_graph_tensor(inp: torch.Tensor) -> bool:
+    if (
+        inp.is_meta
+        or hasattr(inp, "fake_mode")
+        or isinstance(inp, FunctionalTensor)
+        or torch._C._functorch.is_functionaltensor(inp)
+    ):
+        return True
+    if _is_fake_tensor is not None:
+        return bool(_is_fake_tensor(inp))
+    return False
+
+
+def _needs_graph_op(tensors) -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    return any(_is_graph_tensor(t) for t in tensors)
+
+
+def _pointwise_meta(kernel, *args):
+    """The tensor pointwise_dynamic allocates for a call of ``kernel``: the promoted
+    dtype, and the layout of the first operand that has the broadcast shape."""
+    schema = kernel.fx
+    *promote, method = schema.output_type(0)
+    _, dtype = type_promotion(*(args[i] for i in promote), type_promotion=method)
+    tensors = [arg for i, arg in enumerate(args) if schema.is_tensor(i)]
+    shape = torch.broadcast_shapes(*(t.shape for t in tensors))
+    like = next((t for t in tensors if t.shape == shape), None)
+    if like is None:
+        return torch.empty(shape, dtype=dtype, device=tensors[0].device)
+    return torch.empty_like(like, dtype=dtype)
+
+
+def _sum_to_shape_meta(grad, shape):
+    # sum_to_shape keeps a tensor of that shape and reduces into a new one otherwise.
+    if tuple(grad.shape) == tuple(shape):
+        return grad
+    return torch.empty(tuple(shape), dtype=grad.dtype, device=grad.device)
+
+
+# The Triton launcher reads data_ptr(), which a traced tensor does not have. These
+# operators are opaque to tracing: the abstract results come from their meta kernels
+# and only real tensors reach the launcher.
+def _pow_tensor_tensor_graph(base, exponent):
+    return _pow_tensor_tensor_raw(base, exponent)
+
+
+def _pow_tensor_scalar_graph(base, exponent):
+    return _pow_tensor_scalar_raw(base, exponent)
+
+
+def _pow_scalar_graph(base, exponent):
+    return _pow_scalar_raw(base, exponent)
+
+
+def _pow_tensor_tensor_base_backward_graph(grad, base, exponent):
+    return _tensor_tensor_base_grad(base, exponent, grad)
+
+
+def _pow_tensor_tensor_exponent_backward_graph(grad, base, exponent, result):
+    return _tensor_tensor_exponent_grad(base, exponent, result, grad)
+
+
+def _pow_tensor_scalar_backward_graph(grad, base, exponent):
+    return _tensor_scalar_grad(base, exponent, grad)
+
+
+def _pow_scalar_backward_graph(grad, base, exponent, result):
+    return _scalar_tensor_grad(base, exponent, result, grad)
+
+
+def _pow_tensor_tensor_meta(base, exponent):
+    return _pointwise_meta(pow_func, base, exponent)
+
+
+def _pow_tensor_scalar_meta(base, exponent):
+    return _pointwise_meta(pow_func_tensor_scalar, base, exponent)
+
+
+def _pow_scalar_meta(base, exponent):
+    return _pointwise_meta(pow_func_scalar_tensor, base, exponent)
+
+
+def _pow_tensor_tensor_base_backward_meta(grad, base, exponent):
+    dx = _pointwise_meta(tensor_tensor_base_gradient, base, exponent, grad)
+    return _sum_to_shape_meta(dx, base.shape)
+
+
+def _pow_tensor_tensor_exponent_backward_meta(grad, base, exponent, result):
+    de = _pointwise_meta(tensor_tensor_exponent_gradient, base, exponent, result, grad)
+    return _sum_to_shape_meta(de, exponent.shape)
+
+
+def _pow_tensor_scalar_backward_meta(grad, base, exponent):
+    return _pointwise_meta(tensor_scalar_gradient, base, exponent, grad, 0, 0.0)
+
+
+def _pow_scalar_backward_meta(grad, base, exponent, result):
+    return _pointwise_meta(
+        scalar_tensor_gradient, base, exponent, result, grad, 0.0, False
+    )
+
+
+def _pow_tensor_tensor_graph_setup_context(ctx, inputs, output):
+    base, exponent = inputs
+    ctx.save_for_backward(base, exponent, output)
+    # A frozen operand does not need its derivative, as in eager mode.
+    ctx.base_requires_grad = base.requires_grad
+    ctx.exponent_requires_grad = exponent.requires_grad
+
+
+def _pow_tensor_tensor_graph_backward(ctx, grad):
+    base, exponent, result = ctx.saved_tensors
+    ops = torch.ops.flag_gems
+    return (
+        (
+            ops._pow_tensor_tensor_base_backward_graph_v1.default(grad, base, exponent)
+            if ctx.base_requires_grad
+            else None
+        ),
+        (
+            ops._pow_tensor_tensor_exponent_backward_graph_v1.default(
+                grad, base, exponent, result
+            )
+            if ctx.exponent_requires_grad
+            else None
+        ),
+    )
+
+
+def _pow_tensor_scalar_graph_setup_context(ctx, inputs, output):
+    base, exponent = inputs
+    ctx.save_for_backward(base)
+    ctx.exponent = exponent
+
+
+def _pow_tensor_scalar_graph_backward(ctx, grad):
+    (base,) = ctx.saved_tensors
+    ops = torch.ops.flag_gems
+    return (
+        ops._pow_tensor_scalar_backward_graph_v1.default(grad, base, ctx.exponent),
+        None,
+    )
+
+
+def _pow_scalar_graph_setup_context(ctx, inputs, output):
+    base, exponent = inputs
+    ctx.base = base
+    ctx.save_for_backward(exponent, output)
+
+
+def _pow_scalar_graph_backward(ctx, grad):
+    exponent, result = ctx.saved_tensors
+    return (
+        None,
+        torch.ops.flag_gems._pow_scalar_backward_graph_v1.default(
+            grad, ctx.base, exponent, result
+        ),
+    )
+
+
+# custom_op cannot declare a Scalar argument, and the type of the Python scalar decides
+# the result dtype of an integer base, so the schemas are the ones of aten::pow. The
+# module can be executed more than once in one process, and Library.define raises on a
+# duplicate schema, so register only the first time.
+if not hasattr(torch.ops.flag_gems, "_pow_tensor_tensor_graph_v1"):
+    _POW_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
+
+    def _define(name, schema, impl, meta, backward=None, setup_context=None):
+        _POW_GRAPH_LIBRARY.define(
+            f"{name}{schema}", tags=(torch.Tag.pt2_compliant_tag,)
         )
-        logbase = _half_scalar(math.log(ctx.base)) if use_half else 0.0
-        return (
-            None,
-            scalar_tensor_gradient(ctx.base, exponent, result, grad, logbase, use_half),
-        )
+        _POW_GRAPH_LIBRARY.impl(name, impl, "CompositeExplicitAutograd")
+        _POW_GRAPH_LIBRARY.impl(name, meta, "Meta")
+        if backward is not None:
+            torch.library.register_autograd(
+                getattr(getattr(torch.ops.flag_gems, name), "default"),
+                backward,
+                setup_context=setup_context,
+                lib=_POW_GRAPH_LIBRARY,
+            )
+
+    _define(
+        "_pow_tensor_tensor_graph_v1",
+        "(Tensor base, Tensor exponent) -> Tensor",
+        _pow_tensor_tensor_graph,
+        _pow_tensor_tensor_meta,
+        _pow_tensor_tensor_graph_backward,
+        _pow_tensor_tensor_graph_setup_context,
+    )
+    _define(
+        "_pow_tensor_tensor_base_backward_graph_v1",
+        "(Tensor grad, Tensor base, Tensor exponent) -> Tensor",
+        _pow_tensor_tensor_base_backward_graph,
+        _pow_tensor_tensor_base_backward_meta,
+    )
+    _define(
+        "_pow_tensor_tensor_exponent_backward_graph_v1",
+        "(Tensor grad, Tensor base, Tensor exponent, Tensor result) -> Tensor",
+        _pow_tensor_tensor_exponent_backward_graph,
+        _pow_tensor_tensor_exponent_backward_meta,
+    )
+    _define(
+        "_pow_tensor_scalar_graph_v1",
+        "(Tensor base, Scalar exponent) -> Tensor",
+        _pow_tensor_scalar_graph,
+        _pow_tensor_scalar_meta,
+        _pow_tensor_scalar_graph_backward,
+        _pow_tensor_scalar_graph_setup_context,
+    )
+    _define(
+        "_pow_tensor_scalar_backward_graph_v1",
+        "(Tensor grad, Tensor base, Scalar exponent) -> Tensor",
+        _pow_tensor_scalar_backward_graph,
+        _pow_tensor_scalar_backward_meta,
+    )
+    _define(
+        "_pow_scalar_graph_v1",
+        "(Scalar base, Tensor exponent) -> Tensor",
+        _pow_scalar_graph,
+        _pow_scalar_meta,
+        _pow_scalar_graph_backward,
+        _pow_scalar_graph_setup_context,
+    )
+    _define(
+        "_pow_scalar_backward_graph_v1",
+        "(Tensor grad, Scalar base, Tensor exponent, Tensor result) -> Tensor",
+        _pow_scalar_backward_graph,
+        _pow_scalar_backward_meta,
+    )

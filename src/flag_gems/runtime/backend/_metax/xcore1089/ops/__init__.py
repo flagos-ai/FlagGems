@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .argmin import argmin
+from .cosine_similarity import cosine_similarity
 from .count_nonzero import count_nonzero
 
-__all__ = ["argmin", "count_nonzero"]
+__all__ = ["argmin", "cosine_similarity", "count_nonzero"]

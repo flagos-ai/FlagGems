@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sgn import _sgn_resize_alias
+from flag_gems.ops.sgn import sgn_backward as _sgn_backward
 from flag_gems.runtime import torch_device_fn
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -276,26 +278,53 @@ def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
         if out.data_ptr() != x.data_ptr():
             out.copy_(x)
         return out
-    if x.numel() <= _SMALL_NUMEL and x.is_contiguous() and out.is_contiguous():
+
+    # The real kernels are dense-only. Run non-contiguous views (padded or
+    # transposed slices) through contiguous buffers and copy back so the
+    # strided/gather lowering never addresses past a masked tail, and the
+    # destination's layout and surrounding storage stay intact.
+    x_work = x if x.is_contiguous() else x.contiguous()
+    out_work = out
+    if not out.is_contiguous():
+        out_work = torch.empty_like(x_work, memory_format=torch.contiguous_format)
+    if x_work.numel() <= _SMALL_NUMEL:
         _sgn_small_kernel[grid](
-            x.view(-1),
-            out.view(-1),
-            x.numel(),
+            x_work.view(-1),
+            out_work.view(-1),
+            x_work.numel(),
             BLOCK_SIZE=1024,
         )
-        return out
-    if x.dtype == torch.bfloat16:
-        _sgn_func_bf16(x, out0=out)
-        return out
-    _sgn_func(x, out0=out)
+    elif x_work.dtype == torch.bfloat16:
+        _sgn_func_bf16(x_work, out0=out_work)
+    else:
+        _sgn_func(x_work, out0=out_work)
+    if out_work is not out:
+        out.copy_(out_work)
     return out
+
+
+class SgnAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = _sgn_impl(x, torch.empty_like(x))
+        ctx.save_for_backward(x, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, result = ctx.saved_tensors
+        return _sgn_backward(x, grad_output, result)
 
 
 def sgn(x: torch.Tensor):
     logger.debug("GEMS_KUNLUNXIN SGN")
+    if torch.is_grad_enabled() and isinstance(x, torch.Tensor) and x.requires_grad:
+        return SgnAutogradFunction.apply(x)
     return _sgn_impl(x, torch.empty_like(x))
 
 
 def sgn_out(x: torch.Tensor, *, out: torch.Tensor):
     logger.debug("GEMS_KUNLUNXIN SGN_OUT")
+    if x.device == out.device and x.dtype == out.dtype and _sgn_resize_alias(x, out):
+        x = x.clone(memory_format=torch.contiguous_format)
     return _sgn_impl(x, out)

@@ -224,7 +224,25 @@ def cumsum_(inp, dim, *, dtype=None):
         )
 
     nd = inp.ndim
+    fast_dtypes = (
+        torch.float16,
+        torch.float32,
+        torch.bfloat16,
+        torch.int16,
+        torch.int32,
+    )
+    # 0-d inputs, dtypes outside the handwritten kernel's dtype set (int8,
+    # uint8, int64, float64, bool) and non-contiguous views fall back to the
+    # generic implementation, which already has the exact dtype/wraparound and
+    # strided-offset contracts.
+    if nd == 0 or inp.dtype not in fast_dtypes or not inp.is_contiguous():
+        from flag_gems.ops.cumsum_ import cumsum_ as generic_cumsum_
+
+        return generic_cumsum_(inp, dim, dtype=dtype)
+
     d = int(dim)
+    if nd == 0 and d in (-1, 0):
+        return inp
     if d < 0:
         d += nd
     if d < 0 or d >= nd:
