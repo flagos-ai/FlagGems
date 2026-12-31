@@ -124,6 +124,30 @@ def _dense_attn_fwd(
     tl.store(M + head * N + rows, maximum + tl.math.log2(total))
 
 
+def _mask_strides(mask, query, key):
+    if mask is None:
+        return (0, 0, 0, 0)
+    if mask.device != query.device or mask.dtype not in (
+        torch.bool,
+        torch.float32,
+        query.dtype,
+    ):
+        raise ValueError(
+            "Expected a boolean or floating attention mask on the query device"
+        )
+    # expand is a view. Broadcast dimensions have stride zero.
+    return mask.expand(*query.shape[:3], key.shape[2]).stride()
+
+
+@triton.jit
+def _apply_attn_mask(scores, ptrs, valid):
+    # Scores and saved log-sum-exp use base 2. Additive biases use base e.
+    bias = tl.load(ptrs, mask=valid, other=0)
+    if ptrs.dtype.element_ty == tl.int1:
+        return tl.where(bias, scores, -float("inf"))
+    return scores + bias.to(tl.float32) * 1.4426950408889634
+
+
 # Modified from Triton tutorial: https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html
 @triton.jit
 def _attn_fwd_inner(
@@ -176,40 +200,27 @@ def _attn_fwd_inner(
             value = tl.load(V_block_ptr, mask=kv_load_mask[:, None], other=0.0)
 
         qk = tl.dot(query, key, allow_tf32=False)
-        # incase not divisible.
+        qk *= qk_scale * LOG2E
         qk = tl.where(kv_load_mask[None, :], qk, -float("inf"))
-        # qk = qk.to(tl.float32)
-
         if HAS_ATTN_MASK:
-            attn_mask = tl.load(
-                mask_block_ptr,
-                mask=q_load_mask[:, None] & kv_load_mask[None, :],
-                other=0.0,
+            qk = _apply_attn_mask(
+                qk, mask_block_ptr, q_load_mask[:, None] & kv_load_mask[None, :]
             )
-
         if STAGE == 2:
             mask = offs_m[:, None] >= (start_n + offs_n[None, :])
+            qk = tl.where(mask, qk, -float("inf"))
 
-            if HAS_ATTN_MASK:
-                qk = qk * qk_scale + attn_mask
-                qk *= LOG2E
-                qk = qk + tl.where(mask, 0, -1.0e6)
-            else:
-                qk = qk * qk_scale * LOG2E + tl.where(mask, 0, -1.0e6)
-
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk -= m_ij[:, None]
-        else:
-            qk *= qk_scale * LOG2E
-            if HAS_ATTN_MASK:
-                qk = qk + attn_mask
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
+        m_ij = tl.maximum(m_i, tl.max(qk, 1))
+        normalizer = m_ij
+        if HAS_ATTN_MASK:
+            # Fully hidden tiles must not generate -inf - (-inf).
+            normalizer = tl.where(m_ij == -float("inf"), 0.0, m_ij)
+        qk -= normalizer[:, None]
 
         p = tl.math.exp2(qk)
         l_ij = tl.sum(p, 1)
         # -- update m_i and l_i
-        alpha = tl.math.exp2(m_i - m_ij)
+        alpha = tl.math.exp2(m_i - normalizer)
         l_i = l_i * alpha + l_ij
         # -- update output accumulator --
         acc = acc * alpha[:, None]
@@ -249,10 +260,18 @@ SMALL_HEAD_DIM_CONFIGS = [
 configs += SMALL_HEAD_DIM_CONFIGS
 
 
+def _prune_fwd_configs(configs, named_args, **kwargs):
+    # The gfx936 compiler cannot pipeline the extra mask load at four stages.
+    if kwargs.get("HAS_ATTN_MASK", named_args.get("HAS_ATTN_MASK", False)):
+        return [config for config in configs if config.num_stages < 4]
+    return configs
+
+
 @libentry()
 @libtuner(
     configs=list(filter(partial(keep, must_keep=SMALL_HEAD_DIM_CONFIGS), configs)),
-    key=["KV_CTX", "HEAD_DIM"],
+    key=["KV_CTX", "HEAD_DIM", "HAS_ATTN_MASK"],
+    prune_configs_by={"early_config_prune": _prune_fwd_configs},
 )
 @triton.jit
 def _attn_fwd(
@@ -429,6 +448,8 @@ def _attn_fwd(
         )
     # epilogue
     m_i += tl.math.log2(l_i)
+    if HAS_ATTN_MASK:
+        l_i = tl.where(l_i == 0.0, 1.0, l_i)
     acc = acc / l_i[:, None]
     m_ptrs = M + off_hz * Q_CTX + offs_m
     tl.store(m_ptrs, m_i, mask=q_load_mask)
@@ -463,6 +484,9 @@ def _attn_bwd_preprocess(
 # The main inner-loop logic for computing dK and dV.
 @triton.jit
 def _attn_bwd_dkdv(
+    attn_mask,
+    stride_mask_q,
+    stride_mask_k,
     dk,
     dv,  #
     Q,
@@ -520,6 +544,16 @@ def _attn_bwd_dkdv(
         qkT = tl.dot(key, qT)  # (BLOCK_N1, BLOCK_M1)
         m = tl.broadcast_to(m[None, :], (BLOCK_N1, BLOCK_M1))  # (BLOCK_N1, BLOCK_M1)
         m = tl.where(offs_n_mask[:, None], m, float("inf"))  # (BLOCK_N1, BLOCK_M1)
+        if attn_mask is not None:
+            ptrs = (
+                attn_mask
+                + offs_m[None, :] * stride_mask_q
+                + offs_n[:, None] * stride_mask_k
+            )
+            qkT = _apply_attn_mask(
+                qkT, ptrs, offs_m_mask[None, :] & offs_n_mask[:, None]
+            )
+            m = tl.where(m == -float("inf"), float("inf"), m)
         pT = tl.math.exp2(qkT - m)
         # pT = tl.math.exp2(qkT - m[None, :])
 
@@ -561,6 +595,9 @@ def _attn_bwd_dkdv(
 # the main inner-loop logic for computing dQ
 @triton.jit
 def _attn_bwd_dq(
+    attn_mask,
+    stride_mask_q,
+    stride_mask_k,
     dq,
     query,
     K,
@@ -603,6 +640,14 @@ def _attn_bwd_dq(
         kT = tl.load(kT_ptrs, mask=offs_n_mask[None, :], other=0.0)
         vT = tl.load(vT_ptrs, mask=offs_n_mask[None, :], other=0.0)
         qk = tl.dot(query, kT)
+        if attn_mask is not None:
+            ptrs = (
+                attn_mask
+                + offs_m[:, None] * stride_mask_q
+                + offs_n[None, :] * stride_mask_k
+            )
+            qk = _apply_attn_mask(qk, ptrs, offs_m_mask[:, None] & offs_n_mask[None, :])
+            m = tl.where(m == -float("inf"), float("inf"), m)
         p = tl.math.exp2(qk - m)
         mask = (offs_m < Q_CTX)[:, None] & (offs_n < KV_CTX)[None, :]
         # Autoregressive masking.
@@ -680,6 +725,11 @@ def _prune_bwd_configs(configs, named_args, **kwargs):
 )
 @triton.jit
 def _attn_bwd(
+    attn_mask,
+    stride_mask_b,
+    stride_mask_h,
+    stride_mask_q,
+    stride_mask_k,
     Q,
     K,
     V,
@@ -720,6 +770,12 @@ def _attn_bwd(
     batch_id = bhid // H
     q_head_id = bhid % H
     kv_head_id = q_head_id // GROUP_HEAD
+    if attn_mask is not None:
+        attn_mask += (
+            batch_id.to(tl.int64) * stride_mask_b
+            + q_head_id.to(tl.int64) * stride_mask_h
+        )
+
     adj = (stride_h * q_head_id + stride_z * batch_id).to(tl.int64)
     kv_adj = (kv_stride_h * kv_head_id + kv_stride_z * batch_id).to(tl.int64)
     dk_adj = (dk_stride_h * q_head_id + dk_stride_z * batch_id).to(tl.int64)
@@ -774,6 +830,9 @@ def _attn_bwd(
                 end_m = min(start_m + BLOCK_N1, Q_CTX)
                 num_steps = (end_m - start_m + MASK_BLOCK_M1 - 1) // MASK_BLOCK_M1
                 dk, dv = _attn_bwd_dkdv(
+                    attn_mask,
+                    stride_mask_q,
+                    stride_mask_k,
                     dk,
                     dv,  #
                     Q,
@@ -805,6 +864,9 @@ def _attn_bwd(
         num_steps = (remaining_m + BLOCK_M1 - 1) // BLOCK_M1
         if num_steps > 0:
             dk, dv = _attn_bwd_dkdv(
+                attn_mask,
+                stride_mask_q,
+                stride_mask_k,
                 dk,
                 dv,  #
                 Q,
@@ -869,6 +931,9 @@ def _attn_bwd(
 
             if num_steps > 0:
                 dq = _attn_bwd_dq(
+                    attn_mask,
+                    stride_mask_q,
+                    stride_mask_k,
                     dq,
                     query,
                     K,
@@ -896,6 +961,9 @@ def _attn_bwd(
 
         if stage2_num_steps > 0:
             dq = _attn_bwd_dq(
+                attn_mask,
+                stride_mask_q,
+                stride_mask_k,
                 dq,
                 query,
                 K,
@@ -964,20 +1032,13 @@ def scaled_dot_product_attention_forward(
         1,
     )
 
-    if attn_mask is not None:
-        HAS_ATTN_MASK = True
-        if attn_mask.dtype == torch.bool:
-            attn_mask = attn_mask.to(query.dtype) * -1.0e6
-        stride_attn_mask_batch = attn_mask.stride(0)
-        stride_attn_mask_head = attn_mask.stride(1)
-        stride_attn_mask_q_seqlen = attn_mask.stride(2)
-        stride_attn_mask_kv_seqlen = attn_mask.stride(3)
-    else:
-        HAS_ATTN_MASK = False
-        stride_attn_mask_batch = 1
-        stride_attn_mask_head = 1
-        stride_attn_mask_q_seqlen = 1
-        stride_attn_mask_kv_seqlen = 1
+    HAS_ATTN_MASK = attn_mask is not None
+    (
+        stride_attn_mask_batch,
+        stride_attn_mask_head,
+        stride_attn_mask_q_seqlen,
+        stride_attn_mask_kv_seqlen,
+    ) = _mask_strides(attn_mask, query, key)
 
     M = torch.empty(
         (query.shape[0], query.shape[1], query.shape[2]),
@@ -1009,7 +1070,10 @@ def scaled_dot_product_attention_forward(
             _transpose_attn_value[(seq_len // 64, HEAD_DIM_K // 64, heads)](
                 value, packed, seq_len, HEAD_DIM_K, 64, num_warps=4, num_stages=1
             )
-            block_m, block_n = (64, 64) if is_causal else (128, 32)
+            # For smaller heads, double the noncausal key tile to halve
+            # online softmax updates. Keep square tiles on the causal diagonal.
+            block_m = 64 if is_causal else 128
+            block_n = 64 if is_causal or HEAD_DIM_K == 64 else 32
             _dense_attn_fwd[(seq_len // block_m, heads)](
                 query,
                 key,
@@ -1098,7 +1162,7 @@ def scaled_dot_product_attention_backward(
     else:
         sm_scale = scale
 
-    assert do.is_contiguous()
+    do = do.contiguous()
     assert (
         query.is_contiguous()
         and key.is_contiguous()
@@ -1164,6 +1228,8 @@ def scaled_dot_product_attention_backward(
     )
 
     _attn_bwd[grid](
+        attn_mask,
+        *_mask_strides(attn_mask, query, key),
         query,
         arg_k,
         value,
@@ -1227,7 +1293,7 @@ class ScaleDotProductAttention(torch.autograd.Function):
             enable_gqa,
         )
 
-        ctx.save_for_backward(query, key, value, o, M)
+        ctx.save_for_backward(query, key, value, o, M, attn_mask)
         ctx.sm_scale = sm_scale
         ctx.causal = is_causal
         ctx.enable_gqa = enable_gqa
@@ -1235,7 +1301,7 @@ class ScaleDotProductAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, do):
-        query, key, value, o, M = ctx.saved_tensors
+        query, key, value, o, M, attn_mask = ctx.saved_tensors
         is_causal = ctx.causal
         enable_gqa = ctx.enable_gqa
         sm_scale = ctx.sm_scale
@@ -1246,7 +1312,7 @@ class ScaleDotProductAttention(torch.autograd.Function):
             value,
             o,
             M,
-            attn_mask=None,
+            attn_mask=attn_mask,
             dropout_p=0.0,
             is_causal=is_causal,
             scale=sm_scale,
