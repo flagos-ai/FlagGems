@@ -3,7 +3,7 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  combined_pow:
+  standalone_pow:
     runs-on: cann9
     timeout-minutes: 60
     defaults:
@@ -12,19 +12,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 1f5189264989d1cdcfd4bd333d0966567b830130
+          ref: 1aec9d8674de3dc0a259e578e6b6e087eac96d20
       - uses: flagos-ai/FlagOps/actions/setup-project@main
         with:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Three reported pow parameters
+      - name: Original pow dispatch, compilation, logging and layout parameters
         run: |
           source .venv/bin/activate
           git rev-parse HEAD
           export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
           export TRITON_CACHE_DIR="$(mktemp -d)"
-          python -m pytest -v 'tests/test_pow.py::test_pow_torch_compile_training[dtype0-aot_eager-Tensor_Tensor]' 'tests/test_pow.py::test_pow_real_tensors_keep_triton[dtype2-Scalar]' 'tests/test_pow.py::test_pow_torch_compile_tensor_tensor_frozen_operand[aot_eager-needs0]'
+          python -m pytest -v 'tests/test_pow.py::test_pow_torch_compile_training[dtype0-aot_eager-Tensor_Tensor]' 'tests/test_pow.py::test_pow_real_tensors_keep_triton[dtype2-Scalar]' 'tests/test_pow.py::test_pow_torch_compile_tensor_tensor_frozen_operand[aot_eager-needs0]' tests/test_pow.py::test_pow_torch_compile_dispatches_gems_kernel 'tests/test_pow.py::test_pow_meta_matches_kernel[Tensor_Scalar-transposed]' 'tests/test_pow.py::test_pow_meta_matches_kernel[Tensor_Tensor-transposed]'
       - name: Complete pow dispatch suite
         run: |
           source .venv/bin/activate
@@ -32,102 +32,3 @@ jobs:
           export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
           export TRITON_CACHE_DIR="$(mktemp -d)"
           python -m pytest -v tests/test_pow.py
-  paired_strided_benchmark:
-    runs-on: cann9
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash --login -e -o pipefail {0}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 83161e0c6c34af8cc71d5047f5a2e729be957ea9
-      - uses: flagos-ai/FlagOps/actions/setup-project@main
-        with:
-          backend: ascend-cann900
-          vllm-version: '0.21.0'
-          gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Benchmark pre_strides
-        run: |
-          git fetch --depth=1 origin e02fee75cdc8613d5e8c087ffd919c5923e4f076
-          git checkout --detach e02fee75cdc8613d5e8c087ffd919c5923e4f076
-          source .venv/bin/activate
-          git rev-parse HEAD
-          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
-          export TRITON_CACHE_DIR="$(mktemp -d)"
-          python - <<'PYBENCH'
-          import statistics, time
-          import torch
-          import flag_gems
-          for rows,cols in [(16,16),(64,64),(256,256),(1024,256)]:
-              x=torch.rand((2*rows,cols),device=flag_gems.device)[::2]
-              try:
-                  for _ in range(5): flag_gems.atanh(x)
-                  torch.npu.synchronize()
-                  samples=[]
-                  for _ in range(9):
-                      torch.npu.synchronize()
-                      start=time.perf_counter()
-                      for _ in range(25): flag_gems.atanh(x)
-                      torch.npu.synchronize()
-                      samples.append((time.perf_counter()-start)*1e6/25)
-                  print('TIMING',rows,cols,'median_us',round(statistics.median(samples),2),flush=True)
-              except Exception as exc:
-                  print('TIMING',rows,cols,'compile_or_run_error',type(exc).__name__,str(exc)[-600:],flush=True)
-          PYBENCH
-      - name: Benchmark daily
-        run: |
-          git fetch --depth=1 origin 68b09a867565b480673cbcdaebd1ffdf02f3dd34
-          git checkout --detach 68b09a867565b480673cbcdaebd1ffdf02f3dd34
-          source .venv/bin/activate
-          git rev-parse HEAD
-          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
-          export TRITON_CACHE_DIR="$(mktemp -d)"
-          python - <<'PYBENCH'
-          import statistics, time
-          import torch
-          import flag_gems
-          for rows,cols in [(16,16),(64,64),(256,256),(1024,256)]:
-              x=torch.rand((2*rows,cols),device=flag_gems.device)[::2]
-              try:
-                  for _ in range(5): flag_gems.atanh(x)
-                  torch.npu.synchronize()
-                  samples=[]
-                  for _ in range(9):
-                      torch.npu.synchronize()
-                      start=time.perf_counter()
-                      for _ in range(25): flag_gems.atanh(x)
-                      torch.npu.synchronize()
-                      samples.append((time.perf_counter()-start)*1e6/25)
-                  print('TIMING',rows,cols,'median_us',round(statistics.median(samples),2),flush=True)
-              except Exception as exc:
-                  print('TIMING',rows,cols,'compile_or_run_error',type(exc).__name__,str(exc)[-600:],flush=True)
-          PYBENCH
-      - name: Benchmark bounded
-        run: |
-          git fetch --depth=1 origin 83161e0c6c34af8cc71d5047f5a2e729be957ea9
-          git checkout --detach 83161e0c6c34af8cc71d5047f5a2e729be957ea9
-          source .venv/bin/activate
-          git rev-parse HEAD
-          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
-          export TRITON_CACHE_DIR="$(mktemp -d)"
-          python - <<'PYBENCH'
-          import statistics, time
-          import torch
-          import flag_gems
-          for rows,cols in [(16,16),(64,64),(256,256),(1024,256)]:
-              x=torch.rand((2*rows,cols),device=flag_gems.device)[::2]
-              try:
-                  for _ in range(5): flag_gems.atanh(x)
-                  torch.npu.synchronize()
-                  samples=[]
-                  for _ in range(9):
-                      torch.npu.synchronize()
-                      start=time.perf_counter()
-                      for _ in range(25): flag_gems.atanh(x)
-                      torch.npu.synchronize()
-                      samples.append((time.perf_counter()-start)*1e6/25)
-                  print('TIMING',rows,cols,'median_us',round(statistics.median(samples),2),flush=True)
-              except Exception as exc:
-                  print('TIMING',rows,cols,'compile_or_run_error',type(exc).__name__,str(exc)[-600:],flush=True)
-          PYBENCH
