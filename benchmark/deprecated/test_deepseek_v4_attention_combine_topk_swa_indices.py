@@ -17,17 +17,14 @@ import torch
 
 from flag_gems import combine_topk_swa_indices
 
-try:
-    from vllm.v1.attention.ops.deepseek_v4_ops import (
-        combine_topk_swa_indices as vllm_combine_topk_swa_indices,
-    )
-
-    _HAS_VLLM_COMBINE_TOPK_SWA_INDICES = True
-except Exception:
-    vllm_combine_topk_swa_indices = None
-    _HAS_VLLM_COMBINE_TOPK_SWA_INDICES = False
-
 from .. import base
+
+if __package__ == "flaggems_benchmark.deprecated":
+    from flaggems_tests.deprecated.deepseek_v4_ref import get_vllm_reference
+else:
+    from tests.deprecated.deepseek_v4_ref import get_vllm_reference
+
+vllm_combine_topk_swa_indices = get_vllm_reference("combine_topk_swa_indices")
 
 
 class CombineTopkSwaIndicesBenchmark(base.Benchmark):
@@ -91,8 +88,8 @@ class CombineTopkSwaIndicesBenchmark(base.Benchmark):
 
 
 @pytest.mark.skipif(
-    (not torch.cuda.is_available()) or (not _HAS_VLLM_COMBINE_TOPK_SWA_INDICES),
-    reason="requires cuda and vllm deepseek_v4_ops.combine_topk_swa_indices",
+    (not torch.cuda.is_available()) or (vllm_combine_topk_swa_indices is None),
+    reason="requires cuda and a vLLM combine_topk_swa_indices reference",
 )
 def test_combine_topk_swa_indices_benchmark():
     CombineTopkSwaIndicesBenchmark().run()

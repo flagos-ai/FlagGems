@@ -18,17 +18,14 @@ import torch
 from flag_gems import dequantize_and_gather_k_cache
 from flag_gems.utils.device_info import get_device_capability
 
-try:
-    from vllm.v1.attention.ops.deepseek_v4_ops import (
-        dequantize_and_gather_k_cache as vllm_dequantize_and_gather_k_cache,
-    )
-
-    _HAS_VLLM_DEQUANTIZE_AND_GATHER_K_CACHE = True
-except Exception:
-    vllm_dequantize_and_gather_k_cache = None
-    _HAS_VLLM_DEQUANTIZE_AND_GATHER_K_CACHE = False
-
 from .. import base
+
+if __package__ == "flaggems_benchmark.deprecated":
+    from flaggems_tests.deprecated.deepseek_v4_ref import get_vllm_reference
+else:
+    from tests.deprecated.deepseek_v4_ref import get_vllm_reference
+
+vllm_dequantize_and_gather_k_cache = get_vllm_reference("dequantize_and_gather_k_cache")
 
 
 def is_support_fp8e4nv():
@@ -129,8 +126,8 @@ class DequantizeAndGatherKCacheBenchmark(base.Benchmark):
 @pytest.mark.skipif(
     (not torch.cuda.is_available())
     or (not is_support_fp8e4nv())
-    or (not _HAS_VLLM_DEQUANTIZE_AND_GATHER_K_CACHE),
-    reason="requires cuda with fp8e4nv support and vllm deepseek_v4_ops.dequantize_and_gather_k_cache",
+    or (vllm_dequantize_and_gather_k_cache is None),
+    reason="requires cuda with fp8e4nv support and a vLLM dequantize_and_gather_k_cache reference",
 )
 def test_dequantize_and_gather_k_cache_benchmark():
     DequantizeAndGatherKCacheBenchmark().run()

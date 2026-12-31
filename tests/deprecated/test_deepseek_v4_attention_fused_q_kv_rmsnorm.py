@@ -18,15 +18,9 @@ import torch
 import flag_gems.testing as fg_testing
 from flag_gems import fused_q_kv_rmsnorm
 
-try:
-    from vllm.v1.attention.ops.deepseek_v4_ops import (
-        fused_q_kv_rmsnorm as vllm_fused_q_kv_rmsnorm,
-    )
+from .deepseek_v4_ref import get_vllm_reference
 
-    _HAS_VLLM_FUSED_Q_KV_RMSNORM = True
-except Exception:
-    vllm_fused_q_kv_rmsnorm = None
-    _HAS_VLLM_FUSED_Q_KV_RMSNORM = False
+vllm_fused_q_kv_rmsnorm = get_vllm_reference("fused_q_kv_rmsnorm")
 
 
 def _has_cuda() -> bool:
@@ -69,8 +63,8 @@ def test_fused_q_kv_rmsnorm_accuracy(tokens, qdim, kvdim):
 
 @pytest.mark.fused_q_kv_rmsnorm
 @pytest.mark.skipif(
-    (not _has_cuda()) or (not _HAS_VLLM_FUSED_Q_KV_RMSNORM),
-    reason="requires cuda and vllm deepseek_v4_ops.fused_q_kv_rmsnorm",
+    (not _has_cuda()) or (vllm_fused_q_kv_rmsnorm is None),
+    reason="requires cuda and a vLLM fused_q_kv_rmsnorm reference",
 )
 def test_fused_q_kv_rmsnorm_vllm_accuracy():
     device = "cuda"
