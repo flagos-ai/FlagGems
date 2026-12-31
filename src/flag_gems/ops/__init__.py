@@ -1956,7 +1956,7 @@ from flag_gems.ops.unfold_backward import unfold_backward
 from flag_gems.ops.unfold_copy import unfold_copy
 from flag_gems.ops.uniform import uniform, uniform_
 from flag_gems.ops.uniform_backward import uniform_backward
-from flag_gems.ops.unique import _unique2
+from flag_gems.ops.unique import _unique2, unique2
 from flag_gems.ops.unique_consecutive import unique_consecutive
 from flag_gems.ops.unique_dim import unique_dim
 from flag_gems.ops.unique_dim_consecutive import unique_dim_consecutive
@@ -3984,6 +3984,7 @@ __all__ = [
     "uniform",
     "uniform_",
     "uniform_backward",
+    "unique2",
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",
