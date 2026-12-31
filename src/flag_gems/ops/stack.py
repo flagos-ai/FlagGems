@@ -89,30 +89,34 @@ class _Stack(torch.autograd.Function):
     narrowed along the stacked dim, matching ATen."""
 
     @staticmethod
-    def forward(ctx, dim, *tensors):
+    def forward(ctx, impl, dim, *tensors):
         ctx.dim = dim
         ctx.num_tensors = len(tensors)
-        return _stack_impl(list(tensors), dim)
+        return impl(list(tensors), dim)
 
     @staticmethod
     def backward(ctx, grad_output):
         grads = [
-            grad_output.select(ctx.dim, i) if ctx.needs_input_grad[i + 1] else None
+            grad_output.select(ctx.dim, i) if ctx.needs_input_grad[i + 2] else None
             for i in range(ctx.num_tensors)
         ]
-        # one leading None for the non-tensor dim argument
-        return (None,) + tuple(grads)
+        return (None, None, *grads)
 
 
 def stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS STACK")
+    return _stack_with_grad(_stack_impl, tensors, dim)
+
+
+def _stack_with_grad(impl, tensors, dim):
+    """Keep the backend forward kernel and share the stack gradient rule."""
     if torch.is_grad_enabled() and any(
         torch.is_tensor(t) and t.requires_grad for t in tensors
     ):
-        return _Stack.apply(dim, *tensors)
-    return _stack_impl(tensors, dim)
+        return _Stack.apply(impl, dim, *tensors)
+    return impl(tensors, dim)
 
 
 def _stack_impl(

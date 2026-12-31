@@ -19,7 +19,6 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
-from flag_gems.ops.scatter import _can_use_dense_scatter
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.shape_utils import (
@@ -57,30 +56,15 @@ def generate_scatter_kernel(
 
     code.writeline("def heur_block(args):")
     with code.indent():
-        # Overwrite has no atomic ordering constraint for unique destinations.
-        # For work within one legacy vector block, reuse the GCU300 indirect
-        # scatter-add tile instead of executing eight mostly empty blocks.
-        code.writeline(
-            'if not args["IS_ADD"] and not args["IS_MUL"] and args["N"] <= 16384:'
-        )
-        with code.indent():
-            code.writeline("return 128")
+        # TODO: tune the block size
         code.writeline("return 16384")
     code.newline()
     code.newline()
 
     code.writeline("def loop_count(args):")
     with code.indent():
-        # Preserve the existing reduction launch order and large-work policy.
-        # For overwrite, unroll only the number of actually needed blocks.
-        code.writeline('if args["IS_ADD"] or args["IS_MUL"]:')
-        with code.indent():
-            code.writeline("return 8")
-        code.writeline("block = heur_block(args)")
-        code.writeline("if block == 128:")
-        with code.indent():
-            code.writeline("return 1")
-        code.writeline('return max(1, min(8, triton.cdiv(args["N"], block)))')
+        # TODO: tune the loop Count
+        code.writeline("return 8")
     code.newline()
     code.newline()
 
@@ -377,15 +361,6 @@ _scatter_func = ScatterFunction()
 
 
 def scatter(inp, dim, index, src, reduce=None):
-    needs_grad = (
-        reduce is None
-        and torch.is_grad_enabled()
-        and (inp.requires_grad or src.requires_grad)
-    )
-    if needs_grad or reduce == "add" or not _can_use_dense_scatter(inp, index, src):
-        from flag_gems.ops.scatter import scatter as common_scatter
-
-        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ENFLAME_GCU300 SCATTER")
     out = inp.clone()
 
@@ -421,10 +396,6 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
-    if reduce == "add" or not _can_use_dense_scatter(inp, index, src):
-        from flag_gems.ops.scatter import scatter_ as common_scatter
-
-        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ENFLAME_GCU300 SCATTER_")
     out = inp
 

@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def exp_func(x):
-    return tl.exp(x.to(tl.float32))
+    # tl.exp supports fp32/fp64 but not fp16/bf16, so widen only the narrow
+    # types; fp64 must stay fp64 or exp(700) overflows the double limit.
+    if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+        x = x.to(tl.float32)
+    return tl.exp(x)
 
 
 def exp(A):

@@ -42,7 +42,7 @@ def _native_op(padded, offsets, ragged_idx):
 
 
 def _gems_op(padded, offsets, ragged_idx):
-    return flag_gems._nested_from_padded_tensor(
+    return flag_gems.nested_from_padded_tensor(
         padded, offsets, _DUMMY, ragged_idx, None, None, None
     )
 

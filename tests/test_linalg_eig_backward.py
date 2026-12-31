@@ -46,6 +46,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend linalg eig/pinv backward depends on the unsupported native SVD/eig path",
+)
+
 # Closed-form tolerance, relative to the gradient's own scale.  The reference
 # below is evaluated in complex128, and the Triton solve reproduces it to a few
 # 1e-7 relative (measured), i.e. at float32 rounding.

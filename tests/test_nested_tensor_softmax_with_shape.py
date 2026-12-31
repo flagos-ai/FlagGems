@@ -65,7 +65,7 @@ def test_nested_tensor_softmax_with_shape(dtype, B, H, T_max, seq_lens):
 
     ref_padded = utils.to_reference(self_nt.to_padded_tensor(0.0))
     ref_out = _reference(ref_padded, seq_lens)
-    res_out = flag_gems._nested_tensor_softmax_with_shape(self_nt, query_nt)
+    res_out = flag_gems.nested_tensor_softmax_with_shape(self_nt, query_nt)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -96,6 +96,6 @@ def test_nested_tensor_softmax_with_shape_full_length(dtype):
 
     ref_padded = utils.to_reference(self_nt.to_padded_tensor(0.0))
     ref_out = _reference(ref_padded, seq_lens)
-    res_out = flag_gems._nested_tensor_softmax_with_shape(self_nt, query_nt)
+    res_out = flag_gems.nested_tensor_softmax_with_shape(self_nt, query_nt)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
