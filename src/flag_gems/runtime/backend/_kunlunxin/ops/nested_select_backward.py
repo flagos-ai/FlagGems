@@ -24,6 +24,7 @@ Differences from the generic implementation:
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -55,7 +56,7 @@ def _nested_select_backward_kernel(
     tl.store(out_ptr + start * n_cols + offs, val, mask=mask)
 
 
-def _nested_select_backward(grad, self, dim, index):
+def nested_select_backward(grad, self, dim, index):
     """Backward for ``torch.nested.nested_tensor.select(dim, index)``.
 
     Scatters ``grad`` (the gradient of the selected component) into the
@@ -63,7 +64,7 @@ def _nested_select_backward(grad, self, dim, index):
     as ``self``. Only the batch dimension (``dim == 0``) is reachable from
     PyTorch autograd.
     """
-    logger.debug("GEMS_KUNLUNXIN _NESTED_SELECT_BACKWARD")
+    logger.debug("GEMS_KUNLUNXIN NESTED_SELECT_BACKWARD")
     if not self.is_nested:
         raise ValueError(
             "_nested_select_backward expects `self` to be a nested tensor."
@@ -103,3 +104,13 @@ def _nested_select_backward(grad, self, dim, index):
     from flag_gems.ops import _nested_view_from_jagged
 
     return _nested_view_from_jagged(out, offsets, out, ragged_idx=1)
+
+
+def _nested_select_backward(grad, self, dim, index):
+    warnings.warn(
+        "_nested_select_backward is deprecated and will be removed in a future release; "
+        "use nested_select_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return nested_select_backward(grad, self, dim, index)

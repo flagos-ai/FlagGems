@@ -104,7 +104,7 @@ def test_nested_view_from_buffer_backward(case, dtype):
 
     ref_grad, ref_buffer = _reference_operands(grad_output, buffer)
     ref_out = _eager_reference(ref_grad, ref_buffer, sizes, strides, offsets)
-    res_out = flag_gems._nested_view_from_buffer_backward(
+    res_out = flag_gems.nested_view_from_buffer_backward(
         grad_output, buffer, sizes, strides, offsets
     )
 
@@ -124,7 +124,7 @@ def test_nested_view_from_buffer_backward_empty(dtype):
     offsets = torch.tensor([], dtype=torch.int64)
     grad_output = torch.zeros(0, dtype=dtype, device=flag_gems.device)
 
-    res_out = flag_gems._nested_view_from_buffer_backward(
+    res_out = flag_gems.nested_view_from_buffer_backward(
         grad_output, buffer, sizes, strides, offsets
     )
     assert res_out.shape == buffer.shape
@@ -167,7 +167,7 @@ def test_nested_view_from_buffer_backward_scalar_components(dtype):
     )
     utils.gems_assert_close(ref_out, native_out, dtype)
 
-    res_out = flag_gems._nested_view_from_buffer_backward(
+    res_out = flag_gems.nested_view_from_buffer_backward(
         grad_output, buffer, sizes, strides, offsets
     )
     assert res_out.shape == buffer.shape
@@ -238,7 +238,7 @@ def test_nested_view_from_buffer_backward_autograd_chain(dtype):
     packed = torch.cat(
         [res_c0_grad.contiguous().reshape(-1), res_c1_grad.contiguous().reshape(-1)]
     )
-    restored = flag_gems._nested_view_from_buffer_backward(
+    restored = flag_gems.nested_view_from_buffer_backward(
         packed, res_buffer.detach(), sizes, strides, offsets
     )
     # Compare against the reference-side native autograd gradient: it is the
@@ -293,7 +293,7 @@ def test_nested_view_from_buffer_backward_bridge(dtype):
     # consumes the same values on the device under test.
     grad_output = grad_output.to(flag_gems.device)
 
-    res_out = flag_gems._nested_view_from_buffer_backward(
+    res_out = flag_gems.nested_view_from_buffer_backward(
         grad_output, buffer, sizes, strides, offsets
     )
     assert res_out.shape == buffer.shape

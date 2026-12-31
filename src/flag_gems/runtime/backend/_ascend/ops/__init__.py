@@ -28,7 +28,6 @@ from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
 )
-from ._nested_sum_backward import _nested_sum_backward
 from ._pad_enum import _pad_enum
 from ._prelu_kernel import _prelu_kernel
 from ._prelu_kernel_backward import _prelu_kernel_backward
@@ -520,6 +519,7 @@ from .ne_ import ne_
 from .ne_scalar import ne_scalar
 from .negative import negative
 from .negative_ import negative_
+from .nested_sum_backward import _nested_sum_backward, nested_sum_backward
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
 from .new_full import new_full
 from .new_ones import new_ones
@@ -1242,6 +1242,7 @@ __all__ = [
     "ne_scalar",
     "negative",
     "negative_",
+    "nested_sum_backward",
     "nested_view_from_jagged_copy",
     "new_full",
     "new_ones",

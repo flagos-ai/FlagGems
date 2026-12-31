@@ -44,6 +44,7 @@
 # out-of-range repair is needed. All blocks are >= 64 lanes (XPU's minimum
 # reliable width). The N==0 / L==0 shortcuts return True on the host.
 import logging
+import warnings
 
 import torch
 import triton
@@ -104,8 +105,8 @@ def _nested_tensor_from_mask_left_aligned_all_kernel(
     tl.store(out, tl.min(vals, axis=0) == 1)
 
 
-def _nested_tensor_from_mask_left_aligned(t, mask):
-    logger.debug("GEMS_KUNLUNXIN _NESTED_TENSOR_FROM_MASK_LEFT_ALIGNED")
+def nested_tensor_from_mask_left_aligned(t, mask):
+    logger.debug("GEMS_KUNLUNXIN NESTED_TENSOR_FROM_MASK_LEFT_ALIGNED")
 
     if mask.dtype != torch.bool:
         raise RuntimeError(
@@ -144,4 +145,17 @@ def _nested_tensor_from_mask_left_aligned(t, mask):
     return bool(out.item())
 
 
-__all__ = ["_nested_tensor_from_mask_left_aligned"]
+def _nested_tensor_from_mask_left_aligned(t, mask):
+    warnings.warn(
+        "_nested_tensor_from_mask_left_aligned is deprecated and will be removed in a future release; "
+        "use nested_tensor_from_mask_left_aligned instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return nested_tensor_from_mask_left_aligned(t, mask)
+
+
+__all__ = [
+    "_nested_tensor_from_mask_left_aligned",
+    "nested_tensor_from_mask_left_aligned",
+]

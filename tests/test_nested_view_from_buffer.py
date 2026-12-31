@@ -138,7 +138,7 @@ def test_nested_view_from_buffer(view_case, dtype, metadata_placement):
     )
 
     ref_out = _cpu_reference(buffer, sizes, strides, offsets)
-    res_out = flag_gems._nested_view_from_buffer(buffer, sizes, strides, offsets)
+    res_out = flag_gems.nested_view_from_buffer(buffer, sizes, strides, offsets)
 
     _assert_nested_view_equal(res_out, ref_out, buffer, dtype)
 
@@ -156,7 +156,7 @@ def test_nested_view_from_buffer_aliasing(dtype):
     strides = torch.tensor([[4, 1], [4, 1]], dtype=torch.int64)
     offsets = torch.tensor([0, 4000], dtype=torch.int64)
 
-    res_out = flag_gems._nested_view_from_buffer(buffer, sizes, strides, offsets)
+    res_out = flag_gems.nested_view_from_buffer(buffer, sizes, strides, offsets)
     res_unbind = res_out.unbind()
 
     assert all(
@@ -185,6 +185,6 @@ def test_nested_view_from_buffer_3d_components(dtype):
     offsets = torch.tensor(offsets_data, dtype=torch.int64)
 
     ref_out = _cpu_reference(buffer, sizes, strides, offsets)
-    res_out = flag_gems._nested_view_from_buffer(buffer, sizes, strides, offsets)
+    res_out = flag_gems.nested_view_from_buffer(buffer, sizes, strides, offsets)
 
     _assert_nested_view_equal(res_out, ref_out, buffer, dtype)
