@@ -68,6 +68,25 @@ def test_true_divide_inplace_router_normalization():
 
 
 @pytest.mark.div_tensor_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "spacemit",
+    reason="SpacemiT true_divide_ does not support tensor broadcasting yet",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_true_divide_inplace_singleton_tensor(dtype):
+    logits = torch.randn((1, 152064), dtype=dtype, device=flag_gems.device)
+    temperature = torch.tensor([[0.6]], dtype=torch.float32, device=flag_gems.device)
+    ref_logits = utils.to_reference(logits.clone(), False)
+    ref_temperature = utils.to_reference(temperature, False)
+
+    ref_logits.true_divide_(ref_temperature)
+    res_out = flag_gems.true_divide_(logits, temperature)
+
+    assert res_out is logits
+    utils.gems_assert_close(logits, ref_logits, dtype, equal_nan=True)
+
+
+@pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_true_divide_(shape, dtype):
