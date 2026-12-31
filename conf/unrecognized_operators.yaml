@@ -462,16 +462,6 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
-- id: _efficientzerotensor
-  description: Implementation of aten::_efficientzerotensor, exported as flag_gems._efficientzerotensor.
-  for:
-  - _efficientzerotensor
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: 5.5.0
 - id: _efficientzerotensor_out
   description: Implementation of aten::_efficientzerotensor.out, exported as flag_gems._efficientzerotensor_out.
   for:

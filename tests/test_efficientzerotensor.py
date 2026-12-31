@@ -49,7 +49,7 @@ def test_efficientzerotensor(dtype, shape):
     ref = torch.ops.aten._efficientzerotensor.default(
         shape, dtype=dtype, device=flag_gems.device
     )
-    res = flag_gems._efficientzerotensor(shape, dtype=dtype, device=flag_gems.device)
+    res = flag_gems.efficientzerotensor(shape, dtype=dtype, device=flag_gems.device)
     assert type(res) is torch.Tensor
     assert (
         res.is_zerotensor() if hasattr(res, "is_zerotensor") else res._is_zerotensor()
@@ -72,7 +72,7 @@ def test_efficientzerotensor(dtype, shape):
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
 def test_efficientzerotensor_views():
-    res = flag_gems._efficientzerotensor((2, 3), device=flag_gems.device)
+    res = flag_gems.efficientzerotensor((2, 3), device=flag_gems.device)
     ref = torch.ops.aten._efficientzerotensor.default((2, 3), device=flag_gems.device)
     view = res.t()
     assert view._is_zerotensor()
@@ -84,7 +84,7 @@ def test_efficientzerotensor_views():
 @pytest.mark.underscore_efficientzerotensor
 def test_efficientzerotensor_invalid_size():
     with pytest.raises(RuntimeError):
-        flag_gems._efficientzerotensor((-1,), device=flag_gems.device)
+        flag_gems.efficientzerotensor((-1,), device=flag_gems.device)
 
 
 @pytest.mark.efficientzerotensor
@@ -92,7 +92,7 @@ def test_efficientzerotensor_invalid_size():
 def test_efficientzerotensor_negative_dimension_message():
     # Native factory wording: extents must be validated before any allocation.
     with pytest.raises(RuntimeError, match="negative dimension -1"):
-        flag_gems._efficientzerotensor((-1,), device=flag_gems.device)
+        flag_gems.efficientzerotensor((-1,), device=flag_gems.device)
 
 
 @pytest.mark.efficientzerotensor
@@ -100,7 +100,7 @@ def test_efficientzerotensor_negative_dimension_message():
 def test_efficientzerotensor_pin_memory_ignored():
     # ZeroTensor materializes no data, so pin_memory is a no-op exactly as in
     # the native factory: accepted and ignored, never an error.
-    res = flag_gems._efficientzerotensor(
+    res = flag_gems.efficientzerotensor(
         (2, 3), device=flag_gems.device, pin_memory=True
     )
     assert type(res) is torch.Tensor
@@ -113,7 +113,7 @@ def test_efficientzerotensor_pin_memory_ignored():
 @pytest.mark.underscore_efficientzerotensor
 def test_efficientzerotensor_non_strided_layout_rejected():
     with pytest.raises(RuntimeError, match="strided"):
-        flag_gems._efficientzerotensor(
+        flag_gems.efficientzerotensor(
             (2, 3), device=flag_gems.device, layout=torch.sparse_coo
         )
 
@@ -428,7 +428,7 @@ def enable_gems_dispatch():
 def test_efficientzerotensor_registered_dispatch_path(caplog, enable_gems_dispatch):
     """Both overloads must work through the registered aten dispatch path.
 
-    The accuracy tests above call ``flag_gems._efficientzerotensor`` directly,
+    The accuracy tests above call ``flag_gems.efficientzerotensor`` directly,
     so they pass even when the registered path is broken (as with as_subclass,
     which re-dispatches aten::alias into the FlagGems alias override under
     ``flag_gems.enable()`` and fails with "raw Tensor object is already
@@ -436,7 +436,7 @@ def test_efficientzerotensor_registered_dispatch_path(caplog, enable_gems_dispat
     not used here: tools/ci_checks/check_kernelgen_tests.py rejects it in
     tests, and ``enable()`` registers the same implementation.
     """
-    logger_name = "flag_gems.ops._efficientzerotensor"
+    logger_name = "flag_gems.ops.efficientzerotensor"
     native = torch.ops.aten._efficientzerotensor.default(
         (2, 3), dtype=torch.float32, device=flag_gems.device
     )
@@ -465,7 +465,7 @@ def test_efficientzerotensor_registered_dispatch_path(caplog, enable_gems_dispat
         res = torch.ops.aten._efficientzerotensor.default(
             (2, 3), dtype=torch.float32, device=flag_gems.device
         )
-        assert "GEMS _EFFICIENTZEROTENSOR" in caplog.text
+        assert "GEMS EFFICIENTZEROTENSOR" in caplog.text
 
         caplog.clear()
         out = torch.empty((2, 3), dtype=torch.float32, device=flag_gems.device)
@@ -488,7 +488,7 @@ def test_efficientzerotensor_registered_dispatch_path(caplog, enable_gems_dispat
 @pytest.mark.underscore_efficientzerotensor
 def test_efficientzerotensor_out_registered_dispatch_path(caplog, enable_gems_dispatch):
     enable_gems_dispatch()
-    logger_name = "flag_gems.ops._efficientzerotensor"
+    logger_name = "flag_gems.ops.efficientzerotensor"
     with caplog.at_level(logging.DEBUG, logger=logger_name):
         caplog.clear()
         out = torch.empty((2, 3), dtype=torch.int64, device=flag_gems.device)
@@ -534,7 +534,7 @@ def test_efficientzerotensor_out_dispatch_complex(dtype, caplog, enable_gems_dis
     enable_gems_dispatch()
     # FlagGems factories do not support complex, so build on CPU and move.
     out = torch.ones((2, 3), dtype=dtype).to(flag_gems.device)
-    logger_name = "flag_gems.ops._efficientzerotensor"
+    logger_name = "flag_gems.ops.efficientzerotensor"
     with caplog.at_level(logging.DEBUG, logger=logger_name):
         caplog.clear()
         res = torch.ops.aten._efficientzerotensor.out([2, 3], out=out)

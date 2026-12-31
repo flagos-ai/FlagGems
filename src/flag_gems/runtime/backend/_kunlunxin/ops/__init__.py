@@ -1292,6 +1292,10 @@ from .unsafe_index_put import unsafe_index_put, unsafe_index_put_backward
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d  # noqa: F401
+from .upsample_bilinear2d_backward import (  # noqa: F401
+    upsample_bilinear2d_backward,
+    upsample_bilinear2d_backward_grad_input,
+)
 from .upsample_lanczos2d_aa import (  # noqa: F401
     _upsample_lanczos2d_aa,
     _upsample_lanczos2d_aa_out,
@@ -2713,6 +2717,8 @@ __all__ = [
     "unsafe_index_put_backward",
     "unsafe_masked_index_backward",
     "upsample_bilinear2d",
+    "upsample_bilinear2d_backward",
+    "upsample_bilinear2d_backward_grad_input",
     "upsample_linear1d",
     "upsample_linear1d_backward",
     "upsample_nearest1d",
@@ -3173,3 +3179,36 @@ def _patch_unsafe_index_put_ops_module():
 
 
 _patch_unsafe_index_put_ops_module()
+
+
+# --- Route flag_gems.ops.upsample_bilinear2d_backward to the vendor kernel ----
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but the
+# master tests and benchmarks call ``flag_gems.ops.upsample_bilinear2d_backward``
+# (and pass it as ``gems_op``) directly, so without this explicit patch the
+# generic implementation would keep running instead of the vendor kernels.
+# Same process-global, idempotent pattern as the patches above.
+_upsample_bilinear2d_backward_ops_patched = False
+
+
+def _patch_upsample_bilinear2d_backward_ops_module():
+    global _upsample_bilinear2d_backward_ops_patched
+    if _upsample_bilinear2d_backward_ops_patched:
+        return
+    _upsample_bilinear2d_backward_ops_patched = True
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(
+            flag_gems.ops,
+            "upsample_bilinear2d_backward",
+            upsample_bilinear2d_backward,
+        )
+        setattr(
+            flag_gems.ops,
+            "upsample_bilinear2d_backward_grad_input",
+            upsample_bilinear2d_backward_grad_input,
+        )
+
+
+_patch_upsample_bilinear2d_backward_ops_module()
