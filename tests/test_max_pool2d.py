@@ -28,9 +28,9 @@ if cfg.QUICK_MODE:
 else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
 
+PADDED_POOL_CONFIG = ((4, 3, 32, 32), 3, 2, 1, 1, False)
 MAXPOOL2D_CONFIGS = [
-    # Classic case: 3x3 kernel, stride 2, padding 1
-    ((4, 3, 32, 32), 3, 2, 1, 1, False),
+    PADDED_POOL_CONFIG,
     # Non-square kernel and stride
     ((8, 16, 28, 28), (3, 5), (1, 2), 1, 1, False),
     # Test ceil_mode
@@ -216,3 +216,75 @@ def test_max_pool2d_with_indices_backward(
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+def _pool_index_reference(inp):
+    # Use CPU ATen for flat indices because native Ascend pooling packs them.
+    if flag_gems.vendor_name == "ascend":
+        return inp.cpu()
+    return utils.to_reference(inp, upcast=False)
+
+
+@pytest.mark.max_pool2d_with_indices
+@pytest.mark.parametrize(
+    "values",
+    [
+        [float("-inf"), float("-inf"), float("-inf"), float("-inf")],
+        [float("nan"), 1.0, 2.0, 3.0],
+        [1.0, float("nan"), 2.0, 3.0],
+        [float("nan"), 1.0, float("nan"), 3.0],
+        [float("nan"), float("nan"), float("nan"), float("nan")],
+        [2.0, 2.0, 1.0, 2.0],
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_pool2d_min_val_and_nan_indices(values, dtype):
+    inp = torch.tensor(values, dtype=dtype, device=flag_gems.device).view(1, 1, 2, 2)
+    ref_inp = _pool_index_reference(inp)
+
+    ref_out, ref_indices = torch.ops.aten.max_pool2d_with_indices(
+        ref_inp, [2, 2], [2, 2], [0, 0], [1, 1], False
+    )
+    res_out, res_indices = flag_gems.max_pool2d_with_indices(
+        inp, [2, 2], [2, 2], [0, 0], [1, 1], False
+    )
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+    utils.gems_assert_equal(res_indices, ref_indices)
+
+    grad_out = torch.ones_like(res_out)
+    ref_grad = torch.ops.aten.max_pool2d_with_indices_backward(
+        torch.ones_like(ref_out),
+        ref_inp,
+        [2, 2],
+        [2, 2],
+        [0, 0],
+        [1, 1],
+        False,
+        ref_indices,
+    )
+    res_grad = flag_gems.max_pool2d_with_indices_backward(
+        grad_out, inp, [2, 2], [2, 2], [0, 0], [1, 1], False, res_indices
+    )
+    utils.gems_assert_equal(res_grad, ref_grad)
+
+
+@pytest.mark.max_pool2d_with_indices
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_pool2d_padded_all_neg_inf(dtype):
+    # Reuse the forward test's specialization on Ascend to avoid another
+    # autotune. The top-left window still starts in padding, before index 0.
+    if flag_gems.vendor_name == "ascend":
+        shape, *params = PADDED_POOL_CONFIG
+    else:
+        shape, *params = (1, 1, 1, 1), 3, 1, 1, 1, False
+
+    # Compute flat ATen indices before any device work for this case.
+    ref_inp = torch.full(shape, float("-inf"), dtype=dtype, device="cpu")
+    ref_out, ref_indices = torch.nn.functional.max_pool2d_with_indices(ref_inp, *params)
+
+    inp = ref_inp.to(flag_gems.device)
+    res_out, res_indices = flag_gems.max_pool2d_with_indices(inp, *params)
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+    utils.gems_assert_equal(res_indices, ref_indices)

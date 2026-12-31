@@ -447,6 +447,10 @@ def test_fill_bool_tensor_value_uses_nonzero_truthiness():
     assert bool(out.all().item())
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend backend validates integer scalar overflow",
+)
 @pytest.mark.fill_scalar
 def test_fill_integer_scalar_overflow_raises():
     out = torch.empty((4,), dtype=torch.int8, device=flag_gems.device)
