@@ -333,6 +333,9 @@ def index_select(inp, dim, index):
     out_shape[dim] = index_dim
     out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
 
+    if out.numel() == 0:
+        return out
+
     if torch.is_floating_point(inp):
         dtype_size = torch.finfo(inp.dtype).bits // 8
     else:
