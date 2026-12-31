@@ -1,79 +1,8 @@
-name: December 31 DailyBuild regression verification
+name: Verify merged Ascend asinh layout fix
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  resolve:
-    runs-on: ubuntu-latest
-    outputs:
-      runs_on: ${{ steps.resolve.outputs.runs_on }}
-      container_image: ${{ steps.resolve.outputs.container_image }}
-      container_options: ${{ steps.resolve.outputs.container_options }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          sparse-checkout: |
-            .github/backends.json
-            .github/actions/resolve-nvidia-a100
-          sparse-checkout-cone-mode: false
-      - id: resolve
-        uses: ./.github/actions/resolve-nvidia-a100
-
-  a100:
-    needs: resolve
-    runs-on: ${{ needs.resolve.outputs.runs_on }}
-    container:
-      image: ${{ needs.resolve.outputs.container_image }}
-      options: ${{ needs.resolve.outputs.container_options }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: d961f49f7e409dd5eb25a5700e4c885a305c7b96
-        continue-on-error: true
-        timeout-minutes: 20
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-        with:
-          ref: d961f49f7e409dd5eb25a5700e4c885a305c7b96
-
-      - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
-      - name: Install FlagGems and test dependencies
-        shell: bash
-        # Keep the image's torch/triton; the base and [test] extras do not pin them.
-        run: pip install -e ".[test]"
-
-      - name: Verify original dispatch cases
-        shell: bash
-        run: |
-          git -c safe.directory="$PWD" rev-parse HEAD
-          python -m pytest -v tests/test_bernoulli_backward_.py::test_bernoulli_tensor_real_dispatch tests/test_asinh_backward.py::test_asinh_backward_registered_dispatch 'tests/test_asinh_backward.py::test_backward_real_dispatch[asinh]' 'tests/test_quantile_contract.py::test_quantile_native_out_under_registration[False]'
-  quantile:
-    runs-on: cann9
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash --login -e -o pipefail {0}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: 4ab49e65e742875e663cbf11ce29d3ed8b98822b
-      - uses: flagos-ai/FlagOps/actions/setup-project@main
-        with:
-          backend: ascend-cann900
-          vllm-version: '0.21.0'
-          gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Verify empty probabilities and original strided input
-        run: |
-          source .venv/bin/activate
-          git rev-parse HEAD
-          python -m pytest -v tests/test_quantile_contract.py::test_quantile_small_vector_keepdim_out 'tests/test_quantile_contract.py::test_quantile_strides_and_shape[False-False--1]'
-      - name: Run quantile contract suite
-        if: success()
-        run: |
-          source .venv/bin/activate
-          python -m pytest -v tests/test_quantile_contract.py
   asinh:
     runs-on: cann9
     timeout-minutes: 90
@@ -83,14 +12,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 516cbcfb6f80db946626f56422a73bab8c5bee2c
+          ref: 147444f269884ac2a0cb92b0b72cb0aa5fd81d30
       - uses: flagos-ai/FlagOps/actions/setup-project@main
         with:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Record each candidate asinh accuracy result before baseline setup
+      - name: Replay the original sliced FP16 case on the merged master revision
         run: |
           source .venv/bin/activate
           git rev-parse HEAD
-          python -m pytest -v tests/test_asinh_backward.py
+          python -m pytest -v 'tests/test_asinh_backward.py::test_asinh_backward_layouts[slice-dtype0]'
