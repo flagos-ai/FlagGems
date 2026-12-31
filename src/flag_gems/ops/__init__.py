@@ -78,10 +78,6 @@ from flag_gems.ops._dimI import _dimI
 from flag_gems.ops._dirichlet_grad import _dirichlet_grad
 from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from flag_gems.ops._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
-from flag_gems.ops._efficientzerotensor import (
-    _efficientzerotensor,
-    _efficientzerotensor_out,
-)
 from flag_gems.ops._embedding_bag_dense_backward import _embedding_bag_dense_backward
 from flag_gems.ops._embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
@@ -388,6 +384,7 @@ from flag_gems.ops._resize_output import _resize_output
 from flag_gems.ops._resize_output_ import _resize_output_
 from flag_gems.ops._rowwise_prune import _rowwise_prune
 from flag_gems.ops._safe_softmax import _safe_softmax
+from flag_gems.ops._safe_softmax import _safe_softmax as safe_softmax
 from flag_gems.ops._sample_dirichlet import _sample_dirichlet
 from flag_gems.ops._saturate_weight_to_fp16 import _saturate_weight_to_fp16
 from flag_gems.ops._scaled_dot_product_attention_math import (
@@ -924,6 +921,11 @@ from flag_gems.ops.dot_backward import dot_backward
 from flag_gems.ops.dropout import dropout, dropout_backward  # noqa: F401
 from flag_gems.ops.dropout_ import dropout_
 from flag_gems.ops.dstack import run as dstack
+from flag_gems.ops.efficientzerotensor import (
+    _efficientzerotensor,
+    _efficientzerotensor_out,
+    efficientzerotensor,
+)
 from flag_gems.ops.elu import elu, elu_, elu_backward, elu_backward_out
 from flag_gems.ops.embedding import embedding, embedding_backward
 from flag_gems.ops.embedding_bag import (
@@ -1016,6 +1018,7 @@ from flag_gems.ops.flip import flip
 from flag_gems.ops.fliplr import fliplr
 from flag_gems.ops.flipud import flipud
 from flag_gems.ops.float_power_ import (
+    float_power_,
     float_power_scalar_tensor,
     float_power_scalar_tensor_out,
     float_power_tensor_scalar,
@@ -1446,7 +1449,7 @@ from flag_gems.ops.multinomial import multinomial
 from flag_gems.ops.multiply import multiply
 from flag_gems.ops.multiply_ import multiply_
 from flag_gems.ops.mv import mv, mv_backward
-from flag_gems.ops.mvlgamma import mvlgamma
+from flag_gems.ops.mvlgamma import mvlgamma, mvlgamma_backward
 from flag_gems.ops.mvlgamma_ import mvlgamma_
 from flag_gems.ops.nan_to_num import nan_to_num
 from flag_gems.ops.nan_to_num_ import nan_to_num_
@@ -1529,7 +1532,7 @@ from flag_gems.ops.pixel_shuffle import pixel_shuffle
 from flag_gems.ops.pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
 from flag_gems.ops.poisson import poisson
 from flag_gems.ops.poisson_nll_loss import poisson_nll_loss
-from flag_gems.ops.polar import polar
+from flag_gems.ops.polar import polar, polar_backward
 from flag_gems.ops.polygamma import polygamma, polygamma_, polygamma_out
 from flag_gems.ops.pow import (
     pow_scalar,
@@ -1810,7 +1813,7 @@ from flag_gems.ops.special_hermite_polynomial_he import special_hermite_polynomi
 from flag_gems.ops.special_i0 import special_i0, special_i0_out
 from flag_gems.ops.special_i0e import special_i0e, special_i0e_out
 from flag_gems.ops.special_i1 import special_i1, special_i1_out
-from flag_gems.ops.special_i1e import special_i1e, special_i1e_out
+from flag_gems.ops.special_i1e import special_i1e, special_i1e_backward, special_i1e_out
 from flag_gems.ops.special_laguerre_polynomial_l import (
     special_laguerre_polynomial_l,
     special_laguerre_polynomial_l_out,
@@ -1895,7 +1898,7 @@ from flag_gems.ops.std_mean import (
     std_mean_names_dim,
 )
 from flag_gems.ops.stft import stft, stft_center
-from flag_gems.ops.sub import sub, sub_
+from flag_gems.ops.sub import sub, sub_, sub_backward
 from flag_gems.ops.subtract_ import subtract, subtract_
 from flag_gems.ops.sum import sum, sum_dim, sum_dim_out, sum_out
 from flag_gems.ops.sum_to_size import sum_to_size
@@ -2070,6 +2073,7 @@ foreach_zero_ = _foreach_zero_
 fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
+sparse_mask_projection = _sparse_mask_projection
 
 __all__ = [
     "__iand___scalar",
@@ -2863,6 +2867,7 @@ __all__ = [
     "dropout_",
     "dstack",
     "efficient_attention_backward",
+    "efficientzerotensor",
     "elu",
     "elu_",
     "elu_backward",
@@ -2944,6 +2949,7 @@ __all__ = [
     "flip",
     "fliplr",
     "flipud",
+    "float_power_",
     "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",
@@ -3434,6 +3440,7 @@ __all__ = [
     "mv_backward",
     "mvlgamma",
     "mvlgamma_",
+    "mvlgamma_backward",
     "nan_to_num",
     "nan_to_num_",
     "nanmean",
@@ -3527,6 +3534,7 @@ __all__ = [
     "poisson",
     "poisson_nll_loss",
     "polar",
+    "polar_backward",
     "polygamma",
     "polygamma_",
     "polygamma_out",
@@ -3652,6 +3660,7 @@ __all__ = [
     "rsub_backward",
     "rsub_scalar",
     "rsub_tensor",
+    "safe_softmax",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
@@ -3784,6 +3793,7 @@ __all__ = [
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
+    "sparse_mask_projection",
     "sparse_resize_",
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
@@ -3826,6 +3836,7 @@ __all__ = [
     "special_i1",
     "special_i1_out",
     "special_i1e",
+    "special_i1e_backward",
     "special_i1e_out",
     "special_laguerre_polynomial_l",
     "special_laguerre_polynomial_l_out",
@@ -3904,6 +3915,7 @@ __all__ = [
     "stft_center",
     "sub",
     "sub_",
+    "sub_backward",
     "subtract",
     "subtract_",
     "sum",

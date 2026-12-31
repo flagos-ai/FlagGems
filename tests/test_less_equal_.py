@@ -70,3 +70,14 @@ def test_less_equal_scalar__byte(shape, dtype):
 
     assert res_out.dtype == ref_out.dtype
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.less_equal_scalar_
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_less_equal_scalar__fp8_rejected(dtype):
+    # Native less_equal_ has no fp8 CUDA kernel; the in-place op must reject
+    # fp8 cleanly instead of failing inside the Triton compiler (the store
+    # path cannot cast the bool result back to a float8 element type).
+    inp = torch.randn(4, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    with pytest.raises(NotImplementedError):
+        flag_gems.less_equal_scalar_(inp, 0)

@@ -167,6 +167,12 @@ def count_nonzero_reduce_rows_kernel(
 
 def count_nonzero(x, dim=None):
     logger.debug("GEMS_TSINGMICRO_TX81 COUNT_NONZERO")
+    if x.ndim == 0:
+        # ATen accepts any dim on a 0-dim input and returns a 0-dim count.
+        out = torch.zeros((), dtype=torch.int64, device=x.device)
+        grid = lambda meta: (1,)
+        count_nonzero_kernel_1[grid](x, out, x.numel(), BLOCK_SIZE=1024)
+        return out
     if dim is not None:
         assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
         shape = x.shape

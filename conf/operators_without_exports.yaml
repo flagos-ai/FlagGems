@@ -57,7 +57,6 @@
 - div_tensor_
 - dyn_quant_matmul_4bit
 - dyn_quant_pack_4bit_weight
-- efficientzerotensor
 - embedding_bag_backward
 - embedding_bag_forward_only
 - embedding_bag_per_sample_weights_backward
@@ -74,7 +73,6 @@
 - fill_backward_
 - fill_mem_eff_dropout_mask_
 - flip_backward
-- float_power_
 - floor_backward
 - floor_divide_scalar
 - floor_divide_scalar_
@@ -144,7 +142,6 @@
 - native_dropout
 - native_group_norm_backward
 - native_layer_norm_backward
-- native_multi_head_attention
 - ne_backward_
 - neg_backward
 - neg_view_copy
@@ -169,7 +166,6 @@
 - norm_backward
 - normal_backward
 - normal_backward_
-- normal_float_float_
 - ormqr_backward
 - pack_padded_sequence
 - pad_circular
@@ -181,7 +177,6 @@
 - pixel_shuffle_backward
 - pixel_unshuffle_backward
 - poisson_backward
-- polar_backward
 - polygamma_backward
 - polygamma_backward_
 - pow_backward
@@ -201,7 +196,6 @@
 - rshift_scalar_out
 - rshift_tensor
 - rshift_tensor_out
-- safe_softmax
 - sample_dirichlet
 - scaled_dot_product_attention_math
 - scaled_dot_product_attention_math_for_mps
@@ -228,7 +222,6 @@
 - sparse_addmm_out
 - sparse_compressed_tensor_backward
 - sparse_mask_backward
-- sparse_mask_projection
 - sparse_mm
 - sparse_mm_reduce_impl
 - sparse_mm_reduce_impl_backward
@@ -238,7 +231,6 @@
 - sparse_semi_structured_linear
 - sparse_semi_structured_mm
 - sparse_semi_structured_tile
-- sparse_softmax
 - sparse_softmax_backward
 - sparse_softmax_backward_data
 - sparse_sparse_matmul
@@ -249,7 +241,6 @@
 - stack_backward
 - std_backward
 - std_mean_backward
-- sub_backward
 - sum_backward
 - take_backward
 - tan_backward
@@ -265,7 +256,6 @@
 - trilinear_out
 - underscore_linalg_det
 - underscore_sobol_engine_scramble_
-- unique2
 - unsafe_masked_index_put_accumulate
 - upsample_bicubic2d_aa
 - upsample_bicubic2d_aa_backward

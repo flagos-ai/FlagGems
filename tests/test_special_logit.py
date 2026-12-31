@@ -202,3 +202,44 @@ def test_special_logit_out_inf_input(dtype):
     assert torch.equal(
         ref_nan_mask.cpu(), res_nan_mask.cpu()
     ), f"NaN mask mismatch: ref_nan at {ref_nan_mask}, res_nan at {res_nan_mask}"
+
+
+@pytest.mark.special_logit_out
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_special_logit_out_small_int_rejected(dtype):
+    """special_logit expects a floating point tensor; integer inputs are rejected."""
+    inp = torch.zeros(4, dtype=dtype, device=flag_gems.device)
+    with pytest.raises(TypeError):
+        flag_gems.special_logit_out(inp, out=torch.empty_like(inp))
+
+
+@pytest.mark.special_logit_out
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 accuracy coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_special_logit_out_float8(dtype):
+    """special_logit.out for fp8: compute in float32, store back to fp8.
+
+    ATen's logit_cuda has no fp8 kernel, so the reference runs through float32
+    and round-trips to the fp8 dtype; the comparison is byte-level
+    (view(torch.uint8)). The value range (0.1, 0.9) keeps inputs away from the
+    clamp boundary at eps=1e-6 and from 0.0/1.0, where logit hits ±inf and the
+    fp8 cast saturates differently on e4m3 (no inf -> NaN) than on e5m2.
+    """
+    utils.init_seed(0)
+    inp = (
+        torch.empty(32, 17, dtype=torch.float32, device=flag_gems.device)
+        .uniform_(0.1, 0.9)
+        .to(dtype)
+    )
+
+    out = torch.empty_like(inp)
+    res_out = flag_gems.special_logit_out(inp, eps=1e-6, out=out)
+
+    assert res_out is out
+    assert res_out.dtype == dtype
+    ref_out = utils.to_reference(inp).float()
+    ref_out = torch.special.logit(ref_out, eps=1e-6).to(dtype)
+    utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))

@@ -11,6 +11,36 @@ from flag_gems.utils.random_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _ExponentialInplace(torch.autograd.Function):
+    """Record the in-place RNG write; the draw is a leaf constant for autograd."""
+
+    @staticmethod
+    def forward(ctx, x, lambd, generator, write):
+        ctx.mark_dirty(x)
+        write(x, lambd, generator=generator)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return torch.zeros_like(grad_output), None, None, None
+
+
+def _with_exponential_autograd(write):
+    """Wrap a forward-only exponential_ writer with autograd + version bumping."""
+
+    def exponential_(x, lambd: float = 1.0, *, generator=None):
+        logger.debug("GEMS_METAX EXPONENTIAL_")
+        if torch.is_grad_enabled() and x.requires_grad:
+            return _ExponentialInplace.apply(x, lambd, generator, write)
+        write(x, lambd, generator=generator)
+        torch.autograd.graph.increment_version(x)
+        return x
+
+    return exponential_
+
+
 # eps for double, float, float16, bfloat16
 # Precomputed constants - inlined as literals in JIT functions below
 # eps = [2.220446049250313e-16, 1.1920928955078125e-07, 0.0009765625, 0.0078125]
@@ -231,22 +261,32 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
     # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
     # hence we cannot obtain the per thread offset as in Pytorch.
-    increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(
-        increment, generator=generator
-    )
+    # MetaX ATen's exponential_ advances a Generator offset by 4 per call for
+    # small draws (vLLM discards a sample with
+    # ``gen.set_offset(gen.get_offset() - 4)``, Issue #8764). The override
+    # reserved ``cdiv(N, UNROLL)`` counters instead, so that rewind contract
+    # broke and consecutive calls overlapped counter ranges. Reserve 4 units
+    # per call and give each call a disjoint counter domain by placing the
+    # call index (offset / 4) in the high word of the kernel-side offset; the
+    # low word stays zero for the whole call.
+    philox_seed, philox_offset = philox_backend_seed_offset(4, generator=generator)
+    call_index = (philox_offset >> 2) & 0x7FFFFFFF
+    kernel_offset = call_index << 32
     eps = torch.finfo(dtype).eps
     x_ = x if inplace else torch.empty(x.size(), dtype=dtype, device=device)
     type_index = lst.index(dtype)
     with torch_device_fn.device(device):
         if lambd == 1.0:
             fused_exponential_kernel_opt[grid_fn](
-                x_, N, type_index, philox_seed, philox_offset
+                x_, N, type_index, philox_seed, kernel_offset
             )
         else:
             fused_exponential_kernel[grid_fn](
-                x_, N, is_double, lambd, eps, philox_seed, philox_offset
+                x_, N, is_double, lambd, eps, philox_seed, kernel_offset
             )
     if not inplace:
         x.copy_(x_)
     return x
+
+
+exponential_ = _with_exponential_autograd(exponential_)
