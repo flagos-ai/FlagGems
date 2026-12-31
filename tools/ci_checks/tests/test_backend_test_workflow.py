@@ -116,3 +116,22 @@ def test_all_entrypoints_use_shared_backend_dispatcher():
         (ROOT / ".github/workflows/backend-test.yaml").read_text()
     )
     assert list(executor["jobs"]) == ["test"]
+
+
+def test_hygon_pr_retry_uses_event_commit():
+    # A queued workflow can outlive refs/pull/<number>/merge. The retry
+    # action defaults to github.ref even after the first checkout succeeded.
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/backend-test.yaml").read_text()
+    )
+    retries = [
+        step
+        for step in workflow["jobs"]["test"]["steps"]
+        if step.get("uses", "").startswith("flagos-ai/FlagOps/actions/checkout-retry@")
+    ]
+    first, requested = retries
+    assert first["with"]["ref"] == (
+        "${{ github.event_name == 'pull_request' && "
+        "startsWith(env.BACKEND, 'hygon-') && github.sha || '' }}"
+    )
+    assert requested["with"]["ref"] == "${{ inputs.checkout_ref }}"
