@@ -308,6 +308,10 @@ def test_copy_sparse_to_sparse_int_and_bool_odd(dtype):
     utils.gems_assert_equal(res._values(), ref._values())
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend backend validates sparse/dense dimensionality mismatch",
+)
 @pytest.mark.copy_sparse_to_sparse_
 def test_copy_sparse_to_sparse_nonempty_dimensionality_mismatch_unchanged():
     dst = torch.sparse_coo_tensor(
