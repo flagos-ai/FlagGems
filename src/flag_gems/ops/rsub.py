@@ -23,7 +23,10 @@ import triton.language as tl
 
 from flag_gems.ops.add import add
 from flag_gems.utils import pointwise_dynamic
-from flag_gems.utils.arithmetic_contracts import validate_alpha
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +143,7 @@ def rsub_tensor(A, B, *, alpha=1):
     _check_alpha(
         alpha, A.dtype.is_floating_point is False and A.dtype.is_complex is False
     )
+    A, B = normalize_binary_devices(A, B)
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return RsubTensorAutogradFunction.apply(A, B, alpha)
     return rsub_func(A, B, alpha)

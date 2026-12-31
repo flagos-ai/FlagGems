@@ -527,3 +527,70 @@ def test_fmod_tensor__bool_rejects(dtype):
     other = torch.tensor([True, True], device=flag_gems.device)
     with pytest.raises(NotImplementedError):
         flag_gems.fmod_tensor_(inp, other)
+
+
+@pytest.mark.fmod_
+@pytest.mark.skipif(
+    flag_gems.fmod_ is not flag_gems.ops.fmod_,
+    reason="requires the generic fmod_ implementation",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_fmod__cpu_0dim_tensor(dtype):
+    inp = torch.tensor(
+        [[-2.5, -0.75, 0.5], [1.25, 2.75, -3.5]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    other = torch.tensor(1.5, dtype=dtype)  # CPU, 0-dim
+    assert other.device.type == "cpu" and other.ndim == 0
+
+    ref_inp = utils.to_reference(inp.clone())
+    ref_other = utils.to_reference(other)
+
+    ref_out = utils.ref_fmod(ref_inp, ref_other)
+    res_out = flag_gems.fmod_(inp, other)
+
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod_tensor_
+@pytest.mark.skipif(
+    flag_gems.fmod_tensor_ is not flag_gems.ops.fmod_tensor_,
+    reason="requires the generic fmod_tensor_ implementation",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_fmod_tensor__cpu_0dim_tensor(dtype):
+    inp = torch.tensor(
+        [[-2.5, -0.75, 0.5], [1.25, 2.75, -3.5]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    other = torch.tensor(1.5, dtype=dtype)  # CPU, 0-dim
+    assert other.device.type == "cpu" and other.ndim == 0
+
+    ref_inp = utils.to_reference(inp.clone())
+    ref_other = utils.to_reference(other)
+
+    ref_out = utils.ref_fmod(ref_inp, ref_other)
+    res_out = flag_gems.fmod_tensor_(inp, other)
+
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod_
+@pytest.mark.fmod_tensor_
+@pytest.mark.skipif(
+    flag_gems.fmod_ is not flag_gems.ops.fmod_
+    or flag_gems.fmod_tensor_ is not flag_gems.ops.fmod_tensor_,
+    reason="requires the generic fmod_ implementation",
+)
+def test_fmod_inplace_cpu_scalar_destination_stays_on_cpu():
+    destination = torch.tensor(3.0)
+    other = torch.ones((), device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.fmod_(destination, other)
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.fmod_tensor_(destination, other)
+    utils.gems_assert_equal(destination, torch.tensor(3.0))

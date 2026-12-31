@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 from flag_gems.utils.triton_lang_extension import fmod
 
 logger = logging.getLogger(__name__)
@@ -128,6 +129,7 @@ class RemainderFunction(torch.autograd.Function):
 
 def remainder(A, B):
     logger.debug("GEMS REMAINDER")
+    A, B = normalize_binary_devices(A, B)
     if (
         torch.is_grad_enabled()
         and isinstance(A, torch.Tensor)
@@ -139,6 +141,7 @@ def remainder(A, B):
 
 def remainder_(A, B):
     logger.debug("GEMS REMAINDER_")
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(B, torch.Tensor):
         return rem_tt(A, B, out0=A)
     else:

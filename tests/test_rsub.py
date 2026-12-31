@@ -427,3 +427,73 @@ def test_rsub_backward_complex_alpha(dtype, alpha, caplog):
 
     assert f"{utils.gems_log_prefix(flag_gems.rsub_scalar)} RSUB_SCALAR" in caplog.text
     utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.rsub
+@pytest.mark.rsub_tensor
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
+@pytest.mark.parametrize("order", ["tensor_first", "scalar_first"])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_rsub_cpu_0dim_tensor(order, dtype):
+    """A 0-dim CPU tensor is a legal scalar operand of a device tensor."""
+    inp = torch.randn((2, 3), dtype=dtype, device=flag_gems.device)
+    other = torch.tensor(2.0, dtype=dtype)  # CPU, 0-dim
+    assert other.device.type == "cpu" and other.ndim == 0
+
+    ref_inp = to_reference(inp)
+    ref_other = to_reference(other)
+    if order == "tensor_first":
+        ref_out = torch.rsub(ref_inp, ref_other)
+        res_out = flag_gems.rsub_tensor(inp, other)
+    else:
+        ref_out = torch.rsub(ref_other, ref_inp)
+        res_out = flag_gems.rsub_tensor(other, inp)
+
+    assert res_out.device == inp.device
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.rsub_backward
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
+@pytest.mark.parametrize("order", ["tensor_first", "scalar_first"])
+def test_rsub_cpu_0dim_tensor_autograd(order):
+    inp = torch.randn((2, 3), dtype=torch.float32, device=flag_gems.device)
+    other = torch.tensor(2.0, dtype=torch.float32)  # CPU, 0-dim
+    grad = torch.randn((2, 3), dtype=torch.float32, device=flag_gems.device)
+
+    ref_inp = to_reference(inp.detach()).requires_grad_()
+    ref_other = other.detach().clone().requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().clone().requires_grad_()
+
+    if order == "tensor_first":
+        ref_out = torch.rsub(ref_inp, ref_other, alpha=0.5)
+        res_out = flag_gems.rsub_tensor(res_inp, res_other, alpha=0.5)
+    else:
+        ref_out = torch.rsub(ref_other, ref_inp, alpha=0.5)
+        res_out = flag_gems.rsub_tensor(res_other, res_inp, alpha=0.5)
+
+    ref_grads = torch.autograd.grad(ref_out, (ref_inp, ref_other), to_reference(grad))
+    res_grads = torch.autograd.grad(res_out, (res_inp, res_other), grad)
+    assert res_grads[0].device == inp.device
+    assert res_grads[1].device.type == "cpu"
+    for res_grad, ref_grad in zip(res_grads, ref_grads):
+        gems_assert_close(res_grad, ref_grad, torch.float32)
+
+
+@pytest.mark.rsub
+@pytest.mark.rsub_tensor
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
+def test_rsub_rejects_non_scalar_cpu_tensor():
+    a = torch.ones(2, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.rsub_tensor(a, torch.ones(2))

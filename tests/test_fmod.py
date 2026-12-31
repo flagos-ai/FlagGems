@@ -608,3 +608,82 @@ def test_fmod_scalar_reference_rounding_before_widening(dtype, divisor):
     utils.gems_assert_equal(flag_gems.fmod_scalar(candidate, divisor), expected)
     assert flag_gems.fmod_scalar_(candidate, divisor) is candidate
     utils.gems_assert_equal(candidate, expected)
+
+
+@pytest.mark.fmod
+@pytest.mark.fmod_tensor
+@pytest.mark.skipif(
+    flag_gems.fmod_tensor is not flag_gems.ops.fmod_tensor,
+    reason="requires the generic fmod_tensor implementation",
+)
+@pytest.mark.parametrize("order", ["tensor_first", "scalar_first"])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_fmod_tensor_cpu_0dim_tensor(order, dtype):
+    """A 0-dim CPU tensor is a legal scalar operand of a device tensor."""
+    inp = torch.tensor(
+        [[-2.5, -0.75, 0.5], [1.25, 2.75, -3.5]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    other = torch.tensor(2.0, dtype=dtype)  # CPU, 0-dim
+    assert other.device.type == "cpu" and other.ndim == 0
+
+    ref_inp = to_reference(inp, True)
+    ref_other = to_reference(other, True)
+    if order == "tensor_first":
+        ref_out = ref_fmod(ref_inp, ref_other)
+        res_out = flag_gems.fmod_tensor(inp, other)
+    else:
+        ref_out = ref_fmod(ref_other, ref_inp)
+        res_out = flag_gems.fmod_tensor(other, inp)
+
+    assert res_out.device == inp.device
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod
+@pytest.mark.fmod_tensor
+@pytest.mark.skipif(
+    flag_gems.fmod_tensor is not flag_gems.ops.fmod_tensor,
+    reason="requires the generic fmod_tensor implementation",
+)
+@pytest.mark.parametrize("order", ["tensor_first", "scalar_first"])
+def test_fmod_tensor_cpu_0dim_tensor_autograd(order):
+    inp = torch.tensor(
+        [[-2.25, -0.75, 0.75], [1.25, 2.75, -3.25]],
+        dtype=torch.float32,
+        device=flag_gems.device,
+    )
+    other = torch.tensor(1.5, dtype=torch.float32)  # CPU, 0-dim
+    grad = torch.randn((2, 3), dtype=torch.float32, device=flag_gems.device)
+
+    ref_inp = to_reference(inp.detach()).requires_grad_()
+    ref_other = other.detach().clone().requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().clone().requires_grad_()
+
+    if order == "tensor_first":
+        ref_out = torch.fmod(ref_inp, ref_other)
+        res_out = flag_gems.fmod_tensor(res_inp, res_other)
+    else:
+        ref_out = torch.fmod(ref_other, ref_inp)
+        res_out = flag_gems.fmod_tensor(res_other, res_inp)
+
+    ref_grads = torch.autograd.grad(ref_out, (ref_inp, ref_other), to_reference(grad))
+    res_grads = torch.autograd.grad(res_out, (res_inp, res_other), grad)
+    assert res_grads[0].device == inp.device
+    assert res_grads[1].device.type == "cpu"
+    for res_grad, ref_grad in zip(res_grads, ref_grads):
+        gems_assert_close(res_grad, ref_grad, torch.float32)
+
+
+@pytest.mark.fmod
+@pytest.mark.fmod_tensor
+@pytest.mark.skipif(
+    flag_gems.fmod_tensor is not flag_gems.ops.fmod_tensor,
+    reason="requires the generic fmod_tensor implementation",
+)
+def test_fmod_tensor_rejects_non_scalar_cpu_tensor():
+    a = torch.ones(2, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.fmod_tensor(a, torch.ones(2))
