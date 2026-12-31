@@ -242,11 +242,12 @@ def test_linalg_slogdet_backward_non_contiguous_grad(shape, dtype):
 @pytest.mark.linalg_slogdet_backward
 @pytest.mark.parametrize("dtype", SLOGDET_DTYPES)
 def test_linalg_slogdet_backward_sign_only(dtype):
-    """Differentiating only ``sign`` yields a zero gradient, like native.
+    """Differentiating only ``sign`` yields ``None`` without running inverse.
 
     ``sign`` is piecewise constant for real input, so native
-    ``torch.linalg.slogdet`` reports an unused input for that graph. The
-    FlagGems node returns a zero gradient instead of a fabricated non-zero one.
+    ``torch.linalg.slogdet`` reports an unused input (``None``) for that graph,
+    even when ``A`` is singular (where materializing a zero ``grad_logabsdet``
+    would still invert ``A`` and produce NaN).
     """
     shape = (8, 8)
     A = _well_conditioned(shape, dtype)
@@ -255,7 +256,36 @@ def test_linalg_slogdet_backward_sign_only(dtype):
     (res_grad,) = torch.autograd.grad(
         res_sign, res_A, torch.ones_like(res_sign), allow_unused=True
     )
-    assert res_grad is None or torch.count_nonzero(res_grad) == 0
+    assert res_grad is None
+
+    # Singular 1x1 zero matrix: native returns None for both entries, and
+    # set_materialize_grads(False) prevents running the singular inverse.
+    singular_ref = torch.zeros(
+        1, 1, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    ref_sign, _ = torch.linalg.slogdet(singular_ref)
+    (ref_grad,) = torch.autograd.grad(
+        ref_sign, singular_ref, torch.ones_like(ref_sign), allow_unused=True
+    )
+    assert ref_grad is None
+
+    singular_priv = torch.zeros(
+        1, 1, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    priv_sign, _, _, _ = flag_gems.ops._linalg_slogdet(singular_priv)
+    (priv_grad,) = torch.autograd.grad(
+        priv_sign, singular_priv, torch.ones_like(priv_sign), allow_unused=True
+    )
+    assert priv_grad is None
+
+    singular_pub = torch.zeros(
+        1, 1, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    pub_sign, _ = flag_gems.ops.linalg_slogdet(singular_pub)
+    (pub_grad,) = torch.autograd.grad(
+        pub_sign, singular_pub, torch.ones_like(pub_sign), allow_unused=True
+    )
+    assert pub_grad is None
 
 
 @pytest.mark.linalg_slogdet_backward

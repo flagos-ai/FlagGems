@@ -298,52 +298,98 @@ def linalg_slogdet_backward(grad_logabsdet, A):
     """
     if grad_logabsdet is None:
         return None
-    n = A.shape[-1]
-    batch_shape = A.shape[:-2]
-    batch_size = 1
-    for dim in batch_shape:
-        batch_size *= dim
-    grad_A = torch.empty(A.shape, dtype=A.dtype, device=A.device)
+    shape = A.shape
+    n = shape[-1]
+    ndim = len(shape)
+    if ndim == 2:
+        batch_size = 1
+    elif ndim == 3:
+        batch_size = shape[0]
+    else:
+        batch_size = A.numel() // (n * n) if n else 0
+    grad_A = torch.empty(shape, dtype=A.dtype, device=A.device)
     if batch_size == 0 or n == 0:
         return grad_A
-    A_flat = (A if A.is_contiguous() else A.contiguous()).reshape(batch_size, n, n)
-    grad_A_flat = grad_A.reshape(batch_size, n, n)
-    grad = grad_logabsdet.contiguous().reshape(-1)
-    grad_stride = 1 if grad_logabsdet.dim() > 0 else 0
+    A_contig = A if A.is_contiguous() else A.contiguous()
+    if grad_logabsdet.ndim == 0:
+        grad = grad_logabsdet
+        grad_stride = 0
+    else:
+        grad = (
+            grad_logabsdet
+            if grad_logabsdet.is_contiguous()
+            else grad_logabsdet.contiguous()
+        )
+        grad_stride = 1
     block_n = _slogdet_backward_block(n)
-    with torch_device_fn.device(A.device):
-        for start in range(0, batch_size, _SLOGDET_BACKWARD_MAX_GRID):
-            end = min(start + _SLOGDET_BACKWARD_MAX_GRID, batch_size)
-            grad_slice = grad[start:end] if grad_stride else grad
-            _slogdet_backward_kernel[(end - start,)](
-                A_flat[start:end],
-                grad_slice,
-                grad_A_flat[start:end],
+    warps = _slogdet_backward_warps(block_n)
+    dev_idx = A.device.index
+    needs_dev_guard = dev_idx is not None and dev_idx != torch_device_fn.current_device()
+    if batch_size <= _SLOGDET_BACKWARD_MAX_GRID:
+        if needs_dev_guard:
+            with torch_device_fn.device(A.device):
+                _slogdet_backward_kernel[(batch_size,)](
+                    A_contig,
+                    grad,
+                    grad_A,
+                    n,
+                    n * n,
+                    grad_stride,
+                    block_n,
+                    num_warps=warps,
+                )
+        else:
+            _slogdet_backward_kernel[(batch_size,)](
+                A_contig,
+                grad,
+                grad_A,
                 n,
                 n * n,
                 grad_stride,
                 block_n,
-                num_warps=_SLOGDET_BACKWARD_WARPS,
+                num_warps=warps,
             )
+    else:
+        A_flat = A_contig.reshape(batch_size, n, n)
+        grad_A_flat = grad_A.reshape(batch_size, n, n)
+        grad_flat = grad.reshape(-1)
+        with torch_device_fn.device(A.device):
+            for start in range(0, batch_size, _SLOGDET_BACKWARD_MAX_GRID):
+                end = min(start + _SLOGDET_BACKWARD_MAX_GRID, batch_size)
+                grad_slice = grad_flat[start:end] if grad_stride else grad_flat
+                _slogdet_backward_kernel[(end - start,)](
+                    A_flat[start:end],
+                    grad_slice,
+                    grad_A_flat[start:end],
+                    n,
+                    n * n,
+                    grad_stride,
+                    block_n,
+                    num_warps=warps,
+                )
     return grad_A
 
 
-# The kernel is one program per matrix on a 132-SM device, so these sizes are
-# launch-latency bound: a measured sweep of num_warps {1,2,4,8} over the five
-# default shapes moved the launch by <0.4us at n <= 16 and regressed badly at
-# num_warps=8 for n=32.  A fixed value therefore matches the best autotuned
-# configuration while avoiding the autotuner's per-call key lookup, which the
-# round history measured at several microseconds on this launch-bound workload.
-_SLOGDET_BACKWARD_WARPS = 4
-# The elimination tile must cover n; the kernel masks every access to n, so any
-# BLOCK_N >= n is correct.  The floor of 8 keeps small matrices off a padded
-# 16x16 tile without changing the numerics.
+# For small tiles (BLOCK_N <= 32), a single warp keeps every tl.sum / tl.argmax
+# pivot reduction inside warp shuffles without cross-warp shared-memory
+# barriers, cutting both kernel latency and launch overhead. Larger tiles keep
+# 4 warps to spread register pressure.
 _SLOGDET_BACKWARD_BLOCK_MIN = 8
 _SLOGDET_BACKWARD_MAX_GRID = 65535
 
 
 def _slogdet_backward_block(n):
-    return max(_SLOGDET_BACKWARD_BLOCK_MIN, triton.next_power_of_2(n))
+    if n <= 8:
+        return 8
+    if n <= 16:
+        return 16
+    if n <= 32:
+        return 32
+    return triton.next_power_of_2(n)
+
+
+def _slogdet_backward_warps(block_n):
+    return 1 if block_n <= 32 else 4
 
 
 class _SlogdetAutograd(torch.autograd.Function):
@@ -358,6 +404,7 @@ class _SlogdetAutograd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, A):
+        ctx.set_materialize_grads(False)
         sign, logabsdet, LU, pivots = _linalg_slogdet(A)
         ctx.save_for_backward(A)
         ctx.mark_non_differentiable(LU, pivots)
@@ -366,9 +413,9 @@ class _SlogdetAutograd(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_sign, grad_logabsdet, grad_LU, grad_pivots):
-        (A,) = ctx.saved_tensors
-        if not ctx.needs_input_grad[0]:
+        if grad_logabsdet is None or not ctx.needs_input_grad[0]:
             return None
+        (A,) = ctx.saved_tensors
         # The device forward only accepts real float32, where ``sign`` is a
         # piecewise-constant +-1 and therefore has no gradient: ATen also
         # returns an empty gradient when only ``sign`` is differentiated.

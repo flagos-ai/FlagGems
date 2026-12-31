@@ -234,6 +234,7 @@ class _LinalgSlogdetAutograd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, A):
+        ctx.set_materialize_grads(False)
         # ``slogdet`` is the 4-output forward of this module; use it directly so
         # the node never re-enters the differentiable public entry above.
         sign, logabsdet, _lu, _pivots = slogdet(A)
@@ -243,9 +244,9 @@ class _LinalgSlogdetAutograd(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_sign, grad_logabsdet):
-        (A,) = ctx.saved_tensors
-        if not ctx.needs_input_grad[0]:
+        if grad_logabsdet is None or not ctx.needs_input_grad[0]:
             return None
+        (A,) = ctx.saved_tensors
         from flag_gems.ops._linalg_slogdet import linalg_slogdet_backward
 
         return linalg_slogdet_backward(grad_logabsdet, A)
