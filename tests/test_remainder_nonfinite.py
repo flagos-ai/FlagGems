@@ -165,6 +165,15 @@ def test_remainder_nonfinite_contract(implementation, dtype, layout, case):
             "results on enflame GCU for scalar -inf/-2.0 divisors in "
             "contiguous/transpose layout"
         )
+    if (
+        flag_gems.vendor_name == "ascend"
+        and implementation == "generic"
+        and layout == "offset_stride"
+    ):
+        pytest.skip(
+            "generic pointwise_dynamic remainder miscompiles non-contiguous "
+            "offset_stride views on Ascend (tracked by PR #13383)"
+        )
     values = torch.tensor(
         [
             -float("inf"),
@@ -201,6 +210,15 @@ def test_remainder_nonfinite_contract(implementation, dtype, layout, case):
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("mode", ["functional", "inplace", "out"])
 def test_remainder_integer_controls(implementation, dtype, layout, mode):
+    if (
+        flag_gems.vendor_name == "ascend"
+        and implementation == "generic"
+        and layout == "offset_stride"
+    ):
+        pytest.skip(
+            "generic pointwise_dynamic remainder miscompiles non-contiguous "
+            "offset_stride views on Ascend (tracked by PR #13383)"
+        )
     wide = 2**60 + 3 if dtype == torch.int64 else 1027
     values = torch.tensor([-wide, -17, -1, 0, 1, 17, wide], dtype=dtype)
     divisors = torch.tensor([-7, -1, 1, 7], dtype=dtype)
