@@ -69,7 +69,13 @@ def update_result(op, data, *, aggregate_by_dtype=False):
             row["test_case"] = Config.current_nodeid
         # Optest reads one result block per dtype. Keep latency-only rows with
         # their native skip reason so they never enter native speedup averages.
-        fields = ("dtype", "mode", "level", "native_baseline_skip_reason")
+        fields = (
+            "dtype",
+            "mode",
+            "level",
+            "native_baseline_skip_reason",
+            "baseline_note",
+        )
         for group in details:
             if all(group.get(key) == data.get(key) for key in fields):
                 group["result"].extend(data["result"])
