@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import builtins
 import logging
 import math
 from collections import namedtuple
@@ -88,40 +89,64 @@ def min_kernel(
 ):
     # set offset
     pid_m = ext.program_id(0)
+    num_m_progs = tl.num_programs(0)
     pid_k = ext.program_id(1)
-    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
     dtype = inp.type.element_ty
     # you just cannot create a function that return a tl.dtype in triton lang
     acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
     max_value = get_dtype_max(dtype)
-    min_values = tl.full([BLOCK_M], dtype=acc_type, value=max_value)
-    argmin_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)
-    for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
-        offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
-        inp_ptrs = inp + offset
-        inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
-        if dtype is tl.int64:
-            inp_vals = tl.where(mask, inp_vals, max_value)
-        local_min, local_argmin = tl.min(inp_vals, 1, return_indices=True)
-        # if return indices is not supported, call a tl.argmax in addition
-        # local_argmin = tl.argmin(inp_vals, 1)
-        update = local_min < min_values
-        min_values = tl.where(update, local_min, min_values)
-        argmin_values = tl.where(update, start_n + local_argmin, argmin_values)
 
-    offset_index = m_offset * K + pid_k
-    out_value_ptrs = out_value + offset_index
-    out_index_ptrs = out_index + offset_index
-    mask1 = m_offset < M
-    tl.store(out_value_ptrs, min_values, mask=mask1)
-    tl.store(out_index_ptrs, argmin_values, mask=mask1)
+    m_start = pid_m * BLOCK_M
+    while m_start < M:
+        m_offset = m_start + tl.arange(0, BLOCK_M)
+        min_values = tl.full([BLOCK_M], dtype=acc_type, value=max_value)
+        argmin_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
+            mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+            inp_ptrs = inp + offset
+            inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
+            if dtype is tl.int64:
+                inp_vals = tl.where(mask, inp_vals, max_value)
+            local_min, local_argmin = tl.min(inp_vals, 1, return_indices=True)
+            update = local_min < min_values
+            min_values = tl.where(update, local_min, min_values)
+            argmin_values = tl.where(update, start_n + local_argmin, argmin_values)
+
+        offset_index = m_offset * K + pid_k
+        out_value_ptrs = out_value + offset_index
+        out_index_ptrs = out_index + offset_index
+        mask1 = m_offset < M
+        tl.store(out_value_ptrs, min_values, mask=mask1)
+        tl.store(out_index_ptrs, argmin_values, mask=mask1)
+        m_start += num_m_progs * BLOCK_M
+
+
+class MinFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp):
+        inp = inp.contiguous()
+        result = min(inp)
+        ctx.save_for_backward(inp, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None
+        inp, result = ctx.saved_tensors
+        from flag_gems.ops.max import evenly_distribute_backward
+
+        return evenly_distribute_backward(grad_output, inp, result)
 
 
 def min(inp):
     logger.debug("GEMS_ASCEND MIN")
+    if torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad:
+        return MinFunction.apply(inp)
+    inp = inp.contiguous()
     M = inp.numel()
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
@@ -139,6 +164,10 @@ def min(inp):
 
 def min_dim(inp, dim=None, keepdim=False):
     logger.debug("GEMS_ASCEND MIN_DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        from flag_gems.ops.min import min_dim as generic_min_dim
+
+        return generic_min_dim(inp, dim, keepdim)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = inp.shape
     dim = dim % inp.ndim
@@ -157,8 +186,13 @@ def min_dim(inp, dim=None, keepdim=False):
         out_value = torch.squeeze(out_value, dim)
         out_index = torch.squeeze(out_index, dim)
 
+    if K > 65535:
+        from flag_gems.ops.min import min_dim as generic_min_dim
+
+        return generic_min_dim(inp, dim, keepdim)
+
     grid = lambda meta: (
-        triton.cdiv(M, meta["BLOCK_M"]),
+        builtins.min(triton.cdiv(M, meta["BLOCK_M"]), builtins.max(1, 65535 // K)),
         K,
     )
     with torch_device_fn.device(inp.device):
