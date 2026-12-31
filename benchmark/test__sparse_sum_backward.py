@@ -414,7 +414,7 @@ def test__sparse_sum_backward():
         case_fn=_case_fn,
         build_inputs_fn=_build_inputs_fn,
         torch_op=torch.ops.aten._sparse_sum_backward,
-        gems_op=getattr(flag_gems, "_sparse_sum_backward", None),
+        gems_op=getattr(flag_gems, "sparse_sum_backward", None),
         dtypes=_BENCH_DTYPES,
     )
     bench.run()

@@ -39,7 +39,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._sparse_mask_projection import (
+from flag_gems.ops.sparse_mask_projection import (
     _BLOCK_COUNT,
     _FP8_DTYPES,
     _MAX_DIM,
@@ -51,7 +51,11 @@ from flag_gems.ops._sparse_mask_projection import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["_sparse_mask_projection", "_sparse_mask_projection_out"]
+__all__ = [
+    "_sparse_mask_projection",
+    "_sparse_mask_projection_out",
+    "sparse_mask_projection",
+]
 
 _BLOCK_PROJECT = 1024
 

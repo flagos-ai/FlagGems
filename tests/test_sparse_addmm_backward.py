@@ -373,7 +373,7 @@ def test_sparse_addmm_backward_dispatch(dtype):
     # activate dispatch: use_gems() is banned in test files), so the aten call
     # lands on the FlagGems device entry and the autograd bridge owns the
     # differentiable path.
-    flag_gems.only_enable(include=["_sparse_addmm"])
+    flag_gems.only_enable(include=["sparse_addmm"])
     out = torch.ops.aten._sparse_addmm(bias, mat1, mat2, beta=1.5, alpha=0.75)
     assert "_SparseAddmmFunctionBackward" in type(out.grad_fn).__name__
     grads = torch.autograd.grad(out, (bias,), grad_output)

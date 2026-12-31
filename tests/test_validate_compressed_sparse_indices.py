@@ -211,7 +211,7 @@ def test_validate_compressed_sparse_indices_dispatch(caplog):
     )
     try:
         flag_gems.only_enable(
-            lib=library, include=["_validate_compressed_sparse_indices"]
+            lib=library, include=["validate_compressed_sparse_indices"]
         )
         comp = torch.tensor([0, 1], dtype=torch.int64, device=flag_gems.device)
         plain = torch.tensor([0], dtype=torch.int64, device=flag_gems.device)
@@ -224,7 +224,7 @@ def test_validate_compressed_sparse_indices_dispatch(caplog):
         flag_gems.runtime.torch_device_fn.synchronize()
         assert any(
             record.name == "flag_gems.ops.validate_compressed_sparse_indices"
-            and record.getMessage() == "GEMS _VALIDATE_COMPRESSED_SPARSE_INDICES"
+            and record.getMessage() == "GEMS VALIDATE_COMPRESSED_SPARSE_INDICES"
             for record in caplog.records
         ), "the ATen call did not reach the registered FlagGems implementation"
     finally:

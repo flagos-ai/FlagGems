@@ -233,9 +233,9 @@ def test_dispatch_reaches_gems_impl():
 
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
     entries = []
-    for item in mapping.get("_sparse_mm", []):
+    for item in mapping.get("sparse_mm", []):
         entries.append(("_sparse_mm", spy) + tuple(item[2:]))
-    mapping["_sparse_mm"] = entries
+    mapping["sparse_mm"] = entries
     device = flag_gems.device
     values = torch.eye(4, device=device)
     values[2, 3] = 2.0
@@ -251,7 +251,7 @@ def test_dispatch_reaches_gems_impl():
     # covers every layout, all exercised here (re-registering a key is
     # rejected by torch, hence the single only_enable).
     with unittest.mock.patch.object(flag_gems, "FULL_CONFIG_BY_FUNC", mapping):
-        flag_gems.only_enable(include=["_sparse_mm"])
+        flag_gems.only_enable(include=["sparse_mm"])
         for layout, make in layouts.items():
             calls["count"] = 0
             res_out = torch.ops.aten._sparse_mm(make(), dense)

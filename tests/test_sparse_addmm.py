@@ -269,9 +269,9 @@ def test_dispatch_reaches_gems_impl():
 
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
     entries = []
-    for item in mapping.get("_sparse_addmm", []):
+    for item in mapping.get("sparse_addmm", []):
         entries.append(("_sparse_addmm", spy) + tuple(item[2:]))
-    mapping["_sparse_addmm"] = entries
+    mapping["sparse_addmm"] = entries
     tensor_list = [
         torch.randn(4, 4, device=flag_gems.device),
         torch.eye(4, device=flag_gems.device).to_sparse_csr(),
@@ -281,7 +281,7 @@ def test_dispatch_reaches_gems_impl():
         # only_enable is the CI-compliant way to activate the registration
         # (use_gems() is banned in test files). The registrar is idempotent for
         # an already-registered op, so the include list needs no teardown.
-        flag_gems.only_enable(include=["_sparse_addmm"])
+        flag_gems.only_enable(include=["sparse_addmm"])
         res_out = torch.ops.aten._sparse_addmm(*tensor_list)
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"
@@ -322,15 +322,15 @@ def test_out_overload_dispatch_reaches_gems_impl():
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
     entries = [
         ("_sparse_addmm.out", spy) + tuple(item[2:])
-        for item in mapping.get("_sparse_addmm_out", [])
+        for item in mapping.get("sparse_addmm_out", [])
     ]
-    mapping["_sparse_addmm_out"] = entries
+    mapping["sparse_addmm_out"] = entries
     bias = torch.randn(4, 4, device=flag_gems.device)
     mat1 = torch.eye(4, device=flag_gems.device).to_sparse_csr()
     mat2 = torch.randn(4, 4, device=flag_gems.device)
     out = torch.zeros(4, 4, device=flag_gems.device)
     with unittest.mock.patch.object(flag_gems, "FULL_CONFIG_BY_FUNC", mapping):
-        flag_gems.only_enable(include=["_sparse_addmm_out"])
+        flag_gems.only_enable(include=["sparse_addmm_out"])
         res_out = torch.ops.aten._sparse_addmm.out(bias, mat1, mat2, out=out)
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"

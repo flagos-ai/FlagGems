@@ -663,7 +663,7 @@ def test_sparse_softmax_backward_small_coalesce_boundaries(dtype, nnz):
     impl = importlib.import_module("flag_gems.ops.sparse_softmax_backward_data")
     if flag_gems.vendor_name == "enflame":
         impl = importlib.import_module(
-            "flag_gems.runtime.backend._enflame.gcu400.ops._sparse_softmax_backward_data"
+            "flag_gems.runtime.backend._enflame.gcu400.ops.sparse_softmax_backward_data"
         )
     result_i, result_v, result_n = impl._ssbd_coalesce(src)
     ref = src.coalesce()

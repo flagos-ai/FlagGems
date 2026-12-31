@@ -512,9 +512,9 @@ def test_dispatch_reaches_gems_impl():
         return real_impl(*args, **kwargs)
 
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
-    mapping["_sparse_mm_reduce_impl_backward"] = [
+    mapping["sparse_mm_reduce_impl_backward"] = [
         ("_sparse_mm_reduce_impl_backward", spy) + tuple(item[2:])
-        for item in mapping.get("_sparse_mm_reduce_impl_backward", [])
+        for item in mapping.get("sparse_mm_reduce_impl_backward", [])
     ]
     sparse = torch.eye(4, device=flag_gems.device).to_sparse_csr()
     grad_out = torch.randn(4, 4, device=flag_gems.device)
@@ -523,7 +523,7 @@ def test_dispatch_reaches_gems_impl():
         # only_enable is the CI-compliant activation path (use_gems() is
         # banned in test files) and is idempotent for an already-registered
         # op, so no explicit teardown is needed.
-        flag_gems.only_enable(include=["_sparse_mm_reduce_impl_backward"])
+        flag_gems.only_enable(include=["sparse_mm_reduce_impl_backward"])
         res_self, _ = torch.ops.aten._sparse_mm_reduce_impl_backward(
             sparse,
             grad_out,

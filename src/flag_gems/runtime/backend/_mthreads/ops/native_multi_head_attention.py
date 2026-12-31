@@ -21,7 +21,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from flag_gems.ops._native_multi_head_attention import (
+from flag_gems.ops.native_multi_head_attention import (
     _mha_attention_kernel,
     _mha_attention_materialized_kernel,
     _mha_average_weights_kernel,

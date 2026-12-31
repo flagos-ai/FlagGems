@@ -314,7 +314,7 @@ def test_validate_sparse_coo_tensor_args_dispatch(caplog):
         logging.DEBUG, logger="flag_gems.ops.validate_sparse_coo_tensor_args"
     )
     try:
-        flag_gems.only_enable(lib=library, include=["_validate_sparse_coo_tensor_args"])
+        flag_gems.only_enable(lib=library, include=["validate_sparse_coo_tensor_args"])
         indices = torch.tensor([[0], [0]], device=flag_gems.device)
         values = torch.zeros(1, device=flag_gems.device)
         assert (
@@ -326,7 +326,7 @@ def test_validate_sparse_coo_tensor_args_dispatch(caplog):
         flag_gems.runtime.torch_device_fn.synchronize()
         assert any(
             record.name == "flag_gems.ops.validate_sparse_coo_tensor_args"
-            and record.getMessage() == "GEMS _VALIDATE_SPARSE_COO_TENSOR_ARGS"
+            and record.getMessage() == "GEMS VALIDATE_SPARSE_COO_TENSOR_ARGS"
             for record in caplog.records
         ), "the ATen call did not reach the registered FlagGems implementation"
     finally:

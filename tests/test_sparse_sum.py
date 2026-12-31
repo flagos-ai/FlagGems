@@ -592,9 +592,8 @@ def test_dispatch_reaches_gems_impl():
         return real_impl(*args, **kwargs)
 
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
-    mapping["_sparse_sum"] = [
-        ("_sparse_sum", spy) + tuple(item[2:])
-        for item in mapping.get("_sparse_sum", [])
+    mapping["sparse_sum"] = [
+        ("_sparse_sum", spy) + tuple(item[2:]) for item in mapping.get("sparse_sum", [])
     ]
     device = flag_gems.device
     vals = torch.randn(4, device=device)
@@ -604,7 +603,7 @@ def test_dispatch_reaches_gems_impl():
         # only_enable is the CI-compliant activation path (use_gems() is
         # banned in test files) and is idempotent for an already-registered
         # op, so no explicit teardown is needed.
-        flag_gems.only_enable(include=["_sparse_sum"])
+        flag_gems.only_enable(include=["sparse_sum"])
         res = torch.ops.aten._sparse_sum(sp)
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"

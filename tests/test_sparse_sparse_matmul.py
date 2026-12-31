@@ -294,9 +294,9 @@ def test_dispatch_reaches_gems_impl():
         return real_impl(*args, **kwargs)
 
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
-    mapping["_sparse_sparse_matmul"] = [
+    mapping["sparse_sparse_matmul"] = [
         ("_sparse_sparse_matmul", spy) + tuple(item[2:])
-        for item in mapping.get("_sparse_sparse_matmul", [])
+        for item in mapping.get("sparse_sparse_matmul", [])
     ]
     a = _make_sparse(8, 6, torch.float32, flag_gems.device, 0.5, seed=1)
     b = _make_sparse(6, 7, torch.float32, flag_gems.device, 0.5, seed=2)
@@ -304,7 +304,7 @@ def test_dispatch_reaches_gems_impl():
         # only_enable is the CI-compliant activation path (use_gems() is
         # banned in test files) and is idempotent for an already-registered
         # op, so no explicit teardown is needed.
-        flag_gems.only_enable(include=["_sparse_sparse_matmul"])
+        flag_gems.only_enable(include=["sparse_sparse_matmul"])
         res = torch.ops.aten._sparse_sparse_matmul(a, b)
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"
@@ -547,7 +547,7 @@ def test_sparse_sparse_matmul_backward_uses_custom_node(dtype):
 
     with (
         unittest.mock.patch.object(op_module, "_mask_coalesced_fast", fast_spy),
-        unittest.mock.patch.object(proj_module, "_sparse_mask_projection", project_spy),
+        unittest.mock.patch.object(proj_module, "sparse_mask_projection", project_spy),
         unittest.mock.patch.object(mask_module, "sparse_mask", mask_spy),
     ):
         grad = _make_sparse(8, 7, dtype, device, 0.5, seed=3)

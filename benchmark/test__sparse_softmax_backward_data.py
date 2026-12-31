@@ -112,7 +112,7 @@ def test__sparse_softmax_backward_data():
         case_fn=_case_fn,
         build_inputs_fn=_build_inputs_fn,
         torch_op=torch.ops.aten._sparse_softmax_backward_data,
-        gems_op=getattr(flag_gems, "_sparse_softmax_backward_data", None),
+        gems_op=getattr(flag_gems, "sparse_softmax_backward_data", None),
         dtypes=_DTYPES,
     )
     bench.run()
@@ -132,7 +132,7 @@ def test_sparse_softmax_backward():
         case_fn=_case_fn,
         build_inputs_fn=_build_inputs_fn,
         torch_op=torch.ops.aten._sparse_softmax_backward_data,
-        gems_op=getattr(flag_gems, "_sparse_softmax_backward_data", None),
+        gems_op=getattr(flag_gems, "sparse_softmax_backward_data", None),
         dtypes=_DTYPES,
     )
     bench.run()

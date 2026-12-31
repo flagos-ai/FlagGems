@@ -154,7 +154,7 @@ def test_slow_conv2d_backward_dispatches_to_gems(caplog):
         # registration API and reaches the same registrar.
         previous_registrar = flag_gems.current_work_registrar
         try:
-            flag_gems.only_enable(include=["_slow_conv2d_backward"])
+            flag_gems.only_enable(include=["slow_conv2d_backward"])
             gi, gw, gb = torch.ops.aten._slow_conv2d_backward.output_mask(
                 grad_output,
                 inp,
@@ -168,7 +168,7 @@ def test_slow_conv2d_backward_dispatches_to_gems(caplog):
             flag_gems.current_work_registrar = previous_registrar
             flag_gems.teardown_flaggems_logging()
 
-    assert "GEMS _SLOW_CONV2D_BACKWARD" in caplog.text
+    assert "GEMS SLOW_CONV2D_BACKWARD" in caplog.text
     assert gi.device == gw.device == gb.device == inp.device
     utils.gems_assert_close(gi, ref_gi, dtype, reduce_dim=kernel_size[0])
     utils.gems_assert_close(gw, ref_gw, dtype, reduce_dim=weight_shape[0])

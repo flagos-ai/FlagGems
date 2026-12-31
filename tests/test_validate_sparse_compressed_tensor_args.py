@@ -329,7 +329,7 @@ def test_validate_sparse_compressed_tensor_args_dispatch(caplog):
     )
     try:
         flag_gems.only_enable(
-            lib=library, include=["_validate_sparse_compressed_tensor_args"]
+            lib=library, include=["validate_sparse_compressed_tensor_args"]
         )
         comp = torch.tensor([0, 1], dtype=torch.int64, device=flag_gems.device)
         plain = torch.tensor([0], dtype=torch.int64, device=flag_gems.device)
@@ -352,7 +352,7 @@ def test_validate_sparse_compressed_tensor_args_dispatch(caplog):
         expected_message = (
             "GEMS_ENFLAME_VALIDATE_SPARSE_COMPRESSED_TENSOR_ARGS"
             if flag_gems.vendor_name == "enflame"
-            else "GEMS _VALIDATE_SPARSE_COMPRESSED_TENSOR_ARGS"
+            else "GEMS VALIDATE_SPARSE_COMPRESSED_TENSOR_ARGS"
         )
         assert any(
             record.name == "flag_gems.ops.validate_sparse_compressed_tensor_args"

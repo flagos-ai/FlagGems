@@ -180,7 +180,7 @@ def test_registered_forward_backward(op):
 
     grad = torch.randn_like(expected)
     want = torch.autograd.grad(expected, refs, grad)
-    included = "_unsafe_masked_index_put_accumulate"
+    included = "unsafe_masked_index_put_accumulate"
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=[included])

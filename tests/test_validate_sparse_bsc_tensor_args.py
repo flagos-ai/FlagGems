@@ -185,7 +185,7 @@ def test_validate_sparse_bsc_tensor_args_dispatch(caplog):
         logging.DEBUG, logger="flag_gems.ops.validate_sparse_bsc_tensor_args"
     )
     try:
-        flag_gems.only_enable(lib=library, include=["_validate_sparse_bsc_tensor_args"])
+        flag_gems.only_enable(lib=library, include=["validate_sparse_bsc_tensor_args"])
         comp = torch.tensor([0, 1], dtype=torch.int64, device=flag_gems.device)
         plain = torch.tensor([0], dtype=torch.int64, device=flag_gems.device)
         values = torch.zeros((1, 2, 3), device=flag_gems.device)
@@ -198,7 +198,7 @@ def test_validate_sparse_bsc_tensor_args_dispatch(caplog):
         flag_gems.runtime.torch_device_fn.synchronize()
         assert any(
             record.name == "flag_gems.ops.validate_sparse_bsc_tensor_args"
-            and record.getMessage() == "GEMS _VALIDATE_SPARSE_BSC_TENSOR_ARGS"
+            and record.getMessage() == "GEMS VALIDATE_SPARSE_BSC_TENSOR_ARGS"
             for record in caplog.records
         ), "the ATen call did not reach the registered FlagGems implementation"
     finally:

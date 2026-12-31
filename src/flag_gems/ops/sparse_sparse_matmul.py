@@ -411,20 +411,20 @@ def _mask_coalesced_fast(x, gx):
 def _mask_like_grad(x, gx):
     """Mirror ATen ``sparse_mask_like_grad(x, gx, accumulate_matches=False)``."""
     from flag_gems.ops.sparse_mask import sparse_mask
-    from flag_gems.ops.sparse_mask_projection import _sparse_mask_projection
+    from flag_gems.ops.sparse_mask_projection import sparse_mask_projection
 
     if x.is_coalesced() and gx.is_coalesced():
         if x._nnz() >= gx._nnz():
-            return _sparse_mask_projection(gx, x, False)
+            return sparse_mask_projection(gx, x, False)
         if x.device.type == "cuda" and x.sparse_dim() == 2 and x.dense_dim() == 0:
             return _mask_coalesced_fast(x, gx)
         return sparse_mask(gx, x)
     if x.is_coalesced():
         return sparse_mask(gx, x)
     if gx.is_coalesced():
-        return _sparse_mask_projection(gx, x, False)
+        return sparse_mask_projection(gx, x, False)
     if x._nnz() >= gx._nnz():
-        return _sparse_mask_projection(gx.coalesce(), x, False)
+        return sparse_mask_projection(gx.coalesce(), x, False)
     return sparse_mask(gx, x.coalesce())
 
 

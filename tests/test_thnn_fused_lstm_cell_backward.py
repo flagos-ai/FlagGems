@@ -416,7 +416,7 @@ def test_thnn_fused_lstm_cell_backward_flat_launcher_stream_and_device(monkeypat
     if flag_gems.vendor_name != "kunlunxin":
         return
     op_module = importlib.import_module(
-        "flag_gems.runtime.backend._kunlunxin.ops._thnn_fused_lstm_cell_backward"
+        "flag_gems.runtime.backend._kunlunxin.ops.thnn_fused_lstm_cell_backward"
     )
 
     class FakeLaunchers:
