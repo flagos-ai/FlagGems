@@ -185,6 +185,52 @@ def _ascend_lane_scan_complex(xr, xi, BLOCK_SIZE: tl.constexpr):
 
 @libentry()
 @triton.jit
+def _logcumsumexp_small_real_kernel(inp, out, N, S, IS_FP64: tl.constexpr):
+    """Sequential Ascend scan for rows narrower than one 32-byte block.
+
+    A padded vector gather at widths below 32 lanes miscompiles/faults on
+    CANN 9.1.1, so short rows use a scalar recurrence instead.
+    """
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
+    base = pid_m * N * S + pid_k
+    acc_ty = tl.float64 if IS_FP64 else tl.float32
+    acc = tl.full((), float("-inf"), dtype=acc_ty)
+    for j in range(0, N):
+        idx = base + j * S
+        x = tl.load(inp + idx).to(acc_ty)
+        acc = _logaddexp(acc, x)
+        tl.store(out + idx, acc.to(out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
+def _logcumsumexp_small_complex_kernel(
+    inp, out, N, S, IS_FP64: tl.constexpr, REAL_INPUT: tl.constexpr
+):
+    """Complex counterpart of :func:`_logcumsumexp_small_real_kernel`."""
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
+    base = pid_m * N * S + pid_k
+    acc_ty = tl.float64 if IS_FP64 else tl.float32
+    acc_r = tl.full((), float("-inf"), dtype=acc_ty)
+    acc_i = tl.zeros((), dtype=acc_ty)
+    for j in range(0, N):
+        src = base + j * S
+        dst = src * 2
+        if REAL_INPUT:
+            xr = tl.load(inp + src).to(acc_ty)
+            xi = tl.zeros((), dtype=acc_ty)
+        else:
+            xr = tl.load(inp + dst).to(acc_ty)
+            xi = tl.load(inp + dst + 1).to(acc_ty)
+        acc_r, acc_i = _complex_logaddexp(acc_r, acc_i, xr, xi)
+        tl.store(out + dst, acc_r.to(out.dtype.element_ty))
+        tl.store(out + dst + 1, acc_i.to(out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
 def _logcumsumexp_kernel(
     inp, out, N, S, BLOCK_SIZE: tl.constexpr, IS_FP64: tl.constexpr
 ):
@@ -726,14 +772,30 @@ def _logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
             is_complex,
             not inp.is_complex(),
         )
+    elif _ASCEND_SCAN.value and N < 32:
+        # CANN 9.1.1 miscompiles or faults sub-32-lane vector gathers, so
+        # short Ascend rows use a scalar recurrence instead of padding to 32.
+        grid = (M, K)
+        with torch_device_fn.device(inp.device):
+            if is_complex:
+                _logcumsumexp_small_complex_kernel[grid](
+                    src_view,
+                    dst_view,
+                    N,
+                    K,
+                    acc_is_fp64,
+                    not inp.is_complex(),
+                )
+            else:
+                _logcumsumexp_small_real_kernel[grid](
+                    src_view,
+                    dst_view,
+                    N,
+                    K,
+                    acc_is_fp64,
+                )
     else:
         BLOCK_SIZE = triton.next_power_of_2(N)
-        if _ASCEND_SCAN.value:
-            # CANN 9.1.1 faults when the vector tile is narrower than one
-            # 32-byte block (e.g. N=3 -> 4 lanes): the scalar lane indexing of
-            # a sub-block gather triggers an invalid GM address. Pad to 32
-            # lanes; the (-inf, 0) padding is an identity of both scans.
-            BLOCK_SIZE = max(BLOCK_SIZE, 32)
         num_warps = 8 if BLOCK_SIZE > 2048 else 4
         grid = (M, K)
         with torch_device_fn.device(inp.device):
