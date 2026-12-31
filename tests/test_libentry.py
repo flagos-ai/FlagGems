@@ -3167,6 +3167,36 @@ def test_libcache_concurrent_write_on_signal():
                 pass
 
 
+class _StoredConfigModel:
+    """Minimal `PersistantModel` stand-in backed by a dict."""
+
+    def __init__(self, stored):
+        self.stored = stored
+
+    def get_config(self, table, key):
+        return self.stored.get(key)
+
+    def put_config(self, table, key, config):
+        self.stored[key] = config
+
+
+def test_config_cache_misses_below_dot_block_floor(monkeypatch):
+    """A cached dot tile the compiler no longer lowers must be retuned (#7278)."""
+    stale = triton.Config({"BLOCK_SIZE_M": 8, "BLOCK_SIZE_N": 256})
+    fresh = triton.Config({"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 256})
+    cache = libentry_mod.ConfigCache(
+        "mm", _StoredConfigModel({("stale",): stale, ("fresh",): fresh})
+    )
+
+    assert ("stale",) in cache
+
+    vendor = libentry_mod._state.vendor_module.vendor_info.vendor_name
+    monkeypatch.setitem(libentry_mod._DOT_BLOCK_FLOOR, vendor, 16)
+
+    assert ("stale",) not in cache
+    assert cache.get(("fresh",)) is fresh
+
+
 @pytest.mark.parametrize("phase", ["launch", "pre_hook", "policy"])
 def test_tuner_releases_input_after_failure(monkeypatch, phase):
     """Failed compile/tuning/launch calls cannot retain caller-owned storage."""
