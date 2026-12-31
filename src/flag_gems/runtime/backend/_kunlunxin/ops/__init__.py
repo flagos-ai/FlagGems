@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import flag_gems as _flag_gems
+
 from .__iand__ import __iand___scalar, __iand___tensor  # noqa: F401
 from .__irshift__ import __irshift__  # noqa: F401
 from .__lshift__ import __lshift__  # noqa: F401
@@ -811,6 +813,7 @@ from .lift_fresh_copy import lift_fresh_copy
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_det_backward import _linalg_det, _linalg_det_impl, linalg_det_backward
 from .linalg_eigh import _linalg_eigh, linalg_eigh  # noqa: F401
 from .linalg_eigvalsh import linalg_eigvalsh, linalg_eigvalsh_out
 from .linalg_householder_product import linalg_householder_product
@@ -1670,6 +1673,7 @@ __all__ = [
     "_index_put_impl_",
     "_is_all_true",
     "_is_any_true",
+    "_linalg_det",
     "_linalg_solve_ex",
     "_linalg_svd",
     "_logcumsumexp",
@@ -2223,6 +2227,7 @@ __all__ = [
     "linalg_cross",
     "linalg_cross_out",
     "linalg_det",
+    "linalg_det_backward",
     "linalg_det_out",
     "linalg_eigvalsh",
     "linalg_eigvalsh_out",
@@ -3093,6 +3098,13 @@ def _patch_cumsum_backward_ops_module():
 
 
 _patch_cumsum_backward_ops_module()
+
+
+# SpecOpRegistrar only replaces top-level names. Direct calls through
+# flag_gems.ops expose LU(A) and use the backend's own backward.
+if _flag_gems.vendor_name == "kunlunxin":
+    _flag_gems.ops._linalg_det = _linalg_det_impl
+    _flag_gems.ops.linalg_det_backward = linalg_det_backward
 
 
 # --- Route flag_gems.ops.remainder.* to the vendor kernels ----------------------
