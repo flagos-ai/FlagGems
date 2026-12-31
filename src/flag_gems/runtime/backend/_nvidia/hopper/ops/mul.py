@@ -16,6 +16,9 @@ from flag_gems.ops.mul import (
     _mul_contiguous_tile,
     _mul_launch_for_output,
     _widen_fp8,
+)
+from flag_gems.ops.mul import mul as _generic_mul
+from flag_gems.ops.mul import (
     mul_backward,
     mul_broadcast_get_configs,
     mul_get_configs,
@@ -24,10 +27,12 @@ from flag_gems.ops.mul import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.device_info import get_sm_count
+from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
 from .._layout import _eligible
 
 logger = logging.getLogger(__name__)
+_USE_HOPPER_LAUNCHERS = _triton_version_at_least(3, 4)
 
 
 # next_power_of_2 that is valid on both plain ints (host) and ``tl.constexpr``
@@ -542,6 +547,8 @@ def mul(A, B, *, out=None):
         result = fn(A, B)
         if result is not None:
             return result
+    if not _USE_HOPPER_LAUNCHERS:
+        return _generic_mul(A, B, out=out)
     if (
         out is None
         and torch.is_grad_enabled()
@@ -592,7 +599,7 @@ def try_head_mul(x, y):
     if x.is_contiguous():
         z = torch.empty_like(x)
         _head_mul[(m,)](x, y, z, h, d, num_warps=4 if h * d <= 1024 else 8)
-    elif triton.__version__ == "3.6.0" and d == 64 and x.stride() == (d, m * d, 1):
+    elif d == 64 and x.stride() == (d, m * d, 1):
         z = torch.empty_like(x)
         _plane_mul[((m + 7) // 8, h)](x, y, z, m, d, num_warps=2)
     else:
@@ -665,7 +672,6 @@ def try_train_head_mul(x, w):
         or x.ndim != 3
         or x.dtype != torch.float32
         or w.dtype != x.dtype
-        or triton.__version__ != "3.6.0"
     ):
         return None
     m, h, d = x.shape

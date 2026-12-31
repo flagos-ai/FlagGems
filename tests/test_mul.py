@@ -1293,13 +1293,10 @@ def test_mul_wide_nd_stride_after_narrow_layout():
 def hopper_device():
     if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (
-        props.major != 9
-        or props.multi_processor_count != 132
-        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
-    ):
-        pytest.skip("requires validated H100 stack")
+    from flag_gems.runtime.backend._nvidia.hopper._layout import _supported
+
+    if not _supported(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires supported Hopper stack")
     return flag_gems.device
 
 
@@ -1318,19 +1315,14 @@ def test_hopper_head_mul(hopper_device):
     u = torch.randn((16, 1025, 64), dtype=torch.float32, device=d).transpose(0, 1)
     w = torch.randn((1025, 1, 64), dtype=torch.float32, device=d)
     result = fn(u, w)
-    if triton.__version__ == "3.6.0":
-        expected = utils.to_reference(u) * utils.to_reference(w)
-        utils.gems_assert_equal(result, expected)
-        assert result.stride() == expected.stride()
-    else:
-        assert result is None
+    expected = utils.to_reference(u) * utils.to_reference(w)
+    utils.gems_assert_equal(result, expected)
+    assert result.stride() == expected.stride()
     assert fn(u[:, :, ::2], w[:, :, ::2]) is None
 
 
 @pytest.mark.mul
 def test_train_heads(hopper_device):
-    if triton.__version__ != "3.6.0":
-        pytest.skip("training specialization requires Triton 3.6")
     from flag_gems.runtime.backend._nvidia.hopper.ops.mul import try_train_head_mul
 
     for trans in (False, True):

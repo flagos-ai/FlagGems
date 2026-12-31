@@ -136,7 +136,13 @@ def _project(a, b):
         and os.getenv("NVIDIA_TF32_OVERRIDE") != "0"
     )
     # The current device is checked on entry. Keep the guard on backward.
-    if not fast or triton.__version__ == "3.2.0":
+    TensorDescriptor = None
+    if fast:
+        try:
+            from triton.tools.tensor_descriptor import TensorDescriptor
+        except ImportError:
+            pass
+    if TensorDescriptor is None:
         x = (a.transpose(0, 1) if perm else a).view(m, k)
         w = b.select(0, 0)
         if nt:
@@ -158,8 +164,6 @@ def _project(a, b):
             num_stages=3,
         )
         return out
-
-    from triton.tools.tensor_descriptor import TensorDescriptor
 
     # The 3.7 compiler can round on transfer. Otherwise stage a bounded
     # contiguous stripe of dY and round the shared matrix only once.

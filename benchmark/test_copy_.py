@@ -14,7 +14,6 @@
 
 import pytest
 import torch
-import triton
 
 import flag_gems
 
@@ -25,19 +24,15 @@ from . import base
 def test_hopper_plane_copy():
     if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (
-        props.major != 9
-        or props.multi_processor_count != 132
-        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
-    ):
-        pytest.skip("requires validated H100 stack")
+    from flag_gems.runtime.backend._nvidia.hopper._layout import _supported
+
+    if not _supported(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires supported Hopper stack")
 
     class PlaneCopy(base.Benchmark):
         def get_input_iter(self, dtype):
             shapes = [(8, 1025, 1024)]
-            if triton.__version__ == "3.6.0":
-                shapes.append((10, 2049, 2049))
+            shapes.append((10, 2049, 2049))
             for heads, h, w in shapes:
                 plane = torch.randn(1, 1, h, w, device=self.device, dtype=dtype)
                 plane[0, 0, 0, :4] = plane.new_tensor(

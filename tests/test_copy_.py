@@ -16,7 +16,6 @@ import os
 
 import pytest
 import torch
-import triton
 
 import flag_gems
 
@@ -25,13 +24,10 @@ import flag_gems
 def test_hopper_plane_copy(caplog):
     if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (
-        props.major != 9
-        or props.multi_processor_count != 132
-        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
-    ):
-        pytest.skip("requires validated H100 stack")
+    from flag_gems.runtime.backend._nvidia.hopper._layout import _supported
+
+    if not _supported(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires supported Hopper stack")
     from flag_gems.runtime.backend._nvidia.hopper.ops.copy_ import try_plane_copy_ as fn
 
     d = flag_gems.device
@@ -60,10 +56,9 @@ def test_hopper_plane_copy(caplog):
         raw[: 1025 * 1024 * 4].view(torch.float32).view(1, 1, 1025, 1024).expand_as(src)
     )
     assert fn(raw.view(torch.bool).view_as(dst), alias) is None
-    if triton.__version__ == "3.6.0":
-        src = torch.randn((1, 1, 2049, 2049), device=d).expand(1, 10, -1, -1)
-        dst = torch.empty(src.shape, device=d, dtype=torch.bool)
-        ver = dst._version
-        assert flag_gems.copy_(dst, src) is dst and dst._version == ver + 1
-        assert torch.equal(dst.cpu(), src.cpu().bool())
-        assert fn(dst[:, :9], src[:, :9]) is None
+    src = torch.randn((1, 1, 2049, 2049), device=d).expand(1, 10, -1, -1)
+    dst = torch.empty(src.shape, device=d, dtype=torch.bool)
+    ver = dst._version
+    assert flag_gems.copy_(dst, src) is dst and dst._version == ver + 1
+    assert torch.equal(dst.cpu(), src.cpu().bool())
+    assert fn(dst[:, :9], src[:, :9]) is None
