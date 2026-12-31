@@ -52,8 +52,16 @@ def special_logit_kernel(
 def _special_logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None):
     if not isinstance(input, torch.Tensor):
         raise TypeError("input must be a torch.Tensor")
+    promoted = False
     if not input.is_floating_point():
-        raise TypeError("special_logit expected a floating point tensor as input")
+        # ATen promotes int8/uint8 inputs to float32 (INT_TO_FLOAT promotion);
+        # the out buffer must then be float32.
+        if input.dtype not in (torch.int8, torch.uint8):
+            raise TypeError("special_logit expected a floating point tensor as input")
+        input = input.to(torch.float32)
+        if out is not None:
+            out = out.to(torch.float32)
+        promoted = True
 
     if eps is not None:
         eps = float(eps)
@@ -86,6 +94,10 @@ def _special_logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None)
             BLOCK_SIZE=BLOCK_SIZE,
         )
 
+    if promoted and out is None:
+        # Kernel stores in the input dtype; re-materialize the promoted float32
+        # result for integer inputs.
+        result = result.to(torch.float32)
     return result
 
 

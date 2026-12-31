@@ -380,7 +380,12 @@ def special_hermite_polynomial_h(x, n):
     logger.debug("GEMS SPECIAL_HERMITE_POLYNOMIAL_H")
     if not isinstance(x, torch.Tensor):
         raise ValueError("First argument must be a tensor")
-    if x.dtype not in (torch.float32, torch.float64):
+    if not x.dtype.is_floating_point:
+        # ATen promotes integer inputs to float32 (INT_TO_FLOAT promotion).
+        if x.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("Unsupported dtype %s" % (x.dtype,))
+        x = x.to(torch.float32)
+    elif x.dtype not in (torch.float32, torch.float64):
         raise ValueError("Unsupported dtype %s" % (x.dtype,))
 
     n_is_tensor = isinstance(n, torch.Tensor)

@@ -80,7 +80,13 @@ def special_legendre_polynomial_p_forward(x, n):
 
 def special_legendre_polynomial_p(x: torch.Tensor, n) -> torch.Tensor:
     logger.debug("GEMS SPECIAL_LEGENDRE_POLYNOMIAL_P")
-    assert x.dtype == torch.float32, "only float32 supported"
+    if not x.dtype.is_floating_point:
+        # ATen promotes integer inputs to float32 (INT_TO_FLOAT promotion).
+        if x.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("Unsupported dtype %s" % (x.dtype,))
+        x = x.to(torch.float32)
+    else:
+        assert x.dtype == torch.float32, "only float32 supported"
     # Convert scalar n to tensor so pointwise_dynamic's tensor check passes.
     # torch.special.legendre_polynomial_p(x, n) with a python int dispatches to
     # the n_scalar overload, which passes n as a Scalar; pointwise_dynamic

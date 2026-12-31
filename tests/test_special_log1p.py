@@ -256,3 +256,32 @@ def test_special_log1p_out_broadcast(shapes, dtype):
     res_out_buf = torch.empty(shape, dtype=dtype, device=flag_gems.device)
     res_out = flag_gems.special_log1p_out(expanded, res_out_buf)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+# Out-of-place int8/uint8 coverage: ATen promotes integer inputs to float32
+# (INT_TO_FLOAT promotion) and returns float32. The out-variant small-int test
+# above already exercises the promoted path; this covers the functional entry.
+# x <= -1 maps to NaN, which the full int8 grid reaches, so the comparison
+# uses equal_nan. Ascend's aclnn special ops reject int8 input, so the
+# reference call below would raise there (see tools/ascend-daily-op-blacklist.txt).
+@pytest.mark.special_log1p
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aclnn special ops don't accept int8 input on Ascend",
+)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_special_log1p_small_int(shape, dtype):
+    if dtype is torch.uint8:
+        inp = torch.randint(
+            0, 256, shape, dtype=torch.int32, device=flag_gems.device
+        ).to(dtype)
+    else:
+        inp = torch.randint(
+            -128, 128, shape, dtype=torch.int32, device=flag_gems.device
+        ).to(dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.log1p(ref_inp)
+    res_out = flag_gems.special_log1p(inp)
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
