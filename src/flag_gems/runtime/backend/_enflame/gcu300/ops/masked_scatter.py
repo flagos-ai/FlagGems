@@ -158,6 +158,9 @@ def masked_scatter_kernel(
 
 
 def masked_scatter_impl(inp, mask, source, N):
+    if N == 0:
+        # next_power_of_2(0) is 0, which tl.arange rejects at compile time.
+        return inp
     if N <= 4096:
         BLOCK_SIZE = triton.next_power_of_2(N)
         num_warps = 4
