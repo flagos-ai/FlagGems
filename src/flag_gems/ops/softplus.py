@@ -217,10 +217,23 @@ def _pointwise_flat(
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
     live = i < N
-    g = tl.load(G + i, live, other=0).to(O.dtype.element_ty)
-    x = tl.load(X + i, live, other=0).to(O.dtype.element_ty)
+    g_raw = tl.load(G + i, live, other=0)
+    x_raw = tl.load(X + i, live, other=0)
+    # ATen casts the operands to the output dtype before computing; the MetaX
+    # Triton backend cannot lower a direct f64 -> f16/bf16 truncation
+    # (TruncFOp assertion "inElemTy.isF32()"), so f64 operands take an f32
+    # intermediate -- same rounding as the direct cast.
+    g = _load_downcast(g_raw, O.dtype.element_ty)
+    x = _load_downcast(x_raw, O.dtype.element_ty)
     value = _softplus_value(g, x, BETA, THRESHOLD)
     tl.store(O + i, value, live)
+
+
+@triton.jit
+def _load_downcast(raw, dest_ty):
+    if raw.dtype == tl.float64 and (dest_ty == tl.bfloat16 or dest_ty == tl.float16):
+        return raw.to(tl.float32).to(dest_ty)
+    return raw.to(dest_ty)
 
 
 @torch.autograd.function.once_differentiable
@@ -254,8 +267,10 @@ def _pointwise_strided(
         xo += coordinate * XS[axis]
         oo += coordinate * OS[axis]
     live = i < N
-    g = tl.load(G + go, live, other=0).to(O.dtype.element_ty)
-    x = tl.load(X + xo, live, other=0).to(O.dtype.element_ty)
+    g_raw = tl.load(G + go, live, other=0)
+    x_raw = tl.load(X + xo, live, other=0)
+    g = _load_downcast(g_raw, O.dtype.element_ty)
+    x = _load_downcast(x_raw, O.dtype.element_ty)
     tl.store(O + oo, _softplus_value(g, x, BETA, THRESHOLD), live)
 
 
