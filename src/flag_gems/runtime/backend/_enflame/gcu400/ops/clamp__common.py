@@ -34,23 +34,41 @@ _FLAT_MAX_ELEMS = 1 << 31
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
 @triton.jit
 def clamp_func_tensor(x, mini, maxi):
-    return tl.minimum(
-        maxi,
-        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
-        propagate_nan=tl.PropagateNan.ALL,
-    )
+    if x.dtype.is_floating():
+        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+            x = x.to(tl.float32)
+        out = tl.minimum(
+            maxi,
+            tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL),
+            propagate_nan=tl.PropagateNan.ALL,
+        )
+    else:
+        out = tl.minimum(maxi, tl.maximum(mini, x))
+    return out
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min_tensor(x, mini):
-    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+    if x.dtype.is_floating():
+        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+            x = x.to(tl.float32)
+        out = tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL)
+    else:
+        out = tl.maximum(mini, x)
+    return out
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+    if x.dtype.is_floating():
+        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+            x = x.to(tl.float32)
+        out = tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
+    else:
+        out = tl.minimum(maxi, x)
+    return out
 
 
 def clamp_tensor(A, mini=None, maxi=None):
@@ -82,23 +100,41 @@ def clamp_tensor_(A, mini=None, maxi=None):
 )
 @triton.jit
 def clamp_func(x, mini, maxi):
-    return tl.minimum(
-        maxi,
-        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
-        propagate_nan=tl.PropagateNan.ALL,
-    )
+    if x.dtype.is_floating():
+        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+            x = x.to(tl.float32)
+        out = tl.minimum(
+            maxi,
+            tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL),
+            propagate_nan=tl.PropagateNan.ALL,
+        )
+    else:
+        out = tl.minimum(maxi, tl.maximum(mini, x))
+    return out
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min(x, mini):
-    return tl.maximum(x.to(tl.float32), mini, propagate_nan=tl.PropagateNan.ALL)
+    if x.dtype.is_floating():
+        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+            x = x.to(tl.float32)
+        out = tl.maximum(x, mini, propagate_nan=tl.PropagateNan.ALL)
+    else:
+        out = tl.maximum(x, mini)
+    return out
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+    if x.dtype.is_floating():
+        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+            x = x.to(tl.float32)
+        out = tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
+    else:
+        out = tl.minimum(maxi, x)
+    return out
 
 
 # --------------------------------------------------------------------------

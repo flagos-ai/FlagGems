@@ -30,6 +30,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
+from . import mm_tiles
 from .bmm.gemm import use_tuned_path
 
 logger = logging.getLogger(__name__)
@@ -355,6 +356,55 @@ def _launch_small_mv(inp, vec, out, n, m):
     )
 
 
+def launch_default_mv(inp, vec, out):
+    """Launch a dense vector reduction, including single-row/column MM."""
+    n, k = inp.shape
+    if not (n and 1 <= k <= 16384 and vec.stride(0) == out.stride(0) == 1):
+        return False
+    if mm_tiles.launch_mv(inp, vec, out):
+        return True
+    if inp.is_contiguous():
+        if k <= 256:
+            width, rows, warps = 64, 16, 4
+        elif n > 2048:
+            width, rows, warps = (1024, 2, 2) if k <= 2048 else (2048, 1, 4)
+        else:
+            width, rows, warps = (
+                min(4096, triton.next_power_of_2(k)),
+                1,
+                2 if k <= 2048 else 4,
+            )
+    elif inp.stride() == (1, n):
+        if n <= 32:
+            width, rows, warps = min(4096, triton.next_power_of_2(k)), 1, 4
+        elif n <= 128:
+            width, rows, warps = 4096, 2, 8
+        elif n <= 2048:
+            width, rows, warps = 64, 16, 4
+        elif k <= 256:
+            width, rows, warps = 16, 32, 4
+        else:
+            width, rows, warps = 64, 128, 4
+    else:
+        return False
+    mv_kernel.fn.fn[(triton.cdiv(n, rows),)](
+        inp,
+        vec,
+        out,
+        n,
+        k,
+        *inp.stride(),
+        1,
+        1,
+        rows,
+        width,
+        1,
+        num_warps=warps,
+        num_stages=2,
+    )
+    return True
+
+
 def mv(inp, vec):
     """Hygon ``mv`` entry point matching the ATen signature."""
 
@@ -365,6 +415,12 @@ def mv(inp, vec):
     N, M = inp.shape
     out = torch.empty((N,), device=inp.device, dtype=inp.dtype)
     tuned = use_tuned_path(mv_kernel.fn, A=inp, B=vec, C=out)
+    if not tuned:
+        with torch_device_fn.device(inp.device):
+            if mm_tiles.supports_tiles(inp, vec, out) and launch_default_mv(
+                inp, vec, out
+            ):
+                return out
     if (
         not tuned
         and 0 < N <= 2048
