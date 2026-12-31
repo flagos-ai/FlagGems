@@ -77,6 +77,7 @@ def test_pow_tensor_tensor(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.pow
 @pytest.mark.pow_
 @pytest.mark.pow_tensor_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -100,6 +101,7 @@ def test_pow_tensor_tensor_(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.pow
 @pytest.mark.pow_tensor_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
@@ -135,6 +137,7 @@ def test_pow_tensor_scalar(scalar, shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.pow
 @pytest.mark.pow_tensor_scalar_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
@@ -166,6 +169,7 @@ def test_pow_tensor_scalar_(scalar, shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.pow
 @pytest.mark.pow_scalar
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
