@@ -32,6 +32,14 @@ alias_backward:
     - [4096, 4096]
   shape_desc: N
 
+baddbmm_backward:
+  shapes:
+    - [2, 16, 32, 24]
+    - [4, 64, 64, 64]
+    - [4, 128, 256, 128]
+    - [8, 256, 256, 256]
+  shape_desc: backward input shape
+
 amin_backward:
   shapes:
     - [64, 64]
