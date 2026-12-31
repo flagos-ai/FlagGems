@@ -161,3 +161,45 @@ def test_nnpack_spatial_convolution():
         dtypes=_DTYPES,
     )
     bench.run()
+
+
+class NnpackOutBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = _DEFAULT_SHAPES + _MORE_SHAPES
+
+
+def _build_out_inputs(plan, dtype, device):
+    shape, channels, kernel, padding, stride = plan.builder_args
+    inp = torch.randn(shape, dtype=dtype, device=device)
+    weight = torch.randn(channels, shape[1], kernel, kernel, dtype=dtype, device=device)
+    bias = torch.randn(channels, dtype=dtype, device=device)
+    spatial = [
+        (size + 2 * pad - kernel) // step + 1
+        for size, pad, step in zip(shape[2:], padding, stride)
+    ]
+    out = inp.new_empty(shape[0], channels, *spatial)
+    return inp, weight, bias, padding, stride, {"out": out}
+
+
+def _cuda_conv_out(inp, weight, bias, padding, stride, *, out):
+    # NNPACK is CPU-only. Use the equivalent CUDA convolution with an out buffer.
+    return torch.ops.aten.convolution.out(
+        inp, weight, bias, stride, padding, [1, 1], False, [0, 0], 1, out=out
+    )
+
+
+@pytest.mark.nnpack_spatial_convolution_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="CUDA convolution baseline"
+)
+def test_nnpack_spatial_convolution_out():
+    bench = NnpackOutBenchmark(
+        op_name="nnpack_spatial_convolution_out",
+        case_fn=_case_fn,
+        build_inputs_fn=_build_out_inputs,
+        torch_op=_cuda_conv_out,
+        baseline_note="CUDA convolution.out with NNPACK geometry",
+        gems_op=flag_gems.nnpack_spatial_convolution,
+        dtypes=_DTYPES,
+    )
+    bench.run()

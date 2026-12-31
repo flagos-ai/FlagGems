@@ -17,7 +17,6 @@ import math
 import os
 import time
 from contextlib import nullcontext
-from dataclasses import asdict
 from typing import Any, Collection, Generator, List, Optional, Tuple
 
 import pytest
@@ -184,6 +183,7 @@ class Benchmark:
             )
             pytest.skip("reference-only is unsupported for custom benchmark run")
         self.torch_op = torch_op
+        self.baseline_note = kwargs.get("baseline_note")
         self.gems_op = kwargs.get("gems_op", None)
         self.is_backward = is_backward
         self.is_inplace = is_inplace
@@ -598,12 +598,10 @@ class Benchmark:
         )
         if Config.native_baseline_skip_reason:
             result.native_baseline_skip_reason = Config.native_baseline_skip_reason
+        elif self.baseline_note:
+            result.baseline_note = self.baseline_note
         print(result)
-        result_dict = asdict(result)
-        if Config.native_baseline_skip_reason:
-            result_dict["native_baseline_skip_reason"] = (
-                Config.native_baseline_skip_reason
-            )
+        result_dict = result.to_record()
         update_result(
             self.op_name,
             result_dict,

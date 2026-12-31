@@ -930,6 +930,8 @@ def parse_perf_data(op, result_file):
         bench_entry = bench_res.setdefault(
             dtype, {"result": "Unknown", "details": {}, "speedup": None}
         )
+        if item.get("baseline_note"):
+            bench_entry["baseline_note"] = item["baseline_note"]
         details = bench_entry["details"]
         for res in item.get("result", []):
             shape = str(res.get("shape_detail", "Unknown")).replace(" ", "")

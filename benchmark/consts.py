@@ -722,6 +722,7 @@ class BenchmarkResult:
     level: str
     # Benchmark results
     result: List[BenchmarkMetrics]
+    baseline_note: Optional[str] = None
 
     def __str__(self) -> str:
         header_title = (
@@ -733,6 +734,8 @@ class BenchmarkResult:
         native_baseline_skip_reason = getattr(self, "native_baseline_skip_reason", None)
         if native_baseline_skip_reason:
             header_title += f"Native baseline: N/A ({native_baseline_skip_reason})\n"
+        elif self.baseline_note:
+            header_title += f"Benchmark comparison: {self.baseline_note}\n"
         col_names = [
             f"{'Status':<10}",
             f"{'Torch Latency (ms)':>20}",
@@ -861,15 +864,20 @@ class BenchmarkResult:
         else:
             metrics.legacy_shape = None
 
-    def to_json(self) -> str:
-        import json
-
-        # Convert to dict and handle tuple serialization for shape_detail
+    def to_record(self) -> dict:
+        """Keep comparison metadata identical in JSON reports and record logs."""
         result_dict = asdict(self)
+        if not self.baseline_note:
+            result_dict.pop("baseline_note")
         native_baseline_skip_reason = getattr(self, "native_baseline_skip_reason", None)
         if native_baseline_skip_reason:
             result_dict["native_baseline_skip_reason"] = native_baseline_skip_reason
-        return json.dumps(result_dict, default=custom_json_encoder)
+        return result_dict
+
+    def to_json(self) -> str:
+        import json
+
+        return json.dumps(self.to_record(), default=custom_json_encoder)
 
     def to_dict(self) -> dict:
         return self.__dict__
