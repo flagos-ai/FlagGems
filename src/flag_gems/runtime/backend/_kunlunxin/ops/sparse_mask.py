@@ -47,6 +47,10 @@ import logging
 
 import torch
 
+from flag_gems.ops._sparse_mask_projection import (
+    _sparse_mask_projection,
+    _sparse_mask_projection_out,
+)
 from flag_gems.ops.sparse_mask import _SparseMaskGather
 from flag_gems.runtime.backend._kunlunxin.ops.sparse_coo_tensor_with_dims_and_tensors import (
     _dense_grad,
@@ -59,6 +63,7 @@ _SPARSE_COO = torch.sparse_coo
 _ATEN_IMPL_LIB = None
 _ATEN_SPARSE_MASK_REGISTERED = False
 _ATEN_TO_DENSE_REGISTERED = False
+_ATEN_PROJECTION_REGISTERED = False
 
 
 def _register_aten_sparse_mask_override():
@@ -71,6 +76,7 @@ def _register_aten_sparse_mask_override():
     what the dispatcher serves.
     """
     global _ATEN_IMPL_LIB, _ATEN_SPARSE_MASK_REGISTERED, _ATEN_TO_DENSE_REGISTERED
+    global _ATEN_PROJECTION_REGISTERED
     if _ATEN_SPARSE_MASK_REGISTERED:
         return
     if _ATEN_IMPL_LIB is None:
@@ -87,6 +93,26 @@ def _register_aten_sparse_mask_override():
             "_to_dense", _to_dense_impl, "SparseCUDA", allow_override=True
         )
         _ATEN_TO_DENSE_REGISTERED = True
+    if not _ATEN_PROJECTION_REGISTERED:
+        # ``sparse_mask``'s own backward goes through the C++ autograd node
+        # ``SparseMaskBackward0`` -> ``sparse_mask_like_grad`` ->
+        # ``aten::_sparse_mask_projection``, which only has a native SparseCUDA
+        # kernel here; that kernel has no code for this backend (``invalid
+        # device function``), so a plain ``torch.autograd.grad`` through the
+        # operator faults.  Serve the generic Triton projection instead.
+        _ATEN_IMPL_LIB.impl(
+            "_sparse_mask_projection",
+            _sparse_mask_projection,
+            "SparseCUDA",
+            allow_override=True,
+        )
+        _ATEN_IMPL_LIB.impl(
+            "_sparse_mask_projection.out",
+            _sparse_mask_projection_out,
+            "SparseCUDA",
+            allow_override=True,
+        )
+        _ATEN_PROJECTION_REGISTERED = True
     _ATEN_IMPL_LIB.impl("sparse_mask", sparse_mask, "SparseCUDA", allow_override=True)
     _ATEN_IMPL_LIB.impl(
         "sparse_mask.out", sparse_mask_out, "SparseCUDA", allow_override=True
