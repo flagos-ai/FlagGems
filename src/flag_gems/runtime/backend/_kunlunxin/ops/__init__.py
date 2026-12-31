@@ -815,6 +815,7 @@ from .lift_fresh_copy import lift_fresh_copy
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_eig import linalg_eig
 from .linalg_eigh import _linalg_eigh, linalg_eigh  # noqa: F401
 from .linalg_eigvalsh import linalg_eigvalsh, linalg_eigvalsh_out
 from .linalg_householder_product import linalg_householder_product
@@ -2198,6 +2199,7 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eig",
     "linalg_eigvalsh",
     "linalg_eigvalsh_out",
     "linalg_householder_product",
