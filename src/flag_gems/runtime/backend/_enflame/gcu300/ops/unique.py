@@ -841,6 +841,20 @@ def _unique2(
         )
         counts = torch.empty(0, dtype=torch.int64, device=in0.device)
         return data_out, inverse_indices, counts
+    if in0.numel() == 1:
+        # torch.sort on a one-element tensor trips a GCU300 runtime check.
+        data_out = in0.reshape(1).clone()
+        inverse_indices = (
+            torch.zeros_like(in0, dtype=torch.int64)
+            if return_inverse
+            else torch.empty(0, dtype=torch.int64, device=in0.device)
+        )
+        counts = (
+            torch.ones((1,), dtype=torch.int64, device=in0.device)
+            if return_counts
+            else torch.empty(0, dtype=torch.int64, device=in0.device)
+        )
+        return data_out, inverse_indices, counts
     if in0.numel() <= 8192:
         sorted_data, sorted_indices = torch.sort(in0.ravel())
         data_out, inverse_indices, counts = simple_unique_flat(
