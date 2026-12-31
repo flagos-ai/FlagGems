@@ -64,10 +64,12 @@ def test_metax_strided_nearest1d(channels, width, target, scale, expanded):
         x = torch.randn(2, width + 1, channels, device=flag_gems.device)[
             :, 1:
         ].transpose(1, 2)
-    expected = torch.ops.aten.upsample_nearest1d.default(x.cpu(), [target], scale)
+    expected = torch.ops.aten.upsample_nearest1d.default(
+        utils.to_reference(x), [target], scale
+    )
     actual = flag_gems.upsample_nearest1d(x, [target], scale)
     assert actual.is_contiguous() and actual.dtype == x.dtype
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0.0, atol=0.0)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.upsample_nearest1d
@@ -76,8 +78,10 @@ def test_metax_strided_nearest1d(channels, width, target, scale, expanded):
 def test_metax_strided_nearest1d_neg_view(expanded):
     x = torch.randn(2, 21, 4, device=flag_gems.device)
     x = x[:1, :, 0].expand(2, 4, 21) if expanded else x.transpose(1, 2)
-    expected = torch.ops.aten.upsample_nearest1d.default(-x.cpu(), [53], None)
+    expected = torch.ops.aten.upsample_nearest1d.default(
+        utils.to_reference(-x), [53], None
+    )
     view = x._neg_view()
     assert view.is_neg() and not view.is_contiguous()
     output = flag_gems.upsample_nearest1d(view, [53], None)
-    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(output, expected)
