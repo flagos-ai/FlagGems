@@ -90,7 +90,6 @@ _WIDE_POINTWISE_OPS = {
     "celu": ("celu_forward_kernel",),
     "asinh": ("asinh_func",),
     "atanh": ("atanh_func",),
-    "hardswish_backward": ("hardswish_backward_func",),
     "copysign": ("copysign_func",),
     "heaviside": ("heaviside_func",),
 }

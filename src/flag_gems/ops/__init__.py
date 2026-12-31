@@ -1018,6 +1018,7 @@ from flag_gems.ops.flip import flip
 from flag_gems.ops.fliplr import fliplr
 from flag_gems.ops.flipud import flipud
 from flag_gems.ops.float_power_ import (
+    float_power_,
     float_power_scalar_tensor,
     float_power_scalar_tensor_out,
     float_power_tensor_scalar,
@@ -1812,7 +1813,7 @@ from flag_gems.ops.special_hermite_polynomial_he import special_hermite_polynomi
 from flag_gems.ops.special_i0 import special_i0, special_i0_out
 from flag_gems.ops.special_i0e import special_i0e, special_i0e_out
 from flag_gems.ops.special_i1 import special_i1, special_i1_out
-from flag_gems.ops.special_i1e import special_i1e, special_i1e_out
+from flag_gems.ops.special_i1e import special_i1e, special_i1e_backward, special_i1e_out
 from flag_gems.ops.special_laguerre_polynomial_l import (
     special_laguerre_polynomial_l,
     special_laguerre_polynomial_l_out,
@@ -2072,6 +2073,7 @@ foreach_zero_ = _foreach_zero_
 fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
+sparse_mask_projection = _sparse_mask_projection
 
 __all__ = [
     "__iand___scalar",
@@ -2947,6 +2949,7 @@ __all__ = [
     "flip",
     "fliplr",
     "flipud",
+    "float_power_",
     "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",
@@ -3790,6 +3793,7 @@ __all__ = [
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
+    "sparse_mask_projection",
     "sparse_resize_",
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
@@ -3832,6 +3836,7 @@ __all__ = [
     "special_i1",
     "special_i1_out",
     "special_i1e",
+    "special_i1e_backward",
     "special_i1e_out",
     "special_laguerre_polynomial_l",
     "special_laguerre_polynomial_l_out",

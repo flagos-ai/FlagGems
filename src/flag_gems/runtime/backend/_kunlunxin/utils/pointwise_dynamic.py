@@ -14,6 +14,8 @@
 
 import importlib
 import os
+import threading
+import weakref
 from typing import Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -22,7 +24,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig, get_codegen_con
 from triton.runtime.jit import JITFunction
 
 from flag_gems.utils.code_cache import code_cache_dir
-from flag_gems.utils.code_utils import IndentedBuffer
+from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     all_c_contiguous,
@@ -830,6 +832,7 @@ class WrapperGenerator:
         if ndim == 0:
             code.writeline("num_warps = 1")
             code.writeline("num_ctas = 1")
+            code.writeline("grid = (num_ctas, 1, 1)")
         else:
             code.writeline("shape = out0.shape")
             code.writeline("num_tasks = out0.numel()")
@@ -1214,6 +1217,21 @@ class ModuleGenerator:
         return code
 
 
+_LIVE_FUNCTIONS: "weakref.WeakSet[PointwiseDynamicFunction]" = weakref.WeakSet()
+
+
+def _reset_after_fork():
+    pid = os.getpid()
+    for fn in list(_LIVE_FUNCTIONS):
+        fn.pid = pid
+        fn._lock = threading.Lock()
+        fn.overloads = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 class PointwiseDynamicFunction:
     """Utility to generate function for general pointwise operation. It generate wrapper & JITFunction
     which are specialized according to the rank of the task space(the broadcasted shape of all input tensors).
@@ -1227,10 +1245,12 @@ class PointwiseDynamicFunction:
         self._scalar_fn = scalar_fn
         self._scalar_fn_cache_key = scalar_fn.cache_key
         self.pid = os.getpid()
+        self._lock = threading.Lock()
 
         self.config: CodeGenConfig = config or get_codegen_config()
 
         self.overloads: Mapping[int, Callable] = {}
+        _LIVE_FUNCTIONS.add(self)
 
     def __call__(self, *args, **kwargs):
         ndim, args, kwargs = self.prepare_args(*args, **kwargs)
@@ -1363,46 +1383,52 @@ class PointwiseDynamicFunction:
         return tuple(item.unwrap() for item in tensors)
 
     def instantiate(self, ndim):
-        if ndim in self.overloads:
-            return self.overloads[ndim]
+        overload = self.overloads.get(ndim)
+        if overload is not None:
+            return overload
 
-        code = IndentedBuffer()
+        with self._lock:
+            overload = self.overloads.get(ndim)
+            if overload is not None:
+                return overload
 
-        scalar_fn_name = self._scalar_fn.__name__
-        kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
-        wrapper_name = f"{scalar_fn_name}_wrapper_rank_{ndim}"
-        module_gen = ModuleGenerator(
-            self.fx,
-            self._scalar_fn,
-            ndim,
-            kernel_name,
-            wrapper_name,
-            self.config,
-        )
-        module_gen.codegen(code)
+            code = IndentedBuffer()
 
-        file_name = (
-            f"pointwise_dynamic_{self._scalar_fn_cache_key}_{kernel_name}_"
-            f"{'1d_tile_' if self.config.prefer_1d_tile else ''}"
-            f"{'bptr_' if (not self.config.prefer_1d_tile and self.config.prefer_block_pointer) else ''}"
-            f"pid_{self.pid}.py"
-        )
-        with open(code_cache_dir() / file_name, "wt", encoding="utf-8") as f:
-            f.write(code.getvalue())
+            scalar_fn_name = self._scalar_fn.__name__
+            kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
+            wrapper_name = f"{scalar_fn_name}_wrapper_rank_{ndim}"
+            module_gen = ModuleGenerator(
+                self.fx,
+                self._scalar_fn,
+                ndim,
+                kernel_name,
+                wrapper_name,
+                self.config,
+            )
+            module_gen.codegen(code)
 
-        spec = importlib.util.spec_from_file_location(
-            f"_gen_module_{self._scalar_fn_cache_key}_rank_{ndim}_pid_{self.pid}",
-            f.name,
-        )
-        m = importlib.util.module_from_spec(spec)
+            file_name = (
+                f"pointwise_dynamic_{self._scalar_fn_cache_key}_{kernel_name}_"
+                f"{'1d_tile_' if self.config.prefer_1d_tile else ''}"
+                f"{'bptr_' if (not self.config.prefer_1d_tile and self.config.prefer_block_pointer) else ''}"
+                f"pid_{self.pid}.py"
+            )
+            file_path = code_cache_dir() / file_name
+            write_atomic(file_path, code.getvalue())
 
-        spec.loader.exec_module(m)
-        m.__dict__.update(self._scalar_fn.__globals__)
-        m.__dict__[self._scalar_fn.__name__] = self._scalar_fn
+            spec = importlib.util.spec_from_file_location(
+                f"_gen_module_{self._scalar_fn_cache_key}_rank_{ndim}_pid_{self.pid}",
+                str(file_path),
+            )
+            m = importlib.util.module_from_spec(spec)
 
-        overload = getattr(m, wrapper_name)
-        self.overloads[ndim] = overload
-        return overload
+            spec.loader.exec_module(m)
+            m.__dict__.update(self._scalar_fn.__globals__)
+            m.__dict__[self._scalar_fn.__name__] = self._scalar_fn
+
+            overload = getattr(m, wrapper_name)
+            self.overloads[ndim] = overload
+            return overload
 
 
 def pointwise_dynamic(
