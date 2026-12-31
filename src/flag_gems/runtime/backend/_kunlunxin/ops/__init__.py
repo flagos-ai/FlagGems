@@ -408,6 +408,7 @@ from .attention import (  # noqa: F401
     efficient_attention_backward,
     flash_attention_forward,
     flash_attn_varlen_func,
+    flash_attn_varlen_opt_func,
     scaled_dot_product_attention,
     scaled_dot_product_attention_backward,
     scaled_dot_product_attention_forward,
@@ -2025,6 +2026,7 @@ __all__ = [
     "fix_",
     "flash_attention_forward",
     "flash_attn_varlen_func",
+    "flash_attn_varlen_opt_func",
     "flatten_dense_tensors",
     "flip",
     "fliplr",
@@ -2957,6 +2959,30 @@ def _patch_fused_rms_norm_backward_ops_module():
 
 
 _patch_fused_rms_norm_backward_ops_module()
+
+
+# --- Route flag_gems.ops.flash_attn_varlen_{func,opt_func} to the vendor path ---
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``; tests that
+# call ``flag_gems.ops.flash_attn_varlen_func`` (e.g. the non-contiguous KV
+# cache case) would otherwise run the generic ``mha_varlan_fwd`` kernel, which
+# fails to lower on the XPU backend (event demand exceeds the hardware range).
+_flash_attn_varlen_ops_patched = False
+
+
+def _patch_flash_attn_varlen_ops_module():
+    global _flash_attn_varlen_ops_patched
+    if _flash_attn_varlen_ops_patched:
+        return
+    _flash_attn_varlen_ops_patched = True
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "flash_attn_varlen_func", flash_attn_varlen_func)
+        setattr(flag_gems.ops, "flash_attn_varlen_opt_func", flash_attn_varlen_opt_func)
+
+
+_patch_flash_attn_varlen_ops_module()
 
 
 # --- Route DivFunction.backward to the vendor div_backward kernel ---------------
