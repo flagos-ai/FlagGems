@@ -16,12 +16,22 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems.ops.ones import ones_kernel
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+
+@libentry()
+@triton.jit
+def _complex_ones(out, n, BLOCK: tl.constexpr):
+    # view_as_real exposes interleaved real and imaginary components.
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(out + offsets, 1 - (offsets & 1), offsets < n)
 
 
 def ones(size, *, dtype=None, layout=None, device=None, pin_memory=None):
@@ -39,5 +49,11 @@ def ones(size, *, dtype=None, layout=None, device=None, pin_memory=None):
         # enough independent workgroups for short fills.
         block = 2048 if out.element_size() <= 2 and n >= 524288 else 1024
         with torch_device_fn.device(out.device):
-            ones_kernel[(triton.cdiv(n, block),)](out, n, block)
+            if out.is_complex():
+                parts = torch.view_as_real(out)
+                _complex_ones[(triton.cdiv(parts.numel(), block),)](
+                    parts, parts.numel(), block
+                )
+            else:
+                ones_kernel[(triton.cdiv(n, block),)](out, n, block)
     return out
