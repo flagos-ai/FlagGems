@@ -18,8 +18,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.polar import _validate_polar_inputs, sum_to_shape
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
+from flag_gems.utils.shape_utils import broadcast_shapes
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +50,72 @@ def polar_kernel(abs, angle):
     return real, imag
 
 
+@pointwise_dynamic(
+    promotion_methods=[
+        ((0, 1, 2, 3), "DEFAULT"),
+        ((0, 1, 2, 3), "DEFAULT"),
+    ],
+    num_outputs=2,
+    config=config_,
+)
+@triton.jit
+def polar_backward_kernel(abs, angle, grad_real, grad_imag):
+    cosine = tl.cos(angle)
+    sine = tl.sin(angle)
+    sign = tl.where(abs > 0, 1.0, tl.where(abs < 0, -1.0, 0.0))
+    grad_abs = (grad_real * cosine + grad_imag * sine) * sign
+    grad_angle = abs * (grad_imag * cosine - grad_real * sine)
+    return grad_abs, grad_angle
+
+
+def _polar_forward(abs, angle, shape):
+    output = torch.empty((*shape, 2), dtype=abs.dtype, device=abs.device)
+    # Materialize expanded inputs: Ascend ND pointwise tiles mis-read
+    # non-contiguous stride-2 views.
+    abs_b = abs.expand(shape).contiguous()
+    angle_b = angle.expand(shape).contiguous()
+    polar_kernel(abs_b, angle_b, out0=output[..., 0], out1=output[..., 1])
+    return torch.view_as_complex(output)
+
+
+def _polar_backward(abs, angle, grad):
+    _validate_polar_inputs(abs, angle)
+    shape = tuple(grad.shape)
+    grad_abs = torch.empty(shape, dtype=abs.dtype, device=abs.device)
+    grad_angle = torch.empty(shape, dtype=angle.dtype, device=angle.device)
+    abs_b = abs.expand(shape).contiguous()
+    angle_b = angle.expand(shape).contiguous()
+    polar_backward_kernel(
+        abs_b,
+        angle_b,
+        grad.real.contiguous(),
+        grad.imag.contiguous(),
+        out0=grad_abs,
+        out1=grad_angle,
+    )
+    return (
+        sum_to_shape(grad_abs, abs.shape),
+        sum_to_shape(grad_angle, angle.shape),
+    )
+
+
+class PolarFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, radius, angle):
+        ctx.save_for_backward(radius, angle)
+        return _polar_forward(
+            radius, angle, broadcast_shapes([radius.shape, angle.shape])
+        )
+
+    @staticmethod
+    def backward(ctx, grad):
+        radius, angle = ctx.saved_tensors
+        return _polar_backward(radius, angle, grad)
+
+
 def polar(abs, angle):
     logger.debug("GEMS_ASCEND POLAR")
-    output = torch.empty((*abs.shape, 2), dtype=abs.dtype, device=abs.device)
-
-    polar_kernel(abs, angle, out0=output[..., 0], out1=output[..., 1])
-
-    return torch.view_as_complex(output)
+    _validate_polar_inputs(abs, angle)
+    if torch.is_grad_enabled() and (abs.requires_grad or angle.requires_grad):
+        return PolarFunction.apply(abs, angle)
+    return _polar_forward(abs, angle, broadcast_shapes([abs.shape, angle.shape]))

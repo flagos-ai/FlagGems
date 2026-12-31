@@ -44,6 +44,31 @@ def copy_to(out, inp):
         raise RuntimeError("copy source and destination must have the same shape")
     if out.numel():
         if (
+            out.device.type == "gcu"
+            and out.ndim > 0
+            and out.shape[-1] > 1
+            and out.stride(-1) != 1
+        ):
+            from flag_gems.runtime import device
+
+            # The GCU400 copy provider already guards this strided-store
+            # lowering and uses its native copy contract. Keep GCU300 on
+            # the existing Triton path: its native int64 copy is unsupported.
+            if device.support_int64:
+                from flag_gems import copy_ as device_copy_
+
+                return device_copy_(out, inp)
+        if (
+            inp.device.type == "npu"
+            and inp.dtype == out.dtype == torch.float64
+            and not inp.is_neg()
+            and not out.is_neg()
+        ):
+            # BiSheng cannot broadcast an f64 lane in a strided copy.
+            # Equal-width integer views preserve the payload in both directions.
+            _copy_value(inp.view(torch.int64), out0=out.view(torch.int64))
+            return out
+        if (
             inp.device.type == "npu"
             and inp.element_size() < 4
             and not inp.is_contiguous()

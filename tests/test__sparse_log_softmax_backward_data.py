@@ -21,6 +21,15 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import kernelgen_test_utils as tu
 
+
+def _to_ref(t):
+    """Move sparse tensor to CPU on Ascend so the native ATen reference runs there."""
+    r = tu.to_reference(t)
+    if flag_gems.vendor_name == "ascend":
+        return r.cpu()
+    return r
+
+
 # The CUDA operator has float32/float64 kernels only: it reports
 # "'log_softmax_backward' not implemented" for the reduced-precision and integer types
 # and "'coalesce_sparse_cuda' not implemented" for fp8. float64 is gated on the static
@@ -272,10 +281,10 @@ def test__sparse_log_softmax_backward_data_value_range(size, value_range, dtype)
     self_ = _coo(shape, len(shape), dim, nnz, dtype, value_range, phase=0)
 
     ref_out = torch.ops.aten._sparse_log_softmax_backward_data(
-        tu.to_reference(grad_output),
-        tu.to_reference(output),
+        _to_ref(grad_output),
+        _to_ref(output),
         dim,
-        tu.to_reference(self_),
+        _to_ref(self_),
     )
     res_out = flag_gems._sparse_log_softmax_backward_data(
         grad_output, output, dim, self_
@@ -299,10 +308,10 @@ def test__sparse_log_softmax_backward_data_dim(size, dim, dtype):
     self_ = _coo(shape, len(shape), dim, nnz, dtype, _DEFAULT_RANGE, phase=0)
 
     ref_out = torch.ops.aten._sparse_log_softmax_backward_data(
-        tu.to_reference(grad_output),
-        tu.to_reference(output),
+        _to_ref(grad_output),
+        _to_ref(output),
         dim,
-        tu.to_reference(self_),
+        _to_ref(self_),
     )
     res_out = flag_gems._sparse_log_softmax_backward_data(
         grad_output, output, dim, self_
@@ -330,10 +339,10 @@ def test__sparse_log_softmax_backward_data_structure(
     )
 
     ref_out = torch.ops.aten._sparse_log_softmax_backward_data(
-        tu.to_reference(grad_output),
-        tu.to_reference(output),
+        _to_ref(grad_output),
+        _to_ref(output),
         dim,
-        tu.to_reference(self_),
+        _to_ref(self_),
     )
     res_out = flag_gems._sparse_log_softmax_backward_data(
         grad_output, output, dim, self_
@@ -377,10 +386,10 @@ def test__sparse_log_softmax_backward_data_special_values(dtype, scenario, slot)
     )
 
     ref_out = torch.ops.aten._sparse_log_softmax_backward_data(
-        tu.to_reference(grad_output),
-        tu.to_reference(output),
+        _to_ref(grad_output),
+        _to_ref(output),
         dim,
-        tu.to_reference(self_),
+        _to_ref(self_),
     )
     res_out = flag_gems._sparse_log_softmax_backward_data(
         grad_output, output, dim, self_
@@ -404,16 +413,16 @@ def test__sparse_log_softmax_backward_data_out(coords, coalesce, dtype):
     self_ = _coo_on_support(size, sparse_dim, support, dtype, _DEFAULT_RANGE, True)
     out_buf = _coo_on_support(size, sparse_dim, coords, dtype, _DEFAULT_RANGE, coalesce)
 
-    ref_buf = tu.to_reference(out_buf)
+    ref_buf = _to_ref(out_buf)
     grad_before = tu.to_reference(grad_output)
     output_before = tu.to_reference(output)
     self_before = tu.to_reference(self_)
 
     ref_ret = torch.ops.aten._sparse_log_softmax_backward_data(
-        tu.to_reference(grad_output),
-        tu.to_reference(output),
+        _to_ref(grad_output),
+        _to_ref(output),
         dim,
-        tu.to_reference(self_),
+        _to_ref(self_),
         out=ref_buf,
     )
     res_ret = flag_gems._sparse_log_softmax_backward_data(
@@ -481,17 +490,39 @@ def test_sparse_log_softmax_backward_data_dispatch():
     idx = torch.tensor([[0, 1], [0, 1]], device=flag_gems.device)
     vals = torch.randn(2, 4, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(idx, vals, (8, 8, 4), device=flag_gems.device)
-    out = torch.ops.aten._sparse_log_softmax(inp, 1)
     grad = torch.sparse_coo_tensor(
         idx,
         torch.randn(2, 4, device=flag_gems.device),
         (8, 8, 4),
         device=flag_gems.device,
     )
-    ref = torch.ops.aten._sparse_log_softmax_backward_data(
-        utils.to_reference(grad), utils.to_reference(out), 1, utils.to_reference(inp)
-    )
-    o = torch.empty_like(ref)
+    if flag_gems.vendor_name == "ascend":
+        # aten::_sparse_log_softmax has no NPU kernel either; run the forward
+        # reference on CPU and rebuild the operands on device from its support.
+        ref_inp = _to_ref(inp)
+        ref_grad = _to_ref(grad)
+        ref_out = torch.ops.aten._sparse_log_softmax(ref_inp, 1)
+        out = torch.sparse_coo_tensor(
+            ref_out._indices().to(flag_gems.device),
+            ref_out._values().to(flag_gems.device),
+            (8, 8, 4),
+            device=flag_gems.device,
+        )
+        ref = torch.ops.aten._sparse_log_softmax_backward_data(
+            ref_grad, ref_out, 1, ref_inp
+        )
+        o = torch.sparse_coo_tensor(
+            ref_out._indices().to(flag_gems.device),
+            torch.zeros_like(ref_out._values().to(flag_gems.device)),
+            (8, 8, 4),
+            device=flag_gems.device,
+        )
+    else:
+        out = torch.ops.aten._sparse_log_softmax(inp, 1)
+        ref = torch.ops.aten._sparse_log_softmax_backward_data(
+            _to_ref(grad), _to_ref(out), 1, _to_ref(inp)
+        )
+        o = torch.empty_like(ref)
     res = flag_gems._sparse_log_softmax_backward_data(grad, out, 1, inp)
     res_out = flag_gems._sparse_log_softmax_backward_data_out(grad, out, 1, inp, out=o)
     assert res.shape == ref.shape and res.is_coalesced() == ref.is_coalesced()

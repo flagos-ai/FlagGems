@@ -466,6 +466,59 @@ def test_accuracy_foreach_paired_noncontiguous(key):
     "key",
     [
         pytest.param("_foreach_add.List", marks=pytest.mark.foreach_add_list),
+        pytest.param("_foreach_add_.List", marks=pytest.mark.foreach_add_list_),
+        pytest.param(
+            "_foreach_addcmul.Scalar", marks=pytest.mark.foreach_addcmul_scalar
+        ),
+        pytest.param(
+            "_foreach_addcmul_.Scalar", marks=pytest.mark.foreach_addcmul_scalar_
+        ),
+    ],
+)
+def test_foreach_broadcast_zero_dim_operand(key):
+    # Distinct initialized neighbors make an accidental flat load deterministic.
+    backing = torch.tensor([2.0, 3.0, 7.0, 7.0, 7.0], device=flag_gems.device)
+    x = torch.arange(1, 5, device=flag_gems.device, dtype=torch.float32)
+    inputs = [x, x.clone()]
+    args = [[backing[0], backing[1]]]
+    core, _, inplace = _key_parts(key)
+    if core == "addcmul":
+        args.insert(0, [torch.ones_like(t) for t in inputs])
+
+    ref = _to_ref([t.clone() for t in inputs])
+    expected = _aten(key)(ref, *_to_ref(args))
+    actual = BINARY_WRAPPERS[key](inputs, *args)
+    _compare(inputs if inplace else actual, ref if inplace else expected, x.dtype)
+
+
+@pytest.mark.foreach_add
+@pytest.mark.foreach_add_list
+def test_foreach_broadcast_preserves_scalar_promotion():
+    x = torch.ones(4, dtype=torch.float16, device=flag_gems.device)
+    y = torch.arange(4, dtype=torch.float32, device=flag_gems.device)
+    # The two pairs have the same input dtypes, but different output dtypes.
+    lhs, rhs = [x, x], [y[0], y]
+    expected = torch._foreach_add(_to_ref(lhs), _to_ref(rhs))
+    actual = BINARY_WRAPPERS["_foreach_add.List"](lhs, rhs)
+    for got, want in zip(actual, expected):
+        gems_assert_close(got, want, want.dtype)
+
+
+@pytest.mark.foreach_add_
+@pytest.mark.foreach_add_list_
+def test_foreach_broadcast_rejects_expanding_destination():
+    x = torch.ones((), device=flag_gems.device)
+    y = torch.ones(4, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="broadcast shape"):
+        BINARY_WRAPPERS["_foreach_add_.List"]([x], [y])
+
+
+@pytest.mark.foreach_add
+@pytest.mark.foreach_addcmul
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("_foreach_add.List", marks=pytest.mark.foreach_add_list),
         pytest.param(
             "_foreach_addcmul.Scalar", marks=pytest.mark.foreach_addcmul_scalar
         ),
@@ -891,8 +944,10 @@ def test_accuracy_foreach_pow_bool_base(exponent):
     device = flag_gems.device
     inp = [torch.tensor([True, True, False], dtype=torch.bool, device=device)]
     ref_inp = [to_reference(t) for t in inp]
-    if flag_gems.vendor_name == "ascend":
-        # The bool overloads require ATen's exact value and dtype contract.
+    if flag_gems.vendor_name in ("ascend", "mthreads"):
+        # Native MUSA MUDNN PowScalar rejects a bool base, although ATen
+        # defines this overload. Compare the actual device result with an
+        # independent CPU ATen reference, as on Ascend.
         ref_inp = [torch.tensor([True, True, False], dtype=torch.bool, device="cpu")]
 
     res = _gems("_foreach_pow.Scalar")(inp, exponent)
@@ -934,6 +989,128 @@ def _assert_pow_special_values(actual, expected):
     utils.gems_assert_equal(
         _pow_raw_bits(actual)[zeros], _pow_raw_bits(expected)[zeros]
     )
+
+
+@pytest.mark.foreach_pow
+@pytest.mark.foreach_pow_scalar
+@pytest.mark.foreach_pow_scalar_list
+@pytest.mark.foreach_pow_list
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MUSA graph metadata lifetime"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("overload", ["Scalar", "ScalarList", "List"])
+def test_foreach_musa_graph_metadata_lifetime(dtype, overload):
+    from flag_gems.runtime import torch_device_fn as dev
+    from flag_gems.utils import foreach as executor
+
+    graph_type = getattr(dev, "MUSAGraph", None)
+    if graph_type is None:
+        graph_type = getattr(dev, "CUDAGraph", None)
+    if graph_type is None:
+        pytest.skip("MUSA build has no graph API")
+
+    # This independent positive control uses only native dense tensors. Check
+    # the actual capture-state provider before recording any pointer table.
+    control = torch.ones(9, dtype=dtype, device=flag_gems.device)
+    control_graph = graph_type()
+    stream = dev.Stream()
+    stream.wait_stream(dev.current_stream())
+    with dev.stream(stream):
+        control.add_(1)
+    dev.current_stream().wait_stream(stream)
+    with dev.graph(control_graph, stream=stream):
+        assert executor._capture_active(), "MUSA capture state was not detected"
+        control.add_(1)
+    assert not executor._capture_active()
+    control_graph.replay()
+    dev.synchronize()
+    utils.gems_assert_equal(control.cpu(), torch.full((9,), 3, dtype=dtype))
+
+    key = "_foreach_pow." + overload
+    actual_op, native_op = _gems(key), _aten(key)
+    sizes = (31, 33)
+    h = [
+        torch.tensor(
+            ([-0.0, 0.0, -2.0, -1.0, 0.5, 1.0, 2.0] * 6)[:n],
+            dtype=dtype,
+        )
+        for n in sizes
+    ]
+    x = [v.to(flag_gems.device) for v in h]
+    if overload == "Scalar":
+        host_arg = arg = 3.0
+    elif overload == "ScalarList":
+        host_arg = arg = [3.0, -3.0]
+    else:
+        host_arg = [
+            torch.tensor(([3.0, -3.0, 2.0] * 12)[:n], dtype=dtype) for n in sizes
+        ]
+        arg = [v.to(flag_gems.device) for v in host_arg]
+    # Compile and warm on different storage from the recorded graph. The
+    # capture must retain its own device metadata and recorded host source.
+    warm = [v.clone() for v in x]
+    stream.wait_stream(dev.current_stream())
+    with dev.stream(stream):
+        for _ in range(3):
+            actual_op(warm, arg)
+    dev.current_stream().wait_stream(stream)
+    dev.synchronize()
+
+    host_start = len(executor._CAPTURE_HOST)
+    meta_start = len(executor._CAPTURE_META)
+    graph = graph_type()
+    with dev.graph(graph, stream=stream):
+        assert executor._capture_active()
+        out = actual_op(x, arg)
+    assert not executor._capture_active()
+    captured_host = executor._CAPTURE_HOST[host_start:]
+    captured_meta = executor._CAPTURE_META[meta_start:]
+    values = [v.data_ptr() for v in x]
+    if overload == "List":
+        values += [v.data_ptr() for v in arg]
+    values += [v.data_ptr() for v in out] + list(sizes)
+    # Guard before any replay: the exact host table and a device allocation of
+    # the correct type/size must be alive on the safe capture path.
+    assert any(
+        t.dtype == torch.int64 and t.tolist() == values for t in captured_host
+    ), "the graph lost its pointer-table H2D source"
+    assert any(
+        t.dtype == torch.int64 and t.device == x[0].device and t.numel() == len(values)
+        for t in captured_meta
+    ), "the graph lost its device pointer table"
+    uses_scalar_table = overload == "ScalarList" or (
+        overload == "Scalar" and dtype == torch.bfloat16
+    )
+    if uses_scalar_table:
+        expected = torch.tensor(
+            host_arg if overload == "ScalarList" else [host_arg] * len(x),
+            dtype=dtype,
+        )
+        assert any(
+            t.dtype == dtype
+            and t.shape == expected.shape
+            and _pow_raw_bits(t).tolist() == _pow_raw_bits(expected).tolist()
+            for t in captured_host
+        ), "the graph lost its typed scalar H2D source"
+        assert any(
+            t.dtype == dtype and t.device == x[0].device and t.shape == expected.shape
+            for t in captured_meta
+        ), "the graph lost its device scalar buffer"
+
+    for inputs in (h, [v.roll(1) for v in h], h):
+        for dst, src in zip(x, inputs):
+            dst.copy_(src.to(flag_gems.device))
+        graph.replay()
+        dev.synchronize()
+        expected = native_op(inputs, host_arg)
+        for got, want in zip(out, expected):
+            assert got.device == x[0].device and got.dtype == want.dtype
+            utils.gems_assert_equal(got.cpu(), want, equal_nan=True)
+            zeros = want == 0
+            utils.gems_assert_equal(
+                _pow_raw_bits(got)[zeros], _pow_raw_bits(want)[zeros]
+            )
 
 
 @pytest.mark.foreach_pow
@@ -1533,3 +1710,43 @@ def test_foreach_copy_capped_grid_covers_multiple_tiles(monkeypatch):
     assert grids == [(4, 1, 1)]
     for actual, expected in zip(targets, sources):
         utils.gems_assert_equal(actual, utils.to_reference(expected))
+
+
+@pytest.mark.foreach_copy_
+@pytest.mark.parametrize("read_after_write", [False, True])
+def test_foreach_copy_active_registration_alias_order(read_after_write):
+    # Installing the Functionalize and compile hooks must not change eager
+    # dispatch or version updates while the public ATen registration is active.
+    reference = [torch.full((17,), value) for value in (1.0, 2.0, 3.0)]
+    actual = [value.to(flag_gems.device) for value in reference]
+    if read_after_write:
+        source_indices = (2, 0)
+    else:
+        source_indices = (1, 2)
+    for dest, source_index in zip(reference[:2], source_indices, strict=True):
+        dest.copy_(reference[source_index])
+
+    library = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    versions = [value._version for value in actual]
+    try:
+        flag_gems.only_enable(lib=library, include=["_foreach_copy_"])
+        assert "_foreach_copy_" in flag_gems.current_work_registrar.get_all_keys()
+        assert (
+            torch.ops.aten._foreach_copy_.default(
+                actual[:2], [actual[index] for index in source_indices]
+            )
+            is None
+        )
+        assert [
+            value._version - version for value, version in zip(actual, versions)
+        ] == [
+            1,
+            1,
+            0,
+        ]
+    finally:
+        library._destroy()
+        flag_gems.current_work_registrar = previous
+    for result, expected in zip(actual, reference, strict=True):
+        utils.gems_assert_equal(result, expected)

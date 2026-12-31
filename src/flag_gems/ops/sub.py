@@ -128,7 +128,11 @@ def _sub_complex_forward(A, B, alpha):
             return value
         if value.ndim == 1:
             return value[0], value[1]
-        return value[..., 0], value[..., 1]
+        real, imag = value[..., 0], value[..., 1]
+        if value.device.type == "npu":
+            # Ascend ND pointwise tiles mis-read stride-2 component views.
+            real, imag = real.contiguous(), imag.contiguous()
+        return real, imag
 
     ar, ai = parts(A, a_complex) if a_complex else (A, None)
     br, bi = parts(B, b_complex) if b_complex else (B, None)
@@ -184,6 +188,18 @@ class _Sub(torch.autograd.Function):
         return grad_A, grad_B, None
 
 
+def sub_backward(grad_output, a=None, b=None, *, alpha=1):
+    """Return the operand gradients for ``sub`` from an upstream gradient."""
+    logger.debug("GEMS SUB_BACKWARD")
+    grad_a = grad_b = None
+    if a is not None:
+        grad_a = _reduce_to_shape(grad_output, a.shape).to(a.dtype)
+    if b is not None:
+        alpha_conj = alpha.conjugate() if isinstance(alpha, complex) else alpha
+        grad_b = (-alpha_conj * _reduce_to_shape(grad_output, b.shape)).to(b.dtype)
+    return grad_a, grad_b
+
+
 def _sub_forward(A, B, alpha):
     if (
         (isinstance(A, torch.Tensor) and A.is_complex())
@@ -192,6 +208,10 @@ def _sub_forward(A, B, alpha):
         or isinstance(B, complex)
     ):
         return _sub_complex_forward(A, B, alpha)
+    if isinstance(A, torch.Tensor) and A.device.type == "npu" and not A.is_contiguous():
+        A = A.contiguous()
+    if isinstance(B, torch.Tensor) and B.device.type == "npu" and not B.is_contiguous():
+        B = B.contiguous()
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return sub_func(A, B, alpha)
     if isinstance(A, torch.Tensor):
@@ -218,6 +238,17 @@ def sub_(A, B, *, alpha=1):
     logger.debug("GEMS SUB_")
     validate_alpha(A, B, alpha, inplace=True, subtract=True)
     A, B = normalize_binary_devices(A, B, inplace=True)
+    if A.device.type == "npu" and (
+        not A.is_contiguous() or (isinstance(B, torch.Tensor) and not B.is_contiguous())
+    ):
+        result = _sub_forward(
+            A.contiguous(),
+            B.contiguous() if isinstance(B, torch.Tensor) else B,
+            alpha,
+        )
+        from flag_gems.ops.copy import copy_
+
+        return copy_(A, result)
     if isinstance(B, torch.Tensor):
         return sub_func(A, B, alpha, out0=A)
     else:
