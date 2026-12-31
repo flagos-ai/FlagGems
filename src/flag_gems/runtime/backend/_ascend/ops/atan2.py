@@ -34,13 +34,37 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.atan2 import Atan2Function, atan2_kernel
+from flag_gems.ops.atan2 import Atan2Function
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 from ..utils import get_vector_core_count
 
 logger = logging.getLogger(__name__)
 
 _BLOCK = 2048
+_atan2 = tl_extra_shim.atan2
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+@triton.jit
+def _atan2_forward_kernel(x, y):
+    xf = x.to(tl.float32)
+    yf = y.to(tl.float32)
+    result = _atan2(xf, yf)
+    # Ascend's atan2 loses the sign of a zero numerator: atan2(-0, +0) and
+    # atan2(+-0, y >= 0) return +0, and atan2(+-0, y < 0) returns +pi.  Apply
+    # the IEEE sign-of-zero quadrant rules on the host-known bit patterns.
+    xb = xf.to(tl.int32, bitcast=True)
+    yb = yf.to(tl.int32, bitcast=True)
+    abs_x = xb & 0x7FFFFFFF
+    abs_y = yb & 0x7FFFFFFF
+    x_zero = abs_x == 0
+    y_nan = abs_y > 0x7F800000
+    x_neg = xb < 0
+    y_neg = yb < 0
+    magnitude = tl.where(y_neg, 3.141592653589793, 0.0)
+    corrected = tl.where(x_neg, -magnitude, magnitude)
+    return tl.where(x_zero & ~y_nan, corrected, result)
 
 
 @triton.jit
@@ -118,7 +142,7 @@ class _AscendAtan2Function(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, y):
         ctx.save_for_backward(x, y)
-        return atan2_kernel(x, y)
+        return _atan2_forward_kernel(x, y)
 
     @staticmethod
     def backward(ctx, grad):
@@ -144,4 +168,4 @@ def atan2(input, other):
         or (isinstance(other, torch.Tensor) and other.requires_grad)
     ):
         return _AscendAtan2Function.apply(input, other)
-    return atan2_kernel(input, other)
+    return _atan2_forward_kernel(input, other)
