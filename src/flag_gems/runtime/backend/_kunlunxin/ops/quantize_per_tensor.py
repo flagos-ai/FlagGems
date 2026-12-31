@@ -614,7 +614,7 @@ def _linear_layout_fast(a, out_int):
         return True
     return (
         a.stride() == out_int.stride()
-        and torch.ops.aten.is_non_overlapping_and_dense(a)
+        and torch.ops.aten.is_non_overlapping_and_dense(a)  # torch-ok: layout predicate
     )
 
 
@@ -736,7 +736,7 @@ def _quantize_per_tensor_impl(a, scale, zero_point, dtype):
 
 
 def _make_per_tensor_from_int(int_repr, scale, zero_point):
-    result = torch._empty_affine_quantized(
+    result = torch._empty_affine_quantized(  # torch-ok: empty shell for integer storage
         0,
         scale=float(scale),
         zero_point=int(zero_point),
@@ -814,7 +814,7 @@ def quantize_per_tensor_out(a, scale, zero_point, dtype, *, out=None):
 
 def _adopt_quantizer(out, scale, zero_point):
     """Copy of the generic quantizer-adoption helper (see generic module)."""
-    alias = torch._empty_affine_quantized(
+    alias = torch._empty_affine_quantized(  # torch-ok: empty shell to adopt quantizer
         0,
         scale=float(scale),
         zero_point=int(zero_point),
