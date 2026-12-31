@@ -536,6 +536,7 @@ from .not_equal import not_equal
 from .not_equal_scalar import not_equal_scalar
 from .ones import ones
 from .ones_like import ones_like
+from .or_scalar import or_scalar
 from .outer import outer
 from .pad import pad
 from .pad_sequence import pad_sequence
@@ -1262,6 +1263,7 @@ __all__ = [
     "not_equal_scalar",
     "ones",
     "ones_like",
+    "or_scalar",
     "outer",
     "pad",
     "pad_sequence",
