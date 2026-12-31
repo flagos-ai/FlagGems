@@ -70,6 +70,59 @@ def _nested_tensor_softmax_with_shape_kernel(
     tl.store(output_ptr + base + cols, softmax, mask=mask)
 
 
+@triton.jit
+def _nested_tensor_softmax_with_shape_wide_kernel(
+    input_ptr,
+    output_ptr,
+    seq_lens_ptr,
+    n_cols,
+    n_heads,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    batch = row // (n_cols * n_heads)
+    sequence = (row // n_heads) % n_cols
+    length = tl.load(seq_lens_ptr + batch)
+    offsets = tl.arange(0, BLOCK_SIZE)
+    base = row * n_cols
+    if sequence < length:
+        maxima = tl.full((BLOCK_SIZE,), -float("inf"), tl.float32)
+        for start in range(tl.cdiv(n_cols, BLOCK_SIZE)):
+            columns = start * BLOCK_SIZE + offsets
+            values = tl.load(
+                input_ptr + base + columns,
+                mask=(columns < n_cols) & (columns < length),
+                other=-float("inf"),
+            ).to(tl.float32)
+            maxima = tl.maximum(maxima, values, propagate_nan=tl.PropagateNan.ALL)
+        maximum = tl.max(maxima, 0)
+        sums = tl.full((BLOCK_SIZE,), 0, tl.float32)
+        for start in range(tl.cdiv(n_cols, BLOCK_SIZE)):
+            columns = start * BLOCK_SIZE + offsets
+            values = tl.load(
+                input_ptr + base + columns,
+                mask=(columns < n_cols) & (columns < length),
+                other=-float("inf"),
+            ).to(tl.float32)
+            sums += tl.exp(values - maximum)
+        denominator = tl.sum(sums, 0)
+        for start in range(tl.cdiv(n_cols, BLOCK_SIZE)):
+            columns = start * BLOCK_SIZE + offsets
+            values = tl.load(
+                input_ptr + base + columns,
+                mask=(columns < n_cols) & (columns < length),
+                other=-float("inf"),
+            ).to(tl.float32)
+            output = tl.where(
+                columns < length, tl.exp(values - maximum) / denominator, 0.0
+            )
+            tl.store(output_ptr + base + columns, output, mask=columns < n_cols)
+    else:
+        for start in range(tl.cdiv(n_cols, BLOCK_SIZE)):
+            columns = start * BLOCK_SIZE + offsets
+            tl.store(output_ptr + base + columns, 0.0, mask=columns < n_cols)
+
+
 def _next_pow2(v: int) -> int:
     if v <= 1:
         return 1
@@ -100,7 +153,10 @@ def _nested_tensor_softmax_with_shape(
     n_rows = B * T_max * H
     BLOCK_SIZE = min(4096, _next_pow2(T_max))
     grid = (n_rows,)
-    _nested_tensor_softmax_with_shape_kernel[grid](
-        attn, out, seq_lens, T_max, H, BLOCK_SIZE=BLOCK_SIZE
+    kernel = (
+        _nested_tensor_softmax_with_shape_wide_kernel
+        if T_max > BLOCK_SIZE
+        else _nested_tensor_softmax_with_shape_kernel
     )
+    kernel[grid](attn, out, seq_lens, T_max, H, BLOCK_SIZE=BLOCK_SIZE)
     return out

@@ -99,3 +99,51 @@ def test_nested_tensor_softmax_with_shape_full_length(dtype):
     res_out = flag_gems._nested_tensor_softmax_with_shape(self_nt, query_nt)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("T_max", [4095, 4096, 4097, 8193])
+@pytest.mark.nested_tensor_softmax_with_shape
+def test_nested_tensor_softmax_with_shape_wide(dtype, T_max):
+    lengths = [2, T_max]
+    components = [
+        torch.randn(length, 1, T_max, dtype=dtype, device=flag_gems.device)
+        for length in lengths
+    ]
+    for scores in components:
+        scores[..., -1] = 10.0
+    self_nt = torch.nested.nested_tensor(
+        components, layout=torch.jagged, device=flag_gems.device
+    )
+    query_nt = torch.nested.nested_tensor(
+        [
+            torch.zeros(length, 4, dtype=dtype, device=flag_gems.device)
+            for length in lengths
+        ],
+        layout=torch.jagged,
+        device=flag_gems.device,
+    )
+    reference = _reference(utils.to_reference(self_nt.to_padded_tensor(0.0)), lengths)
+    result = flag_gems._nested_tensor_softmax_with_shape(self_nt, query_nt)
+    utils.gems_assert_close(result, reference, dtype)
+    assert torch.count_nonzero(result[0, 2:]).item() == 0
+    assert torch.count_nonzero(result[0, :2, :, 2:]).item() == 0
+
+
+@pytest.mark.parametrize("value", [float("nan"), -float("inf"), float("inf")])
+@pytest.mark.nested_tensor_softmax_with_shape
+def test_nested_tensor_softmax_with_shape_wide_nonfinite(value):
+    width = 4097
+    scores = torch.zeros(width, 1, width, device=flag_gems.device)
+    scores[0, 0, -1] = value
+    self_nt = torch.nested.nested_tensor(
+        [scores], layout=torch.jagged, device=flag_gems.device
+    )
+    query_nt = torch.nested.nested_tensor(
+        [torch.zeros(width, 4, device=flag_gems.device)],
+        layout=torch.jagged,
+        device=flag_gems.device,
+    )
+    reference = torch.softmax(utils.to_reference(self_nt.to_padded_tensor(0.0)), dim=-1)
+    result = flag_gems._nested_tensor_softmax_with_shape(self_nt, query_nt)
+    utils.gems_assert_close(result, reference, torch.float32, equal_nan=True)
