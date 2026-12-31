@@ -796,7 +796,12 @@ def _linalg_lu_factor_impl(input, *, pivot=True, LU=None, pivots=None):
                 block_m,
                 block_n,
                 pivot,
-                num_warps=4 if block_m * block_n >= _FAST_TILE_NW_AREA else 1,
+                # BLOCK_N=128 tiles fail kernel load (Sip efi_module alloc error) at num_warps=1.
+                num_warps=(
+                    4
+                    if block_m * block_n >= _FAST_TILE_NW_AREA or block_n >= 128
+                    else 1
+                ),
             )
         return LinalgLUFactorResult(lu, piv)
     elif _can_use_panel_cascade(input_contiguous):

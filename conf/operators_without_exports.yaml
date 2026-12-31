@@ -43,7 +43,6 @@
 - convert_indices_from_csr_to_coo_out
 - convert_weight_to_int4pack
 - convolution_double_backward
-- convolution_mode
 - copy_from_and_resize
 - copy_from_and_resize_out
 - ctc_loss_backward
@@ -57,7 +56,6 @@
 - div_tensor_
 - dyn_quant_matmul_4bit
 - dyn_quant_pack_4bit_weight
-- efficientzerotensor
 - embedding_bag_backward
 - embedding_bag_forward_only
 - embedding_bag_per_sample_weights_backward
@@ -169,7 +167,6 @@
 - norm_backward
 - normal_backward
 - normal_backward_
-- normal_float_float_
 - ormqr_backward
 - pack_padded_sequence
 - pad_circular
@@ -181,7 +178,6 @@
 - pixel_shuffle_backward
 - pixel_unshuffle_backward
 - poisson_backward
-- polar_backward
 - polygamma_backward
 - polygamma_backward_
 - pow_backward
@@ -201,7 +197,6 @@
 - rshift_scalar_out
 - rshift_tensor
 - rshift_tensor_out
-- safe_softmax
 - sample_dirichlet
 - scaled_dot_product_attention_math
 - scaled_dot_product_attention_math_for_mps
@@ -238,7 +233,6 @@
 - sparse_semi_structured_linear
 - sparse_semi_structured_mm
 - sparse_semi_structured_tile
-- sparse_softmax
 - sparse_softmax_backward
 - sparse_softmax_backward_data
 - sparse_sparse_matmul
@@ -249,7 +243,6 @@
 - stack_backward
 - std_backward
 - std_mean_backward
-- sub_backward
 - sum_backward
 - take_backward
 - tan_backward
@@ -265,7 +258,6 @@
 - trilinear_out
 - underscore_linalg_det
 - underscore_sobol_engine_scramble_
-- unique2
 - unsafe_masked_index_put_accumulate
 - upsample_bicubic2d_aa
 - upsample_bicubic2d_aa_backward
