@@ -21,6 +21,8 @@ from ._adaptive_avg_pool3d_backward import (
 from ._add_relu import _add_relu
 from ._conj_copy import _conj_copy, _conj_copy_out
 from ._convolution_double_backward import _convolution_double_backward
+from ._convolution_mode import _convolution_mode
+from ._convolution_mode import _convolution_mode as convolution_mode
 from ._cummin_helper import _cummin_helper
 from ._cummin_helper import _cummin_helper as cummin_helper
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
@@ -714,6 +716,7 @@ __all__ = [
     "_conj_copy",
     "_conj_copy_out",
     "_convolution_double_backward",
+    "_convolution_mode",
     "_cummin_helper",
     "_dyn_quant_matmul_4bit",
     "_embedding_bag",
@@ -862,6 +865,7 @@ __all__ = [
     "convolution_backward_out",
     "convolution_backward_overrideable",
     "convolution_backward_overrideable_out",
+    "convolution_mode",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy",
