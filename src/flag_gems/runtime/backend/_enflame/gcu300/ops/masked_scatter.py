@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.resolve_neg import resolve_neg
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable, libentry
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
@@ -227,6 +228,12 @@ def masked_scatter(inp, mask, source):
         inp.shape, mask.shape
     ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
 
+    # The kernels read/write raw storage; resolve lazy negative views first.
+    if inp.is_neg():
+        inp = resolve_neg(inp)
+    if source.is_neg():
+        source = resolve_neg(source)
+
     # The result takes the broadcast shape of `inp` and `mask` (mask may be
     # larger than inp, e.g. inp (1, 3) vs mask (2, 3)); expanding mask to inp
     # fails in that case.
@@ -251,6 +258,14 @@ def masked_scatter_(inp, mask, source):
     logger.debug("GEMS_ENFLAME_GCU300 MASKED_SCATTER_")
 
     assert broadcastable(inp.shape, mask.shape)
+    result = inp
+    if inp.is_neg():
+        # Update physical storage with the opposite source sign; the returned
+        # alias keeps its logical negative view.
+        inp = torch._neg_view(inp)
+        source = torch._neg_view(source)
+    if source.is_neg():
+        source = resolve_neg(source)
     mask = mask.expand_as(inp)
 
     mask = mask if mask.is_contiguous() else mask.contiguous()
@@ -258,7 +273,7 @@ def masked_scatter_(inp, mask, source):
 
     if inp.is_contiguous():
         masked_scatter_impl(inp, mask, source, inp.numel())
-        return inp
+        return result
 
     # The kernels address the destination linearly. Write through a contiguous
     # staging copy and copy the result back, which keeps the in-place contract
@@ -267,4 +282,4 @@ def masked_scatter_(inp, mask, source):
     masked_scatter_impl(staged, mask, source, staged.numel())
     inp.copy_(staged)
 
-    return inp
+    return result
