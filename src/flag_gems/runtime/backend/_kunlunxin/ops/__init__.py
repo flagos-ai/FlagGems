@@ -247,7 +247,6 @@ from ._scaled_dot_product_efficient_attention import (
 from ._scaled_dot_product_fused_attention_overrideable import (
     _scaled_dot_product_fused_attention_overrideable,
 )
-from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
 from ._sparse_semi_structured_apply import _sparse_semi_structured_apply  # noqa: F401
@@ -1127,6 +1126,7 @@ from .sinc import sinc, sinc_, special_sinc
 from .sinh import sinh, sinh_  # noqa: F401
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
+from .slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from .slow_conv_dilated2d import (  # noqa: F401
     slow_conv_dilated2d,
     slow_conv_dilated2d_out,
@@ -1476,6 +1476,7 @@ special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
 make_dual_copy = _make_dual_copy
 reshape_from_tensor = _reshape_from_tensor
+slow_conv2d_forward = _slow_conv2d_forward
 sparse_softmax = _sparse_softmax
 
 __all__ = [
@@ -2552,6 +2553,7 @@ __all__ = [
     "sinc_",
     "slice_backward",
     "slice_scatter",
+    "slow_conv2d_forward",
     "slow_conv_dilated3d",
     "slow_conv_dilated3d_out",
     "smooth_l1_loss",
