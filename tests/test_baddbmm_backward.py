@@ -225,7 +225,7 @@ def build(name, dtype, shape=(2, 17, 31, 23)):
     inputs.insert(0, rand((n,)))
     kwargs = dict(alpha=0.3, beta=0.7)
     if IS_ASCEND:
-        refs = [x.detach().cpu().requires_grad_() for x in inputs]
+        refs = [x.detach().cpu().double().requires_grad_() for x in inputs]
     else:
         refs = [x.detach().clone().requires_grad_() for x in inputs]
     return (
@@ -246,6 +246,10 @@ def _grad_for_refs(grad):
     return grad.cpu() if IS_ASCEND else grad
 
 
+def _grad_for_build_refs(grad):
+    return grad.cpu().double() if IS_ASCEND else grad
+
+
 @pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cached_numeric_backward_uses_new_gradients(name, dtype):
@@ -257,7 +261,7 @@ def test_cached_numeric_backward_uses_new_gradients(name, dtype):
         grad = grad[..., 1] if strided else grad
         actual = torch.autograd.grad(out, inputs, grad, retain_graph=True)
         expected = torch.autograd.grad(
-            ref, refs, _grad_for_refs(grad), retain_graph=True
+            ref, refs, _grad_for_build_refs(grad), retain_graph=True
         )
         compare(actual, expected, dtype, reduction)
 
@@ -272,7 +276,7 @@ def test_matrix_backward_full_benchmark_sizes(name, dtype, shape):
     grad = torch.randn_like(out)
     compare(
         torch.autograd.grad(out, inputs, grad),
-        torch.autograd.grad(ref, refs, _grad_for_refs(grad)),
+        torch.autograd.grad(ref, refs, _grad_for_build_refs(grad)),
         dtype,
         reduction,
     )
@@ -293,7 +297,7 @@ def test_matrix_backward_saved_tensor_hooks_restore_strides(name, dtype):
         out, ref, inputs, refs, reduction = build(name, dtype)
         grad = torch.randn_like(out)
         actual = torch.autograd.grad(out, inputs, grad)
-        expected = torch.autograd.grad(ref, refs, _grad_for_refs(grad))
+        expected = torch.autograd.grad(ref, refs, _grad_for_build_refs(grad))
     compare(actual, expected, dtype, reduction)
 
 
@@ -315,7 +319,9 @@ def test_matrix_backward_single_matrix_requires_grad(name, dtype, needs):
     compare(
         torch.autograd.grad(out, [x for x in inputs if x.requires_grad], incoming),
         torch.autograd.grad(
-            ref, [x for x in refs if x.requires_grad], _grad_for_refs(incoming)
+            ref,
+            [x for x in refs if x.requires_grad],
+            _grad_for_build_refs(incoming),
         ),
         dtype,
         reduction,
