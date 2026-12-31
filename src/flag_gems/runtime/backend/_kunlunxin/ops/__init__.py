@@ -1103,7 +1103,12 @@ from .scaled_modified_bessel_k0 import (
 from .scaled_softmax import scaled_softmax_backward, scaled_softmax_forward
 from .scatter import scatter, scatter_
 from .scatter_add_ import scatter_add, scatter_add_
-from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
+from .scatter_reduce import (
+    scatter_reduce,
+    scatter_reduce_,
+    scatter_reduce_backward,
+    scatter_reduce_out,
+)
 from .searchsorted import (
     searchsorted,
     searchsorted_out,
@@ -2528,6 +2533,7 @@ __all__ = [
     "scatter_add_",
     "scatter_reduce",
     "scatter_reduce_",
+    "scatter_reduce_backward",
     "scatter_reduce_out",
     "searchsorted",
     "searchsorted_out",
