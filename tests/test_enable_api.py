@@ -37,9 +37,17 @@ def _vendor_log_root(fn):
     return None if root == "flag_gems" else root
 
 
-def _op_log_fragment(fn):
-    """Return the logger-name prefix (name.funcName) used by *fn*."""
-    return f"{fn.__module__}.{fn.__name__}"
+def _missing_op_logs(log_content, expected):
+    logged = set(re.findall(r"^\[DEBUG\] ([^\s:]+):", log_content, re.MULTILINE))
+    missing = []
+    for name in expected:
+        if name in logged:
+            continue
+        # Vendor modules can use logging.getLogger("flag_gems").getChild(__name__).
+        if not name.startswith("flag_gems.") and f"flag_gems.{name}" in logged:
+            continue
+        missing.append(name)
+    return missing
 
 
 def _vendor_log_roots(*fns):
@@ -88,6 +96,20 @@ def run_ops_and_logs(tmp_path, filename, include=None, exclude=None):
     return log_content
 
 
+def test_enable_vendor_log_names():
+    logs = (
+        "[DEBUG] flag_gems.ampere.ops.mul.mul: GEMS MUL\n"
+        "[DEBUG] ampere.ops.sum.sum: GEMS SUM\n"
+    )
+    expected = ["ampere.ops.mul.mul", "ampere.ops.sum.sum"]
+    assert not _missing_op_logs(logs, expected)
+    unrelated = (
+        "[DEBUG] flag_gems.hopper.ops.mul.mul: GEMS MUL\n"
+        "[DEBUG] ampere.ops.sum.sum_dim: GEMS SUM_DIM\n"
+    )
+    assert _missing_op_logs(unrelated, expected) == expected
+
+
 def test_enable(tmp_path, caplog):
     # Ops that must appear in the log. We use the actual functions so the logger
     # name and funcName are derived from the real implementation regardless of
@@ -104,18 +126,9 @@ def test_enable(tmp_path, caplog):
     _capture_vendor_logs(caplog, vendor_roots)
     log_content = run_ops_and_logs(tmp_path, "gems_enable.log")
     log_content += _extra_log_text(caplog, vendor_roots)
-    log_prefixes = {
-        line.split(":", 1)[0].strip()
-        for line in log_content.splitlines()
-        if line.strip() and ":" in line
-    }
-    expected_fragments = [_op_log_fragment(fn) for fn in _probe_ops]
-    missing = [
-        frag
-        for frag in expected_fragments
-        if not any(p.startswith(f"[DEBUG] {frag}") for p in log_prefixes)
-    ]
-    assert not missing, f"Missing expected log entries (prefix match): {missing}"
+    expected = [f"{fn.__module__}.{fn.__name__}" for fn in _probe_ops]
+    missing = _missing_op_logs(log_content, expected)
+    assert not missing, f"Missing expected log entries: {missing}"
 
 
 @pytest.mark.parametrize(
@@ -235,3 +248,16 @@ def test_only_enable_default(tmp_path, monkeypatch, caplog):
     assert found_ops.issubset(
         set(include_ops)
     ), f"Found unexpected ops via default include: {found_ops - set(include_ops)}"
+
+
+def test_index_backward_registration_only_enable(monkeypatch):
+    def fail(exc):
+        raise exc
+
+    monkeypatch.setattr(flag_gems.runtime.error, "register_error", fail)
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["index_backward"])
+    finally:
+        del lib

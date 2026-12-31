@@ -191,6 +191,46 @@ def _registered_triu():
 
 
 @pytest.mark.triu_backward
+@pytest.mark.skipif(
+    flag_gems.triu is not flag_gems.ops.triu,
+    reason="requires the generic triu autograd wrapper",
+)
+@pytest.mark.parametrize(
+    "shape",
+    [(0, 3), (3, 0), (2, 0, 3), (2, 3, 0), (0, 3, 4), (2, 0, 3, 4), (2, 3, 0, 4)],
+)
+@pytest.mark.parametrize("diagonal", [-2, -1, 0, 1, 3])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_triu_empty_autograd_backward(shape, diagonal, dtype, caplog):
+    """Empty forward and backward must not divide by an empty dimension."""
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
+    grad = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp.detach().clone()).requires_grad_()
+    ref_grad = utils.to_reference(grad)
+    ref_out = torch.triu(ref_inp, diagonal)
+    (ref_dx,) = torch.autograd.grad(ref_out, (ref_inp,), (ref_grad,))
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.triu)):
+        out = flag_gems.triu(inp, diagonal)
+    assert f"{utils.gems_log_prefix(flag_gems.triu)} TRIU" in caplog.text
+    assert out.grad_fn is not None
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.triu_backward)
+    ):
+        (dx,) = torch.autograd.grad(out, (inp,), (grad,))
+    assert f"{utils.gems_log_prefix(flag_gems.triu_backward)} TRIU_BACKWARD" in (
+        caplog.text
+    )
+
+    assert dx.shape == ref_dx.shape
+    assert dx.dtype == dtype
+    assert dx.device == inp.device
+    utils.gems_assert_close(dx, ref_dx, dtype)
+
+
+@pytest.mark.triu_backward
 def test_triu_backward_registered_dispatch():
     """Forward-only backend overrides must retain ATen's backward."""
     x = torch.ones((2, 2), device=flag_gems.device, requires_grad=True)
