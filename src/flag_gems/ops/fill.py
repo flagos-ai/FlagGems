@@ -41,9 +41,23 @@ def fill_tensor_func(inp, value):
     return value
 
 
+def _normalize_fill_scalar_value(value):
+    # The MetaX Triton backend cannot lower a python-bool scalar (i1) through
+    # tl.full to bfloat16 (invalid llvm.uitofp on i16), while int/float scalars
+    # work on every dtype. Normalize bools to int before handing them to the
+    # kernel; semantics are unchanged for every tensor dtype including bool.
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool:
+            return value.to(torch.int64)
+        return value
+    if isinstance(value, bool):
+        return int(value)
+    return value
+
+
 def _fill_scalar_(input, value):
     with torch_device_fn.device(input.device):
-        fill_scalar_func(input, value, out0=input)
+        fill_scalar_func(input, _normalize_fill_scalar_value(value), out0=input)
     return input
 
 
@@ -61,7 +75,7 @@ def _fill_tensor_(input, value):
 def _fill_scalar(input, value):
     out = torch.empty_like(input)
     with torch_device_fn.device(input.device):
-        return fill_scalar_func(input, value, out0=out)
+        return fill_scalar_func(input, _normalize_fill_scalar_value(value), out0=out)
 
 
 def _fill_tensor(input, value):
@@ -157,7 +171,7 @@ def fill_scalar_out(input, value, *, out=None):
     if out is None:
         return fill_scalar(input, value)
     with torch_device_fn.device(input.device):
-        fill_scalar_func(input, value, out0=out)
+        fill_scalar_func(input, _normalize_fill_scalar_value(value), out0=out)
     return out
 
 

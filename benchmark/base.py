@@ -674,8 +674,10 @@ class Benchmark:
     def _cache_flush_exclusions(self):
         if self.op_name == "zero_":
             return []
-        if vendor_name == "hygon" and self.hygon_native_cache_flush:
-            # Hygon's native zero_ redispatches to fill_ during cache flushing.
+        if (vendor_name == "hygon" and self.hygon_native_cache_flush) or (
+            vendor_name == "thead" and self.op_name in ("mm", "addmm")
+        ):
+            # Native zero_ can redispatch to fill_ during cache flushing.
             return ["zero_", "fill_scalar_", "fill_tensor_"]
         return ["zero_"]
 
