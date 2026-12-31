@@ -2072,6 +2072,7 @@ foreach_zero_ = _foreach_zero_
 fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
+sparse_mask_projection = _sparse_mask_projection
 
 __all__ = [
     "__iand___scalar",
@@ -3790,6 +3791,7 @@ __all__ = [
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
+    "sparse_mask_projection",
     "sparse_resize_",
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
@@ -3836,6 +3838,7 @@ __all__ = [
     "special_i1_backward",
     "special_i1_out",
     "special_i1e",
+    "special_i1e_backward",
     "special_i1e_out",
     "special_laguerre_polynomial_l",
     "special_laguerre_polynomial_l_out",
