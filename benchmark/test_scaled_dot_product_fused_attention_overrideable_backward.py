@@ -72,11 +72,45 @@ def efficient_attn_sdp_forward_native(
     return out, lse_clipped, philox_seed, philox_offset
 
 
-class SdpFusedOverrideableAttentionBackwardBenchmark(base.GenericBenchmark):
-    # This aten op is a privateuse1 hook with no CUDA kernel, so there is no
-    # native torch latency to compare against; only benchmark the gems latency.
-    DEFAULT_METRICS = ["latency"]
+def _efficient_attention_backward(
+    grad,
+    query,
+    key,
+    value,
+    bias,
+    mask,
+    out,
+    lse,
+    cum_q,
+    cum_k,
+    max_q,
+    max_k,
+    dropout,
+    causal,
+    seed,
+    offset,
+    *,
+    scale,
+):
+    # Fixed-length inputs use the matching CUDA backward of the forward above.
+    return torch.ops.aten._scaled_dot_product_efficient_attention_backward(
+        grad,
+        query,
+        key,
+        value,
+        bias,
+        out,
+        lse,
+        seed,
+        offset,
+        dropout,
+        mask,
+        causal,
+        scale=scale,
+    )
 
+
+class SdpFusedOverrideableAttentionBackwardBenchmark(base.GenericBenchmark):
     def set_shapes(self, shape_file_path=None):
         # Sweep head sizes 64/128 and causal/non-causal over seq lengths
         # 512..2048, with and without attention bias, to cover the backward's
@@ -191,7 +225,8 @@ def test_scaled_dot_product_fused_attention_overrideable_backward():
     bench = SdpFusedOverrideableAttentionBackwardBenchmark(
         op_name="scaled_dot_product_fused_attention_overrideable_backward",
         input_fn=sdp_fused_overrideable_attn_bwd_input_fn,
-        torch_op=None,
+        torch_op=_efficient_attention_backward,
+        baseline_note="ATen efficient attention backward on CUDA",
         # The overrideable fused attention kernels only accept float16/bfloat16.
         dtypes=[torch.float16, torch.bfloat16],
         gems_op=flag_gems.ops.scaled_dot_product_fused_attention_overrideable_backward,
