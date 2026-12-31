@@ -51,6 +51,8 @@ class EmptyAffineQuantizedBenchmark(base.Benchmark):
     """Per-tensor quantized allocation; no input tensor, no value checks."""
 
     DEFAULT_SHAPE_DESC = "size"
+    # Pure tensor allocation factory; neither ATen nor FlagGems launches a device kernel.
+    kernel_check_exempt = True
 
     def set_shapes(self, shape_file_path=None):
         # core_shapes.yaml has no entry for this factory; the curated list above
