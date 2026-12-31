@@ -78,10 +78,6 @@ from flag_gems.ops._dimI import _dimI
 from flag_gems.ops._dirichlet_grad import _dirichlet_grad
 from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from flag_gems.ops._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
-from flag_gems.ops._efficientzerotensor import (
-    _efficientzerotensor,
-    _efficientzerotensor_out,
-)
 from flag_gems.ops._embedding_bag_dense_backward import _embedding_bag_dense_backward
 from flag_gems.ops._embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
@@ -925,6 +921,11 @@ from flag_gems.ops.dot_backward import dot_backward
 from flag_gems.ops.dropout import dropout, dropout_backward  # noqa: F401
 from flag_gems.ops.dropout_ import dropout_
 from flag_gems.ops.dstack import run as dstack
+from flag_gems.ops.efficientzerotensor import (
+    _efficientzerotensor,
+    _efficientzerotensor_out,
+    efficientzerotensor,
+)
 from flag_gems.ops.elu import elu, elu_, elu_backward, elu_backward_out
 from flag_gems.ops.embedding import embedding, embedding_backward
 from flag_gems.ops.embedding_bag import (
@@ -2864,6 +2865,7 @@ __all__ = [
     "dropout_",
     "dstack",
     "efficient_attention_backward",
+    "efficientzerotensor",
     "elu",
     "elu_",
     "elu_backward",
