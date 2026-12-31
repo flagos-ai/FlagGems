@@ -243,13 +243,52 @@ def classify(name: str) -> bool:
     return parts[1][:1].islower()
 
 
+_RENAME_CACHE: dict[tuple[str, str | None], dict[str, str]] = {}
+
+
+def _rename_map(base: str, head: str | None) -> dict[str, str]:
+    key = (base, head)
+    cached = _RENAME_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rev = f"{base}...{head}" if head else base
+    out = subprocess.run(
+        ["git", "diff", "--name-status", "-M", "-z", rev],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    ).stdout
+    tokens = out.split("\0")
+    mapping: dict[str, str] = {}
+    i = 0
+    while i < len(tokens) and tokens[i]:
+        status = tokens[i]
+        if status.startswith(("R", "C")):
+            if i + 2 < len(tokens):
+                mapping[tokens[i + 2]] = tokens[i + 1]
+            i += 3
+        else:
+            i += 2
+    _RENAME_CACHE[key] = mapping
+    return mapping
+
+
 def added_lines(path: Path, base: str, head: str | None) -> set[int]:
     """Line numbers added relative to base; head=None compares with the working tree."""
     rev = f"{base}...{head}" if head else base
+    posix = path.as_posix()
+    old_path = _rename_map(base, head).get(posix)
+    cmd = ["git", "diff", "-U0", "--no-color", "-M", rev, "--"]
+    if old_path:
+        cmd.extend([old_path, posix])
+    else:
+        cmd.append(posix)
     out = subprocess.run(
-        ["git", "diff", "-U0", "--no-color", rev, "--", str(path)],
+        cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     ).stdout
     lines: set[int] = set()

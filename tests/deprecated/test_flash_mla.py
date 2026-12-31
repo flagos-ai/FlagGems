@@ -24,7 +24,6 @@ from .. import accuracy_utils as utils
 from .. import conftest as cfg
 
 device = flag_gems.device
-vendor_name = flag_gems.vendor_name
 
 # Shape configs for QUICK_MODE
 if cfg.QUICK_MODE:
@@ -105,7 +104,6 @@ def ref_mla(
     return out, lse
 
 
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2817: RuntimeError")
 @pytest.mark.flash_mla
 @pytest.mark.parametrize("seqlen", SEQLEN_LIST)
 @pytest.mark.parametrize("dtype", [torch.bfloat16])

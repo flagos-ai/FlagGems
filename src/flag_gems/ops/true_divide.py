@@ -357,10 +357,8 @@ def _is_complex(operand):
 def true_divide(A, B):
     """Canonical Tensor overload for element-wise true division."""
     logger.debug("GEMS TRUE_DIVIDE")
+    A, B = normalize_binary_devices(A, B)
     if _is_complex(A) or _is_complex(B):
-        # The node ATen builds for the division hands the divisor of the forward to the
-        # backward as the CPU scalar it was given.
-        A, B = normalize_binary_devices(A, B)
         return _div_true_divide(A, B)
     if not isinstance(A, torch.Tensor) and not isinstance(B, torch.Tensor):
         return torch.tensor(A / B)

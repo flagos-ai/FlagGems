@@ -92,7 +92,7 @@ def test_accuracy_nested_tensor_size(dtype, shapes):
     nt = _make_nested(dtype, flag_gems.device, shapes)
 
     ref_out = torch.ops.aten._nested_tensor_size(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_size(nt)
+    res_out = flag_gems.nested_tensor_size(nt)
 
     max_rank = max(len(shape) for shape in shapes)
     assert res_out.shape == (len(shapes), max_rank)
@@ -109,11 +109,11 @@ def test_nested_tensor_size_dispatch_stability():
     # stay stable: no recursion, no state drift, identical values.
     nt = _make_nested(torch.float32, flag_gems.device, ((2, 3), (4, 5)))
 
-    first = flag_gems._nested_tensor_size(nt)
+    first = flag_gems.nested_tensor_size(nt)
     for _ in range(3):
         x = torch.randn(8, device=flag_gems.device)
         _ = torch.relu(x)
-        again = flag_gems._nested_tensor_size(nt)
+        again = flag_gems.nested_tensor_size(nt)
         assert again.equal(first)
 
     # The aten op and the bound method route into the same impl.
@@ -139,7 +139,7 @@ def test_nested_tensor_size_from_strided_buffer():
     assert nt.is_nested
 
     ref_out = torch.ops.aten._nested_tensor_size(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_size(nt)
+    res_out = flag_gems.nested_tensor_size(nt)
 
     assert ref_out.tolist() == [[2, 3], [4, 3]]
     assert res_out.tolist() == [[2, 3], [4, 3]]
@@ -155,7 +155,7 @@ def test_nested_tensor_size_empty_nested():
     nt = torch.nested.nested_tensor([], device=flag_gems.device)
 
     ref_out = torch.ops.aten._nested_tensor_size(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_size(nt)
+    res_out = flag_gems.nested_tensor_size(nt)
 
     assert res_out.dim() == 0
     assert res_out.dtype == torch.float32
@@ -171,7 +171,7 @@ def test_nested_tensor_size_scalar_nesting():
     )
 
     ref_out = torch.ops.aten._nested_tensor_size(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_size(nt)
+    res_out = flag_gems.nested_tensor_size(nt)
 
     assert res_out.shape == (3, 0)
     assert res_out.dtype == torch.int64
@@ -184,7 +184,7 @@ def test_nested_tensor_size_cpu_nested():
     nt = torch.nested.nested_tensor([torch.randn(2, 3), torch.randn(4, 5)])
 
     ref_out = torch.ops.aten._nested_tensor_size(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_size(nt)
+    res_out = flag_gems.nested_tensor_size(nt)
 
     assert res_out.tolist() == [[2, 3], [4, 5]]
     utils.gems_assert_equal(res_out, ref_out)
@@ -201,7 +201,7 @@ def test_nested_tensor_size_non_nested_error():
     with pytest.raises(Exception):
         torch.ops.aten._nested_tensor_size.default(ref_dense)
     with pytest.raises(NotImplementedError, match="_nested_tensor_size"):
-        flag_gems._nested_tensor_size(dense)
+        flag_gems.nested_tensor_size(dense)
 
 
 @pytest.mark.nested_tensor_size
