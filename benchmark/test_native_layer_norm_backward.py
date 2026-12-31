@@ -15,6 +15,7 @@
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 import torch
@@ -127,11 +128,25 @@ class BackwardBenchmark(base.Benchmark):
             is_backward=self.spec["mode"] != "direct",
         )
 
+    extra_fp32 = ()
+
+    def set_more_shapes(self):
+        default = Path(__file__).with_name(self.DEFAULT_SHAPE_FILES)
+        if (
+            flag_gems.vendor_name == "nvidia"
+            and Path(base.Config.shape_file) == default
+        ):
+            self.extra_fp32 = [
+                shape
+                for shape in [(14336, 1024), (28672, 1024), (28672, 1152)]
+                if shape not in self.shapes
+            ]
+            return self.extra_fp32
+
     def get_input_iter(self, dtype):
-        shapes = list(self.shapes)
-        if flag_gems.vendor_name == "nvidia" and dtype == torch.float32:
-            shapes.extend([(14336, 1024), (28672, 1024), (28672, 1152)])
-        for shape in shapes:
+        for shape in self.shapes:
+            if dtype != torch.float32 and shape in self.extra_fp32:
+                continue
             case = make_case(self.task_id, dtype, tuple(shape), benchmark=True)
             self.current_case = case
             self.torch_op = lambda *args, **kw: case.call(False, *args, **kw)
