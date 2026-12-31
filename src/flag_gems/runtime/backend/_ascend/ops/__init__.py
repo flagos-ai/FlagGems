@@ -28,6 +28,7 @@ from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
 )
+from ._is_all_true import _is_all_true
 from ._pad_enum import _pad_enum
 from ._prelu_kernel import _prelu_kernel
 from ._prelu_kernel_backward import _prelu_kernel_backward
@@ -734,6 +735,7 @@ __all__ = [
     "_functional_sym_constrain_range",
     "_functional_sym_constrain_range_for_size",
     "_index_put_impl_",
+    "_is_all_true",
     "_linalg_svd",
     "_nested_sum_backward",
     "_pad_enum",
