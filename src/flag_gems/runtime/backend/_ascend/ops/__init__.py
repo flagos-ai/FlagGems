@@ -244,6 +244,7 @@ from .floor import floor
 from .floor_ import floor_
 from .floor_divide import floor_divide, floor_divide_
 from .floor_out import floor_out
+from .fmod_scalar import fmod_scalar
 from .fmod_scalar_ import fmod_scalar_
 from .foreach_abs import foreach_abs
 from .foreach_abs_ import foreach_abs_
@@ -951,6 +952,7 @@ __all__ = [
     "floor_divide",
     "floor_divide_",
     "floor_out",
+    "fmod_scalar",
     "fmod_scalar_",
     "foreach_abs",
     "foreach_abs_",
