@@ -388,6 +388,7 @@ from flag_gems.ops._resize_output import _resize_output
 from flag_gems.ops._resize_output_ import _resize_output_
 from flag_gems.ops._rowwise_prune import _rowwise_prune
 from flag_gems.ops._safe_softmax import _safe_softmax
+from flag_gems.ops._safe_softmax import _safe_softmax as safe_softmax
 from flag_gems.ops._sample_dirichlet import _sample_dirichlet
 from flag_gems.ops._saturate_weight_to_fp16 import _saturate_weight_to_fp16
 from flag_gems.ops._scaled_dot_product_attention_math import (
@@ -596,13 +597,11 @@ from flag_gems.ops.add import add, add_, add_backward
 from flag_gems.ops.addbmm import addbmm, addbmm_, addbmm_backward
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_backward, addcdiv_out
 from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
-from flag_gems.ops.addmm import (
-    addmm,
-    addmm_backward,
-    addmm_dtype,
-    addmm_dtype_out,
-    addmm_out,
-)
+from flag_gems.ops.addmm import addmm
+from flag_gems.ops.addmm import addmm as addmm_vector_bias
+from flag_gems.ops.addmm import addmm_backward, addmm_dtype, addmm_dtype_out
+from flag_gems.ops.addmm import addmm_out
+from flag_gems.ops.addmm import addmm_out as addmm_out_vector_bias
 from flag_gems.ops.addmm_ import addmm_
 from flag_gems.ops.addmv import addmv, addmv_backward, addmv_out
 from flag_gems.ops.addmv_ import addmv_
@@ -1056,6 +1055,9 @@ from flag_gems.ops.fused_dropout_backward import fused_dropout_backward
 from flag_gems.ops.fused_moving_avg_obs_fake_quant import (
     fused_moving_avg_obs_fake_quant,
 )
+from flag_gems.ops.fused_moving_avg_obs_fq_helper_backward import (
+    fused_moving_avg_obs_fq_helper_backward,
+)
 from flag_gems.ops.fw_primal_copy import _fw_primal_copy, _fw_primal_copy_out
 from flag_gems.ops.gather import gather, gather_backward
 from flag_gems.ops.gather_block_quantized import gather_block_quantized
@@ -1445,7 +1447,7 @@ from flag_gems.ops.multinomial import multinomial
 from flag_gems.ops.multiply import multiply
 from flag_gems.ops.multiply_ import multiply_
 from flag_gems.ops.mv import mv, mv_backward
-from flag_gems.ops.mvlgamma import mvlgamma
+from flag_gems.ops.mvlgamma import mvlgamma, mvlgamma_backward
 from flag_gems.ops.mvlgamma_ import mvlgamma_
 from flag_gems.ops.nan_to_num import nan_to_num
 from flag_gems.ops.nan_to_num_ import nan_to_num_
@@ -1528,7 +1530,7 @@ from flag_gems.ops.pixel_shuffle import pixel_shuffle
 from flag_gems.ops.pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
 from flag_gems.ops.poisson import poisson
 from flag_gems.ops.poisson_nll_loss import poisson_nll_loss
-from flag_gems.ops.polar import polar
+from flag_gems.ops.polar import polar, polar_backward
 from flag_gems.ops.polygamma import polygamma, polygamma_, polygamma_out
 from flag_gems.ops.pow import (
     pow_scalar,
@@ -1894,7 +1896,7 @@ from flag_gems.ops.std_mean import (
     std_mean_names_dim,
 )
 from flag_gems.ops.stft import stft, stft_center
-from flag_gems.ops.sub import sub, sub_
+from flag_gems.ops.sub import sub, sub_, sub_backward
 from flag_gems.ops.subtract_ import subtract, subtract_
 from flag_gems.ops.sum import sum, sum_dim, sum_dim_out, sum_out
 from flag_gems.ops.sum_to_size import sum_to_size
@@ -2529,6 +2531,8 @@ __all__ = [
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
+    "addmm_out_vector_bias",
+    "addmm_vector_bias",
     "addmv",
     "addmv_",
     "addmv_backward",
@@ -2999,6 +3003,7 @@ __all__ = [
     "fused_adamw__tensor_lr",
     "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
+    "fused_moving_avg_obs_fq_helper_backward",
     "fused_sgd_",
     "FusedDropoutFunction",
     "gather",
@@ -3430,6 +3435,7 @@ __all__ = [
     "mv_backward",
     "mvlgamma",
     "mvlgamma_",
+    "mvlgamma_backward",
     "nan_to_num",
     "nan_to_num_",
     "nanmean",
@@ -3523,6 +3529,7 @@ __all__ = [
     "poisson",
     "poisson_nll_loss",
     "polar",
+    "polar_backward",
     "polygamma",
     "polygamma_",
     "polygamma_out",
@@ -3648,6 +3655,7 @@ __all__ = [
     "rsub_backward",
     "rsub_scalar",
     "rsub_tensor",
+    "safe_softmax",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
@@ -3900,6 +3908,7 @@ __all__ = [
     "stft_center",
     "sub",
     "sub_",
+    "sub_backward",
     "subtract",
     "subtract_",
     "sum",

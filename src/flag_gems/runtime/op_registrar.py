@@ -315,8 +315,8 @@ class GeneralOpRegistrar:
                 # while the context is active.  Other registrations keep the
                 # normal duplicate-kernel error.
                 if (
-                    self.device.vendor == common.vendors.KUNLUNXIN
-                    and key == "cudnn_batch_norm"
+                    key == "cudnn_batch_norm"
+                    and self.device.vendor == common.vendors.KUNLUNXIN
                     and "already a kernel registered from python" in str(err)
                 ):
                     self.lib.impl(key, device_fn, device_key, allow_override=True)
@@ -335,13 +335,17 @@ class GeneralOpRegistrar:
 
             register_new_zeros_out_fake(self.lib)
 
-        if self.device.vendor == common.vendors.KUNLUNXIN and key in (
-            "scatter.src",
-            "scatter.reduce",
-            "scatter_.src",
-            "scatter_.reduce",
-            "scatter_add",
-            "scatter_add_",
+        if (
+            key
+            in (
+                "scatter.src",
+                "scatter.reduce",
+                "scatter_.src",
+                "scatter_.reduce",
+                "scatter_add",
+                "scatter_add_",
+            )
+            and self.device.vendor == common.vendors.KUNLUNXIN
         ):
             self._register_kunlun_scatter_views(key, dispatch_impls)
 

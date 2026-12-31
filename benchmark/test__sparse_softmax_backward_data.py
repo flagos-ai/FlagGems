@@ -136,3 +136,10 @@ def test_sparse_softmax_backward():
         dtypes=_DTYPES,
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
+    test__sparse_softmax_backward_data.pytestmark = list(
+        getattr(test__sparse_softmax_backward_data, "pytestmark", [])
+    ) + [pytest.mark.underscore_sparse_softmax_backward_data]

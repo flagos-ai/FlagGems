@@ -74,7 +74,6 @@ def index_select(inp, dim, index):
     logger.debug("GEMS_METAX INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
-    assert ((i >= 0 and i < inp.size(dim)) for i in index), "Index out of range"
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
@@ -86,12 +85,14 @@ def index_select(inp, dim, index):
     index_len = index.numel()
     inp_shape = list(inp.shape)
     N = inp_shape[dim]
-    M = inp.numel() // N
-    out_shape = list(inp.shape)
+    out_shape = list(inp_shape)
     out_shape[dim] = index_len
     out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+    if out.numel() == 0:
+        return out
 
     if inp.ndim == 2 and dim == 0:
+        M = inp.numel() // N
         BLOCK_SIZE = min(triton.next_power_of_2(M), 4096)
         if dim == 0:
             index_select_2d_opt_kernel[(index_len,)](

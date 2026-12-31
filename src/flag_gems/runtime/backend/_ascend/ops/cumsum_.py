@@ -225,6 +225,8 @@ def cumsum_(inp, dim, *, dtype=None):
 
     nd = inp.ndim
     d = int(dim)
+    if nd == 0 and d in (-1, 0):
+        return inp
     if d < 0:
         d += nd
     if d < 0 or d >= nd:
