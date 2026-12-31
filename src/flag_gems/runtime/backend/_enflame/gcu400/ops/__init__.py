@@ -121,6 +121,7 @@ from .add import add, add_, add_backward
 from .addcmul import addcmul, addcmul_out
 from .addcmul_backward import addcmul_backward
 from .addmm import addmm, addmm_out
+from .addmm import addmm_backward
 from .addmm_dtype import addmm_dtype, addmm_dtype_out
 from .add_rms_norm import add_rms_norm
 from .addmv import addmv, addmv_out
@@ -907,18 +908,34 @@ from ._native_batch_norm_legit import (
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
 from ._native_multi_head_attention import _native_multi_head_attention
 from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
-from ._nested_from_padded import _nested_from_padded, nested_from_padded_backward
-from ._nested_from_padded_tensor import _nested_from_padded_tensor
-from ._nested_view_from_buffer import _nested_view_from_buffer
-from ._nested_select_backward import _nested_select_backward
-from ._nested_sum_backward import _nested_sum_backward
-from ._nested_tensor_from_mask import _nested_tensor_from_mask
-from ._nested_tensor_from_mask import nested_tensor_from_mask_backward
-from ._nested_tensor_from_mask_left_aligned import _nested_tensor_from_mask_left_aligned
-from ._nested_tensor_from_tensor_list import _nested_tensor_from_tensor_list
-from ._nested_tensor_softmax_with_shape import _nested_tensor_softmax_with_shape
+from .nested_from_padded import (
+    _nested_from_padded,
+    nested_from_padded,
+    nested_from_padded_backward,
+)
+from .nested_from_padded_tensor import (
+    _nested_from_padded_tensor,
+    nested_from_padded_tensor,
+)
+from .nested_view_from_buffer import _nested_view_from_buffer, nested_view_from_buffer
+from .nested_select_backward import _nested_select_backward, nested_select_backward
+from .nested_sum_backward import _nested_sum_backward, nested_sum_backward
+from .nested_tensor_from_mask import _nested_tensor_from_mask, nested_tensor_from_mask
+from .nested_tensor_from_mask import nested_tensor_from_mask_backward
+from .nested_tensor_from_mask_left_aligned import (
+    _nested_tensor_from_mask_left_aligned,
+    nested_tensor_from_mask_left_aligned,
+)
+from .nested_tensor_from_tensor_list import (
+    _nested_tensor_from_tensor_list,
+    nested_tensor_from_tensor_list,
+)
+from .nested_tensor_softmax_with_shape import (
+    _nested_tensor_softmax_with_shape,
+    nested_tensor_softmax_with_shape,
+)
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
-from ._nested_view_from_jagged import _nested_view_from_jagged
+from .nested_view_from_jagged import _nested_view_from_jagged, nested_view_from_jagged
 from ._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from ._new_zeros_with_same_feature_meta import _new_zeros_with_same_feature_meta
 from ._nnz import _nnz
@@ -1544,6 +1561,7 @@ from .rand import rand
 from .rand_like import rand_like
 from .randint_like import randint_like
 from .random_ import random_, random_from_, random_to_
+from .random_backward_ import random_backward_
 from .range import range
 from .ravel import ravel
 from .real import real
@@ -1572,6 +1590,7 @@ from .rnn_tanh_cell import rnn_tanh_cell
 from .roll import roll
 from .roll import roll_backward
 from .rot90 import rot90
+from .rot90 import rot90_backward
 from .row_indices_copy import row_indices_copy, row_indices_copy_out
 from .row_stack import row_stack, row_stack_out
 from .rrelu import rrelu, rrelu_
@@ -1597,7 +1616,14 @@ from .shape_as_tensor import shape_as_tensor
 from .sign import sign, sign_, sign_out
 from .sign import sign_backward
 from .signbit import signbit_out
+
 from .sinc import sinc, sinc_
+from .sinc import (  # noqa: F401
+    _sinc_double_backward,
+    _sinc_mixed_backward,
+    sinc_backward,
+)
+
 from .sinh import sinh
 from .slice_copy import slice_copy, slice_copy_out
 from .slow_conv_dilated3d import slow_conv_dilated3d, slow_conv_dilated3d_out
@@ -2279,6 +2305,7 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_backward",
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
@@ -2536,6 +2563,7 @@ __all__ = [
     "cross_out",
     "crow_indices",
     "crow_indices_copy",
+    "cslt_sparse_mm",
     "ctc_loss",
     "cudnn_affine_grid_generator",
     "cudnn_affine_grid_generator_backward",
@@ -3163,10 +3191,20 @@ __all__ = [
     "negative",
     "negative_",
     "nested_compute_contiguous_strides_offsets",
+    "nested_from_padded",
     "nested_from_padded_backward",
+    "nested_from_padded_tensor",
+    "nested_select_backward",
+    "nested_sum_backward",
+    "nested_tensor_from_mask",
     "nested_tensor_from_mask_backward",
+    "nested_tensor_from_mask_left_aligned",
+    "nested_tensor_from_tensor_list",
+    "nested_tensor_softmax_with_shape",
     "nested_tensor_storage_offsets",
     "nested_to_padded_tensor",
+    "nested_view_from_buffer",
+    "nested_view_from_jagged",
     "new_full",
     "new_ones",
     "new_zeros",
@@ -3230,6 +3268,7 @@ __all__ = [
     "pow_tensor_tensor",
     "pow_tensor_tensor_",
     "prelu",
+    "prelu_kernel",
     "prod",
     "prod_dim",
     "put",
@@ -3262,6 +3301,7 @@ __all__ = [
     "randn",
     "randn_like",
     "random_",
+    "random_backward_",
     "random_from_",
     "random_to_",
     "randperm",
@@ -3322,6 +3362,7 @@ __all__ = [
     "roll",
     "roll_backward",
     "rot90",
+    "rot90_backward",
     "round",
     "round_",
     "round_backward",
@@ -3404,6 +3445,7 @@ __all__ = [
     "sin_",
     "sinc",
     "sinc_",
+    "sinc_backward",
     "sinh",
     "sinh_",
     "slice_backward",
@@ -3470,6 +3512,7 @@ __all__ = [
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
+    "sparse_semi_structured_apply",
     "sparse_sparse_matmul_backward",
     "spdiags",
     "special_airy_ai",
@@ -3486,9 +3529,11 @@ __all__ = [
     "special_chebyshev_polynomial_w_out",
     "special_digamma",
     "special_entr",
+    "special_entr_backward",
     "special_erf",
     "special_erfc",
     "special_erfcx",
+    "special_erfcx_backward",
     "special_erfinv",
     "special_erfinv_",
     "special_erfinv_out",
@@ -3504,8 +3549,10 @@ __all__ = [
     "special_i0",
     "special_i0_out",
     "special_i0e",
+    "special_i0e_backward",
     "special_i0e_out",
     "special_i1",
+    "special_i1_backward",
     "special_i1_out",
     "special_i1e",
     "special_i1e_out",
@@ -3515,6 +3562,7 @@ __all__ = [
     "special_log1p",
     "special_log1p_out",
     "special_log_ndtr",
+    "special_log_ndtr_backward",
     "special_log_softmax",
     "special_logit",
     "special_logit_out",
@@ -3530,6 +3578,7 @@ __all__ = [
     "special_multigammaln",
     "special_ndtr",
     "special_ndtri",
+    "special_ndtri_backward",
     "special_psi",
     "special_psi_out",
     "special_round",
@@ -3693,6 +3742,7 @@ __all__ = [
     "upsample_nearest3d_backward_grad_input",
     "upsample_trilinear3d",
     "upsample_trilinear3d_backward",
+    "validate_sparse_csr_tensor_args",
     "value_selecting_reduction_backward",
     "values",
     "values_backward",

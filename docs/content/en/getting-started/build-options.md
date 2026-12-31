@@ -86,6 +86,7 @@ Use the following environment variables to control installation, build options, 
 | :--- | :--- | :--- |
 | `USE_C_EXTENSION` | `1` | Activates C++ accelerated dispatch path. When enabled, `flag_gems.enable()` intercepts ATen calls via the C++ layer, reducing Python dispatch overhead. |
 | | `0` or *(unset)* | **Default**: Uses pure-Python ATen dispatch. |
+| `TRITON_HIP_USE_NEW_STREAM_PIPELINE` | `0` | On Hygon DCUs, run `TRITON_HIP_USE_NEW_STREAM_PIPELINE=0 python app.py` to match the HIP pipeline setting used by the `conv2d` and `scaled_dot_product_attention` tests and benchmarks. FlagGems leaves this setting to the application. |
 
 ### 2.3 Device Visibility and Isolation
 

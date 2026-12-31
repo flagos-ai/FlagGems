@@ -50,7 +50,7 @@ def test_nested_from_padded_tensor_3d(dtype, B, T, D):
         ref_padded, ref_offsets, dummy, 1, None, None, None
     )
 
-    res_out = flag_gems._nested_from_padded_tensor(
+    res_out = flag_gems.nested_from_padded_tensor(
         padded, offsets, dummy, 1, None, None, None
     )
 
@@ -74,7 +74,7 @@ def test_nested_from_padded_tensor_2d(dtype, B, T):
         ref_padded, ref_offsets, dummy, 1, None, None, None
     )
 
-    res_out = flag_gems._nested_from_padded_tensor(
+    res_out = flag_gems.nested_from_padded_tensor(
         padded, offsets, dummy, 1, None, None, None
     )
 
@@ -100,7 +100,7 @@ def test_nested_from_padded_tensor_sum_s(dtype, B, T, D):
         ref_padded, ref_offsets, dummy, 1, None, None, sum_S
     )
 
-    res_out = flag_gems._nested_from_padded_tensor(
+    res_out = flag_gems.nested_from_padded_tensor(
         padded, offsets, dummy, 1, None, None, sum_S
     )
 
@@ -121,7 +121,7 @@ def test_nested_from_padded_tensor_cache_invalidation(dtype):
     discarded and the new output sized against the updated offsets;
     correctness is checked against the ATen reference.
     """
-    from flag_gems.ops._nested_from_padded_tensor import _SUM_S_CACHE
+    from flag_gems.ops.nested_from_padded_tensor import _SUM_S_CACHE
 
     B, T, D = 4, 16, 3
     padded, offsets = _make_inputs(B, T, (D,), 1, dtype, flag_gems.device)
@@ -129,7 +129,7 @@ def test_nested_from_padded_tensor_cache_invalidation(dtype):
 
     # First call: populates the cache for this offsets tensor. The packed
     # values buffer is flat with shape [S, D], so S is its leading dim.
-    res1 = flag_gems._nested_from_padded_tensor(padded, offsets, dummy, 1, None, None)
+    res1 = flag_gems.nested_from_padded_tensor(padded, offsets, dummy, 1, None, None)
     assert offsets in _SUM_S_CACHE
     old_sum_s = res1.values().shape[0]
 
@@ -141,7 +141,7 @@ def test_nested_from_padded_tensor_cache_invalidation(dtype):
     offsets[1:] = new_lengths
     assert offsets._version != _SUM_S_CACHE[offsets][0]
 
-    res2 = flag_gems._nested_from_padded_tensor(padded, offsets, dummy, 1, None, None)
+    res2 = flag_gems.nested_from_padded_tensor(padded, offsets, dummy, 1, None, None)
     new_sum_s = res2.values().shape[0]
     assert (
         new_sum_s == old_sum_s - 4
@@ -177,7 +177,7 @@ def test_nested_from_padded_tensor_ragged_idx(dtype):
         ref_padded, ref_offsets, dummy, 2, None, None, None
     )
 
-    res_out = flag_gems._nested_from_padded_tensor(
+    res_out = flag_gems.nested_from_padded_tensor(
         padded, offsets, dummy, 2, None, None, None
     )
 
@@ -252,7 +252,7 @@ def test_nested_from_padded_tensor_backward_3d(dtype, B, T, D):
     ref_out = torch.ops.aten._nested_from_padded_tensor(
         ref_padded, utils.to_reference(offsets), dummy, 1, None, None, None
     )
-    res_out = flag_gems._nested_from_padded_tensor(
+    res_out = flag_gems.nested_from_padded_tensor(
         gems_padded, offsets, dummy, 1, None, None, None
     )
 
@@ -290,7 +290,7 @@ def test_nested_from_padded_tensor_backward_zero_length(dtype):
     ref_out = torch.ops.aten._nested_from_padded_tensor(
         ref_padded, utils.to_reference(offsets), dummy, 1, None, None, None
     )
-    res_out = flag_gems._nested_from_padded_tensor(
+    res_out = flag_gems.nested_from_padded_tensor(
         gems_padded, offsets, dummy, 1, None, None, None
     )
 
@@ -318,7 +318,7 @@ def test_nested_from_padded_tensor_backward_ragged_idx(dtype):
     ref_out = torch.ops.aten._nested_from_padded_tensor(
         ref_padded, utils.to_reference(offsets), dummy, 2, None, None, None
     )
-    res_out = flag_gems._nested_from_padded_tensor(
+    res_out = flag_gems.nested_from_padded_tensor(
         gems_padded, offsets, dummy, 2, None, None, None
     )
 
@@ -344,7 +344,7 @@ def test_nested_from_padded_tensor_backward_needs_input_grad(dtype):
     )
     dummy = _nt_view_dummy()
 
-    res_out = flag_gems._nested_from_padded_tensor(
+    res_out = flag_gems.nested_from_padded_tensor(
         padded, offsets, dummy, 1, None, None, None
     )
     assert not res_out.requires_grad
