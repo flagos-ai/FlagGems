@@ -17,7 +17,6 @@ import importlib
 from ..utils.pointwise_dynamic import ModuleGenerator
 from ._conj import _conj
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
-from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from ._flash_attention_forward import _flash_attention_forward
 from ._fused_adamw_ import _fused_adamw_, _fused_adamw__tensor_lr
 from ._native_batch_norm_legit_functional import _native_batch_norm_legit_functional
@@ -34,13 +33,19 @@ from .attention import scaled_dot_product_attention
 from .avg_pool1d import avg_pool1d
 from .avg_pool3d_backward import avg_pool3d_backward
 from .batch_norm_no_update import run as _batch_norm_no_update
-from .batch_norm_with_update_functional import _batch_norm_with_update_functional
+from .batch_norm_with_update_functional import (
+    _batch_norm_with_update_functional,
+    batch_norm_with_update_functional,
+)
 from .cholesky_inverse import cholesky_inverse
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
-from .cholesky_solve_helper import run as _cholesky_solve_helper
+from .cholesky_solve_helper import _cholesky_solve_helper, cholesky_solve_helper
 from .column_stack import column_stack
 from .column_stack_out import column_stack_out
-from .compute_linear_combination import _compute_linear_combination
+from .compute_linear_combination import (
+    _compute_linear_combination,
+    compute_linear_combination,
+)
 from .concatenate import run as concatenate
 from .constant_pad_nd import constant_pad_nd
 from .conv1d import conv1d
@@ -54,6 +59,7 @@ from .cudnn_convolution import cudnn_convolution
 from .det import det
 from .diagonal_scatter import diagonal_scatter
 from .div import div_mode, div_mode_
+from .dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit, dyn_quant_matmul_4bit
 from .einsum import einsum
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
@@ -221,11 +227,14 @@ __all__ = [
     "as_strided_scatter",
     "avg_pool1d",
     "avg_pool3d_backward",
+    "batch_norm_with_update_functional",
     "cholesky_inverse",
     "cholesky_solve",
+    "cholesky_solve_helper",
     "cholesky_solve_out",
     "column_stack",
     "column_stack_out",
+    "compute_linear_combination",
     "concatenate",
     "constant_pad_nd",
     "conv1d",
@@ -239,6 +248,7 @@ __all__ = [
     "diagonal_scatter",
     "div_mode",
     "div_mode_",
+    "dyn_quant_matmul_4bit",
     "einsum",
     "expand_copy",
     "fake_quantize_per_tensor_affine",

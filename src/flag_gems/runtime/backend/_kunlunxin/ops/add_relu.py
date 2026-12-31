@@ -11,7 +11,7 @@
 # are memory-bound (10-12 us small, ~2 TB/s large), so this override restores
 # the fast path for the op.
 #
-# Semantics: `_add_relu(a, b) == max(0, a + b)` elementwise. `tl.maximum`
+# Semantics: `add_relu(a, b) == max(0, a + b)` elementwise. `tl.maximum`
 # lowers to `maxnum` (NaN -> the other operand), which matches the native ATen
 # |add_relu| kernel exactly (CPU ref: `torch._add_relu([nan, ...], [0, ...])`
 # -> 0.0, i.e. max(0, NaN) == 0 -- NOTE: this differs from
@@ -19,6 +19,7 @@
 # `alpha` is honored (`relu(a + alpha*b)`), unlike the previous generic impl
 # which silently ignored it.
 import logging
+import warnings
 
 import torch
 import triton
@@ -39,7 +40,7 @@ def add_relu_func(x, y, alpha):
     return tl.maximum(x + y * alpha, 0)
 
 
-def _add_relu(A, B, *, alpha=1):
+def add_relu(A, B, *, alpha=1):
     logger.debug("GEMS_KUNLUNXIN ADD_RELU")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if B.device != A.device:
@@ -62,3 +63,13 @@ def _add_relu_(A, B, *, alpha=1):
         return A
     else:
         raise ValueError("Unreachable.")
+
+
+def _add_relu(A, B, *, alpha=1):
+    warnings.warn(
+        "_add_relu is deprecated and will be removed in a future release; "
+        "use add_relu instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return add_relu(A, B, alpha=alpha)

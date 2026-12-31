@@ -62,7 +62,7 @@ def test_conj_copy(shape, dtype):
     expected_stride, expected_conj = inp.stride(), inp.is_conj()
     physical = inp.conj() if expected_conj else inp
     input_bytes = physical.cpu().contiguous().reshape(-1).view(torch.uint8).clone()
-    res_out = flag_gems._conj_copy(inp)
+    res_out = flag_gems.conj_copy(inp)
     assert isinstance(res_out, torch.Tensor)
     assert res_out.device == expected_device and res_out.dtype == expected_dtype
     assert tuple(res_out.shape) == expected_shape
@@ -111,7 +111,7 @@ def test_conj_copy_out(shape, dtype):
     ref_out = torch.empty_like(ref_inp)
 
     torch.ops.aten._conj_copy.out(ref_inp, out=ref_out)
-    flag_gems._conj_copy_out(inp, out=out)
+    flag_gems.conj_copy_out(inp, out=out)
 
     utils.gems_assert_close(out, ref_out, dtype)
 
@@ -140,7 +140,7 @@ def test_conj_copy_with_conj_bit(shape, dtype):
     expected_stride, expected_conj = inp.stride(), inp.is_conj()
     physical = inp.conj() if expected_conj else inp
     input_bytes = physical.cpu().contiguous().reshape(-1).view(torch.uint8).clone()
-    res_out = flag_gems._conj_copy(inp)
+    res_out = flag_gems.conj_copy(inp)
     assert isinstance(res_out, torch.Tensor)
     assert res_out.device == expected_device and res_out.dtype == expected_dtype
     assert tuple(res_out.shape) == expected_shape

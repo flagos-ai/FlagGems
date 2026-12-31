@@ -125,7 +125,7 @@ def test_fake_quantize_learnable_per_channel_affine_backward(
         quant_max,
         grad_factor,
     )
-    res_out = flag_gems._fake_quantize_learnable_per_channel_affine_backward(
+    res_out = flag_gems.fake_quantize_learnable_per_channel_affine_backward(
         grad,
         self_t,
         scale,
@@ -180,7 +180,7 @@ def test_fake_quantize_learnable_per_channel_affine_backward_extreme():
     ref_out = _ATEN_OP(
         ref_grad, ref_self, ref_scale, ref_zp, axis, quant_min, quant_max, grad_factor
     )
-    res_out = flag_gems._fake_quantize_learnable_per_channel_affine_backward(
+    res_out = flag_gems.fake_quantize_learnable_per_channel_affine_backward(
         grad, self_t, scale, zero_point, axis, quant_min, quant_max, grad_factor
     )
     reduce_size = 1

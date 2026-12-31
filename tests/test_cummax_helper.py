@@ -66,7 +66,7 @@ def _neg_dim(shape):
 
 
 def _run_gems(inp, values, indices, dim):
-    flag_gems._cummax_helper(inp, values, indices, dim)
+    flag_gems.cummax_helper(inp, values, indices, dim)
 
 
 def _ref_with_helper(ref_inp, dim):

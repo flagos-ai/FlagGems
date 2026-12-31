@@ -81,7 +81,7 @@ def test_fake_quantize_learnable_per_channel_affine(shape, axis, quant_min, quan
     bench = FakeQuantizeLearnablePerChannelAffineBenchmark(
         op_name="fake_quantize_learnable_per_channel_affine",
         torch_op=torch.ops.aten._fake_quantize_learnable_per_channel_affine,
-        gems_op=flag_gems._fake_quantize_learnable_per_channel_affine,
+        gems_op=flag_gems.fake_quantize_learnable_per_channel_affine,
         case_fn=_case_fn,
         build_inputs_fn=build_inputs_fn,
         dtypes=(

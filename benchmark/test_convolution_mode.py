@@ -93,6 +93,6 @@ def test_convolution_mode(monkeypatch):
         torch_op=torch.ops.aten._convolution_mode,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems._convolution_mode)
+    bench.set_gems(flag_gems.convolution_mode)
 
     bench.run()

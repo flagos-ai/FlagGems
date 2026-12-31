@@ -50,7 +50,7 @@ def test_fake_quantize_tensor_qparams_rounding(dtype, zero_point, scale, enabled
     ref = torch.ops.aten._fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
         inp_cpu, scale_cpu, zero_cpu, enabled_cpu, QUANT_MIN, QUANT_MAX
     )
-    actual = flag_gems._fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
+    actual = flag_gems.fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
         inp_cpu.to(flag_gems.device),
         scale_cpu.to(flag_gems.device),
         zero_cpu.to(flag_gems.device),
@@ -86,7 +86,7 @@ def test_fake_quantize_tensor_qparams_extreme_values(dtype, enabled):
     expected = torch.ops.aten._fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
         inp, scale, zero, flag, QUANT_MIN, QUANT_MAX
     )
-    actual = flag_gems._fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
+    actual = flag_gems.fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
         inp.to(flag_gems.device),
         scale.to(flag_gems.device),
         zero.to(flag_gems.device),
@@ -131,7 +131,7 @@ def test_fake_quantize_per_tensor_affine_cachemask_tensor_qparams(shape, dtype):
         QUANT_MIN,
         QUANT_MAX,
     )
-    res_out = flag_gems._fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
+    res_out = flag_gems.fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
         inp, scale, zero_point, fake_quant_enabled, QUANT_MIN, QUANT_MAX
     )
 
@@ -167,7 +167,7 @@ def test_fake_quantize_per_tensor_affine_cachemask_tensor_qparams_disabled(
         QUANT_MIN,
         QUANT_MAX,
     )
-    res_out = flag_gems._fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
+    res_out = flag_gems.fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
         inp, scale, zero_point, fake_quant_enabled, QUANT_MIN, QUANT_MAX
     )
 

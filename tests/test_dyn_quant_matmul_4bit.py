@@ -53,7 +53,7 @@ def _case(m, n, k, group, dtype, bias, noncontiguous=False):
         storage = torch.empty((k, m * 2), dtype=dtype, device=flag_gems.device)
         xd = storage[:, ::2].T
         xd.copy_(x)
-    packed = flag_gems._dyn_quant_pack_4bit_weight(
+    packed = flag_gems.dyn_quant_pack_4bit_weight(
         w.to(flag_gems.device),
         scales.to(flag_gems.device),
         None if b is None else b.to(flag_gems.device),
@@ -61,7 +61,7 @@ def _case(m, n, k, group, dtype, bias, noncontiguous=False):
         k,
         n,
     )
-    actual = flag_gems._dyn_quant_matmul_4bit(xd, packed, group, k, n)
+    actual = flag_gems.dyn_quant_matmul_4bit(xd, packed, group, k, n)
     assert actual.dtype == dtype and actual.device == xd.device
     torch.testing.assert_close(
         actual.cpu(),
@@ -134,10 +134,10 @@ def test_dyn_quant_matmul_4bit_rounding_and_nibbles(dtype):
     w = torch.tensor([[0xF0, 0x0F, 0x81, 0x18], [0xFF] * 4, [0] * 4], dtype=torch.uint8)
     s = torch.tensor([[1.0], [0.5], [2.0]])
     ref = _reference(x, w, s, None, 8).to(dtype)
-    packed = flag_gems._dyn_quant_pack_4bit_weight(
+    packed = flag_gems.dyn_quant_pack_4bit_weight(
         w.to(flag_gems.device), s.to(flag_gems.device), None, 8, 8, 3
     )
-    actual = flag_gems._dyn_quant_matmul_4bit(x.to(flag_gems.device), packed, 8, 8, 3)
+    actual = flag_gems.dyn_quant_matmul_4bit(x.to(flag_gems.device), packed, 8, 8, 3)
     torch.testing.assert_close(actual.cpu(), ref, rtol=0, atol=0)
 
 
@@ -207,7 +207,7 @@ def test_dyn_quant_matmul_4bit_invalid(fault, match):
     elif fault == "device":
         p = p.cpu()
     with pytest.raises(RuntimeError, match=match):
-        flag_gems._dyn_quant_matmul_4bit(x, p, block, k, n)
+        flag_gems.dyn_quant_matmul_4bit(x, p, block, k, n)
 
 
 @pytest.mark.skipif(
@@ -219,10 +219,10 @@ def test_dyn_quant_matmul_4bit_compile():
     x = torch.randn((7, 64), device=flag_gems.device)
     w = torch.randint(0, 256, (31, 32), dtype=torch.uint8, device=flag_gems.device)
     s = torch.ones((31, 1), device=flag_gems.device)
-    packed = flag_gems._dyn_quant_pack_4bit_weight(w, s, None, 64, 64, 31)
+    packed = flag_gems.dyn_quant_pack_4bit_weight(w, s, None, 64, 64, 31)
     compiled = torch.compile(
-        flag_gems._dyn_quant_matmul_4bit, backend="eager", fullgraph=True
+        flag_gems.dyn_quant_matmul_4bit, backend="eager", fullgraph=True
     )
-    expected = flag_gems._dyn_quant_matmul_4bit(x, packed, 64, 64, 31)
+    expected = flag_gems.dyn_quant_matmul_4bit(x, packed, 64, 64, 31)
     actual = compiled(x, packed, 64, 64, 31)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

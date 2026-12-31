@@ -1,6 +1,11 @@
+import logging
+import warnings
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Two-sided Cholesky solve. Semantics match torch.ops.aten._cholesky_solve_helper
@@ -450,7 +455,8 @@ def _mm_solve_kernel(
     )
 
 
-def run(self, A, upper):
+def cholesky_solve_helper(self, A, upper):
+    logger.debug("GEMS_ILUVATAR CHOLESKY_SOLVE_HELPER")
     N = A.size(-1)
     assert A.size(-2) == N, "A must be square"
 
@@ -1023,3 +1029,16 @@ def _install_fp64_mm_compat():
     torch.linalg.cholesky = _wrap_linalg_cholesky
     torch.cholesky = _wrap_cholesky
     torch._kg_fp64_mm_installed = True
+
+
+run = cholesky_solve_helper
+
+
+def _cholesky_solve_helper(self, A, upper):
+    warnings.warn(
+        "_cholesky_solve_helper is deprecated and will be removed in a future release; "
+        "use cholesky_solve_helper instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return cholesky_solve_helper(self, A, upper)

@@ -33,6 +33,7 @@ the points then dominates the actual histogramming work.
 
 import logging
 import math
+import warnings
 
 import torch
 import triton
@@ -707,21 +708,49 @@ def _histogramdd_from_bin_cts_impl(
     return out
 
 
-def _histogramdd_from_bin_cts(self, bins, *, range=None, weight=None, density=False):
-    """aten::_histogramdd_from_bin_cts(Tensor self, int[] bins, *, float[]? range=None,
+def histogramdd_from_bin_cts(self, bins, *, range=None, weight=None, density=False):
+    """aten::histogramdd_from_bin_cts(Tensor self, int[] bins, *, float[]? range=None,
     Tensor? weight=None, bool density=False) -> Tensor
     """
+    logger.debug("GEMS_KUNLUNXIN HISTOGRAMDD_FROM_BIN_CTS")
     return _histogramdd_from_bin_cts_impl(
         self, bins, range=range, weight=weight, density=density, out=None
+    )
+
+
+def histogramdd_from_bin_cts_out(
+    self, bins, *, range=None, weight=None, density=False, out
+):
+    """aten::_histogramdd_from_bin_cts.out(Tensor self, int[] bins, *, float[]? range=None,
+    Tensor? weight=None, bool density=False, Tensor(a!) out) -> Tensor(a!)
+    """
+    logger.debug("GEMS_KUNLUNXIN HISTOGRAMDD_FROM_BIN_CTS_OUT")
+    return _histogramdd_from_bin_cts_impl(
+        self, bins, range=range, weight=weight, density=density, out=out
+    )
+
+
+def _histogramdd_from_bin_cts(self, bins, *, range=None, weight=None, density=False):
+    warnings.warn(
+        "_histogramdd_from_bin_cts is deprecated and will be removed in a future release; "
+        "use histogramdd_from_bin_cts instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return histogramdd_from_bin_cts(
+        self, bins, range=range, weight=weight, density=density
     )
 
 
 def _histogramdd_from_bin_cts_out(
     self, bins, *, range=None, weight=None, density=False, out
 ):
-    """aten::_histogramdd_from_bin_cts.out(Tensor self, int[] bins, *, float[]? range=None,
-    Tensor? weight=None, bool density=False, Tensor(a!) out) -> Tensor(a!)
-    """
-    return _histogramdd_from_bin_cts_impl(
+    warnings.warn(
+        "_histogramdd_from_bin_cts_out is deprecated and will be removed in a future release; "
+        "use histogramdd_from_bin_cts_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return histogramdd_from_bin_cts_out(
         self, bins, range=range, weight=weight, density=density, out=out
     )

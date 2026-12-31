@@ -116,7 +116,7 @@ def _run_sparse_backward(
                 padding_idx,
             )
         )
-    res_out = flag_gems._embedding_bag_sparse_backward(
+    res_out = flag_gems.embedding_bag_sparse_backward(
         grad,
         indices,
         offsets,

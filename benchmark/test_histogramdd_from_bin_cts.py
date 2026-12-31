@@ -109,7 +109,7 @@ def test_histogramdd_from_bin_cts():
         torch_op=_BASELINE,
         dtypes=BENCH_DTYPES,
     )
-    bench.set_gems(flag_gems._histogramdd_from_bin_cts)
+    bench.set_gems(flag_gems.histogramdd_from_bin_cts)
     bench.run()
 
 
@@ -121,7 +121,7 @@ def test_histogramdd_from_bin_cts_weighted():
         torch_op=_BASELINE,
         dtypes=BENCH_DTYPES,
     )
-    bench.set_gems(flag_gems._histogramdd_from_bin_cts)
+    bench.set_gems(flag_gems.histogramdd_from_bin_cts)
     bench.run()
 
 
@@ -133,7 +133,7 @@ def test_histogramdd_from_bin_cts_density():
         torch_op=_BASELINE,
         dtypes=BENCH_DTYPES,
     )
-    bench.set_gems(flag_gems._histogramdd_from_bin_cts)
+    bench.set_gems(flag_gems.histogramdd_from_bin_cts)
     bench.run()
 
 
@@ -158,7 +158,7 @@ def test_histogramdd_from_bin_cts_out():
     def gems(inp, *, bins, range=None, weight=None, density=False, **kw):
         out_shape = tuple(bins)
         out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
-        return flag_gems._histogramdd_from_bin_cts_out(
+        return flag_gems.histogramdd_from_bin_cts_out(
             inp, bins, range=range, weight=weight, density=density, out=out
         )
 

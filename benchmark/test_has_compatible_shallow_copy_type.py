@@ -36,5 +36,5 @@ def test_has_compatible_shallow_copy_type():
         torch_op=torch._has_compatible_shallow_copy_type,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems._has_compatible_shallow_copy_type)
+    bench.set_gems(flag_gems.has_compatible_shallow_copy_type)
     bench.run()

@@ -111,7 +111,7 @@ def test_histogramdd_from_bin_cts_basic(shape, dtype):
     ref_inp = _to_cpu_ref(inp)
 
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_cts(inp, bins)
+    res_out = flag_gems.histogramdd_from_bin_cts(inp, bins)
     _assert_close(res_out, ref_out, dtype)
 
 
@@ -125,7 +125,7 @@ def test_histogramdd_from_bin_cts_with_range(shape, dtype):
     ref_inp = _to_cpu_ref(inp)
 
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, bins, range=_range_for(ndim))
-    res_out = flag_gems._histogramdd_from_bin_cts(inp, bins, range=_range_for(ndim))
+    res_out = flag_gems.histogramdd_from_bin_cts(inp, bins, range=_range_for(ndim))
     _assert_close(res_out, ref_out, dtype)
 
 
@@ -145,7 +145,7 @@ def test_histogramdd_from_bin_cts_with_weight(shape, dtype):
     ref_out = torch._histogramdd_from_bin_cts(
         ref_inp, bins, range=_range_for(ndim), weight=ref_weight
     )
-    res_out = flag_gems._histogramdd_from_bin_cts(
+    res_out = flag_gems.histogramdd_from_bin_cts(
         inp, bins, range=_range_for(ndim), weight=weight
     )
     _assert_close(res_out, ref_out, dtype)
@@ -163,7 +163,7 @@ def test_histogramdd_from_bin_cts_density(shape, dtype):
     ref_out = torch._histogramdd_from_bin_cts(
         ref_inp, bins, range=_range_for(ndim), density=True
     )
-    res_out = flag_gems._histogramdd_from_bin_cts(
+    res_out = flag_gems.histogramdd_from_bin_cts(
         inp, bins, range=_range_for(ndim), density=True
     )
     _assert_close(res_out, ref_out, dtype)
@@ -194,7 +194,7 @@ def test_histogramdd_from_bin_cts_boundary_and_outliers():
     # NaN/inf inputs are excluded from every bin, so the counts are finite;
     # equal_nan=True is harmless here (no NaN lands in the count tensor).
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, [4], range=[0.0, 2.0])
-    res_out = flag_gems._histogramdd_from_bin_cts(inp, [4], range=[0.0, 2.0])
+    res_out = flag_gems.histogramdd_from_bin_cts(inp, [4], range=[0.0, 2.0])
     _assert_close(res_out, ref_out, torch.float32, equal_nan=True)
 
 
@@ -209,7 +209,7 @@ def test_histogramdd_from_bin_cts_auto_range_constant_dim():
     ref_inp = _to_cpu_ref(inp)
 
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, [3, 3])
-    res_out = flag_gems._histogramdd_from_bin_cts(inp, [3, 3])
+    res_out = flag_gems.histogramdd_from_bin_cts(inp, [3, 3])
     _assert_close(res_out, ref_out, torch.float32)
 
 
@@ -221,7 +221,7 @@ def test_histogramdd_from_bin_cts_empty_input():
     ref_out = torch._histogramdd_from_bin_cts(
         ref_inp, [3, 3], range=[0.0, 2.0, 0.0, 2.0]
     )
-    res_out = flag_gems._histogramdd_from_bin_cts(
+    res_out = flag_gems.histogramdd_from_bin_cts(
         inp, [3, 3], range=[0.0, 2.0, 0.0, 2.0]
     )
     _assert_close(res_out, ref_out, torch.float32)
@@ -250,7 +250,7 @@ def test_histogramdd_from_bin_cts_rejects_inverted_range(range_):
         torch._histogramdd_from_bin_cts(ref_inp, [3] * ndim, range=range_)
 
     with pytest.raises(RuntimeError) as res_err:
-        flag_gems._histogramdd_from_bin_cts(inp, [3] * ndim, range=range_)
+        flag_gems.histogramdd_from_bin_cts(inp, [3] * ndim, range=range_)
 
     assert str(res_err.value) == str(ref_err.value)
     assert "min should not exceed max" in str(res_err.value)
@@ -266,7 +266,7 @@ def test_histogramdd_from_bin_cts_range_bound_formatting():
     with pytest.raises(RuntimeError) as ref_err:
         torch._histogramdd_from_bin_cts(ref_inp, [3, 3], range=range_)
     with pytest.raises(RuntimeError) as res_err:
-        flag_gems._histogramdd_from_bin_cts(inp, [3, 3], range=range_)
+        flag_gems.histogramdd_from_bin_cts(inp, [3, 3], range=range_)
 
     assert "min 0.123457 max -0.5" in str(res_err.value)
     assert str(res_err.value) == str(ref_err.value)
@@ -292,7 +292,7 @@ def test_histogramdd_from_bin_cts_auto_range_must_be_finite(bad, row):
         torch._histogramdd_from_bin_cts(ref_inp, [3, 3, 3])
 
     with pytest.raises(RuntimeError) as res_err:
-        flag_gems._histogramdd_from_bin_cts(inp, [3, 3, 3])
+        flag_gems.histogramdd_from_bin_cts(inp, [3, 3, 3])
 
     assert str(res_err.value) == str(ref_err.value)
     assert "is not finite" in str(res_err.value)
@@ -305,7 +305,7 @@ def test_histogramdd_from_bin_cts_finite_auto_range_unchanged():
     ref_inp = _to_cpu_ref(inp)
 
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, [3, 3, 3])
-    res_out = flag_gems._histogramdd_from_bin_cts(inp, [3, 3, 3])
+    res_out = flag_gems.histogramdd_from_bin_cts(inp, [3, 3, 3])
     _assert_close(res_out, ref_out, torch.float32)
 
 
@@ -328,7 +328,7 @@ def test_histogramdd_from_bin_cts_auto_range_reports_lowest_dimension(bad, col):
     with pytest.raises(RuntimeError) as ref_err:
         torch._histogramdd_from_bin_cts(ref_inp, [3, 3, 3])
     with pytest.raises(RuntimeError) as res_err:
-        flag_gems._histogramdd_from_bin_cts(inp, [3, 3, 3])
+        flag_gems.histogramdd_from_bin_cts(inp, [3, 3, 3])
 
     assert f"dimension {col}'s range" in str(res_err.value)
     assert str(res_err.value) == str(ref_err.value)
@@ -352,7 +352,7 @@ def test_histogramdd_from_bin_cts_zero_width_explicit_range(nbins):
     ref_inp = _to_cpu_ref(pts)
 
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, [nbins], range=[1.0, 1.0])
-    res_out = flag_gems._histogramdd_from_bin_cts(pts, [nbins], range=[1.0, 1.0])
+    res_out = flag_gems.histogramdd_from_bin_cts(pts, [nbins], range=[1.0, 1.0])
 
     # Counts are integers, so this must agree exactly, not approximately.
     utils.gems_assert_equal(res_out.to(ref_out.device), ref_out)
@@ -385,7 +385,7 @@ def test_histogramdd_from_bin_cts_rejects_non_finite_explicit_range(range_, dim)
     with pytest.raises(RuntimeError) as ref_err:
         torch._histogramdd_from_bin_cts(ref_inp, [3] * ndim, range=range_)
     with pytest.raises(RuntimeError) as res_err:
-        flag_gems._histogramdd_from_bin_cts(inp, [3] * ndim, range=range_)
+        flag_gems.histogramdd_from_bin_cts(inp, [3] * ndim, range=range_)
 
     assert str(res_err.value) == str(ref_err.value)
     assert f"dimension {dim}'s range" in str(res_err.value)
@@ -402,7 +402,7 @@ def test_histogramdd_from_bin_cts_finite_check_precedes_min_max():
     with pytest.raises(RuntimeError) as ref_err:
         torch._histogramdd_from_bin_cts(ref_inp, [3], range=range_)
     with pytest.raises(RuntimeError) as res_err:
-        flag_gems._histogramdd_from_bin_cts(inp, [3], range=range_)
+        flag_gems.histogramdd_from_bin_cts(inp, [3], range=range_)
 
     assert "is not finite" in str(res_err.value)
     assert "min should not exceed max" not in str(res_err.value)
@@ -422,7 +422,7 @@ def test_histogramdd_from_bin_cts_zero_width_explicit_range_2d(nbins):
     range_ = [1.0, 1.0, 0.0, 1.0]
 
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, [nbins, 4], range=range_)
-    res_out = flag_gems._histogramdd_from_bin_cts(pts, [nbins, 4], range=range_)
+    res_out = flag_gems.histogramdd_from_bin_cts(pts, [nbins, 4], range=range_)
     utils.gems_assert_equal(res_out.to(ref_out.device), ref_out)
 
 
@@ -443,7 +443,7 @@ def test_histogramdd_from_bin_cts_zero_width_edges_match_linspace():
     ref_inp = _to_cpu_ref(pts)
 
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, [nbins], range=[1.0, 1.0])
-    res_out = flag_gems._histogramdd_from_bin_cts(pts, [nbins], range=[1.0, 1.0])
+    res_out = flag_gems.histogramdd_from_bin_cts(pts, [nbins], range=[1.0, 1.0])
     utils.gems_assert_equal(res_out.to(ref_out.device), ref_out)
 
 
@@ -468,7 +468,7 @@ def test_histogramdd_from_bin_cts_out(shape, dtype):
 
     out_shape = tuple(bins)
     out = torch.empty(out_shape, dtype=dtype, device=flag_gems.device)
-    res_out = flag_gems._histogramdd_from_bin_cts_out(inp, bins, range=rng, out=out)
+    res_out = flag_gems.histogramdd_from_bin_cts_out(inp, bins, range=rng, out=out)
 
     # The .out variant returns the out tensor and writes into it in-place.
     _assert_close(res_out, ref_out, dtype)
@@ -493,7 +493,7 @@ def test_histogramdd_from_bin_cts_out_weighted_density(dtype):
     )
 
     out = torch.empty((10, 10), dtype=dtype, device=flag_gems.device)
-    res_out = flag_gems._histogramdd_from_bin_cts_out(
+    res_out = flag_gems.histogramdd_from_bin_cts_out(
         inp, [10, 10], range=rng, weight=weight, density=True, out=out
     )
     _assert_close(res_out, ref_out, dtype)
@@ -536,7 +536,7 @@ def test_histogramdd_from_bin_cts_bin_boundary_precision(dtype):
     ref_inp = _to_cpu_ref(inp)
 
     ref_out = torch._histogramdd_from_bin_cts(ref_inp, [nbins], range=rng)
-    res_out = flag_gems._histogramdd_from_bin_cts(inp, [nbins], range=rng)
+    res_out = flag_gems.histogramdd_from_bin_cts(inp, [nbins], range=rng)
     # Counts are integers, so this must agree exactly, not approximately.
     utils.gems_assert_equal(res_out.to(ref_out.device), ref_out)
 
@@ -556,7 +556,7 @@ def test_histogramdd_from_bin_cts_density_zero_total(dtype):
     ref_out = torch._histogramdd_from_bin_cts(
         _to_cpu_ref(inp), [2, 2], range=rng, density=True
     )
-    res_out = flag_gems._histogramdd_from_bin_cts(inp, [2, 2], range=rng, density=True)
+    res_out = flag_gems.histogramdd_from_bin_cts(inp, [2, 2], range=rng, density=True)
     assert torch.isnan(ref_out).all(), "reference should produce NaN here"
     _assert_close(res_out, ref_out, dtype, equal_nan=True)
 
@@ -565,7 +565,7 @@ def test_histogramdd_from_bin_cts_density_zero_total(dtype):
     ref_empty = torch._histogramdd_from_bin_cts(
         _to_cpu_ref(empty), [2, 2], range=rng, density=True
     )
-    res_empty = flag_gems._histogramdd_from_bin_cts(
+    res_empty = flag_gems.histogramdd_from_bin_cts(
         empty, [2, 2], range=rng, density=True
     )
     _assert_close(res_empty, ref_empty, dtype, equal_nan=True)
@@ -588,7 +588,7 @@ def test_histogramdd_from_bin_cts_density_cancelling_weights(dtype):
         weight=_to_cpu_ref(weight),
         density=True,
     )
-    res_out = flag_gems._histogramdd_from_bin_cts(
+    res_out = flag_gems.histogramdd_from_bin_cts(
         inp, [2, 2], range=rng, weight=weight, density=True
     )
     assert torch.isinf(ref_out).any(), "reference should produce infinities here"
@@ -606,7 +606,7 @@ def test_histogramdd_from_bin_cts_out_resize(dtype):
 
     for start_shape in [(0,), (5, 7)]:
         out = torch.empty(start_shape, dtype=dtype, device=flag_gems.device)
-        res = flag_gems._histogramdd_from_bin_cts_out(inp, bins, range=rng, out=out)
+        res = flag_gems.histogramdd_from_bin_cts_out(inp, bins, range=rng, out=out)
         assert res is out, "the out tensor itself must be returned"
         assert tuple(out.shape) == tuple(bins)
         _assert_close(out, ref_out, dtype)
@@ -618,7 +618,7 @@ def test_histogramdd_from_bin_cts_out_dtype_mismatch():
     inp = _make_input((64, 2), torch.float32, flag_gems.device)
     out = torch.empty((3, 3), dtype=torch.float64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="dtype"):
-        flag_gems._histogramdd_from_bin_cts_out(
+        flag_gems.histogramdd_from_bin_cts_out(
             inp, [3, 3], range=_range_for(2), out=out
         )
 
@@ -635,6 +635,6 @@ def test_histogramdd_from_bin_cts_out_non_contiguous(dtype):
     base = torch.empty((3, 6), dtype=dtype, device=flag_gems.device)
     out = base[:, ::2]
     assert not out.is_contiguous()
-    res = flag_gems._histogramdd_from_bin_cts_out(inp, bins, range=rng, out=out)
+    res = flag_gems.histogramdd_from_bin_cts_out(inp, bins, range=rng, out=out)
     assert res is out
     _assert_close(out, ref_out, dtype)

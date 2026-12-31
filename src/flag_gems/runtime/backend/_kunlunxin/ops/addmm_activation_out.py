@@ -20,9 +20,14 @@ literals makes the backend's constant folding blow up at compile time; the ReLU
 path (the only one used by the benchmark) lives in its own kernel without them.
 """
 
+import logging
+import warnings
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -266,9 +271,10 @@ def _launch_config(M, N, K, is_16bit):
     return cfg
 
 
-def _addmm_activation_out(
+def addmm_activation_out(
     self, mat1, mat2, *, beta=1, alpha=1, use_gelu=False, out=None
 ):
+    logger.debug("GEMS_KUNLUNXIN ADDMM_ACTIVATION_OUT")
     M, K = mat1.shape
     N = mat2.shape[1]
 
@@ -346,3 +352,17 @@ def _addmm_activation_out(
             num_stages=stages,
         )
     return out
+
+
+def _addmm_activation_out(
+    self, mat1, mat2, *, beta=1, alpha=1, use_gelu=False, out=None
+):
+    warnings.warn(
+        "_addmm_activation_out is deprecated and will be removed in a future release; "
+        "use addmm_activation_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return addmm_activation_out(
+        self, mat1, mat2, beta=beta, alpha=alpha, use_gelu=use_gelu, out=out
+    )

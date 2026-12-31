@@ -49,7 +49,7 @@ def test_is_any_true():
             _ENFLAME_OP_NAME if flag_gems.vendor_name == "enflame" else "is_any_true"
         ),
         torch_op=torch.ops.aten._is_any_true.default,
-        gems_op=flag_gems._is_any_true,
+        gems_op=flag_gems.is_any_true,
         dtypes=consts.BOOL_DTYPES,
     )
     bench.run()

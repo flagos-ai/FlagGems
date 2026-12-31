@@ -83,7 +83,7 @@ def test_dimI():
     bench = DimIBenchmark(
         op_name="dimI",
         torch_op=torch.ops.aten._dimI,
-        gems_op=flag_gems._dimI,
+        gems_op=flag_gems.dimI,
         dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES + consts.BOOL_DTYPES,
     )
     bench.run()

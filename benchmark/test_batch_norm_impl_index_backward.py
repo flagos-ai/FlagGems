@@ -70,5 +70,5 @@ def test_batch_norm_impl_index_backward():
         torch_op=torch.ops.aten._batch_norm_impl_index_backward,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems._batch_norm_impl_index_backward)
+    bench.set_gems(flag_gems.batch_norm_impl_index_backward)
     bench.run()

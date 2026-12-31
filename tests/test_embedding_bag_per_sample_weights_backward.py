@@ -55,9 +55,7 @@ def test_embedding_bag_per_sample_weights_backward(
         )
 
     device_inputs = tuple(tensor.to(flag_gems.device) for tensor in inputs)
-    res_out = flag_gems._embedding_bag_per_sample_weights_backward(
-        *device_inputs, 0, -1
-    )
+    res_out = flag_gems.embedding_bag_per_sample_weights_backward(*device_inputs, 0, -1)
 
     assert res_out.device == device_inputs[0].device
     assert ref_out.device == (
@@ -137,7 +135,7 @@ def test_embedding_bag_per_sample_weights_backward_dynamic(
             t.to(device) for t in (grad, weight, indices, offsets, mapping)
         )
 
-    function = flag_gems._embedding_bag_per_sample_weights_backward
+    function = flag_gems.embedding_bag_per_sample_weights_backward
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(function)):
         result = function(
             grad_input,
@@ -169,7 +167,7 @@ def test_embedding_bag_per_sample_weights_backward_sum_only():
     indices = torch.tensor([1, 0, 1], device=device)
     offsets = torch.tensor([0, 1, 3], device=device)
     bag = torch.tensor([0, 1, 1], device=device)
-    function = flag_gems._embedding_bag_per_sample_weights_backward
+    function = flag_gems.embedding_bag_per_sample_weights_backward
     with pytest.raises(RuntimeError, match="only supported for mode"):
         function(grad, weight, indices, offsets, bag, 1, 0)
     with pytest.raises(RuntimeError, match="same device"):
@@ -181,7 +179,7 @@ def test_embedding_bag_per_sample_weights_backward_sum_only():
 def test_embedding_bag_per_sample_weights_backward_cached_runtime_shape():
     device = flag_gems.device
     stream = torch.get_device_module(device).Stream()
-    function = flag_gems._embedding_bag_per_sample_weights_backward
+    function = flag_gems.embedding_bag_per_sample_weights_backward
     for samples, dim, padding in (
         (11, 5, 0),
         (18, 8, 1),
@@ -228,7 +226,7 @@ def test_embedding_bag_per_sample_weights_backward_negative_views(negative):
             arg = tensor.to(flag_gems.device)
         args.append(arg)
     versions = [arg._version for arg in args]
-    out = flag_gems._embedding_bag_per_sample_weights_backward(*args, 0, 0)
+    out = flag_gems.embedding_bag_per_sample_weights_backward(*args, 0, 0)
     expected = torch.tensor([14.0, 0.0, 7.0])
     if negative in ((0,), (1,)):
         expected = torch.tensor([-14.0, 0.0, -7.0])

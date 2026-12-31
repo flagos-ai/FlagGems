@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -2175,7 +2176,7 @@ def _cdb_2d_generic(
     return grad_ggO, grad_self, grad_weight
 
 
-def _convolution_double_backward(
+def convolution_double_backward(
     ggI,
     ggW,
     ggb,
@@ -2190,7 +2191,7 @@ def _convolution_double_backward(
     groups,
     output_mask,
 ):
-    logger.debug("GEMS_KUNLUNXIN _CONVOLUTION_DOUBLE_BACKWARD")
+    logger.debug("GEMS_KUNLUNXIN CONVOLUTION_DOUBLE_BACKWARD")
     spatial_ndim = weight.ndim - 2
     if spatial_ndim == 1:
         sl = int(stride[0]) if isinstance(stride, (list, tuple)) else int(stride)
@@ -2278,4 +2279,42 @@ def _convolution_double_backward(
     raise NotImplementedError(
         f"_convolution_double_backward: FlagGems supports 1D and 2D convolutions, "
         f"got {spatial_ndim}D"
+    )
+
+
+def _convolution_double_backward(
+    ggI,
+    ggW,
+    ggb,
+    gO,
+    weight,
+    self,
+    stride,
+    padding,
+    dilation,
+    transposed,
+    output_padding,
+    groups,
+    output_mask,
+):
+    warnings.warn(
+        "_convolution_double_backward is deprecated and will be removed in a future release; "
+        "use convolution_double_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return convolution_double_backward(
+        ggI,
+        ggW,
+        ggb,
+        gO,
+        weight,
+        self,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+        output_mask,
     )

@@ -23,7 +23,7 @@ class DynQuantMatmul4BitBenchmark(base.Benchmark):
                 )
                 scales = torch.rand((n, k // group), device=self.device)
                 bias = torch.randn(n, device=self.device)
-                packed = flag_gems._dyn_quant_pack_4bit_weight(
+                packed = flag_gems.dyn_quant_pack_4bit_weight(
                     w, scales, bias, group, k, n
                 )
                 yield x, packed, group, k, n
@@ -43,7 +43,7 @@ def test_dyn_quant_matmul_4bit(dtype):
     bench = DynQuantMatmul4BitBenchmark(
         op_name="dyn_quant_matmul_4bit",
         torch_op=torch.ops.aten._dyn_quant_matmul_4bit.default,
-        gems_op=flag_gems._dyn_quant_matmul_4bit,
+        gems_op=flag_gems.dyn_quant_matmul_4bit,
         dtypes=[dtype],
     )
     bench.run()

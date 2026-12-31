@@ -35,6 +35,7 @@ else:
 
 
 @pytest.mark.addmm_activation
+@pytest.mark.underscore_addmm_activation
 @pytest.mark.parametrize("M, N, K", MNK_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -53,7 +54,7 @@ def test_addmm_activation(M, N, K, scalar, dtype, use_gelu):
         ref_bias, ref_mat1, ref_mat2, alpha=alpha, beta=beta, use_gelu=use_gelu
     )
     bias_before = bias.clone()
-    res_out = flag_gems._addmm_activation(
+    res_out = flag_gems.addmm_activation(
         bias, mat1, mat2, alpha=alpha, beta=beta, use_gelu=use_gelu
     )
 
@@ -89,7 +90,7 @@ def test_addmm_activation_out(M, N, K, scalar, dtype, use_gelu):
         out=ref_out,
     )
     out_pointer = out.data_ptr()
-    result = flag_gems._addmm_activation_out(
+    result = flag_gems.addmm_activation_out(
         bias, mat1, mat2, alpha=alpha, beta=beta, use_gelu=use_gelu, out=out
     )
 

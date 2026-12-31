@@ -82,7 +82,7 @@ def test_dyn_quant_pack_4bit_weight_portable_abi(
     expected = _portable_pack_oracle(weights_cpu, scales_cpu, bias_cpu)
     weights = weights_cpu.to(flag_gems.device)
 
-    actual = flag_gems._dyn_quant_pack_4bit_weight(
+    actual = flag_gems.dyn_quant_pack_4bit_weight(
         weights,
         scales_cpu.to(flag_gems.device),
         None if bias_cpu is None else bias_cpu.to(flag_gems.device),
@@ -113,7 +113,7 @@ def test_dyn_quant_pack_4bit_weight_preserves_nibble_bytes_and_segment_order():
         dtype=torch.float32,
     )
 
-    actual = flag_gems._dyn_quant_pack_4bit_weight(
+    actual = flag_gems.dyn_quant_pack_4bit_weight(
         weights_cpu.to(flag_gems.device),
         scales_cpu.to(flag_gems.device),
         bias_cpu.to(flag_gems.device),
@@ -151,7 +151,7 @@ def test_dyn_quant_pack_4bit_weight_noncontiguous_inputs():
         assert not tensor.is_contiguous()
     expected = _portable_pack_oracle(weights_cpu, scales_cpu, bias_cpu)
 
-    actual = flag_gems._dyn_quant_pack_4bit_weight(
+    actual = flag_gems.dyn_quant_pack_4bit_weight(
         weights,
         scales,
         bias,
@@ -172,7 +172,7 @@ def test_dyn_quant_pack_4bit_weight_zero_out_features(with_bias):
     scales = torch.empty((0, 1), dtype=torch.float32, device=flag_gems.device)
     bias = torch.empty((0,), dtype=torch.float32, device=flag_gems.device)
 
-    actual = flag_gems._dyn_quant_pack_4bit_weight(
+    actual = flag_gems.dyn_quant_pack_4bit_weight(
         weights, scales, bias if with_bias else None, 64, 64, 0
     )
 
@@ -267,7 +267,7 @@ def test_dyn_quant_pack_4bit_weight_rejects_invalid_contract(case):
     bias = bias.to(flag_gems.device)
 
     with pytest.raises(RuntimeError):
-        flag_gems._dyn_quant_pack_4bit_weight(
+        flag_gems.dyn_quant_pack_4bit_weight(
             weights,
             scales,
             bias,
@@ -292,4 +292,4 @@ def test_dyn_quant_pack_4bit_weight_rejects_device_mismatch(mismatched):
         bias = bias.cpu()
 
     with pytest.raises(RuntimeError, match="same device"):
-        flag_gems._dyn_quant_pack_4bit_weight(weights, scales, bias, 64, 64, 4)
+        flag_gems.dyn_quant_pack_4bit_weight(weights, scales, bias, 64, 64, 4)

@@ -18,15 +18,11 @@ from ._adaptive_avg_pool3d_backward import (
     _adaptive_avg_pool3d_backward,
     adaptive_avg_pool3d_backward_grad_input,
 )
-from ._add_relu import _add_relu
-from ._conj_copy import _conj_copy, _conj_copy_out
-from ._convolution_double_backward import _convolution_double_backward
 from ._cummin_helper import _cummin_helper
 from ._cummin_helper import _cummin_helper as cummin_helper
-from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
-from ._functional_sym_constrain_range import _functional_sym_constrain_range
-from ._functional_sym_constrain_range_for_size import (
-    _functional_sym_constrain_range_for_size,
+from ._functional_sym_constrain_range import (
+    _functional_sym_constrain_range,
+    functional_sym_constrain_range,
 )
 from ._pad_enum import _pad_enum
 from ._prelu_kernel import _prelu_kernel
@@ -50,6 +46,7 @@ from .adaptive_avg_pool3d_out import (
 from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add import add
+from .add_relu import _add_relu, add_relu
 from .add_relu_ import add_relu_
 from .addbmm import addbmm
 from .addcdiv_ import addcdiv_
@@ -148,6 +145,7 @@ from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
+from .conj_copy import _conj_copy, _conj_copy_out, conj_copy, conj_copy_out
 from .conv2d import conv2d
 from .conv_depthwise3d import conv_depthwise3d
 from .conv_tbc import conv_tbc, conv_tbc_out
@@ -157,6 +155,10 @@ from .convolution_backward import convolution_backward, convolution_backward_out
 from .convolution_backward_overrideable import (
     convolution_backward_overrideable,
     convolution_backward_overrideable_out,
+)
+from .convolution_double_backward import (
+    _convolution_double_backward,
+    convolution_double_backward,
 )
 from .convolution_overrideable import (
     convolution_overrideable,
@@ -193,11 +195,13 @@ from .div_backward import div_backward
 from .divide import divide
 from .dot import dot
 from .dropout_ import dropout_
+from .dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit, dyn_quant_matmul_4bit
 from .embedding import embedding
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
 from .embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
+    embedding_bag_per_sample_weights_backward,
 )
 from .embedding_spmdm import embedding_spmdm
 from .eq_ import eq_
@@ -342,6 +346,10 @@ from .frac_ import frac_
 from .fractional_max_pool3d import fractional_max_pool3d
 from .full import full
 from .full_like import full_like
+from .functional_sym_constrain_range_for_size import (
+    _functional_sym_constrain_range_for_size,
+    functional_sym_constrain_range_for_size,
+)
 from .fused_adam_ import fused_adam_
 from .gather import gather, gather_backward
 from .ge_scalar import ge_scalar
@@ -763,6 +771,7 @@ __all__ = [
     "adaptive_max_pool2d",
     "adaptive_max_pool3d",
     "add",
+    "add_relu",
     "add_relu_",
     "addbmm",
     "addcdiv_",
@@ -857,6 +866,8 @@ __all__ = [
     "column_stack_out",
     "concat",
     "concatenate",
+    "conj_copy",
+    "conj_copy_out",
     "conv2d",
     "conv_depthwise3d",
     "conv_tbc",
@@ -867,6 +878,7 @@ __all__ = [
     "convolution_backward_out",
     "convolution_backward_overrideable",
     "convolution_backward_overrideable_out",
+    "convolution_double_backward",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy",
@@ -902,7 +914,9 @@ __all__ = [
     "divide",
     "dot",
     "dropout_",
+    "dyn_quant_matmul_4bit",
     "embedding",
+    "embedding_bag_per_sample_weights_backward",
     "embedding_spmdm",
     "eq_",
     "eq_scalar_",
@@ -1036,6 +1050,8 @@ __all__ = [
     "fractional_max_pool3d",
     "full",
     "full_like",
+    "functional_sym_constrain_range",
+    "functional_sym_constrain_range_for_size",
     "fused_adam_",
     "gather",
     "gather_backward",

@@ -83,7 +83,7 @@ def test_batch_norm_with_update(shape, dtype, affine):
         res_save_mean,
         res_save_invstd,
         res_reserve,
-    ) = flag_gems._batch_norm_with_update(
+    ) = flag_gems.batch_norm_with_update(
         inp,
         weight,
         bias,
@@ -166,7 +166,7 @@ def test_batch_norm_with_update_non_contiguous_params(dtype):
         res_save_mean,
         res_save_invstd,
         _,
-    ) = flag_gems._batch_norm_with_update(
+    ) = flag_gems.batch_norm_with_update(
         inp,
         weight,
         bias,
@@ -198,7 +198,7 @@ def test_batch_norm_with_update_requires_running_stats():
     # arguments must fail instead of silently corrupting the input.
     inp = torch.randn((8, 3, 4), device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._batch_norm_with_update(inp, None, None, None, None)
+        flag_gems.batch_norm_with_update(inp, None, None, None, None)
 
 
 @pytest.mark.batch_norm_with_update
@@ -276,7 +276,7 @@ def test_batch_norm_with_update_backward(dtype, affine):
         res_save_mean,
         res_save_invstd,
         _,
-    ) = flag_gems._batch_norm_with_update(
+    ) = flag_gems.batch_norm_with_update(
         inp,
         weight,
         bias,
@@ -378,7 +378,7 @@ def test_batch_norm_with_update_param_size_mismatch(dtype):
         }
         args.update(kwargs)
         with pytest.raises(RuntimeError):
-            flag_gems._batch_norm_with_update(
+            flag_gems.batch_norm_with_update(
                 inp,
                 args["weight"],
                 args["bias"],
@@ -400,7 +400,7 @@ def test_batch_norm_with_update_empty_dims(dtype):
 
     for shape in ((0, C, 5), (8, C, 0)):
         inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
-        out, save_mean, save_invstd, reserve = flag_gems._batch_norm_with_update(
+        out, save_mean, save_invstd, reserve = flag_gems.batch_norm_with_update(
             inp, None, None, running_mean, running_var, 0.1, 1e-5
         )
         assert out.shape == shape

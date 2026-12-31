@@ -155,7 +155,7 @@ def test_lu_with_info(shape, dtype, pivot):
     inp = _make_input(shape, pivot, DEVICE, dtype)
     ref_inp = utils.to_reference(inp)
     ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=pivot)
-    res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=pivot)
+    res_lu, res_pivots, res_info = flag_gems.lu_with_info(inp, pivot=pivot)
     # LU has the same shape/dtype as the input
     assert res_lu.shape == ref_lu.shape
     assert res_lu.dtype == inp.dtype
@@ -208,7 +208,7 @@ def test_lu_with_info_singular(shape, dtype):
     inp = _make_singular(shape, DEVICE, dtype)
     ref_inp = utils.to_reference(inp)
     ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=True)
-    res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=True)
+    res_lu, res_pivots, res_info = flag_gems.lu_with_info(inp, pivot=True)
     assert res_info.dtype == torch.int32
     # The all-zero-last-row construction is singular, so every batch element
     # must report a nonzero info (the position of the zero U pivot) in both
@@ -251,7 +251,7 @@ def test_lu_with_info_singular_positions(shape, pos, dtype):
     inp = _make_rank_deficient_at(shape, pos, DEVICE, dtype)
     ref_inp = utils.to_reference(inp)
     ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=True)
-    res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=True)
+    res_lu, res_pivots, res_info = flag_gems.lu_with_info(inp, pivot=True)
     assert torch.isfinite(res_lu).all(), "LU contains non-finite values"
     # info must track the reference exactly, whether or not the elimination
     # produced an exactly-zero pivot for this construction.
@@ -278,7 +278,7 @@ def test_lu_with_info_empty(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=DEVICE)
     ref_inp = utils.to_reference(inp)
     ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=True)
-    res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=True)
+    res_lu, res_pivots, res_info = flag_gems.lu_with_info(inp, pivot=True)
     assert res_lu.shape == ref_lu.shape
     assert res_pivots.shape == ref_pivots.shape
     assert res_info.shape == ref_info.shape
@@ -294,7 +294,7 @@ def test_lu_with_info_info_shape(shape, dtype):
     inp = torch.randn(full_shape, dtype=dtype, device=DEVICE)
     ref_inp = utils.to_reference(inp)
     ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=True)
-    res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=True)
+    res_lu, res_pivots, res_info = flag_gems.lu_with_info(inp, pivot=True)
     assert res_info.shape == ref_info.shape
 
 
@@ -309,7 +309,7 @@ def test_lu_info_ignores_nonfinite_pivots(dtype):
     # kernel's input contract rather than through a full factorization, since
     # FlagGems' LU produces a different (non-finite) diagonal for NaN inputs
     # than cuSOLVER does -- see the note in the PR discussion.
-    from flag_gems.ops._lu_with_info import _lu_info_kernel
+    from flag_gems.ops.lu_with_info import _lu_info_kernel
 
     k = 4
     LU = torch.eye(k, dtype=dtype)
@@ -332,7 +332,7 @@ def test_lu_info_ignores_nonfinite_pivots(dtype):
 )
 def test_lu_info_reports_nan_only_as_nonzero_when_zero_absent(dtype):
     # Without an exact zero, non-finite pivots must not set info at all.
-    from flag_gems.ops._lu_with_info import _lu_info_kernel
+    from flag_gems.ops.lu_with_info import _lu_info_kernel
 
     k = 3
     LU = torch.eye(k, dtype=dtype)
@@ -363,7 +363,7 @@ def test_lu_with_info_empty_batch_dimensions(shape):
     ref_lu, ref_pivots, ref_info = _reference_lu(
         utils.to_reference(inp), check_errors=False
     )
-    res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, check_errors=False)
+    res_lu, res_pivots, res_info = flag_gems.lu_with_info(inp, check_errors=False)
 
     assert res_lu.shape == ref_lu.shape
     assert res_pivots.shape == ref_pivots.shape
@@ -387,7 +387,7 @@ def test_lu_with_info_exact_zero_pivot_position(zero_pos, dtype, request):
     # Iluvatar's native device LU can report the wrong exact zero pivot.
     ref_inp = host if flag_gems.vendor_name == "iluvatar" else utils.to_reference(inp)
     _, _, ref_info = _reference_lu(ref_inp, pivot=True)
-    _, _, res_info = flag_gems._lu_with_info(inp, pivot=True)
+    _, _, res_info = flag_gems.lu_with_info(inp, pivot=True)
     assert res_info.device == inp.device
     assert res_info.dtype == torch.int32
     assert int(ref_info.item()) == zero_pos + 1

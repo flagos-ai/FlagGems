@@ -81,7 +81,7 @@ def test_amp_update_scale_(scale_val, tracker_val, found_inf_val, caplog):
     res_scale, res_tracker, res_found_inf = _make_inputs(
         scale_val, tracker_val, found_inf_val
     )
-    gems_op = flag_gems._amp_update_scale_
+    gems_op = flag_gems.amp_update_scale_
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(gems_op)):
         res_out = gems_op(
             res_scale,
@@ -120,7 +120,7 @@ def test_amp_update_scale__growth_walk():
             dtype=torch.float32,
         )
         if use_gems:
-            flag_gems._amp_update_scale_(scale, tracker, found_inf, 2.0, 0.5, interval)
+            flag_gems.amp_update_scale_(scale, tracker, found_inf, 2.0, 0.5, interval)
         else:
             torch._amp_update_scale_(scale, tracker, found_inf, 2.0, 0.5, interval)
 
@@ -194,7 +194,7 @@ def test_amp_update_scale__backoff_then_recover():
     # GEMS mirrors the sequence
     res_scale = torch.tensor(8.0, device=flag_gems.device, dtype=torch.float32)
     res_tracker = torch.tensor(0, device=flag_gems.device, dtype=torch.int32)
-    flag_gems._amp_update_scale_(
+    flag_gems.amp_update_scale_(
         res_scale,
         res_tracker,
         torch.tensor(1.0, device=flag_gems.device, dtype=torch.float32),
@@ -203,7 +203,7 @@ def test_amp_update_scale__backoff_then_recover():
         interval,
     )
     for _ in range(interval):
-        flag_gems._amp_update_scale_(
+        flag_gems.amp_update_scale_(
             res_scale,
             res_tracker,
             torch.tensor(0.0, device=flag_gems.device, dtype=torch.float32),
@@ -245,7 +245,7 @@ def test_amp_update_scale__intervals(interval):
             tracker_val, device=flag_gems.device, dtype=torch.int32
         )
         res_found_inf = torch.tensor(0.0, device=flag_gems.device, dtype=torch.float32)
-        flag_gems._amp_update_scale_(
+        flag_gems.amp_update_scale_(
             res_scale, res_tracker, res_found_inf, 3.0, 0.25, interval
         )
 

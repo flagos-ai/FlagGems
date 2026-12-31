@@ -33,9 +33,14 @@ The ATen op ignores output_mask (verified on target) and returns None only when
 the driving second-order input is absent; the wrapper mirrors that.
 """
 
+import logging
+import warnings
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- kernels
 
@@ -337,7 +342,7 @@ def _p2(v):
 # ---------------------------------------------------------------- entry
 
 
-def _convolution_double_backward(
+def convolution_double_backward(
     ggI,
     ggW,
     ggb,
@@ -352,6 +357,7 @@ def _convolution_double_backward(
     groups,
     output_mask,
 ):
+    logger.debug("GEMS_METAX CONVOLUTION_DOUBLE_BACKWARD")
     nd = len(stride)
     if nd == 1:
         st = (1, int(stride[0]))
@@ -616,3 +622,41 @@ def _convolution_double_backward(
         res[2] = gw
 
     return tuple(res)
+
+
+def _convolution_double_backward(
+    ggI,
+    ggW,
+    ggb,
+    gO,
+    weight,
+    self,
+    stride,
+    padding,
+    dilation,
+    transposed,
+    output_padding,
+    groups,
+    output_mask,
+):
+    warnings.warn(
+        "_convolution_double_backward is deprecated and will be removed in a future release; "
+        "use convolution_double_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return convolution_double_backward(
+        ggI,
+        ggW,
+        ggb,
+        gO,
+        weight,
+        self,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+        output_mask,
+    )

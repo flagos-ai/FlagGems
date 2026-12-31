@@ -69,7 +69,7 @@ def test_copy_from_and_resize(src_shape, dst_shape, dtype):
     ref_dst = utils.to_reference(dst.clone())
 
     ref_out = _reference_copy_from_and_resize(ref_src, ref_dst)
-    res_out = flag_gems._copy_from_and_resize(src, dst)
+    res_out = flag_gems.copy_from_and_resize(src, dst)
 
     # The operator mutates and returns the destination tensor itself.
     assert res_out is dst
@@ -90,7 +90,7 @@ def test_copy_from_and_resize_int(src_shape, dst_shape, dtype):
     ref_dst = utils.to_reference(dst.clone())
 
     ref_out = _reference_copy_from_and_resize(ref_src, ref_dst)
-    res_out = flag_gems._copy_from_and_resize(src, dst)
+    res_out = flag_gems.copy_from_and_resize(src, dst)
 
     assert res_out is dst
     assert dst.shape == src.shape
@@ -121,7 +121,7 @@ def test_copy_from_and_resize_out(src_shape, dst_shape, dtype):
 
     ref_out_variant(ref_src, ref_dst, ref_out_tensor)
 
-    res_out = flag_gems._copy_from_and_resize_out(src, dst, out=out)
+    res_out = flag_gems.copy_from_and_resize_out(src, dst, out=out)
 
     assert res_out is out
     assert out.shape == src.shape
@@ -138,7 +138,7 @@ def test_copy_from_and_resize_identity_and_metadata():
     src = torch.randn(3, 4, dtype=torch.float32, device=flag_gems.device)
     dst = torch.randn(2, 2, dtype=torch.float32, device=flag_gems.device)
 
-    out = flag_gems._copy_from_and_resize(src, dst)
+    out = flag_gems.copy_from_and_resize(src, dst)
     assert out is dst
     assert out.shape == src.shape
     assert out.dtype == dst.dtype
@@ -147,7 +147,7 @@ def test_copy_from_and_resize_identity_and_metadata():
 
     # Empty source: dst resizes to an empty tensor of the right shape.
     empty_src = torch.empty(0, 3, device=flag_gems.device)
-    out2 = flag_gems._copy_from_and_resize(empty_src, dst)
+    out2 = flag_gems.copy_from_and_resize(empty_src, dst)
     assert out2 is dst
     assert dst.shape == (0, 3)
     assert dst.numel() == 0
@@ -159,7 +159,7 @@ def test_copy_from_and_resize_same_tensor_noop():
     """Copying a tensor into itself must be a well-defined no-op."""
     inp = torch.randn(4, 5, device=flag_gems.device)
     ref = utils.to_reference(inp.clone())
-    out = flag_gems._copy_from_and_resize(inp, inp)
+    out = flag_gems.copy_from_and_resize(inp, inp)
     assert out is inp
     assert inp.shape == (4, 5)
     utils.gems_assert_equal(out, ref)
@@ -175,7 +175,7 @@ def test_copy_from_and_resize_cast(src_dtype, dst_dtype):
     ref_src = utils.to_reference(src)
     ref_dst = utils.to_reference(dst)
     ref = _reference_copy_from_and_resize(ref_src, ref_dst)
-    result = flag_gems._copy_from_and_resize(src, dst)
+    result = flag_gems.copy_from_and_resize(src, dst)
     assert result is dst
     assert result.dtype == dst_dtype
     utils.gems_assert_equal(result, ref)
@@ -196,7 +196,7 @@ def test_copy_from_and_resize_strides(dtype, transpose_dst):
     ref_src = utils.to_reference(src)
     ref_dst = utils.to_reference(dst.clone())
     ref = _reference_copy_from_and_resize(ref_src, ref_dst)
-    result = flag_gems._copy_from_and_resize(src, dst)
+    result = flag_gems.copy_from_and_resize(src, dst)
     assert result.stride() == ref.stride()
     utils.gems_assert_equal(result, ref)
 
@@ -207,7 +207,7 @@ def test_copy_from_and_resize_out_alias(dtype):
     src = torch.randn(3, 4, dtype=dtype, device=flag_gems.device)
     dst = torch.empty(0, dtype=dtype, device=flag_gems.device)
     ref = utils.to_reference(src)
-    result = flag_gems._copy_from_and_resize_out(src, dst, out=dst)
+    result = flag_gems.copy_from_and_resize_out(src, dst, out=dst)
     assert result is dst
     utils.gems_assert_equal(result, ref)
 
@@ -228,7 +228,7 @@ def test_copy_from_and_resize_out_options(dtype, invalid_option):
     with pytest.raises(
         RuntimeError, match=f"Expected out tensor to have {invalid_option}"
     ):
-        flag_gems._copy_from_and_resize_out(src, dst, out=out)
+        flag_gems.copy_from_and_resize_out(src, dst, out=out)
     assert dst.shape == src.shape
     assert out.shape == src.shape
     utils.gems_assert_equal(dst, ref)

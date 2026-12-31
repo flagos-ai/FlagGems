@@ -73,7 +73,7 @@ def test_cholesky_solve_helper(rhs_shape, factor_shape, upper, dtype):
     ref_factor = utils.to_reference(factor)
     expected = _reference_solve(ref_rhs, ref_factor, upper)
 
-    actual = flag_gems._cholesky_solve_helper(rhs, factor, upper)
+    actual = flag_gems.cholesky_solve_helper(rhs, factor, upper)
 
     utils.gems_assert_close(actual, expected, dtype, reduce_dim=rhs_shape[-2])
 
@@ -132,7 +132,7 @@ def test_cholesky_solve_helper_layouts(n, nrhs, batch_shape, upper, layout):
         device_rhs = rhs.to(flag_gems.device)
         device_factor = factor.to(flag_gems.device)
 
-    actual = flag_gems._cholesky_solve_helper(device_rhs, device_factor, upper)
+    actual = flag_gems.cholesky_solve_helper(device_rhs, device_factor, upper)
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(device_rhs.cpu(), rhs)
     torch.testing.assert_close(device_factor.cpu(), factor, equal_nan=True)
@@ -153,7 +153,7 @@ def test_cholesky_solve_helper_batch_strides(upper, preexpanded):
     if preexpanded:
         device_factor = device_factor.expand(2, 3, 9, 9)
     expected = _reference_solve(rhs, factor.expand(2, 3, 9, 9), upper)
-    actual = flag_gems._cholesky_solve_helper(device_rhs, device_factor, upper)
+    actual = flag_gems.cholesky_solve_helper(device_rhs, device_factor, upper)
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
 
 
@@ -162,7 +162,7 @@ def test_cholesky_solve_helper_batch_strides(upper, preexpanded):
 def test_cholesky_solve_helper_empty(shape):
     rhs = torch.empty(shape, device=flag_gems.device)
     factor = torch.empty((*shape[:-2], shape[-2], shape[-2]), device=flag_gems.device)
-    actual = flag_gems._cholesky_solve_helper(rhs, factor, False)
+    actual = flag_gems.cholesky_solve_helper(rhs, factor, False)
     assert actual.shape == rhs.shape
     assert actual.dtype == rhs.dtype
     assert actual.device == rhs.device

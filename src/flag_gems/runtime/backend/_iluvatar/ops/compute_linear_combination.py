@@ -38,9 +38,14 @@ accesses instead of per-element predicated dword loads.  The fully masked,
 general-stride path remains for every other shape.
 """
 
+import logging
+import warnings
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GROUPS = 4
 _SMEM_BUDGET = 48 * 1024
@@ -237,7 +242,8 @@ def _pick_blocks(m, r, n, elem_size):
     return bm, br, bk, nw, ns
 
 
-def _compute_linear_combination(input, coefficients, out=None):
+def compute_linear_combination(input, coefficients, out=None):
+    logger.debug("GEMS_ILUVATAR COMPUTE_LINEAR_COMBINATION")
     if input.dim() == 0:
         raise RuntimeError(
             "_compute_linear_combination: input must have at least 1 dimension"
@@ -320,3 +326,13 @@ def _compute_linear_combination(input, coefficients, out=None):
         num_stages=ns,
     )
     return out
+
+
+def _compute_linear_combination(input, coefficients, out=None):
+    warnings.warn(
+        "_compute_linear_combination is deprecated and will be removed in a future release; "
+        "use compute_linear_combination instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return compute_linear_combination(input, coefficients, out)

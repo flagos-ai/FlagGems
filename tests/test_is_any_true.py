@@ -39,7 +39,7 @@ def test_is_any_true(n, kind):
         inp[0 if kind == "first" else -1] = True
     snapshot = inp.clone()
     reference = torch.ops.aten._is_any_true.default(utils.to_reference(inp))
-    result = flag_gems._is_any_true(inp)
+    result = flag_gems.is_any_true(inp)
     assert (
         result.shape == torch.Size([])
         and result.dtype == torch.bool
@@ -90,7 +90,7 @@ def test_is_any_true_arbitrary_rank(rank):
     else:
         ref_inp = utils.to_reference(inp)
     reference = torch.ops.aten._is_any_true.default(ref_inp)
-    result = flag_gems._is_any_true(inp)
+    result = flag_gems.is_any_true(inp)
     assert result.device == inp.device
     utils.gems_assert_equal(result, reference)
 
@@ -102,7 +102,7 @@ def test_is_any_true_scalar_and_expand():
         torch.tensor(False, device=flag_gems.device),
         torch.tensor(True, device=flag_gems.device).expand(17, 19),
     ):
-        result = flag_gems._is_any_true(inp)
+        result = flag_gems.is_any_true(inp)
         assert result.device == inp.device
         utils.gems_assert_equal(
             result,
@@ -118,4 +118,4 @@ def test_is_any_true_invalid_dtype(dtype):
     with pytest.raises(RuntimeError):
         torch.ops.aten._is_any_true.default(inp)
     with pytest.raises(RuntimeError):
-        flag_gems._is_any_true(inp)
+        flag_gems.is_any_true(inp)

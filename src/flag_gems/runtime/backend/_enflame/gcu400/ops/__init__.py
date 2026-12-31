@@ -18,10 +18,11 @@
 # isort: skip_file
 
 from ._aminmax import _aminmax, _aminmax_out
-from ._amp_foreach_non_finite_check_and_unscale_ import (
+from .amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
+    amp_foreach_non_finite_check_and_unscale_,
 )
-from ._amp_update_scale_ import _amp_update_scale_  # noqa: F401
+from .amp_update_scale_ import _amp_update_scale_, amp_update_scale_  # noqa: F401
 from ._cummin_helper import _cummin_helper
 from ._euclidean_dist import _euclidean_dist
 from ._foreach_add__List import _foreach_add__List
@@ -75,13 +76,15 @@ from ._foreach_sub import (
 )
 from ._foreach_tan import _foreach_tan
 from ._foreach_zero import _foreach_zero, _foreach_zero_
-from ._functional_sym_constrain_range import (
+from .functional_sym_constrain_range import (
     _functional_sym_constrain_range,
+    functional_sym_constrain_range,
 )
-from ._functional_sym_constrain_range_for_size import (
+from .functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
+    functional_sym_constrain_range_for_size,
 )
-from ._is_all_true import _is_all_true
+from .is_all_true import _is_all_true, is_all_true
 from ._native_batch_norm_legit_functional import (
     _native_batch_norm_legit_functional,
 )
@@ -643,14 +646,16 @@ from .thnn_fused_gru_cell_backward import _thnn_fused_gru_cell_backward_out
 # These operators originally had only common implementations; they have been copied into the gcu400 backend as dedicated
 # implementations,
 # so future optimizations only need to change files in this directory, without modifying common code in place.
-from ._dirichlet_grad import _dirichlet_grad
+from .dirichlet_grad import _dirichlet_grad, dirichlet_grad
 from ._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr
-from ._histogramdd_from_bin_cts import (
+from .histogramdd_from_bin_cts import (
     _histogramdd_from_bin_cts,
+    histogramdd_from_bin_cts,
     _histogramdd_from_bin_cts_out,
+    histogramdd_from_bin_cts_out,
 )
 from ._logcumsumexp import _logcumsumexp, _logcumsumexp_out
-from ._lu_with_info import _lu_with_info
+from .lu_with_info import _lu_with_info, lu_with_info
 from ._make_dual import _make_dual
 from .adaptive_avg_pool1d import adaptive_avg_pool1d
 from .cast_Byte import cast_Byte
@@ -681,7 +686,12 @@ from .trapz import trapz
 
 # The common foreach implementations live in a shared codegen module; export only this batch of targets here
 # to avoid overwriting other foreach-specific implementations already present on gcu400.
-from ._addmm_activation import _addmm_activation, _addmm_activation_out
+from .addmm_activation import (
+    _addmm_activation,
+    addmm_activation,
+    _addmm_activation_out,
+    addmm_activation_out,
+)
 from ._foreach_addcmul_scalarlist import _foreach_addcmul__ScalarList
 from ._foreach_binary import _foreach_addcdiv__Tensor
 from ._foreach_pow_scalarlist import _foreach_pow_ScalarList
@@ -706,56 +716,89 @@ from ._adaptive_avg_pool3d import (
     _adaptive_avg_pool3d as adaptive_avg_pool3d,
     _adaptive_avg_pool3d_out as adaptive_avg_pool3d_out,
 )
-from ._add_relu import _add_relu
+from .add_relu import _add_relu, add_relu
 from ._add_relu_ import _add_relu_
 from ._batch_norm_impl_index import batch_norm_impl_index as _batch_norm_impl_index
-from ._batch_norm_impl_index_backward import _batch_norm_impl_index_backward
+from .batch_norm_impl_index_backward import (
+    _batch_norm_impl_index_backward,
+    batch_norm_impl_index_backward,
+)
 from ._batch_norm_no_update import _batch_norm_no_update
-from ._batch_norm_with_update import _batch_norm_with_update
-from ._batch_norm_with_update_functional import _batch_norm_with_update_functional
-from ._cholesky_solve_helper import _cholesky_solve_helper
+from .batch_norm_with_update import _batch_norm_with_update, batch_norm_with_update
+from .batch_norm_with_update_functional import (
+    _batch_norm_with_update_functional,
+    batch_norm_with_update_functional,
+)
+from .cholesky_solve_helper import _cholesky_solve_helper, cholesky_solve_helper
 from ._chunk_cat import chunk_cat as _chunk_cat
 from ._coalesce import _coalesce, _coalesce_out
-from ._coalesced_ import _coalesced_
-from ._compute_linear_combination import (
+from .coalesced_ import _coalesced_, coalesced_
+from .compute_linear_combination import (
     _compute_linear_combination,
+    compute_linear_combination,
     _compute_linear_combination_out,
+    compute_linear_combination_out,
 )
 from ._conj import _conj
-from ._conj_copy import _conj_copy, _conj_copy_out
+from .conj_copy import _conj_copy, conj_copy, _conj_copy_out, conj_copy_out
 from ._conj_physical import _conj_physical, _conj_physical_out
-from ._convert_weight_to_int4pack import _convert_weight_to_int4pack
-from ._convolution_double_backward import _convolution_double_backward
-from ._convolution_mode import _convolution_mode
-from ._copy_from_and_resize import _copy_from_and_resize, _copy_from_and_resize_out
+from .convert_weight_to_int4pack import (
+    _convert_weight_to_int4pack,
+    convert_weight_to_int4pack,
+)
+from .convolution_double_backward import (
+    _convolution_double_backward,
+    convolution_double_backward,
+)
+from .convolution_mode import _convolution_mode, convolution_mode
+from .copy_from_and_resize import (
+    _copy_from_and_resize,
+    copy_from_and_resize,
+    _copy_from_and_resize_out,
+    copy_from_and_resize_out,
+)
 from ._cslt_sparse_mm import _cslt_sparse_mm
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
-from ._cummax_helper import _cummax_helper
-from ._dimI import _dimI
-from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
-from ._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
+from .cummax_helper import _cummax_helper, cummax_helper
+from .dimI import _dimI, dimI
+from .dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit, dyn_quant_matmul_4bit
+from .dyn_quant_pack_4bit_weight import (
+    _dyn_quant_pack_4bit_weight,
+    dyn_quant_pack_4bit_weight,
+)
 from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
-from ._embedding_bag_per_sample_weights_backward import (
+from .embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
+    embedding_bag_per_sample_weights_backward,
 )
-from ._embedding_bag_sparse_backward import _embedding_bag_sparse_backward
-from ._fake_quantize_learnable_per_channel_affine import (
+from .embedding_bag_sparse_backward import (
+    _embedding_bag_sparse_backward,
+    embedding_bag_sparse_backward,
+)
+from .fake_quantize_learnable_per_channel_affine import (
     _fake_quantize_learnable_per_channel_affine,
+    fake_quantize_learnable_per_channel_affine,
 )
-from ._fake_quantize_learnable_per_channel_affine_backward import (
+from .fake_quantize_learnable_per_channel_affine_backward import (
     _fake_quantize_learnable_per_channel_affine_backward,
+    fake_quantize_learnable_per_channel_affine_backward,
 )
 from ._fake_quantize_learnable_per_tensor_affine import (
     _fake_quantize_learnable_per_tensor_affine,
 )
-from ._fake_quantize_learnable_per_tensor_affine_backward import (
+from .fake_quantize_learnable_per_tensor_affine_backward import (
     _fake_quantize_learnable_per_tensor_affine_backward,
+    fake_quantize_learnable_per_tensor_affine_backward,
 )
-from ._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
+from .fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
+    fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
 )
-from ._fill_mem_eff_dropout_mask_ import _fill_mem_eff_dropout_mask_
+from .fill_mem_eff_dropout_mask_ import (
+    _fill_mem_eff_dropout_mask_,
+    fill_mem_eff_dropout_mask_,
+)
 from ._flash_attention_forward import _flash_attention_forward
 from ._foreach_binary import (
     _foreach_add_List,
@@ -868,8 +911,8 @@ from ._foreach_floor_opt import _foreach_floor, _foreach_floor_  # noqa: F811
 # so replace it with a standalone pure-Triton Lanczos flat kernel, overriding the same-named function of the common
 # unary executor.
 from ._foreach_lgamma import _foreach_lgamma, _foreach_lgamma_  # noqa: F811
-from ._fused_adagrad_ import _fused_adagrad_
-from ._fused_adam import _fused_adam, _fused_adam_
+from .fused_adagrad_ import _fused_adagrad_, fused_adagrad_
+from .fused_adam import _fused_adam, fused_adam, _fused_adam_
 from ._fused_adamw_ import _fused_adamw_, _fused_adamw__tensor_lr
 from ._fused_dropout import _fused_dropout
 from ._fused_dropout import _fused_dropout as fused_dropout  # noqa: F401
@@ -877,15 +920,20 @@ from .fused_dropout_backward import fused_dropout_backward
 from ._fused_moving_avg_obs_fq_helper import _fused_moving_avg_obs_fq_helper
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward
 from ._fw_primal import _fw_primal
-from ._gather_sparse_backward import _gather_sparse_backward
-from ._has_compatible_shallow_copy_type import _has_compatible_shallow_copy_type
-from ._histogramdd_from_bin_tensors import (
+from .gather_sparse_backward import _gather_sparse_backward, gather_sparse_backward
+from .has_compatible_shallow_copy_type import (
+    _has_compatible_shallow_copy_type,
+    has_compatible_shallow_copy_type,
+)
+from .histogramdd_from_bin_tensors import (
     _histogramdd_from_bin_tensors,
+    histogramdd_from_bin_tensors,
     _histogramdd_from_bin_tensors_out,
+    histogramdd_from_bin_tensors_out,
 )
 from ._indices import _indices
 from ._indices_copy import _indices_copy, _indices_copy_out
-from ._is_any_true import _is_any_true
+from .is_any_true import _is_any_true, is_any_true
 from ._jagged_to_padded_dense_forward import _jagged_to_padded_dense_forward
 from ._linalg_det import _linalg_det
 from ._linalg_det import linalg_det_backward
@@ -895,10 +943,10 @@ from ._linalg_slogdet import _linalg_slogdet
 from ._linalg_solve_ex import _linalg_solve_ex
 from ._linalg_solve_ex import linalg_solve_ex_backward
 from ._linalg_svd import _linalg_svd
-from ._list_to_tensor import _list_to_tensor
+from .list_to_tensor import _list_to_tensor, list_to_tensor
 from ._masked_scale import _masked_scale
-from ._masked_softmax import _masked_softmax
-from ._masked_softmax_backward import _masked_softmax_backward
+from .masked_softmax import _masked_softmax, masked_softmax
+from .masked_softmax_backward import _masked_softmax_backward, masked_softmax_backward
 from ._native_batch_norm_legit import (
     _native_batch_norm_legit,
     _native_batch_norm_legit_no_stats,
@@ -2291,6 +2339,7 @@ __all__ = [
     "add",
     "add_",
     "add_backward",
+    "add_relu",
     "add_rms_norm",
     "addbmm",
     "addbmm_",
@@ -2305,6 +2354,8 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_activation",
+    "addmm_activation_out",
     "addmm_backward",
     "addmm_dtype",
     "addmm_dtype_out",
@@ -2336,6 +2387,8 @@ __all__ = [
     "amin_backward",
     "aminmax",
     "aminmax_backward",
+    "amp_foreach_non_finite_check_and_unscale_",
+    "amp_update_scale_",
     "and_scalar",
     "and_tensor",
     "angle",
@@ -2403,8 +2456,11 @@ __all__ = [
     "batch_norm_elemt",
     "batch_norm_gather_stats",
     "batch_norm_gather_stats_with_counts",
+    "batch_norm_impl_index_backward",
     "batch_norm_stats",
     "batch_norm_update_stats",
+    "batch_norm_with_update",
+    "batch_norm_with_update_functional",
     "beam_search_score",
     "beam_search_score_",
     "bernoulli",
@@ -2483,6 +2539,7 @@ __all__ = [
     "cholesky_inverse",
     "cholesky_solve",
     "cholesky_solve_backward",
+    "cholesky_solve_helper",
     "cholesky_solve_out",
     "choose_qparams_optimized",
     "choose_qparams_per_tensor",
@@ -2502,6 +2559,7 @@ __all__ = [
     "clip_",
     "clone",
     "coalesce",
+    "coalesced_",
     "col2im",
     "col2im_backward",
     "col_indices",
@@ -2511,10 +2569,14 @@ __all__ = [
     "column_stack_out",
     "combinations",
     "complex_backward",
+    "compute_linear_combination",
+    "compute_linear_combination_out",
     "concat",
     "concat_and_cache_mla",
     "concatenate",
     "conj",
+    "conj_copy",
+    "conj_copy_out",
     "conj_physical",
     "conj_physical_",
     "conj_physical_backward_",
@@ -2533,15 +2595,20 @@ __all__ = [
     "conv_transpose1d",
     "conv_transpose2d",
     "conv_transpose3d",
+    "convert_weight_to_int4pack",
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
     "convolution_backward_overrideable",
     "convolution_backward_overrideable_out",
+    "convolution_double_backward",
+    "convolution_mode",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy",
     "copy_",
+    "copy_from_and_resize",
+    "copy_from_and_resize_out",
     "copy_sparse_to_sparse_",
     "copysign",
     "copysign_",
@@ -2592,6 +2659,7 @@ __all__ = [
     "cudnn_rnn_flatten_weight",
     "cudnn_rnn_flatten_weight_out",
     "cummax",
+    "cummax_helper",
     "cummaxmin_backward",
     "cummin",
     "cumprod",
@@ -2625,7 +2693,9 @@ __all__ = [
     "digamma_backward",
     "dim",
     "dim_arange",
+    "dimI",
     "dimV",
+    "dirichlet_grad",
     "dist",
     "div_backward",
     "div_mode",
@@ -2637,6 +2707,8 @@ __all__ = [
     "dropout",
     "dropout_",
     "dstack",
+    "dyn_quant_matmul_4bit",
+    "dyn_quant_pack_4bit_weight",
     "efficient_attention_backward",
     "einsum",
     "elu",
@@ -2646,6 +2718,8 @@ __all__ = [
     "embedding",
     "embedding_backward",
     "embedding_bag",
+    "embedding_bag_per_sample_weights_backward",
+    "embedding_bag_sparse_backward",
     "embedding_dense_backward",
     "embedding_renorm_",
     "embedding_renorm_backward",
@@ -2680,6 +2754,9 @@ __all__ = [
     "exponential_",
     "eye",
     "eye_m",
+    "fake_quantize_learnable_per_channel_affine",
+    "fake_quantize_learnable_per_channel_affine_backward",
+    "fake_quantize_learnable_per_tensor_affine_backward",
     "fake_quantize_per_channel_affine",
     "fake_quantize_per_channel_affine_cachemask",
     "fake_quantize_per_channel_affine_cachemask_backward",
@@ -2688,6 +2765,7 @@ __all__ = [
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_backward",
     "fake_quantize_per_tensor_affine_cachemask_out",
+    "fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
     "feature_alpha_dropout",
     "feature_alpha_dropout_",
     "feature_dropout",
@@ -2697,6 +2775,7 @@ __all__ = [
     "fft_irfftn",
     "fft_rfft",
     "fill_diagonal_",
+    "fill_mem_eff_dropout_mask_",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",
@@ -2749,11 +2828,16 @@ __all__ = [
     "frobenius_norm",
     "full",
     "full_like",
+    "functional_sym_constrain_range",
+    "functional_sym_constrain_range_for_size",
+    "fused_adagrad_",
+    "fused_adam",
     "fused_deepseek_v4_qnorm_rope_kv_rope_insert",
     "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
     "gather",
     "gather_backward",
+    "gather_sparse_backward",
     "gcd",
     "gcd_",
     "gcd_out",
@@ -2829,6 +2913,7 @@ __all__ = [
     "hardtanh_",
     "hardtanh_backward",
     "hardtanh_out",
+    "has_compatible_shallow_copy_type",
     "has_same_storage_numel",
     "hash_tensor",
     "heaviside",
@@ -2838,6 +2923,10 @@ __all__ = [
     "histogram_bin_ct",
     "histogram_bins_tensor",
     "histogramdd",
+    "histogramdd_from_bin_cts",
+    "histogramdd_from_bin_cts_out",
+    "histogramdd_from_bin_tensors",
+    "histogramdd_from_bin_tensors_out",
     "hspmm",
     "hstack",
     "huber_loss",
@@ -2891,6 +2980,8 @@ __all__ = [
     "inverse",
     "ior_scalar",
     "ior_tensor",
+    "is_all_true",
+    "is_any_true",
     "is_nonzero",
     "is_same_size",
     "isclose",
@@ -3018,6 +3109,7 @@ __all__ = [
     "linear",
     "linear_backward",
     "linspace",
+    "list_to_tensor",
     "log",
     "log10",
     "log10_",
@@ -3074,6 +3166,7 @@ __all__ = [
     "lu_solve_out",
     "lu_unpack",
     "lu_unpack_out",
+    "lu_with_info",
     "margin_ranking_loss",
     "masked_fill",
     "masked_fill_",
@@ -3082,6 +3175,8 @@ __all__ = [
     "masked_scatter_backward",
     "masked_select",
     "masked_select_backward",
+    "masked_softmax",
+    "masked_softmax_backward",
     "matmul_backward",
     "matmul_bias_activation",
     "matrix_exp",

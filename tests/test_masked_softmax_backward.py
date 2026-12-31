@@ -65,7 +65,7 @@ def test_masked_softmax_backward(shape_dim, dtype):
         ref_grad_output, ref_output, ref_mask, dim
     )
 
-    res_grad_input = flag_gems._masked_softmax_backward(grad_output, output, mask, dim)
+    res_grad_input = flag_gems.masked_softmax_backward(grad_output, output, mask, dim)
 
     assert isinstance(res_grad_input, torch.Tensor)
     assert res_grad_input.device == grad_output.device

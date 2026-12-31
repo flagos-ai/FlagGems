@@ -39,9 +39,14 @@ Two dispatch paths, both streaming the channel as [BN, BLOCK_S] tiles
   This fills the device when the channel count alone is far below the SM count.
 """
 
+import logging
+import warnings
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -322,7 +327,7 @@ def _pick_split(N, S):
     return block_s, bn, 16
 
 
-def _batch_norm_with_update_functional(
+def batch_norm_with_update_functional(
     input,
     weight=None,
     bias=None,
@@ -331,6 +336,7 @@ def _batch_norm_with_update_functional(
     momentum=0.1,
     eps=1e-05,
 ):
+    logger.debug("GEMS_ILUVATAR BATCH_NORM_WITH_UPDATE_FUNCTIONAL")
     shape = input.shape
     N = shape[0]
     C = shape[1]
@@ -466,4 +472,21 @@ def _batch_norm_with_update_functional(
     return out, save_mean, save_invstd, reserve, rm_out, rv_out
 
 
-_batch_norm_with_update_functional = _batch_norm_with_update_functional
+def _batch_norm_with_update_functional(
+    input,
+    weight=None,
+    bias=None,
+    running_mean=None,
+    running_var=None,
+    momentum=0.1,
+    eps=1e-05,
+):
+    warnings.warn(
+        "_batch_norm_with_update_functional is deprecated and will be removed in a future release; "
+        "use batch_norm_with_update_functional instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return batch_norm_with_update_functional(
+        input, weight, bias, running_mean, running_var, momentum, eps
+    )
