@@ -38,6 +38,27 @@ else:
 random.seed(time.time() // 100)
 
 
+@pytest.mark.softmax
+@pytest.mark.softmax_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP64")
+@pytest.mark.parametrize(
+    "shape, dim", [((5, 7), -1), ((4, 128, 32), 1), ((3, 8193), 1)]
+)
+def test_hygon_softmax_fp64_forward_backward(shape, dim):
+    # A double output alone does not guarantee double reduction precision (#8744).
+    gen = torch.Generator().manual_seed(8744)
+    x = torch.randn(shape, dtype=torch.float64, generator=gen)
+    grad = torch.randn(shape, dtype=x.dtype, generator=gen)
+    expected = torch.softmax(x, dim)
+    expected_grad = torch.ops.aten._softmax_backward_data(grad, expected, dim, x.dtype)
+    actual = flag_gems.softmax(x.to(flag_gems.device), dim)
+    actual_grad = flag_gems.softmax_backward(
+        grad.to(actual.device), actual, dim, x.dtype
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=1e-12, atol=1e-12)
+
+
 # Regression test for issue #6109: `softmax_heur_tile_n_inner` used to return
 # next_power_of_2(N) for every N up to 32768, so rows of 16385..32768 widened to
 # a 32768-element tile.  The ONE_TILE_PER_CTA branch of `softmax_kernel_inner`
@@ -364,15 +385,32 @@ def test_softmax_backward_kernel_attribution(dtype):
         assert result.data_ptr() == launch.call_args.args[2].data_ptr()
         return
 
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    activity = ProfilerActivity.CUDA
+    if flag_gems.vendor_name == "hygon":
+        activities = supported_activities()
+        activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
+        if activity not in activities:
+            activity = getattr(ProfilerActivity, "PrivateUse1", None)
+        if activity not in activities:
+            pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
+
+        flag_gems.softmax_backward(grad, saved_out, 0, dtype)
+        flag_gems.runtime.torch_device_fn.synchronize()
+    with profile(activities=[activity]) as prof:
         flag_gems.softmax_backward(grad, saved_out, 0, dtype)
         flag_gems.runtime.torch_device_fn.synchronize()
 
     launches = {
         event.key for event in prof.key_averages() if event.device_time_total > 0
     }
+    if flag_gems.vendor_name == "hygon" and not saved_out.is_cuda:
+        assert [
+            name for name in launches if "softmax_backward_kernel_inner" in name
+        ], launches
+        return
+
     assert [
         name for name in launches if "softmax_backward_split_reduce" in name
     ], launches
