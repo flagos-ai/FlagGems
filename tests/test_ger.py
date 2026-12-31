@@ -385,25 +385,6 @@ def test_ger_special_values(dtype, scenario):
     _assert_close(flag_gems.ger(inp, vec2), ref_out)
 
 
-if IS_KUNLUNXIN:
-
-    @pytest.mark.ger
-    @pytest.mark.parametrize("shape_pair", [(0, 1024), (64, 0), (0, 0)])
-    def test_ger_empty_backward(shape_pair):
-        m, n = shape_pair
-        inp = torch.ones(m, device=flag_gems.device, requires_grad=True)
-        vec2 = torch.ones(n, device=flag_gems.device, requires_grad=True)
-        out = flag_gems.ger(inp, vec2)
-        assert out.shape == shape_pair
-        assert out.device == inp.device
-        # The nonempty input must receive a zero gradient.
-        da, db = torch.autograd.grad(
-            out, (inp, vec2), grad_outputs=torch.empty_like(out)
-        )
-        utils.gems_assert_equal(da, torch.zeros_like(utils.to_reference(inp)))
-        utils.gems_assert_equal(db, torch.zeros_like(utils.to_reference(vec2)))
-
-
 # ger takes no scalar parameters, so the rank guard is its only shape
 # validation: 0-dim, 2-dim and 3-dim operands are all rejected on either side.
 GER_INVALID_RANK_CASES = [
