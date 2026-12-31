@@ -35,10 +35,10 @@ def offset(linear, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
 
 
 @triton.jit
-def copy_storage_kernel(INP, OUT, N: tl.constexpr, BASE: tl.constexpr, B: tl.constexpr):
+def copy_storage_kernel(INP, OUT, N: tl.constexpr, B: tl.constexpr):
     i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
-    value = tl.load(INP + i - BASE, i < N, other=0)
-    tl.store(OUT + i - BASE, value, i < N)
+    value = tl.load(INP + i, i < N, other=0)
+    tl.store(OUT + i, value, i < N)
 
 
 @triton.jit
@@ -180,16 +180,14 @@ def stripe_forward(self, src, dim, start, stop, step, select=False):
             # padding, and retains the input view's offset as well as its strides.
             n = self.untyped_storage().nbytes() // self.element_size()
             storage = torch.empty((n,), dtype=self.dtype, device=self.device)
+            if n:
+                # Buffer loads cannot address bytes before the view pointer.
+                source = (
+                    self.as_strided((n,), (1,), 0) if self.storage_offset() else self
+                )
+                copy_storage_kernel[(triton.cdiv(n, 256),)](source, storage, n, 256)
             # Preserve storage metadata without returning a custom-Function view.
             out = storage.as_strided_(self.shape, self.stride(), self.storage_offset())
-            if n:
-                copy_storage_kernel[(triton.cdiv(n, 256),)](
-                    self,
-                    out,
-                    n,
-                    self.storage_offset(),
-                    256,
-                )
         strides = list(out.stride())
         if select:
             strides.pop(dim)

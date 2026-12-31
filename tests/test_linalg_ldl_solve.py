@@ -5,6 +5,14 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+if flag_gems.vendor_name == "ascend":
+    pytestmark = pytest.mark.xfail(
+        raises=pytest.RaisesExc(match="PlanMemory Traverse IR Failed"),
+        reason="Ascend cannot plan memory for the generic LDL solve kernel",
+    )
+
 # Test for linalg_ldl_solve
 LDL_SOLVE_SHAPES = [
     (4, 4),
@@ -18,15 +26,26 @@ LDL_SOLVE_SHAPES = [
 
 
 # CUDA ldl_factor_ex used to build LD supports float32/float64/complex64/complex128 here.
-# Only collect the dtypes the current device can actually run: complex128 needs
-# both complex and fp64 support.
+# KunlunXin checks native factorization support in _skip_unsupported_dtype.
+LDL_SOLVE_COMPLEX_SUPPORTED = utils.complex_is_supported and utils.fp64_is_supported
 LDL_SOLVE_DTYPES = [torch.float32]
-if utils.fp64_is_supported:
+if IS_KUNLUNXIN or utils.fp64_is_supported:
     LDL_SOLVE_DTYPES.append(torch.float64)
-if utils.complex_is_supported:
+if IS_KUNLUNXIN or utils.complex_is_supported:
     LDL_SOLVE_DTYPES.append(torch.complex64)
-    if utils.fp64_is_supported:
-        LDL_SOLVE_DTYPES.append(torch.complex128)
+if LDL_SOLVE_COMPLEX_SUPPORTED:
+    LDL_SOLVE_DTYPES.append(torch.complex128)
+
+
+def _skip_unsupported_dtype(dtype):
+    if not IS_KUNLUNXIN:
+        return
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("native LDL path does not provide float64 support on this device")
+    if dtype == torch.complex64 and not LDL_SOLVE_COMPLEX_SUPPORTED:
+        pytest.skip(
+            "native LDL factorization path does not support complex64 on this device"
+        )
 
 
 def _make_ldl_inputs(batch_shape, n, k, dtype, device):
@@ -63,6 +82,7 @@ def _reference_ldl_solve(LD, pivots, B):
 @pytest.mark.parametrize("shape", LDL_SOLVE_SHAPES)
 @pytest.mark.parametrize("dtype", LDL_SOLVE_DTYPES)
 def test_linalg_ldl_solve(shape, dtype):
+    _skip_unsupported_dtype(dtype)
     n, k = shape
     A, B = _make_ldl_inputs((), n, k, dtype, flag_gems.device)
 
@@ -85,6 +105,7 @@ def test_linalg_ldl_solve(shape, dtype):
 @pytest.mark.parametrize("shape", LDL_SOLVE_SHAPES)
 @pytest.mark.parametrize("dtype", LDL_SOLVE_DTYPES)
 def test_linalg_ldl_solve_batched(shape, dtype):
+    _skip_unsupported_dtype(dtype)
     batch_size = 4
     n, k = shape
     A, B = _make_ldl_inputs((batch_size,), n, k, dtype, flag_gems.device)
