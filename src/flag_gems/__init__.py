@@ -2662,7 +2662,16 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("mvlgamma", mvlgamma),
+    (
+        "mvlgamma",
+        mvlgamma,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if mvlgamma is _ops.mvlgamma
+            else ()
+        ),
+    ),
     ("mvlgamma_", mvlgamma_),
     (
         "nan_to_num",

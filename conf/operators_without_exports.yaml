@@ -167,6 +167,7 @@
 - normal_backward
 - normal_backward_
 - normal_float_float_
+- ormqr_backward
 - pack_padded_sequence
 - pad_circular
 - pad_enum
@@ -177,7 +178,6 @@
 - pixel_shuffle_backward
 - pixel_unshuffle_backward
 - poisson_backward
-- polar_backward
 - polygamma_backward
 - polygamma_backward_
 - pow_backward
@@ -197,7 +197,6 @@
 - rshift_scalar_out
 - rshift_tensor
 - rshift_tensor_out
-- safe_softmax
 - sample_dirichlet
 - scaled_dot_product_attention_math
 - scaled_dot_product_attention_math_for_mps
@@ -240,7 +239,6 @@
 - stack_backward
 - std_backward
 - std_mean_backward
-- sub_backward
 - sum_backward
 - take_backward
 - tan_backward
@@ -256,7 +254,6 @@
 - trilinear_out
 - underscore_linalg_det
 - underscore_sobol_engine_scramble_
-- unique2
 - unsafe_masked_index_put_accumulate
 - upsample_bicubic2d_aa
 - upsample_bicubic2d_aa_backward
