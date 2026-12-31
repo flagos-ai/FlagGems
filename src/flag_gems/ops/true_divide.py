@@ -20,8 +20,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.div import true_divide as _div_true_divide
-from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 from flag_gems.runtime import device
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 
 logger = logging.getLogger(__name__)
 
