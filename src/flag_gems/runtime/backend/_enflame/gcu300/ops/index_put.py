@@ -234,12 +234,12 @@ def generate_index_put_row_kernel(
 ):
     """Single-row kernel used when the MMU guard forbids multi-row tiles.
 
-    GCU300 has no ``tt.atomic_rmw`` lowering, and the tiled kernel with
-    ``BLOCK_SIZE0 == 1`` runs out of registers when it keeps a row loop
-    (FlagGems #8532/#8533).  This variant splits work over the inner-dimension
-    blocks and walks the indexed rows sequentially inside each program, so
-    duplicate scatter indices accumulate deterministically and no row-level
-    register-heavy tile is launched.
+    The tiled kernel above keeps a ``tl.range`` row loop.  With
+    ``BLOCK_SIZE0 == 1`` (forced by the 512 MiB scatter-span guard) that loop
+    makes llc run out of registers on GCU300 (FlagGems #8532/#8533).  This
+    variant walks exactly one indexed row per program: the row comes from the
+    grid (x/z), the inner dimension keeps the grid-stride loop, and there is
+    no row loop in the body.
     """
     code.writeline("@libentry()")
     code.writeline("@triton.jit")
@@ -267,45 +267,45 @@ def generate_index_put_row_kernel(
     code.writeline("):")
 
     with code.indent():
+        # Keep every value used by the tile masks a block.  With a scalar
+        # `row` the GCU300 backend drops the scalar term when it combines
+        # mask0/index_mask with the block mask, so programs from the z-chunk
+        # grid (row >= M) additionally scatters `other=0`-loaded values into
+        # element 0.  A [1, 1] block mirrors the tiled kernel's
+        # BLOCK_SIZE0 == 1 layout without keeping the row loop.
+        code.writeline("row = tl.program_id(0) + tl.program_id(2) * tl.num_programs(0)")
+        code.writeline("rows = row + tl.arange(0, 1)[:, None]")
+        code.writeline("mask0 = rows < M")
+        code.newline()
+        code.writeline("cur_idx = rows")
+        for i in range(index_rank - 1, -1, -1):
+            code.writeline(f"indices_idx{i} = cur_idx % indices0_shape{i}")
+            code.writeline(f"cur_idx = cur_idx // indices0_shape{i}")
+        code.newline()
+        for i in range(indices_len):
+            comp = [f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)]
+            code.writeline(
+                f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
+            )
+        code.newline()
+        index_mask = [
+            f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
+            for i in range(indices_len)
+        ]
+        code.writeline(f"index_mask = {' & '.join(index_mask)}")
+        code.newline()
+        code.writeline("num_pid1 = tl.num_programs(1)")
         code.writeline("num_blocks_n = (N + BLOCK_SIZE1 - 1) // BLOCK_SIZE1")
-        code.writeline("num_progs = tl.num_programs(0)")
         code.writeline(
-            "for block_n in range(tl.program_id(0), num_blocks_n, num_progs):"
+            "for pid1 in tl.range(tl.program_id(1), num_blocks_n, num_pid1):"
         )
         with code.indent():
             code.writeline(
-                "offset1 = block_n * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]"
+                "offset1 = pid1 * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]"
             )
-            code.newline()
-            code.writeline("for row_idx in range(0, M):")
-            with code.indent():
-                code.writeline("rows = row_idx + tl.arange(0, 1)[:, None]")
-                code.writeline("mask0 = rows < M")
-                code.newline()
-                code.writeline("cur_idx = rows")
-                for i in range(index_rank - 1, -1, -1):
-                    code.writeline(f"indices_idx{i} = cur_idx % indices0_shape{i}")
-                    code.writeline(f"cur_idx = cur_idx // indices0_shape{i}")
-                code.newline()
-                for i in range(indices_len):
-                    comp = [
-                        f"indices_idx{j} * indices{i}_stride{j}"
-                        for j in range(index_rank)
-                    ]
-                    code.writeline(
-                        f"cur_index{i} = tl.load(indices{i}_ptr + "
-                        f"{' + '.join(comp)}, mask=mask0, other=0)"
-                    )
-                code.newline()
-                index_mask = [
-                    f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
-                    for i in range(indices_len)
-                ]
-                code.writeline(f"index_mask = {' & '.join(index_mask)}")
-                code.newline()
-                _gen_kernel_inner_body(
-                    inp_rank, indices_len, index_rank, code, block_offsets=True
-                )
+            _gen_kernel_inner_body(
+                inp_rank, indices_len, index_rank, code, block_offsets=True
+            )
 
     code.newline()
     code.newline()
@@ -346,7 +346,9 @@ def generate_index_put_wrapper(
                 code.writeline("block_size1 = meta['BLOCK_SIZE1']")
                 code.writeline("return (")
                 with code.indent():
-                    code.writeline("min(triton.cdiv(N, block_size1), 65535),")
+                    code.writeline("min(M, 65535),")
+                    code.writeline("min(triton.cdiv(N, block_size1), 255),")
+                    code.writeline("max(1, triton.cdiv(M, 65535)),")
                 code.writeline(")")
             code.newline()
             code.writeline(f"{row_kernel_name}[grid_row](")
