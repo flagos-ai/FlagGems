@@ -92,7 +92,7 @@ def test_efficientzerotensor(monkeypatch):
     # native baseline stays a C++ factory. Other vendors keep the original
     # use_gems path.
     gems_op = (
-        flag_gems._efficientzerotensor if flag_gems.vendor_name == "kunlunxin" else None
+        flag_gems.efficientzerotensor if flag_gems.vendor_name == "kunlunxin" else None
     )
     bench = EfficientZeroTensorBenchmark(
         op_name="efficientzerotensor",

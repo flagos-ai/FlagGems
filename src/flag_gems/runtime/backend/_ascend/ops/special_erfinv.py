@@ -78,6 +78,14 @@ def _erfinv_kernel(
     else:
         y = _erfinv_poly7(x)
 
+    # erfinv(±1) = ±inf and |x| > 1 / NaN → nan, matching ATen semantics; the
+    # polynomial fit only covers (-0.9, 0.9) and returns a finite garbage value
+    # at the ±1 poles (e.g. poly5(-1) ≈ -1.644 instead of -inf).
+    y = tl.where(x != x, float("nan"), y)
+    y = tl.where(tl.abs(x) > 1.0, float("nan"), y)
+    y = tl.where(x == 1.0, float("inf"), y)
+    y = tl.where(x == -1.0, float("-inf"), y)
+
     if EVEN:
         tl.store(out_ptr + offsets, y.to(out_ptr.dtype.element_ty))
     else:
@@ -86,7 +94,11 @@ def _erfinv_kernel(
 
 def special_erfinv(x):
     logger.debug("GEMS_ASCEND SPECIAL_ERFINV")
-    out = torch.empty_like(x)
+    # ATen INT_TO_FLOAT promotion: integral inputs promote to the default
+    # float dtype; writing back into the input dtype would truncate
+    # erfinv(1)=inf into a garbage integer.
+    out_dtype = torch.float32 if not x.is_floating_point() else x.dtype
+    out = torch.empty(x.shape, dtype=out_dtype, device=x.device)
     n = x.numel()
     BLOCK_SIZE = 16384 if n >= 16384 else 1024
     grid = (triton.cdiv(n, BLOCK_SIZE),)
