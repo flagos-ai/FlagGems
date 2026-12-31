@@ -19,6 +19,7 @@ from .linspace import linspace
 from .ones import ones
 from .ones_like import ones_like
 from .select_backward import select_backward
+from .slice_scatter import slice_scatter
 
 __all__ = [
     "arange",
@@ -28,4 +29,5 @@ __all__ = [
     "ones",
     "ones_like",
     "select_backward",
+    "slice_scatter",
 ]
