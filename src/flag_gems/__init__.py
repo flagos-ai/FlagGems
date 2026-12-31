@@ -362,7 +362,7 @@ _FULL_CONFIG = (
     ("_dyn_quant_matmul_4bit", _dyn_quant_matmul_4bit),
     ("_dyn_quant_pack_4bit_weight", _dyn_quant_pack_4bit_weight),
     ("_efficient_attention_backward", efficient_attention_backward),
-    ("_efficientzerotensor", _efficientzerotensor),
+    ("_efficientzerotensor", efficientzerotensor),
     (
         "_efficientzerotensor.out",
         _efficientzerotensor_out,
@@ -2198,7 +2198,7 @@ _FULL_CONFIG = (
         "index_backward",
         index_backward,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "index_copy",
@@ -3397,7 +3397,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("special_i1.out", special_i1_out),
-    ("special_i1e", special_i1e),
+    (
+        "special_i1e",
+        _ops.special_i1e,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_i1e.out", special_i1e_out),
     ("special_laguerre_polynomial_l", special_laguerre_polynomial_l),
     ("special_laguerre_polynomial_l.n_scalar", special_laguerre_polynomial_l),

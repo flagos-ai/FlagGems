@@ -57,7 +57,6 @@
 - div_tensor_
 - dyn_quant_matmul_4bit
 - dyn_quant_pack_4bit_weight
-- efficientzerotensor
 - embedding_bag_backward
 - embedding_bag_forward_only
 - embedding_bag_per_sample_weights_backward
@@ -220,7 +219,6 @@
 - sparse_addmm_out
 - sparse_compressed_tensor_backward
 - sparse_mask_backward
-- sparse_mask_projection
 - sparse_mm
 - sparse_mm_reduce_impl
 - sparse_mm_reduce_impl_backward
