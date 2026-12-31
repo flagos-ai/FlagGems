@@ -15,16 +15,39 @@
 import logging
 
 import triton
+import triton.language as tl
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
 
+def _unwrap_if_constexpr(val):
+    return val.value if isinstance(val, tl.constexpr) else val
+
+
+@tl.constexpr
+def _get_uint_dtype(num_bits):
+    num_bits = _unwrap_if_constexpr(num_bits)
+    return tl.core.get_int_dtype(num_bits, False)
+
+
+@tl.constexpr
+def _get_sign_bit_mask(num_bits):
+    num_bits = _unwrap_if_constexpr(num_bits)
+    return 1 << (num_bits - 1)
+
+
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def neg_func(x):
-    return -x
+    # Flip the sign bit directly: unary `-x` (and `0.0 - x`) drops the sign of
+    # zero on this backend, breaking the signed-zero contract.
+    num_bits: tl.constexpr = x.dtype.primitive_bitwidth
+    uint_dtype = _get_uint_dtype(num_bits)
+    sign_bit_mask: tl.constexpr = _get_sign_bit_mask(num_bits)
+    x_u = x.to(uint_dtype, bitcast=True)
+    return (x_u ^ sign_bit_mask).to(x.dtype, bitcast=True)
 
 
 def neg(A):
