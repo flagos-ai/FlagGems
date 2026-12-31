@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._nested_from_padded import _try_wrap_packed_values
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
@@ -137,6 +138,9 @@ def _nested_from_padded_and_nested_example(padded, nt_example):
             BLOCK_SIZE=1024,
         )
 
+    result = _try_wrap_packed_values(values, sizes, strides, storage_offsets)
+    if result is not None:
+        return result
     return torch.ops.aten._nested_view_from_buffer.default(
         values, sizes, strides, storage_offsets
     )
