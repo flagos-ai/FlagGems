@@ -362,7 +362,7 @@ _FULL_CONFIG = (
     ("_dyn_quant_matmul_4bit", _dyn_quant_matmul_4bit),
     ("_dyn_quant_pack_4bit_weight", _dyn_quant_pack_4bit_weight),
     ("_efficient_attention_backward", efficient_attention_backward),
-    ("_efficientzerotensor", _efficientzerotensor),
+    ("_efficientzerotensor", efficientzerotensor),
     (
         "_efficientzerotensor.out",
         _efficientzerotensor_out,
@@ -2662,7 +2662,16 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("mvlgamma", mvlgamma),
+    (
+        "mvlgamma",
+        mvlgamma,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if mvlgamma is _ops.mvlgamma
+            else ()
+        ),
+    ),
     ("mvlgamma_", mvlgamma_),
     (
         "nan_to_num",

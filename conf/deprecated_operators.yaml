@@ -1,4 +1,14 @@
 ops:
+- id: _efficientzerotensor
+  description: Deprecated alias of efficientzerotensor (kept for v5.5.0 compatibility).
+  for:
+  - _efficientzerotensor
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
 - id: apply_rotary_pos_emb
   description: 'A method to incorporate positional information into the Transformer
     architecture.
