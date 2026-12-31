@@ -199,6 +199,17 @@ def _bernoulli_zero_kernel(out, n, BLOCK: tl.constexpr, NUM_PROGRAMS: tl.constex
         tl.store(out + offs, tl.full((BLOCK,), 0, out.dtype.element_ty), mask=offs < n)
 
 
+def _zero_gradient(shape, dtype, device):
+    out = torch.empty(shape, dtype=dtype, device=device)
+    n = out.numel()
+    if n:
+        block = 2048
+        grid = (min(triton.cdiv(n, block), 1024),)
+        with torch_device_fn.device(device):
+            _bernoulli_zero_kernel[grid](out, n, BLOCK=block, NUM_PROGRAMS=grid[0])
+    return out
+
+
 class _Bernoulli(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, p, generator):
@@ -214,15 +225,36 @@ class _Bernoulli(torch.autograd.Function):
     def backward(ctx, grad):
         if ctx.zero_spec is None:
             return None, None, None
-        shape, dtype, device = ctx.zero_spec
-        out = torch.empty(shape, dtype=dtype, device=device)
-        n = out.numel()
-        if n:
-            block = 2048
-            grid = (min(triton.cdiv(n, block), 1024),)
-            with torch_device_fn.device(device):
-                _bernoulli_zero_kernel[grid](out, n, BLOCK=block, NUM_PROGRAMS=grid[0])
-        return out, None, None
+        return _zero_gradient(*ctx.zero_spec), None, None
+
+
+class _BernoulliTensor(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, p, generator):
+        from flag_gems.ops.bernoulli import bernoulli as generic_bernoulli
+        from flag_gems.ops.copy import copy_
+
+        x_spec = (x.shape, x.dtype, x.device) if ctx.needs_input_grad[0] else None
+        p_spec = (p.shape, p.dtype, p.device) if ctx.needs_input_grad[1] else None
+        ctx.gradient_factory = lambda: (
+            _zero_gradient(*x_spec) if x_spec is not None else None,
+            _zero_gradient(*p_spec) if p_spec is not None else None,
+            None,
+        )
+        copy_(x, generic_bernoulli(p.expand(x.shape), generator=generator))
+        ctx.mark_dirty(x)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad):
+        if torch.is_grad_enabled():
+            return _BernoulliTensor._backward_once(ctx, grad)
+        return ctx.gradient_factory()
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def _backward_once(ctx, grad):
+        return ctx.gradient_factory()
 
 
 def _dispatch(x, p, generator):
@@ -272,6 +304,10 @@ def bernoulli_(self, p=0.5, *, generator=None):
         raise RuntimeError("unsupported operation: tensor has internal overlap")
     if isinstance(p, torch.Tensor):
         from flag_gems.ops.bernoulli_ import bernoulli_ as generic_bernoulli_
+        from flag_gems.ops.bernoulli_ import check_inplace
 
+        check_inplace(self)
+        if torch.is_grad_enabled() and (self.requires_grad or p.requires_grad):
+            return _BernoulliTensor.apply(self, p, generator)
         return generic_bernoulli_(self, p, generator=generator)
     return _dispatch(self, float(p), generator)

@@ -24,7 +24,8 @@ from flag_gems import runtime
 from flag_gems.ops.bernoulli import bernoulli as _bernoulli_forward
 from flag_gems.ops.copy import copy_
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils.kernel_utils import PreparedLaunch, copy_tensor
+from flag_gems.utils.indexing import contiguous_strides
+from flag_gems.utils.kernel_utils import PreparedLaunch, _copy_kernel, copy_tensor
 from flag_gems.utils.random_utils import (
     philox_backend_seed_offset,
     uint_to_uniform_float,
@@ -48,28 +49,19 @@ def check_inplace(x):
         )
 
 
-@triton.jit
-def _zero_gradient_kernel(out, n, BLOCK: tl.constexpr, NUM_PROGRAMS: tl.constexpr):
-    pid = tl.program_id(0)
-    for start in range(pid * BLOCK, n, NUM_PROGRAMS * BLOCK):
-        offs = start + tl.arange(0, BLOCK)
-        tl.store(out + offs, tl.zeros((BLOCK,), out.dtype.element_ty), mask=offs < n)
-
-
 def make_zero_gradient(shape, dtype, device):
     count = volume(shape)
-    block = 2048
-    # Keep the launch small: Ascend kernels cap coreDim at 65535, and a grid
-    # sized to one program per 1K elements makes the zero-fill latency-bound on
-    # large gradients. Stride inside the kernel instead.
-    grid = min(triton.cdiv(count, block), 1024) if count else 1
-    fill = PreparedLaunch(_zero_gradient_kernel, grid, (block, grid))
+    fill = PreparedLaunch(
+        _copy_kernel,
+        triton.cdiv(count, 256),
+        (count, tuple(shape), contiguous_strides(shape), True, True, 256),
+    )
 
     def gradient():
         out = torch.empty(shape, dtype=dtype, device=device)
         if count:
             with torch_device_fn.device(device):
-                fill(out, count)
+                fill(out, out)
         return out
 
     return gradient
