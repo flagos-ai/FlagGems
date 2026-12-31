@@ -36,6 +36,24 @@ logger = logging.getLogger(__name__)
 
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_INT32_MAX = (1 << 31) - 1
+
+
+def _needs_i64(*tensors: torch.Tensor, extra_elems: int = 0) -> bool:
+    if extra_elems > _INT32_MAX:
+        return True
+    for t in tensors:
+        if t.numel() > _INT32_MAX:
+            return True
+        if t.numel() > 0:
+            max_off = sum(
+                (dim - 1) * abs(stride)
+                for dim, stride in zip(t.shape, t.stride())
+                if dim > 1
+            )
+            if max_off > _INT32_MAX:
+                return True
+    return False
 
 
 def _p2(x):
@@ -64,11 +82,13 @@ def _wn_fwd_first_kernel(
     BLOCK_Q: tl.constexpr,
     SINGLE: tl.constexpr,
     STORE_NORM: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    rows = pid * BLOCK_S + tl.arange(0, BLOCK_S)
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    pid = tl.program_id(0).to(IDX)
+    rows = pid * BLOCK_S + tl.arange(0, BLOCK_S).to(IDX)
     rmask = rows < S
-    q = tl.arange(0, BLOCK_Q)
+    q = tl.arange(0, BLOCK_Q).to(IDX)
     if SINGLE:
         mask = rmask[:, None] & (q < Q)[None, :]
         off = rows[:, None] * sN + q[None, :] * sQ
@@ -82,8 +102,8 @@ def _wn_fwd_first_kernel(
             tl.store(norm_ptr + rows, n, mask=rmask)
     else:
         acc = tl.zeros([BLOCK_S], dtype=tl.float32)
-        for base in range(0, Q, BLOCK_Q):
-            qo = base + q
+        for base in range(0, tl.cast(Q, IDX), BLOCK_Q):
+            qo = q + base
             mask = rmask[:, None] & (qo < Q)[None, :]
             x = tl.load(
                 v_ptr + rows[:, None] * sN + qo[None, :] * sQ, mask=mask, other=0.0
@@ -94,8 +114,8 @@ def _wn_fwd_first_kernel(
         d = gv / n
         if STORE_NORM:
             tl.store(norm_ptr + rows, n, mask=rmask)
-        for base in range(0, Q, BLOCK_Q):
-            qo = base + q
+        for base in range(0, tl.cast(Q, IDX), BLOCK_Q):
+            qo = q + base
             mask = rmask[:, None] & (qo < Q)[None, :]
             x = tl.load(
                 v_ptr + rows[:, None] * sN + qo[None, :] * sQ, mask=mask, other=0.0
@@ -120,11 +140,13 @@ def _wn_fwd_last_kernel(
     BLOCK_K: tl.constexpr,
     SINGLE: tl.constexpr,
     STORE_NORM: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    cols = pid * BLOCK_K + tl.arange(0, BLOCK_K)
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    pid = tl.program_id(0).to(IDX)
+    cols = pid * BLOCK_K + tl.arange(0, BLOCK_K).to(IDX)
     cmask = cols < K
-    mv = tl.arange(0, BLOCK_M)
+    mv = tl.arange(0, BLOCK_M).to(IDX)
     if SINGLE:
         mask = (mv[:, None] < M) & cmask[None, :]
         off = mv[:, None] * sP + cols[None, :] * sN
@@ -138,8 +160,8 @@ def _wn_fwd_last_kernel(
             tl.store(norm_ptr + cols, n, mask=cmask)
     else:
         acc = tl.zeros([BLOCK_K], dtype=tl.float32)
-        for base in range(0, M, BLOCK_M):
-            mo = base + mv
+        for base in range(0, tl.cast(M, IDX), BLOCK_M):
+            mo = mv + base
             mask = (mo[:, None] < M) & cmask[None, :]
             x = tl.load(
                 v_ptr + mo[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0
@@ -150,8 +172,8 @@ def _wn_fwd_last_kernel(
         d = gv / n
         if STORE_NORM:
             tl.store(norm_ptr + cols, n, mask=cmask)
-        for base in range(0, M, BLOCK_M):
-            mo = base + mv
+        for base in range(0, tl.cast(M, IDX), BLOCK_M):
+            mo = mv + base
             mask = (mo[:, None] < M) & cmask[None, :]
             x = tl.load(
                 v_ptr + mo[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0
@@ -172,17 +194,19 @@ def _wn_fwd_last_part_kernel(
     CHUNK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
     """Partial |v|^2 over a contiguous row chunk of one column block."""
-    pc = tl.program_id(0)
-    pk = tl.program_id(1)
-    cols = pk * BLOCK_K + tl.arange(0, BLOCK_K)
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    pc = tl.program_id(0).to(IDX)
+    pk = tl.program_id(1).to(IDX)
+    cols = pk * BLOCK_K + tl.arange(0, BLOCK_K).to(IDX)
     cmask = cols < K
-    mv = tl.arange(0, BLOCK_M)
+    mv = tl.arange(0, BLOCK_M).to(IDX)
     base0 = pc * CHUNK
     acc = tl.zeros([BLOCK_K], dtype=tl.float32)
     for base in range(0, CHUNK, BLOCK_M):
-        mo = base0 + base + mv
+        mo = mv + base0 + base
         mask = (mo[:, None] < M) & cmask[None, :]
         x = tl.load(
             v_ptr + mo[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0
@@ -203,11 +227,13 @@ def _wn_fwd_last_finish_kernel(
     BLOCK_C: tl.constexpr,
     BLOCK_K: tl.constexpr,
     STORE_NORM: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    cols = pid * BLOCK_K + tl.arange(0, BLOCK_K)
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    pid = tl.program_id(0).to(IDX)
+    cols = pid * BLOCK_K + tl.arange(0, BLOCK_K).to(IDX)
     cmask = cols < K
-    ci = tl.arange(0, BLOCK_C)
+    ci = tl.arange(0, BLOCK_C).to(IDX)
     mask = (ci < NCHUNK)[:, None] & cmask[None, :]
     p = tl.load(part_ptr + ci[:, None] * K + cols[None, :], mask=mask, other=0.0)
     n = tl.sqrt(tl.sum(p, axis=0))
@@ -228,12 +254,14 @@ def _wn_fwd_last_scale_kernel(
     sN: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
-    pm = tl.program_id(0)
-    pk = tl.program_id(1)
-    cols = pk * BLOCK_K + tl.arange(0, BLOCK_K)
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    pm = tl.program_id(0).to(IDX)
+    pk = tl.program_id(1).to(IDX)
+    cols = pk * BLOCK_K + tl.arange(0, BLOCK_K).to(IDX)
     cmask = cols < K
-    mo = pm * BLOCK_M + tl.arange(0, BLOCK_M)
+    mo = pm * BLOCK_M + tl.arange(0, BLOCK_M).to(IDX)
     mask = (mo[:, None] < M) & cmask[None, :]
     x = tl.load(v_ptr + mo[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0).to(
         tl.float32
@@ -257,13 +285,15 @@ def _wn_fwd_mid_kernel(
     gs,
     BLOCK_T: tl.constexpr,
     STORE_NORM: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
-    n = tl.program_id(0)
-    t = tl.arange(0, BLOCK_T)
-    total = P * Q
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    n = tl.program_id(0).to(IDX)
+    t = tl.arange(0, BLOCK_T).to(IDX)
+    total = tl.cast(P, IDX) * Q
     acc = 0.0
     for base in range(0, total, BLOCK_T):
-        to = base + t
+        to = t + base
         mask = to < total
         p = to // Q
         q = to % Q
@@ -277,7 +307,7 @@ def _wn_fwd_mid_kernel(
     if STORE_NORM:
         tl.store(norm_ptr + n, norm)
     for base in range(0, total, BLOCK_T):
-        to = base + t
+        to = t + base
         mask = to < total
         p = to // Q
         q = to % Q
@@ -309,11 +339,13 @@ def _wn_bwd_first_kernel(
     BLOCK_S: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     SINGLE: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    rows = pid * BLOCK_S + tl.arange(0, BLOCK_S)
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    pid = tl.program_id(0).to(IDX)
+    rows = pid * BLOCK_S + tl.arange(0, BLOCK_S).to(IDX)
     rmask = rows < S
-    q = tl.arange(0, BLOCK_Q)
+    q = tl.arange(0, BLOCK_Q).to(IDX)
     n = tl.load(n_ptr + rows, mask=rmask, other=1.0).to(tl.float32)
     inv = 1.0 / n
     inv3 = inv * inv * inv
@@ -330,8 +362,8 @@ def _wn_bwd_first_kernel(
         tl.store(gg_ptr + rows * ggs, dot * inv, mask=rmask)
     else:
         acc = tl.zeros([BLOCK_S], dtype=tl.float32)
-        for base in range(0, Q, BLOCK_Q):
-            qo = base + q
+        for base in range(0, tl.cast(Q, IDX), BLOCK_Q):
+            qo = q + base
             mask = rmask[:, None] & (qo < Q)[None, :]
             x = tl.load(v_ptr + vb + qo[None, :] * sQ, mask=mask, other=0.0).to(
                 tl.float32
@@ -340,8 +372,8 @@ def _wn_bwd_first_kernel(
                 tl.float32
             )
             acc += tl.sum(x * w, axis=1)
-        for base in range(0, Q, BLOCK_Q):
-            qo = base + q
+        for base in range(0, tl.cast(Q, IDX), BLOCK_Q):
+            qo = q + base
             mask = rmask[:, None] & (qo < Q)[None, :]
             x = tl.load(v_ptr + vb + qo[None, :] * sQ, mask=mask, other=0.0).to(
                 tl.float32
@@ -373,11 +405,13 @@ def _wn_bwd_last_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     SINGLE: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    cols = pid * BLOCK_K + tl.arange(0, BLOCK_K)
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    pid = tl.program_id(0).to(IDX)
+    cols = pid * BLOCK_K + tl.arange(0, BLOCK_K).to(IDX)
     cmask = cols < K
-    mv = tl.arange(0, BLOCK_M)
+    mv = tl.arange(0, BLOCK_M).to(IDX)
     n = tl.load(n_ptr + cols, mask=cmask, other=1.0).to(tl.float32)
     inv = 1.0 / n
     inv3 = inv * inv * inv
@@ -396,8 +430,8 @@ def _wn_bwd_last_kernel(
         tl.store(gg_ptr + cols * ggs, dot * inv, mask=cmask)
     else:
         acc = tl.zeros([BLOCK_K], dtype=tl.float32)
-        for base in range(0, M, BLOCK_M):
-            mo = base + mv
+        for base in range(0, tl.cast(M, IDX), BLOCK_M):
+            mo = mv + base
             mask = (mo[:, None] < M) & cmask[None, :]
             x = tl.load(
                 v_ptr + mo[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0
@@ -406,8 +440,8 @@ def _wn_bwd_last_kernel(
                 w_ptr + mo[:, None] * wsP + cols[None, :] * wsN, mask=mask, other=0.0
             ).to(tl.float32)
             acc += tl.sum(x * w, axis=0)
-        for base in range(0, M, BLOCK_M):
-            mo = base + mv
+        for base in range(0, tl.cast(M, IDX), BLOCK_M):
+            mo = mv + base
             mask = (mo[:, None] < M) & cmask[None, :]
             x = tl.load(
                 v_ptr + mo[:, None] * sP + cols[None, :] * sN, mask=mask, other=0.0
@@ -440,17 +474,19 @@ def _wn_bwd_mid_kernel(
     gs,
     ggs,
     BLOCK_T: tl.constexpr,
+    USE_I64: tl.constexpr = False,
 ):
-    n = tl.program_id(0)
-    t = tl.arange(0, BLOCK_T)
-    total = P * Q
+    IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
+    n = tl.program_id(0).to(IDX)
+    t = tl.arange(0, BLOCK_T).to(IDX)
+    total = tl.cast(P, IDX) * Q
     norm = tl.load(n_ptr + n).to(tl.float32)
     inv = 1.0 / norm
     inv3 = inv * inv * inv
     gv = tl.load(g_ptr + n * gs).to(tl.float32)
     acc = 0.0
     for base in range(0, total, BLOCK_T):
-        to = base + t
+        to = t + base
         mask = to < total
         p = to // Q
         q = to % Q
@@ -462,7 +498,7 @@ def _wn_bwd_mid_kernel(
         )
         acc = acc + tl.sum(x * w)
     for base in range(0, total, BLOCK_T):
-        to = base + t
+        to = t + base
         mask = to < total
         p = to // Q
         q = to % Q
@@ -605,6 +641,13 @@ def _forward(v, g, dim, need_norm):
         norm = (
             torch.empty(S, dtype=torch.float32, device=v.device) if need_norm else None
         )
+        use_i64 = _needs_i64(
+            v,
+            g,
+            out,
+            extra_elems=triton.cdiv(S, bs) * bs * max(abs(sN), abs(gs), Q, 1)
+            + max(Q, bq) * max(abs(sQ), 1),
+        )
         _wn_fwd_first_kernel[(triton.cdiv(S, bs),)](
             v,
             g,
@@ -619,6 +662,7 @@ def _forward(v, g, dim, need_norm):
             BLOCK_Q=bq,
             SINGLE=single,
             STORE_NORM=need_norm,
+            USE_I64=use_i64,
         )
         return out, norm
     if d == rank - 1:
@@ -640,6 +684,19 @@ def _forward(v, g, dim, need_norm):
             bkf = min(_p2(K), 256)
             part = torch.empty(nchunk * K, dtype=torch.float32, device=v.device)
             dsc = torch.empty(K, dtype=torch.float32, device=v.device)
+            use_i64 = _needs_i64(
+                v,
+                g,
+                out,
+                part,
+                extra_elems=triton.cdiv(K, bk) * bk * max(abs(sN), abs(gs), 1)
+                + max(
+                    triton.cdiv(M, bm) * bm,
+                    triton.cdiv(M, bms) * bms,
+                    nchunk * chunk,
+                )
+                * max(abs(sP), K, 1),
+            )
             _wn_fwd_last_part_kernel[(nchunk, triton.cdiv(K, bk))](
                 v,
                 part,
@@ -650,6 +707,7 @@ def _forward(v, g, dim, need_norm):
                 CHUNK=chunk,
                 BLOCK_M=bm,
                 BLOCK_K=bk,
+                USE_I64=use_i64,
             )
             _wn_fwd_last_finish_kernel[(triton.cdiv(K, bkf),)](
                 part,
@@ -662,6 +720,7 @@ def _forward(v, g, dim, need_norm):
                 BLOCK_C=_p2(nchunk),
                 BLOCK_K=bkf,
                 STORE_NORM=need_norm,
+                USE_I64=use_i64,
             )
             _wn_fwd_last_scale_kernel[(triton.cdiv(M, bms), triton.cdiv(K, bks))](
                 v,
@@ -673,9 +732,17 @@ def _forward(v, g, dim, need_norm):
                 sN=sN,
                 BLOCK_M=bms,
                 BLOCK_K=bks,
+                USE_I64=use_i64,
             )
             return out, norm
         bm, bk, single = _last_cfg(M, K)
+        use_i64 = _needs_i64(
+            v,
+            g,
+            out,
+            extra_elems=triton.cdiv(K, bk) * bk * max(abs(sN), abs(gs), 1)
+            + triton.cdiv(M, bm) * bm * max(abs(sP), K, 1),
+        )
         # tiny single-tile shapes are latency bound: 1 warp beats 2 and 4
         # (0.020 vs 0.059 / 0.074 ms on (4, 256, 3) dim=2, fp16)
         _wn_fwd_last_kernel[(triton.cdiv(K, bk),)](
@@ -692,6 +759,7 @@ def _forward(v, g, dim, need_norm):
             BLOCK_K=bk,
             SINGLE=single,
             STORE_NORM=need_norm,
+            USE_I64=use_i64,
             num_warps=1 if (single and M <= 2048) else 4,
         )
         return out, norm
@@ -701,6 +769,7 @@ def _forward(v, g, dim, need_norm):
     N = shape[d]
     norm = torch.empty(N, dtype=torch.float32, device=v.device) if need_norm else None
     bt = 1024
+    use_i64 = _needs_i64(v, g, out, extra_elems=P * Q + bt)
     _wn_fwd_mid_kernel[(N,)](
         v,
         g,
@@ -715,6 +784,7 @@ def _forward(v, g, dim, need_norm):
         gs,
         BLOCK_T=bt,
         STORE_NORM=need_norm,
+        USE_I64=use_i64,
     )
     return out, norm
 
@@ -740,6 +810,18 @@ def _backward(v, g, norm, grad, dim):
         if not (ok and okw) or S == 0:
             raise NotImplementedError("_weight_norm: unsupported stride layout")
         bs, bq, single = _first_cfg(S, Q)
+        use_i64 = _needs_i64(
+            v,
+            grad,
+            g,
+            norm,
+            vg,
+            gg,
+            extra_elems=triton.cdiv(S, bs)
+            * bs
+            * max(abs(sN), abs(wsN), abs(gs), abs(ggs), Q, 1)
+            + max(Q, bq) * max(abs(sQ), abs(wsQ), 1),
+        )
         _wn_bwd_first_kernel[(triton.cdiv(S, bs),)](
             v,
             grad,
@@ -758,6 +840,7 @@ def _backward(v, g, norm, grad, dim):
             BLOCK_S=bs,
             BLOCK_Q=bq,
             SINGLE=single,
+            USE_I64=use_i64,
         )
         return vg, gg
     if d == rank - 1:
@@ -768,6 +851,18 @@ def _backward(v, g, norm, grad, dim):
         if not (ok and okw) or K == 0:
             raise NotImplementedError("_weight_norm: unsupported stride layout")
         bm, bk, single = _last_cfg(M, K)
+        use_i64 = _needs_i64(
+            v,
+            grad,
+            g,
+            norm,
+            vg,
+            gg,
+            extra_elems=triton.cdiv(K, bk)
+            * bk
+            * max(abs(sN), abs(wsN), abs(gs), abs(ggs), 1)
+            + triton.cdiv(M, bm) * bm * max(abs(sP), abs(wsP), K, 1),
+        )
         _wn_bwd_last_kernel[(triton.cdiv(K, bk),)](
             v,
             grad,
@@ -786,6 +881,7 @@ def _backward(v, g, norm, grad, dim):
             BLOCK_M=bm,
             BLOCK_K=bk,
             SINGLE=single,
+            USE_I64=use_i64,
         )
         return vg, gg
     P, Q, sP, sN, sQ, ok = _layout_mid(v, d)
@@ -793,6 +889,7 @@ def _backward(v, g, norm, grad, dim):
     N = shape[d]
     if not (ok and okw):
         raise NotImplementedError("_weight_norm: unsupported stride layout")
+    use_i64 = _needs_i64(v, grad, g, norm, vg, gg, extra_elems=P * Q + 1024)
     _wn_bwd_mid_kernel[(N,)](
         v,
         grad,
@@ -812,6 +909,7 @@ def _backward(v, g, norm, grad, dim):
         gs,
         ggs,
         BLOCK_T=1024,
+        USE_I64=use_i64,
     )
     return vg, gg
 

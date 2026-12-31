@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils import triton_lang_extension as tle
+
 
 @triton.jit
 def fast_log2_ceil(x):
@@ -61,7 +63,7 @@ def act_quant_triton_kernel(
     BLOCK_N: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     pid_m = pid // n_blocks
     pid_n = pid % n_blocks
 
