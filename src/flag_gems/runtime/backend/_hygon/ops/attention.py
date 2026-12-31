@@ -44,6 +44,17 @@ def _transpose_attn_value(V, VT, N, HEAD_DIM: tl.constexpr, TILE: tl.constexpr):
 
 
 @triton.jit
+def _dense_attn_update(scores, vt, acc, maximum, total, scale_log2):
+    # The caller guarantees a positive scale.
+    new_max = tl.maximum(maximum, tl.max(scores, 1) * scale_log2)
+    probs = tl.math.exp2(scores * scale_log2 - new_max[:, None])
+    alpha = tl.math.exp2(maximum - new_max)
+    total = total * alpha + tl.sum(probs, 1)
+    acc = tl.dot(probs.to(vt.dtype), tl.trans(vt), acc * alpha[:, None])
+    return acc, new_max, total
+
+
+@triton.jit
 def _dense_attn_fwd(
     Q,
     K,
@@ -82,26 +93,32 @@ def _dense_attn_fwd(
     v_ptrs = VT + features[:, None] * N + cols[None, :]
     k = tl.load(k_ptrs)
     vt = tl.load(v_ptrs)
-    for start in range(0, limit, BLOCK_N):
-        # Overlap the next pair of loads with both dot products. Clamp the
-        # prefetch on the last iteration to keep all addresses in bounds.
-        next_start = tl.minimum(start + BLOCK_N, limit - BLOCK_N)
+    # In causal attention every tile before the diagonal is fully visible.
+    # Leave the diagonal in registers for one masked update after the loop.
+    end = limit - BLOCK_N if CAUSAL else limit
+    for start in range(0, end, BLOCK_N):
+        next_start = start + BLOCK_N
+        if not CAUSAL:
+            next_start = tl.minimum(next_start, limit - BLOCK_N)
         next_k = tl.load(k_ptrs + next_start * HEAD_DIM)
         next_vt = tl.load(v_ptrs + next_start)
         scores = tl.dot(q, tl.trans(k))
-        if CAUSAL:
-            scores = tl.where(
-                rows[:, None] >= start + cols[None, :], scores, -float("inf")
-            )
-        # The caller guarantees a positive scale.
-        new_max = tl.maximum(maximum, tl.max(scores, 1) * scale_log2)
-        probs = tl.math.exp2(scores * scale_log2 - new_max[:, None])
-        alpha = tl.math.exp2(maximum - new_max)
-        total = total * alpha + tl.sum(probs, 1)
-        acc = tl.dot(probs.to(vt.dtype), tl.trans(vt), acc * alpha[:, None])
-        maximum = new_max
+        acc, maximum, total = _dense_attn_update(
+            scores, vt, acc, maximum, total, scale_log2
+        )
         k = next_k
         vt = next_vt
+
+    if CAUSAL:
+        # The first query block reaches here with the initial K/V loads.
+        tl.static_assert(BLOCK_M == BLOCK_N)
+        scores = tl.dot(q, tl.trans(k))
+        scores = tl.where(
+            tl.arange(0, BLOCK_M)[:, None] >= cols[None, :], scores, -float("inf")
+        )
+        acc, maximum, total = _dense_attn_update(
+            scores, vt, acc, maximum, total, scale_log2
+        )
     tl.store(Out + offsets, acc * (1.0 / total)[:, None])
     # The existing backward kernel consumes base-2 log-sum-exp.
     tl.store(M + head * N + rows, maximum + tl.math.log2(total))
