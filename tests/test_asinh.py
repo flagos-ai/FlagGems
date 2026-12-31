@@ -142,6 +142,8 @@ def test_asinh__empty_tensor(transposed):
 
 
 @pytest.mark.asinh
-def test_asinh_default_and_inplace_registration():
-    with flag_gems.use_gems(include=["asinh", "asinh_"]):
+def test_asinh_default_and_inplace_registration(monkeypatch):
+    monkeypatch.setattr(flag_gems, "current_work_registrar", None)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["asinh", "asinh_"])
         assert {"asinh", "asinh_"}.issubset(flag_gems.all_registered_keys())

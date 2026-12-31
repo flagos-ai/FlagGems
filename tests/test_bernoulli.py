@@ -228,8 +228,10 @@ def test_bernoulli_ascend_zero_gradient(inplace):
 
 
 @pytest.mark.bernoulli_
-def test_bernoulli_inplace_overload_registration():
-    with flag_gems.use_gems(include=["bernoulli_"]):
+def test_bernoulli_inplace_overload_registration(monkeypatch):
+    monkeypatch.setattr(flag_gems, "current_work_registrar", None)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["bernoulli_"])
         keys = flag_gems.all_registered_keys()
         assert "bernoulli_.float" in keys
         if flag_gems.bernoulli_.__module__ == "flag_gems.ops.bernoulli_":
