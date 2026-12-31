@@ -657,16 +657,14 @@ def _scatter_add_rows(grad_flat, row_offsets, num_rows):
     grad_sorted = _index_forward_impl(grad_flat, [order])
     is_start = torch.empty(n, dtype=torch.int32, device=grad_flat.device)
     BLOCK = 1024
-    _is_start_kernel[(triton.cdiv(n, BLOCK),)](
-        sorted_rows, is_start, n, BLOCK=BLOCK
-    )
+    _is_start_kernel[(triton.cdiv(n, BLOCK),)](sorted_rows, is_start, n, BLOCK=BLOCK)
     starts = flag_gems.nonzero(is_start).reshape(-1).to(torch.int64)
     ends = torch.cat(
         [starts[1:], torch.full((1,), n, dtype=torch.int64, device=grad_flat.device)]
     )
-    rows = _index_forward_impl(
-        sorted_rows.unsqueeze(1), [starts.unsqueeze(1)]
-    ).reshape(-1)
+    rows = _index_forward_impl(sorted_rows.unsqueeze(1), [starts.unsqueeze(1)]).reshape(
+        -1
+    )
     out = torch.zeros(
         (num_rows, row_numel), dtype=grad_flat.dtype, device=grad_flat.device
     )
@@ -687,15 +685,17 @@ def index_backward(grad_output, indices, input_size):
     )
     grad = grad_output.to(compute_dtype).contiguous()
     tensors = [t for t in indices if t is not None]
-    if not tensors or any(t is None for t in indices[: len(tensors)]) or len(
-        tensors
-    ) != len(indices):
+    if (
+        not tensors
+        or any(t is None for t in indices[: len(tensors)])
+        or len(tensors) != len(indices)
+    ):
         from .index_put import index_put_
 
         inp = torch.zeros(input_size, dtype=compute_dtype, device=grad.device)
-        return index_put_(
-            inp, list(indices), grad, accumulate=True
-        ).to(grad_output.dtype)
+        return index_put_(inp, list(indices), grad, accumulate=True).to(
+            grad_output.dtype
+        )
 
     broadcasted = torch.broadcast_tensors(*tensors)
     bshape = tuple(broadcasted[0].shape)
