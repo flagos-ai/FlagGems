@@ -16,13 +16,12 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.deprecated.cutlass_scaled_mm import (
-    _scaled_mm_fp8_kernel as scaled_mm_kernel,
-)
 from flag_gems.deprecated.cutlass_scaled_mm import cutlass_scaled_mm_fp8 as _csmm
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 FP8_DTYPES = tuple(
@@ -37,6 +36,76 @@ FP8_DTYPES = tuple(
 _TILE_M = 64
 _TILE_N = 128
 _TILE_K = 32
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=[
+        "M",
+        "N",
+        "K",
+        "AM",
+        "AK",
+        "BK",
+        "BN",
+        "CM",
+        "CN",
+    ]
+)
+def scaled_mm_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    Bias,
+    C,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK,
+    BN,
+    CM,
+    CN,
+    ROW_A: tl.constexpr,
+    ROW_B: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for start in range(tl.cdiv(K, BLOCK_K)):
+        kk = start * BLOCK_K + k
+        a = tl.load(
+            A + m[:, None] * AM + kk[None, :] * AK,
+            (m[:, None] < M) & (kk[None, :] < K),
+            other=0.0,
+        )
+        b = tl.load(
+            B + kk[:, None] * BK + n[None, :] * BN,
+            (kk[:, None] < K) & (n[None, :] < N),
+            other=0.0,
+        )
+        acc = tl.dot(a.to(tl.float16), b.to(tl.float16), acc)
+    if ROW_A:
+        sa = tl.load(SA + m, m < M, other=0.0)
+    else:
+        sa = tl.full((BLOCK_M,), tl.load(SA), tl.float32)
+    if ROW_B:
+        sb = tl.load(SB + n, n < N, other=0.0)
+    else:
+        sb = tl.full((BLOCK_N,), tl.load(SB), tl.float32)
+    acc = acc * sa[:, None] * sb[None, :]
+    if HAS_BIAS:
+        acc += tl.load(Bias + n, n < N, other=0.0)[None, :].to(tl.float32)
+    tl.store(
+        C + m[:, None] * CM + n[None, :] * CN, acc, (m[:, None] < M) & (n[None, :] < N)
+    )
 
 
 def _check_inputs(self, mat2):
@@ -193,7 +262,6 @@ def _scaled_mm_impl(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
                 bm,
                 bn,
                 bk,
-                False,
             )
             if store_target is not out:
                 out.copy_(store_target)

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+
 import pytest
 import torch
 
@@ -90,6 +92,15 @@ class SparseSoftmaxBackwardDataBenchmark(OperatorBenchmark):
     # _sparse_softmax_backward_data takes sparse operands, so the dense shapes in
     # core_shapes.yaml do not apply; benchmark the (shape, nnz, sparse_dim, dim)
     # descriptors above unless the caller supplies a shape file entry.
+    def record_shapes(self, grad, output, dim, self_tensor):
+        case = {
+            "shape": list(grad.shape),
+            "nnz": grad._nnz(),
+            "sparse_dim": grad.sparse_dim(),
+            "dim": dim,
+        }
+        return {**case, "baseline_key": json.dumps(case, sort_keys=True)}
+
     def set_shapes(self, shape_file_path=None):
         super().set_shapes(shape_file_path, default_shapes=_SSBD_SHAPES)
 
@@ -105,3 +116,30 @@ def test__sparse_softmax_backward_data():
         dtypes=_DTYPES,
     )
     bench.run()
+
+
+@pytest.mark.sparse_softmax_backward
+def test_sparse_softmax_backward():
+    """The requested backward operator ID, sharing the backward benchmark plan.
+
+    ``_sparse_softmax_backward_data`` is the independent ATen backward of
+    ``_sparse_softmax`` (the engine-generated ``SparseSoftmaxBackward0`` node
+    calls exactly this schema), so the same descriptors, input builder and
+    candidate entry cover both IDs; only the marker differs.
+    """
+    bench = SparseSoftmaxBackwardDataBenchmark(
+        op_name="sparse_softmax_backward",
+        case_fn=_case_fn,
+        build_inputs_fn=_build_inputs_fn,
+        torch_op=torch.ops.aten._sparse_softmax_backward_data,
+        gems_op=getattr(flag_gems, "_sparse_softmax_backward_data", None),
+        dtypes=_DTYPES,
+    )
+    bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
+    test__sparse_softmax_backward_data.pytestmark = list(
+        getattr(test__sparse_softmax_backward_data, "pytestmark", [])
+    ) + [pytest.mark.underscore_sparse_softmax_backward_data]
