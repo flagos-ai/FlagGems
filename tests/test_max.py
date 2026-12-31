@@ -275,6 +275,63 @@ def test_max_dim_unaligned_columns(shape, dim, dtype, monkeypatch):
     utils.gems_assert_equal(res_value, ref_value)
 
 
+@pytest.mark.max_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="exercises the Ascend max_dim grid-stride path",
+)
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        # Issue #10257: 70000 rows must not be dropped when the M grid is
+        # larger than the historical 65535 launch limit.
+        ((70000, 16), 1),
+        # K=256 caps axis 0 at 65535 // 256 = 255, forcing the grid-stride
+        # loop to cover the remaining row blocks.
+        ((70000, 1, 256), 1),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_max_dim_large_m_grid_stride(shape, dim, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    # Put the row maximum in the last reduced column so a skipped block or
+    # partial fan-in cannot hide behind an earlier maximum.
+    inp[..., -1] = 7.0
+    ref_value, ref_index = torch.max(inp.cpu(), dim=dim)
+    res_value, res_index = flag_gems.max_dim(inp, dim=dim)
+
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(res_value, ref_value)
+
+
+@pytest.mark.max_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="exercises the Ascend max_dim K > 65535 fallback",
+)
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_max_dim_large_k_fallback(keepdim, monkeypatch):
+    module = sys.modules["flag_gems.ops.max"]
+    real_max_dim = module.max_dim
+    calls = []
+
+    def spy_max_dim(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_max_dim(*args, **kwargs)
+
+    monkeypatch.setattr(module, "max_dim", spy_max_dim)
+
+    shape = (2, 3, 66000)
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    inp[:, :, 65999] = 9.0
+    ref_value, ref_index = torch.max(inp.cpu(), dim=1, keepdim=keepdim)
+    res_value, res_index = flag_gems.max_dim(inp, dim=1, keepdim=keepdim)
+
+    assert len(calls) == 1, "K > 65535 must delegate to the generic max_dim"
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(res_value, ref_value)
+
+
 # ---------------------------------------------------------------------------
 # Backward: torch.max(x) (full reduction) and torch.max(x, dim, keepdim)
 #
@@ -416,10 +473,6 @@ def test_max_backward_dim_noncontiguous(shape, perm, dim, keepdim, dtype):
 @pytest.mark.max_backward
 @pytest.mark.parametrize("shape, perm, dim", NONCONTIG_BACKWARD_CASES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend max/max_dim vendor override is forward-only",
-)
 def test_max_backward_dim_noncontiguous_autograd(shape, perm, dim, dtype):
     """``MaxDimFunction`` saves the original non-contiguous input too."""
     base = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
@@ -546,10 +599,6 @@ def test_max_backward_full_reduction_nan(dtype):
 
 @pytest.mark.max_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend max/max_dim vendor override is forward-only",
-)
 def test_max_backward_autograd_dispatch(dtype):
     """The FlagGems autograd entries must run the FlagGems Triton backward.
 
