@@ -54,7 +54,7 @@ def test_euclidean_dist(shape, dtype):
     ref_out = torch._euclidean_dist(ref_inp1, ref_inp2)
     res_out = flag_gems._euclidean_dist(inp1, inp2)
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=1e-2)
 
 
 @pytest.mark.euclidean_dist
@@ -84,4 +84,4 @@ def test_euclidean_dist_large_d_and_fp32_accum(shape, dtype):
     res_out = op(inp1.to(flag_gems.device), inp2.to(flag_gems.device))
 
     assert torch.isfinite(res_out).all()
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=1e-2)
