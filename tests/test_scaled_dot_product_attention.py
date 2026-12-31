@@ -675,3 +675,37 @@ def test_scaled_dot_product_attention_ascend_d256_cached_gradients(dtype):
             atol=tolerance,
             rtol=tolerance,
         )
+
+
+@pytest.mark.scaled_dot_product_attention
+@pytest.mark.parametrize("boolean", [True, False])
+def test_broadcast_mask_empty_rows(boolean):
+    q, k, v = [
+        torch.randn(
+            (2, 3, 129, 64), device=device, dtype=torch.float16, requires_grad=True
+        )
+        for _ in range(3)
+    ]
+    mask = torch.ones((2, 1, 129, 129), device=device, dtype=torch.bool)
+    mask[:, :, 0] = False
+    mask[:, :, 1, :128] = False
+    if not boolean:
+        mask = (
+            torch.randn_like(mask, dtype=q.dtype)
+            .masked_fill_(~mask, -float("inf"))
+            .requires_grad_()
+        )
+    g = torch.randn_like(q)
+    inputs = (q, k, v) if boolean else (q, k, v, mask)
+    refs = [x.detach().cpu().float().requires_grad_() for x in inputs]
+    ref_mask = mask.cpu() if boolean else refs[3]
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        *refs[:3], attn_mask=ref_mask
+    )
+    gradients = torch.autograd.grad(expected, refs, g.cpu().float())
+    actual = flag_gems.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    grads = torch.autograd.grad(actual, inputs, g)
+    assert torch.count_nonzero(actual[:, :, 0]) == 0
+    assert torch.count_nonzero(grads[0][:, :, 0]) == 0
+    for got, ref in zip((actual, *grads), (expected, *gradients)):
+        torch.testing.assert_close(got.float().cpu(), ref, atol=0.006, rtol=0.006)

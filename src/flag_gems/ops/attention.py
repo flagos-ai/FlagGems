@@ -105,6 +105,9 @@ def _attn_fwd_inner(
                 other=0.0,
             )
 
+            if attn_mask.dtype == tl.int1:
+                attn_mask = tl.where(attn_mask, 0.0, -float("inf"))
+
         if STAGE == 2:
             mask = offs_m[:, None] >= (start_n + offs_n[None, :])
 
@@ -116,18 +119,20 @@ def _attn_fwd_inner(
                 qk = qk * qk_scale * LOG2E + tl.where(mask, 0, -1.0e6)
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk -= m_ij[:, None]
         else:
             qk *= qk_scale * LOG2E
             if HAS_ATTN_MASK:
-                qk = qk + attn_mask
+                qk = qk + attn_mask * LOG2E
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
 
-        p = tl.math.exp2(qk)
+        # Keep the running maximum at -inf until a visible key arrives.
+        center = m_ij
+        if HAS_ATTN_MASK:
+            center = tl.where(m_ij == -float("inf"), 0.0, m_ij)
+        p = tl.math.exp2(qk - center[:, None])
         l_ij = tl.sum(p, 1)
         # -- update m_i and l_i
-        alpha = tl.math.exp2(m_i - m_ij)
+        alpha = tl.math.exp2(m_i - center)
         l_i = l_i * alpha + l_ij
         # -- update output accumulator --
         acc = acc * alpha[:, None]
@@ -355,6 +360,9 @@ def _attn_fwd(
             HEAD_DIM_ACTUAL,
         )
     # epilogue
+    if HAS_ATTN_MASK:
+        m_i = tl.where(l_i == 0.0, float("inf"), m_i)
+        l_i = tl.where(l_i == 0.0, 1.0, l_i)
     m_i += tl.math.log2(l_i)
     acc = acc / l_i[:, None]
     m_ptrs = M + off_hz * Q_CTX + offs_m
@@ -926,8 +934,6 @@ def scaled_dot_product_attention_forward(
 
     if attn_mask is not None:
         HAS_ATTN_MASK = True
-        if attn_mask.dtype == torch.bool:
-            attn_mask = attn_mask.to(query.dtype) * -1.0e6
         # The kernel indexes the full [B, H_q, S_q, S_k] attention matrix.
         # Singleton and omitted mask dimensions must therefore have zero stride.
         (
@@ -1175,7 +1181,7 @@ class ScaleDotProductAttention(torch.autograd.Function):
             enable_gqa,
         )
 
-        ctx.save_for_backward(query, key, value, o, M)
+        ctx.save_for_backward(query, key, value, o, M, attn_mask)
         ctx.sm_scale = sm_scale
         ctx.causal = is_causal
         ctx.enable_gqa = enable_gqa
@@ -1183,10 +1189,31 @@ class ScaleDotProductAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, do):
-        query, key, value, o, M = ctx.saved_tensors
+        query, key, value, o, M, attn_mask = ctx.saved_tensors
         is_causal = ctx.causal
         enable_gqa = ctx.enable_gqa
         sm_scale = ctx.sm_scale
+        if attn_mask is not None and not is_causal and not enable_gqa:
+            from flag_gems.ops.flash_attention_backward import (
+                scaled_dot_product_efficient_attention_backward,
+            )
+            from flag_gems.ops.mul import mul
+
+            dq, dk, dv, db = scaled_dot_product_efficient_attention_backward(
+                do,
+                query,
+                key,
+                value,
+                attn_mask,
+                o,
+                mul(M, math.log(2)),
+                None,
+                None,
+                0.0,
+                ctx.needs_input_grad[:4],
+                scale=sm_scale,
+            )
+            return dq, dk, dv, db, None, None, None, None
         dq, dk, dv = scaled_dot_product_attention_backward(
             do,
             query,
