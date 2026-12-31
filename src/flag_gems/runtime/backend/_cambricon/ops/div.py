@@ -82,8 +82,10 @@ def true_div_func(x, y, inplace):
 )
 @triton.jit
 def true_div_func_tensor_scalar(x, y, inplace):
-    y = y.to(x.dtype)
-    return x / y
+    if x.dtype.is_floating():
+        return x / y.to(x.dtype)
+    else:
+        return x.to(tl.float32) / y.to(tl.float32)
 
 
 @pointwise_dynamic(
@@ -91,8 +93,10 @@ def true_div_func_tensor_scalar(x, y, inplace):
 )
 @triton.jit
 def true_div_func_scalar_tensor(x, y, inplace):
-    x = x.to(y.dtype)
-    return x / y
+    if y.dtype.is_floating():
+        return x.to(y.dtype) / y
+    else:
+        return x.to(tl.float32) / y.to(tl.float32)
 
 
 # Register complex support
@@ -110,6 +114,8 @@ def true_divide(A, B):
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return true_div_func(A, B, False)
     elif isinstance(A, torch.Tensor):
+        if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            A = A.float()
         return true_div_func_tensor_scalar(A, B, False)
     elif isinstance(B, torch.Tensor):
         return true_div_func_scalar_tensor(A, B, False)
