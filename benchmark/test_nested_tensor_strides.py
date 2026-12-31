@@ -86,7 +86,7 @@ def test_nested_tensor_strides():
     bench = NestedTensorStridesBenchmark(
         op_name="nested_tensor_strides",
         torch_op=torch.ops.aten._nested_tensor_strides,
-        gems_op=flag_gems._nested_tensor_strides,
+        gems_op=flag_gems.nested_tensor_strides,
         dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES + consts.BOOL_DTYPES,
     )
     bench.run()

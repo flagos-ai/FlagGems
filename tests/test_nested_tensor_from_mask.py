@@ -87,7 +87,7 @@ def test_nested_tensor_from_mask(shape, dtype):
     ref_mask = utils.to_reference(mask)
 
     ref_out = torch.ops.aten._nested_tensor_from_mask(ref_t, ref_mask, mask_check=True)
-    res_out = flag_gems._nested_tensor_from_mask(t, mask, mask_check=True)
+    res_out = flag_gems.nested_tensor_from_mask(t, mask, mask_check=True)
 
     _assert_nested_equal(res_out, ref_out, dtype)
 
@@ -109,7 +109,7 @@ def test_nested_tensor_from_mask_no_mask_check(shape, dtype):
     ref_mask = utils.to_reference(mask)
 
     ref_out = torch.ops.aten._nested_tensor_from_mask(ref_t, ref_mask, mask_check=False)
-    res_out = flag_gems._nested_tensor_from_mask(t, mask, mask_check=False)
+    res_out = flag_gems.nested_tensor_from_mask(t, mask, mask_check=False)
 
     _assert_nested_equal(res_out, ref_out, dtype)
 
@@ -130,7 +130,7 @@ def test_nested_tensor_from_mask_mask_check_raises():
         device=flag_gems.device,
     )
     with pytest.raises(RuntimeError):
-        flag_gems._nested_tensor_from_mask(t, mask, mask_check=True)
+        flag_gems.nested_tensor_from_mask(t, mask, mask_check=True)
 
 
 def _grad_case(shape, dtype, device):
@@ -208,7 +208,7 @@ def test_nested_tensor_from_mask_backward(shape, dtype):
     ref_mask = utils.to_reference(mask)
 
     ref_out = torch.ops.aten._nested_tensor_from_mask(ref_t, ref_mask, mask_check=True)
-    res_out = flag_gems._nested_tensor_from_mask(res_t, mask, mask_check=True)
+    res_out = flag_gems.nested_tensor_from_mask(res_t, mask, mask_check=True)
 
     _assert_nested_equal(res_out, ref_out, dtype)
 
@@ -243,7 +243,7 @@ def test_nested_tensor_from_mask_backward_no_mask_check(dtype):
     ref_mask = utils.to_reference(mask)
 
     ref_out = torch.ops.aten._nested_tensor_from_mask(ref_t, ref_mask, mask_check=False)
-    res_out = flag_gems._nested_tensor_from_mask(res_t, mask, mask_check=False)
+    res_out = flag_gems.nested_tensor_from_mask(res_t, mask, mask_check=False)
     _assert_nested_equal(res_out, ref_out, dtype)
 
     values = _grad_values(ref_out)
@@ -265,7 +265,7 @@ def test_nested_tensor_from_mask_backward_entry(dtype):
     ref_out = torch.ops.aten._nested_tensor_from_mask(
         ref_t, utils.to_reference(mask), mask_check=True
     )
-    res_out = flag_gems._nested_tensor_from_mask(res_t, mask, mask_check=True)
+    res_out = flag_gems.nested_tensor_from_mask(res_t, mask, mask_check=True)
 
     # Attribute the gradient to the FlagGems autograd Function rather than to
     # the native NestedTensorFromMaskBackward0 node.
@@ -297,7 +297,7 @@ def test_nested_tensor_from_mask_backward_non_contiguous(dtype):
     ref_out = torch.ops.aten._nested_tensor_from_mask(
         ref_t, utils.to_reference(mask), mask_check=True
     )
-    res_out = flag_gems._nested_tensor_from_mask(res_t, mask, mask_check=True)
+    res_out = flag_gems.nested_tensor_from_mask(res_t, mask, mask_check=True)
     _assert_nested_equal(res_out, ref_out, dtype)
 
     values = _grad_values(ref_out)
@@ -324,7 +324,7 @@ def test_nested_tensor_from_mask_backward_padding(dtype):
     ref_out = torch.ops.aten._nested_tensor_from_mask(
         ref_t, utils.to_reference(mask), mask_check=True
     )
-    res_out = flag_gems._nested_tensor_from_mask(res_t, mask, mask_check=True)
+    res_out = flag_gems.nested_tensor_from_mask(res_t, mask, mask_check=True)
     _assert_nested_equal(res_out, ref_out, dtype)
 
     values = _grad_values(ref_out)
@@ -357,7 +357,7 @@ def test_nested_tensor_from_mask_backward_all_empty(dtype):
     ref_out = torch.ops.aten._nested_tensor_from_mask(
         ref_t, utils.to_reference(mask), mask_check=True
     )
-    res_out = flag_gems._nested_tensor_from_mask(res_t, mask, mask_check=True)
+    res_out = flag_gems.nested_tensor_from_mask(res_t, mask, mask_check=True)
     assert res_out._nested_tensor_size().tolist() == [[0, D]] * N
 
     values = _grad_values(ref_out)
@@ -383,7 +383,7 @@ def test_nested_tensor_from_mask_backward_large_tile_count():
     mask = torch.zeros((N, L), dtype=torch.bool, device=flag_gems.device)
     mask[0, :3] = True
 
-    res_out = flag_gems._nested_tensor_from_mask(t, mask, mask_check=True)
+    res_out = flag_gems.nested_tensor_from_mask(t, mask, mask_check=True)
     values = torch.randn_like(res_out.values())
     grad_out = _matching_grad_out(res_out, values, t.device)
     (res_grad,) = _autograd_grad(res_out, (t,), grad_out)

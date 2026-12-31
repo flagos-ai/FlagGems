@@ -37,6 +37,38 @@ else:
     tleg = None
     HAS_TLE = False
 
+# ``has_triton_tle`` only reports that the vendor has TLE support for some
+# primitives (for example Hygon HCU supports tile ops such as ``extract_tile``).
+# The multi-block kernels below rely on primitives that the active backend must
+# declare in its TLE whitelist, otherwise compilation fails and the autotuner
+# prints a failed-config traceback for every candidate config.
+_TLE_ATOMIC_FUSED_PRIMITIVES = (
+    "device_mesh",
+    "distributed_barrier",
+    "gpu.alloc",
+    "gpu.local_ptr",
+)
+_TLE_CLUSTER_FUSED_PRIMITIVES = _TLE_ATOMIC_FUSED_PRIMITIVES + (
+    "shard_id",
+    "remote",
+)
+
+
+def _tle_backend_supports(primitives: "tuple[str, ...]") -> bool:
+    if not HAS_TLE:
+        return False
+    try:
+        from triton.experimental.tle import is_tle_supported
+    except ImportError:
+        # Older FlagTree builds without the primitive whitelist keep the
+        # version/vendor-only gate.
+        return True
+    return is_tle_supported(primitives)
+
+
+HAS_TLE_ATOMIC_FUSED = _tle_backend_supports(_TLE_ATOMIC_FUSED_PRIMITIVES)
+HAS_TLE_CLUSTER_FUSED = _tle_backend_supports(_TLE_CLUSTER_FUSED_PRIMITIVES)
+
 
 logger = logging.getLogger(__name__)
 
@@ -557,7 +589,11 @@ def moe_align_block_size_triton(
     block_size_expert = triton.next_power_of_2(ceil_div(numel_expert_ids, num_experts))
     block_expert_tle = triton.next_power_of_2(num_experts)
 
-    if HAS_TLE and topk_ids.is_cuda and block_expert_tle <= 1024:
+    if (
+        (HAS_TLE_ATOMIC_FUSED or HAS_TLE_CLUSTER_FUSED)
+        and topk_ids.is_cuda
+        and block_expert_tle <= 1024
+    ):
         block_tokens_taf, _ = _pick_tle_atomic_fused_launch_params(numel, num_experts)
         experts_per_shard = ceil_div(num_experts, TLE_CLUSTER_SIZE)
         num_tokens = topk_ids.shape[0] if topk_ids.ndim > 1 else numel
@@ -609,7 +645,8 @@ def moe_align_block_size_triton(
                     experts_per_prog = ceil_div(num_experts, num_blocks)
 
         if (
-            num_tokens < TLE_BIG_TOKEN_THRESHOLD_TOKENS
+            HAS_TLE_CLUSTER_FUSED
+            and num_tokens < TLE_BIG_TOKEN_THRESHOLD_TOKENS
             and _supports_tle_cluster_remote()
         ):
             try:
@@ -635,7 +672,7 @@ def moe_align_block_size_triton(
                     ex,
                 )
 
-        if _run_tle_atomic_fused():
+        if HAS_TLE_ATOMIC_FUSED and _run_tle_atomic_fused():
             return
 
     # The tensor needs to be padded before calculating IDs,

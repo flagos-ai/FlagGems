@@ -152,6 +152,11 @@ def _triu_impl(A, diagonal=0):
         A.shape, dtype=A.dtype, device=A.device, memory_format=torch.contiguous_format
     )
 
+    # Empty shapes have nothing to copy; launching a zero-sized grid (or
+    # dividing by an empty M/N below) is both unnecessary and invalid.
+    if A_input.numel() == 0:
+        return out
+
     M, N = A_input.shape[-2:]
 
     with torch_device_fn.device(A_input.device):
@@ -183,6 +188,8 @@ def triu_(A, diagonal=0):
     logger.debug("GEMS TRIU_ (inplace)")
 
     assert len(A.shape) > 1, "Input tensor must have at least 2 dimensions"
+    if A.numel() == 0:
+        return A
     diagonal = int(diagonal)
     M, N = A.shape[-2:]
 

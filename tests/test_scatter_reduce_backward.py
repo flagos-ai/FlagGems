@@ -139,7 +139,7 @@ def test_scatter_reduce(dtype, variant, strided, reduce, include_self):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return flag_gems.ops.scatter_reduce(
+    return flag_gems.scatter_reduce(
         x, p["dim"], p["index"], inputs[1], p["reduce"], include_self=p["include_self"]
     )
 
@@ -494,7 +494,7 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         ) as lib:
             if lib is not None:
                 flag_gems.only_enable(lib=lib, include=["scatter_reduce"])
-            actual = getattr(torch if registered else flag_gems.ops, "scatter_reduce")(
+            actual = getattr(torch if registered else flag_gems, "scatter_reduce")(
                 x, dim, index, src, **extra
             )
             utils.gems_assert_close(
@@ -664,7 +664,7 @@ def test_scatter_reduce_large_source_statistics(reduce, include_self, dtype, str
     rx, rs = utils.to_reference(x.detach().clone()).requires_grad_(
         True
     ), utils.to_reference(src.detach().clone()).requires_grad_(True)
-    actual = flag_gems.ops.scatter_reduce(
+    actual = flag_gems.scatter_reduce(
         x, 1, index, src, reduce, include_self=include_self
     )
     expected = torch.scatter_reduce(
@@ -706,7 +706,7 @@ def test_scatter_reduce_linear_stats_multidimensional_offsets(
     index = ii[..., 1]
     rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
     rs = utils.to_reference(src.detach().clone()).requires_grad_(True)
-    actual = flag_gems.ops.scatter_reduce(
+    actual = flag_gems.scatter_reduce(
         x, -1, index, src, reduce, include_self=include_self
     )
     expected = torch.scatter_reduce(
@@ -728,7 +728,7 @@ def test_frozen_larger_source():
         device=x.device,
         dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
     )
-    y = flag_gems.ops.scatter_reduce(x, 1, index, src, "sum", include_self=True)
+    y = flag_gems.scatter_reduce(x, 1, index, src, "sum", include_self=True)
     ref = torch.scatter_reduce(x, 1, index, src, "sum", include_self=True)
     grad = torch.randn_like(x)
     utils.gems_assert_equal(
@@ -750,7 +750,7 @@ def test_scatter_reduce_padded_columns(reduce, include_self):
         dtype=torch.int32 if flag_gems.vendor_name == "enflame" else torch.int64,
     )
     grad = torch.full_like(x, 6.0)
-    result = flag_gems.ops.scatter_reduce(
+    result = flag_gems.scatter_reduce(
         x, 1, index, src, reduce, include_self=include_self
     )
     dx, ds = torch.autograd.grad(result, (x, src), grad)

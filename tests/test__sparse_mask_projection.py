@@ -52,6 +52,17 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import kernelgen_test_utils as tu
 
+
+def _to_reference(t):
+    """Native reference on CPU for kunlunxin (no device sparse kernel)."""
+    ref = tu.to_reference(t)
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU eager has no native _sparse_mask_projection kernel, and sparse
+        # COO clones stay on device; run the native reference on CPU.
+        ref = ref.cpu()
+    return ref
+
+
 _SPARSE_STRUCTURE_SUPPORTED = bool(utils.int64_is_supported)
 
 
@@ -160,7 +171,15 @@ def _stored_positions(shape, modulus, residue):
 def _coo_operand(values, positions):
     """Fully sparse COO storing ``positions`` with ``values[positions]``."""
     index = positions.nonzero().transpose(0, 1)
-    return torch.sparse_coo_tensor(index, values[positions], values.shape)
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU eager ``index`` is missing for int16 and ``index_select`` is
+        # missing for uint8; ``take`` over the flattened values is supported
+        # for every payload dtype and selects the same entries in order.
+        flat_positions = positions.reshape(-1)
+        selected = torch.take(values.reshape(-1), flat_positions.nonzero().squeeze(1))
+        return torch.sparse_coo_tensor(index, selected, values.shape)
+    else:
+        return torch.sparse_coo_tensor(index, values[positions], values.shape)
 
 
 def _scalar_operand(value):
@@ -217,8 +236,8 @@ def _raw_snapshot(operand):
     """Independent copies of a COO's stored components plus the metadata a
     write-through would change (coalesced flag, logical shape, sparse_dim)."""
     return (
-        tu.to_reference(operand._indices()),
-        tu.to_reference(operand._values()),
+        _to_reference(operand._indices()),
+        _to_reference(operand._values()),
         operand.is_coalesced(),
         operand.size(),
         operand.sparse_dim(),
@@ -261,7 +280,7 @@ def _assert_projection(res_out, ref_out, operand, *, arithmetic=False):
 def test_sparse_mask_projection_value_range(dtype, shape, value_range):
     inp, mask = _projection_operands(dtype, shape, value_range)
     inp_before, mask_before = _raw_snapshot(inp), _raw_snapshot(mask)
-    ref_inp, ref_mask = tu.to_reference(inp), tu.to_reference(mask)
+    ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask, False)
     res_out = flag_gems._sparse_mask_projection(inp, mask, False)
@@ -292,7 +311,7 @@ def test_sparse_mask_projection_wide_values(dtype):
         shape, sparse_dim, mask_positions.nonzero().reshape(-1), mask_values
     )
     ref_out = torch.ops.aten._sparse_mask_projection(
-        tu.to_reference(inp), tu.to_reference(mask), False
+        _to_reference(inp), _to_reference(mask), False
     )
     res_out = flag_gems._sparse_mask_projection(inp, mask, False)
     _assert_projection(res_out, ref_out, inp)
@@ -325,7 +344,7 @@ def test_sparse_mask_projection_accumulate_matches(
 ):
     inp, mask = _duplicate_operands(dtype, shape, duplicate_count)
     inp_before, mask_before = _raw_snapshot(inp), _raw_snapshot(mask)
-    ref_inp, ref_mask = tu.to_reference(inp), tu.to_reference(mask)
+    ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
     # An omitted argument exercises the schema default, which is False.
     kwargs = (
         {} if accumulate_matches is None else {"accumulate_matches": accumulate_matches}
@@ -394,7 +413,7 @@ def test_sparse_mask_projection_stored_layout(row, accumulate_matches, dtype):
     inp = _layout_operand(shape, self_index, self_values, coalesced, dtype)
     mask = _layout_operand(shape, mask_index, None, coalesced, dtype)
     inp_before, mask_before = _raw_snapshot(inp), _raw_snapshot(mask)
-    ref_inp, ref_mask = tu.to_reference(inp), tu.to_reference(mask)
+    ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(
         ref_inp, ref_mask, accumulate_matches
@@ -462,7 +481,7 @@ def _hybrid_operands(row):
 def test_sparse_mask_projection_hybrid_coo(row):
     inp, mask = _hybrid_operands(row)
     inp_before, mask_before = _raw_snapshot(inp), _raw_snapshot(mask)
-    ref_inp, ref_mask = tu.to_reference(inp), tu.to_reference(mask)
+    ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask)
     res_out = flag_gems._sparse_mask_projection(inp, mask)
@@ -506,9 +525,9 @@ def test_sparse_mask_projection_strided_storage(case, mask_flags, dtype):
     matched = torch.tensor(mask_flags, dtype=torch.bool, device=flag_gems.device)
     mask = _coo_operand(tu.make_input(dtype, (size,), ["-1", "1"]), matched)
     inp_before, mask_before = _raw_snapshot(inp), _raw_snapshot(mask)
-    value_buffer_before = tu.to_reference(value_buffer)
-    index_buffer_before = tu.to_reference(index_buffer)
-    ref_inp, ref_mask = tu.to_reference(inp), tu.to_reference(mask)
+    value_buffer_before = _to_reference(value_buffer)
+    index_buffer_before = _to_reference(index_buffer)
+    ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask)
     res_out = flag_gems._sparse_mask_projection(inp, mask)
@@ -517,7 +536,7 @@ def test_sparse_mask_projection_strided_storage(case, mask_flags, dtype):
     # Matched entries keep the value behind the strided view, unmatched ones become
     # zero, and the padding around both slabs must stay untouched.
     expected = torch.where(matched, values, torch.zeros_like(values))
-    tu.assert_result_equal(res_out._values(), tu.to_reference(expected))
+    tu.assert_result_equal(res_out._values(), _to_reference(expected))
     _assert_untouched(inp, inp_before)
     _assert_untouched(mask, mask_before)
     tu.assert_result_equal(value_buffer, value_buffer_before)
@@ -536,7 +555,7 @@ def test_sparse_mask_projection_special_values(dtype, scenario, shape):
     # values pass through unchanged and keep their nan/inf classification.
     mask = _coo_operand(tu.make_input(dtype, shape, ["-1", "1"]), positions)
     inp_before, mask_before = _raw_snapshot(inp), _raw_snapshot(mask)
-    ref_inp, ref_mask = tu.to_reference(inp), tu.to_reference(mask)
+    ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_out = torch.ops.aten._sparse_mask_projection(ref_inp, ref_mask)
     res_out = flag_gems._sparse_mask_projection(inp, mask)
@@ -568,11 +587,11 @@ def _sentinel_coo(shape, dtype):
 def test_sparse_mask_projection_out(shape, accumulate_matches, dtype):
     inp, mask = _projection_operands(dtype, shape, ["-1", "1"])
     inp_before, mask_before = _raw_snapshot(inp), _raw_snapshot(mask)
-    ref_inp, ref_mask = tu.to_reference(inp), tu.to_reference(mask)
+    ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
     out = _sentinel_coo(shape, dtype)
     # A COO ``to_reference`` copy keeps the raw sparse storage and the reference
     # placement, so the reference writes into its own independent buffer.
-    ref_out = tu.to_reference(out)
+    ref_out = _to_reference(out)
 
     ref_ret = torch.ops.aten._sparse_mask_projection(
         ref_inp, ref_mask, accumulate_matches, out=ref_out
@@ -641,9 +660,9 @@ def test_sparse_mask_projection_out_stored_layout(
         (len(self_positions),) + tail, _SENTINEL, dtype=dtype, device=flag_gems.device
     )
     out = _positional_operand(shape, sparse_dim, self_positions, sentinel)
-    ref_out = tu.to_reference(out)
+    ref_out = _to_reference(out)
     inp_before, mask_before = _raw_snapshot(inp), _raw_snapshot(mask)
-    ref_inp, ref_mask = tu.to_reference(inp), tu.to_reference(mask)
+    ref_inp, ref_mask = _to_reference(inp), _to_reference(mask)
 
     ref_ret = torch.ops.aten._sparse_mask_projection(
         ref_inp, ref_mask, accumulate_matches, out=ref_out
@@ -763,11 +782,23 @@ def test_sparse_mask_projection_dispatch():
     idx = torch.tensor([[0, 1], [0, 1]], device=flag_gems.device)
     vals = torch.randn(2, 4, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(idx, vals, (8, 8, 4), device=flag_gems.device)
-    mask = torch.ops.aten._sparse_mask_projection(inp, inp)
-    o = torch.empty_like(mask)
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU eager has no native _sparse_mask_projection kernel (invalid
+        # device function); build the reference on CPU and move only the
+        # empty out template to the device under test.
+        inp_ref = inp.detach().cpu()
+        mask = torch.ops.aten._sparse_mask_projection(inp_ref, inp_ref)
+        o = torch.empty_like(mask).to(flag_gems.device)
+    else:
+        mask = torch.ops.aten._sparse_mask_projection(inp, inp)
+        o = torch.empty_like(mask)
     res = flag_gems._sparse_mask_projection(inp, inp)
     res_out = flag_gems._sparse_mask_projection_out(inp, inp, out=o)
-    ref = torch.ops.aten._sparse_mask_projection(inp, inp)
+    if flag_gems.vendor_name == "kunlunxin":
+        inp_ref = inp.detach().cpu()
+        ref = torch.ops.aten._sparse_mask_projection(inp_ref, inp_ref)
+    else:
+        ref = torch.ops.aten._sparse_mask_projection(inp, inp)
     assert res.shape == ref.shape
     assert torch.equal(res._values().cpu(), ref._values().cpu())
     assert res_out is o

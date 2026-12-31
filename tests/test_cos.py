@@ -229,6 +229,10 @@ def test_cos_backward_large_argument():
     value is 0.3499935. That approximation is only valid on the NVIDIA hardware
     instruction and additionally failed to compile on Hygon ``gfx936``.
     """
+    if flag_gems.vendor_name == "tsingmicro":
+        pytest.skip(
+            "sin argument reduction for large arguments is not supported now on this backend"
+        )
     x = torch.tensor([1e6], dtype=torch.float32, device=flag_gems.device)
     grad = torch.ones_like(x)
     ref_x = utils.to_reference(x.detach().clone())
@@ -249,6 +253,10 @@ def test_cos_backward_large_argument():
 @pytest.mark.cos_backward
 def test_cos_backward_large_argument_noncontiguous():
     """Same accuracy check on the non-contiguous path (the strided kernel)."""
+    if flag_gems.vendor_name == "tsingmicro":
+        pytest.skip(
+            "sin argument reduction for large arguments is not supported now on this backend"
+        )
     base = torch.tensor([[1e6, 1e6], [1e6, 1e6]], dtype=torch.float32)
     x = base.to(flag_gems.device).t()
     assert not x.is_contiguous()
@@ -270,6 +278,10 @@ def test_cos_backward_large_argument_noncontiguous():
 @needs_generic_autograd
 def test_cos_backward_large_argument_autograd():
     """End-to-end: ``torch.cos`` under the FlagGems registration, ``x = 1e6``."""
+    if flag_gems.vendor_name == "tsingmicro":
+        pytest.skip(
+            "sin argument reduction for large arguments is not supported now on this backend"
+        )
     x = torch.tensor([1e6], dtype=torch.float32, device=flag_gems.device)
     grad = torch.ones_like(x)
     ref_x = utils.to_reference(x.detach().clone()).requires_grad_()

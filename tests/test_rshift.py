@@ -23,6 +23,7 @@ RSHIFT_DTYPES = utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
 
 
 @pytest.mark.rshift
+@pytest.mark.rshift__
 @pytest.mark.rshift_tensor
 # Covers one-, two-, and three-dimensional pointwise inputs.
 @pytest.mark.parametrize("shape", [(1024,), (7, 13), (2, 3, 5)])
@@ -82,3 +83,17 @@ def test_rshift_output_overloads(dtype):
     assert scalar_result is scalar_out
     utils.gems_assert_equal(tensor_out, expected_tensor)
     utils.gems_assert_equal(scalar_out, expected_scalar)
+
+
+@pytest.mark.rshift_tensor_out
+@pytest.mark.rshift_scalar_out
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_rshift_output_overloads_fp8_rejected(dtype):
+    # Native bitwise_right_shift has no fp8 CUDA kernel; the op must reject
+    # fp8 cleanly instead of failing inside the Triton compiler.
+    value = torch.randn(4, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    out = torch.empty_like(value)
+    with pytest.raises(NotImplementedError):
+        flag_gems.__rshift__(value, 1, out=out)
+    with pytest.raises(NotImplementedError):
+        flag_gems.__rshift__(value, 1)
