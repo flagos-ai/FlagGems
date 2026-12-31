@@ -859,10 +859,20 @@ def test_bmm_large_batch_stride():
 
 
 @pytest.mark.bmm
-def test_hopper_interleaved_heads(hopper_tf32):
+def test_hopper_interleaved_heads(hopper_tf32, caplog):
     q = torch.randn(1024, 8, 64, device=flag_gems.device).transpose(0, 1)
     k = torch.randn_like(q)
     p = torch.randn(8, 1024, 1024, device=q.device)
-    for a, b in ((q, k.mT), (p, k), (p.mT, k)):
+    for a, b, fast in (
+        (q, k.mT, True),
+        (p, k, True),
+        (p.mT, k, True),
+        (p.mT, k.contiguous(), False),
+    ):
         ref = torch.bmm(_attention_reference(a), _attention_reference(b))
-        utils.gems_assert_close(flag_gems.bmm(a, b), ref, a.dtype, reduce_dim=a.size(2))
+        caplog.clear()
+        with caplog.at_level("DEBUG"):
+            actual = flag_gems.bmm(a, b)
+        assert "GEMS_NVIDIA_HOPPER BMM" in caplog.messages
+        assert ("GEMS BMM" in caplog.messages) == (not fast)
+        utils.gems_assert_close(actual, ref, a.dtype, reduce_dim=a.size(2))
