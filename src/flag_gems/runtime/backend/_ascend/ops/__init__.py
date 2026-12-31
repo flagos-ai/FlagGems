@@ -648,7 +648,7 @@ from .take_along_dim import take_along_dim, take_along_dim_out
 from .tensordot import tensordot
 from .tensordot_out import tensordot_out
 from .thnn_fused_lstm_cell import thnn_fused_lstm_cell
-from .threshold import threshold, threshold_backward
+from .threshold import threshold, threshold_backward, threshold_backward_
 from .threshold_ import threshold_
 from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
@@ -1399,6 +1399,7 @@ __all__ = [
     "threshold",
     "threshold_",
     "threshold_backward",
+    "threshold_backward_",
     "topk",
     "topk_w8a16_fp8",
     "transform_bias_rescale_qkv",
