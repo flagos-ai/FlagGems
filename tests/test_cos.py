@@ -372,6 +372,8 @@ def test_cos_backward_keeps_cpu_autograd():
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["cos"])
+        # Native CPU autograd also passes this check if nothing was registered.
+        assert "cos" in flag_gems.current_work_registrar.get_all_keys()
         cpu_leaf = torch.randn(8, requires_grad=True)
         out = torch.sin(cpu_leaf)
         assert type(out.grad_fn).__name__ == "SinBackward0", (

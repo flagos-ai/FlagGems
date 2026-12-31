@@ -139,3 +139,11 @@ def test_asinh__empty_tensor(transposed):
     utils.gems_assert_equal(res_out, ref_out)
     assert res_out is inp
     assert res_out.is_set_to(original)
+
+
+@pytest.mark.asinh
+def test_asinh_default_and_inplace_registration(monkeypatch):
+    monkeypatch.setattr(flag_gems, "current_work_registrar", None)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["asinh", "asinh_"])
+        assert {"asinh", "asinh_"}.issubset(flag_gems.all_registered_keys())

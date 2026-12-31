@@ -225,3 +225,14 @@ def test_bernoulli_ascend_zero_gradient(inplace):
     result = flag_gems.bernoulli_(x) if inplace else flag_gems.bernoulli(x)
     (grad,) = torch.autograd.grad(result.sum(), leaf)
     utils.gems_assert_equal(grad, torch.zeros(257))
+
+
+@pytest.mark.bernoulli_
+def test_bernoulli_inplace_overload_registration(monkeypatch):
+    monkeypatch.setattr(flag_gems, "current_work_registrar", None)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["bernoulli_"])
+        keys = flag_gems.all_registered_keys()
+        assert "bernoulli_.float" in keys
+        if flag_gems.bernoulli_.__module__ == "flag_gems.ops.bernoulli_":
+            assert "bernoulli_.Tensor" in keys
