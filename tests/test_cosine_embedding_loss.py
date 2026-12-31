@@ -59,28 +59,44 @@ def test_cosine_embedding_loss(shape, dtype, reduction, margin):
 
 @pytest.mark.cosine_embedding_loss
 @pytest.mark.parametrize("reduction", [0, 1, 2])
-def test_cosine_embedding_loss_small_and_zero_norm(reduction):
-    """Regression test for #11908: small-norm and zero-norm denominator accuracy."""
+@pytest.mark.parametrize("margin", [0.0, 0.5])
+def test_cosine_embedding_loss_small_norm(reduction, margin):
     inp1 = torch.tensor(
-        [[1e-5, 0.0], [0.0, 0.0], [1e-6, -1e-6]],
+        [[1e-5, 0.0], [1e-6, 0.0], [0.0, 0.0]],
         dtype=torch.float32,
         device=flag_gems.device,
     )
-    inp2 = torch.tensor(
-        [[1e-5, 0.0], [0.0, 0.0], [1e-6, -1e-6]],
-        dtype=torch.float32,
-        device=flag_gems.device,
-    )
+    inp2 = inp1.clone()
     target = torch.tensor(
         [1.0, 1.0, -1.0], dtype=torch.float32, device=flag_gems.device
     )
 
     ref_out = torch.ops.aten.cosine_embedding_loss(
-        utils.to_reference(inp1, upcast=True),
-        utils.to_reference(inp2, upcast=True),
-        utils.to_reference(target, upcast=True),
-        0.0,
+        utils.to_reference(inp1),
+        utils.to_reference(inp2),
+        utils.to_reference(target),
+        margin,
         reduction,
     )
-    res_out = flag_gems.cosine_embedding_loss(inp1, inp2, target, 0.0, reduction)
+    res_out = flag_gems.cosine_embedding_loss(inp1, inp2, target, margin, reduction)
+
     utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.cosine_embedding_loss
+@pytest.mark.parametrize("reduction", [0, 1])
+def test_cosine_embedding_loss_large_row_offset(reduction):
+    if flag_gems.device != "cuda":
+        pytest.skip("large row-offset overflow test requires CUDA")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 6 * 1024**3:
+        pytest.skip("insufficient GPU memory for >2^31 element offset test")
+
+    # (n_rows - 1) * d == 2**31 crosses signed int32 row-offset overflow.
+    n_rows, d = 524289, 4096
+    x = torch.ones((n_rows, d), dtype=torch.bfloat16, device=flag_gems.device)
+    target = torch.ones((n_rows,), dtype=torch.bfloat16, device=flag_gems.device)
+    res_out = flag_gems.cosine_embedding_loss(x, x, target, 0.0, reduction)
+    torch.cuda.synchronize()
+    expected = torch.zeros_like(utils.to_reference(res_out))
+    utils.gems_assert_close(res_out, expected, torch.bfloat16)

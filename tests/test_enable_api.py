@@ -235,3 +235,16 @@ def test_only_enable_default(tmp_path, monkeypatch, caplog):
     assert found_ops.issubset(
         set(include_ops)
     ), f"Found unexpected ops via default include: {found_ops - set(include_ops)}"
+
+
+def test_index_backward_registration_only_enable(monkeypatch):
+    def fail(exc):
+        raise exc
+
+    monkeypatch.setattr(flag_gems.runtime.error, "register_error", fail)
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["index_backward"])
+    finally:
+        del lib

@@ -21,11 +21,14 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.scatter import _scatter_value
+from flag_gems.ops.scatter_add import _scatter_autograd
 from flag_gems.utils import dim_compress
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 from flag_gems.utils.shape_utils import restride_dim
 
+from .copy import _copy_kernel as _copy_into_kernel
 from .scatter import is_last_dim_flat, scatter_last_dim
 
 logger = logging.getLogger(__name__)
@@ -316,6 +319,17 @@ class ScatterFunction:
 _scatter_func = ScatterFunction()
 
 
+def _write_back(dst, src):
+    # The native aten copy_ path aborts on GCU for rank-8 stride-2 destinations
+    # ("rank cannot > 8, cur is 9"), so route those through the pointwise copy kernel.
+    if src.shape == dst.shape and dst.dim() >= 8 and not dst.is_contiguous():
+        src = src.to(dst.dtype) if src.dtype != dst.dtype else src
+        if src.numel():
+            _copy_into_kernel.instantiate(src.ndim)(src, out0=dst)
+        return dst
+    return dst.copy_(src.to(dst.dtype) if src.dtype != dst.dtype else src)
+
+
 @triton.jit(do_not_specialize=["idx_ncols", "src_stride0", "out_ncols"])
 def scatter_add_2d_kernel(
     src_ptr,
@@ -348,9 +362,13 @@ def scatter_add_2d_kernel(
 
 def scatter_add_0(inp, dim, index, src):
     logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD_0")
+    orig_dtype = inp.dtype
     dtype_convert = False
-    if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
+    if inp.dtype in (torch.float16, torch.bfloat16):
         out = inp.to(torch.float32)
+        dtype_convert = True
+    elif inp.dtype in (torch.int16, torch.int8, torch.uint8, torch.bool):
+        out = inp.to(torch.int32)
         dtype_convert = True
     else:
         out = inp
@@ -389,7 +407,7 @@ def scatter_add_0(inp, dim, index, src):
             BLOCK=256,
         )
         if dtype_convert:
-            return inp.copy_(out.to(src.dtype))
+            return _write_back(inp, out.to(orig_dtype))
         return out
 
     # fp16/bf16 goes through `out = inp.to(torch.float32)`, materializing a tensor whose layout may differ
@@ -410,7 +428,7 @@ def scatter_add_0(inp, dim, index, src):
         N,
     )
     if dtype_convert:
-        return inp.copy_(out.to(src.dtype))
+        return _write_back(inp, out.to(orig_dtype))
     return out
 
 
@@ -571,10 +589,16 @@ def scatter_add_1(x, dim, index, src):
         min(triton.cdiv(all_elem, meta["BLOCK_SIZE"] * meta["LOOP"]), 65535),
     )
 
+    orig_dtype = x.dtype
     dtype_convert = False
-    if x.dtype == torch.float16 or x.dtype == torch.bfloat16:
+    if x.dtype in (torch.float16, torch.bfloat16):
         dtype_convert = True
         x = x.to(torch.float32)
+        src = src.to(torch.float32)
+    elif x.dtype in (torch.int16, torch.int8, torch.uint8, torch.bool):
+        dtype_convert = True
+        x = x.to(torch.int32)
+        src = src.to(torch.int32)
 
     scatter_add_kernel_1[grid](
         index_dim_n, inp_dim_n, x, index, src, all_elem, BLOCK_SIZE=256, LOOP=1
@@ -583,19 +607,26 @@ def scatter_add_1(x, dim, index, src):
         order = [i for i in range(x.ndim - 1)]
         order.insert(dim, x.ndim - 1)
         if dtype_convert:
-            return origin.copy_(x.to(src.dtype).permute(order))
-        origin.copy_(x.permute(order))
+            return _write_back(origin, x.to(orig_dtype).permute(order))
+        _write_back(origin, x.permute(order))
         return origin
     else:
         # The last-dim branch must also write back origin: after dtype conversion x is a new tensor,
         # returning it directly breaks the in-place contract (generic version uses the same origin.copy_)
         if dtype_convert:
-            return origin.copy_(x.to(src.dtype))
+            return _write_back(origin, x.to(orig_dtype))
         return x
 
 
 def scatter_add_(x, dim, index, src):
     logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD_")
+    if index.numel() == 0:
+        return x
+    if x.is_neg():
+        scatter_add_(x._neg_view(), dim, index, src._neg_view())
+        return x
+    index = _scatter_value(index)
+    src = _scatter_value(src)
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
@@ -640,10 +671,12 @@ def scatter_add_(x, dim, index, src):
         return scatter_add_0(x, dim, index, src)
 
 
-def scatter_add(inp, dim, index, src):
-    """Non-in-place scatter_add: prefer the single-kernel one-hot write, else clone and go in place."""
-    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD")
-
+def _scatter_add_forward(inp, dim, index, src):
+    inp = _scatter_value(inp)
+    index = _scatter_value(index)
+    src = _scatter_value(src)
+    if index.numel() == 0:
+        return inp.clone()
     src_view = src.as_strided(index.shape, src.stride())
     if is_last_dim_flat(inp, dim, index, src_view):
         width = index.shape[-1]
@@ -661,3 +694,18 @@ def scatter_add(inp, dim, index, src):
     out = inp.clone()
     scatter_add_(out, dim, index, src)
     return out
+
+
+def _scatter_add_invoke(inputs, p):
+    inp, src = inputs
+    return _scatter_add_forward(inp, p["dim"], p["index"], src)
+
+
+def scatter_add(inp, dim, index, src):
+    """Non-in-place scatter_add: prefer the single-kernel one-hot write, else clone and go in place."""
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD")
+    return _scatter_autograd(
+        [inp, src],
+        {"dim": dim, "index": index},
+        invoke=_scatter_add_invoke,
+    )

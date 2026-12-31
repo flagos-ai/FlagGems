@@ -377,12 +377,12 @@ class Benchmark:
         if vendor_name == "kunlunxin":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flag_gems/runtime/backend/_kunlunxin/core_shapes.yaml",
+                "platform_shapes/_kunlunxin.yaml",
             )  # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         elif vendor_name == "enflame":
             Config.shape_file = os.path.join(
                 os.path.dirname(__file__),
-                "../src/flag_gems/runtime/backend/_enflame/core_shapes.yaml",
+                "platform_shapes/_enflame.yaml",
             )
         self.set_shapes(Config.shape_file)
 
@@ -428,8 +428,8 @@ class Benchmark:
                 latency = do_bench(
                     fn,
                     # do_bench_npu requires iterations, rather than duration
-                    # warmup=Config.warm_up,
-                    # active=Config.repetition,
+                    warmup=Config.warm_up_times,
+                    active=Config.repet_times,
                 )
             else:
                 do_bench = triton.testing.do_bench
@@ -674,8 +674,10 @@ class Benchmark:
     def _cache_flush_exclusions(self):
         if self.op_name == "zero_":
             return []
-        if vendor_name == "hygon" and self.hygon_native_cache_flush:
-            # Hygon's native zero_ redispatches to fill_ during cache flushing.
+        if (vendor_name == "hygon" and self.hygon_native_cache_flush) or (
+            vendor_name == "thead" and self.op_name in ("mm", "addmm")
+        ):
+            # Native zero_ can redispatch to fill_ during cache flushing.
             return ["zero_", "fill_scalar_", "fill_tensor_"]
         return ["zero_"]
 
