@@ -92,7 +92,7 @@ def _select_block_m(m: int, block_n: int, tile_elem_cap: int, num_cores: int) ->
 def _load_masked_f32(ptr, mask, ORD_KIND: tl.constexpr):
     if ORD_KIND == _ORD_NEG_INF:
         return tl.load(ptr, mask=mask, other=float("inf")).to(tl.float32)
-    if ORD_KIND == _ORD_NEG_1 or ORD_KIND == _ORD_NEG_2 or ORD_KIND == _ORD_GENERAL:
+    if (ORD_KIND == _ORD_NEG_1 or ORD_KIND == _ORD_NEG_2) or ORD_KIND == _ORD_GENERAL:
         # Load masked lanes as 1.0 so negative powers / reciprocals never
         # evaluate 1/0 or pow(0, negative) speculatively across SIMD lanes.
         return tl.load(ptr, mask=mask, other=1.0).to(tl.float32)
