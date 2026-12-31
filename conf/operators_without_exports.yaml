@@ -97,7 +97,6 @@
 - ilshift
 - int_repr_out
 - irshift
-- is_all_true
 - is_any_true
 - isin_scalar_tensor
 - isin_tensor_scalar
