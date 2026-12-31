@@ -570,7 +570,9 @@ def _masked_fill_value_grad(grad_output, mask):
         grad_real = torch.view_as_real(grad_output)
         g_re = _masked_fill_value_grad(grad_real[..., 0].contiguous(), mask)
         g_im = _masked_fill_value_grad(grad_real[..., 1].contiguous(), mask)
-        return torch.view_as_complex(torch.stack((g_re, g_im), dim=-1))
+        return torch.view_as_complex(
+            torch.cat((g_re.unsqueeze(-1), g_im.unsqueeze(-1)), dim=-1)
+        )
     numel = grad_output.numel()
     if grad_output.ndim == 0:
         # The single element is either fully replaced by ``value`` or not
