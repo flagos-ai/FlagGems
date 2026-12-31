@@ -57,7 +57,10 @@ def hardtanh_kernel_(x_ptr, n_elements, min_val, max_val, BLOCK_SIZE: tl.constex
     # tl.minimum/tl.maximum drop NaN (IEEE minNum/maxNum), but PyTorch hardtanh
     # propagates NaN. Restore that: x != x is True only for NaN.
     y = tl.where(x != x, x, y)
-
+    # ATen clamp propagates NaN *limits* too: a NaN min or max makes the whole
+    # output NaN, whereas tl.minimum/tl.maximum silently ignore a NaN limit.
+    y = tl.where(min_val != min_val, min_val, y)
+    y = tl.where(max_val != max_val, max_val, y)
     tl.store(x_ptr + offsets, y, mask=mask)
 
 
@@ -65,16 +68,21 @@ def hardtanh_(A, min_val=-1.0, max_val=1.0):
     logger.debug("GEMS HARDTANH_")
     if A.dtype not in _SUPPORTED:
         raise RuntimeError(f"hardtanh_ not implemented for {A.dtype}")
-    if not A.is_contiguous():
-        raise RuntimeError(
-            "hardtanh_ requires a contiguous tensor for in-place operation"
-        )
     n_elements = A.numel()
     if n_elements == 0:
         return A
+
+    # ATen hardtanh_ accepts non-contiguous in-place tensors; run the kernel on
+    # a contiguous materialization and write back so the caller's view mutates.
+    x_contig = A.contiguous()
+
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(A.device):
         hardtanh_kernel_[grid](
-            A, n_elements, float(min_val), float(max_val), BLOCK_SIZE=1024
+            x_contig, n_elements, float(min_val), float(max_val), BLOCK_SIZE=1024
         )
+
+    if x_contig is not A:
+        A.copy_(x_contig)
+
     return A

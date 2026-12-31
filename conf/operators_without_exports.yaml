@@ -85,7 +85,6 @@
 - gather_sparse_backward
 - geometric_backward_
 - grouped_mm
-- has_compatible_shallow_copy_type
 - histogram
 - histogramdd_from_bin_cts
 - histogramdd_from_bin_cts_out
@@ -95,7 +94,6 @@
 - iand_tensor
 - ilshift
 - int_repr_out
-- irshift
 - is_all_true
 - is_any_true
 - isin_scalar_tensor

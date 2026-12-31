@@ -22,6 +22,7 @@ In-place: the kernel reads and writes the same tensor A and run() returns A itse
 """
 
 import logging
+import math
 
 import torch
 
@@ -45,12 +46,14 @@ def _block_for(A, n):
     """Tile size per element width, floored by the tensor size.
 
     The largest tile that still fits the compiler's auto multi-buffer within
-    the ~192 KB unified buffer is ~16 KB per buffer: fp32 needs BLOCK=4096
-    (16 KB), while the 2-byte dtypes (fp16/bf16) can double to BLOCK=8192,
-    halving their per-tile scalar-prologue count. Flooring by the tensor size
-    keeps tiny shapes from over-processing a half-empty tile.
+    the ~192 KB unified buffer is ~16 KB per buffer, so BLOCK is derived from
+    the element width and capped at the historical 8192: the 2-byte dtypes
+    (fp16/bf16) keep BLOCK=8192, fp32/int32 halve to BLOCK=4096 (16 KB), and
+    the 8-byte dtypes (int64/fp64) must halve again to BLOCK=2048. Flooring
+    by the tensor size keeps tiny shapes from over-processing a half-empty
+    tile.
     """
-    max_block = 4096 if A.dtype == torch.float32 else 8192
+    max_block = min(16384 // A.element_size(), 8192)
     fit = max(triton.next_power_of_2(n), 1)
     return min(max_block, fit)
 
@@ -101,6 +104,9 @@ def hardtanh_kernel(A_ptr, n, lo, hi, BLOCK: tl.constexpr):
 
         # clamp(x, lo, hi) written with comparisons so NaN propagates and the
         # IEEE minNum/maxNum slow path (tl.minimum/tl.maximum) is avoided.
+        # A NaN *limit* is handled host-side in hardtanh_(): the in-kernel
+        # scalar NaN compare (lo_c != lo_c) segfaults the bisheng clang
+        # frontend when the scalar is cast to bf16 (CANN 9.1.1, Ascend910B3).
         y = tl.where(x > hi_c, hi_c, x)
         y = tl.where(y < lo_c, lo_c, y)
 
@@ -112,14 +118,29 @@ def hardtanh_(A, min_val=-1.0, max_val=1.0):
     logger.debug("GEMS_ASCEND HARDTANH_")
     if A.numel() == 0:
         return A
-    if not A.is_contiguous():
-        raise RuntimeError("hardtanh_ requires a contiguous input tensor")
 
     n = A.numel()
     lo = float(min_val)
     hi = float(max_val)
 
+    # ATen clamp propagates NaN *limits*: a NaN min or max makes the whole
+    # output NaN. Judge it host-side (two float checks per launch, only the
+    # NaN-limit path pays for fill_) so the kernel keeps the compare-chain
+    # fast path; the in-kernel scalar NaN compare segfaults bisheng on bf16.
+    if math.isnan(lo) or math.isnan(hi):
+        A.fill_(float("nan"))
+        return A
+
+    # ATen hardtanh_ accepts non-contiguous in-place tensors; run the kernel
+    # on a contiguous materialization and copy back so the caller's view
+    # mutates (mirrors the CUDA-path wrapper).
+    x_contig = A.contiguous()
+
     block = _block_for(A, n)
     grid = (min(triton.cdiv(n, block), _grid_width()),)
-    hardtanh_kernel[grid](A, n, lo, hi, block)
+    hardtanh_kernel[grid](x_contig, n, lo, hi, block)
+
+    if x_contig is not A:
+        A.copy_(x_contig)
+
     return A

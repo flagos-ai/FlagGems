@@ -91,7 +91,11 @@ _WIDE_POINTWISE_OPS = {
     "asinh": ("asinh_func",),
     "atanh": ("atanh_func",),
     "copysign": ("copysign_func",),
-    "heaviside": ("heaviside_func",),
+    # heaviside stays on the shared 512 default: at the wide tile the int8
+    # rank-2 kernels with a row/col-broadcast values operand fail BiShengHIR
+    # compilation with "ub overflow" (test_heaviside_byte_broadcast_big,
+    # PR #12905), so the all-dtype compile precondition for this list does
+    # not hold for it.
 }
 
 

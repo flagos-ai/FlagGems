@@ -185,3 +185,144 @@ def test_accuracy_has_compatible_shallow_copy_type_cross_family(self_name, from_
 
     assert res_out == ref_out
     assert res_out is False
+
+
+# --- spec-grid extensions ----------------------------------------------------
+# The predicate is metadata-only (no dtype/shape/value semantics), so coverage
+# grows along the TensorImpl-family, device, autograd and mode axes instead.
+
+
+def _extra_dense_kinds():
+    """Dense variants that differ only in dtype/layout/stride metadata."""
+    base = torch.randn(4, 4)
+    kinds = {
+        "dense_bf16": base.to(torch.bfloat16),
+        "dense_uint8": torch.ones(4, 4, dtype=torch.uint8),
+        "dense_int8": torch.ones(4, 4, dtype=torch.int8),
+        "dense_int64": torch.ones(4, 4, dtype=torch.int64),
+        "dense_bool_scalar": torch.tensor(True),
+        "dense_zero_numel": torch.empty(2, 0),
+        "dense_neg_stride": torch.randn(4, 8).flip(1),
+        "dense_chlast_3d": torch.randn(1, 3, 4, 4, 4).to(
+            memory_format=torch.channels_last_3d
+        ),
+        "dense_contig_5d": torch.randn(2, 3, 4, 5, 6),
+    }
+    if _CUDA:
+        dev = flag_gems.device
+        kinds["dense_cuda_empty"] = torch.empty(0, device=dev)
+        kinds["dense_cuda_scalar"] = torch.tensor(1.0, device=dev)
+        kinds["dense_cuda_bool"] = torch.ones(4, 4, dtype=torch.bool, device=dev)
+    return kinds
+
+
+EXTRA_KINDS = _extra_dense_kinds()
+EXTRA_NAMES = sorted(EXTRA_KINDS)
+
+
+@pytest.mark.has_compatible_shallow_copy_type
+@pytest.mark.parametrize("from_name", KIND_NAMES)
+@pytest.mark.parametrize("self_name", EXTRA_NAMES)
+def test_accuracy_shallow_copy_extra_dense_pairs(self_name, from_name):
+    # Differential test for the extra dense variants, one parametrized cell per
+    # (self, from) pair: dense-vs-dense must be compatible regardless of dtype,
+    # numel, stride or memory format, and the gems bool must equal the native.
+    self_tensor = EXTRA_KINDS[self_name]
+    from_tensor = TENSOR_KINDS[from_name]
+    ref_out = torch._has_compatible_shallow_copy_type(self_tensor, from_tensor)
+    res_out = flag_gems._has_compatible_shallow_copy_type(self_tensor, from_tensor)
+    assert isinstance(res_out, bool)
+    assert res_out == ref_out, f"self={self_name} from={from_name}"
+
+
+@pytest.mark.has_compatible_shallow_copy_type
+@pytest.mark.parametrize("self_name", KIND_NAMES)
+@pytest.mark.parametrize("from_name", EXTRA_NAMES)
+def test_accuracy_shallow_copy_extra_dense_reverse(from_name, self_name):
+    # Reverse direction of the extra variants, one cell per (self, from) pair:
+    # compatibility is symmetric for dense keys.
+    self_tensor = TENSOR_KINDS[self_name]
+    from_tensor = EXTRA_KINDS[from_name]
+    ref_out = torch._has_compatible_shallow_copy_type(self_tensor, from_tensor)
+    res_out = flag_gems._has_compatible_shallow_copy_type(self_tensor, from_tensor)
+    assert isinstance(res_out, bool)
+    assert res_out == ref_out, f"self={self_name} from={from_name}"
+
+
+@pytest.mark.has_compatible_shallow_copy_type
+@pytest.mark.parametrize("self_name", EXTRA_NAMES)
+@pytest.mark.parametrize("from_name", EXTRA_NAMES)
+def test_accuracy_shallow_copy_extra_product(self_name, from_name):
+    # Full (extra, extra) product: every pair must be dense-compatible (both
+    # sides are dense), and the gems result must be True like the native one.
+    ref_out = torch._has_compatible_shallow_copy_type(
+        EXTRA_KINDS[self_name], EXTRA_KINDS[from_name]
+    )
+    res_out = flag_gems._has_compatible_shallow_copy_type(
+        EXTRA_KINDS[self_name], EXTRA_KINDS[from_name]
+    )
+    assert res_out == ref_out
+
+
+@pytest.mark.has_compatible_shallow_copy_type
+@pytest.mark.parametrize(
+    "make_self, make_from",
+    [
+        (lambda: torch.randn(4, 4, requires_grad=True), lambda: torch.randn(4, 4)),
+        (lambda: torch.randn(4, 4), lambda: torch.randn(4, 4, requires_grad=True)),
+        (
+            lambda: torch.randn(4, 4, requires_grad=True),
+            lambda: torch.randn(4, 4, requires_grad=True),
+        ),
+    ],
+)
+def test_accuracy_shallow_copy_requires_grad(make_self, make_from):
+    # requires_grad is not part of the DispatchKeySet comparison that matters
+    # here; both orders must agree with the native predicate.
+    self_tensor = make_self()
+    from_tensor = make_from()
+    ref_out = torch._has_compatible_shallow_copy_type(self_tensor, from_tensor)
+    res_out = flag_gems._has_compatible_shallow_copy_type(self_tensor, from_tensor)
+    assert res_out == ref_out
+
+
+@pytest.mark.has_compatible_shallow_copy_type
+def test_accuracy_shallow_copy_inference_mode():
+    # Inference tensors carry a different key set inside inference mode but the
+    # dense-family rule must still agree with the native predicate.
+    with torch.inference_mode():
+        inf_tensor = torch.randn(4, 4)
+        normal_tensor = torch.randn(4, 4)
+        ref_out = torch._has_compatible_shallow_copy_type(inf_tensor, normal_tensor)
+        res_out = flag_gems._has_compatible_shallow_copy_type(inf_tensor, normal_tensor)
+        assert res_out == ref_out
+    ref_out = torch._has_compatible_shallow_copy_type(inf_tensor, normal_tensor)
+    res_out = flag_gems._has_compatible_shallow_copy_type(inf_tensor, normal_tensor)
+    assert res_out == ref_out
+
+
+@pytest.mark.has_compatible_shallow_copy_type
+@pytest.mark.parametrize(
+    "self_name, from_name",
+    [
+        ("dense_neg_stride", "sparse_coo"),
+        ("dense_zero_numel", "meta"),
+        ("dense_bf16", "quantized"),
+        ("dense_int8", "nested"),
+        ("dense_chlast_3d", "mkldnn"),
+        ("dense_cuda_empty", "sparse_csr") if _CUDA else ("dense", "sparse_csr"),
+    ],
+)
+def test_accuracy_shallow_copy_extra_cross_family(self_name, from_name):
+    # Extra dense variants vs opaque/sparse families: still incompatible, and
+    # the gems result must match the native False.
+    self_tensor = (
+        EXTRA_KINDS[self_name] if self_name in EXTRA_KINDS else TENSOR_KINDS[self_name]
+    )
+    from_tensor = (
+        EXTRA_KINDS[from_name] if from_name in EXTRA_KINDS else TENSOR_KINDS[from_name]
+    )
+    ref_out = torch._has_compatible_shallow_copy_type(self_tensor, from_tensor)
+    res_out = flag_gems._has_compatible_shallow_copy_type(self_tensor, from_tensor)
+    assert res_out == ref_out
+    assert res_out is False

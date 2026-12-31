@@ -1,4 +1,4 @@
-# Copyright 2026, The FlagOS Contributors.
+# Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,10 +17,8 @@
 import logging
 
 import torch
-import triton
-import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.ops.heaviside import heaviside_func
 
 logger = logging.getLogger(__name__)
 
@@ -43,26 +41,6 @@ _SUPPORTED = frozenset(
 )
 
 
-@triton.jit
-def _heaviside_inplace_kernel(x_ptr, v_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    x = tl.load(x_ptr + offsets, mask=mask)
-    v = tl.load(v_ptr + offsets, mask=mask)
-
-    is_zero = x == 0
-    is_neg = x < 0
-    is_pos = x > 0
-
-    # heaviside(x, v) = 0 if x < 0, 1 if x > 0, v if x == 0.
-    # For NaN inputs none of the comparisons hold; x + x propagates NaN.
-    res = tl.where(is_zero, v, tl.where(is_neg, 0, tl.where(is_pos, 1, x + x)))
-    tl.store(x_ptr + offsets, res, mask=mask)
-
-
 def heaviside_(self: torch.Tensor, values: torch.Tensor):
     logger.debug("GEMS HEAVISIDE_")
     if self.dtype not in _SUPPORTED:
@@ -82,11 +60,17 @@ def heaviside_(self: torch.Tensor, values: torch.Tensor):
 
     x_contig = self.contiguous()
 
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(self.device):
-        _heaviside_inplace_kernel[grid](
-            x_contig.view(-1), v_tensor.view(-1), n_elements, BLOCK_SIZE=1024
-        )
+    # Reuse the pointwise_dynamic kernel that backs heaviside/heaviside_out.
+    # Write to a fresh output buffer instead of passing out0=x_contig: on the
+    # Ascend backend the self-aliased in-place form (out0 is also in0)
+    # mis-lowers — both the raw kernel and the generated kernel wrote `values`
+    # on the x<0 branch (CI evidence: PR #12905 runs 52218216860 and
+    # 52247729243, same single case, both kernel shapes) — while the
+    # non-aliased path is fully green on every vendor CI. Copy back if we
+    # materialized a contiguous intermediate.
+    out = heaviside_func(x_contig, v_tensor)
+    if out is not x_contig:
+        x_contig.copy_(out)
 
     if x_contig is not self:
         self.copy_(x_contig)

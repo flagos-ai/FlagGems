@@ -30,11 +30,14 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def heaviside_func(x, values):
-    zeros = x - x
-    ones = zeros + 1
-    is_pos = x > zeros
-    is_zero = x == zeros
-    return tl.where(is_zero, values, tl.where(is_pos, ones, zeros))
+    # ATen's else branch is a literal zero tensor, not `x - x`: the latter is
+    # NaN/inf for NaN/±inf self, which would turn every output into NaN. With
+    # a literal zero, a NaN self falls through all comparisons to 0, +inf
+    # self takes the is_pos branch, and -inf self takes the else branch —
+    # exactly ATen's 0/1/0 classification.
+    is_pos = x > 0
+    is_zero = x == 0
+    return tl.where(is_zero, values, tl.where(is_pos, 1, 0))
 
 
 def heaviside(input, values):
