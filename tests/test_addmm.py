@@ -720,6 +720,58 @@ def test_addmm_bounded_workspace(monkeypatch, dtype, use_out):
 
 
 @pytest.mark.addmm
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend addmm tuning")
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+@pytest.mark.parametrize(
+    "n, stride_bn, block_n, expected",
+    [
+        (160, 1024, 256, True),
+        (416, 1024, 256, True),
+        (256, 1024, 256, False),
+        (3584, 1024, 256, False),
+        (160, 1, 256, False),
+        (160, 1024, 128, False),
+        (160, 1024, 64, False),
+    ],
+)
+def test_addmm_ascend_prune_nt_wide_tail(dtype, n, stride_bn, block_n, expected):
+    op = importlib.import_module(flag_gems.addmm.__module__)
+    meta = {"BLOCK_N": block_n}
+    assert op.prune_ascend_addmm_nt_wide_tail(n, stride_bn, dtype, meta) is expected
+    assert not op.prune_ascend_addmm_nt_wide_tail(n, stride_bn, torch.float32, meta)
+
+
+@pytest.mark.addmm
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend addmm tuning")
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+@pytest.mark.parametrize("m, n", [(15, 160), (256, 416)])
+@pytest.mark.parametrize("mode", ["DEFAULT", "COST_MODEL", "EXPANDED"])
+def test_addmm_ascend_prune_tuner(monkeypatch, dtype, m, n, mode):
+    op = importlib.import_module(flag_gems.addmm.__module__)
+    tuner = op.addmm_kernel
+    while not isinstance(tuner, triton.runtime.Autotuner):
+        tuner = tuner.fn
+    monkeypatch.setattr(tuner, "_flagtune_mode", flag_gems.runtime.TuningMode[mode])
+    configs = flag_gems.runtime.ops_get_configs(
+        "addmm_ascend", yaml_path=op._ADDMM_EXPAND_PATH
+    )
+    assert any(c.kwargs["BLOCK_N"] == 256 for c in configs)
+    # The host-side filter only reads A.dtype. Never launch a faulting tile.
+    args = {
+        "A": torch.empty(0, dtype=dtype, device="cpu"),
+        "M": m,
+        "N": n,
+        "K": 1024,
+        "stride_ak": 1,
+        "stride_bn": 1024,
+        "stride_cn": 1,
+    }
+    candidates = tuner.early_config_prune(configs, args)
+    assert candidates
+    assert all(c.kwargs["BLOCK_N"] <= 128 for c in candidates)
+
+
+@pytest.mark.addmm
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend",
     reason="Ascend addmm fallback tuning candidates",
