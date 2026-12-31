@@ -239,6 +239,7 @@ from ._pdist_backward import _pdist_backward
 from ._pdist_forward import _pdist_forward, pdist
 from ._prelu_kernel import _prelu_kernel  # noqa: F401
 from ._prelu_kernel_backward import _prelu_kernel_backward  # noqa: F401
+from ._reshape_from_tensor import _reshape_from_tensor  # noqa: F401
 from ._rowwise_prune import _rowwise_prune  # noqa: F401
 from ._scaled_dot_product_efficient_attention import (
     _scaled_dot_product_efficient_attention,
@@ -259,6 +260,7 @@ from ._sparse_softmax import (  # noqa: F401
     _sparse_softmax,
     _sparse_softmax_int,
     _sparse_softmax_out,
+    coalesce,
 )
 from ._sparse_softmax_backward_data import (  # noqa: F401
     _sparse_softmax_backward_data,
@@ -360,6 +362,7 @@ from .addr import addr, addr_backward
 from .addr_ import addr_
 from .affine_grid_generator import affine_grid_generator  # noqa: F401
 from .affine_grid_generator_backward import affine_grid_generator_backward  # noqa: F401
+from .alias import alias_backward
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout  # noqa: F401
@@ -845,6 +848,7 @@ from .linalg_svd import linalg_svd
 from .linalg_svd_backward import _linalg_svd, linalg_svd_backward
 from .linalg_svdvals import linalg_svdvals
 from .linalg_tensorinv import linalg_tensorinv, linalg_tensorinv_out
+from .linalg_tensorsolve import linalg_tensorsolve
 from .linalg_vander import linalg_vander
 from .linear import linear
 from .linear_backward import linear_backward
@@ -1268,6 +1272,7 @@ from .to_dense_backward import to_dense_backward  # noqa: F401
 from .topk import topk
 from .trace import trace
 from .trapezoid import trapezoid_x  # noqa: F401
+from .trapz import trapz  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out  # noqa: F401
 from .tril import tril, tril_, tril_out
 from .tril_indices import tril_indices  # noqa: F401
@@ -1287,6 +1292,10 @@ from .unsafe_index_put import unsafe_index_put, unsafe_index_put_backward
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d  # noqa: F401
+from .upsample_bilinear2d_backward import (  # noqa: F401
+    upsample_bilinear2d_backward,
+    upsample_bilinear2d_backward_grad_input,
+)
 from .upsample_lanczos2d_aa import (  # noqa: F401
     _upsample_lanczos2d_aa,
     _upsample_lanczos2d_aa_out,
@@ -1466,6 +1475,8 @@ _patch_lu_unpack_ops_module()
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
 make_dual_copy = _make_dual_copy
+reshape_from_tensor = _reshape_from_tensor
+sparse_softmax = _sparse_softmax
 
 __all__ = [
     "__iand___scalar",
@@ -1663,6 +1674,7 @@ __all__ = [
     "_padded_dense_to_jagged_forward",
     "_pdist_backward",
     "_pdist_forward",
+    "_reshape_from_tensor",
     "_resize_output",
     "_resize_output_",
     "_rowwise_prune",
@@ -1758,6 +1770,7 @@ __all__ = [
     "addr_",
     "addr_backward",
     "affine_grid_generator_backward",
+    "alias_backward",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -1881,6 +1894,7 @@ __all__ = [
     "clip",
     "clip_",
     "clone",
+    "coalesce",
     "col2im",
     "col_indices_copy",
     "col_indices_copy_out",
@@ -2217,6 +2231,7 @@ __all__ = [
     "linalg_svdvals",
     "linalg_tensorinv",
     "linalg_tensorinv_out",
+    "linalg_tensorsolve",
     "linalg_vander",
     "linear",
     "linear_backward",
@@ -2464,6 +2479,7 @@ __all__ = [
     "replication_pad2d_backward",
     "replication_pad2d_backward_grad_input",
     "replication_pad2d_out",
+    "reshape_from_tensor",
     "resize",
     "resize_",
     "resize_as",
@@ -2562,6 +2578,7 @@ __all__ = [
     "sparse_coo_tensor_with_dims_and_tensors_out",
     "sparse_csr_prod",
     "sparse_csr_prod_out",
+    "sparse_softmax",
     "special_bessel_j0",
     "special_bessel_j1",
     "special_bessel_y0",
@@ -2671,6 +2688,7 @@ __all__ = [
     "topk",
     "trace",
     "trapezoid_x",
+    "trapz",
     "triangular_solve",
     "triangular_solve_out",
     "tril",
@@ -2699,6 +2717,8 @@ __all__ = [
     "unsafe_index_put_backward",
     "unsafe_masked_index_backward",
     "upsample_bilinear2d",
+    "upsample_bilinear2d_backward",
+    "upsample_bilinear2d_backward_grad_input",
     "upsample_linear1d",
     "upsample_linear1d_backward",
     "upsample_nearest1d",
@@ -3159,3 +3179,36 @@ def _patch_unsafe_index_put_ops_module():
 
 
 _patch_unsafe_index_put_ops_module()
+
+
+# --- Route flag_gems.ops.upsample_bilinear2d_backward to the vendor kernel ----
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but the
+# master tests and benchmarks call ``flag_gems.ops.upsample_bilinear2d_backward``
+# (and pass it as ``gems_op``) directly, so without this explicit patch the
+# generic implementation would keep running instead of the vendor kernels.
+# Same process-global, idempotent pattern as the patches above.
+_upsample_bilinear2d_backward_ops_patched = False
+
+
+def _patch_upsample_bilinear2d_backward_ops_module():
+    global _upsample_bilinear2d_backward_ops_patched
+    if _upsample_bilinear2d_backward_ops_patched:
+        return
+    _upsample_bilinear2d_backward_ops_patched = True
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(
+            flag_gems.ops,
+            "upsample_bilinear2d_backward",
+            upsample_bilinear2d_backward,
+        )
+        setattr(
+            flag_gems.ops,
+            "upsample_bilinear2d_backward_grad_input",
+            upsample_bilinear2d_backward_grad_input,
+        )
+
+
+_patch_upsample_bilinear2d_backward_ops_module()

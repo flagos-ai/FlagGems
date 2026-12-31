@@ -63,6 +63,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._sparse_log_softmax import _sparse_meta, _strides, _triton_cast
+from flag_gems.ops.coalesce import _FP8
 
 from .copy import copy_
 from .nonzero import nonzero
@@ -480,7 +481,8 @@ def _run_profile(gid):
     for i, c in enumerate(counts.tolist()):
         c = int(c)
         span = min(B_E, n - i * B_E)
-        if c < span - 1:
+        # The first entry is also counted as a run start.
+        if c < span:
             all_single = False
             best = max(best, span // (c + 1))
     return best, all_single
@@ -663,7 +665,8 @@ def triton_coalesce(self):
     device = self.device
     src = self._indices().contiguous()
     nnz = self._nnz()
-    vals = self._values().reshape(nnz, dnumel)
+    # _seg_sum_kernel uses a flat row-major offset for each payload.
+    vals = self._values().contiguous()
 
     w = _strides([int(s) for s in size[:sparse_dim]])
     wt = torch.tensor(w, dtype=torch.int64, device=device)
@@ -730,8 +733,8 @@ class _Coalesce(torch.autograd.Function):
         src = self
         wide = None
         if vals_dtype == torch.bool:
-            # bool payloads are merged as int8 counts and cast back.
-            wide = torch.int8
+            # Keep the full count until the bool cast, including runs of 256.
+            wide = torch.int64
             src = torch.sparse_coo_tensor(  # allow-torch-compute: COO container
                 self._indices(),
                 _triton_cast(self._values(), wide),
@@ -742,8 +745,6 @@ class _Coalesce(torch.autograd.Function):
         idx, vals, nnz = triton_coalesce(src)
         if wide is not None:
             vals = _triton_cast(vals, vals_dtype)
-        ctx.shape = tuple(int(s) for s in self.shape)
-        ctx.save_for_backward(idx)
         return torch.sparse_coo_tensor(  # allow-torch-compute: COO container
             idx,
             vals,
@@ -755,25 +756,41 @@ class _Coalesce(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        (idx,) = ctx.saved_tensors
-        if grad.is_sparse:
-            _, g, _ = triton_coalesce(grad)
-        else:
-            g = grad
-        return torch.sparse_coo_tensor(  # allow-torch-compute: COO container
-            idx,
-            g,
-            ctx.shape,
-            dtype=g.dtype,
-            device=g.device,
-            is_coalesced=True,
-        )
+        # Coalescing changes the representation, not the tensor's value.
+        return grad
 
 
 def _coalesce_impl(self):
     if self.is_coalesced():
         return self
+    if self.dtype in _FP8:
+        raise NotImplementedError(
+            f'"coalesce_sparse_cuda" not implemented for {self.dtype}'
+        )
     return _Coalesce.apply(self)
+
+
+def coalesce(self):
+    """Merge COO entries with the XPU sort and segmented sum kernels."""
+    logger.debug("GEMS COALESCE")
+    if self.layout != torch.sparse_coo:
+        raise RuntimeError(
+            f"coalesce expected sparse coordinate tensor layout but got {self.layout}"
+        )
+    if self.dense_dim() != 0:
+        raise NotImplementedError("coalesce with dense dimensions is not implemented")
+    if self.dtype not in _COALESCE_INT_DTYPES + (
+        torch.bool,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise NotImplementedError(
+            f'"coalesce_sparse_cuda" not implemented for {self.dtype}'
+        )
+    if self._nnz() == 0:
+        return self
+    return _coalesce_impl(self)
 
 
 _coalesce_aten_lib = torch.library.Library("aten", "IMPL")
@@ -792,7 +809,8 @@ def _normalize_input(self, shape, out_dtype):
         values = _triton_cast(self.values(), out_dtype)
         if not values.is_contiguous():
             values = values.contiguous()
-        return indices, values, nnz, tuple(values.shape[1:])
+        # _gid_kernel reads consecutive columns within each index row.
+        return indices.contiguous(), values, nnz, tuple(values.shape[1:])
     raw = self._values()
     dense_shape = tuple(raw.shape[1:])
     # Duplicate coordinates are summed in the output dtype (which is also what

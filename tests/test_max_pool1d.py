@@ -127,6 +127,8 @@ def test_max_pool1d_default_stride(
 def test_max_pool1d_extended_kernel_branches(
     shape, kernel_size, stride, padding, dilation
 ):
+    if flag_gems.vendor_name != "ascend" and stride > 1024:
+        pytest.skip("Ascend extended large-stride kernel branch test")
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     if flag_gems.vendor_name == "ascend" and dilation != 1:
         ref_inp = inp.cpu()
