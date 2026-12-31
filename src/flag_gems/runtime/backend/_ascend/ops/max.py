@@ -118,7 +118,9 @@ def max_kernel(
                 ).to(tl.int64)
                 result_is_nan = result_value != result_value
                 take_nan = tile_has_nan & (~result_is_nan)
-                take_max = (~tile_has_nan) & (max_value > result_value) & (~result_is_nan)
+                take_max = (
+                    (~tile_has_nan) & (max_value > result_value) & (~result_is_nan)
+                )
                 result_value = tl.where(
                     take_nan,
                     float("nan"),
