@@ -223,6 +223,7 @@ def awq_gemm_kernel(
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
         tl.store(c_ptrs, c, mask=c_mask)
 
+
 def awq_gemm(
     input: torch.Tensor,
     qweight: torch.Tensor,
