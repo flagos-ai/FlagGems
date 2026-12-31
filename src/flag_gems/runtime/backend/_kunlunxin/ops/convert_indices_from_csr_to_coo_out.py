@@ -22,21 +22,37 @@ Kunlunxin implementation.
 """
 
 import logging
+import warnings
 
 from .convert_indices_from_csr_to_coo_candidate import run as _candidate_run
 
 logger = logging.getLogger(__name__)
 
 
-def _convert_indices_from_csr_to_coo_out(
+def convert_indices_from_csr_to_coo_out(
     crow_indices, col_indices, *, out_int32=False, transpose=False, out
 ):
     """``aten::_convert_indices_from_csr_to_coo.out``: write into ``out``."""
-    logger.debug("GEMS_KUNLUNXIN _CONVERT_INDICES_FROM_CSR_TO_COO_OUT")
+    logger.debug("GEMS_KUNLUNXIN CONVERT_INDICES_FROM_CSR_TO_COO_OUT")
     return _candidate_run(
         crow_indices,
         col_indices,
         out_int32=out_int32,
         transpose=transpose,
         out=out,
+    )
+
+
+def _convert_indices_from_csr_to_coo_out(
+    crow_indices, col_indices, *, out_int32=False, transpose=False, out
+):
+    warnings.warn(
+        "_convert_indices_from_csr_to_coo_out is deprecated "
+        "and will be removed in a future release; "
+        "use convert_indices_from_csr_to_coo_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return convert_indices_from_csr_to_coo_out(
+        crow_indices, col_indices, out_int32=out_int32, transpose=transpose, out=out
     )

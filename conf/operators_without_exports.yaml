@@ -1,7 +1,6 @@
 # Existing IDs in conf/operators.yaml without an exact __all__ export.
 # Remove an ID when it gains a same-named export or leaves operators.yaml.
 - _adaptive_avg_pool3d_out
-- adaptive_avg_pool3d_backward
 - add_relu
 - addmm_activation
 - addmm_activation_out
@@ -10,7 +9,6 @@
 - arange_start_step
 - asinh_backward
 - asinh_backward_
-- assert_async
 - atanh_backward
 - atanh_backward_
 - batch_norm_impl_index_backward
@@ -22,8 +20,6 @@
 - binary_cross_entropy_with_logits_backward
 - block_diag_backward
 - cauchy_backward_
-- cdist_backward
-- cdist_forward
 - celu_backward_
 - cholesky_inverse_backward
 - cholesky_solve_helper
@@ -34,16 +30,11 @@
 - conv1d_padding
 - conv2d_padding
 - conv3d_padding
-- convert_indices_from_coo_to_csr
-- convert_indices_from_coo_to_csr_out
-- convert_indices_from_csr_to_coo
-- convert_indices_from_csr_to_coo_out
 - convert_weight_to_int4pack
 - convolution_double_backward
 - convolution_mode
 - copy_from_and_resize
 - copy_from_and_resize_out
-- ctc_loss_backward
 - cummax_helper
 - dimI
 - dirichlet_grad
@@ -54,12 +45,8 @@
 - div_tensor_
 - dyn_quant_matmul_4bit
 - dyn_quant_pack_4bit_weight
-- embedding_bag_backward
-- embedding_bag_forward_only
 - embedding_bag_per_sample_weights_backward
 - embedding_bag_sparse_backward
-- empty_affine_quantized
-- empty_per_channel_affine_quantized
 - expm1_backward
 - exponential_backward_
 - fake_quantize_learnable_per_channel_affine
@@ -80,8 +67,6 @@
 - functional_sym_constrain_range_for_size
 - fused_adagrad_
 - fused_adam
-- fw_primal_copy
-- fw_primal_copy_out
 - gather_sparse_backward
 - geometric_backward_
 - grouped_mm
@@ -116,10 +101,6 @@
 - lshift_tensor
 - lshift_tensor_out
 - lu_with_info
-- make_dual_copy_out
-- make_per_channel_quantized_tensor
-- make_per_tensor_quantized_tensor
-- make_per_tensor_quantized_tensor_out
 - margin_ranking_loss_backward
 - masked_fill_scalar
 - masked_fill_scalar_
@@ -154,7 +135,6 @@
 - pad_circular
 - pad_enum
 - pad_packed_sequence
-- padded_dense_to_jagged_forward
 - pdist_forward_backward
 - philox_normal_
 - pixel_shuffle_backward
@@ -191,8 +171,6 @@
 - scatter_reduce_two_out
 - scatter_src
 - scatter_src_
-- segment_reduce_backward
-- segment_reduce_backward_out
 - set_
 - set_source_Tensor
 - set_source_Tensor_storage_offset
@@ -227,25 +205,15 @@
 - take_backward
 - tan_backward
 - thnn_differentiable_gru_cell_backward
-- thnn_differentiable_lstm_cell_backward
 - thnn_fused_gru_cell
-- thnn_fused_gru_cell_backward
-- thnn_fused_gru_cell_backward_out
 - thnn_fused_gru_cell_out
 - thnn_fused_lstm_cell_backward
 - topk_w8a16
-- trilinear
-- trilinear_out
 - underscore_linalg_det
 - underscore_sobol_engine_scramble_
 - unsafe_masked_index_put_accumulate
-- upsample_bicubic2d_aa
-- upsample_bicubic2d_aa_backward
 - upsample_bilinear2d_aa
 - upsample_bilinear2d_aa_backward
-- upsample_lanczos2d_aa
-- upsample_lanczos2d_aa_out
-- upsample_lanczos2d_aa_vec
 - upsample_nearest_exact1d_backward
 - upsample_nearest_exact1d_backward_grad_input
 - upsample_nearest_exact2d

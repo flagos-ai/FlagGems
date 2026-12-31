@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -289,8 +290,8 @@ def _aap3d_bwd_strided_kernel(
 _BLOCK = 256
 
 
-def _adaptive_avg_pool3d_backward(grad_output, self, grad_input=None):
-    logger.debug("GEMS_HYGON _ADAPTIVE_AVG_POOL3D_BACKWARD")
+def adaptive_avg_pool3d_backward(grad_output, self, grad_input=None):
+    logger.debug("GEMS_HYGON ADAPTIVE_AVG_POOL3D_BACKWARD")
     shape = self.shape
     iD = shape[-3]
     iH = shape[-2]
@@ -446,3 +447,14 @@ def _adaptive_avg_pool3d_backward(grad_output, self, grad_input=None):
             num_warps=4,
         )
     return grad_input
+
+
+def _adaptive_avg_pool3d_backward(grad_output, self, grad_input=None):
+    warnings.warn(
+        "_adaptive_avg_pool3d_backward is deprecated "
+        "and will be removed in a future release; "
+        "use adaptive_avg_pool3d_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return adaptive_avg_pool3d_backward(grad_output, self, grad_input)

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -97,7 +98,7 @@ def _resample_axis(a, b, out, planes, m, n, k, a_plane, b_plane):
     )
 
 
-def _upsample_bicubic2d_aa_backward(
+def upsample_bicubic2d_aa_backward(
     grad_output, output_size, input_size, align_corners, scales_h=None, scales_w=None
 ):
     logger.debug("GEMS_ASCEND UPSAMPLE_BICUBIC2D_AA_BACKWARD")
@@ -125,3 +126,18 @@ def _upsample_bicubic2d_aa_backward(
             _resample_axis(grad[start:], wx, tmp, 1, count * ho, wi, wo, 0, 0)
             _resample_axis(wy, tmp, result[start:], count, hi, wi, ho, 0, ho * wi)
     return result.view(n, c, hi, wi)
+
+
+def _upsample_bicubic2d_aa_backward(
+    grad_output, output_size, input_size, align_corners, scales_h=None, scales_w=None
+):
+    warnings.warn(
+        "_upsample_bicubic2d_aa_backward is deprecated "
+        "and will be removed in a future release; "
+        "use upsample_bicubic2d_aa_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return upsample_bicubic2d_aa_backward(
+        grad_output, output_size, input_size, align_corners, scales_h, scales_w
+    )

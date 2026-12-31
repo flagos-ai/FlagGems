@@ -1,4 +1,102 @@
 ops:
+- id: _adaptive_avg_pool3d_backward
+  description: Deprecated alias of adaptive_avg_pool3d_backward (kept for v5.5.0 compatibility).
+  for:
+  - _adaptive_avg_pool3d_backward
+  labels:
+  - aten
+  - KernelGen
+  - reduction
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.1'
+- id: _assert_async
+  description: Deprecated alias of assert_async (kept for v5.5.0 compatibility).
+  for:
+  - _assert_async
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - stable: '5.3'
+- id: _cdist_backward
+  description: Deprecated alias of cdist_backward (kept for v5.5.0 compatibility).
+  for:
+  - _cdist_backward
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: _cdist_forward
+  description: Deprecated alias of cdist_forward (kept for v5.5.0 compatibility).
+  for:
+  - _cdist_forward
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: _convert_indices_from_coo_to_csr
+  description: Deprecated alias of convert_indices_from_coo_to_csr (kept for v5.5.0
+    compatibility).
+  for:
+  - _convert_indices_from_coo_to_csr
+  labels:
+  - aten
+  kind:
+  - Sparse
+  stages:
+  - alpha: '5.5'
+- id: _convert_indices_from_coo_to_csr_out
+  description: Deprecated alias of convert_indices_from_coo_to_csr_out (kept for v5.5.0
+    compatibility).
+  for:
+  - _convert_indices_from_coo_to_csr.out
+  labels:
+  - aten
+  kind:
+  - Sparse
+  stages:
+  - alpha: '5.5'
+- id: _convert_indices_from_csr_to_coo
+  description: Deprecated alias of convert_indices_from_csr_to_coo (kept for v5.5.0
+    compatibility).
+  for:
+  - _convert_indices_from_csr_to_coo
+  labels:
+  - aten
+  kind:
+  - Sparse
+  stages:
+  - alpha: '5.5'
+- id: _convert_indices_from_csr_to_coo_out
+  description: Deprecated alias of convert_indices_from_csr_to_coo_out (kept for v5.5.0
+    compatibility).
+  for:
+  - _convert_indices_from_csr_to_coo.out
+  labels:
+  - aten
+  kind:
+  - Sparse
+  stages:
+  - alpha: '5.5'
+- id: _ctc_loss_backward
+  description: Deprecated alias of ctc_loss_backward (kept for v5.5.0 compatibility).
+  for:
+  - _ctc_loss_backward
+  - _ctc_loss_backward.Tensor
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: _efficientzerotensor
   description: Deprecated alias of efficientzerotensor (kept for v5.5.0 compatibility).
   for:
@@ -9,6 +107,110 @@ ops:
   - Tensor
   stages:
   - alpha: 5.5.0
+- id: _embedding_bag_backward
+  description: Deprecated alias of embedding_bag_backward (kept for v5.5.0 compatibility).
+  for:
+  - _embedding_bag_backward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _embedding_bag_forward_only
+  description: Deprecated alias of embedding_bag_forward_only (kept for v5.5.0 compatibility).
+  for:
+  - _embedding_bag_forward_only
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _empty_affine_quantized
+  description: Deprecated alias of empty_affine_quantized (kept for v5.5.0 compatibility).
+  for:
+  - _empty_affine_quantized
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _empty_per_channel_affine_quantized
+  description: Deprecated alias of empty_per_channel_affine_quantized (kept for v5.5.0
+    compatibility).
+  for:
+  - _empty_per_channel_affine_quantized
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _fw_primal_copy
+  description: Deprecated alias of fw_primal_copy (kept for v5.5.0 compatibility).
+  for:
+  - _fw_primal_copy
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _fw_primal_copy_out
+  description: Deprecated alias of fw_primal_copy_out (kept for v5.5.0 compatibility).
+  for:
+  - _fw_primal_copy.out
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _make_dual_copy_out
+  description: Deprecated alias of make_dual_copy_out (kept for v5.5.0 compatibility).
+  for:
+  - _make_dual_copy.out
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _make_per_channel_quantized_tensor
+  description: Deprecated alias of make_per_channel_quantized_tensor (kept for v5.5.0
+    compatibility).
+  for:
+  - _make_per_channel_quantized_tensor
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _make_per_tensor_quantized_tensor
+  description: Deprecated alias of make_per_tensor_quantized_tensor (kept for v5.5.0
+    compatibility).
+  for:
+  - _make_per_tensor_quantized_tensor
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _make_per_tensor_quantized_tensor_out
+  description: Deprecated alias of make_per_tensor_quantized_tensor_out (kept for
+    v5.5.0 compatibility).
+  for:
+  - _make_per_tensor_quantized_tensor.out
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: _nested_from_padded
   description: Deprecated alias of nested_from_padded (kept for v5.5.0 compatibility).
   for:
@@ -152,6 +354,140 @@ ops:
   - aten
   kind:
   - Tensor
+  stages:
+  - alpha: '5.4'
+- id: _padded_dense_to_jagged_forward
+  description: Deprecated alias of padded_dense_to_jagged_forward (kept for v5.5.0
+    compatibility).
+  for:
+  - _padded_dense_to_jagged_forward
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _segment_reduce_backward
+  description: Deprecated alias of segment_reduce_backward (kept for v5.5.0 compatibility).
+  for:
+  - _segment_reduce_backward
+  labels:
+  - aten
+  kind:
+  - Reduction
+  stages:
+  - beta: '5.4'
+- id: _segment_reduce_backward_out
+  description: Deprecated alias of segment_reduce_backward_out (kept for v5.5.0 compatibility).
+  for:
+  - _segment_reduce_backward.out
+  labels:
+  - aten
+  kind:
+  - Reduction
+  stages:
+  - beta: '5.4'
+- id: _thnn_differentiable_lstm_cell_backward
+  description: Deprecated alias of thnn_differentiable_lstm_cell_backward (kept for
+    v5.5.0 compatibility).
+  for:
+  - _thnn_differentiable_lstm_cell_backward
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: _thnn_fused_gru_cell_backward
+  description: Deprecated alias of thnn_fused_gru_cell_backward (kept for v5.5.0 compatibility).
+  for:
+  - _thnn_fused_gru_cell_backward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _thnn_fused_gru_cell_backward_out
+  description: Deprecated alias of thnn_fused_gru_cell_backward_out (kept for v5.5.0
+    compatibility).
+  for:
+  - _thnn_fused_gru_cell_backward.out
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: _trilinear
+  description: Deprecated alias of trilinear (kept for v5.5.0 compatibility).
+  for:
+  - _trilinear
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: _trilinear_out
+  description: Deprecated alias of trilinear_out (kept for v5.5.0 compatibility).
+  for:
+  - _trilinear.out
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: _upsample_bicubic2d_aa
+  description: Deprecated alias of upsample_bicubic2d_aa (kept for v5.5.0 compatibility).
+  for:
+  - _upsample_bicubic2d_aa
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - stable: '2.2'
+- id: _upsample_bicubic2d_aa_backward
+  description: Deprecated alias of upsample_bicubic2d_aa_backward (kept for v5.5.0
+    compatibility).
+  for:
+  - _upsample_bicubic2d_aa_backward
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - stable: '5.0'
+- id: _upsample_lanczos2d_aa
+  description: Deprecated alias of upsample_lanczos2d_aa (kept for v5.5.0 compatibility).
+  for:
+  - _upsample_lanczos2d_aa
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _upsample_lanczos2d_aa_out
+  description: Deprecated alias of upsample_lanczos2d_aa_out (kept for v5.5.0 compatibility).
+  for:
+  - _upsample_lanczos2d_aa.out
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: _upsample_lanczos2d_aa_vec
+  description: Deprecated alias of upsample_lanczos2d_aa_vec (kept for v5.5.0 compatibility).
+  for:
+  - _upsample_lanczos2d_aa.vec
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
   stages:
   - alpha: '5.4'
 - id: apply_rotary_pos_emb

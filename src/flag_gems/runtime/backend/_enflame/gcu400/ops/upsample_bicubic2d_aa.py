@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 from typing import Optional, Tuple
 
 import torch
@@ -421,7 +422,7 @@ def bicubic_reciprocal_scale(src_size, dst_size, align_corners, scale):
             return src_size / dst_size
 
 
-def _upsample_bicubic2d_aa(
+def upsample_bicubic2d_aa(
     input: torch.Tensor,
     output_size: Tuple[int],
     align_corners: bool = False,
@@ -488,3 +489,20 @@ def _upsample_bicubic2d_aa(
                 num_warps=1,
             )
     return output
+
+
+def _upsample_bicubic2d_aa(
+    input: torch.Tensor,
+    output_size: Tuple[int],
+    align_corners: bool = False,
+    scales_h: Optional[float] = None,
+    scales_w: Optional[float] = None,
+):
+    warnings.warn(
+        "_upsample_bicubic2d_aa is deprecated "
+        "and will be removed in a future release; "
+        "use upsample_bicubic2d_aa instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return upsample_bicubic2d_aa(input, output_size, align_corners, scales_h, scales_w)

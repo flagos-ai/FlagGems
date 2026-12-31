@@ -480,7 +480,7 @@ class _CtcLossFunctionXPU(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        from ._ctc_loss_backward import _ctc_loss_backward
+        from .ctc_loss_backward import _ctc_loss_backward
 
         log_probs, targets, input_lengths, target_lengths, raw_nll, log_alpha = (
             ctx.saved_tensors

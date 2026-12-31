@@ -13,14 +13,15 @@
 # limitations under the License.
 
 import logging
+import warnings
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._ctc_loss_backward import _prepare_backward
 from flag_gems.ops.ctc_loss import _REDUCTION_NONE, _logaddexp3
+from flag_gems.ops.ctc_loss_backward import _prepare_backward
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -261,7 +262,7 @@ def _ctc_loss_backward_kernel(
             tl.store(grad_input + gi_c, gic - scale * per_class_c)
 
 
-def _ctc_loss_backward(
+def ctc_loss_backward(
     grad: torch.Tensor,
     log_probs: torch.Tensor,
     targets: torch.Tensor,
@@ -272,7 +273,7 @@ def _ctc_loss_backward(
     blank: int = 0,
     zero_infinity: bool = False,
 ):
-    logger.debug("GEMS_KUNLUNXIN _CTC_LOSS_BACKWARD")
+    logger.debug("GEMS_KUNLUNXIN CTC_LOSS_BACKWARD")
 
     setup = _prepare_backward(
         grad,
@@ -375,7 +376,7 @@ def _ctc_loss_backward_out(
 ):
     logger.debug("GEMS_KUNLUNXIN _CTC_LOSS_BACKWARD_OUT")
 
-    grad_log_probs = _ctc_loss_backward(
+    grad_log_probs = ctc_loss_backward(
         grad,
         log_probs,
         targets,
@@ -395,3 +396,34 @@ def _ctc_loss_backward_out(
         out = grad_log_probs
 
     return out
+
+
+def _ctc_loss_backward(
+    grad: torch.Tensor,
+    log_probs: torch.Tensor,
+    targets: torch.Tensor,
+    input_lengths: torch.Tensor,
+    target_lengths: torch.Tensor,
+    neg_log_likelihood: torch.Tensor,
+    log_alpha: torch.Tensor,
+    blank: int = 0,
+    zero_infinity: bool = False,
+):
+    warnings.warn(
+        "_ctc_loss_backward is deprecated "
+        "and will be removed in a future release; "
+        "use ctc_loss_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return ctc_loss_backward(
+        grad,
+        log_probs,
+        targets,
+        input_lengths,
+        target_lengths,
+        neg_log_likelihood,
+        log_alpha,
+        blank,
+        zero_infinity,
+    )

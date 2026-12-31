@@ -14,6 +14,7 @@
 
 import logging
 import math
+import warnings
 
 import torch
 import triton
@@ -1011,7 +1012,7 @@ def segment_reduce_out(
     return out
 
 
-def _segment_reduce_backward(
+def segment_reduce_backward(
     grad,
     output,
     data,
@@ -1022,7 +1023,7 @@ def _segment_reduce_backward(
     axis=0,
     initial=None,
 ):
-    logger.debug("GEMS _SEGMENT_REDUCE_BACKWARD")
+    logger.debug("GEMS SEGMENT_REDUCE_BACKWARD")
     if (
         initial is None
         and lengths is not None
@@ -1097,7 +1098,7 @@ def _segment_reduce_backward(
     return grad_input
 
 
-def _segment_reduce_backward_out(
+def segment_reduce_backward_out(
     grad,
     output,
     data,
@@ -1109,8 +1110,8 @@ def _segment_reduce_backward_out(
     initial=None,
     out,
 ):
-    logger.debug("GEMS _SEGMENT_REDUCE_BACKWARD_OUT")
-    result = _segment_reduce_backward(
+    logger.debug("GEMS SEGMENT_REDUCE_BACKWARD_OUT")
+    result = segment_reduce_backward(
         grad,
         output,
         data,
@@ -1124,3 +1125,48 @@ def _segment_reduce_backward_out(
         out.resize_(result.shape)
     out.copy_(result)
     return out
+
+
+def _segment_reduce_backward(
+    grad, output, data, reduce, *, lengths=None, offsets=None, axis=0, initial=None
+):
+    warnings.warn(
+        "_segment_reduce_backward is deprecated "
+        "and will be removed in a future release; "
+        "use segment_reduce_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return segment_reduce_backward(
+        grad,
+        output,
+        data,
+        reduce,
+        lengths=lengths,
+        offsets=offsets,
+        axis=axis,
+        initial=initial,
+    )
+
+
+def _segment_reduce_backward_out(
+    grad, output, data, reduce, *, lengths=None, offsets=None, axis=0, initial=None, out
+):
+    warnings.warn(
+        "_segment_reduce_backward_out is deprecated "
+        "and will be removed in a future release; "
+        "use segment_reduce_backward_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return segment_reduce_backward_out(
+        grad,
+        output,
+        data,
+        reduce,
+        lengths=lengths,
+        offsets=offsets,
+        axis=axis,
+        initial=initial,
+        out=out,
+    )

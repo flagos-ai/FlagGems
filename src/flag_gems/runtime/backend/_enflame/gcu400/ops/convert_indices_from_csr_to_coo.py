@@ -37,6 +37,7 @@ is handled by the same kernel.
 
 import functools
 import logging
+import warnings
 
 import torch
 import triton
@@ -248,17 +249,17 @@ def _launch(crow, col, out_int32, transpose, out):
     return out
 
 
-def _convert_indices_from_csr_to_coo(
+def convert_indices_from_csr_to_coo(
     crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
 ):
     """Decode COO coordinates from CSR row pointers and column indices.
 
-    ``aten::_convert_indices_from_csr_to_coo(Tensor crow_indices,
+    ``aten::convert_indices_from_csr_to_coo(Tensor crow_indices,
     Tensor col_indices, *, bool out_int32=False, bool transpose=False)
     -> Tensor``. The result has shape ``(nd + 2, N * nnz)`` and is int64
     unless ``out_int32=True``.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _CONVERT_INDICES_FROM_CSR_TO_COO")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVERT_INDICES_FROM_CSR_TO_COO")
     if not isinstance(out_int32, bool):
         raise TypeError(f"out_int32 must be a bool, got {type(out_int32).__name__}")
     if not isinstance(transpose, bool):
@@ -287,20 +288,50 @@ def _convert_indices_from_csr_to_coo(
     return _launch(crow, col, out_int32, transpose, out)
 
 
-def _convert_indices_from_csr_to_coo_out(
+def convert_indices_from_csr_to_coo_out(
     crow_indices, col_indices, *, out_int32=False, transpose=False, out
 ):
     """``aten::_convert_indices_from_csr_to_coo.out``: write into ``out``."""
-    logger.debug("GEMS_ENFLAME_GCU400 _CONVERT_INDICES_FROM_CSR_TO_COO_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVERT_INDICES_FROM_CSR_TO_COO_OUT")
     if not isinstance(out, torch.Tensor):
         raise TypeError(
             "_convert_indices_from_csr_to_coo.out: out must be a Tensor, got "
             f"{type(out).__name__}"
         )
-    return _convert_indices_from_csr_to_coo(
+    return convert_indices_from_csr_to_coo(
         crow_indices,
         col_indices,
         out_int32=out_int32,
         transpose=transpose,
         out=out,
+    )
+
+
+def _convert_indices_from_csr_to_coo(
+    crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
+):
+    warnings.warn(
+        "_convert_indices_from_csr_to_coo is deprecated "
+        "and will be removed in a future release; "
+        "use convert_indices_from_csr_to_coo instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return convert_indices_from_csr_to_coo(
+        crow_indices, col_indices, out_int32=out_int32, transpose=transpose, out=out
+    )
+
+
+def _convert_indices_from_csr_to_coo_out(
+    crow_indices, col_indices, *, out_int32=False, transpose=False, out
+):
+    warnings.warn(
+        "_convert_indices_from_csr_to_coo_out is deprecated "
+        "and will be removed in a future release; "
+        "use convert_indices_from_csr_to_coo_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return convert_indices_from_csr_to_coo_out(
+        crow_indices, col_indices, out_int32=out_int32, transpose=transpose, out=out
     )

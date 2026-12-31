@@ -14,6 +14,7 @@
 
 import logging
 import math
+import warnings
 from collections import OrderedDict
 
 import torch
@@ -553,7 +554,7 @@ def _should_use_fused_path(
     return total_elems <= _FUSE_THRESHOLD
 
 
-def _upsample_bicubic2d_aa_backward(
+def upsample_bicubic2d_aa_backward(
     grad_output: torch.Tensor,
     output_size,  # [H_out, W_out]
     input_size,  # [N, C, H_in, W_in]
@@ -780,3 +781,23 @@ def _upsample_bicubic2d_aa_backward(
             )
 
         return grad_in_flat.reshape(N, C, H_in, W_in)
+
+
+def _upsample_bicubic2d_aa_backward(
+    grad_output: torch.Tensor,
+    output_size,
+    input_size,
+    align_corners: bool,
+    scales_h=None,
+    scales_w=None,
+):
+    warnings.warn(
+        "_upsample_bicubic2d_aa_backward is deprecated "
+        "and will be removed in a future release; "
+        "use upsample_bicubic2d_aa_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return upsample_bicubic2d_aa_backward(
+        grad_output, output_size, input_size, align_corners, scales_h, scales_w
+    )

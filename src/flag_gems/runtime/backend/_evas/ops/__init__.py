@@ -202,7 +202,7 @@ from .unique import _unique2
 from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .unsafe_masked_index import _unsafe_masked_index
-from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
+from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa, upsample_bicubic2d_aa
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest_flat import (
     upsample_nearest1d,
@@ -519,6 +519,7 @@ __all__ = [
     "true_divide_tensor_",
     "unique_consecutive",
     "unique_dim",
+    "upsample_bicubic2d_aa",
     "upsample_linear1d",
     "upsample_nearest1d",
     "upsample_nearest2d",

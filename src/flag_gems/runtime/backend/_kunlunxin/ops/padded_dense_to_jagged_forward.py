@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -397,7 +398,7 @@ def _packed_views(dense, output, inner_size, extended=False):
     return kernel_dense, kernel_output, kernel_inner_size
 
 
-def _padded_dense_to_jagged_forward(dense, offsets, total_L=None):
+def padded_dense_to_jagged_forward(dense, offsets, total_L=None):
     """Convert padded dense storage into a one- to five-level jagged tensor."""
     logger.debug("GEMS_KUNLUNXIN PADDED_DENSE_TO_JAGGED_FORWARD")
 
@@ -502,3 +503,14 @@ def _padded_dense_to_jagged_forward(dense, offsets, total_L=None):
             MAX_GRID=_MAX_GRID,
         )
     return output
+
+
+def _padded_dense_to_jagged_forward(dense, offsets, total_L=None):
+    warnings.warn(
+        "_padded_dense_to_jagged_forward is deprecated "
+        "and will be removed in a future release; "
+        "use padded_dense_to_jagged_forward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return padded_dense_to_jagged_forward(dense, offsets, total_L)

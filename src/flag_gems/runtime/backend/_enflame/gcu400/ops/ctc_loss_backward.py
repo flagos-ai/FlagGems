@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 from typing import Optional
 
 import torch
@@ -617,7 +618,7 @@ def _prepare_backward(
     return setup
 
 
-def _ctc_loss_backward(
+def ctc_loss_backward(
     grad: torch.Tensor,
     log_probs: torch.Tensor,
     targets: torch.Tensor,
@@ -648,7 +649,7 @@ def _ctc_loss_backward(
     Returns:
         grad_log_probs: gradient w.r.t. log_probs
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _CTC_LOSS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CTC_LOSS_BACKWARD")
 
     setup = _prepare_backward(
         grad,
@@ -838,7 +839,7 @@ def _ctc_loss_backward_out(
     """Out variant of _ctc_loss_backward."""
     logger.debug("GEMS_ENFLAME_GCU400 _CTC_LOSS_BACKWARD_OUT")
 
-    grad_log_probs = _ctc_loss_backward(
+    grad_log_probs = ctc_loss_backward(
         grad,
         log_probs,
         targets,
@@ -860,9 +861,41 @@ def _ctc_loss_backward_out(
     return out
 
 
+def _ctc_loss_backward(
+    grad: torch.Tensor,
+    log_probs: torch.Tensor,
+    targets: torch.Tensor,
+    input_lengths: torch.Tensor,
+    target_lengths: torch.Tensor,
+    neg_log_likelihood: torch.Tensor,
+    log_alpha: torch.Tensor,
+    blank: int = 0,
+    zero_infinity: bool = False,
+):
+    warnings.warn(
+        "_ctc_loss_backward is deprecated "
+        "and will be removed in a future release; "
+        "use ctc_loss_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return ctc_loss_backward(
+        grad,
+        log_probs,
+        targets,
+        input_lengths,
+        target_lengths,
+        neg_log_likelihood,
+        log_alpha,
+        blank,
+        zero_infinity,
+    )
+
+
 # Same as ``_ctc_loss``: callers that import from ``flag_gems.ops`` bypass the
 # backend registration, so publish the gcu400 wrapper there as well.
 import flag_gems.ops as _common_ops  # noqa: E402
 
+_common_ops.ctc_loss_backward = ctc_loss_backward
 _common_ops._ctc_loss_backward = _ctc_loss_backward
 _common_ops._ctc_loss_backward_out = _ctc_loss_backward_out

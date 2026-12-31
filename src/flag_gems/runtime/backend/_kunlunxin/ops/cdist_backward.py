@@ -1,4 +1,5 @@
 import logging
+import warnings
 
 import torch
 import triton
@@ -154,7 +155,8 @@ def _cdist_backward_serial_kernel(
     tl.store(grad_x1_ptr + x1_offset, grad_x1_acc, mask=mask_dim)
 
 
-def _cdist_backward(grad, x1, x2, p, cdist):
+def cdist_backward(grad, x1, x2, p, cdist):
+    logger.debug("GEMS_KUNLUNXIN CDIST_BACKWARD")
     logger.debug("GEMS_KUNLUNXIN _cdist_backward")
     assert x1.device == x2.device == grad.device == cdist.device
     assert x1.shape[0] == x2.shape[0] == grad.shape[0] == cdist.shape[0]
@@ -217,3 +219,14 @@ def _cdist_backward(grad, x1, x2, p, cdist):
     if x1.dtype in (torch.float16, torch.bfloat16):
         return grad_x1_fp32.to(x1.dtype)
     return grad_x1_fp32
+
+
+def _cdist_backward(grad, x1, x2, p, cdist):
+    warnings.warn(
+        "_cdist_backward is deprecated "
+        "and will be removed in a future release; "
+        "use cdist_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return cdist_backward(grad, x1, x2, p, cdist)

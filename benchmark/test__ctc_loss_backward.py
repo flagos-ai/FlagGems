@@ -78,7 +78,7 @@ def test_perf__ctc_loss_backward():
         torch_op=torch.ops.aten._ctc_loss_backward,
         dtypes=BACKWARD_DTYPES,
     )
-    bench.set_gems(flag_gems._ctc_loss_backward)
+    bench.set_gems(flag_gems.ctc_loss_backward)
     bench.run()
 
 

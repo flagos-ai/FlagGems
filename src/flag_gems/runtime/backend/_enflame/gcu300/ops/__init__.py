@@ -404,7 +404,7 @@ from .unique import (  # noqa: F401
 from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .upsample_bicubic2d import upsample_bicubic2d
-from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
+from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa, upsample_bicubic2d_aa
 from .upsample_nearest1d import upsample_nearest1d
 from .upsample_nearest2d import upsample_nearest2d
 from .value_selecting_reduction_backward import value_selecting_reduction_backward
@@ -885,6 +885,7 @@ __all__ = [
     "unique_consecutive",
     "unique_dim",
     "upsample_bicubic2d",
+    "upsample_bicubic2d_aa",
     "upsample_nearest1d",
     "upsample_nearest2d",
     "value_selecting_reduction_backward",

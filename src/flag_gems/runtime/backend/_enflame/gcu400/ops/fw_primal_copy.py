@@ -14,7 +14,7 @@
 
 """Triton implementation of ``aten::_fw_primal_copy``.
 
-``_fw_primal_copy(self, level)`` is the copy-out counterpart of
+``fw_primal_copy(self, level)`` is the copy-out counterpart of
 ``aten::_fw_primal``: it returns a fresh tensor holding the same values as
 ``self`` (the ``level`` tag only selects the autograd internals of the native
 op and carries no data here).  The ``.out`` overload writes into the caller
@@ -44,6 +44,7 @@ round-trip, and dropping the flatten halves that cost.
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -307,9 +308,9 @@ def _launch_flat_copy(dst: torch.Tensor, src: torch.Tensor, numel: int):
     )
 
 
-def _fw_primal_copy(self: torch.Tensor, level: int) -> torch.Tensor:
+def fw_primal_copy(self: torch.Tensor, level: int) -> torch.Tensor:
     """``aten::_fw_primal_copy``: fresh copy of ``self`` (``level`` unused)."""
-    logger.debug("GEMS_ENFLAME_GCU400 _FW_PRIMAL_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 FW_PRIMAL_COPY")
     numel = self.numel()
     if self.is_contiguous():
         out = torch.empty_like(self)
@@ -324,11 +325,11 @@ def _fw_primal_copy(self: torch.Tensor, level: int) -> torch.Tensor:
     return out
 
 
-def _fw_primal_copy_out(
+def fw_primal_copy_out(
     self: torch.Tensor, level: int, *, out: torch.Tensor
 ) -> torch.Tensor:
     """``aten::_fw_primal_copy.out``: copy ``self`` into ``out``."""
-    logger.debug("GEMS_ENFLAME_GCU400 _FW_PRIMAL_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 FW_PRIMAL_COPY_OUT")
     if out.dtype != self.dtype:
         raise RuntimeError("_fw_primal_copy.out: dtype of input and output must match.")
     if out.device != self.device:
@@ -348,3 +349,25 @@ def _fw_primal_copy_out(
     # contiguous buffer is materialised here.
     _copy_strided_into(out, self)
     return out
+
+
+def _fw_primal_copy(self: torch.Tensor, level: int):
+    warnings.warn(
+        "_fw_primal_copy is deprecated "
+        "and will be removed in a future release; "
+        "use fw_primal_copy instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return fw_primal_copy(self, level)
+
+
+def _fw_primal_copy_out(self: torch.Tensor, level: int, *, out: torch.Tensor):
+    warnings.warn(
+        "_fw_primal_copy_out is deprecated "
+        "and will be removed in a future release; "
+        "use fw_primal_copy_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return fw_primal_copy_out(self, level, out=out)

@@ -1,10 +1,11 @@
 import logging
+import warnings
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.cdist import _cdist_forward as _generic_cdist_forward
+from flag_gems.ops.cdist import cdist_forward as _generic_cdist_forward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -51,7 +52,7 @@ def _cdist_l2_row_kernel(
     tl.store(out_ptr + pid * sop + rs, tl.sqrt(acc), mask=mr)
 
 
-def _cdist_forward(
+def cdist_forward(
     x1: torch.Tensor, x2: torch.Tensor, p: float = 2.0, compute_mode=None
 ):
     logger.debug("GEMS_KUNLUNXIN CDIST_FORWARD")
@@ -96,4 +97,17 @@ def _cdist_forward(
 
 def cdist(x1: torch.Tensor, x2: torch.Tensor, p: float = 2.0, compute_mode=None):
     logger.debug("GEMS_KUNLUNXIN CDIST")
-    return _cdist_forward(x1, x2, p, compute_mode)
+    return cdist_forward(x1, x2, p, compute_mode)
+
+
+def _cdist_forward(
+    x1: torch.Tensor, x2: torch.Tensor, p: float = 2.0, compute_mode=None
+):
+    warnings.warn(
+        "_cdist_forward is deprecated "
+        "and will be removed in a future release; "
+        "use cdist_forward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return cdist_forward(x1, x2, p, compute_mode)

@@ -37,7 +37,7 @@ def test_cdist_forward(shapes, dtype):
         ref_x2 = utils.to_reference(x2)
 
     ref_out = torch.cdist(ref_x1, ref_x2, p=2.0)
-    res_out = flag_gems._cdist_forward(x1, x2, p=2.0)
+    res_out = flag_gems.cdist_forward(x1, x2, p=2.0)
 
     # cdist L2 computation accumulates error over feature dimension (M up to 128);
     # atol=0.01 is sufficient for float32 comparison

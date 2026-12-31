@@ -46,6 +46,7 @@ Kernels:
 
 import logging
 import math
+import warnings
 
 import torch
 import triton
@@ -651,12 +652,12 @@ def _fill_grad_input(
     _launch_gather(go5, out, N, C, ID, IH, IW, OD, OH, OW)
 
 
-def _adaptive_avg_pool3d_backward(
+def adaptive_avg_pool3d_backward(
     grad_output: torch.Tensor,
     input: torch.Tensor,
 ):
     """Gradient of adaptive_avg_pool3d backward."""
-    logger.debug("GEMS _ADAPTIVE_AVG_POOL3D_BACKWARD")
+    logger.debug("GEMS ADAPTIVE_AVG_POOL3D_BACKWARD")
 
     if grad_output.numel() == 0:
         return torch.zeros(
@@ -703,3 +704,14 @@ def adaptive_avg_pool3d_backward_grad_input(
     _fill_grad_input(grad_output, input, tmp)
     grad_input.copy_(tmp)
     return grad_input
+
+
+def _adaptive_avg_pool3d_backward(grad_output: torch.Tensor, input: torch.Tensor):
+    warnings.warn(
+        "_adaptive_avg_pool3d_backward is deprecated "
+        "and will be removed in a future release; "
+        "use adaptive_avg_pool3d_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return adaptive_avg_pool3d_backward(grad_output, input)

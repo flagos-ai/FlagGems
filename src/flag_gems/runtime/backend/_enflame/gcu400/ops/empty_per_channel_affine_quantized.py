@@ -14,7 +14,7 @@
 
 """Allocate an uninitialized per-channel affine quantized tensor.
 
-``aten::_empty_per_channel_affine_quantized(size, *, scales, zero_points,
+``aten::empty_per_channel_affine_quantized(size, *, scales, zero_points,
 axis, dtype, layout, device, pin_memory, memory_format)`` is a factory: it
 allocates fresh storage and attaches the per-channel quantizer described by
 ``scales`` / ``zero_points`` / ``axis``.  The data buffer is uninitialized by
@@ -39,6 +39,7 @@ delegated unchanged to that native factory.
 """
 
 import logging
+import warnings
 
 import torch
 
@@ -50,7 +51,7 @@ _NATIVE_FACTORY_KEY = torch._C.DispatchKeySet(torch._C.DispatchKey.QuantizedCPU)
 _NATIVE_FACTORY = torch.ops.aten._empty_per_channel_affine_quantized.default
 
 
-def _empty_per_channel_affine_quantized(
+def empty_per_channel_affine_quantized(
     size,
     *,
     scales,
@@ -81,6 +82,38 @@ def _empty_per_channel_affine_quantized(
     logger.debug("GEMS_ENFLAME_GCU400 EMPTY_PER_CHANNEL_AFFINE_QUANTIZED")
     return _NATIVE_FACTORY.redispatch(
         _NATIVE_FACTORY_KEY,
+        size,
+        scales=scales,
+        zero_points=zero_points,
+        axis=axis,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        pin_memory=pin_memory,
+        memory_format=memory_format,
+    )
+
+
+def _empty_per_channel_affine_quantized(
+    size,
+    *,
+    scales,
+    zero_points,
+    axis,
+    dtype=None,
+    layout=None,
+    device=None,
+    pin_memory=None,
+    memory_format=torch.contiguous_format,
+):
+    warnings.warn(
+        "_empty_per_channel_affine_quantized is deprecated "
+        "and will be removed in a future release; "
+        "use empty_per_channel_affine_quantized instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return empty_per_channel_affine_quantized(
         size,
         scales=scales,
         zero_points=zero_points,

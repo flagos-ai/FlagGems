@@ -14,10 +14,6 @@
 
 from .. import native_runtime
 from .__ilshift__ import __ilshift__
-from ._adaptive_avg_pool3d_backward import (
-    _adaptive_avg_pool3d_backward,
-    adaptive_avg_pool3d_backward_grad_input,
-)
 from ._add_relu import _add_relu
 from ._conj_copy import _conj_copy, _conj_copy_out
 from ._convolution_double_backward import _convolution_double_backward
@@ -42,6 +38,11 @@ from .acos_ import acos_
 from .acosh import acosh
 from .acosh_ import acosh_
 from .adaptive_avg_pool2d import adaptive_avg_pool2d
+from .adaptive_avg_pool3d_backward import (
+    _adaptive_avg_pool3d_backward,
+    adaptive_avg_pool3d_backward,
+    adaptive_avg_pool3d_backward_grad_input,
+)
 from .adaptive_avg_pool3d_out import (
     _adaptive_avg_pool3d,
     adaptive_avg_pool3d,
@@ -194,8 +195,12 @@ from .divide import divide
 from .dot import dot
 from .dropout_ import dropout_
 from .embedding import embedding
-from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
-from .embedding_bag_backward import _embedding_bag_backward
+from .embedding_bag import (
+    _embedding_bag,
+    _embedding_bag_forward_only,
+    embedding_bag_forward_only,
+)
+from .embedding_bag_backward import _embedding_bag_backward, embedding_bag_backward
 from .embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
 )
@@ -594,7 +599,12 @@ from .rsub_tensor import rsub_tensor
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add, scatter_add_
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
-from .segment_reduce import _segment_reduce_backward, _segment_reduce_backward_out
+from .segment_reduce import (
+    _segment_reduce_backward,
+    _segment_reduce_backward_out,
+    segment_reduce_backward,
+    segment_reduce_backward_out,
+)
 from .select_backward import select_backward
 from .select_copy import select_copy
 from .select_scatter import select_scatter
@@ -656,7 +666,7 @@ from .transform_bias_rescale_qkv import transform_bias_rescale_qkv
 from .trapezoid_x import trapezoid_x
 from .trapezoid_x import trapezoid_x as trapezoid
 from .triangular_solve import triangular_solve, triangular_solve_out
-from .trilinear import _trilinear, _trilinear_out
+from .trilinear import _trilinear, _trilinear_out, trilinear, trilinear_out
 from .triplet_margin_loss import triplet_margin_loss
 from .triu import triu
 from .true_divide import (
@@ -676,8 +686,11 @@ from .unique_dim import unique_dim
 from .unsafe_index import unsafe_index
 from .unsafe_index_put import unsafe_index_put
 from .unsafe_masked_index import unsafe_masked_index
-from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
-from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
+from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa, upsample_bicubic2d_aa
+from .upsample_bicubic2d_aa_backward import (
+    _upsample_bicubic2d_aa_backward,
+    upsample_bicubic2d_aa_backward,
+)
 from .upsample_bilinear2d import upsample_bilinear2d
 from .upsample_linear1d_backward import upsample_linear1d_backward
 from .upsample_nearest2d import upsample_nearest2d
@@ -758,6 +771,7 @@ __all__ = [
     "acosh_",
     "adaptive_avg_pool2d",
     "adaptive_avg_pool3d",
+    "adaptive_avg_pool3d_backward",
     "adaptive_avg_pool3d_backward_grad_input",
     "adaptive_avg_pool3d_out",
     "adaptive_max_pool2d",
@@ -903,6 +917,8 @@ __all__ = [
     "dot",
     "dropout_",
     "embedding",
+    "embedding_bag_backward",
+    "embedding_bag_forward_only",
     "embedding_spmdm",
     "eq_",
     "eq_scalar_",
@@ -1332,6 +1348,8 @@ __all__ = [
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
+    "segment_reduce_backward",
+    "segment_reduce_backward_out",
     "select_backward",
     "select_copy",
     "select_scatter",
@@ -1408,6 +1426,8 @@ __all__ = [
     "trapezoid_x",
     "triangular_solve",
     "triangular_solve_out",
+    "trilinear",
+    "trilinear_out",
     "triplet_margin_loss",
     "triu",
     "true_divide",
@@ -1424,6 +1444,8 @@ __all__ = [
     "unsafe_index",
     "unsafe_index_put",
     "unsafe_masked_index",
+    "upsample_bicubic2d_aa",
+    "upsample_bicubic2d_aa_backward",
     "upsample_bilinear2d",
     "upsample_linear1d_backward",
     "upsample_nearest2d",

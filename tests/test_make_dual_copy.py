@@ -138,7 +138,7 @@ def test_make_dual_copy_out():
 
     ref_out = _ref(utils.to_reference(primal), utils.to_reference(tangent))
     res_out = torch.empty_like(primal)
-    res_ret = flag_gems._make_dual_copy_out(primal, tangent, 0, out=res_out)
+    res_ret = flag_gems.make_dual_copy_out(primal, tangent, 0, out=res_out)
 
     assert res_ret is res_out
     utils.gems_assert_close(res_out, ref_out, torch.float32)

@@ -14,7 +14,7 @@
 
 """Wrap an integer tensor as a per-tensor affine quantized tensor.
 
-``aten::_make_per_tensor_quantized_tensor(Tensor self, float scale, int
+``aten::make_per_tensor_quantized_tensor(Tensor self, float scale, int
 zero_point) -> Tensor`` derives the quantized dtype from the input dtype,
 stores ``scale`` / ``zero_point`` verbatim, and copies the input values into
 the ``int_repr``. Measured on the target build: ``uint8 -> quint8``,
@@ -42,6 +42,7 @@ on GCU400: rank 9 lost 768 of 1536 elements, rank 10 lost 2304 of 3072).
 
 import logging
 import os
+import warnings
 
 import torch
 import triton
@@ -229,7 +230,7 @@ def _fill_raw(self, raw, n):
     )
 
 
-def _make_per_tensor_quantized_tensor(
+def make_per_tensor_quantized_tensor(
     self: torch.Tensor, scale: float, zero_point: int
 ) -> torch.Tensor:
     """Wrap integer values into a per-tensor affine quantized tensor.
@@ -264,7 +265,7 @@ def _make_per_tensor_quantized_tensor(
     return out
 
 
-def _make_per_tensor_quantized_tensor_out(
+def make_per_tensor_quantized_tensor_out(
     self: torch.Tensor,
     scale: float,
     zero_point: int,
@@ -291,3 +292,29 @@ def _make_per_tensor_quantized_tensor_out(
     )
     _fill_raw(self, raw, n)
     return out
+
+
+def _make_per_tensor_quantized_tensor(
+    self: torch.Tensor, scale: float, zero_point: int
+):
+    warnings.warn(
+        "_make_per_tensor_quantized_tensor is deprecated "
+        "and will be removed in a future release; "
+        "use make_per_tensor_quantized_tensor instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return make_per_tensor_quantized_tensor(self, scale, zero_point)
+
+
+def _make_per_tensor_quantized_tensor_out(
+    self: torch.Tensor, scale: float, zero_point: int, *, out: torch.Tensor
+):
+    warnings.warn(
+        "_make_per_tensor_quantized_tensor_out is deprecated "
+        "and will be removed in a future release; "
+        "use make_per_tensor_quantized_tensor_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return make_per_tensor_quantized_tensor_out(self, scale, zero_point, out=out)

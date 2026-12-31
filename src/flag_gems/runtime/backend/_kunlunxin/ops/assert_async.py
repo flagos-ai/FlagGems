@@ -1,11 +1,12 @@
 import logging
+import warnings
 
 import torch
 
 logger = logging.getLogger(__name__)
 
 
-def _assert_async(tensor: torch.Tensor, msg: str = "Assertion failed"):
+def assert_async(tensor: torch.Tensor, msg: str = "Assertion failed"):
     logger.debug("GEMS_KUNLUNXIN ASSERT_ASYNC")
     if tensor.numel() != 1:
         raise RuntimeError(
@@ -17,3 +18,14 @@ def _assert_async(tensor: torch.Tensor, msg: str = "Assertion failed"):
     # ATen semantics without the cost of a Triton launch + scratch round-trip.
     if not tensor.item():
         raise RuntimeError(msg)
+
+
+def _assert_async(tensor: torch.Tensor, msg: str = "Assertion failed"):
+    warnings.warn(
+        "_assert_async is deprecated "
+        "and will be removed in a future release; "
+        "use assert_async instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return assert_async(tensor, msg)

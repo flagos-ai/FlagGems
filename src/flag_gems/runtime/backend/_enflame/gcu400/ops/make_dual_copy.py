@@ -34,9 +34,14 @@ is therefore a grid-stride loop over tiles whose grid never exceeds the caps
 configured in ``_launch_*``.
 """
 
+import logging
+import warnings
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Base tier for the word/element streaming kernels: 8192 items per tile, at
 # most 48 resident CTAs, 4 warps (calibrated flat-copy sweet spot).
@@ -220,7 +225,7 @@ def _make_dual_copy(
     return out
 
 
-def _make_dual_copy_out(
+def make_dual_copy_out(
     primal: torch.Tensor, tangent: torch.Tensor, level: int, *, out: torch.Tensor
 ) -> torch.Tensor:
     """Write a copy of ``primal`` into ``out`` and return ``out``.
@@ -234,6 +239,7 @@ def _make_dual_copy_out(
     Returns:
         torch.Tensor: ``out``, holding the values of ``primal``.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 MAKE_DUAL_COPY_OUT")
     n = primal.numel()
     if n == 0:
         return out
@@ -280,3 +286,16 @@ def _strided_copy(src, dst):
         GRID_SIZE=_BASE_GRID,
         num_warps=4,
     )
+
+
+def _make_dual_copy_out(
+    primal: torch.Tensor, tangent: torch.Tensor, level: int, *, out: torch.Tensor
+):
+    warnings.warn(
+        "_make_dual_copy_out is deprecated "
+        "and will be removed in a future release; "
+        "use make_dual_copy_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return make_dual_copy_out(primal, tangent, level, out=out)

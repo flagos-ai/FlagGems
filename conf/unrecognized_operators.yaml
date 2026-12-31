@@ -141,16 +141,6 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
-- id: _assert_async
-  description: Implementation of aten::_assert_async, exported as flag_gems._assert_async.
-  for:
-  - _assert_async
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - stable: '5.3'
 - id: _batch_norm_impl_index
   description: Implementation of aten::_batch_norm_impl_index, exported as flag_gems._batch_norm_impl_index.
   for:
@@ -199,26 +189,6 @@ ops:
   - aten
   kind:
   - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: _cdist_backward
-  description: Implementation of aten::_cdist_backward, exported as flag_gems._cdist_backward.
-  for:
-  - _cdist_backward
-  labels:
-  - aten
-  kind:
-  - Math
-  stages:
-  - alpha: '5.4'
-- id: _cdist_forward
-  description: Implementation of aten::_cdist_forward, exported as flag_gems._cdist_forward.
-  for:
-  - _cdist_forward
-  labels:
-  - aten
-  kind:
-  - Math
   stages:
   - alpha: '5.4'
 - id: _cholesky_solve_helper
@@ -302,46 +272,6 @@ ops:
   stages:
   - beta: '2.2'
   - stable: '5.3'
-- id: _convert_indices_from_coo_to_csr
-  description: Implementation of aten::_convert_indices_from_coo_to_csr, exported as flag_gems._convert_indices_from_coo_to_csr.
-  for:
-  - _convert_indices_from_coo_to_csr
-  labels:
-  - aten
-  kind:
-  - Sparse
-  stages:
-  - alpha: '5.5'
-- id: _convert_indices_from_coo_to_csr_out
-  description: Implementation of aten::_convert_indices_from_coo_to_csr.out, exported as flag_gems._convert_indices_from_coo_to_csr_out.
-  for:
-  - _convert_indices_from_coo_to_csr.out
-  labels:
-  - aten
-  kind:
-  - Sparse
-  stages:
-  - alpha: '5.5'
-- id: _convert_indices_from_csr_to_coo
-  description: Implementation of aten::_convert_indices_from_csr_to_coo, exported as flag_gems._convert_indices_from_csr_to_coo.
-  for:
-  - _convert_indices_from_csr_to_coo
-  labels:
-  - aten
-  kind:
-  - Sparse
-  stages:
-  - alpha: '5.5'
-- id: _convert_indices_from_csr_to_coo_out
-  description: Implementation of aten::_convert_indices_from_csr_to_coo.out, exported as flag_gems._convert_indices_from_csr_to_coo_out.
-  for:
-  - _convert_indices_from_csr_to_coo.out
-  labels:
-  - aten
-  kind:
-  - Sparse
-  stages:
-  - alpha: '5.5'
 - id: _convert_weight_to_int4pack
   description: Implementation of aten::_convert_weight_to_int4pack, exported as flag_gems._convert_weight_to_int4pack.
   for:
@@ -472,30 +402,10 @@ ops:
   - Tensor
   stages:
   - alpha: 5.5.0
-- id: _embedding_bag_backward
-  description: Implementation of aten::_embedding_bag_backward, exported as flag_gems._embedding_bag_backward.
-  for:
-  - _embedding_bag_backward
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
 - id: _embedding_bag_dense_backward
   description: Implementation of aten::_embedding_bag_dense_backward, exported as flag_gems._embedding_bag_dense_backward.
   for:
   - _embedding_bag_dense_backward
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: _embedding_bag_forward_only
-  description: Implementation of aten::_embedding_bag_forward_only, exported as flag_gems._embedding_bag_forward_only.
-  for:
-  - _embedding_bag_forward_only
   labels:
   - aten
   kind:
@@ -522,30 +432,10 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
-- id: _empty_affine_quantized
-  description: Implementation of aten::_empty_affine_quantized, exported as flag_gems._empty_affine_quantized.
-  for:
-  - _empty_affine_quantized
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
 - id: _empty_affine_quantized_out
   description: Implementation of aten::_empty_affine_quantized.out, exported as flag_gems._empty_affine_quantized_out.
   for:
   - _empty_affine_quantized.out
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
-- id: _empty_per_channel_affine_quantized
-  description: Implementation of aten::_empty_per_channel_affine_quantized, exported as flag_gems._empty_per_channel_affine_quantized.
-  for:
-  - _empty_per_channel_affine_quantized
   labels:
   - aten
   kind:
@@ -2172,26 +2062,6 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
-- id: _fw_primal_copy
-  description: Implementation of aten::_fw_primal_copy, exported as flag_gems._fw_primal_copy.
-  for:
-  - _fw_primal_copy
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
-- id: _fw_primal_copy_out
-  description: Implementation of aten::_fw_primal_copy.out, exported as flag_gems._fw_primal_copy_out.
-  for:
-  - _fw_primal_copy.out
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
 - id: _gather_sparse_backward
   description: Implementation of aten::_gather_sparse_backward, exported as flag_gems._gather_sparse_backward.
   for:
@@ -2316,46 +2186,6 @@ ops:
   description: Implementation of aten::_make_dual_copy, exported as flag_gems._make_dual_copy.
   for:
   - _make_dual_copy
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
-- id: _make_dual_copy_out
-  description: Implementation of aten::_make_dual_copy.out, exported as flag_gems._make_dual_copy_out.
-  for:
-  - _make_dual_copy.out
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
-- id: _make_per_channel_quantized_tensor
-  description: Implementation of aten::_make_per_channel_quantized_tensor, exported as flag_gems._make_per_channel_quantized_tensor.
-  for:
-  - _make_per_channel_quantized_tensor
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
-- id: _make_per_tensor_quantized_tensor
-  description: Implementation of aten::_make_per_tensor_quantized_tensor, exported as flag_gems._make_per_tensor_quantized_tensor.
-  for:
-  - _make_per_tensor_quantized_tensor
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
-- id: _make_per_tensor_quantized_tensor_out
-  description: Implementation of aten::_make_per_tensor_quantized_tensor.out, exported as flag_gems._make_per_tensor_quantized_tensor_out.
-  for:
-  - _make_per_tensor_quantized_tensor.out
   labels:
   - aten
   kind:
@@ -2562,16 +2392,6 @@ ops:
   - Tensor
   stages:
   - alpha: 5.5.0
-- id: _padded_dense_to_jagged_forward
-  description: Implementation of aten::_padded_dense_to_jagged_forward, exported as flag_gems._padded_dense_to_jagged_forward.
-  for:
-  - _padded_dense_to_jagged_forward
-  labels:
-  - aten
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.5'
 - id: _pdist_backward
   description: Implementation of aten::_pdist_backward, exported as flag_gems._pdist_backward.
   for:
@@ -2752,26 +2572,6 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: 5.5.0
-- id: _segment_reduce_backward
-  description: Implementation of aten::_segment_reduce_backward, exported as flag_gems._segment_reduce_backward.
-  for:
-  - _segment_reduce_backward
-  labels:
-  - aten
-  kind:
-  - Reduction
-  stages:
-  - beta: '5.4'
-- id: _segment_reduce_backward_out
-  description: Implementation of aten::_segment_reduce_backward.out, exported as flag_gems._segment_reduce_backward_out.
-  for:
-  - _segment_reduce_backward.out
-  labels:
-  - aten
-  kind:
-  - Reduction
-  stages:
-  - beta: '5.4'
 - id: _slow_conv2d_backward
   description: Implementation of aten::_slow_conv2d_backward.output_mask, exported as flag_gems._slow_conv2d_backward.
   for:
@@ -3153,40 +2953,10 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
-- id: _thnn_differentiable_lstm_cell_backward
-  description: Implementation of aten::_thnn_differentiable_lstm_cell_backward, exported as flag_gems._thnn_differentiable_lstm_cell_backward.
-  for:
-  - _thnn_differentiable_lstm_cell_backward
-  labels:
-  - aten
-  kind:
-  - Math
-  stages:
-  - alpha: '5.5'
 - id: _thnn_fused_gru_cell
   description: Implementation of aten::_thnn_fused_gru_cell, exported as flag_gems._thnn_fused_gru_cell.
   for:
   - _thnn_fused_gru_cell
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.5'
-- id: _thnn_fused_gru_cell_backward
-  description: Implementation of aten::_thnn_fused_gru_cell_backward, exported as flag_gems._thnn_fused_gru_cell_backward.
-  for:
-  - _thnn_fused_gru_cell_backward
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.5'
-- id: _thnn_fused_gru_cell_backward_out
-  description: Implementation of aten::_thnn_fused_gru_cell_backward.out, exported as flag_gems._thnn_fused_gru_cell_backward_out.
-  for:
-  - _thnn_fused_gru_cell_backward.out
   labels:
   - aten
   kind:
@@ -3243,26 +3013,6 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
-- id: _trilinear
-  description: Implementation of aten::_trilinear, exported as flag_gems._trilinear.
-  for:
-  - _trilinear
-  labels:
-  - aten
-  kind:
-  - Math
-  stages:
-  - alpha: '5.5'
-- id: _trilinear_out
-  description: Implementation of aten::_trilinear.out, exported as flag_gems._trilinear_out.
-  for:
-  - _trilinear.out
-  labels:
-  - aten
-  kind:
-  - Math
-  stages:
-  - alpha: '5.5'
 - id: _unique2
   description: Implementation of aten::_unique2, exported as flag_gems._unique2.
   for:
@@ -3293,26 +3043,6 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
-- id: _upsample_bicubic2d_aa
-  description: Implementation of aten::_upsample_bicubic2d_aa, exported as flag_gems._upsample_bicubic2d_aa.
-  for:
-  - _upsample_bicubic2d_aa
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - stable: '2.2'
-- id: _upsample_bicubic2d_aa_backward
-  description: Implementation of aten::_upsample_bicubic2d_aa_backward, exported as flag_gems._upsample_bicubic2d_aa_backward.
-  for:
-  - _upsample_bicubic2d_aa_backward
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - stable: '5.0'
 - id: _upsample_bilinear2d_aa
   description: Implementation of aten::_upsample_bilinear2d_aa, exported as flag_gems._upsample_bilinear2d_aa.
   for:
@@ -3327,36 +3057,6 @@ ops:
   description: Implementation of aten::_upsample_bilinear2d_aa_backward, exported as flag_gems._upsample_bilinear2d_aa_backward.
   for:
   - _upsample_bilinear2d_aa_backward
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: _upsample_lanczos2d_aa
-  description: Implementation of aten::_upsample_lanczos2d_aa, exported as flag_gems._upsample_lanczos2d_aa.
-  for:
-  - _upsample_lanczos2d_aa
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: _upsample_lanczos2d_aa_out
-  description: Implementation of aten::_upsample_lanczos2d_aa.out, exported as flag_gems._upsample_lanczos2d_aa_out.
-  for:
-  - _upsample_lanczos2d_aa.out
-  labels:
-  - aten
-  kind:
-  - NeuralNetwork
-  stages:
-  - alpha: '5.4'
-- id: _upsample_lanczos2d_aa_vec
-  description: Implementation of aten::_upsample_lanczos2d_aa.vec, exported as flag_gems._upsample_lanczos2d_aa_vec.
-  for:
-  - _upsample_lanczos2d_aa.vec
   labels:
   - aten
   kind:

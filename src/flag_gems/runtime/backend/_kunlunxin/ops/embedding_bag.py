@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 # Kunlunxin (XPU) override of the embedding_bag forward kernel.
 #
 # The generic kernel accumulates a (block_l, block_d) tile and reduces it along
@@ -30,7 +32,7 @@
 # exact for every valid offset sequence and needs no per-position search; the
 # one-lane case falls back to scalar stores because wide stores are dropped
 # there, while the timed shapes keep the vectorised range write.
-import logging
+import warnings
 
 import triton
 import triton.language as tl
@@ -272,7 +274,7 @@ def _embedding_bag(
     )
 
 
-def _embedding_bag_forward_only(
+def embedding_bag_forward_only(
     weight,
     indices,
     offsets,
@@ -283,7 +285,7 @@ def _embedding_bag_forward_only(
     include_last_offset=False,
     padding_idx=-1,
 ):
-    logger.debug("GEMS_KUNLUNXIN _EMBEDDING_BAG_FORWARD_ONLY")
+    logger.debug("GEMS_KUNLUNXIN EMBEDDING_BAG_FORWARD_ONLY")
     return _embedding_bag_impl(
         weight,
         indices,
@@ -321,4 +323,35 @@ def embedding_bag(
         include_last_offset,
         -1,
         _kernel=_embedding_bag_forward_kernel,
+    )
+
+
+def _embedding_bag_forward_only(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+):
+    warnings.warn(
+        "_embedding_bag_forward_only is deprecated "
+        "and will be removed in a future release; "
+        "use embedding_bag_forward_only instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return embedding_bag_forward_only(
+        weight,
+        indices,
+        offsets,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        include_last_offset,
+        padding_idx,
     )

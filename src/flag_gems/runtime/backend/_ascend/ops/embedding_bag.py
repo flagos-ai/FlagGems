@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import triton
 import triton.language as tl
@@ -584,7 +585,7 @@ def _embedding_bag(
     return _auxiliary_result(result, mode, padding_idx)
 
 
-def _embedding_bag_forward_only(
+def embedding_bag_forward_only(
     weight,
     indices,
     offsets,
@@ -595,7 +596,7 @@ def _embedding_bag_forward_only(
     include_last_offset=False,
     padding_idx=-1,
 ):
-    logger.debug("GEMS_ASCEND _EMBEDDING_BAG_FORWARD_ONLY")
+    logger.debug("GEMS_ASCEND EMBEDDING_BAG_FORWARD_ONLY")
     config = _embedding_bag_launch_config(
         weight, indices, offsets, include_last_offset, mode
     )
@@ -621,3 +622,34 @@ def _embedding_bag_forward_only(
         _block_config=config,
     )
     return _auxiliary_result(result, mode, padding_idx)
+
+
+def _embedding_bag_forward_only(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+):
+    warnings.warn(
+        "_embedding_bag_forward_only is deprecated "
+        "and will be removed in a future release; "
+        "use embedding_bag_forward_only instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return embedding_bag_forward_only(
+        weight,
+        indices,
+        offsets,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        include_last_offset,
+        padding_idx,
+    )

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -416,7 +417,7 @@ def _launch_ascend_backward(kernel, packed_kernel, grid, pointers, metadata, **o
     return kernel[grid](*pointers, *metadata, **options)
 
 
-def _embedding_bag_backward(
+def embedding_bag_backward(
     grad,
     indices,
     offsets,
@@ -430,7 +431,7 @@ def _embedding_bag_backward(
     per_sample_weights=None,
     padding_idx=-1,
 ):
-    logger.debug("GEMS_ASCEND _EMBEDDING_BAG_BACKWARD")
+    logger.debug("GEMS_ASCEND EMBEDDING_BAG_BACKWARD")
     return _embedding_bag_backward_impl(
         grad,
         indices,
@@ -447,4 +448,41 @@ def _embedding_bag_backward(
         device_assert_enabled=False,
         fused_init_enabled=False,
         launch_fn=_launch_ascend_backward,
+    )
+
+
+def _embedding_bag_backward(
+    grad,
+    indices,
+    offsets,
+    offset2bag,
+    bag_size,
+    maximum_indices,
+    num_weights,
+    scale_grad_by_freq,
+    mode,
+    sparse,
+    per_sample_weights=None,
+    padding_idx=-1,
+):
+    warnings.warn(
+        "_embedding_bag_backward is deprecated "
+        "and will be removed in a future release; "
+        "use embedding_bag_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return embedding_bag_backward(
+        grad,
+        indices,
+        offsets,
+        offset2bag,
+        bag_size,
+        maximum_indices,
+        num_weights,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        padding_idx,
     )

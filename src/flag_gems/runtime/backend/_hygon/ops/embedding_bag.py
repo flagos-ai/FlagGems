@@ -14,6 +14,7 @@
 
 import logging
 import threading
+import warnings
 
 import torch
 import triton
@@ -193,7 +194,7 @@ def _embedding_bag(
     )
 
 
-def _embedding_bag_forward_only(
+def embedding_bag_forward_only(
     weight,
     indices,
     offsets,
@@ -204,7 +205,7 @@ def _embedding_bag_forward_only(
     include_last_offset=False,
     padding_idx=-1,
 ):
-    logger.debug("GEMS_HYGON _EMBEDDING_BAG_FORWARD_ONLY")
+    logger.debug("GEMS_HYGON EMBEDDING_BAG_FORWARD_ONLY")
     kernel, block_config = _generic_forward, None
     if (
         weight.dtype == torch.float64
@@ -236,4 +237,35 @@ def _embedding_bag_forward_only(
         forward_only=True,
         _kernel=kernel,
         _block_config=block_config,
+    )
+
+
+def _embedding_bag_forward_only(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+):
+    warnings.warn(
+        "_embedding_bag_forward_only is deprecated "
+        "and will be removed in a future release; "
+        "use embedding_bag_forward_only instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return embedding_bag_forward_only(
+        weight,
+        indices,
+        offsets,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        include_last_offset,
+        padding_idx,
     )

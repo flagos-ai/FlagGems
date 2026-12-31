@@ -253,8 +253,11 @@ from .to import to_copy
 from .trunc_ import trunc, trunc_
 from .unique import _unique2
 from .upsample_bicubic2d import upsample_bicubic2d
-from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
-from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
+from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa, upsample_bicubic2d_aa
+from .upsample_bicubic2d_aa_backward import (
+    _upsample_bicubic2d_aa_backward,
+    upsample_bicubic2d_aa_backward,
+)
 from .vdot import vdot
 from .vector_norm import vector_norm
 from .weightnorm import weight_norm_interface, weight_norm_interface_backward
@@ -625,6 +628,8 @@ __all__ = [
     "trunc",
     "trunc_",
     "upsample_bicubic2d",
+    "upsample_bicubic2d_aa",
+    "upsample_bicubic2d_aa_backward",
     "vdot",
     "vector_norm",
     "weight_norm_interface",

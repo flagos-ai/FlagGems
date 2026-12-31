@@ -92,7 +92,7 @@ def test_convert_indices_from_csr_to_coo(lead, rows, nnz, dtype):
     ref_cold = utils.to_reference(cold)
 
     ref_out = torch.ops.aten._convert_indices_from_csr_to_coo(ref_crowd, ref_cold)
-    res_out = flag_gems._convert_indices_from_csr_to_coo(crowd, cold)
+    res_out = flag_gems.convert_indices_from_csr_to_coo(crowd, cold)
 
     assert res_out.dtype == torch.int64
     assert res_out.shape == ref_out.shape
@@ -111,7 +111,7 @@ def test_convert_indices_from_csr_to_coo_flags(out_int32, transpose, lead, rows,
     ref_out = torch.ops.aten._convert_indices_from_csr_to_coo(
         ref_crowd, ref_cold, out_int32=out_int32, transpose=transpose
     )
-    res_out = flag_gems._convert_indices_from_csr_to_coo(
+    res_out = flag_gems.convert_indices_from_csr_to_coo(
         crowd, cold, out_int32=out_int32, transpose=transpose
     )
 
@@ -127,7 +127,7 @@ def test_convert_indices_from_csr_to_coo_empty():
     ref_out = torch.ops.aten._convert_indices_from_csr_to_coo(
         utils.to_reference(crowd), utils.to_reference(cold)
     )
-    res_out = flag_gems._convert_indices_from_csr_to_coo(crowd, cold)
+    res_out = flag_gems.convert_indices_from_csr_to_coo(crowd, cold)
     assert res_out.shape == ref_out.shape
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -162,7 +162,7 @@ def test_convert_indices_from_csr_to_coo_strided_inputs(layout):
     ref_crow = utils.to_reference(crow)
     ref_col = utils.to_reference(col)
     ref_out = torch.ops.aten._convert_indices_from_csr_to_coo(ref_crow, ref_col)
-    res_out = flag_gems._convert_indices_from_csr_to_coo(crow, col)
+    res_out = flag_gems.convert_indices_from_csr_to_coo(crow, col)
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -182,7 +182,7 @@ def test_convert_indices_from_csr_to_coo_out(out_int32):
     # native .out call needs all of its tensors on the same device.
     ref_buf = torch.empty(ref_out.shape, dtype=out_dtype, device=ref_out.device)
 
-    res_ret = flag_gems._convert_indices_from_csr_to_coo_out(
+    res_ret = flag_gems.convert_indices_from_csr_to_coo_out(
         crowd, cold, out_int32=out_int32, out=res_out
     )
     torch.ops.aten._convert_indices_from_csr_to_coo.out(
@@ -201,7 +201,7 @@ def test_convert_indices_from_csr_to_coo_rejects_zero_dim(layout):
     vector = torch.tensor([0, 1], dtype=torch.int32, device=flag_gems.device)
     operands = (scalar, vector) if layout == 0 else (vector, scalar)
     with pytest.raises(IndexError):
-        flag_gems._convert_indices_from_csr_to_coo(*operands)
+        flag_gems.convert_indices_from_csr_to_coo(*operands)
 
 
 @pytest.mark.convert_indices_from_csr_to_coo
@@ -209,7 +209,7 @@ def test_convert_indices_from_csr_to_coo_rejects_rank_mismatch():
     crow = torch.zeros(3, dtype=torch.int32, device=flag_gems.device)
     col = torch.zeros((2, 2), dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._convert_indices_from_csr_to_coo(crow, col)
+        flag_gems.convert_indices_from_csr_to_coo(crow, col)
 
 
 @pytest.mark.convert_indices_from_csr_to_coo
@@ -217,7 +217,7 @@ def test_convert_indices_from_csr_to_coo_rejects_batch_mismatch():
     crow = torch.zeros((2, 3), dtype=torch.int32, device=flag_gems.device)
     col = torch.zeros((3, 2), dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._convert_indices_from_csr_to_coo(crow, col)
+        flag_gems.convert_indices_from_csr_to_coo(crow, col)
 
 
 # No floating dtype has a kernel: the operator is integral-only.
@@ -239,7 +239,7 @@ def test_convert_indices_from_csr_to_coo_rejects_unsupported_dtype(dtype):
     crow = torch.zeros(3, dtype=dtype, device=flag_gems.device)
     col = torch.zeros(2, dtype=dtype, device=flag_gems.device)
     with pytest.raises(NotImplementedError):
-        flag_gems._convert_indices_from_csr_to_coo(crow, col)
+        flag_gems.convert_indices_from_csr_to_coo(crow, col)
 
 
 @pytest.mark.convert_indices_from_csr_to_coo
@@ -247,7 +247,7 @@ def test_convert_indices_from_csr_to_coo_rejects_positional_flags():
     crow = torch.tensor([0, 1, 2], dtype=torch.int32, device=flag_gems.device)
     col = torch.zeros(2, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(TypeError):
-        flag_gems._convert_indices_from_csr_to_coo(crow, col, True)
+        flag_gems.convert_indices_from_csr_to_coo(crow, col, True)
 
 
 @pytest.mark.convert_indices_from_csr_to_coo
@@ -255,7 +255,7 @@ def test_convert_indices_from_csr_to_coo_rejects_invalid_flag_type():
     crow = torch.tensor([0, 1, 2], dtype=torch.int32, device=flag_gems.device)
     col = torch.zeros(2, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(TypeError):
-        flag_gems._convert_indices_from_csr_to_coo(crow, col, transpose="yes")
+        flag_gems.convert_indices_from_csr_to_coo(crow, col, transpose="yes")
 
 
 @pytest.mark.convert_indices_from_csr_to_coo
@@ -264,4 +264,4 @@ def test_convert_indices_from_csr_to_coo_rejects_out_dtype_mismatch():
     col = torch.zeros(2, dtype=torch.int32, device=flag_gems.device)
     out = torch.zeros((2, 2), dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._convert_indices_from_csr_to_coo_out(crow, col, out=out)
+        flag_gems.convert_indices_from_csr_to_coo_out(crow, col, out=out)

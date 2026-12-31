@@ -14,6 +14,7 @@
 
 import logging
 import math
+import warnings
 
 import torch
 import triton
@@ -149,8 +150,8 @@ def _use_triton_kernel(x):
     return True
 
 
-def _adaptive_avg_pool3d_backward(grad_output, self=None, *args, **kwargs):
-    logger.debug("GEMS_MTHREADS _ADAPTIVE_AVG_POOL3D_BACKWARD")
+def adaptive_avg_pool3d_backward(grad_output, self=None, *args, **kwargs):
+    logger.debug("GEMS_MTHREADS ADAPTIVE_AVG_POOL3D_BACKWARD")
 
     if not _use_triton_kernel(grad_output):
         return default_adaptive_avg_pool3d_backward(grad_output, self, *args, **kwargs)
@@ -235,3 +236,14 @@ def _launch_aap3d_bwd(grad_output, self=None, *args, **kwargs):
         num_warps=num_warps,
     )
     return out
+
+
+def _adaptive_avg_pool3d_backward(grad_output, self=None, *args, **kwargs):
+    warnings.warn(
+        "_adaptive_avg_pool3d_backward is deprecated "
+        "and will be removed in a future release; "
+        "use adaptive_avg_pool3d_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return adaptive_avg_pool3d_backward(grad_output, self, *args, **kwargs)

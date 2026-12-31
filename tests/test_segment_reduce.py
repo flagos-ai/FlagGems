@@ -112,7 +112,7 @@ def _assert_segment_reduce_backward_out(shape, kwargs, reduce, dtype):
         **ref_kwargs,
         out=ref_out,
     )
-    res_result = flag_gems._segment_reduce_backward_out(
+    res_result = flag_gems.segment_reduce_backward_out(
         grad,
         output,
         data,
@@ -172,7 +172,7 @@ def test_segment_reduce_backward_lengths(shape, axis, lengths, reduce, dtype, in
     grad = _make_data(tuple(res_out.shape), dtype)
     ref_grad = utils.to_reference(grad)
     (ref_grad_input,) = torch.autograd.grad(ref_out, ref_data, ref_grad)
-    res_grad_input = flag_gems._segment_reduce_backward(
+    res_grad_input = flag_gems.segment_reduce_backward(
         grad,
         res_out,
         data,
@@ -258,7 +258,7 @@ def test_segment_reduce_backward_offsets(shape, axis, offsets, reduce, dtype):
         reduce,
         **ref_kwargs,
     )
-    res_grad_input = flag_gems._segment_reduce_backward(
+    res_grad_input = flag_gems.segment_reduce_backward(
         grad,
         output,
         data,

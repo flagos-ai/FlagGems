@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 from typing import Optional, Tuple
 
 import torch
@@ -462,14 +463,14 @@ def _max_interp_size(reciprocal_scale):
     return int(support + 0.5) * 2 + 1
 
 
-def _upsample_bicubic2d_aa(
+def upsample_bicubic2d_aa(
     input: torch.Tensor,
     output_size: Tuple[int],
     align_corners: bool = False,
     scales_h: Optional[float] = None,
     scales_w: Optional[float] = None,
 ):
-    logger.debug("GEMS_TSINGMICRO _UPSAMPLE_BICUBIC2D_AA")
+    logger.debug("GEMS_TSINGMICRO_TX81 UPSAMPLE_BICUBIC2D_AA")
     if input.ndim != 4:
         raise ValueError("The ndim of input must be 4")
     if len(output_size) != 2:
@@ -590,3 +591,20 @@ def _upsample_bicubic2d_aa(
         num_warps=num_warps,
     )
     return output
+
+
+def _upsample_bicubic2d_aa(
+    input: torch.Tensor,
+    output_size: Tuple[int],
+    align_corners: bool = False,
+    scales_h: Optional[float] = None,
+    scales_w: Optional[float] = None,
+):
+    warnings.warn(
+        "_upsample_bicubic2d_aa is deprecated "
+        "and will be removed in a future release; "
+        "use upsample_bicubic2d_aa instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return upsample_bicubic2d_aa(input, output_size, align_corners, scales_h, scales_w)
