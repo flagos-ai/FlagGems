@@ -17,6 +17,8 @@ from typing import Generator
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
 
 
@@ -29,6 +31,14 @@ class MaxPool1dBenchmark(base.GenericBenchmark):
             (64, 256, 32),
             (128, 512, 16),
         ]
+        if base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE:
+            shapes_3d.extend(
+                [
+                    (32, 64, 137),
+                    (64, 256, 1024),
+                    (16, 64, 8192),
+                ]
+            )
 
         for shape in shapes_3d:
             yield from self.input_fn(shape, dtype, self.device)
@@ -47,14 +57,15 @@ def max_pool1d_input_fn(shape, dtype, device):
     }
 
     if base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE:
-        # With dilation
-        yield inp, {
-            "kernel_size": [3],
-            "stride": [2],
-            "padding": [1],
-            "dilation": [2],
-            "ceil_mode": False,
-        }
+        # With dilation (Ascend native aclnnMaxPool only supports dilation=1)
+        if flag_gems.vendor_name != "ascend":
+            yield inp, {
+                "kernel_size": [3],
+                "stride": [2],
+                "padding": [1],
+                "dilation": [2],
+                "ceil_mode": False,
+            }
 
         # With ceil_mode
         yield inp, {
@@ -64,6 +75,37 @@ def max_pool1d_input_fn(shape, dtype, device):
             "dilation": [1],
             "ceil_mode": True,
         }
+
+        # Additional real-world 1D pooling kernel/stride patterns
+        if shape[-1] >= 32 and shape[-1] <= 1024 and shape[-1] % 4 == 0:
+            yield inp, {
+                "kernel_size": [2],
+                "stride": [2],
+                "padding": [0],
+                "dilation": [1],
+                "ceil_mode": False,
+            }
+            yield inp, {
+                "kernel_size": [5],
+                "stride": [2],
+                "padding": [2],
+                "dilation": [1],
+                "ceil_mode": False,
+            }
+            yield inp, {
+                "kernel_size": [4],
+                "stride": [4],
+                "padding": [0],
+                "dilation": [1],
+                "ceil_mode": False,
+            }
+            yield inp, {
+                "kernel_size": [3],
+                "stride": [1],
+                "padding": [1],
+                "dilation": [1],
+                "ceil_mode": False,
+            }
 
 
 @pytest.mark.max_pool1d
