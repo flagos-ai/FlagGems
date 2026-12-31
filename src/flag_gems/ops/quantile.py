@@ -297,6 +297,9 @@ def quantile(
     if out is not None:
         if tuple(out.shape) != output_shape:
             out.resize_(output_shape)
+        if q_count == 0 and runtime_device.vendor_name == "ascend":
+            # The validated output already has its final shape and no values to copy.
+            return out
         from flag_gems.ops.copy import copy_
 
         copy_(out, result)
