@@ -39,6 +39,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.eq import eq as _generic_eq
 from flag_gems.ops.eq import eq_scalar as _generic_eq_scalar
 from flag_gems.runtime import torch_device_fn
 
@@ -83,8 +84,17 @@ def eq_scalar(A, B):
         and A.is_contiguous()
     ):
         if torch.is_tensor(B):
-            if B.numel() != 1 or B.is_complex():
-                return _generic_eq_scalar(A, B)
+            # Tensor operands follow tensor promotion/broadcasting semantics.
+            # Only a same-dtype, same-device 0-D tensor is safe to treat as a
+            # wrapped scalar; rank>0 tensors must use the tensor comparison
+            # path (see test_eq_scalar_tensor_operand).
+            if (
+                B.ndim != 0
+                or B.is_complex()
+                or B.dtype != A.dtype
+                or B.device != A.device
+            ):
+                return _generic_eq(A, B)
             B = B.item()
         elif not isinstance(B, (bool, int, float)):
             return _generic_eq_scalar(A, B)
@@ -101,7 +111,10 @@ def eq_scalar(A, B):
         if n >= _WIDE_TILE * 4:
             block = _WIDE_TILE
         else:
-            block = 1 << max(0, (n - 1).bit_length())
+            # next_power_of_2(65535) = 65536 would exceed the 192 KiB UB
+            # budget for an fp32 tile; keep the tile capped and let the
+            # grid-stride loop cover the remainder.
+            block = min(_WIDE_TILE, 1 << max(0, (n - 1).bit_length()))
         grid = min(triton.cdiv(n, block), _vector_cores(A.device), _MAX_GRID)
         with torch_device_fn.device(A.device):
             _eq_scalar_kernel[(grid,)](

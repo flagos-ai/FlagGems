@@ -49,6 +49,17 @@ def test_eq_scalar(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.eq_scalar
+@pytest.mark.parametrize("n", [16384, 16385, 65535])
+def test_eq_scalar_wide_tile_boundary(n):
+    inp = (
+        (torch.arange(n, dtype=torch.int64) % 13).to(torch.float32).to(flag_gems.device)
+    )
+    ref_out = torch.eq(inp.cpu(), 7)
+    res_out = flag_gems.eq_scalar(inp, 7)
+    utils.gems_assert_equal(res_out, ref_out)
+
+
 @pytest.mark.eq
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("strided", [False, True])
