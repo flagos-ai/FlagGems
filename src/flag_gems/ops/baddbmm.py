@@ -712,6 +712,16 @@ def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
     )
 
 
+def baddbmm_backward(grad_output, bias, A, B, beta=1.0, alpha=1.0):
+    """The gradients of ``baddbmm`` with respect to ``bias``, ``A`` and ``B``."""
+    logger.debug("GEMS BADDBMM_BACKWARD")
+    plan = matrix_plan(A, B, (True, True), alpha, beta, bias, True)
+    grad_A, grad_B, grad_bias = matrix_gradients(plan, A, B, grad_output)
+    if not plan["flags"][2]:
+        grad_bias = compute_bias_grad(grad_output, beta, bias)
+    return grad_bias, grad_A, grad_B
+
+
 def compute_bias_grad(grad, beta, bias):
     # Column-broadcast gradients are fused; this covers all other layouts.
     if grad.numel() == 0:
