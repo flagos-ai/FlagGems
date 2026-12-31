@@ -72,8 +72,9 @@ def _erf_tiled_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
         offs = start + tl.arange(0, BLOCK)
         tle.dsa.copy(x_ptr + offs, x_ub, [BLOCK])
         xv = tle.dsa.to_tensor(x_ub, writable=False)
-        yv = tl.math.erf(xv.to(tl.float32)).to(xv.dtype)
-        y_ub = tle.dsa.to_buffer(yv, space=tle.dsa.ascend.UB)
+        yv = tl.math.erf(xv.to(tl.float32))
+        y = yv.to(out_ptr.dtype.element_ty)
+        y_ub = tle.dsa.to_buffer(y, space=tle.dsa.ascend.UB)
         tle.dsa.copy(y_ub, out_ptr + offs, [BLOCK])
 
 
@@ -96,8 +97,9 @@ def _erf_small_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
         offs = start + tl.arange(0, BLOCK)
         tle.dsa.copy(x_ptr + offs, x_ub, [extent])
         xv = tle.dsa.to_tensor(x_ub, writable=False)
-        yv = tl.math.erf(xv.to(tl.float32)).to(xv.dtype)
-        y_ub = tle.dsa.to_buffer(yv, space=tle.dsa.ascend.UB)
+        yv = tl.math.erf(xv.to(tl.float32))
+        y = yv.to(out_ptr.dtype.element_ty)
+        y_ub = tle.dsa.to_buffer(y, space=tle.dsa.ascend.UB)
         tle.dsa.copy(y_ub, out_ptr + offs, [extent])
 
 
@@ -216,13 +218,20 @@ def special_erf(x, out=None):
     ):
         out = None
     n = x.numel()
-    contiguous = x.is_contiguous()
+    # INT_TO_FLOAT matches ATen and the generic flag_gems kernel: integral
+    # inputs promote to the default float dtype (torch.erf(int8) -> float32).
+    promoted_dtype = (
+        torch.float32
+        if x.dtype in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+        else x.dtype
+    )
     if n == 0:
-        return torch.empty_like(x) if out is None else out
+        return (
+            torch.empty(x.shape, dtype=promoted_dtype, device=x.device)
+            if out is None
+            else out
+        )
     if out is None:
-        if contiguous:
-            out = torch.empty_like(x)
-        else:
-            out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        out = torch.empty(x.shape, dtype=promoted_dtype, device=x.device)
     _dispatch(x, out)
     return out
