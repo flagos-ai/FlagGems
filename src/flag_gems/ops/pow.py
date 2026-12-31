@@ -232,7 +232,9 @@ def pow_scalar(A, exponent):
 
 def _pow_tensor_tensor_raw(A, exponent):
     if device.vendor_name == "ascend":
-        from flag_gems.runtime.backend._ascend.ops.pow import pow_tensor_tensor as ascend_pow
+        from flag_gems.runtime.backend._ascend.ops.pow import (
+            pow_tensor_tensor as ascend_pow,
+        )
 
         return ascend_pow(A, exponent)
     logger.debug("GEMS POW_TENSOR_TENSOR")
@@ -241,7 +243,9 @@ def _pow_tensor_tensor_raw(A, exponent):
 
 def _pow_tensor_scalar_raw(A, exponent):
     if device.vendor_name == "ascend":
-        from flag_gems.runtime.backend._ascend.ops.pow import pow_tensor_scalar as ascend_pow
+        from flag_gems.runtime.backend._ascend.ops.pow import (
+            pow_tensor_scalar as ascend_pow,
+        )
 
         return ascend_pow(A, exponent)
     logger.debug("GEMS POW_TENSOR_SCALAR")
