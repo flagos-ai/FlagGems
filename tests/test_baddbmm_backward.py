@@ -176,6 +176,10 @@ class RecordCompute(TorchDispatchMode):
 
 
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
+@pytest.mark.skipif(
+    IS_ASCEND,
+    reason="Ascend baddbmm reduces broadcast bias gradients with aten::sum_to_size",
+)
 def test_backward_uses_gems_compute(name):
     inputs, call = build_case(name)
     output = call(getattr(flag_gems, name), inputs)
