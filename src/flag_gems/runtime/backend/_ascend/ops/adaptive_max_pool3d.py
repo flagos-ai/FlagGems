@@ -11,11 +11,16 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def _min_value(dtype):
-    """Finite sentinel below every value of ``dtype`` -- a fork of
-    ``flag_gems.utils.limits.get_dtype_min``, whose float64 ``inf`` raises on Ascend."""
+    """Least value of ``dtype``, the identity of every max scan in this file -- a fork of
+    ``flag_gems.utils.limits.get_dtype_min``, whose float64 ``inf`` raises on Ascend.
+    float64 keeps a finite fp32 sentinel; the other float types take ``-inf``, because
+    that sentinel is a representable fp32 value and hid a maximum equal to it."""
     dtype_ = dtype.value
     if dtype_.is_floating():
-        value: tl.constexpr = -3.4028234663852886e38
+        if dtype_.is_fp64():
+            value: tl.constexpr = -3.4028234663852886e38
+            return value
+        value: tl.constexpr = float("-inf")
         return value
     if dtype_.is_int_signed():
         width: tl.constexpr = dtype_.int_bitwidth
@@ -2241,7 +2246,12 @@ def _global_pool_kernel(
     for i in range(0, spatial, BLOCK):
         v = tl.load(in_base + i + offs, mask=(i + offs) < spatial, other=min_val)
         acc = _max_nan(acc, v).to(dtype)
-    tl.store(out_ptr + pid, tl.max(acc).to(dtype))
+    out = tl.max(acc).to(dtype)
+    if dtype.is_floating():
+        # tl.max drops the lanes that hold a NaN, so the NaN is looked for before it.
+        has_nan = tl.max(tl.where(acc != acc, 1.0, 0.0), axis=0) > 0
+        out = tl.where(has_nan, float("nan"), out).to(dtype)
+    tl.store(out_ptr + pid, out)
 
 
 @libentry()
@@ -2272,9 +2282,16 @@ def _global_pool_indices_kernel(
         ptr = in_ptr + m_offs[:, None] * spatial + n_offs[None, :]
         v = tl.load(ptr, mask=m_valid[:, None] & n_mask[None, :], other=min_val)
         row_max, row_idx = tl.max(v, axis=1, return_indices=True)
-        row_max = row_max.to(dtype)
-        # NaN-aware max: a NaN in the window must win (matches PyTorch).
-        is_new = (row_max > acc) | (row_max != row_max)
+        # A strict > keeps the first of equal maxima across tiles.
+        is_new = row_max > acc
+        if dtype.is_floating():
+            # tl.max drops NaN, so a NaN is looked for directly: it wins the slice and
+            # reports its own position, the last NaN, as PyTorch does.
+            nan_pos = tl.max(tl.where(v != v, n_offs[None, :], -1), axis=1)
+            has_nan = nan_pos >= 0
+            is_new = is_new | has_nan
+            row_max = tl.where(has_nan, float("nan"), row_max).to(dtype)
+            row_idx = tl.where(has_nan, nan_pos - i, row_idx)
         acc = tl.where(is_new, row_max, acc)
         acc_idx = tl.where(is_new, i + row_idx, acc_idx)
     tl.store(out_val_ptr + m_offs, acc.to(dtype), mask=m_valid)
