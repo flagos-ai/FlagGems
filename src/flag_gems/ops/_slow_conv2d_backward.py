@@ -48,8 +48,20 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+from flag_gems.utils.vendor_utils import vendor_value
+
 logger = logging.getLogger(__name__)
 
+_IS_ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
+# Ascend's tl.dot accepts only "ieee"/"hf32" input precision (tf32x3 is
+# rejected at compile time); its fp32 matrix unit is accurate enough with
+# "hf32" to stay well inside the fp32 tolerance.
+_DOT_PREC_FP32 = vendor_value("tf32x3", ascend="hf32")
+# The grad_bias partial kernel reads a (BLOCK_CO, BLOCK_K) fp32 tile; the
+# 64x256 tile overflows the 192 KiB unified buffer on Ascend by 2048 bits.
+_GB_BLOCK_CO = vendor_value(64, ascend=32)
+_GB_BLOCK_K = vendor_value(256, ascend=128)
 __all__ = ["_slow_conv2d_backward"]
 
 _TARGET_CTAS = 156  # 2 waves on the 78-SM H20-3e
@@ -555,8 +567,8 @@ def _slow_conv2d_backward(
         # be produced even though the grad_weight pipeline that normally carries
         # it is not launched.
         Kb = N * HO * WO
-        BLOCK_CO = 64
-        BLOCK_K = 256
+        BLOCK_CO = _GB_BLOCK_CO
+        BLOCK_K = _GB_BLOCK_K
         npart = max(triton.cdiv(Kb, BLOCK_K), 1)
         btmp = torch.empty((npart, CO), dtype=acc_dtype, device=dev)
         _gb_partial_kernel[(triton.cdiv(CO, BLOCK_CO), npart)](
@@ -825,6 +837,11 @@ def _gi_dot_kernel(
     # per-thread local-memory spill frame and left no room for staging. A real
     # range carries one tap body, so the compiler can multi-buffer the loads.
     acc = tl.zeros((BLOCK_CI, BLOCK_HW), dtype=tl.float32)
+    # On Ascend the pipelined masked loads below can return uninitialized UB
+    # data (NaN) for masked-off lanes; clamping the addresses and zeroing via
+    # tl.where keeps the loads unmasked and the result deterministic.
+    co_c = tl.minimum(co, CO - 1)
+    ci_c = tl.minimum(ci, CI - 1)
     for t in tl.range(0, KH * KW, num_stages=2):
         kh = t // KW
         kw = t - kh * KW
@@ -837,23 +854,57 @@ def _gi_dot_kernel(
         # Taps that land outside the output plane are excluded entirely
         # (masked load), so they contribute an exact zero.
         ok = mhw & okh & okw
-        a = tl.load(
-            w_ptr + co[None, :] * SW_CO + ci[:, None] * SW_CI + kh * SW_KH + kw * SW_KW,
-            mask=mci[:, None] & mco[None, :],
-            other=0.0,
-        )
-        b = tl.load(
-            go_ptr
-            + n * SGO_N
-            + co[:, None] * SGO_CO
-            + tl.maximum(oh, 0)[None, :] * SGO_HO
-            + tl.maximum(ow, 0)[None, :] * SGO_WO,
-            mask=mco[:, None] & ok[None, :],
-            other=0.0,
-        )
+        if _IS_ASCEND:
+            a = tl.load(
+                w_ptr
+                + co_c[None, :] * SW_CO
+                + ci_c[:, None] * SW_CI
+                + kh * SW_KH
+                + kw * SW_KW
+            )
+            a = tl.where(mci[:, None] & mco[None, :], a, 0.0)
+            oh_c = tl.minimum(tl.maximum(oh, 0), HO - 1)
+            ow_c = tl.minimum(tl.maximum(ow, 0), WO - 1)
+            b = tl.load(
+                go_ptr
+                + n * SGO_N
+                + co_c[:, None] * SGO_CO
+                + oh_c[None, :] * SGO_HO
+                + ow_c[None, :] * SGO_WO
+            )
+            b = tl.where(mco[:, None] & ok[None, :], b, 0.0)
+        else:
+            a = tl.load(
+                w_ptr
+                + co[None, :] * SW_CO
+                + ci[:, None] * SW_CI
+                + kh * SW_KH
+                + kw * SW_KW,
+                mask=mci[:, None] & mco[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                go_ptr
+                + n * SGO_N
+                + co[:, None] * SGO_CO
+                + tl.maximum(oh, 0)[None, :] * SGO_HO
+                + tl.maximum(ow, 0)[None, :] * SGO_WO,
+                mask=mco[:, None] & ok[None, :],
+                other=0.0,
+            )
         acc = tl.dot(a, b, acc, input_precision=PREC)
 
-    off = n * SGI_N + ci[:, None] * SGI_CI + ih[None, :] * SGI_H + iw[None, :] * SGI_W
+    if _IS_ASCEND:
+        off = (
+            n * SGI_N
+            + ci_c[:, None] * SGI_CI
+            + ih[None, :] * SGI_H
+            + iw[None, :] * SGI_W
+        )
+    else:
+        off = (
+            n * SGI_N + ci[:, None] * SGI_CI + ih[None, :] * SGI_H + iw[None, :] * SGI_W
+        )
     tl.store(
         gi_ptr + off,
         acc.to(gi_ptr.dtype.element_ty),
@@ -929,27 +980,55 @@ def _gw_dot_kernel(
         r = kk - n * HW
         ho = r // WO
         wo = r - ho * WO
-        a = tl.load(
-            go_ptr
-            + n[None, :] * SGO_N
-            + co[:, None] * SGO_CO
-            + ho[None, :] * SGO_HO
-            + wo[None, :] * SGO_WO,
-            mask=mco[:, None] & mk[None, :],
-            other=0.0,
-        )
         ih = ho[:, None] * SH - PH + khj[None, :]
         iw = wo[:, None] * SW - PW + kwj[None, :]
         ok = mk[:, None] & mj[None, :] & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
-        b = tl.load(
-            x_ptr
-            + n[:, None] * SX_N
-            + cij[None, :] * SX_CI
-            + tl.maximum(ih, 0) * SX_H
-            + tl.maximum(iw, 0) * SX_W,
-            mask=ok,
-            other=0.0,
-        )
+        if _IS_ASCEND:
+            # As in _gi_dot_kernel: Ascend's pipelined masked loads can return
+            # uninitialized UB data (NaN) for masked-off lanes.  Clamp every
+            # address into bounds and zero the masked lanes explicitly.
+            co_c = tl.where(co < CO, co, CO - 1)
+            n_c = tl.where(n < N, n, N - 1)
+            ho_c = tl.where(ho < HO, ho, HO - 1)
+            wo_c = tl.where(wo < WO, wo, WO - 1)
+            a = tl.load(
+                go_ptr
+                + n_c[None, :] * SGO_N
+                + co_c[:, None] * SGO_CO
+                + ho_c[None, :] * SGO_HO
+                + wo_c[None, :] * SGO_WO
+            )
+            a = a * (mco[:, None] & mk[None, :]).to(a.dtype)
+            cij_c = tl.where(cij < CI, cij, CI - 1)
+            ih_c = tl.where(ih < 0, 0, tl.where(ih < H, ih, H - 1))
+            iw_c = tl.where(iw < 0, 0, tl.where(iw < W, iw, W - 1))
+            b = tl.load(
+                x_ptr
+                + n_c[:, None] * SX_N
+                + cij_c[None, :] * SX_CI
+                + ih_c * SX_H
+                + iw_c * SX_W
+            )
+            b = b * ok.to(b.dtype)
+        else:
+            a = tl.load(
+                go_ptr
+                + n[None, :] * SGO_N
+                + co[:, None] * SGO_CO
+                + ho[None, :] * SGO_HO
+                + wo[None, :] * SGO_WO,
+                mask=mco[:, None] & mk[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                x_ptr
+                + n[:, None] * SX_N
+                + cij[None, :] * SX_CI
+                + tl.maximum(ih, 0) * SX_H
+                + tl.maximum(iw, 0) * SX_W,
+                mask=ok,
+                other=0.0,
+            )
         acc = tl.dot(a, b, acc, input_precision=PREC)
         # grad_bias is a pure reduction of grad_output, and `a` is exactly the
         # gO tile this program already holds, so the whole (n, ho, wo) reduction
@@ -1001,18 +1080,33 @@ def _gw_dot_reduce_kernel(
     mco = co < CO
     jj = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mj = jj < CIKK
-    ss = tl.arange(0, BLOCK_S)
-    ms = ss < SPLIT_K
-
-    v = tl.load(
-        part_ptr
-        + ss[:, None, None] * SP_PID
-        + co[None, :, None] * SP_CO
-        + jj[None, None, :],
-        mask=ms[:, None, None] & mco[None, :, None] & mj[None, None, :],
-        other=0.0,
-    )
-    acc = tl.sum(v, axis=0)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    gb_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    # Reduce split-K in bounded blocks: loading the full (SPLIT_K, BLOCK_M,
+    # BLOCK_N) tile at once overflows Ascend's 192 KiB unified buffer for the
+    # large split counts of bigger conv shapes.
+    for s0 in range(0, SPLIT_K, BLOCK_S):
+        ss = s0 + tl.arange(0, BLOCK_S)
+        ms = ss < SPLIT_K
+        v = tl.load(
+            part_ptr
+            + ss[:, None, None] * SP_PID
+            + co[None, :, None] * SP_CO
+            + jj[None, None, :],
+            mask=ms[:, None, None] & mco[None, :, None] & mj[None, None, :],
+            other=0.0,
+        )
+        acc += tl.sum(v, axis=0)
+        # Only the pid_n == 0 program owns gb, so exactly one program reduces
+        # the grad_bias partials.
+        if HAS_B:
+            if tl.program_id(1) == 0:
+                bp = tl.load(
+                    gbp_ptr + ss[:, None] * SGB_PID + co[None, :],
+                    mask=ms[:, None] & mco[None, :],
+                    other=0.0,
+                )
+                gb_acc += tl.sum(bp, axis=0)
 
     KK = KH * KW
     cij = jj // KK
@@ -1031,17 +1125,13 @@ def _gw_dot_reduce_kernel(
         mask=mco[:, None] & mj[None, :],
     )
 
-    # Finalize the grad_bias partials produced by _gw_dot_kernel. Only the
-    # pid_n == 0 program owns gb, so exactly one program performs this.
     if HAS_B:
         if tl.program_id(1) == 0:
-            bp = tl.load(
-                gbp_ptr + ss[:, None] * SGB_PID + co[None, :],
-                mask=ms[:, None] & mco[None, :],
-                other=0.0,
+            tl.store(
+                gb_ptr + co,
+                gb_acc.to(gb_ptr.dtype.element_ty),
+                mask=mco,
             )
-            gb_acc = tl.sum(bp, axis=0)
-            tl.store(gb_ptr + co, gb_acc.to(gb_ptr.dtype.element_ty), mask=mco)
 
 
 # --------------------------------------------------------------------------- #
@@ -1144,7 +1234,7 @@ def _slow_conv2d_backward_dot(
     # the repository harness, so `tf32x3` (which decomposes into three TF32
     # products and recovers fp32-level accuracy) is the fast accurate choice.
     # fp16/bf16 already accumulate in fp32 natively.
-    prec = "tf32x3" if self.dtype == torch.float32 else "ieee"
+    prec = _DOT_PREC_FP32 if self.dtype == torch.float32 else "ieee"
     acc_dtype = torch.float32
 
     gi = gw = gb = None
@@ -1159,7 +1249,7 @@ def _slow_conv2d_backward_dot(
             if ob is not None
             else torch.empty((co,), dtype=self.dtype, device=self.device)
         )
-        block_co = 64
+        block_co = _GB_BLOCK_CO
         nsplit = 32
         part = torch.empty((nsplit, co), dtype=acc_dtype, device=self.device)
         _gb_dot_part_kernel[(triton.cdiv(co, block_co), nsplit)](
@@ -1174,7 +1264,7 @@ def _slow_conv2d_backward_dot(
             grad_output.stride(2),
             grad_output.stride(3),
             BLOCK_CO=block_co,
-            BLOCK_K=256,
+            BLOCK_K=_GB_BLOCK_K,
             num_warps=4,
         )
         _gb_dot_reduce_kernel[(triton.cdiv(co, block_co),)](
@@ -1220,9 +1310,13 @@ def _slow_conv2d_backward_dot(
             else gw
         )
         # fp32 partials for the fused grad_bias: one row per split-K program.
+        # On Ascend, leaving HAS_B False lets BiShengIR mis-buffer the masked
+        # dot operands in _gw_dot_kernel (grad_weight comes back corrupt); always
+        # running the cheap fused-bias partial keeps the working layout path.
+        kernel_has_b = fuse_b or _IS_ASCEND.value
         gbp = (
             torch.empty((split_k, co), dtype=acc_dtype, device=self.device)
-            if fuse_b
+            if kernel_has_b
             else gw
         )
         _gw_dot_kernel[(triton.cdiv(co, block_m), triton.cdiv(cikk, block_n), split_k)](
@@ -1248,7 +1342,7 @@ def _slow_conv2d_backward_dot(
             co * cikk,
             cikk,
             co,
-            fuse_b,
+            kernel_has_b,
             KH=kh,
             KW=kw,
             SH=sh,
@@ -1286,7 +1380,11 @@ def _slow_conv2d_backward_dot(
                 KW=kw,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
-                BLOCK_S=_next_pow2(split_k),
+                BLOCK_S=(
+                    min(_next_pow2(split_k), 8)
+                    if _IS_ASCEND.value
+                    else _next_pow2(split_k)
+                ),
                 num_warps=4,
             )
         elif fuse_b:
@@ -1368,7 +1466,7 @@ def _slow_conv2d_backward_dot(
             if ob is not None
             else torch.empty((co,), dtype=self.dtype, device=self.device)
         )
-        block_co = 64
+        block_co = _GB_BLOCK_CO
         nsplit = 32
         part = torch.empty((nsplit, co), dtype=acc_dtype, device=self.device)
         _gb_dot_part_kernel[(triton.cdiv(co, block_co), nsplit)](
@@ -1383,7 +1481,7 @@ def _slow_conv2d_backward_dot(
             grad_output.stride(2),
             grad_output.stride(3),
             BLOCK_CO=block_co,
-            BLOCK_K=256,
+            BLOCK_K=_GB_BLOCK_K,
             num_warps=4,
         )
         _gb_dot_reduce_kernel[(triton.cdiv(co, block_co),)](

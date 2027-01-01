@@ -45,7 +45,6 @@ from flag_gems.ops.cumsum import cumsum
 from flag_gems.ops.empty import empty as gems_empty
 from flag_gems.ops.index_select import index_select
 from flag_gems.ops.nonzero import nonzero
-from flag_gems.ops.sort import sort
 from flag_gems.ops.sparse_csr_tensor import sparse_csr_tensor
 from flag_gems.ops.to import to_copy
 from flag_gems.ops.zeros import zeros as gems_zeros
@@ -245,7 +244,12 @@ def sparse_csr_prod(self, dim, keepdim=False, *, dtype=None):
         # Stably sort the payload by column so each column owns one contiguous
         # segment -- products have no atomic primitive, so segments are folded
         # sequentially one program at a time.
-        order = sort(col)[1] if nnz else _empty(0, dtype=torch.int64, device=device)
+        if nnz:
+            import flag_gems
+
+            order = flag_gems.sort(col)[1]
+        else:
+            order = _empty(0, dtype=torch.int64, device=device)
         sorted_values = index_select(values, 0, order) if nnz else values
         counts = _zeros(cols, dtype=torch.int64, device=device)
         if nnz:

@@ -26,8 +26,10 @@ from .accuracy_utils import _SKIP_FP64
 # Iluvatar's device ldexp is likewise inaccurate for negative/subnormal
 # exponents (2**100 * 2**-128 comes back 2 ULP low and 1.0 * 2**128 saturates
 # to FLT_MAX), so compute the reference on CPU there too (the same path
-# ``--ref cpu`` takes); other vendors keep their on-device reference.
-_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "iluvatar")
+# ``--ref cpu`` takes); other vendors keep their on-device reference. Ascend's
+# device ldexp multiplies by exp2(exponent), overflowing 2**±128 scaling that
+# is finite in IEEE ldexp semantics.
+_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "iluvatar", "ascend")
 
 
 def _to_reference(inp, upcast=False):
@@ -310,10 +312,11 @@ def test_ldexp_rejects_integer_self_(self_dtype):
 @pytest.mark.ldexp_
 def test_ldexp_rejects_complex_to_real_():
     self = torch.ones((17,), dtype=torch.float32, device=flag_gems.device)
-    if flag_gems.vendor_name == "kunlunxin":
+    if flag_gems.vendor_name in ("kunlunxin", "ascend"):
         # torch.ones on the XPU lowers to fill.Scalar, which the CI runtime
-        # does not implement for complex64; the test only checks that ldexp_
-        # raises, so build the tensor on CPU and copy it over.
+        # does not implement for complex64 (aclnnInplaceOne rejects
+        # DT_COMPLEX64 on Ascend); the test only checks that ldexp_ raises, so
+        # build the tensor on CPU and copy it over.
         other = torch.ones((17,), dtype=torch.complex64).to(flag_gems.device)
     else:
         other = torch.ones((17,), dtype=torch.complex64, device=flag_gems.device)

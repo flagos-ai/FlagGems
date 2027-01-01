@@ -195,7 +195,6 @@
 - set_
 - set_source_Tensor
 - set_source_Tensor_storage_offset
-- slow_conv2d_backward
 - slow_conv2d_forward
 - sobol_engine_draw
 - sobol_engine_ff_
@@ -210,7 +209,6 @@
 - sparse_sampled_addmm_backward
 - sparse_semi_structured_addmm
 - sparse_semi_structured_apply_dense
-- sparse_semi_structured_linear
 - sparse_semi_structured_mm
 - sparse_semi_structured_tile
 - sparse_softmax_backward

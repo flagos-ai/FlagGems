@@ -706,7 +706,12 @@ def _lu_factor_ex_permute_kernel(
     perm = rows
     for i in range(K):
         p = tl.load(PIVOTS + pid_b * K + i).to(tl.int32) - 1
-        perm = tl.where(perm == i, p, tl.where(perm == p, i, perm))
+        # Swap i and p in the permutation.  The equivalent nested tl.where is
+        # miscompiled by BiShengIR on Ascend (the swapped entry is dropped), so
+        # the swap is expressed with integer arithmetic instead.
+        mask_i = (perm == i).to(tl.int32)
+        mask_p = (perm == p).to(tl.int32)
+        perm = perm + mask_i * (p - i) + mask_p * (i - p)
 
     vals = tl.load(
         X

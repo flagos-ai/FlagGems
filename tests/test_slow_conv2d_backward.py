@@ -37,7 +37,7 @@ from . import accuracy_utils as utils
 
 
 def _reference_input(tensor, upcast=False):
-    if flag_gems.vendor_name == "mthreads" and tensor is not None:
+    if flag_gems.vendor_name in ("mthreads", "ascend") and tensor is not None:
         return tensor.to(device="cpu", dtype=torch.float64 if upcast else tensor.dtype)
     return utils.to_reference(tensor, upcast)
 

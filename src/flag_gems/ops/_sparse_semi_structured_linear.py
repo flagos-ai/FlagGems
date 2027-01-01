@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner, tl_extra_shim
 
 logger = logging.getLogger(__name__)
@@ -28,10 +30,16 @@ logger = logging.getLogger(__name__)
 # exact (erf) form to match the default behaviour exercised by the tests.
 erf = tl_extra_shim.erf
 
-
-@libentry()
-@libtuner(
-    configs=[
+if runtime.device.vendor_name == "ascend":
+    # The larger tiles overflow Ascend's 192 KiB unified buffer (BiShengIR:
+    # "ub overflow, requires 4075520 bits"); 16x16x16 fits.
+    SPARSE_LINEAR_CONFIGS = [
+        triton.Config(
+            {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 16}, num_warps=4, num_stages=2
+        ),
+    ]
+else:
+    SPARSE_LINEAR_CONFIGS = [
         triton.Config(
             {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 16}, num_warps=4, num_stages=3
         ),
@@ -47,7 +55,12 @@ erf = tl_extra_shim.erf
         triton.Config(
             {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 16}, num_warps=8, num_stages=2
         ),
-    ],
+    ]
+
+
+@libentry()
+@libtuner(
+    configs=SPARSE_LINEAR_CONFIGS,
     key=["M", "N", "K4"],
     strategy=["log", "log", "log"],
     flagtune_op_name="sparse_semi_structured_linear",
@@ -222,6 +235,65 @@ def _sparse_linear_kernel(
     tl.store(output_ptrs, out, mask=output_mask)
 
 
+@libentry()
+@triton.jit
+def _desparsify_weight_kernel(
+    w_ptr,
+    meta_ptr,
+    out_ptr,
+    total,
+    BLOCK: tl.constexpr,
+):
+    """Materialize the dense 2:4 weight tile-by-tile.
+
+    ``total`` is ``weight.numel()`` (a multiple of 4).  Each block expands
+    ``BLOCK // 4`` meta bytes into ``BLOCK`` dense weights: positions 0, 1
+    are kept when meta != 0, positions 2, 3 when meta == 0.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    meta_offs = pid * (BLOCK // 4) + tl.arange(0, BLOCK // 4)
+    in_meta = meta_offs < total // 4
+    mval = tl.load(meta_ptr + meta_offs, mask=in_meta, other=0)
+    mb = mval != 0
+    t = tl.join(mb, ~mb)
+    keep = tl.reshape(tl.join(t, t), (BLOCK,))
+    w = tl.load(w_ptr + offs, mask=offs < total, other=0.0)
+    tl.store(out_ptr + offs, tl.where(keep, w, 0.0), mask=offs < total)
+
+
+def _sparse_semi_structured_linear_ascend(
+    input, weight, meta, bias, act, output_dtype, M, N, K, K4
+):
+    import flag_gems
+
+    contiguous_weight = weight.contiguous()
+    contiguous_meta = meta.contiguous()
+    dense_weight = torch.empty_like(contiguous_weight)
+    total = dense_weight.numel()
+    block = 8192
+    with torch_device_fn.device(input.device):
+        _desparsify_weight_kernel[(triton.cdiv(total, block),)](
+            contiguous_weight, contiguous_meta, dense_weight, total, BLOCK=block
+        )
+    input_c = input if input.is_contiguous() else input.contiguous()
+    # weight is (N, K); mm wants (M, K) @ (K, N) and accepts the transposed
+    # view directly (no extra copy).
+    out = flag_gems.mm(input_c, dense_weight.t())
+    if bias is not None:
+        out = out + bias
+    if act is not None:
+        if act == "relu":
+            out = flag_gems.relu(out)
+        elif act == "gelu":
+            out = flag_gems.gelu(out)
+        elif act in ("silu", "swish"):
+            out = flag_gems.silu(out)
+    if out.dtype != output_dtype:
+        out = out.to(output_dtype)
+    return out
+
+
 def _sparse_semi_structured_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -273,6 +345,17 @@ def _sparse_semi_structured_linear(
         raise ValueError(
             f"Unsupported activation: {activation!r}. "
             "Expected one of: 'relu', 'gelu', 'silu' (or 'swish'), or None."
+        )
+
+    if runtime.device.vendor_name == "ascend":
+        # On Ascend the sparse kernel's 16x16x16 tile is far slower than the
+        # dense Cube GEMM (measured 7.7 ms vs 0.03 ms at M=N=K=512).  The
+        # 2:4 pattern is fully described by (weight, meta), so materialize
+        # the dense weight tile-by-tile with one cheap vector kernel and
+        # run the vendor-optimized dense matmul; bias/activation are applied
+        # afterwards.
+        return _sparse_semi_structured_linear_ascend(
+            input, weight, meta, bias, act, output_dtype, M, N, K, K4
         )
 
     # Allocate the output at the target dtype; the kernel casts the fp32
