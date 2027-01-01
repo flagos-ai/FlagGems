@@ -73,7 +73,7 @@ def test_dyn_quant_pack_4bit_weight():
     bench = DynQuantPack4BitWeightBenchmark(
         op_name="dyn_quant_pack_4bit_weight",
         torch_op=_torch_reference,
-        gems_op=flag_gems._dyn_quant_pack_4bit_weight,
+        gems_op=flag_gems.dyn_quant_pack_4bit_weight,
         # The portable packed representation stores float32 scales and bias values.
         dtypes=[torch.float32],
     )

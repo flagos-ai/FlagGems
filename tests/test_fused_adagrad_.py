@@ -179,7 +179,7 @@ def test_fused_adagrad__basic(shape, dtype):
     )
 
     ref_p, ref_s = _native_reference(params, grads, state_sums, steps, **opts)
-    flag_gems._fused_adagrad_(params, grads, state_sums, steps, **opts)
+    flag_gems.fused_adagrad_(params, grads, state_sums, steps, **opts)
 
     _assert_close(params[0], ref_p[0], dtype)
     _assert_close(state_sums[0], ref_s[0], dtype)
@@ -221,7 +221,7 @@ def test_fused_adagrad__options(
     )
 
     ref_p, ref_s = _native_reference(params, grads, state_sums, steps, **opts)
-    flag_gems._fused_adagrad_(params, grads, state_sums, steps, **opts)
+    flag_gems.fused_adagrad_(params, grads, state_sums, steps, **opts)
 
     _assert_close(params[0], ref_p[0], dtype)
     _assert_close(state_sums[0], ref_s[0], dtype)
@@ -255,7 +255,7 @@ def test_fused_adagrad__grad_scale(shape, dtype, scale, weight_decay, maximize):
     )
 
     ref_p, ref_s = _native_reference(params, grads, state_sums, steps, **opts)
-    flag_gems._fused_adagrad_(params, grads, state_sums, steps, **opts)
+    flag_gems.fused_adagrad_(params, grads, state_sums, steps, **opts)
 
     _assert_close(params[0], ref_p[0], dtype)
     _assert_close(state_sums[0], ref_s[0], dtype)
@@ -287,7 +287,7 @@ def test_fused_adagrad__found_inf(dtype, found_inf_val):
     )
 
     ref_p, ref_s = _native_reference(params, grads, state_sums, steps, **opts)
-    flag_gems._fused_adagrad_(params, grads, state_sums, steps, **opts)
+    flag_gems.fused_adagrad_(params, grads, state_sums, steps, **opts)
 
     _assert_close(params[0], ref_p[0], dtype)
     _assert_close(state_sums[0], ref_s[0], dtype)
@@ -312,7 +312,7 @@ def test_fused_adagrad__empty(dtype):
     state_sums = [torch.empty(0, dtype=dtype, device=flag_gems.device)]
     steps = [torch.tensor([1.0], dtype=torch.float32, device=flag_gems.device)]
 
-    flag_gems._fused_adagrad_(
+    flag_gems.fused_adagrad_(
         params,
         grads,
         state_sums,
@@ -363,7 +363,7 @@ def test_fused_adagrad__mixed_empty_and_nonempty(dtype):
     )
 
     ref_p, ref_s = _native_reference(params, grads, state_sums, steps, **opts)
-    flag_gems._fused_adagrad_(params, grads, state_sums, steps, **opts)
+    flag_gems.fused_adagrad_(params, grads, state_sums, steps, **opts)
 
     _assert_close(params[1], ref_p[1], dtype)
     _assert_close(state_sums[1], ref_s[1], dtype)
@@ -381,7 +381,7 @@ def test_fused_adagrad__mismatched_list_lengths():
     params_before = [p.clone() for p in params]
 
     with pytest.raises(RuntimeError, match="same length"):
-        flag_gems._fused_adagrad_(
+        flag_gems.fused_adagrad_(
             params,
             grads,
             state_sums,
@@ -437,7 +437,7 @@ def test_fused_adagrad__mismatched_tensor_properties(bad_kind, match):
     params_before = [p.clone() for p in params]
 
     with pytest.raises(RuntimeError, match=match):
-        flag_gems._fused_adagrad_(
+        flag_gems.fused_adagrad_(
             params,
             grads,
             state_sums,
@@ -508,7 +508,7 @@ def test_fused_adagrad__later_entry_bad_dtype_or_device(bad_kind, match):
     sums_before = [s.clone() for s in state_sums]
 
     with pytest.raises(RuntimeError, match=match):
-        flag_gems._fused_adagrad_(
+        flag_gems.fused_adagrad_(
             params,
             grads,
             state_sums,
@@ -575,7 +575,7 @@ def test_fused_adagrad__later_entry_bad_state_step(bad_kind, match):
     sums_before = [s.clone() for s in state_sums]
 
     with pytest.raises(RuntimeError, match=match):
-        flag_gems._fused_adagrad_(
+        flag_gems.fused_adagrad_(
             params,
             grads,
             state_sums,
@@ -625,7 +625,7 @@ def test_fused_adagrad__multi_tensor(shape, dtype):
     )
 
     ref_p, ref_s = _native_reference(params, grads, state_sums, steps, **opts)
-    flag_gems._fused_adagrad_(params, grads, state_sums, steps, **opts)
+    flag_gems.fused_adagrad_(params, grads, state_sums, steps, **opts)
 
     for p, rp, s, rs in zip(params, ref_p, state_sums, ref_s):
         _assert_close(p, rp, dtype)
@@ -671,7 +671,7 @@ def test_fused_adagrad__transposed_parity(dtype):
     )
 
     ref_p, ref_s = _native_reference(params, grads, state_sums, steps, **opts)
-    flag_gems._fused_adagrad_(params, grads, state_sums, steps, **opts)
+    flag_gems.fused_adagrad_(params, grads, state_sums, steps, **opts)
 
     _assert_close(params[0], ref_p[0], dtype)
     _assert_close(state_sums[0], ref_s[0], dtype)
@@ -686,7 +686,7 @@ def test_fused_adagrad__internal_overlap_rejected():
     expanded = base.expand(4, 4)
     steps = [torch.tensor([1.0], device=flag_gems.device, dtype=torch.float32)]
     with pytest.raises(RuntimeError, match="non-overlapping-and-dense"):
-        flag_gems._fused_adagrad_(
+        flag_gems.fused_adagrad_(
             [expanded],
             [expanded.clone()],
             [torch.zeros(4, 4, device=flag_gems.device)],

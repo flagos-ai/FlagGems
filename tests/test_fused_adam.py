@@ -74,7 +74,7 @@ def test_fused_adam(shape, dtype):
         )
 
     # Run gems implementation
-    gems_result = flag_gems._fused_adam(
+    gems_result = flag_gems.fused_adam(
         [param],
         [grad],
         [exp_avg],
@@ -265,7 +265,7 @@ def test_fused_adam_preserves_inputs_with_grad_scale(caplog):
     original = [utils.to_reference(t.clone()) for t in inputs]
     state_step = torch.tensor(1.0, device=param.device)
     grad_scale = torch.tensor(16.0, device=param.device)
-    gems_op = flag_gems._fused_adam
+    gems_op = flag_gems.fused_adam
 
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(gems_op)):
         outputs = gems_op(

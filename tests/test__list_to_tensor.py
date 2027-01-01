@@ -25,6 +25,7 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.list_to_tensor
+@pytest.mark.underscore_list_to_tensor
 @pytest.mark.parametrize(
     "self_list",
     [
@@ -39,9 +40,9 @@ from . import accuracy_utils as utils
 def test_accuracy__list_to_tensor(self_list):
     ref_out = torch.ops.aten._list_to_tensor(self_list)
 
-    res_out = flag_gems._list_to_tensor(self_list)
+    res_out = flag_gems.list_to_tensor(self_list)
 
-    gems_out = flag_gems._list_to_tensor(self_list)
+    gems_out = flag_gems.list_to_tensor(self_list)
 
     utils.gems_assert_equal(res_out.cpu(), ref_out)
     utils.gems_assert_equal(gems_out.cpu(), ref_out)

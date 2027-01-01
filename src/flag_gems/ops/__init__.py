@@ -30,81 +30,32 @@ from flag_gems.ops._adaptive_avg_pool3d import (
     _adaptive_avg_pool3d_out as adaptive_avg_pool3d_out,
 )
 from flag_gems.ops._adaptive_avg_pool3d import adaptive_avg_pool3d
-from flag_gems.ops._add_relu import _add_relu
 from flag_gems.ops._add_relu_ import _add_relu_
-from flag_gems.ops._addmm_activation import _addmm_activation, _addmm_activation_out
 from flag_gems.ops._aminmax import _aminmax, _aminmax_out
-from flag_gems.ops._amp_foreach_non_finite_check_and_unscale_ import (
-    _amp_foreach_non_finite_check_and_unscale_,
-)
-from flag_gems.ops._amp_update_scale_ import _amp_update_scale_  # noqa: F401
 from flag_gems.ops._batch_norm_impl_index import batch_norm_impl_index  # noqa: F401
 from flag_gems.ops._batch_norm_impl_index import (
     batch_norm_impl_index as _batch_norm_impl_index,
 )
-from flag_gems.ops._batch_norm_impl_index_backward import (
-    _batch_norm_impl_index_backward,
-)
 from flag_gems.ops._batch_norm_no_update import _batch_norm_no_update
-from flag_gems.ops._batch_norm_with_update import _batch_norm_with_update
-from flag_gems.ops._batch_norm_with_update_functional import (
-    _batch_norm_with_update_functional,
-)
-from flag_gems.ops._cholesky_solve_helper import _cholesky_solve_helper
 from flag_gems.ops._chunk_cat import chunk_cat as _chunk_cat
 from flag_gems.ops._coalesce import _coalesce, _coalesce_out
-from flag_gems.ops._coalesced_ import _coalesced_
-from flag_gems.ops._compute_linear_combination import (
-    _compute_linear_combination,
-    _compute_linear_combination_out,
-)
 from flag_gems.ops._conj import _conj
-from flag_gems.ops._conj_copy import _conj_copy, _conj_copy_out
 from flag_gems.ops._conj_physical import _conj_physical, _conj_physical_out
-from flag_gems.ops._convert_weight_to_int4pack import _convert_weight_to_int4pack
-from flag_gems.ops._convolution_double_backward import _convolution_double_backward
-from flag_gems.ops._convolution_mode import _convolution_mode
-from flag_gems.ops._copy_from_and_resize import (
-    _copy_from_and_resize,
-    _copy_from_and_resize_out,
-)
 from flag_gems.ops._cslt_sparse_mm import _cslt_sparse_mm
 from flag_gems.ops._ctc_loss import _ctc_loss, _ctc_loss_out
 from flag_gems.ops._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
-from flag_gems.ops._cummax_helper import _cummax_helper
 from flag_gems.ops._cummin_helper import _cummin_helper
 from flag_gems.ops._cummin_helper import _cummin_helper as cummin_helper
-from flag_gems.ops._dimI import _dimI
-from flag_gems.ops._dirichlet_grad import _dirichlet_grad
-from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
-from flag_gems.ops._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
 from flag_gems.ops._embedding_bag_dense_backward import _embedding_bag_dense_backward
-from flag_gems.ops._embedding_bag_per_sample_weights_backward import (
-    _embedding_bag_per_sample_weights_backward,
-)
-from flag_gems.ops._embedding_bag_sparse_backward import _embedding_bag_sparse_backward
 from flag_gems.ops._euclidean_dist import _euclidean_dist
-from flag_gems.ops._fake_quantize_learnable_per_channel_affine import (
-    _fake_quantize_learnable_per_channel_affine,
-)
-from flag_gems.ops._fake_quantize_learnable_per_channel_affine_backward import (
-    _fake_quantize_learnable_per_channel_affine_backward,
-)
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
     _fake_quantize_learnable_per_tensor_affine,
 )
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
     _fake_quantize_learnable_per_tensor_affine as fake_quantize_learnable_per_tensor_affine,
 )
-from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
-    _fake_quantize_learnable_per_tensor_affine_backward,
-)
-from flag_gems.ops._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
-    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
-)
 from flag_gems.ops._fft_c2r import _fft_c2r
 from flag_gems.ops._fft_r2c import _fft_r2c
-from flag_gems.ops._fill_mem_eff_dropout_mask_ import _fill_mem_eff_dropout_mask_
 from flag_gems.ops._flash_attention_forward import _flash_attention_forward
 from flag_gems.ops._foreach_binary import (
     _foreach_add__List,
@@ -256,14 +207,6 @@ from flag_gems.ops._foreach_unary import (
     _foreach_trunc,
     _foreach_trunc_,
 )
-from flag_gems.ops._functional_sym_constrain_range import (
-    _functional_sym_constrain_range,
-)
-from flag_gems.ops._functional_sym_constrain_range_for_size import (
-    _functional_sym_constrain_range_for_size,
-)
-from flag_gems.ops._fused_adagrad_ import _fused_adagrad_
-from flag_gems.ops._fused_adam import _fused_adam, _fused_adam_
 from flag_gems.ops._fused_adamw_ import _fused_adamw_, _fused_adamw__tensor_lr
 from flag_gems.ops._fused_dropout import _fused_dropout
 from flag_gems.ops._fused_moving_avg_obs_fq_helper import (
@@ -276,22 +219,8 @@ from flag_gems.ops._fused_rms_norm import (  # noqa: F401
 )
 from flag_gems.ops._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr
 from flag_gems.ops._fw_primal import _fw_primal
-from flag_gems.ops._gather_sparse_backward import _gather_sparse_backward
-from flag_gems.ops._has_compatible_shallow_copy_type import (
-    _has_compatible_shallow_copy_type,
-)
-from flag_gems.ops._histogramdd_from_bin_cts import (
-    _histogramdd_from_bin_cts,
-    _histogramdd_from_bin_cts_out,
-)
-from flag_gems.ops._histogramdd_from_bin_tensors import (
-    _histogramdd_from_bin_tensors,
-    _histogramdd_from_bin_tensors_out,
-)
 from flag_gems.ops._indices import _indices
 from flag_gems.ops._indices_copy import _indices_copy, _indices_copy_out
-from flag_gems.ops._is_all_true import _is_all_true
-from flag_gems.ops._is_any_true import _is_any_true
 from flag_gems.ops._jagged_to_padded_dense_forward import (
     _jagged_to_padded_dense_forward,
 )
@@ -301,13 +230,9 @@ from flag_gems.ops._linalg_eigvals import _linalg_eigvals
 from flag_gems.ops._linalg_slogdet import _linalg_slogdet
 from flag_gems.ops._linalg_solve_ex import _linalg_solve_ex, linalg_solve_ex_backward
 from flag_gems.ops._linalg_svd import _linalg_svd, linalg_svd_backward
-from flag_gems.ops._list_to_tensor import _list_to_tensor
 from flag_gems.ops._logcumsumexp import _logcumsumexp, _logcumsumexp_out
-from flag_gems.ops._lu_with_info import _lu_with_info
 from flag_gems.ops._make_dual import _make_dual
 from flag_gems.ops._masked_scale import _masked_scale
-from flag_gems.ops._masked_softmax import _masked_softmax
-from flag_gems.ops._masked_softmax_backward import _masked_softmax_backward
 from flag_gems.ops._native_batch_norm_legit import (
     _bn_legit_bwd_run as native_batch_norm_legit_backward,
 )
@@ -557,6 +482,7 @@ from flag_gems.ops.adaptive_max_pool2d_backward import adaptive_max_pool2d_backw
 from flag_gems.ops.adaptive_max_pool3d import adaptive_max_pool3d
 from flag_gems.ops.adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from flag_gems.ops.add import add, add_, add_backward
+from flag_gems.ops.add_relu import _add_relu, add_relu
 from flag_gems.ops.addbmm import addbmm, addbmm_, addbmm_backward
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_backward, addcdiv_out
 from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
@@ -566,6 +492,12 @@ from flag_gems.ops.addmm import addmm_backward, addmm_dtype, addmm_dtype_out
 from flag_gems.ops.addmm import addmm_out
 from flag_gems.ops.addmm import addmm_out as addmm_out_vector_bias
 from flag_gems.ops.addmm_ import addmm_
+from flag_gems.ops.addmm_activation import (
+    _addmm_activation,
+    _addmm_activation_out,
+    addmm_activation,
+    addmm_activation_out,
+)
 from flag_gems.ops.addmv import addmv, addmv_backward, addmv_out
 from flag_gems.ops.addmv_ import addmv_
 from flag_gems.ops.addr import addr, addr_backward
@@ -582,6 +514,14 @@ from flag_gems.ops.amax import amax, amax_backward
 from flag_gems.ops.amin import amin, amin_, amin_backward
 from flag_gems.ops.aminmax import aminmax, aminmax_backward
 from flag_gems.ops.aminmax_out import aminmax_out
+from flag_gems.ops.amp_foreach_non_finite_check_and_unscale_ import (
+    _amp_foreach_non_finite_check_and_unscale_,
+    amp_foreach_non_finite_check_and_unscale_,
+)
+from flag_gems.ops.amp_update_scale_ import (  # noqa: F401
+    _amp_update_scale_,
+    amp_update_scale_,
+)
 from flag_gems.ops.and_scalar import and_scalar
 from flag_gems.ops.and_tensor import and_tensor
 from flag_gems.ops.angle import angle, angle_backward
@@ -640,9 +580,21 @@ from flag_gems.ops.batch_norm_gather_stats import batch_norm_gather_stats
 from flag_gems.ops.batch_norm_gather_stats_with_counts import (
     batch_norm_gather_stats_with_counts,
 )
+from flag_gems.ops.batch_norm_impl_index_backward import (
+    _batch_norm_impl_index_backward,
+    batch_norm_impl_index_backward,
+)
 from flag_gems.ops.batch_norm_no_update_backward import batch_norm_no_update_backward
 from flag_gems.ops.batch_norm_stats import batch_norm_stats
 from flag_gems.ops.batch_norm_update_stats import batch_norm_update_stats
+from flag_gems.ops.batch_norm_with_update import (
+    _batch_norm_with_update,
+    batch_norm_with_update,
+)
+from flag_gems.ops.batch_norm_with_update_functional import (
+    _batch_norm_with_update_functional,
+    batch_norm_with_update_functional,
+)
 from flag_gems.ops.bernoulli import bernoulli
 from flag_gems.ops.bernoulli_ import bernoulli_
 from flag_gems.ops.bilinear import bilinear
@@ -711,6 +663,10 @@ from flag_gems.ops.cholesky import cholesky
 from flag_gems.ops.cholesky_inverse import cholesky_inverse
 from flag_gems.ops.cholesky_solve import cholesky_solve, cholesky_solve_out
 from flag_gems.ops.cholesky_solve_backward import cholesky_solve_backward
+from flag_gems.ops.cholesky_solve_helper import (
+    _cholesky_solve_helper,
+    cholesky_solve_helper,
+)
 from flag_gems.ops.choose_qparams_optimized import choose_qparams_optimized
 from flag_gems.ops.choose_qparams_per_tensor import choose_qparams_per_tensor
 from flag_gems.ops.chunk import chunk
@@ -730,6 +686,7 @@ from flag_gems.ops.clamp_min_backward import clamp_min_backward
 from flag_gems.ops.clip import clip, clip_
 from flag_gems.ops.clone import clone
 from flag_gems.ops.coalesce import coalesce
+from flag_gems.ops.coalesced_ import _coalesced_, coalesced_
 from flag_gems.ops.col2im import col2im
 from flag_gems.ops.col2im_backward import col2im_backward
 from flag_gems.ops.col_indices import col_indices
@@ -737,9 +694,16 @@ from flag_gems.ops.col_indices_copy import col_indices_copy, col_indices_copy_ou
 from flag_gems.ops.column_stack import column_stack, column_stack_out
 from flag_gems.ops.combinations import combinations
 from flag_gems.ops.complex_backward import complex_backward
+from flag_gems.ops.compute_linear_combination import (
+    _compute_linear_combination,
+    _compute_linear_combination_out,
+    compute_linear_combination,
+    compute_linear_combination_out,
+)
 from flag_gems.ops.concat import concat
 from flag_gems.ops.concatenate import concatenate
 from flag_gems.ops.conj import conj
+from flag_gems.ops.conj_copy import _conj_copy, _conj_copy_out, conj_copy, conj_copy_out
 from flag_gems.ops.conj_physical import conj_physical
 from flag_gems.ops.conj_physical_ import conj_physical_
 from flag_gems.ops.conj_physical_backward_ import conj_physical_backward_
@@ -765,6 +729,10 @@ from flag_gems.ops.convert_indices_from_csr_to_coo import (
     _convert_indices_from_csr_to_coo,
     _convert_indices_from_csr_to_coo_out,
 )
+from flag_gems.ops.convert_weight_to_int4pack import (
+    _convert_weight_to_int4pack,
+    convert_weight_to_int4pack,
+)
 from flag_gems.ops.convolution import convolution
 from flag_gems.ops.convolution_backward import (
     convolution_backward,
@@ -774,6 +742,11 @@ from flag_gems.ops.convolution_backward_overrideable import (
     convolution_backward_overrideable,
     convolution_backward_overrideable_out,
 )
+from flag_gems.ops.convolution_double_backward import (
+    _convolution_double_backward,
+    convolution_double_backward,
+)
+from flag_gems.ops.convolution_mode import _convolution_mode, convolution_mode
 from flag_gems.ops.convolution_overrideable import (
     convolution_overrideable,
     convolution_overrideable_out,
@@ -782,6 +755,12 @@ from flag_gems.ops.convolution_overrideable_backward import (
     convolution_overrideable_backward,
 )
 from flag_gems.ops.copy import copy, copy_
+from flag_gems.ops.copy_from_and_resize import (
+    _copy_from_and_resize,
+    _copy_from_and_resize_out,
+    copy_from_and_resize,
+    copy_from_and_resize_out,
+)
 from flag_gems.ops.copy_sparse_to_sparse_ import copy_sparse_to_sparse_
 from flag_gems.ops.copysign import copysign, copysign_out
 from flag_gems.ops.copysign_ import copysign_
@@ -839,6 +818,7 @@ from flag_gems.ops.cudnn_rnn_flatten_weight import (
     cudnn_rnn_flatten_weight_out,
 )
 from flag_gems.ops.cummax import cummax, cummaxmin_backward
+from flag_gems.ops.cummax_helper import _cummax_helper, cummax_helper
 from flag_gems.ops.cummin import cummin
 from flag_gems.ops.cumprod import cumprod, cumprod_, cumprod_backward
 from flag_gems.ops.cumsum import cumsum, cumsum_out, normed_cumsum
@@ -865,7 +845,9 @@ from flag_gems.ops.digamma_ import digamma, digamma_
 from flag_gems.ops.digamma_backward import digamma_backward
 from flag_gems.ops.dim import dim
 from flag_gems.ops.dim_arange import _dim_arange as dim_arange
+from flag_gems.ops.dimI import _dimI, dimI
 from flag_gems.ops.dimV import _dimV as dimV
+from flag_gems.ops.dirichlet_grad import _dirichlet_grad, dirichlet_grad
 from flag_gems.ops.dist import dist
 from flag_gems.ops.div import floor_divide
 from flag_gems.ops.div import floor_divide as floor_divide_tensor
@@ -888,6 +870,14 @@ from flag_gems.ops.dot_backward import dot_backward
 from flag_gems.ops.dropout import dropout, dropout_backward  # noqa: F401
 from flag_gems.ops.dropout_ import dropout_
 from flag_gems.ops.dstack import run as dstack
+from flag_gems.ops.dyn_quant_matmul_4bit import (
+    _dyn_quant_matmul_4bit,
+    dyn_quant_matmul_4bit,
+)
+from flag_gems.ops.dyn_quant_pack_4bit_weight import (
+    _dyn_quant_pack_4bit_weight,
+    dyn_quant_pack_4bit_weight,
+)
 from flag_gems.ops.efficientzerotensor import (
     _efficientzerotensor,
     _efficientzerotensor_out,
@@ -901,6 +891,14 @@ from flag_gems.ops.embedding_bag import (
     embedding_bag,
 )
 from flag_gems.ops.embedding_bag_backward import _embedding_bag_backward
+from flag_gems.ops.embedding_bag_per_sample_weights_backward import (
+    _embedding_bag_per_sample_weights_backward,
+    embedding_bag_per_sample_weights_backward,
+)
+from flag_gems.ops.embedding_bag_sparse_backward import (
+    _embedding_bag_sparse_backward,
+    embedding_bag_sparse_backward,
+)
 from flag_gems.ops.embedding_dense_backward import embedding_dense_backward
 from flag_gems.ops.embedding_renorm_ import embedding_renorm_
 from flag_gems.ops.embedding_renorm_backward import embedding_renorm_backward
@@ -934,6 +932,18 @@ from flag_gems.ops.exponential import exponential
 from flag_gems.ops.exponential_ import exponential_
 from flag_gems.ops.eye import eye
 from flag_gems.ops.eye_m import eye_m
+from flag_gems.ops.fake_quantize_learnable_per_channel_affine import (
+    _fake_quantize_learnable_per_channel_affine,
+    fake_quantize_learnable_per_channel_affine,
+)
+from flag_gems.ops.fake_quantize_learnable_per_channel_affine_backward import (
+    _fake_quantize_learnable_per_channel_affine_backward,
+    fake_quantize_learnable_per_channel_affine_backward,
+)
+from flag_gems.ops.fake_quantize_learnable_per_tensor_affine_backward import (
+    _fake_quantize_learnable_per_tensor_affine_backward,
+    fake_quantize_learnable_per_tensor_affine_backward,
+)
 from flag_gems.ops.fake_quantize_per_channel_affine import (
     fake_quantize_per_channel_affine,
 )
@@ -954,6 +964,10 @@ from flag_gems.ops.fake_quantize_per_tensor_affine_cachemask import (
 from flag_gems.ops.fake_quantize_per_tensor_affine_cachemask_backward import (
     fake_quantize_per_tensor_affine_cachemask_backward,
 )
+from flag_gems.ops.fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
+    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
+    fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
+)
 from flag_gems.ops.feature_alpha_dropout import feature_alpha_dropout
 from flag_gems.ops.feature_alpha_dropout_ import feature_alpha_dropout_
 from flag_gems.ops.feature_dropout import feature_dropout, feature_dropout_
@@ -971,6 +985,10 @@ from flag_gems.ops.fill import (
     fill_tensor_out,
 )
 from flag_gems.ops.fill_diagonal_ import fill_diagonal_
+from flag_gems.ops.fill_mem_eff_dropout_mask_ import (
+    _fill_mem_eff_dropout_mask_,
+    fill_mem_eff_dropout_mask_,
+)
 from flag_gems.ops.fix import fix
 from flag_gems.ops.fix_ import fix_
 from flag_gems.ops.flash_attention_backward import (
@@ -1019,6 +1037,16 @@ from flag_gems.ops.frexp import frexp
 from flag_gems.ops.frobenius_norm import frobenius_norm
 from flag_gems.ops.full import full
 from flag_gems.ops.full_like import full_like
+from flag_gems.ops.functional_sym_constrain_range import (
+    _functional_sym_constrain_range,
+    functional_sym_constrain_range,
+)
+from flag_gems.ops.functional_sym_constrain_range_for_size import (
+    _functional_sym_constrain_range_for_size,
+    functional_sym_constrain_range_for_size,
+)
+from flag_gems.ops.fused_adagrad_ import _fused_adagrad_, fused_adagrad_
+from flag_gems.ops.fused_adam import _fused_adam, _fused_adam_, fused_adam
 from flag_gems.ops.fused_dropout_backward import FusedDropoutFunction  # noqa: F401
 from flag_gems.ops.fused_dropout_backward import fused_dropout_backward
 from flag_gems.ops.fused_moving_avg_obs_fake_quant import (
@@ -1030,6 +1058,10 @@ from flag_gems.ops.fused_moving_avg_obs_fq_helper_backward import (
 from flag_gems.ops.fw_primal_copy import _fw_primal_copy, _fw_primal_copy_out
 from flag_gems.ops.gather import gather, gather_backward
 from flag_gems.ops.gather_block_quantized import gather_block_quantized
+from flag_gems.ops.gather_sparse_backward import (
+    _gather_sparse_backward,
+    gather_sparse_backward,
+)
 from flag_gems.ops.gcd import gcd, gcd_out
 from flag_gems.ops.gcd_ import gcd_  # noqa: F401
 from flag_gems.ops.ge import ge, ge_scalar
@@ -1095,6 +1127,10 @@ from flag_gems.ops.hardswish_backward import hardswish_backward
 from flag_gems.ops.hardtanh import hardtanh, hardtanh_out
 from flag_gems.ops.hardtanh_ import hardtanh_
 from flag_gems.ops.hardtanh_backward import hardtanh_backward
+from flag_gems.ops.has_compatible_shallow_copy_type import (
+    _has_compatible_shallow_copy_type,
+    has_compatible_shallow_copy_type,
+)
 from flag_gems.ops.has_same_storage_numel import (
     _has_same_storage_numel as has_same_storage_numel,
 )
@@ -1106,6 +1142,18 @@ from flag_gems.ops.hinge_embedding_loss import hinge_embedding_loss
 from flag_gems.ops.histc import histc
 from flag_gems.ops.histogram import histogram_bin_ct, histogram_bins_tensor
 from flag_gems.ops.histogramdd import histogramdd
+from flag_gems.ops.histogramdd_from_bin_cts import (
+    _histogramdd_from_bin_cts,
+    _histogramdd_from_bin_cts_out,
+    histogramdd_from_bin_cts,
+    histogramdd_from_bin_cts_out,
+)
+from flag_gems.ops.histogramdd_from_bin_tensors import (
+    _histogramdd_from_bin_tensors,
+    _histogramdd_from_bin_tensors_out,
+    histogramdd_from_bin_tensors,
+    histogramdd_from_bin_tensors_out,
+)
 from flag_gems.ops.hspmm import hspmm
 from flag_gems.ops.hstack import hstack
 from flag_gems.ops.huber_loss import huber_loss, huber_loss_out
@@ -1152,6 +1200,8 @@ from flag_gems.ops.int_repr import int_repr
 from flag_gems.ops.inverse import inverse
 from flag_gems.ops.ior_scalar import ior_scalar
 from flag_gems.ops.ior_tensor import ior_tensor
+from flag_gems.ops.is_all_true import _is_all_true, is_all_true
+from flag_gems.ops.is_any_true import _is_any_true, is_any_true
 from flag_gems.ops.is_nonzero import is_nonzero
 from flag_gems.ops.is_same_size import is_same_size
 from flag_gems.ops.isclose import allclose, isclose
@@ -1284,6 +1334,7 @@ from flag_gems.ops.linalg_vecdot import linalg_vecdot, linalg_vecdot_out
 from flag_gems.ops.linear import linear
 from flag_gems.ops.linear_backward import linear_backward
 from flag_gems.ops.linspace import linspace
+from flag_gems.ops.list_to_tensor import _list_to_tensor, list_to_tensor
 from flag_gems.ops.log import log, log_backward
 from flag_gems.ops.log1p import log1p, log1p_backward, log1p_out
 from flag_gems.ops.log1p_ import log1p_
@@ -1331,6 +1382,7 @@ from flag_gems.ops.lt import lt, lt_scalar
 from flag_gems.ops.lt_ import lt_, lt_scalar_
 from flag_gems.ops.lu_solve import lu_solve, lu_solve_out
 from flag_gems.ops.lu_unpack import lu_unpack, lu_unpack_backward, lu_unpack_out
+from flag_gems.ops.lu_with_info import _lu_with_info, lu_with_info
 from flag_gems.ops.make_dual_copy import _make_dual_copy, _make_dual_copy_out
 from flag_gems.ops.make_per_channel_quantized_tensor import (
     _make_per_channel_quantized_tensor,
@@ -1345,6 +1397,11 @@ from flag_gems.ops.masked_scatter import masked_scatter, masked_scatter_
 from flag_gems.ops.masked_scatter_backward import masked_scatter_backward
 from flag_gems.ops.masked_select import masked_select
 from flag_gems.ops.masked_select_backward import masked_select_backward
+from flag_gems.ops.masked_softmax import _masked_softmax, masked_softmax
+from flag_gems.ops.masked_softmax_backward import (
+    _masked_softmax_backward,
+    masked_softmax_backward,
+)
 from flag_gems.ops.matmul import matmul, matmul_out
 from flag_gems.ops.matmul_backward import matmul_backward
 from flag_gems.ops.matrix_exp import matrix_exp
@@ -2074,11 +2131,6 @@ from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
 
 # Keep the operator IDs and the ATen overload names bound to the same kernels.
-# Public aliases: the conf/operators.yaml ids compute_linear_combination{,_out}
-# require same-named __all__ exports once their operator is touched by a PR
-# (tools/ci_checks/check_exported_symbols.py).
-compute_linear_combination = _compute_linear_combination
-compute_linear_combination_out = _compute_linear_combination_out
 foreach_acos = _foreach_acos
 foreach_add_tensor = _foreach_add_Tensor
 foreach_add_tensor_ = _foreach_add__Tensor
@@ -2542,6 +2594,7 @@ __all__ = [
     "add",
     "add_",
     "add_backward",
+    "add_relu",
     "addbmm",
     "addbmm_",
     "addbmm_backward",
@@ -2555,6 +2608,8 @@ __all__ = [
     "addcmul_out",
     "addmm",
     "addmm_",
+    "addmm_activation",
+    "addmm_activation_out",
     "addmm_backward",
     "addmm_dtype",
     "addmm_dtype_out",
@@ -2589,6 +2644,8 @@ __all__ = [
     "aminmax",
     "aminmax_backward",
     "aminmax_out",
+    "amp_foreach_non_finite_check_and_unscale_",
+    "amp_update_scale_",
     "and_scalar",
     "and_tensor",
     "angle",
@@ -2657,9 +2714,12 @@ __all__ = [
     "batch_norm_gather_stats",
     "batch_norm_gather_stats_with_counts",
     "batch_norm_impl_index",
+    "batch_norm_impl_index_backward",
     "batch_norm_no_update_backward",
     "batch_norm_stats",
     "batch_norm_update_stats",
+    "batch_norm_with_update",
+    "batch_norm_with_update_functional",
     "bernoulli",
     "bernoulli_",
     "bilinear",
@@ -2730,6 +2790,7 @@ __all__ = [
     "cholesky_inverse",
     "cholesky_solve",
     "cholesky_solve_backward",
+    "cholesky_solve_helper",
     "cholesky_solve_out",
     "choose_qparams_optimized",
     "choose_qparams_per_tensor",
@@ -2750,6 +2811,7 @@ __all__ = [
     "clip_",
     "clone",
     "coalesce",
+    "coalesced_",
     "col2im",
     "col2im_backward",
     "col_indices",
@@ -2764,6 +2826,8 @@ __all__ = [
     "concat",
     "concatenate",
     "conj",
+    "conj_copy",
+    "conj_copy_out",
     "conj_physical",
     "conj_physical_",
     "conj_physical_backward_",
@@ -2782,16 +2846,21 @@ __all__ = [
     "conv_transpose1d",
     "conv_transpose2d",
     "conv_transpose3d",
+    "convert_weight_to_int4pack",
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
     "convolution_backward_overrideable",
     "convolution_backward_overrideable_out",
+    "convolution_double_backward",
+    "convolution_mode",
     "convolution_overrideable",
     "convolution_overrideable_backward",
     "convolution_overrideable_out",
     "copy",
     "copy_",
+    "copy_from_and_resize",
+    "copy_from_and_resize_out",
     "copy_sparse_to_sparse_",
     "copysign",
     "copysign_",
@@ -2842,6 +2911,7 @@ __all__ = [
     "cudnn_rnn_flatten_weight",
     "cudnn_rnn_flatten_weight_out",
     "cummax",
+    "cummax_helper",
     "cummaxmin_backward",
     "cummin",
     "cummin_helper",
@@ -2876,7 +2946,9 @@ __all__ = [
     "digamma_backward",
     "dim",
     "dim_arange",
+    "dimI",
     "dimV",
+    "dirichlet_grad",
     "dist",
     "div_backward",
     "div_mode",
@@ -2893,6 +2965,8 @@ __all__ = [
     "dropout",
     "dropout_",
     "dstack",
+    "dyn_quant_matmul_4bit",
+    "dyn_quant_pack_4bit_weight",
     "efficient_attention_backward",
     "efficientzerotensor",
     "elu",
@@ -2902,6 +2976,8 @@ __all__ = [
     "embedding",
     "embedding_backward",
     "embedding_bag",
+    "embedding_bag_per_sample_weights_backward",
+    "embedding_bag_sparse_backward",
     "embedding_dense_backward",
     "embedding_renorm_",
     "embedding_renorm_backward",
@@ -2941,7 +3017,10 @@ __all__ = [
     "exponential_",
     "eye",
     "eye_m",
+    "fake_quantize_learnable_per_channel_affine",
+    "fake_quantize_learnable_per_channel_affine_backward",
     "fake_quantize_learnable_per_tensor_affine",
+    "fake_quantize_learnable_per_tensor_affine_backward",
     "fake_quantize_per_channel_affine",
     "fake_quantize_per_channel_affine_cachemask",
     "fake_quantize_per_channel_affine_cachemask_backward",
@@ -2950,6 +3029,7 @@ __all__ = [
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_backward",
     "fake_quantize_per_tensor_affine_cachemask_out",
+    "fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
     "feature_alpha_dropout",
     "feature_alpha_dropout_",
     "feature_dropout",
@@ -2960,6 +3040,7 @@ __all__ = [
     "fft_irfftn",
     "fft_rfft",
     "fill_diagonal_",
+    "fill_mem_eff_dropout_mask_",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",
@@ -3031,6 +3112,10 @@ __all__ = [
     "frobenius_norm",
     "full",
     "full_like",
+    "functional_sym_constrain_range",
+    "functional_sym_constrain_range_for_size",
+    "fused_adagrad_",
+    "fused_adam",
     "fused_adamw_",
     "fused_adamw__tensor_lr",
     "fused_dropout_backward",
@@ -3041,6 +3126,7 @@ __all__ = [
     "gather",
     "gather_backward",
     "gather_block_quantized",
+    "gather_sparse_backward",
     "gcd",
     "gcd_",
     "gcd_out",
@@ -3115,6 +3201,7 @@ __all__ = [
     "hardtanh_",
     "hardtanh_backward",
     "hardtanh_out",
+    "has_compatible_shallow_copy_type",
     "has_same_storage_numel",
     "hash_tensor",
     "heaviside",
@@ -3125,6 +3212,10 @@ __all__ = [
     "histogram_bin_ct",
     "histogram_bins_tensor",
     "histogramdd",
+    "histogramdd_from_bin_cts",
+    "histogramdd_from_bin_cts_out",
+    "histogramdd_from_bin_tensors",
+    "histogramdd_from_bin_tensors_out",
     "hspmm",
     "hstack",
     "huber_loss",
@@ -3177,6 +3268,8 @@ __all__ = [
     "inverse",
     "ior_scalar",
     "ior_tensor",
+    "is_all_true",
+    "is_any_true",
     "is_nonzero",
     "is_same_size",
     "isclose",
@@ -3317,6 +3410,7 @@ __all__ = [
     "linear",
     "linear_backward",
     "linspace",
+    "list_to_tensor",
     "log",
     "log10",
     "log10_",
@@ -3379,6 +3473,7 @@ __all__ = [
     "lu_unpack",
     "lu_unpack_backward",
     "lu_unpack_out",
+    "lu_with_info",
     "margin_ranking_loss",
     "masked_fill",
     "masked_fill_",
@@ -3387,6 +3482,8 @@ __all__ = [
     "masked_scatter_backward",
     "masked_select",
     "masked_select_backward",
+    "masked_softmax",
+    "masked_softmax_backward",
     "matmul",
     "matmul_backward",
     "matmul_out",

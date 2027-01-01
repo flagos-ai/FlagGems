@@ -36,7 +36,10 @@ from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
 from .cat import cat, cat_out
 from .cauchy import cauchy_
 from .cholesky_inverse import cholesky_inverse
-from .compute_linear_combination import _compute_linear_combination
+from .compute_linear_combination import (
+    _compute_linear_combination,
+    compute_linear_combination,
+)
 from .conj import _conj
 from .conv2d import conv2d
 from .conv_tbc_backward import conv_tbc_backward
@@ -176,6 +179,7 @@ __all__ = [
     "cat_out",
     "cauchy_",
     "cholesky_inverse",
+    "compute_linear_combination",
     "conv2d",
     "conv_tbc_backward",
     "conv_transpose1d",

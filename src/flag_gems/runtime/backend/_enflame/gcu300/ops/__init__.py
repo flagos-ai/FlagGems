@@ -13,9 +13,6 @@
 # limitations under the License.
 
 from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
-from ._embedding_bag_per_sample_weights_backward import (
-    _embedding_bag_per_sample_weights_backward,
-)
 from ._foreach_binary import (
     _foreach_add__Scalar,
     _foreach_add__ScalarList,
@@ -196,6 +193,10 @@ from .dropout import dropout
 from .dstack import dstack
 from .elu import elu
 from .embedding import embedding, embedding_backward
+from .embedding_bag_per_sample_weights_backward import (
+    _embedding_bag_per_sample_weights_backward,
+    embedding_bag_per_sample_weights_backward,
+)
 from .embedding_dense_backward import embedding_dense_backward
 from .eq import eq, eq_scalar, equal
 from .erf import erf, erf_
@@ -609,6 +610,7 @@ __all__ = [
     "elu",
     "embedding",
     "embedding_backward",
+    "embedding_bag_per_sample_weights_backward",
     "embedding_dense_backward",
     "eq",
     "eq_scalar",

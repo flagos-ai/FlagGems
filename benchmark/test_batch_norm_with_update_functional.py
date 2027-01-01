@@ -95,5 +95,5 @@ def test__batch_norm_with_update_functional():
         dtypes=consts.FLOAT_DTYPES,
     )
 
-    bench.set_gems(flag_gems._batch_norm_with_update_functional)
+    bench.set_gems(flag_gems.batch_norm_with_update_functional)
     bench.run()

@@ -14,6 +14,7 @@
 # limitations under the License.
 #
 import logging
+import warnings
 
 import torch
 import triton
@@ -63,8 +64,8 @@ def _tile_size(n_elements, element_size):
     return min(block, max(_MIN_BLOCK, triton.next_power_of_2(n_elements)))
 
 
-def _functional_sym_constrain_range(*args, **kwargs):
-    logger.debug("GEMS _FUNCTIONAL_SYM_CONSTRAIN_RANGE")
+def functional_sym_constrain_range(*args, **kwargs):
+    logger.debug("GEMS_ASCEND FUNCTIONAL_SYM_CONSTRAIN_RANGE")
     # Get the dep_token tensor to determine output device and properties
     tensor_arg = None
     for a in args:
@@ -103,3 +104,14 @@ def _functional_sym_constrain_range(*args, **kwargs):
 
     # Fallback: return args[0] if it's a tensor
     return args[0] if len(args) > 0 else None
+
+
+def _functional_sym_constrain_range(*args, **kwargs):
+    logger.debug("GEMS_ASCEND _FUNCTIONAL_SYM_CONSTRAIN_RANGE")
+    warnings.warn(
+        "_functional_sym_constrain_range is deprecated and will be removed in a future release; "
+        "use functional_sym_constrain_range instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return functional_sym_constrain_range(*args, **kwargs)

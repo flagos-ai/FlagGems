@@ -82,7 +82,7 @@ def torch_op(param, grad, state_sum, state_step):
 @pytest.mark.fused_adagrad_
 def test_fused_adagrad_():
     def gems_op(param, grad, state_sum, state_step):
-        flag_gems._fused_adagrad_(
+        flag_gems.fused_adagrad_(
             [param],
             [grad],
             [state_sum],

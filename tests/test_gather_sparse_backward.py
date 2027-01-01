@@ -102,7 +102,7 @@ def test_gather_sparse_backward_float(inp_shape, dim, dtype):
     ref_grad = utils.to_reference(grad)
     ref_out = _gather_sparse_backward(ref_inp, dim, ref_index, ref_grad)
 
-    res_out = flag_gems._gather_sparse_backward(inp, dim, index, grad)
+    res_out = flag_gems.gather_sparse_backward(inp, dim, index, grad)
 
     _assert_sparse_equal(res_out, ref_out, dtype)
 
@@ -126,7 +126,7 @@ def test_gather_sparse_backward_duplicate(inp_shape, dim, dtype, duplicate_indic
     ref_grad = utils.to_reference(grad)
     ref_out = _gather_sparse_backward(ref_inp, dim, ref_index, ref_grad)
 
-    res_out = flag_gems._gather_sparse_backward(inp, dim, index, grad)
+    res_out = flag_gems.gather_sparse_backward(inp, dim, index, grad)
 
     _assert_sparse_equal(res_out, ref_out, dtype)
 
@@ -146,7 +146,7 @@ def test_gather_sparse_backward_int(inp_shape, dim, dtype):
     ref_grad = utils.to_reference(grad)
     ref_out = _gather_sparse_backward(ref_inp, dim, ref_index, ref_grad)
 
-    res_out = flag_gems._gather_sparse_backward(inp, dim, index, grad)
+    res_out = flag_gems.gather_sparse_backward(inp, dim, index, grad)
 
     _assert_sparse_equal(res_out, ref_out, dtype)
 
@@ -204,7 +204,7 @@ def test_gather_sparse_backward_edge(shape, dim, dtype):
     ref_grad = utils.to_reference(grad)
     ref_out = _gather_sparse_backward(ref_inp, dim, ref_index, ref_grad)
 
-    res_out = flag_gems._gather_sparse_backward(inp, dim, index, grad)
+    res_out = flag_gems.gather_sparse_backward(inp, dim, index, grad)
 
     _assert_sparse_equal(res_out, ref_out, dtype)
 
@@ -228,7 +228,7 @@ def test_gather_sparse_backward_negative_dim(inp_shape, dim, dtype):
     ref_grad = utils.to_reference(grad)
     ref_out = _gather_sparse_backward(ref_inp, neg_dim, ref_index, ref_grad)
 
-    res_out = flag_gems._gather_sparse_backward(inp, neg_dim, index, grad)
+    res_out = flag_gems.gather_sparse_backward(inp, neg_dim, index, grad)
 
     _assert_sparse_equal(res_out, ref_out, dtype)
 
@@ -261,7 +261,7 @@ def test_gather_sparse_backward_scalar(self_shape, index_shape, dtype):
         utils.to_reference(index),
         utils.to_reference(grad),
     )
-    res_out = flag_gems._gather_sparse_backward(inp, 0, index, grad)
+    res_out = flag_gems.gather_sparse_backward(inp, 0, index, grad)
 
     _assert_sparse_equal(res_out, ref_out, dtype)
 
@@ -312,6 +312,6 @@ def test_gather_sparse_backward_scalar_paths(
     ref_out = _gather_sparse_backward(
         utils.to_reference(inp), 0, utils.to_reference(index), utils.to_reference(grad)
     )
-    res_out = flag_gems._gather_sparse_backward(inp, 0, index, grad)
+    res_out = flag_gems.gather_sparse_backward(inp, 0, index, grad)
 
     _assert_sparse_equal(res_out, ref_out, dtype)

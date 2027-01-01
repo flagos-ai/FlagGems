@@ -82,11 +82,11 @@ class CopyFromAndResizeOutBenchmark(CopyFromAndResizeBenchmark):
 
 
 def _gems_candidate(src, dst):
-    return flag_gems._copy_from_and_resize(src, dst)
+    return flag_gems.copy_from_and_resize(src, dst)
 
 
 def _gems_out_candidate(src, dst, *, out):
-    return flag_gems._copy_from_and_resize_out(src, dst, out=out)
+    return flag_gems.copy_from_and_resize_out(src, dst, out=out)
 
 
 def _aten_copy_from_and_resize_out(src, dst, *, out):

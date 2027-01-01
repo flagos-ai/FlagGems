@@ -3,6 +3,7 @@
 
 import functools
 import logging
+import warnings
 
 import torch
 import triton
@@ -248,7 +249,7 @@ def _fits_int32_offsets(tensor):
     return span < (1 << 31) and max(tensor.stride()) < (1 << 31)
 
 
-def _embedding_bag_per_sample_weights_backward(
+def embedding_bag_per_sample_weights_backward(
     grad: torch.Tensor,
     weight: torch.Tensor,
     indices: torch.Tensor,
@@ -257,7 +258,7 @@ def _embedding_bag_per_sample_weights_backward(
     mode: int,
     padding_idx: int = -1,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ASCEND _EMBEDDING_BAG_PER_SAMPLE_WEIGHTS_BACKWARD")
+    logger.debug("GEMS_ASCEND EMBEDDING_BAG_PER_SAMPLE_WEIGHTS_BACKWARD")
     if mode != 0:
         raise RuntimeError(
             "embedding_bag_backward: per_sample_weights only supported for mode='sum'"
@@ -440,3 +441,23 @@ def _embedding_bag_per_sample_weights_backward(
             BLOCK_D=block_d,
         )
     return output
+
+
+def _embedding_bag_per_sample_weights_backward(
+    grad: torch.Tensor,
+    weight: torch.Tensor,
+    indices: torch.Tensor,
+    offsets: torch.Tensor,
+    offset2bag: torch.Tensor,
+    mode: int,
+    padding_idx: int = -1,
+):
+    warnings.warn(
+        "_embedding_bag_per_sample_weights_backward is deprecated and will be removed in a future release; "
+        "use embedding_bag_per_sample_weights_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return embedding_bag_per_sample_weights_backward(
+        grad, weight, indices, offsets, offset2bag, mode, padding_idx
+    )

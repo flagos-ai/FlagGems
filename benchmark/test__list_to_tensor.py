@@ -43,7 +43,7 @@ def test__list_to_tensor():
         op_name="list_to_tensor",
         input_fn=_input_fn,
         torch_op=torch.ops.aten._list_to_tensor,
-        gems_op=flag_gems._list_to_tensor,
+        gems_op=flag_gems.list_to_tensor,
         dtypes=[torch.int32],
     )
     bench.run()

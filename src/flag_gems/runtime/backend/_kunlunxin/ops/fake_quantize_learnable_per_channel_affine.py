@@ -33,6 +33,7 @@ Backend notes that matter for bit-exactness on this target:
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -258,7 +259,7 @@ def _next_pow2(n):
     return p
 
 
-def _fake_quantize_learnable_per_channel_affine(
+def fake_quantize_learnable_per_channel_affine(
     self, scale, zero_point, axis, quant_min, quant_max, grad_factor=1.0
 ):
     logger.debug("GEMS_KUNLUNXIN FAKE_QUANTIZE_LEARNABLE_PER_CHANNEL_AFFINE")
@@ -372,3 +373,17 @@ def _fake_quantize_learnable_per_channel_affine(
             num_warps=max(1, min(8, block // 128)),
         )
         return out
+
+
+def _fake_quantize_learnable_per_channel_affine(
+    self, scale, zero_point, axis, quant_min, quant_max, grad_factor=1.0
+):
+    warnings.warn(
+        "_fake_quantize_learnable_per_channel_affine is deprecated and will be removed in a future release; "
+        "use fake_quantize_learnable_per_channel_affine instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return fake_quantize_learnable_per_channel_affine(
+        self, scale, zero_point, axis, quant_min, quant_max, grad_factor
+    )

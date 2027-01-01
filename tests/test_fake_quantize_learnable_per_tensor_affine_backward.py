@@ -80,7 +80,7 @@ def test_fake_quantize_learnable_per_tensor_affine_backward(
     ref_out = _reference_backward(
         ref_grad, ref_self, ref_scale, ref_zero_point, quant_min, quant_max, grad_factor
     )
-    res_out = flag_gems._fake_quantize_learnable_per_tensor_affine_backward(
+    res_out = flag_gems.fake_quantize_learnable_per_tensor_affine_backward(
         grad_t,
         self_t,
         scale_t,
@@ -127,7 +127,7 @@ def test_fake_quantize_learnable_per_tensor_affine_backward_clamped(shape, dtype
     ref_out = _reference_backward(
         ref_grad, ref_self, ref_scale, ref_zero_point, quant_min, quant_max, grad_factor
     )
-    res_out = flag_gems._fake_quantize_learnable_per_tensor_affine_backward(
+    res_out = flag_gems.fake_quantize_learnable_per_tensor_affine_backward(
         grad_t,
         self_t,
         scale_t,

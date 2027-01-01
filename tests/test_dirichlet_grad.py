@@ -90,6 +90,6 @@ def test_dirichlet_grad(shape_kind, dtype, alpha_range, k):
     ref_total = utils.to_reference(total)
 
     ref_out = torch.ops.aten._dirichlet_grad(ref_x, ref_alpha, ref_total)
-    res_out = flag_gems._dirichlet_grad(x, alpha, total)
+    res_out = flag_gems.dirichlet_grad(x, alpha, total)
 
     utils.gems_assert_close(res_out, ref_out, dtype, atol=DIRICHLET_GRAD_ATOL)

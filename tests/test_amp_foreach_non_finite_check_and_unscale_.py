@@ -65,7 +65,7 @@ def _assert_layout_preserved(tensors, snapshots):
 def _unscale_and_check(tensors, found_inf, inv_scale):
     snapshots = _layout_snapshot([*tensors, found_inf, inv_scale])
     inv_bytes = bytes(inv_scale.untyped_storage().cpu())
-    result = flag_gems._amp_foreach_non_finite_check_and_unscale_(
+    result = flag_gems.amp_foreach_non_finite_check_and_unscale_(
         tensors, found_inf, inv_scale
     )
     assert result is None

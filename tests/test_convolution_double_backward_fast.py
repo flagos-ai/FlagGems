@@ -144,7 +144,7 @@ def _check_case(
         groups,
         output_mask,
     )
-    res = flag_gems._convolution_double_backward(
+    res = flag_gems.convolution_double_backward(
         ggI,
         ggW,
         ggb,

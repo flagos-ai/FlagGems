@@ -69,7 +69,7 @@ def test_fake_quantize_learnable_per_channel_affine(
     ref_out = torch.ops.aten._fake_quantize_learnable_per_channel_affine(
         ref_inp, ref_scale, ref_zp, axis, quant_min, quant_max, grad_factor
     )
-    res_out = flag_gems._fake_quantize_learnable_per_channel_affine(
+    res_out = flag_gems.fake_quantize_learnable_per_channel_affine(
         res_inp, scale, zero_point, axis, quant_min, quant_max, grad_factor
     )
 
@@ -96,7 +96,7 @@ def test_fake_quantize_learnable_per_channel_affine_grad_factor(shape, axis, dty
     ref_out = torch.ops.aten._fake_quantize_learnable_per_channel_affine(
         ref_inp, ref_scale, ref_zp, axis, 0, 255, 2.5
     )
-    res_out = flag_gems._fake_quantize_learnable_per_channel_affine(
+    res_out = flag_gems.fake_quantize_learnable_per_channel_affine(
         res_inp, scale, zero_point, axis, 0, 255, 2.5
     )
 
@@ -120,7 +120,7 @@ def test_fake_quantize_learnable_per_channel_affine_transposed(axis):
         127,
         1.0,
     )
-    result = flag_gems._fake_quantize_learnable_per_channel_affine(
+    result = flag_gems.fake_quantize_learnable_per_channel_affine(
         inp,
         scale,
         zero_point,

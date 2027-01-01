@@ -52,5 +52,5 @@ def test_batch_norm_with_update():
         torch_op=torch.ops.aten._batch_norm_with_update,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems._batch_norm_with_update)
+    bench.set_gems(flag_gems.batch_norm_with_update)
     bench.run()

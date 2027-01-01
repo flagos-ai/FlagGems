@@ -44,7 +44,7 @@ def _run_and_assert(
     ref_out = torch.ops.aten._convolution_mode(
         ref_inp, ref_weight, ref_bias, stride, padding, dil, groups
     ).to(dtype)
-    res_out = flag_gems._convolution_mode(
+    res_out = flag_gems.convolution_mode(
         inp, weight, bias, stride, padding, dil, groups
     )
     assert res_out.device == inp.device
@@ -140,7 +140,7 @@ def test_convolution_mode_invalid_padding(dtype):
     inp = torch.randn(1, 3, 8, 8, dtype=dtype, device=flag_gems.device)
     weight = torch.randn(6, 3, 3, 3, dtype=dtype, device=flag_gems.device)
     with pytest.raises((ValueError, RuntimeError), match="Invalid padding string"):
-        flag_gems._convolution_mode(inp, weight, None, (1, 1), "reflect", (1, 1), 1)
+        flag_gems.convolution_mode(inp, weight, None, (1, 1), "reflect", (1, 1), 1)
 
 
 @pytest.mark.convolution_mode
@@ -152,4 +152,4 @@ def test_convolution_mode_same_strided_raises(dtype):
     with pytest.raises(
         (ValueError, RuntimeError), match="not supported for strided convolutions"
     ):
-        flag_gems._convolution_mode(inp, weight, None, (2, 2), "same", (1, 1), 1)
+        flag_gems.convolution_mode(inp, weight, None, (2, 2), "same", (1, 1), 1)

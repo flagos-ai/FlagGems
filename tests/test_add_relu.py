@@ -42,7 +42,7 @@ def test_add_relu(shape, dtype):
         (x.device, x.dtype, tuple(x.shape), x.stride(), x.data_ptr()) for x in inputs
     ]
     saved = [x.clone() for x in inputs]
-    res_out = flag_gems._add_relu(inp1, inp2)
+    res_out = flag_gems.add_relu(inp1, inp2)
     assert isinstance(res_out, torch.Tensor)
     assert res_out.device == before[0][0]
     assert res_out.dtype == before[0][1]
@@ -73,6 +73,6 @@ def test_add_relu_alpha(shape, alpha, dtype):
     ref_inp2 = utils.to_reference(inp2, True)
 
     ref_out = torch.relu(ref_inp1 + alpha * ref_inp2)
-    res_out = flag_gems._add_relu(inp1, inp2, alpha=alpha)
+    res_out = flag_gems.add_relu(inp1, inp2, alpha=alpha)
 
     utils.gems_assert_close(res_out, ref_out, dtype)

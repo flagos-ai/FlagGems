@@ -108,7 +108,7 @@ def test_histogramdd_from_bin_tensors():
         torch_op=_histogramdd_reference,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems._histogramdd_from_bin_tensors)
+    bench.set_gems(flag_gems.histogramdd_from_bin_tensors)
     bench.run()
 
 
@@ -143,5 +143,5 @@ def test_histogramdd_from_bin_tensors_out():
         torch_op=_out_reference,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems._histogramdd_from_bin_tensors_out)
+    bench.set_gems(flag_gems.histogramdd_from_bin_tensors_out)
     bench.run()

@@ -223,7 +223,7 @@ def test_convolution_double_backward(
     )
 
     # GEMS computation on GPU.
-    res = flag_gems._convolution_double_backward(
+    res = flag_gems.convolution_double_backward(
         ggI,
         ggW,
         ggb,

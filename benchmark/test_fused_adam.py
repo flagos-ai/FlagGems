@@ -76,7 +76,7 @@ def torch_op(param, grad, exp_avg, exp_avg_sq, max_exp_avg_sq, state_step):
 @pytest.mark.fused_adam
 def test_fused_adam():
     def gems_op(param, grad, exp_avg, exp_avg_sq, max_exp_avg_sq, state_step):
-        return flag_gems._fused_adam(
+        return flag_gems.fused_adam(
             [param],
             [grad],
             [exp_avg],

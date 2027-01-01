@@ -146,7 +146,7 @@ def test_batch_norm_with_update_functional(shape, dtype, affine):
         res_reserve,
         res_running_mean_out,
         res_running_var_out,
-    ) = flag_gems._batch_norm_with_update_functional(
+    ) = flag_gems.batch_norm_with_update_functional(
         inp,
         weight,
         bias,
@@ -242,7 +242,7 @@ def test_batch_norm_with_update_functional_no_running_stats(shape, dtype, affine
         _,
         res_running_mean_out,
         res_running_var_out,
-    ) = flag_gems._batch_norm_with_update_functional(
+    ) = flag_gems.batch_norm_with_update_functional(
         inp,
         weight,
         bias,

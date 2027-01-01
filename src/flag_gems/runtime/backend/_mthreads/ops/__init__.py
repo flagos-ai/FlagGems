@@ -17,18 +17,9 @@ import importlib.util
 from torch_musa import current_device, get_device_capability
 
 from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
-from ._amp_foreach_non_finite_check_and_unscale_ import (
-    _amp_foreach_non_finite_check_and_unscale_,
-)
-from ._compute_linear_combination import _compute_linear_combination
 from ._conj import _conj
-from ._convolution_double_backward import _convolution_double_backward
-from ._convolution_mode import _convolution_mode
 from ._fake_quantize_learnable_per_tensor_affine import (
     _fake_quantize_learnable_per_tensor_affine,
-)
-from ._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
-    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
 )
 from ._foreach_abs import _foreach_abs
 from ._foreach_abs_ import _foreach_abs_
@@ -134,9 +125,6 @@ from ._foreach_sub_ScalarList import _foreach_sub_ScalarList
 from ._foreach_tanh import _foreach_tanh
 from ._foreach_tanh_ import _foreach_tanh_
 from ._foreach_trunc_ import _foreach_trunc_
-from ._functional_sym_constrain_range_for_size import (
-    _functional_sym_constrain_range_for_size,
-)
 from ._fused_moving_avg_obs_fq_helper import _fused_moving_avg_obs_fq_helper
 from ._fused_rms_norm_backward import _fused_rms_norm_backward
 from ._masked_scale import _masked_scale
@@ -150,6 +138,10 @@ from .add import add, add_
 from .addmv_ import addmv_
 from .all import all, all_dim, all_dims
 from .amax import amax
+from .amp_foreach_non_finite_check_and_unscale_ import (
+    _amp_foreach_non_finite_check_and_unscale_,
+    amp_foreach_non_finite_check_and_unscale_,
+)
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
 from .arccosh_ import arccosh_
@@ -174,6 +166,10 @@ from .choose_qparams_optimized import choose_qparams_optimized
 from .clip_ import clip_
 from .column_stack import column_stack
 from .column_stack_out import column_stack_out
+from .compute_linear_combination import (
+    _compute_linear_combination,
+    compute_linear_combination,
+)
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
@@ -184,6 +180,11 @@ from .conv_transpose1d import (  # noqa: F401
 )
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_double_backward import (
+    _convolution_double_backward,
+    convolution_double_backward,
+)
+from .convolution_mode import _convolution_mode, convolution_mode
 from .convolution_overrideable import (
     convolution_overrideable,
     convolution_overrideable_out,
@@ -206,12 +207,20 @@ from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
 from .fake_quantize_per_tensor_affine_cachemask import (
     fake_quantize_per_tensor_affine_cachemask,
 )
+from .fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
+    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
+    fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
+)
 from .feature_dropout import feature_dropout, feature_dropout_
 from .fix import fix
 from .flash_attention_backward import flash_attention_backward
 from .flip import flip
 from .fmod_ import fmod_, fmod_scalar_, fmod_tensor_
 from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
+from .functional_sym_constrain_range_for_size import (
+    _functional_sym_constrain_range_for_size,
+    functional_sym_constrain_range_for_size,
+)
 from .gather import gather, gather_backward
 from .gcd_ import gcd_
 from .gelu_backward import gelu_backward
@@ -511,6 +520,7 @@ __all__ = [
     "all_dim",
     "all_dims",
     "amax",
+    "amp_foreach_non_finite_check_and_unscale_",
     "any",
     "any_dim",
     "any_dims",
@@ -538,6 +548,7 @@ __all__ = [
     "clip_",
     "column_stack",
     "column_stack_out",
+    "compute_linear_combination",
     "constant_pad_nd",
     "conv1d",
     "conv2d",
@@ -547,6 +558,8 @@ __all__ = [
     "conv_transpose2d",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_double_backward",
+    "convolution_mode",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy_",
@@ -564,6 +577,7 @@ __all__ = [
     "expand_copy",
     "fake_quantize_per_tensor_affine",
     "fake_quantize_per_tensor_affine_cachemask",
+    "fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
     "feature_dropout",
     "feature_dropout_",
     "fix",
@@ -575,6 +589,7 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor_",
     "fractional_max_pool2d_backward",
+    "functional_sym_constrain_range_for_size",
     "gather",
     "gather_backward",
     "gcd_",
@@ -802,11 +817,15 @@ if get_device_capability(current_device())[0] >= 3:
             "arctan_",
             "_masked_scale",
             "_functional_sym_constrain_range_for_size",
+            "functional_sym_constrain_range_for_size",
             "diagonal_scatter",
             "_amp_foreach_non_finite_check_and_unscale_",
+            "amp_foreach_non_finite_check_and_unscale_",
             "adaptive_max_pool3d_backward",
             "_amp_foreach_non_finite_check_and_unscale_",
+            "amp_foreach_non_finite_check_and_unscale_",
             "_functional_sym_constrain_range_for_size",
+            "functional_sym_constrain_range_for_size",
             "_masked_scale",
             "_thnn_fused_lstm_cell_backward_impl",
             "_upsample_bilinear2d_aa",

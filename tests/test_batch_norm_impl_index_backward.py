@@ -150,7 +150,7 @@ def test_batch_norm_impl_index_backward_train(shape, dtype, impl_index, affine):
         res_in_grad,
         res_weight_grad,
         res_bias_grad,
-    ) = flag_gems._batch_norm_impl_index_backward(
+    ) = flag_gems.batch_norm_impl_index_backward(
         impl_index,
         inp,
         grad_output,
@@ -239,7 +239,7 @@ def test_batch_norm_impl_index_backward_eval(shape, dtype, impl_index, affine):
         res_in_grad,
         res_weight_grad,
         res_bias_grad,
-    ) = flag_gems._batch_norm_impl_index_backward(
+    ) = flag_gems.batch_norm_impl_index_backward(
         impl_index,
         inp,
         grad_output,
@@ -309,7 +309,7 @@ def test_batch_norm_impl_index_backward_empty(dtype):
         ref_reserve,
     )
 
-    res_out = flag_gems._batch_norm_impl_index_backward(
+    res_out = flag_gems.batch_norm_impl_index_backward(
         0,
         inp,
         grad_output,

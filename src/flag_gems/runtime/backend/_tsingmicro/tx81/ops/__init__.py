@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from .__ilshift__ import __ilshift__
-from ._amp_update_scale_ import _amp_update_scale_
 from ._masked_scale import _masked_scale
 from ._resize_output import _resize_output
 from ._weight_norm import _weight_norm
@@ -25,6 +24,7 @@ from .addcdiv import addcdiv, addcdiv_, addcdiv_out
 from .addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
 from .all import all, all_dim, all_dims
 from .aminmax import aminmax, aminmax_backward
+from .amp_update_scale_ import _amp_update_scale_, amp_update_scale_
 from .angle import angle
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
@@ -305,6 +305,7 @@ __all__ = [
     "allclose",
     "aminmax",
     "aminmax_backward",
+    "amp_update_scale_",
     "angle",
     "any",
     "any_dim",

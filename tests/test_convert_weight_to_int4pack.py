@@ -42,7 +42,7 @@ def test_convert_weight_to_int4pack(shape, innerKTiles):
     ref_inp = utils.to_reference(inp, False)
 
     # Call the gems implementation directly
-    res_out = flag_gems._convert_weight_to_int4pack(inp, innerKTiles)
+    res_out = flag_gems.convert_weight_to_int4pack(inp, innerKTiles)
 
     # Validate against a hand-written Python reference implementing the same
     # packing: int32 input -> byte-pair-packed uint8 of shape (M, N//2).

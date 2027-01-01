@@ -58,7 +58,7 @@ class ConvertWeightBenchmark(base.Benchmark):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.gems_op = flag_gems._convert_weight_to_int4pack
+        self.gems_op = flag_gems.convert_weight_to_int4pack
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = CONVERT_WEIGHT_SHAPES

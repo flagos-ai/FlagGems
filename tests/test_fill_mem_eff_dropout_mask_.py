@@ -74,7 +74,7 @@ def test_fill_mem_eff_dropout_mask_(shape, seed_offset):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten._fill_mem_eff_dropout_mask_(ref_inp, 0.0, seed, offset)
-    res_out = flag_gems._fill_mem_eff_dropout_mask_(inp, 0.0, seed, offset)
+    res_out = flag_gems.fill_mem_eff_dropout_mask_(inp, 0.0, seed, offset)
 
     # In-place semantics: the returned tensor aliases the input.
     utils.gems_assert_close(inp, ref_inp, torch.float32, atol=1e-6)
@@ -88,7 +88,7 @@ def test_fill_mem_eff_dropout_mask_(shape, seed_offset):
 def test_fill_mem_eff_dropout_mask__value_range(shape):
     # The kernel must produce values strictly in [0, 1).
     inp = torch.zeros(shape, dtype=torch.float32, device=flag_gems.device)
-    res_out = flag_gems._fill_mem_eff_dropout_mask_(inp, 0.0, 42, 0)
+    res_out = flag_gems.fill_mem_eff_dropout_mask_(inp, 0.0, 42, 0)
 
     assert (res_out >= 0.0).all()
     assert (res_out < 1.0).all()
@@ -109,7 +109,7 @@ def test_fill_mem_eff_dropout_mask__inplace(shape):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_ret = torch.ops.aten._fill_mem_eff_dropout_mask_(ref_inp, 0.0, 42, 0)
-    res_ret = flag_gems._fill_mem_eff_dropout_mask_(inp, 0.0, 42, 0)
+    res_ret = flag_gems.fill_mem_eff_dropout_mask_(inp, 0.0, 42, 0)
 
     # The returned tensor is the same object as the input (in-place semantics).
     assert res_ret.data_ptr() == inp.data_ptr()

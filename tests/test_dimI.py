@@ -92,7 +92,7 @@ def test_dimI_coo_all_sparse(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = ref_inp._dimI()
-    res_out = flag_gems._dimI(inp)
+    res_out = flag_gems.dimI(inp)
     dispatched = torch.ops.aten._dimI(inp)
 
     _assert_int_and_equal(res_out, ref_out, "all-sparse")
@@ -114,7 +114,7 @@ def test_dimI_coo_hybrid(shape, dtype):
         ref_inp = utils.to_reference(inp)
 
         ref_out = ref_inp._dimI()
-        res_out = flag_gems._dimI(inp)
+        res_out = flag_gems.dimI(inp)
 
         _assert_int_and_equal(res_out, ref_out, f"hybrid sparse_dim={sparse_dim}")
         assert res_out == sparse_dim
@@ -128,8 +128,8 @@ def test_dimI_coo_hybrid(shape, dtype):
 def test_dimI_matches_indices_formula(shape):
     """Pinned formula: _dimI == _indices().shape[0] for sparse COO."""
     inp = _make_coo(shape, len(shape), torch.float32, nnz=5, seed=7)
-    assert flag_gems._dimI(inp) == inp._indices().shape[0]
-    assert flag_gems._dimI(inp) == utils.to_reference(inp)._dimI()
+    assert flag_gems.dimI(inp) == inp._indices().shape[0]
+    assert flag_gems.dimI(inp) == utils.to_reference(inp)._dimI()
 
 
 @pytest.mark.dimI
@@ -144,7 +144,7 @@ def test_dimI_empty(shape, sparse_dim, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = ref_inp._dimI()
-    res_out = flag_gems._dimI(inp)
+    res_out = flag_gems.dimI(inp)
 
     _assert_int_and_equal(res_out, ref_out, "empty")
     assert res_out == sparse_dim
@@ -160,7 +160,7 @@ def test_dimI_single_entry(dtype):
     assert inp._nnz() == 1
     ref_inp = utils.to_reference(inp)
 
-    _assert_int_and_equal(flag_gems._dimI(inp), ref_inp._dimI(), "single-entry")
+    _assert_int_and_equal(flag_gems.dimI(inp), ref_inp._dimI(), "single-entry")
     # Storage metadata is unaffected by the query.
     assert inp._indices().shape == (2, 1)
     assert inp._values().shape == (1, 5)
@@ -183,10 +183,10 @@ def test_dimI_uncoalesced(dtype):
     assert not inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
 
-    res_out = flag_gems._dimI(inp)
+    res_out = flag_gems.dimI(inp)
     _assert_int_and_equal(res_out, ref_inp._dimI(), "uncoalesced")
     # Coalescing changes storage, never the sparse-dimension count.
-    _assert_int_and_equal(flag_gems._dimI(inp.coalesce()), res_out, "coalesced")
+    _assert_int_and_equal(flag_gems.dimI(inp.coalesce()), res_out, "coalesced")
 
 
 @pytest.mark.dimI
@@ -209,7 +209,7 @@ def test_dimI_nan_inf_values_ignored(dtype):
     # result. Both sides are plain ints; equal_nan=True is passed to keep the
     # explicit NaN-handling contract of the helper even though no float
     # comparison happens here.
-    res_out = flag_gems._dimI(inp)
+    res_out = flag_gems.dimI(inp)
     ref_out = utils.to_reference(inp)._dimI()
     assert isinstance(res_out, int)
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
@@ -225,7 +225,7 @@ def test_dimI_dense_raises():
     with pytest.raises(NotImplementedError):
         utils.to_reference(inp)._dimI()
     with pytest.raises(NotImplementedError):
-        flag_gems._dimI(inp)
+        flag_gems.dimI(inp)
 
 
 @pytest.mark.dimI
@@ -239,7 +239,7 @@ def test_dimI_compressed_layouts_raise(layout):
     with pytest.raises(NotImplementedError):
         utils.to_reference(inp)._dimI()
     with pytest.raises(NotImplementedError):
-        flag_gems._dimI(inp)
+        flag_gems.dimI(inp)
 
 
 @pytest.mark.dimI
@@ -255,7 +255,7 @@ def test_dimI_dispatch_stability():
     # The registration is on the Sparse dispatch key; exercise the
     # dispatcher-routed path repeatedly (a recursion bug or stale state would
     # surface here) and across an unrelated op dispatch (_nnz) in between.
-    flag_gems.only_enable(include=["_dimI"])
+    flag_gems.only_enable(include=["dimI"])
 
     sparse = _make_coo((2, 3), 2, torch.float32, nnz=5, seed=11)
     hybrid = torch.sparse_coo_tensor(
@@ -269,7 +269,7 @@ def test_dimI_dispatch_stability():
     # Cross-op interference: dispatching a related metadata op afterwards must
     # not corrupt or re-route _dimI (the impl holds no mutable state; the _nnz
     # registration is not part of this op's contract).
-    flag_gems.only_enable(include=["_dimI", "_nnz"])
+    flag_gems.only_enable(include=["dimI", "_nnz"])
     assert torch.ops.aten._nnz(sparse) == 5
 
     for _ in range(3):

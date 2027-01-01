@@ -90,7 +90,7 @@ def test_histogramdd_from_bin_tensors(shape, num_bins, dtype):
     )
 
     ref_out = _ref_histogramdd(inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins)
 
     utils.gems_assert_close(res_out.to("cpu"), ref_out, dtype)
 
@@ -110,7 +110,7 @@ def test_histogramdd_from_bin_tensors_weighted(shape, num_bins, dtype):
     weight = torch.rand(shape[:-1], dtype=dtype, device=flag_gems.device)
 
     ref_out = _ref_histogramdd(inp, bins, weight=weight)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins, weight=weight)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins, weight=weight)
 
     _assert_weighted_close(res_out, ref_out, dtype, inp.numel() // D)
 
@@ -129,7 +129,7 @@ def test_histogramdd_from_bin_tensors_density(shape, num_bins, dtype):
     )
 
     ref_out = _ref_histogramdd(inp, bins, density=True)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins, density=True)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins, density=True)
 
     utils.gems_assert_close(res_out.to("cpu"), ref_out, dtype)
 
@@ -149,7 +149,7 @@ def test_histogramdd_from_bin_tensors_density_weighted(shape, num_bins, dtype):
     weight = torch.rand(shape[:-1], dtype=dtype, device=flag_gems.device)
 
     ref_out = _ref_histogramdd(inp, bins, weight=weight, density=True)
-    res_out = flag_gems._histogramdd_from_bin_tensors(
+    res_out = flag_gems.histogramdd_from_bin_tensors(
         inp, bins, weight=weight, density=True
     )
 
@@ -166,7 +166,7 @@ def test_histogramdd_from_bin_tensors_non_uniform_bins():
     )
 
     ref_out = _ref_histogramdd(inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins)
 
     utils.gems_assert_close(res_out.to("cpu"), ref_out, torch.float32)
 
@@ -188,7 +188,7 @@ def test_histogramdd_from_bin_tensors_many_bins(num_edges, dtype):
     bins = (torch.linspace(0.0, 1.0, num_edges, dtype=dtype, device=flag_gems.device),)
 
     ref_out = _ref_histogramdd(inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins)
 
     # Exact integer counts: the comparison is against the CPU reference, which
     # assigns bins with the same edges.
@@ -205,7 +205,7 @@ def test_histogramdd_from_bin_tensors_many_bins_multidim():
     )
 
     ref_out = _ref_histogramdd(inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins)
 
     assert torch.equal(res_out.to("cpu"), ref_out)
 
@@ -221,7 +221,7 @@ def test_histogramdd_from_bin_tensors_many_bins_density_weighted(dtype):
     weight = torch.rand(400, dtype=dtype, device=flag_gems.device)
 
     ref_out = _ref_histogramdd(inp, bins, weight=weight, density=True)
-    res_out = flag_gems._histogramdd_from_bin_tensors(
+    res_out = flag_gems.histogramdd_from_bin_tensors(
         inp, bins, weight=weight, density=True
     )
 
@@ -244,7 +244,7 @@ def test_histogramdd_from_bin_tensors_higher_dim_input():
     weight = torch.rand(4, 5, dtype=torch.float32, device=flag_gems.device)
 
     ref_out = _ref_histogramdd(inp, bins, weight=weight)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins, weight=weight)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins, weight=weight)
 
     utils.gems_assert_close(res_out.to("cpu"), ref_out, torch.float32)
 
@@ -263,7 +263,7 @@ def test_histogramdd_from_bin_tensors_outliers():
     )
 
     ref_out = _ref_histogramdd(inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins)
 
     utils.gems_assert_close(res_out.to("cpu"), ref_out, torch.float32)
 
@@ -280,7 +280,7 @@ def test_histogramdd_from_bin_tensors_boundary_edges():
     bins = (edges,)
 
     ref_out = _ref_histogramdd(inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins)
 
     # Counts are exact integers, so require bit-equality.
     utils.gems_assert_equal(res_out.to("cpu"), ref_out)
@@ -296,7 +296,7 @@ def test_histogramdd_from_bin_tensors_dims(D):
     )
 
     ref_out = _ref_histogramdd(inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins)
+    res_out = flag_gems.histogramdd_from_bin_tensors(inp, bins)
 
     utils.gems_assert_close(res_out.to("cpu"), ref_out, torch.float32)
 
@@ -323,7 +323,7 @@ def test_histogramdd_from_bin_tensors_out(shape, num_bins, dtype):
     out = torch.zeros(out_shape, dtype=dtype, device=flag_gems.device)
 
     ref_out = _ref_histogramdd(inp, bins)
-    res_out = flag_gems._histogramdd_from_bin_tensors_out(inp, bins, out=out)
+    res_out = flag_gems.histogramdd_from_bin_tensors_out(inp, bins, out=out)
 
     # The .out variant writes into and returns the provided out buffer; the
     # returned tensor shares storage with ``out`` (reshape may return a view).
@@ -354,7 +354,7 @@ def test_histogramdd_from_bin_tensors_out_weighted(shape, num_bins, dtype):
     out = torch.zeros(out_shape, dtype=dtype, device=flag_gems.device)
 
     ref_out = _ref_histogramdd(inp, bins, weight=weight)
-    res_out = flag_gems._histogramdd_from_bin_tensors_out(
+    res_out = flag_gems.histogramdd_from_bin_tensors_out(
         inp, bins, weight=weight, out=out
     )
 
@@ -394,7 +394,7 @@ def test_histogramdd_from_bin_tensors_bin_edge_precision(dtype):
     bins = (edges.to(flag_gems.device),)
 
     ref = _ref_histogramdd(inp, bins)
-    res = flag_gems._histogramdd_from_bin_tensors(inp, bins)
+    res = flag_gems.histogramdd_from_bin_tensors(inp, bins)
     # Counts are integers; this must agree exactly, not approximately.
     utils.gems_assert_equal(res.to("cpu"), ref)
 
@@ -417,14 +417,14 @@ def test_histogramdd_from_bin_tensors_density_zero_total(dtype):
     # Every point outside the bin range -> total weight 0.
     inp = torch.tensor([[5.0, 5.0], [6.0, 6.0]], dtype=dtype, device=flag_gems.device)
     ref = _ref_histogramdd(inp, bins, density=True)
-    res = flag_gems._histogramdd_from_bin_tensors(inp, bins, density=True)
+    res = flag_gems.histogramdd_from_bin_tensors(inp, bins, density=True)
     assert torch.isnan(ref).all(), "reference should produce NaN here"
     utils.gems_assert_close(res.to("cpu"), ref, dtype, equal_nan=True)
 
     # Empty input -> same reasoning.
     empty = torch.zeros(0, 2, dtype=dtype, device=flag_gems.device)
     ref_e = _ref_histogramdd(empty, bins, density=True)
-    res_e = flag_gems._histogramdd_from_bin_tensors(empty, bins, density=True)
+    res_e = flag_gems.histogramdd_from_bin_tensors(empty, bins, density=True)
     utils.gems_assert_close(res_e.to("cpu"), ref_e, dtype, equal_nan=True)
 
 
@@ -445,7 +445,7 @@ def test_histogramdd_from_bin_tensors_density_signed_weights(dtype):
     # Weights cancel to a zero total -> infinities, with per-bin signs kept.
     w_cancel = torch.tensor([1.0, -1.0], dtype=dtype, device=flag_gems.device)
     ref = _ref_histogramdd(inp, bins, weight=w_cancel, density=True)
-    res = flag_gems._histogramdd_from_bin_tensors(
+    res = flag_gems.histogramdd_from_bin_tensors(
         inp, bins, weight=w_cancel, density=True
     )
     assert torch.isinf(ref).any(), "reference should produce infinities here"
@@ -455,7 +455,7 @@ def test_histogramdd_from_bin_tensors_density_signed_weights(dtype):
     # total <= 0 would leave the raw counts instead).
     w_neg = torch.tensor([-1.0, -3.0], dtype=dtype, device=flag_gems.device)
     ref_n = _ref_histogramdd(inp, bins, weight=w_neg, density=True)
-    res_n = flag_gems._histogramdd_from_bin_tensors(
+    res_n = flag_gems.histogramdd_from_bin_tensors(
         inp, bins, weight=w_neg, density=True
     )
     utils.gems_assert_close(res_n.to("cpu"), ref_n, dtype, equal_nan=True)
@@ -471,7 +471,7 @@ def test_histogramdd_from_bin_tensors_weight_dtype_mismatch():
     )
     weight = torch.rand(32, dtype=torch.float16, device=dev)
     with pytest.raises(RuntimeError, match="same dtype"):
-        flag_gems._histogramdd_from_bin_tensors(inp, bins, weight=weight)
+        flag_gems.histogramdd_from_bin_tensors(inp, bins, weight=weight)
 
 
 @pytest.mark.histogramdd_from_bin_tensors_out
@@ -489,7 +489,7 @@ def test_histogramdd_from_bin_tensors_out_resize(dtype):
 
     for start_shape in [(0,), (5, 7)]:
         out = torch.empty(start_shape, dtype=dtype, device=dev)
-        res = flag_gems._histogramdd_from_bin_tensors_out(inp, bins, out=out)
+        res = flag_gems.histogramdd_from_bin_tensors_out(inp, bins, out=out)
         assert res is out, "the out tensor itself must be returned"
         assert tuple(out.shape) == (3, 3)
         utils.gems_assert_close(out.to("cpu"), ref, dtype)
@@ -505,7 +505,7 @@ def test_histogramdd_from_bin_tensors_out_dtype_mismatch():
     )
     out = torch.empty((3, 3), dtype=torch.float16, device=dev)
     with pytest.raises(RuntimeError, match="dtype"):
-        flag_gems._histogramdd_from_bin_tensors_out(inp, bins, out=out)
+        flag_gems.histogramdd_from_bin_tensors_out(inp, bins, out=out)
 
 
 @pytest.mark.histogramdd_from_bin_tensors_out
@@ -524,6 +524,6 @@ def test_histogramdd_from_bin_tensors_out_non_contiguous(dtype):
     base = torch.empty((3, 6), dtype=dtype, device=dev)
     out = base[:, ::2]
     assert not out.is_contiguous()
-    res = flag_gems._histogramdd_from_bin_tensors_out(inp, bins, out=out)
+    res = flag_gems.histogramdd_from_bin_tensors_out(inp, bins, out=out)
     assert res is out
     utils.gems_assert_close(out.to("cpu"), ref, dtype)
