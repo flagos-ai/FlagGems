@@ -138,6 +138,34 @@ def test_fill_backward_inplace():
     bench.run()
 
 
+def fill_scalar_backward_input_fn(shape, dtype, device):
+    yield torch.empty(shape, dtype=dtype, device=device), 3.14159
+
+
+@pytest.mark.fill_backward
+def test_fill_scalar_backward():
+    bench = base.GenericBenchmark(
+        op_name="fill_backward",
+        input_fn=fill_scalar_backward_input_fn,
+        torch_op=torch.fill,
+        gems_op=flag_gems.fill_scalar,
+        is_backward=True,
+    )
+    bench.run()
+
+
+@pytest.mark.fill_backward_
+def test_fill_scalar_backward_inplace():
+    bench = base.GenericBenchmark(
+        op_name="fill_backward_",
+        input_fn=fill_scalar_backward_input_fn,
+        torch_op=lambda x, value: x.clone().fill_(value),
+        gems_op=lambda x, value: flag_gems.fill_scalar_(x.clone(), value),
+        is_backward=True,
+    )
+    bench.run()
+
+
 def fill_scalar_out_input_fn(shape, dtype, device):
     input = torch.empty(shape, dtype=dtype, device=device)
     out = torch.empty_like(input)
