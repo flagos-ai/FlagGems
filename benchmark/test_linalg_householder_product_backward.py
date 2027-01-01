@@ -34,15 +34,15 @@ import flag_gems
 
 from . import base
 
-# Same shapes as the forward benchmark.  geqrf/householder_product only cover
-# float32 (and float64) on CUDA, and the backward kernel keeps the m-by-n
-# gradient tile in registers.
+# Include the square case that exceeds the Ascend unified buffer when
+# the backward kernel materializes the full upstream gradient tile.
 LINALG_HOUSEHOLDER_BWD_SHAPES = [
     (4, 3),
     (8, 5),
     (16, 8),
     (32, 16),
     (64, 32),
+    (64, 64),
     (128, 64),
 ]
 
