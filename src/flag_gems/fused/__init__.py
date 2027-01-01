@@ -23,6 +23,7 @@ from flag_gems.fused.fused_add_rms_norm import fused_add_rms_norm
 from flag_gems.fused.fused_deepseek_v4_qnorm_rope_kv_rope_insert import (
     fused_deepseek_v4_qnorm_rope_kv_rope_insert,
 )
+from flag_gems.fused.gated_adaptive_layer_norm import gated_adaptive_layer_norm
 from flag_gems.fused.geglu import dgeglu, geglu
 from flag_gems.fused.gelu_and_mul import gelu_and_mul
 from flag_gems.fused.instance_norm import instance_norm
@@ -55,6 +56,7 @@ __all__ = [
     "dswiglu",
     "fused_add_rms_norm",
     "fused_deepseek_v4_qnorm_rope_kv_rope_insert",
+    "gated_adaptive_layer_norm",
     "geglu",
     "gelu_and_mul",
     "instance_norm",
