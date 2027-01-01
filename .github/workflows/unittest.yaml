@@ -3,7 +3,47 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  standalone_pow:
+  daily_master:
+    runs-on: cann9
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash --login -e -o pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 68b09a867565b480673cbcdaebd1ffdf02f3dd34
+      - uses: flagos-ai/FlagOps/actions/setup-project@main
+        with:
+          backend: ascend-cann900
+          vllm-version: '0.21.0'
+          gpu-check-script: tools/gpu_check_ascend.sh
+      - name: Compare native and FlagGems to CPU float64
+        if: success() || failure()
+        run: |
+          source .venv/bin/activate
+          git rev-parse HEAD
+          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
+          export TRITON_CACHE_DIR="$(mktemp -d)"
+          python - <<'PROBE'
+          import torch, flag_gems, math
+          x=torch.tensor([-2.,-1.,-0.5,0.5,1.,2.],device=flag_gems.device,dtype=torch.float32)
+          for exponent in [-0.999,2.3,100.001,-111.999]:
+              exact=torch.pow(x.cpu().double(),exponent).float()
+              native=torch.pow(x,exponent).cpu()
+              gems=flag_gems.ops.pow_tensor_scalar(x,exponent).cpu()
+              for tag,val in [('native',native),('gems',gems)]:
+                  print('ORACLE',exponent,tag,'2**exp',val[-1].item(),'fp64_cast',exact[-1].item(),'relative_error',abs((val[-1]-exact[-1]).item())/max(abs(exact[-1].item()),1e-40),'nans_match',torch.equal(torch.isnan(val),torch.isnan(exact)),flush=True)
+          PROBE
+      - name: Run original scalar forward parameters
+        if: success() || failure()
+        run: |
+          source .venv/bin/activate
+          git rev-parse HEAD
+          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
+          export TRITON_CACHE_DIR="$(mktemp -d)"
+          python -m pytest -v tests/test_pow_backward.py::test_scalar_forward_preserves_upstream_nan_semantics
+  pr_head:
     runs-on: cann9
     timeout-minutes: 60
     defaults:
@@ -18,44 +58,76 @@ jobs:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Check device and meta output allocation
+      - name: Compare native and FlagGems to CPU float64
+        if: success() || failure()
         run: |
           source .venv/bin/activate
+          git rev-parse HEAD
+          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
+          export TRITON_CACHE_DIR="$(mktemp -d)"
           python - <<'PROBE'
-          import torch, importlib, flag_gems
-          m=importlib.import_module('flag_gems.runtime.backend._ascend.ops.pow')
-          g=importlib.import_module('flag_gems.ops.pow')
-          with flag_gems.use_gems(include=['pow_scalar','pow_tensor_scalar','pow_tensor_tensor']):
-              x=torch.arange(1,36,device=flag_gems.device,dtype=torch.float32).view(7,5).t()
-              def desc(name,t):
-                  print('STRIDES',name,t.shape,t.stride(),t.is_contiguous(),t.device,flush=True)
-              desc('input',x)
-              desc('meta from npu',torch.empty_like(x,device='meta'))
-              proto=torch.empty_strided(x.shape,x.stride(),device='meta')
-              desc('prototype',proto)
-              desc('meta from prototype',torch.empty_like(proto))
-              out=torch.empty_strided(x.shape,x.stride(),dtype=x.dtype,device=x.device)
-              desc('explicit out before',out)
-              result=m.pow_func_tensor_scalar(x,2.,out0=out)
-              desc('explicit out after',out)
-              desc('explicit result',result)
-              print('EXPLICIT',result.data_ptr()==out.data_ptr(),torch.equal(out.cpu(),x.cpu()**2),flush=True)
-              desc('new helper',m._pow_with_layout(m.pow_func_tensor_scalar,x,2.))
-              desc('vendor',m.pow_tensor_scalar(x,2.))
-              desc('shared',g.pow_tensor_scalar(x,2.))
-              desc('aten',torch.pow(x,2.))
+          import torch, flag_gems, math
+          x=torch.tensor([-2.,-1.,-0.5,0.5,1.,2.],device=flag_gems.device,dtype=torch.float32)
+          for exponent in [-0.999,2.3,100.001,-111.999]:
+              exact=torch.pow(x.cpu().double(),exponent).float()
+              native=torch.pow(x,exponent).cpu()
+              gems=flag_gems.ops.pow_tensor_scalar(x,exponent).cpu()
+              for tag,val in [('native',native),('gems',gems)]:
+                  print('ORACLE',exponent,tag,'2**exp',val[-1].item(),'fp64_cast',exact[-1].item(),'relative_error',abs((val[-1]-exact[-1]).item())/max(abs(exact[-1].item()),1e-40),'nans_match',torch.equal(torch.isnan(val),torch.isnan(exact)),flush=True)
           PROBE
-      - name: Original pow dispatch, compilation, logging and layout parameters
+      - name: Run original scalar forward parameters
+        if: success() || failure()
         run: |
           source .venv/bin/activate
           git rev-parse HEAD
           export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
           export TRITON_CACHE_DIR="$(mktemp -d)"
-          python -m pytest -v 'tests/test_pow.py::test_pow_torch_compile_training[dtype0-aot_eager-Tensor_Tensor]' 'tests/test_pow.py::test_pow_real_tensors_keep_triton[dtype2-Scalar]' 'tests/test_pow.py::test_pow_torch_compile_tensor_tensor_frozen_operand[aot_eager-needs0]' tests/test_pow.py::test_pow_torch_compile_dispatches_gems_kernel 'tests/test_pow.py::test_pow_meta_matches_kernel[Tensor_Scalar-transposed]' 'tests/test_pow.py::test_pow_meta_matches_kernel[Tensor_Tensor-transposed]' tests/test_pow.py::test_pow_transposed_output_values
-      - name: Complete pow dispatch suite
+          python -m pytest -v tests/test_pow_backward.py::test_scalar_forward_preserves_upstream_nan_semantics
+  oracle_candidate:
+    runs-on: cann9
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash --login -e -o pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 025a510342ea04b2a23e7d8cdfe7c40b2062c27b
+      - uses: flagos-ai/FlagOps/actions/setup-project@main
+        with:
+          backend: ascend-cann900
+          vllm-version: '0.21.0'
+          gpu-check-script: tools/gpu_check_ascend.sh
+      - name: Compare native and FlagGems to CPU float64
+        if: success() || failure()
         run: |
           source .venv/bin/activate
           git rev-parse HEAD
           export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
           export TRITON_CACHE_DIR="$(mktemp -d)"
-          python -m pytest -v tests/test_pow.py
+          python - <<'PROBE'
+          import torch, flag_gems, math
+          x=torch.tensor([-2.,-1.,-0.5,0.5,1.,2.],device=flag_gems.device,dtype=torch.float32)
+          for exponent in [-0.999,2.3,100.001,-111.999]:
+              exact=torch.pow(x.cpu().double(),exponent).float()
+              native=torch.pow(x,exponent).cpu()
+              gems=flag_gems.ops.pow_tensor_scalar(x,exponent).cpu()
+              for tag,val in [('native',native),('gems',gems)]:
+                  print('ORACLE',exponent,tag,'2**exp',val[-1].item(),'fp64_cast',exact[-1].item(),'relative_error',abs((val[-1]-exact[-1]).item())/max(abs(exact[-1].item()),1e-40),'nans_match',torch.equal(torch.isnan(val),torch.isnan(exact)),flush=True)
+          PROBE
+      - name: Run original scalar forward parameters
+        if: success() || failure()
+        run: |
+          source .venv/bin/activate
+          git rev-parse HEAD
+          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
+          export TRITON_CACHE_DIR="$(mktemp -d)"
+          python -m pytest -v tests/test_pow_backward.py::test_scalar_forward_preserves_upstream_nan_semantics
+      - name: Check both pow suites
+        if: success() || failure()
+        run: |
+          source .venv/bin/activate
+          git rev-parse HEAD
+          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
+          export TRITON_CACHE_DIR="$(mktemp -d)"
+          python -m pytest -v tests/test_pow.py tests/test_pow_backward.py
