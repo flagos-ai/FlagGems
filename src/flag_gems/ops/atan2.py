@@ -85,7 +85,11 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def atan2_kernel(x, y):
-    return _atan2(x.to(tl.float32), y.to(tl.float32))
+    if x.dtype == tl.float64 or y.dtype == tl.float64:
+        result = _atan2(x.to(tl.float64), y.to(tl.float64))
+    else:
+        result = _atan2(x.to(tl.float32), y.to(tl.float32))
+    return result
 
 
 def atan2(input, other):
@@ -116,17 +120,26 @@ def _atan2_backward(
     y0 = tl.load(Y + strided_offset(i, SHAPE, YS), i < N, other=0)
     g0 = tl.load(G + strided_offset(i, SHAPE, GS), i < N, other=0)
     dtype: tl.constexpr = g0.dtype
-    x, y, g = x0.to(tl.float32), y0.to(tl.float32), g0.to(tl.float32)
-    xx = (x * x).to(x0.dtype).to(tl.float32)
-    yy = (y * y).to(y0.dtype).to(tl.float32)
-    den = (xx + yy).to(dtype).to(tl.float32)
-    inv = (1.0 / den).to(dtype).to(tl.float32)
-    if NEED_X:
-        value = (g * y).to(dtype).to(tl.float32) * inv
-        tl.store(GX + i, value, i < N)
-    if NEED_Y:
-        value = (g * -x).to(dtype).to(tl.float32) * inv
-        tl.store(GY + i, value, i < N)
+    if dtype == tl.float64:
+        x, y, g = x0.to(tl.float64), y0.to(tl.float64), g0.to(tl.float64)
+        den = x * x + y * y
+        inv = 1.0 / den
+        if NEED_X:
+            tl.store(GX + i, (g * y) * inv, i < N)
+        if NEED_Y:
+            tl.store(GY + i, (g * -x) * inv, i < N)
+    else:
+        x, y, g = x0.to(tl.float32), y0.to(tl.float32), g0.to(tl.float32)
+        xx = (x * x).to(x0.dtype).to(tl.float32)
+        yy = (y * y).to(y0.dtype).to(tl.float32)
+        den = (xx + yy).to(dtype).to(tl.float32)
+        inv = (1.0 / den).to(dtype).to(tl.float32)
+        if NEED_X:
+            value = (g * y).to(dtype).to(tl.float32) * inv
+            tl.store(GX + i, value, i < N)
+        if NEED_Y:
+            value = (g * -x).to(dtype).to(tl.float32) * inv
+            tl.store(GY + i, value, i < N)
 
 
 @triton.jit
