@@ -19,6 +19,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems import runtime
 
 from . import accuracy_utils as utils
 
@@ -61,6 +62,21 @@ def _registered_dispatch(*ops):
     finally:
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar",
+    reason="Validates Iluvatar linear tuning parameter names",
+)
+def test_linear_iluvatar_tuning_config_parameter_names():
+    configs = runtime.get_tuned_config("linear")
+    required = {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"}
+
+    assert configs, "No Iluvatar linear tuning configs were loaded"
+    for config in configs:
+        missing = required - set(config.kwargs)
+        assert not missing, f"Linear tuning config is missing {sorted(missing)}"
 
 
 @pytest.mark.linear
