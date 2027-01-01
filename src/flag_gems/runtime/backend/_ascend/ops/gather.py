@@ -88,6 +88,8 @@ def gather_flat_fixed(inp: torch.Tensor, dim: int, index: torch.Tensor, out=None
         out = torch.empty_like(index, dtype=inp.dtype, device=inp.device)
 
     N = index.numel()
+    if N == 0:
+        return out
     dim_stride = inp.stride(dim)
     inp_strided = restride_dim(inp, dim, index.shape)
     if dim == -1:
