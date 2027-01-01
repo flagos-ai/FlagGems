@@ -54,6 +54,7 @@ def _erfc_backward_kernel(
     grad_input_ptr,
     n_elements,
     C: tl.constexpr,
+    USE_TL_EXP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
@@ -72,11 +73,19 @@ def _erfc_backward_kernel(
     # Step 2: exponential = exp(-squared)  (fp32 math, rounded to storage dtype)
     # libdevice.exp is bit-exact with ATen's expf; default tl.exp (ex2.approx
     # lowering) differs by 1 ULP on a small fraction of elements.
-    e32 = libdevice.exp(-(squared.to(tl.float32)))
+    if USE_TL_EXP:
+        e32 = tl.exp(-(squared.to(tl.float32)))
+    else:
+        e32 = libdevice.exp(-(squared.to(tl.float32)))
     exponential = e32.to(dt)
 
     # Step 3: tmp = -M_2_SQRTPI * exponential  (fp32 scalar mul, rounded to dtype)
-    tmp32 = C * exponential.to(tl.float32)
+    if USE_TL_EXP and dt == tl.float16:
+        # Ascend ATen rounds a scalar multiplier to the FP16 input dtype first.
+        c_scale = tl.full((), C, tl.float16).to(tl.float32)
+    else:
+        c_scale = C
+    tmp32 = c_scale * exponential.to(tl.float32)
     tmp = tmp32.to(dt)
 
     # Step 4: grad_input = tmp * grad_output  (binary mul, fp32 math, rounded)
@@ -110,6 +119,7 @@ def erfc_backward(grad_output: torch.Tensor, x: torch.Tensor):
             grad_input,
             n_elements,
             C=_NEG_M_2_SQRTPI,
+            USE_TL_EXP=grad_output.device.type == "npu",
             BLOCK=_BLOCK_SIZE,
             num_warps=_NUM_WARPS,
         )

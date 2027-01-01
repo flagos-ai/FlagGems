@@ -88,7 +88,8 @@ def special_erfc(x):
         return torch.empty_like(x)
 
     x_flat = x.contiguous().reshape(-1)
-    out_flat = torch.empty_like(x_flat)
+    out_dtype = x.dtype if x.is_floating_point() else torch.float32
+    out_flat = torch.empty(x_flat.shape, dtype=out_dtype, device=x.device)
 
     BLOCK = _pick_block(N)
     full_grid = triton.cdiv(N, BLOCK)
