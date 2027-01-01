@@ -220,6 +220,8 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
     inp_dim_size = inp.size(dim)
     inp_strided = restride_dim(inp, dim, index.shape)
     N = index.numel()
+    if N == 0:
+        return out
     _gather_func(inp_strided, dim, index, out, dim_stride, inp_dim_size, N)
     return out
 
