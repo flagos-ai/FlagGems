@@ -74,30 +74,55 @@ def _bn_fused_kernel(
     SL1: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    c = tl.program_id(0)
+    c = tl.program_id(0).to(tl.int64)
     lnum = tl.cdiv(L, BLOCK)
 
-    acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    acc2 = tl.zeros((BLOCK,), dtype=tl.float32)
-
-    for n in range(0, N):
-        rowbase = c * sC + n * sN
-        for lb in range(0, lnum):
-            cols = lb * BLOCK + tl.arange(0, BLOCK)
-            if SL1:
-                offs = rowbase + cols
-            else:
-                offs = rowbase + cols * sL
-            if EXACT:
-                x = tl.load(x_ptr + offs).to(tl.float32)
-            else:
-                x = tl.load(x_ptr + offs, mask=cols < L, other=0.0).to(tl.float32)
-            acc += x
-            acc2 += x * x
-
+    mean_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    m2_acc = tl.zeros((BLOCK,), dtype=tl.float32)
     cntf = (N * L).to(tl.float32)
-    mu = tl.sum(acc) / cntf
-    var = tl.maximum(tl.sum(acc2) / cntf - mu * mu, 0.0)
+
+    if EXACT:
+        step = 0.0
+        for n_s in range(0, N):
+            rowbase = c * sC + n_s * sN
+            for lb_s in range(0, lnum):
+                cols_s = lb_s * BLOCK + tl.arange(0, BLOCK)
+                offs_s = rowbase + cols_s
+                x_s = tl.load(x_ptr + offs_s).to(tl.float32)
+                step += 1.0
+                delta = x_s - mean_acc
+                mean_acc += delta / step
+                m2_acc += delta * (x_s - mean_acc)
+        mu0 = tl.sum(mean_acc) / BLOCK
+        mu = mu0 + tl.sum(mean_acc - mu0) / BLOCK
+        dd = mean_acc - mu
+        var = tl.maximum((tl.sum(m2_acc) + step * tl.sum(dd * dd)) / cntf, 0.0)
+    else:
+        cnt_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        for n_s in range(0, N):
+            rowbase = c * sC + n_s * sN
+            for lb_s in range(0, lnum):
+                cols_s = lb_s * BLOCK + tl.arange(0, BLOCK)
+                m_s = cols_s < L
+                if SL1:
+                    offs_s = rowbase + cols_s
+                else:
+                    offs_s = rowbase + cols_s * sL
+                x_s = tl.load(x_ptr + offs_s, mask=m_s, other=0.0).to(tl.float32)
+                cnt_next = cnt_acc + m_s.to(tl.float32)
+                delta = tl.where(m_s, x_s - mean_acc, 0.0)
+                mean_acc = tl.where(
+                    m_s, mean_acc + delta / tl.maximum(cnt_next, 1.0), mean_acc
+                )
+                m2_acc += delta * tl.where(m_s, x_s - mean_acc, 0.0)
+                cnt_acc = cnt_next
+        mu0 = tl.sum(cnt_acc * mean_acc) / cntf
+        mu = (
+            mu0
+            + tl.sum(tl.where(cnt_acc > 0.0, cnt_acc * (mean_acc - mu0), 0.0)) / cntf
+        )
+        dd = tl.where(cnt_acc > 0.0, mean_acc - mu, 0.0)
+        var = tl.maximum((tl.sum(m2_acc) + tl.sum(cnt_acc * dd * dd)) / cntf, 0.0)
     invstd = 1.0 / tl.sqrt(var + eps)
 
     tl.store(save_mean_ptr + c, mu)
@@ -165,37 +190,61 @@ def _bn_stats_kernel(
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    c = pid // S
+    c = (pid // S).to(tl.int64)
     s = pid - c * S
 
     n0 = s * NPS
     n1 = tl.minimum(n0 + NPS, N)
     lnum = tl.cdiv(L, BLOCK)
 
-    acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    acc2 = tl.zeros((BLOCK,), dtype=tl.float32)
-
-    for n in range(n0, n1):
-        rowbase = c * sC + n * sN
-        for lb in range(0, lnum):
-            cols = lb * BLOCK + tl.arange(0, BLOCK)
-            if SL1:
-                offs = rowbase + cols
-            else:
-                offs = rowbase + cols * sL
-            if EXACT:
-                x = tl.load(x_ptr + offs).to(tl.float32)
-            else:
-                x = tl.load(x_ptr + offs, mask=cols < L, other=0.0).to(tl.float32)
-            acc += x
-            acc2 += x * x
-
-    ssum = tl.sum(acc)
-    sss = tl.sum(acc2)
-
+    mean_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    m2_acc = tl.zeros((BLOCK,), dtype=tl.float32)
     cntf = ((n1 - n0) * L).to(tl.float32)
-    mu = ssum / cntf
-    m2 = tl.maximum(sss - cntf * mu * mu, 0.0)
+    safe_cnt = tl.maximum(cntf, 1.0)
+
+    if EXACT:
+        step = 0.0
+        for n_s in range(n0, n1):
+            rowbase = c * sC + n_s * sN
+            for lb_s in range(0, lnum):
+                cols_s = lb_s * BLOCK + tl.arange(0, BLOCK)
+                offs_s = rowbase + cols_s
+                x_s = tl.load(x_ptr + offs_s).to(tl.float32)
+                step += 1.0
+                delta = x_s - mean_acc
+                mean_acc += delta / step
+                m2_acc += delta * (x_s - mean_acc)
+        mu0 = tl.sum(mean_acc) / BLOCK
+        mu = mu0 + tl.sum(mean_acc - mu0) / BLOCK
+        dd = mean_acc - mu
+        m2 = tl.maximum(tl.sum(m2_acc) + step * tl.sum(dd * dd), 0.0)
+    else:
+        cnt_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        for n_s in range(n0, n1):
+            rowbase = c * sC + n_s * sN
+            for lb_s in range(0, lnum):
+                cols_s = lb_s * BLOCK + tl.arange(0, BLOCK)
+                m_s = cols_s < L
+                if SL1:
+                    offs_s = rowbase + cols_s
+                else:
+                    offs_s = rowbase + cols_s * sL
+                x_s = tl.load(x_ptr + offs_s, mask=m_s, other=0.0).to(tl.float32)
+                cnt_next = cnt_acc + m_s.to(tl.float32)
+                delta = tl.where(m_s, x_s - mean_acc, 0.0)
+                mean_acc = tl.where(
+                    m_s, mean_acc + delta / tl.maximum(cnt_next, 1.0), mean_acc
+                )
+                m2_acc += delta * tl.where(m_s, x_s - mean_acc, 0.0)
+                cnt_acc = cnt_next
+        mu0 = tl.sum(cnt_acc * mean_acc) / safe_cnt
+        mu = (
+            mu0
+            + tl.sum(tl.where(cnt_acc > 0.0, cnt_acc * (mean_acc - mu0), 0.0))
+            / safe_cnt
+        )
+        dd = tl.where(cnt_acc > 0.0, mean_acc - mu, 0.0)
+        m2 = tl.maximum(tl.sum(m2_acc) + tl.sum(cnt_acc * dd * dd), 0.0)
 
     idx = c * S + s
     tl.store(pmean_ptr + idx, mu)
@@ -250,7 +299,8 @@ def _bn_apply_kernel(
     pv = tl.load(pm2_ptr + poff, mask=lmsk, other=0.0)
 
     ctot = tl.sum(pc)
-    mu = tl.sum(pc * pm) / ctot
+    mu0 = tl.sum(pc * pm) / ctot
+    mu = mu0 + tl.sum(tl.where(lmsk, pc * (pm - mu0), 0.0)) / ctot
     dd = tl.where(lmsk, pm - mu, 0.0)
     m2 = tl.sum(tl.where(lmsk, pv, 0.0)) + tl.sum(pc * dd * dd)
     var = m2 / ctot
