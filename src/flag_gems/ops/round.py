@@ -19,154 +19,118 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
+
+_INTEGER_DTYPES = frozenset(
+    (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+)
 
 
 @triton.jit
 def round_half_to_even_impl(x):
-    """Round to nearest with ties to even (round half to even).
-    x must be fp32."""
-    r = tl.floor(x)
-    d = x - r  # fractional part, in [0, 1) for positive, in (-1, 0] for negative
-
-    # is_odd = (r % 2 == 1), i.e., r is odd
-    # In Triton: r - 2 * floor(r/2) for odd r in [-2.5, 2.5] range is close to 1
-    is_odd = tl.abs(r - 2.0 * tl.floor(r / 2.0)) > 0.5
-
-    # For d > 0.5: always round up
-    # For d == 0.5 and r is odd: round up (to make result even)
-    # For d == 0.5 and r is even: stay at r (already even)
-    # For d < 0.5: stay at r
-    return tl.where((d > 0.5) | ((tl.abs(d - 0.5) < 1e-10) & is_odd), r + 1.0, r)
-
-
-@triton.jit
-def round_kernel(
-    x_ptr,
-    out_ptr,
-    n_elements,
-    decimals: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    IS_FP32: tl.constexpr,
-    IS_FP16: tl.constexpr,
-    IS_BF16: tl.constexpr,
-    IS_FP8: tl.constexpr,
-):
-    pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    x = tl.load(x_ptr + offsets, mask=mask)
-
-    # Apply round with "round half to even" rule
-    if decimals == 0:
-        out = x
-        if IS_FP32:
-            out = round_half_to_even_impl(x)
-        elif IS_FP16:
-            x_fp32 = tl.cast(x, tl.float32)
-            out = tl.cast(round_half_to_even_impl(x_fp32), tl.float16)
-        elif IS_BF16:
-            x_fp32 = tl.cast(x, tl.float32)
-            out = tl.cast(round_half_to_even_impl(x_fp32), tl.bfloat16)
-        elif IS_FP8:
-            # Round in float32 and leave the result float32: the store casts
-            # fp32 -> fp8, while an in-kernel fp8 round would need the same
-            # relay anyway. Keeps the fp8 path matching x.float().round().
-            out = round_half_to_even_impl(tl.cast(x, tl.float32))
-    elif IS_FP32 or (IS_FP16 or IS_BF16):
-        # Match ATen CUDA's rounding of the scale and scaled input to x.dtype.
-        if decimals < 0:
-            scale = tl.full((), 10.0 ** (-decimals), tl.float32)
-        else:
-            scale = tl.full((), 10.0**decimals, tl.float32)
-        scale = scale.to(x.dtype).to(tl.float32)
-        if decimals < 0:
-            scaled = tl.div_rn(x.to(tl.float32), scale)
-        else:
-            scaled = x.to(tl.float32) * scale
-        rounded = libdevice.rint(scaled.to(x.dtype).to(tl.float32))
-        if decimals < 0:
-            out = (rounded * scale).to(x.dtype)
-        else:
-            out = tl.div_rn(rounded, scale).to(x.dtype)
-    elif IS_FP8:
-        # fp8 decimals path: compute in float32 (as with decimals==0) — the
-        # fp8 quantum is coarse enough that 10**decimals rounding is exact
-        # after the float32 round trip.
-        x_fp32 = tl.cast(x, tl.float32)
-        if decimals < 0:
-            scale = 10.0 ** (-decimals)
-            scaled = tl.div_rn(x_fp32, scale)
-        else:
-            scale = 10.0**decimals
-            scaled = x_fp32 * scale
-        rounded = libdevice.rint(scaled)
-        if decimals < 0:
-            out = rounded * scale
-        else:
-            out = tl.div_rn(rounded, scale)
+    """Round to nearest integer with ties to even (IEEE-754 roundTiesToEven).
+    Supports both fp32 and fp64 using core Triton primitives."""
+    if x.dtype == tl.float64:
+        limit = 4503599627370496.0
     else:
-        out = x
+        limit = 8388608.0
+    ax = tl.abs(x)
+    in_range = ax < limit
+    ax_safe = tl.where(in_range, ax, 0.0)
+    r = tl.floor(ax_safe)
+    d = ax_safe - r
+    half_r = r * 0.5
+    is_odd = half_r != tl.floor(half_r)
+    rounded_abs = tl.where((d > 0.5) | ((d == 0.5) & is_odd), r + 1.0, r)
+    # Use `* -1.0` rather than unary `-`: Triton lowers `-a` as `0.0 - a`, which
+    # yields `+0.0` instead of `-0.0` when `a == +0.0` (e.g. x in [-0.5, 0)).
+    signed = tl.where(x < 0.0, rounded_abs * -1.0, tl.where(x == 0.0, x, rounded_abs))
+    return tl.where(in_range, signed, x)
 
-    tl.store(out_ptr + offsets, out, mask=mask)
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _round_zero_decimals_kernel(x):
+    if x.dtype == tl.float64:
+        return round_half_to_even_impl(x)
+    elif x.dtype == tl.float32 or x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+        return round_half_to_even_impl(x.to(tl.float32)).to(x.dtype)
+    elif x.dtype.is_floating():
+        # FP8: round in float32 and let the store cast float32 -> fp8.
+        return round_half_to_even_impl(x.to(tl.float32))
+    else:
+        return x
+
+
+@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _round_pos_decimals_kernel(x, scale):
+    if x.dtype == tl.float64:
+        s = tl.cast(scale, tl.float64)
+        return round_half_to_even_impl(x * s) / s
+    elif x.dtype == tl.float32 or x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+        # Match ATen CUDA's rounding of the scale and scaled input to x.dtype.
+        s = tl.cast(scale, tl.float32).to(x.dtype).to(tl.float32)
+        scaled = (x.to(tl.float32) * s).to(x.dtype).to(tl.float32)
+        rounded = round_half_to_even_impl(scaled)
+        return tl.div_rn(rounded, s).to(x.dtype)
+    elif x.dtype.is_floating():
+        s = tl.cast(scale, tl.float32)
+        scaled = x.to(tl.float32) * s
+        return tl.div_rn(round_half_to_even_impl(scaled), s)
+    else:
+        return x
+
+
+@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _round_neg_decimals_kernel(x, inv_scale):
+    if x.dtype == tl.float64:
+        s = tl.cast(inv_scale, tl.float64)
+        return round_half_to_even_impl(x / s) * s
+    elif x.dtype == tl.float32 or x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+        # Match ATen CUDA's rounding of the scale and scaled input to x.dtype.
+        s = tl.cast(inv_scale, tl.float32).to(x.dtype).to(tl.float32)
+        scaled = tl.div_rn(x.to(tl.float32), s).to(x.dtype).to(tl.float32)
+        rounded = round_half_to_even_impl(scaled)
+        return (rounded * s).to(x.dtype)
+    elif x.dtype.is_floating():
+        s = tl.cast(inv_scale, tl.float32)
+        scaled = tl.div_rn(x.to(tl.float32), s)
+        return round_half_to_even_impl(scaled) * s
+    else:
+        return x
+
+
+def _pow10(exp: int) -> float:
+    try:
+        return float(10.0**exp)
+    except OverflowError:
+        return float("inf")
+
+
+def _check_round_input(input, decimals: int):
+    if not isinstance(input, torch.Tensor):
+        raise TypeError("round expects a torch.Tensor.")
+    if input.is_complex():
+        raise TypeError("round is not supported for complex tensors.")
+    if input.dtype == torch.bool:
+        raise NotImplementedError("round is not implemented for 'Bool'")
+    if input.dtype in _INTEGER_DTYPES and decimals != 0:
+        raise NotImplementedError(f"round is not implemented for '{input.dtype}'")
 
 
 def round_func(input, decimals=0):
-    if not isinstance(input, torch.Tensor):
-        raise TypeError("round expects a torch.Tensor.")
-
-    if input.is_complex():
-        raise TypeError("round is not supported for complex tensors.")
-
-    # For integer types, return a copy (array-api convention)
-    if input.dtype in [
-        torch.int32,
-        torch.int64,
-        torch.int16,
-        torch.int8,
-        torch.uint8,
-    ]:
-        return input.clone()
-
-    if not input.is_contiguous():
-        raise ValueError(
-            "round Triton kernel currently supports only contiguous tensors."
-        )
-
-    n_elements = input.numel()
-    if n_elements == 0:
-        return input
-
-    dtype = input.dtype
-    IS_FP32 = dtype == torch.float32
-    IS_FP16 = dtype == torch.float16
-    IS_BF16 = dtype == torch.bfloat16
-    IS_FP8 = dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-
-    output = torch.empty_like(input)
-
-    BLOCK_SIZE = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-
-    with torch_device_fn.device(input.device):
-        round_kernel[grid](
-            input,
-            output,
-            n_elements,
-            decimals,
-            BLOCK_SIZE=BLOCK_SIZE,
-            IS_FP32=IS_FP32,
-            IS_FP16=IS_FP16,
-            IS_BF16=IS_BF16,
-            IS_FP8=IS_FP8,
-        )
-    return output
+    _check_round_input(input, decimals)
+    if decimals == 0:
+        return _round_zero_decimals_kernel(input)
+    if decimals > 0:
+        return _round_pos_decimals_kernel(input, _pow10(decimals))
+    return _round_neg_decimals_kernel(input, _pow10(-decimals))
 
 
 @triton.jit
@@ -220,103 +184,27 @@ def round_out(input, *, decimals=0, out=None):
     logger.debug("GEMS ROUND_OUT")
     if out is None:
         return round_func(input, decimals=decimals)
-
-    if not isinstance(input, torch.Tensor):
-        raise TypeError("round expects a torch.Tensor.")
-
-    if input.is_complex():
-        raise TypeError("round is not supported for complex tensors.")
-
-    # For integer types, return a copy
-    if input.dtype in [
-        torch.int32,
-        torch.int64,
-        torch.int16,
-        torch.int8,
-        torch.uint8,
-    ]:
-        out.copy_(input)
-        return out
-
-    if not input.is_contiguous():
-        raise ValueError(
-            "round Triton kernel currently supports only contiguous tensors."
-        )
-
-    n_elements = input.numel()
-    if n_elements == 0:
-        return out
-
-    dtype = input.dtype
-    IS_FP32 = dtype == torch.float32
-    IS_FP16 = dtype == torch.float16
-    IS_BF16 = dtype == torch.bfloat16
-    IS_FP8 = dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-
-    BLOCK_SIZE = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-
-    with torch_device_fn.device(input.device):
-        round_kernel[grid](
-            input,
-            out,
-            n_elements,
-            decimals,
-            BLOCK_SIZE=BLOCK_SIZE,
-            IS_FP32=IS_FP32,
-            IS_FP16=IS_FP16,
-            IS_BF16=IS_BF16,
-            IS_FP8=IS_FP8,
-        )
+    _check_round_input(input, decimals)
+    if out.numel() == 0 and out.shape != input.shape:
+        out.resize_(input.shape)
+    if decimals == 0:
+        _round_zero_decimals_kernel(input, out0=out)
+    elif decimals > 0:
+        _round_pos_decimals_kernel(input, _pow10(decimals), out0=out)
+    else:
+        _round_neg_decimals_kernel(input, _pow10(-decimals), out0=out)
     return out
 
 
 def round_(input, *, decimals=0):
     logger.debug("GEMS ROUND_")
-    if not isinstance(input, torch.Tensor):
-        raise TypeError("round expects a torch.Tensor.")
-
-    if input.is_complex():
-        raise TypeError("round is not supported for complex tensors.")
-
-    # For integer types, return input unchanged (array-api convention for integer round)
-    if input.dtype in [
-        torch.int32,
-        torch.int64,
-        torch.int16,
-        torch.int8,
-        torch.uint8,
-    ]:
+    _check_round_input(input, decimals)
+    if input.dtype in _INTEGER_DTYPES:
         return input
-
-    if not input.is_contiguous():
-        raise ValueError(
-            "round Triton kernel currently supports only contiguous tensors."
-        )
-
-    n_elements = input.numel()
-    if n_elements == 0:
-        return input
-
-    dtype = input.dtype
-    IS_FP32 = dtype == torch.float32
-    IS_FP16 = dtype == torch.float16
-    IS_BF16 = dtype == torch.bfloat16
-    IS_FP8 = dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-
-    BLOCK_SIZE = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-
-    with torch_device_fn.device(input.device):
-        round_kernel[grid](
-            input,
-            input,
-            n_elements,
-            decimals,
-            BLOCK_SIZE=BLOCK_SIZE,
-            IS_FP32=IS_FP32,
-            IS_FP16=IS_FP16,
-            IS_BF16=IS_BF16,
-            IS_FP8=IS_FP8,
-        )
+    if decimals == 0:
+        _round_zero_decimals_kernel(input, out0=input)
+    elif decimals > 0:
+        _round_pos_decimals_kernel(input, _pow10(decimals), out0=input)
+    else:
+        _round_neg_decimals_kernel(input, _pow10(-decimals), out0=input)
     return input
