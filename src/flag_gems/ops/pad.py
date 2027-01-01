@@ -568,6 +568,26 @@ def pad(self, pad, mode="constant", value=None):
                 )
             self = self.narrow(axis, start, size)
             pad[2 * i : 2 * i + 2] = [max(left, 0), max(right, 0)]
+    if self.is_complex():
+        from flag_gems.ops.stack import stack
+
+        is_conj = self.is_conj()
+        parts = torch.view_as_real(self.conj() if is_conj else self)
+        real_in = parts[..., 0]
+        imag_in = parts[..., 1]
+        if is_conj:
+            from flag_gems.ops.neg import neg
+
+            imag_in = neg(imag_in)
+        if self.is_neg():
+            from flag_gems.ops.neg import neg
+
+            real_in = neg(real_in)
+            imag_in = neg(imag_in)
+        scalar = complex(value)
+        real = _pad_func(real_in, pad, mode, float(scalar.real))
+        imag = _pad_func(imag_in, pad, mode, float(scalar.imag))
+        return torch.view_as_complex(stack([real, imag], dim=-1))
     out = _pad_func(self, pad, mode, value)
     return out
 
