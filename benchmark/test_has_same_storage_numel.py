@@ -48,7 +48,7 @@ class HasSameStorageNumelBenchmark(base.Benchmark):
 @pytest.mark.has_same_storage_numel
 def test_has_same_storage_numel():
     bench = HasSameStorageNumelBenchmark(
-        op_name="_has_same_storage_numel",
+        op_name="has_same_storage_numel",
         torch_op=torch.ops.aten._has_same_storage_numel,
         gems_op=flag_gems.has_same_storage_numel,
         dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES + consts.BOOL_DTYPES,

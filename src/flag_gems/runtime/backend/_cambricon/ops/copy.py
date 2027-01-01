@@ -128,7 +128,18 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
             f"The broadcast shape {broadcast_shape} does not match destination shape {tuple(dst.shape)}"
         )
 
+    if any(size > 1 and stride == 0 for size, stride in zip(dst.shape, dst.stride())):
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to "
+            "tensor refers to a single memory location."
+        )
+
     expanded_src = _expand_like(src, dst.shape)
+    if dst.ndim == 0:
+        # Keep scalar int64 values in vector lanes (MLU registers truncate
+        # the high bits of scalar loads).
+        _copy_kernel.instantiate(1)(expanded_src.view(1), out0=dst.view(1))
+        return dst
 
     overload = _copy_kernel.instantiate(expanded_src.ndim)
     overload(expanded_src, out0=dst)

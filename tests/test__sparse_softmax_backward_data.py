@@ -824,3 +824,10 @@ def test_matching_indices_strided_values():
     res = flag_gems._sparse_softmax_backward_data(grad, out, 1, out)
     expected = torch.tensor([-0.375, 0.375], device=device)
     utils.gems_assert_equal(res._values(), utils.to_reference(expected))
+
+
+if flag_gems.vendor_name == "enflame":
+    # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
+    pytestmark = list(pytestmark) + [
+        pytest.mark.underscore_sparse_softmax_backward_data
+    ]

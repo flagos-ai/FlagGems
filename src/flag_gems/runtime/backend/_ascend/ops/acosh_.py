@@ -89,8 +89,10 @@ def acosh_(A):
         BLOCK = 512
     elif numel <= ncores * 1024:
         BLOCK = 1024
+    elif numel <= ncores * 7168 * 4:
+        BLOCK = min(4096, 1 << max(10, (triton.cdiv(numel, ncores) - 1).bit_length()))
     else:
-        BLOCK = 4096
+        BLOCK = 7168
     ntiles = triton.cdiv(numel, BLOCK)
     # Pure Vector kernel: cap the persistent grid by available work and the
     # target's vector-core count (queried at runtime, not hard-coded).

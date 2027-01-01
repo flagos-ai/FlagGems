@@ -104,8 +104,10 @@ class FlashAttnVarlenOptInitBenchmark(base.Benchmark):
         num_heads = 16
         num_heads_k = 8
         head_dim = 128
-        block_size = 16
-        num_blocks = 2000
+        # DTK paged attention on gfx936 requires a multiple of 64 tokens
+        # per block. Keep the cache capacity at 32,000 tokens on all backends.
+        block_size = 64 if vendor_name == "hygon" else 16
+        num_blocks = 32000 // block_size
         alibi = False
         soft_cap = None
 
@@ -278,8 +280,11 @@ def flash_attn_varlen_func_ref(*args, **kwargs):
         fa_version,
     ) = args
 
-    # TODO(Qiming): don't import things in the middle
-    from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+    if vendor_name == "hygon":
+        # DTK provides paged attention through flash_attn, without vLLM's CUDA extension.
+        from flash_attn import flash_attn_varlen_func
+    else:
+        from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 
     # Keyword arguments: the vLLM signature orders the FA3 tail parameters
     # (num_splits / fa_version / s_aux / cp_*) differently across releases,
@@ -317,7 +322,7 @@ def flash_attn_varlen_func_ref(*args, **kwargs):
 
 @pytest.mark.flash_attn_varlen_opt_func
 @pytest.mark.skipif(
-    utils.SkipVersion("vllm", "<0.9"),
+    vendor_name != "hygon" and utils.SkipVersion("vllm", "<0.9"),
     reason="vLLM version prior to 0.9 does not include the flash_attn_varlen_func API.",
 )
 @pytest.mark.skipif(
@@ -325,7 +330,6 @@ def flash_attn_varlen_func_ref(*args, **kwargs):
     reason="Torch version prior to 2.7 is not compatible with VLLM.",
 )
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="#2887: Not working")
-@pytest.mark.skipif(vendor_name == "hygon", reason="#2888: RuntimeError")
 @pytest.mark.skipif(flag_gems.vendor_name == "cambricon", reason="#2889: TypeError")
 @pytest.mark.skip_native(
     vendors=["enflame"],
@@ -336,7 +340,7 @@ def flash_attn_varlen_func_ref(*args, **kwargs):
     ),
 )
 @pytest.mark.skipif(
-    not HAS_VLLM_FA2,
+    vendor_name != "hygon" and not HAS_VLLM_FA2,
     reason="vllm flash-attn kernels are not registered (torch.ops._vllm_fa2_C.varlen_fwd)",
 )
 def test_flash_attn_varlen_opt_func(monkeypatch):

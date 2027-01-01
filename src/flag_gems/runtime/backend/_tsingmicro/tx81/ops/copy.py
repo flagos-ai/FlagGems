@@ -360,6 +360,15 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
     if src._is_zerotensor():
         return dst.zero_()
 
+    # An expanded destination maps several elements onto one memory location,
+    # so a copy would race and the result would be undefined. ATen rejects this;
+    # its device build here does not, so enforce it explicitly.
+    if dst.numel() > 1 and any(stride == 0 for stride in dst.stride()):
+        raise RuntimeError(
+            "copy_ into an expanded tensor with more than one element referring "
+            "to a single memory location is not supported"
+        )
+
     if torch._C._is_alias_of(dst, src):
         # Align with PyTorch: if metadata fully matches, this is a no-op.
         if (

@@ -132,6 +132,38 @@ def test_metax_masked_fill_broadcast_expands_input(data, mask_data):
 
 
 @pytest.mark.masked_fill
+@pytest.mark.masked_fill_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX regression")
+@pytest.mark.parametrize("method", ["masked_fill", "masked_fill_"])
+@pytest.mark.parametrize("fill", [False, True])
+def test_metax_masked_fill_broadcast_flat_mask(method, fill):
+    """A (S, 1) broadcast mask must be honored, not read as a flat buffer (#7062).
+
+    The old MetaX kernel expanded the mask to (S, H) and indexed it linearly,
+    reading past the S-element mask storage. For an all-False mask that
+    silently filled untouched elements; large shapes triggered an illegal
+    memory access (ATU fault).
+    """
+    S, H = 64, 256
+    inp = torch.randn(S, H, device=flag_gems.device, dtype=torch.float16)
+    rows = torch.arange(S, device=flag_gems.device)
+    row_mask = (rows % 2 == 0) if fill else (rows >= S)
+    mask = row_mask.unsqueeze(-1)  # (S, 1) bool -> broadcast to (S, H)
+
+    ref_inp = utils.to_reference(inp)
+    original = ref_inp.clone()
+    expected = getattr(ref_inp, method)(utils.to_reference(mask), 0.0)
+    actual_inp = inp.clone()
+    result = getattr(flag_gems, method)(actual_inp, mask, 0.0)
+
+    utils.gems_assert_equal(result, expected)
+    if method == "masked_fill_":
+        assert result is actual_inp
+    else:
+        utils.gems_assert_equal(actual_inp, original)
+
+
+@pytest.mark.masked_fill
 @pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX regression")
 @pytest.mark.parametrize("method", ["masked_fill", "masked_fill_"])
 @pytest.mark.parametrize(

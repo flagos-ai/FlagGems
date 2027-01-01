@@ -19,12 +19,16 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
+
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count); the kernels grid-stride over their tiles so large shapes stay
+# under the coreDim limit.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
 
 
 @libentry()
@@ -34,36 +38,36 @@ def small_n_log_softmax_kernel(
     input_ptr,
     M,
     N,
-    stride_m,
+    BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """Kernel for small N (N <= 1024): single warp, single pass scan."""
-    row_id = tl.program_id(0)
+    """Kernel for small N (N <= 1024): BLOCK_M rows per program, one pass."""
     col_offsets = tl.arange(0, BLOCK_N)
+    row_offsets = tl.arange(0, BLOCK_M)
     mask = col_offsets < N
+    num_tiles = tl.cdiv(M, BLOCK_M)
+    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        rows = tile * BLOCK_M + row_offsets
+        row_mask = rows < M
+        offsets = rows[:, None] * N + col_offsets[None, :]
+        mask_2d = row_mask[:, None] & mask[None, :]
+        row = tl.load(input_ptr + offsets, mask=mask_2d, other=-float("inf")).to(
+            tl.float32
+        )
 
-    # Load the entire row in one go
-    row = tl.load(
-        input_ptr + row_id * stride_m + col_offsets, mask=mask, other=-float("inf")
-    ).to(tl.float32)
+        # Single pass: compute max, then exp and sum
+        row_max = tl.max(row, axis=1)
+        row_shifted = row - row_max[:, None]
+        exp_row = tl.exp(row_shifted)
+        sum_exp = tl.sum(exp_row, axis=1)
+        log_sum = tl.log(sum_exp)
+        out = row_shifted - log_sum[:, None]
 
-    # Single pass: compute max, then exp and sum
-    row_max = tl.max(row, axis=0)
-    row_shifted = row - row_max
-    exp_row = tl.exp(row_shifted)
-    sum_exp = tl.sum(exp_row, axis=0)
-    log_sum = tl.log(sum_exp)
-    out = row_shifted - log_sum
-
-    # Store result
-    tl.store(output_ptr + row_id * stride_m + col_offsets, out, mask=mask)
+        # Store result
+        tl.store(output_ptr + offsets, out, mask=mask_2d)
 
 
 @libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("log_softmax"),
-    key=["M", "N"],
-)
 @triton.jit
 def large_n_log_softmax_kernel(
     output_ptr,
@@ -71,41 +75,49 @@ def large_n_log_softmax_kernel(
     M,
     N,
     K,
-    BLOCK_M: tl.constexpr = 8,
-    BLOCK_N: tl.constexpr = 256,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
 ):
-    """Kernel for large N (N > 1024): two-pass online softmax algorithm."""
-    pid_m = tle.program_id(0)
-    pid_k = tle.program_id(1)
-    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    """Kernel for large N (N > 1024): online single-pass max/sum + store."""
+    num_m_blocks = tl.cdiv(M, BLOCK_M)
+    total_blocks = num_m_blocks * K
+    for block in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+        pid_m = block // K
+        pid_k = block % K
+        m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rows = m_offset[:, None]
+        rmask = rows < M
 
-    # First pass: compute max and sum of exp
-    m = tl.full([BLOCK_M, BLOCK_N], value=float("-inf"), dtype=tl.float32)
-    z = tl.full([BLOCK_M, BLOCK_N], value=0.0, dtype=tl.float32)
-    for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
-        offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
-        input_ptrs = input_ptr + offset
-        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
-        m_new = tl.maximum(inp, m)
-        all_neg_inf = m_new == float("-inf")
-        z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
-        m = m_new
+        # First pass: running max and rescaled sum of exp across N chunks.
+        row_max = tl.full((BLOCK_M,), value=float("-inf"), dtype=tl.float32)
+        row_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offset = rows * (N * K) + n_offset[None, :] * K + pid_k
+            mask = rmask & (n_offset[None, :] < N)
+            inp = tl.load(input_ptr + offset, mask=mask, other=float("-inf")).to(
+                tl.float32
+            )
+            new_max = tl.maximum(row_max, tl.max(inp, 1))
+            all_neg_inf = new_max == float("-inf")
+            row_sum = tl.where(
+                all_neg_inf,
+                row_sum,
+                row_sum * tl.exp(row_max - new_max)
+                + tl.sum(tl.exp(inp - new_max[:, None]), 1),
+            )
+            row_max = new_max
+        lse = row_max + tl.log(row_sum)
 
-    m_reduced = tl.max(m, 1)
-    z = tl.sum(z * tl.exp(m - m_reduced[:, None]), 1)
-    m = m_reduced
-
-    # Second pass: compute and store output
-    for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
-        offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
-        input_ptrs = input_ptr + offset
-        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
-        o = inp - m[:, None] - tl.log(z[:, None])
-        tl.store(output_ptr + offset, o, mask=mask)
+        # Second pass: compute and store output
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offset = rows * (N * K) + n_offset[None, :] * K + pid_k
+            mask = rmask & (n_offset[None, :] < N)
+            inp = tl.load(input_ptr + offset, mask=mask, other=float("-inf")).to(
+                tl.float32
+            )
+            tl.store(output_ptr + offset, inp - lse[:, None], mask=mask)
 
 
 def special_log_softmax(self, dim, dtype=None):
@@ -131,36 +143,46 @@ def special_log_softmax(self, dim, dtype=None):
 
     # Dual-path: small N uses single-warp kernel, large N uses two-pass kernel
     with torch_device_fn.device(inp.device):
-        if N <= 1024:
-            # Small N: single warp kernel
-            # For dim=1 (most common case with contiguous tensor), stride is stride(0)
-            # For dim=0, stride is stride(1) which is the full row stride
+        if N <= 1024 and K == 1:
+            # Small N, contiguous rows: coalesce several rows per program when
+            # the row is short enough to leave room for >1 row in UB.
             BLOCK_N = triton.next_power_of_2(N)
-            grid = (M * K,)
-            # Get the stride of dimension that's one step after the reduction dim
-            # For contiguous tensor, this is inp.stride(dim - 1) when dim > 0
-            # For dim=1, this is inp.stride(0) = shape[1]
-            row_stride = inp.stride(dim - 1) if dim > 0 else inp.stride(inp.ndim - 1)
+            BLOCK_M = min(16, max(1, 8192 // BLOCK_N))
+            rows = M
+            grid = (min(triton.cdiv(rows, BLOCK_M), _MAX_GRID),)
             small_n_log_softmax_kernel[grid](
                 out,
                 inp,
-                M,
+                rows,
                 N,
-                row_stride,
+                BLOCK_M=BLOCK_M,
                 BLOCK_N=BLOCK_N,
+                num_warps=4,
             )
         else:
-            # Large N: two-pass online softmax kernel with autotune
-            grid = lambda meta: (
-                triton.cdiv(M, meta["BLOCK_M"]),
-                K,
-            )
+            # Large N or strided rows: online single-pass max/sum + store.
+            # Keep the 2D tile at <= 2048 elements; the online max/sum path
+            # needs roughly twice the buffer of the old two-pass formulation.
+            if K == 1:
+                BLOCK_M = 16
+                BLOCK_N = 256
+            elif dim == 0:
+                BLOCK_M = 8
+                BLOCK_N = 128 if N >= 128 else triton.next_power_of_2(N)
+            else:
+                BLOCK_M = 16
+                BLOCK_N = 64
+            num_warps = 8 if BLOCK_M * BLOCK_N >= 1024 else 4
+            grid = (min(triton.cdiv(M, BLOCK_M) * K, _MAX_GRID),)
             large_n_log_softmax_kernel[grid](
                 out,
                 inp,
                 M,
                 N,
                 K,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                num_warps=num_warps,
             )
 
     return out

@@ -100,7 +100,7 @@ def test_accuracy_nested_tensor_strides(dtype, shapes):
     nt = _make_nested(dtype, flag_gems.device, shapes)
 
     ref_out = torch.ops.aten._nested_tensor_strides(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_strides(nt)
+    res_out = flag_gems.nested_tensor_strides(nt)
 
     # Constructing from a list repacks each constituent contiguously, so the
     # stored strides are the row-major strides of the constituent shapes.
@@ -128,7 +128,7 @@ def test_nested_tensor_strides_stored_noncontiguous():
     assert nt.is_nested
 
     ref_out = torch.ops.aten._nested_tensor_strides(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_strides(nt)
+    res_out = flag_gems.nested_tensor_strides(nt)
 
     assert ref_out.tolist() == [[6, 2], [3, 1]]
     assert res_out.tolist() == [[6, 2], [3, 1]]
@@ -147,7 +147,7 @@ def test_nested_tensor_strides_stored_transposed():
     nt = torch.ops.aten._nested_view_from_buffer.default(flat, sizes, strides, offsets)
 
     ref_out = torch.ops.aten._nested_tensor_strides(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_strides(nt)
+    res_out = flag_gems.nested_tensor_strides(nt)
 
     assert ref_out.tolist() == [[1, 4]]
     assert res_out.tolist() == [[1, 4]]
@@ -163,7 +163,7 @@ def test_nested_tensor_strides_empty_nested():
     nt = torch.nested.nested_tensor([], device=flag_gems.device)
 
     ref_out = torch.ops.aten._nested_tensor_strides(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_strides(nt)
+    res_out = flag_gems.nested_tensor_strides(nt)
 
     assert res_out.dim() == 0
     assert res_out.dtype == torch.float32
@@ -179,7 +179,7 @@ def test_nested_tensor_strides_scalar_nesting():
     )
 
     ref_out = torch.ops.aten._nested_tensor_strides(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_strides(nt)
+    res_out = flag_gems.nested_tensor_strides(nt)
 
     assert res_out.shape == (3, 0)
     assert res_out.dtype == torch.int64
@@ -192,7 +192,7 @@ def test_nested_tensor_strides_cpu_nested():
     nt = torch.nested.nested_tensor([torch.randn(2, 3), torch.randn(4, 5)])
 
     ref_out = torch.ops.aten._nested_tensor_strides(utils.to_reference(nt))
-    res_out = flag_gems._nested_tensor_strides(nt)
+    res_out = flag_gems.nested_tensor_strides(nt)
 
     assert res_out.tolist() == [[3, 1], [5, 1]]
     utils.gems_assert_equal(res_out, ref_out)
@@ -209,7 +209,7 @@ def test_nested_tensor_strides_non_nested_error():
     with pytest.raises(Exception):
         torch.ops.aten._nested_tensor_strides.default(ref_dense)
     with pytest.raises(NotImplementedError, match="_nested_tensor_strides"):
-        flag_gems._nested_tensor_strides(dense)
+        flag_gems.nested_tensor_strides(dense)
 
 
 @pytest.mark.nested_tensor_strides
@@ -219,11 +219,11 @@ def test_nested_tensor_strides_dispatch_stability():
     # stay stable: no recursion, no state drift, identical values.
     nt = _make_nested(torch.float32, flag_gems.device, ((2, 3), (4, 5)))
 
-    first = flag_gems._nested_tensor_strides(nt)
+    first = flag_gems.nested_tensor_strides(nt)
     for _ in range(3):
         x = torch.randn(8, device=flag_gems.device)
         _ = torch.relu(x)
-        again = flag_gems._nested_tensor_strides(nt)
+        again = flag_gems.nested_tensor_strides(nt)
         assert again.equal(first)
 
     # The aten op and the bound method route into the same impl.

@@ -459,6 +459,34 @@ def _std_backward_impl(
     return grad
 
 
+def std_backward(
+    x,
+    mean,
+    std,
+    grad_output,
+    keep_shape,
+    denominator,
+    count,
+    *,
+    native_empty_dim_correction_one=False,
+    zero_std_grad=False,
+):
+    """Compute the std gradient from tensors and reduction state saved in forward."""
+    logger.debug("GEMS STD_BACKWARD")
+    return _std_backward_impl(
+        x,
+        mean,
+        std,
+        grad_output,
+        None,
+        keep_shape,
+        denominator,
+        count,
+        native_empty_dim_correction_one=native_empty_dim_correction_one,
+        zero_std_grad=zero_std_grad,
+    )
+
+
 class _Std(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dim, correction, keepdim):
