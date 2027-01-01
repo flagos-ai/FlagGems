@@ -208,6 +208,21 @@ def _make_special_values(nnz, dtype, scenario):
     return base.repeat((nnz + base.numel() - 1) // base.numel())[:nnz]
 
 
+def _to_ref_sparse(inp):
+    ref_inp = utils.to_reference(inp)
+    # Ascend's native aclnnCoalesceSparse only supports float32/float16/int32
+    # without dense dims; run the ATen reference on CPU for other cases so the
+    # NPU Triton kernel is still verified across every dtype and hybrid layout.
+    if flag_gems.vendor_name == "ascend" and ref_inp.device.type != "cpu":
+        if ref_inp.dense_dim() > 0 or ref_inp.dtype not in (
+            torch.float32,
+            torch.float16,
+            torch.int32,
+        ):
+            return ref_inp.cpu()
+    return ref_inp
+
+
 def _assert_coalesced(res_out, ref_out, dtype, *, equal_nan=False):
     assert res_out.layout == torch.sparse_coo
     assert res_out.shape == ref_out.shape
@@ -231,7 +246,7 @@ def test_coalesce(case, dtype):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _to_ref_sparse(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     # Call the Gems implementation directly: `import flag_gems` does not install
@@ -262,7 +277,7 @@ def test_coalesce_large_key_space(case, dtype):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _to_ref_sparse(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     # Call the Gems implementation directly: aten dispatch is not enabled by
@@ -280,9 +295,17 @@ def test_coalesce_large_key_space(case, dtype):
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test_coalesce_coalesced_input(case, dtype):
     shape, nnz = case
-    inp = _make_sparse_input(shape, nnz, dtype).coalesce()
+    raw = _make_sparse_input(shape, nnz, dtype)
+    if flag_gems.vendor_name == "ascend" and dtype not in (
+        torch.float32,
+        torch.float16,
+        torch.int32,
+    ):
+        inp = raw.cpu().coalesce().to(flag_gems.device)
+    else:
+        inp = raw.coalesce()
     assert inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _to_ref_sparse(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     res_out = flag_gems.coalesce(inp)
@@ -299,7 +322,7 @@ def test_coalesce_value_ranges(value_range, dtype, case):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype, value_range=value_range)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _to_ref_sparse(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     res_out = flag_gems.coalesce(inp)
@@ -323,7 +346,7 @@ def test_coalesce_nan_inf(case, dtype, scenario):
         device=flag_gems.device,
     )
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _to_ref_sparse(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     res_out = flag_gems.coalesce(inp)
@@ -354,6 +377,8 @@ def test_coalesce_rejects_csr_input():
 
 @pytest.mark.coalesce
 def test_coalesce_rejects_fp8_input():
+    if not utils.fp8_is_supported:
+        pytest.skip("device backend does not support float8 tensors")
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
     if _IS_KUNLUNXIN:
         # XPU lacks FP8 zero_ but can view zero bytes as FP8.
@@ -379,7 +404,7 @@ def _coalesce_ref_input(inp):
     # Native XPU _coalesce support for integer and bool values varies by runtime.
     if _IS_KUNLUNXIN and not inp.dtype.is_floating_point:
         return inp.cpu()
-    return utils.to_reference(inp)
+    return _to_ref_sparse(inp)
 
 
 @pytest.mark.underscore_coalesce
@@ -430,7 +455,7 @@ def test__coalesce_nan_inf(case, dtype, scenario):
         device=flag_gems.device,
     )
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _to_ref_sparse(inp)
 
     ref_out = torch.ops.aten._coalesce(ref_inp)
     res_out = flag_gems._coalesce(inp)
@@ -440,7 +465,7 @@ def test__coalesce_nan_inf(case, dtype, scenario):
     assert not inp.is_coalesced()
 
 
-@pytest.mark.underscore_coalesce_out
+@pytest.mark.coalesce_out
 @pytest.mark.parametrize("case", _COALESCE_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test__coalesce_out(case, dtype):
@@ -517,7 +542,7 @@ def test__coalesce_dense_dims(shape, dense_shape, dtype):
     assert not inp.is_coalesced()
 
 
-@pytest.mark.underscore_coalesce_out
+@pytest.mark.coalesce_out
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
     if dtype == torch.float64 and not utils.fp64_is_supported:
@@ -543,7 +568,7 @@ def test__coalesce_rejects_coalesced_input():
         flag_gems._coalesce(inp)
 
 
-@pytest.mark.underscore_coalesce_out
+@pytest.mark.coalesce_out
 def test__coalesce_out_rejects_wrong_dtype_and_shape():
     inp = _make_sparse_input((8, 8), 40, torch.float32)
     # FP64 out tensors are silently coerced on backends without FP64 support,
