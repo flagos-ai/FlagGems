@@ -42,6 +42,9 @@ def convolution(
     input, weight, bias, stride, padding, dilation, transposed, output_padding, groups
 ):
     logger.debug("GEMS_ASCEND CONVOLUTION")
+    # Triton-Ascend's ExtractedLoadOrStore lowering can copy a full BLOCK_K slice
+    # from GM before masking the result, so clamp masked load indices in-bounds
+    # whenever a tile extends past M, KDIM, or C_out_pg (issue #12743).
     return _convolution_impl(
         input,
         weight,
@@ -53,4 +56,5 @@ def convolution(
         output_padding,
         groups,
         make_launcher=_make_launcher,
+        clamp_oob_loads=True,
     )
