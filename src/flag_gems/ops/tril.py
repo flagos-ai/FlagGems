@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -119,8 +120,12 @@ def _tril_flat_kernel(
     M: tl.constexpr,
     N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_INT64: tl.constexpr,
+    BLOCK_OFFSET: tl.constexpr = 0,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0) + BLOCK_OFFSET
+    if USE_INT64:
+        pid = pid.to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < total
 
@@ -288,40 +293,28 @@ def _tril_inplace_zero_strided_flat_kernel(
     diag: tl.constexpr,
     M: tl.constexpr,
     N: tl.constexpr,
-    B0: tl.constexpr,
-    B1: tl.constexpr,
-    B2: tl.constexpr,
-    B3: tl.constexpr,
-    B4: tl.constexpr,
-    B5: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    S3: tl.constexpr,
-    S4: tl.constexpr,
-    S5: tl.constexpr,
+    BATCH_SHAPE: tl.constexpr,
+    BATCH_STRIDES: tl.constexpr,
     STRIDE_M: tl.constexpr,
     STRIDE_N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_INT64: tl.constexpr,
+    BLOCK_OFFSET: tl.constexpr = 0,
 ):
-    offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(0) + BLOCK_OFFSET
+    if USE_INT64:
+        pid = pid.to(tl.int64)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < total
     matrix_offsets = offs % (M * N)
     row = matrix_offsets // N
     col = matrix_offsets - row * N
 
     b = offs // (M * N)
-    i5 = b % B5
-    b = b // B5
-    i4 = b % B4
-    b = b // B4
-    i3 = b % B3
-    b = b // B3
-    i2 = b % B2
-    b = b // B2
-    i1 = b % B1
-    i0 = b // B1
-    batch_offset = i0 * S0 + i1 * S1 + i2 * S2 + i3 * S3 + i4 * S4 + i5 * S5
+    batch_offset = 0
+    for i in tl.static_range(len(BATCH_SHAPE) - 1, -1, -1):
+        batch_offset += (b % BATCH_SHAPE[i]) * BATCH_STRIDES[i]
+        b = b // BATCH_SHAPE[i]
 
     idxs = batch_offset + row * STRIDE_M + col * STRIDE_N
     zero = col > row + diag
@@ -450,6 +443,10 @@ def _can_use_strided_out_kernel(input: torch.Tensor, out: torch.Tensor):
     return True
 
 
+# CUDA limits grid.y and grid.z to 65535 blocks.
+_MAX_GRID_YZ = 65535
+# Ascend flattens all grid axes into a single coreDim.
+_ASCEND_MAX_GRID = 65535 if runtime.device.vendor_name == "ascend" else None
 _WIDE_EXACT_ROW_MIN_N = 2048
 _WIDE_EXACT_ROW_MAX_N = 8192
 _WIDE_EXACT_ROW_MIN_ROWS = 256
@@ -480,6 +477,24 @@ def _wide_exact_row_warps(N: int):
     return 4
 
 
+def _exceeds_ascend_grid(grid):
+    return _ASCEND_MAX_GRID is not None and math.prod(grid) > _ASCEND_MAX_GRID
+
+
+def _flat_launcher(kernel, grid):
+    if not _exceeds_ascend_grid(grid):
+        return kernel[grid]
+
+    # Keep logical offsets global even when a launch ends mid-matrix. This
+    # also preserves zero-only stores for overlapping strided views.
+    def launch(*args, **kwargs):
+        for start in range(0, grid[0], _ASCEND_MAX_GRID):
+            count = min(_ASCEND_MAX_GRID, grid[0] - start)
+            kernel[(count,)](*args, BLOCK_OFFSET=start, **kwargs)
+
+    return launch
+
+
 def _launch_tile(
     input: torch.Tensor,
     out: torch.Tensor,
@@ -496,6 +511,8 @@ def _launch_tile(
 
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, out, diagonal)
     with torch_device_fn.device(input.device):
         _tril_tile_kernel[grid](
             input,
@@ -526,7 +543,7 @@ def _launch_flat(
 
     grid = (triton.cdiv(total, block_size),)
     with torch_device_fn.device(input.device):
-        _tril_flat_kernel[grid](
+        _flat_launcher(_tril_flat_kernel, grid)(
             input,
             out,
             total,
@@ -534,6 +551,7 @@ def _launch_flat(
             M,
             N,
             BLOCK_SIZE=block_size,
+            USE_INT64=total > 2**31 - 1,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -556,6 +574,8 @@ def _launch_rows(
 
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, out, diagonal)
     with torch_device_fn.device(input.device):
         _tril_rows_kernel[grid](
             input,
@@ -585,6 +605,8 @@ def _launch_exact_row(
 
     batch = total // (M * N)
     grid = (M, batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, out, diagonal)
     with torch_device_fn.device(input.device):
         _tril_exact_row_kernel[grid](
             input,
@@ -614,6 +636,8 @@ def _launch_exact_diag0_tile(
 
     batch = total // (M * N)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, out, 0)
     with torch_device_fn.device(input.device):
         _tril_exact_diag0_tile_kernel[grid](
             input,
@@ -646,6 +670,8 @@ def _launch_tril_inplace_contiguous(
 
     batch = input.numel() // (M * N)
     grid = (triton.cdiv(active_rows, block_m), triton.cdiv(N, block_n), batch)
+    if _exceeds_ascend_grid(grid):
+        return _launch_flat(input, input, diagonal)
     with torch_device_fn.device(input.device):
         _tril_inplace_zero_tile_kernel[grid](
             input,
@@ -682,47 +708,35 @@ def _launch_tril_inplace_strided(
     for size in batch_shape:
         batch *= size
 
-    if len(batch_shape) > 6:
-        tmp = _empty_contiguous_like(input)
-        _launch_tril(input, tmp, diagonal)
-        input.copy_(tmp)
-        return input
-
-    batch_shape.extend([1] * (6 - len(batch_shape)))
-    batch_strides.extend([0] * (6 - len(batch_strides)))
     stride_m, stride_n = input.stride()[-2:]
-
-    if _STRIDED_INPLACE_FLAT:
+    # A dense copy-back can overwrite zeros through another alias. Only store
+    # zeros, even when the batch exceeds the tile kernel's grid or rank limits.
+    if _STRIDED_INPLACE_FLAT or batch > _MAX_GRID_YZ or len(batch_shape) > 6:
         total = input.numel()
+        # A sparse view can span more than 2**31 elements even with a small numel.
+        max_offset = sum((n - 1) * s for n, s in zip(input.shape, input.stride()))
         block_size = 256
         grid = (triton.cdiv(total, block_size),)
         with torch_device_fn.device(input.device):
-            _tril_inplace_zero_strided_flat_kernel[grid](
+            _flat_launcher(_tril_inplace_zero_strided_flat_kernel, grid)(
                 input,
                 total,
                 int(diagonal),
                 M,
                 N,
-                B0=batch_shape[0],
-                B1=batch_shape[1],
-                B2=batch_shape[2],
-                B3=batch_shape[3],
-                B4=batch_shape[4],
-                B5=batch_shape[5],
-                S0=batch_strides[0],
-                S1=batch_strides[1],
-                S2=batch_strides[2],
-                S3=batch_strides[3],
-                S4=batch_strides[4],
-                S5=batch_strides[5],
+                BATCH_SHAPE=tuple(batch_shape),
+                BATCH_STRIDES=tuple(batch_strides),
                 STRIDE_M=stride_m,
                 STRIDE_N=stride_n,
                 BLOCK_SIZE=block_size,
+                USE_INT64=total >= 2**31 or max_offset >= 2**31,
                 num_warps=num_warps,
                 num_stages=num_stages,
             )
         return input
 
+    batch_shape.extend([1] * (6 - len(batch_shape)))
+    batch_strides.extend([0] * (6 - len(batch_strides)))
     grid = (triton.cdiv(active_rows, block_m), triton.cdiv(N, block_n), batch)
     with torch_device_fn.device(input.device):
         _tril_inplace_zero_strided_tile_kernel[grid](
@@ -777,6 +791,10 @@ def _launch_tril_strided_out(
     stride_m, stride_n = out.stride()[-2:]
 
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
+    if _exceeds_ascend_grid(grid):
+        tmp = _empty_contiguous_like(input_to_use)
+        _launch_flat(input_to_use, tmp, diagonal)
+        return out.copy_(tmp)
     with torch_device_fn.device(input.device):
         _tril_strided_out_tile_kernel[grid](
             input_to_use,
@@ -823,6 +841,8 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
 
     input_to_use = input if input.is_contiguous() else input.contiguous()
     batch = input_to_use.numel() // (M * N)
+    if batch > _MAX_GRID_YZ:
+        return _launch_flat(input_to_use, out, diagonal)
     if _use_wide_exact_row(M, N, batch):
         return _launch_exact_row(
             input_to_use,
@@ -974,6 +994,8 @@ def tril_(input: torch.Tensor, diagonal: int = 0):
         return _zero_out(input)
 
     if input.is_contiguous():
+        if input.numel() // (M * N) > _MAX_GRID_YZ:
+            return _launch_flat(input, input, diagonal)
         return _launch_tril_inplace_contiguous(input, diagonal)
 
     return _launch_tril_inplace_strided(input, diagonal)
@@ -1009,8 +1031,8 @@ def tril_out(input: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor = None
         out.copy_(input)
         return out
 
-    if _can_use_strided_out_kernel(input, out):
-        batch = input.numel() // (M * N)
+    batch = input.numel() // (M * N)
+    if batch <= _MAX_GRID_YZ and _can_use_strided_out_kernel(input, out):
         if M <= 64 and N <= 64:
             return _launch_tril_strided_out(
                 input,

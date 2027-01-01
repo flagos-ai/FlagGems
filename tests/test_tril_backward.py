@@ -311,3 +311,20 @@ def test_tril_backward_capped_grid(monkeypatch, shape):
     grid = launch.call_args.kwargs["grid"]
     assert grid({"BLOCK_M": 32, "BLOCK_N": 32}) == (5,)
     utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("batch", [65534, 65535, 65536])
+def test_tril_backward_ascend_grid_boundary(monkeypatch, batch):
+    # One tile per matrix for every autotune candidate. At 65536 the
+    # first program must also handle the last matrix in a second wave.
+    module = sys.modules["flag_gems.ops.tril_backward"]
+    monkeypatch.setattr(module, "_GRID_LIMIT", 65535)
+    grad = torch.randn((batch, 2, 3), device=flag_gems.device)
+    expected = torch.tril(utils.to_reference(grad))
+    kernel = module._tril_backward_kernel
+    with patch.object(kernel, "run", wraps=kernel.run) as launch:
+        actual = module.tril_backward(grad, None, 0)
+    grid = launch.call_args.kwargs["grid"]
+    assert grid({"BLOCK_M": 32, "BLOCK_N": 32}) == (min(batch, 65535),)
+    utils.gems_assert_equal(actual, expected)
