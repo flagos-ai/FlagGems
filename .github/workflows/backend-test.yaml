@@ -136,10 +136,13 @@ jobs:
             bash "$BACKEND_TEST_SCRIPTS/backend-changed-test.sh"
           fi
       - name: Run on-demand comparison
+        id: ondemand-comparison
         if: inputs.test_mode == 'ondemand'
         run: bash --login "$BACKEND_TEST_SCRIPTS/backend-ondemand-test.sh"
       - name: Upload on-demand test logs
-        if: inputs.test_mode == 'ondemand'
+        if: >-
+          !cancelled() && inputs.test_mode == 'ondemand' &&
+          (steps.ondemand-comparison.outcome == 'success' || steps.ondemand-comparison.outcome == 'failure')
         id: ondemand-logs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         continue-on-error: true

@@ -39,7 +39,7 @@ def test_ondemand_uses_requested_base_revision(tmp_path, containerized, existing
         origin / "tools/run_tests.py",
         'printf "%s|%s|%s\\n" "$(git rev-parse HEAD)" "$*" "${NATIVE_ACTIVE:-no}" >> "$TRACE"\n'
         'while [[ "$1" != --output-dir ]]; do shift; done\n'
-        'mkdir "$2"\ngit rev-parse HEAD > "$2/revision"\n',
+        'mkdir -p "$2"\ngit rev-parse HEAD > "$2/revision"\n',
     )
     executable(origin / "tools/psum_text", 'printf "report\\n" > report.md\n')
     git(origin, "add", ".")
@@ -58,13 +58,14 @@ def test_ondemand_uses_requested_base_revision(tmp_path, containerized, existing
     if not containerized:
         activate = work / ".venv/bin/activate"
         activate.parent.mkdir(parents=True)
-        activate.write_text("export NATIVE_ACTIVE=yes\n")
+        activate.write_text('export NATIVE_ACTIVE=yes VIRTUAL_ENV="$PWD/.venv"\n')
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    executable(
-        bin_dir / "pip",
-        'printf "install|%s|%s\\n" "$(git rev-parse HEAD)" "$*" >> "$TRACE"\n',
-    )
+    for installer in ("pip", "uv"):
+        executable(
+            bin_dir / installer,
+            f'printf "{installer}|%s|%s\\n" "$(git rev-parse HEAD)" "$*" >> "$TRACE"\n',
+        )
     # Stale artifacts must not become part of this request's comparison.
     (work / "results").mkdir()
     (work / "results/stale").touch()
@@ -92,7 +93,13 @@ def test_ondemand_uses_requested_base_revision(tmp_path, containerized, existing
     assert lines[0].startswith(f"{head}|--ops add --gpus 2,3 ")
     assert lines[0].endswith("|no" if containerized else "|yes")
     if existing:
-        assert lines[1] == f"install|{base}|install --no-deps ."
+        if containerized:
+            assert lines[1] == f"pip|{base}|install --no-deps ."
+        else:
+            assert lines[1] == (
+                f"uv|{base}|pip install --python {work}/.venv/bin/python "
+                "--no-deps --reinstall-package flag-gems ."
+            )
         assert lines[2].startswith(f"{base}|--ops add --gpus 2,3 ")
         assert (work / "results/before/revision").read_text().strip() == base
         assert (work / "results/after/revision").read_text().strip() == head
