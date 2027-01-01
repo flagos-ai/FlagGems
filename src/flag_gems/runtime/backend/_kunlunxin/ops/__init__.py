@@ -1504,6 +1504,7 @@ special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
 
 make_dual_copy = _make_dual_copy
 reshape_from_tensor = _reshape_from_tensor
+scaled_dot_product_efficient_attention = _scaled_dot_product_efficient_attention
 sparse_softmax = _sparse_softmax
 
 __all__ = [
@@ -2553,6 +2554,7 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
+    "scaled_dot_product_efficient_attention",
     "scaled_dot_product_efficient_attention_backward",
     "scaled_grouped_mm",
     "scaled_softmax_backward",
