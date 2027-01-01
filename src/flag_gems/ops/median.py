@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.ops.topk import _get_iinfo_val
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -80,17 +81,18 @@ def median_small_dim_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
 ):
-    out_offsets = tl.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    out_offsets = tle.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
     out_mask = out_offsets < total_outputs
     inner_offsets = out_offsets % inner_size
     outer_offsets = out_offsets // inner_size
 
+    inner_i64 = tl.cast(inner_size, tl.int64)
     reduction_offsets = tl.arange(0, BLOCK_N)
     sample_mask = (reduction_offsets[None, :] < reduction_size) & out_mask[:, None]
     sample_ptrs = (
         inp
-        + outer_offsets[:, None] * reduction_size * inner_size
-        + reduction_offsets[None, :] * inner_size
+        + outer_offsets[:, None] * reduction_size * inner_i64
+        + reduction_offsets[None, :] * inner_i64
         + inner_offsets[:, None]
     )
 
@@ -121,8 +123,8 @@ def median_small_dim_kernel(
         first_nan = tl.argmax(nan_i32, axis=1)
         nan_values = tl.load(
             inp
-            + outer_offsets * reduction_size * inner_size
-            + first_nan * inner_size
+            + outer_offsets * reduction_size * inner_i64
+            + first_nan * inner_i64
             + inner_offsets,
             mask=out_mask,
             other=0.0,
@@ -183,7 +185,7 @@ def median_bool_count_kernel(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    block_id = tl.program_id(0)
+    block_id = tle.program_id(0)
     offsets = block_id * BLOCK + tl.arange(0, BLOCK)
     valid = offsets < WIDTH
     data = tl.load(inp + offsets, mask=valid, other=False)
@@ -218,7 +220,7 @@ def median_bool_reduce_counts_kernel(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    block_id = tl.program_id(0)
+    block_id = tle.program_id(0)
     offsets = block_id * BLOCK + tl.arange(0, BLOCK)
     valid = offsets < WIDTH
     block_counts = tl.load(counts_in + offsets, mask=valid, other=0)
@@ -239,7 +241,7 @@ def median_bool_dim_count_chunks_kernel(
     chunks_per_output: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     out_offset = pid // chunks_per_output
     chunk_id = pid - out_offset * chunks_per_output
     out_mask = out_offset < total_outputs
@@ -280,8 +282,8 @@ def median_bool_dim_reduce_chunks_kernel(
     output_chunks: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    out_chunk = tl.program_id(1)
+    row = tle.program_id(0)
+    out_chunk = tle.program_id(1)
     chunk_offsets = out_chunk * BLOCK + tl.arange(0, BLOCK)
     valid = chunk_offsets < input_chunks
     in_base = row * input_chunks + chunk_offsets
@@ -313,7 +315,7 @@ def median_bool_dim_finish_kernel(
     chunks_per_output: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tle.program_id(0)
     chunk_offsets = tl.arange(0, BLOCK)
     valid = chunk_offsets < chunks_per_output
     base = row * chunks_per_output + chunk_offsets
@@ -343,7 +345,7 @@ def median_lastdim_sort_kernel(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tle.program_id(0)
     cols = tl.arange(0, BLOCK)
     valid = cols < WIDTH
     base = row_data + row * WIDTH
@@ -379,7 +381,7 @@ def median_int_lastdim_select_kernel(
     BLOCK: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tle.program_id(0)
     cols = tl.arange(0, BLOCK)
     valid = cols < WIDTH
     base = row_data + row * WIDTH
@@ -542,7 +544,7 @@ def median_radix_hist_kernel(
     byte over the elements whose already-resolved higher bytes equal the
     current prefix. Also records the first NaN's index for float inputs
     (ATen's median propagates NaN)."""
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     cols = pid * BLOCK + tl.arange(0, BLOCK)
     valid = cols < n_elements
     data = tl.load(inp + cols, mask=valid)
@@ -648,7 +650,7 @@ def median_f16_key_select_kernel(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tle.program_id(0)
     cols = tl.arange(0, BLOCK)
     valid = cols < WIDTH
     base = row_data + row * WIDTH
@@ -719,7 +721,7 @@ def median_fp32_key_select_kernel(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tle.program_id(0)
     cols = tl.arange(0, BLOCK)
     valid = cols < WIDTH
     base = row_data + row * WIDTH
@@ -768,7 +770,7 @@ def median_fp64_key_select_kernel(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tle.program_id(0)
     cols = tl.arange(0, BLOCK)
     valid = cols < WIDTH
     base = row_data + row * WIDTH
@@ -820,16 +822,17 @@ def median_f16_strided_key_select_kernel(
     BLOCK: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
 ):
-    out_offsets = tl.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    out_offsets = tle.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
     out_mask = out_offsets < total_outputs
     inner_offsets = out_offsets % inner_size
     outer_offsets = out_offsets // inner_size
+    inner_i64 = tl.cast(inner_size, tl.int64)
     cols = tl.arange(0, BLOCK)
     valid = (cols[None, :] < reduction_size) & out_mask[:, None]
     ptrs = (
         inp
-        + outer_offsets[:, None] * reduction_size * inner_size
-        + cols[None, :] * inner_size
+        + outer_offsets[:, None] * reduction_size * inner_i64
+        + cols[None, :] * inner_i64
         + inner_offsets[:, None]
     )
     data = tl.load(ptrs, mask=valid, other=0.0)
@@ -840,8 +843,8 @@ def median_f16_strided_key_select_kernel(
     first_nan = tl.argmax(nan_i32, axis=1)
     nan_value = tl.load(
         inp
-        + outer_offsets * reduction_size * inner_size
-        + first_nan * inner_size
+        + outer_offsets * reduction_size * inner_i64
+        + first_nan * inner_i64
         + inner_offsets,
         mask=out_mask,
         other=0.0,
@@ -869,8 +872,8 @@ def median_f16_strided_key_select_kernel(
     selected_key_first = tl.argmax(key_match.to(tl.int32), axis=1)
     selected_value = tl.load(
         inp
-        + outer_offsets * reduction_size * inner_size
-        + selected_key_first * inner_size
+        + outer_offsets * reduction_size * inner_i64
+        + selected_key_first * inner_i64
         + inner_offsets,
         mask=out_mask,
         other=0.0,
@@ -894,16 +897,17 @@ def median_fp32_strided_key_select_kernel(
     BLOCK: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
 ):
-    out_offsets = tl.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    out_offsets = tle.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
     out_mask = out_offsets < total_outputs
     inner_offsets = out_offsets % inner_size
     outer_offsets = out_offsets // inner_size
+    inner_i64 = tl.cast(inner_size, tl.int64)
     cols = tl.arange(0, BLOCK)
     valid = (cols[None, :] < reduction_size) & out_mask[:, None]
     ptrs = (
         inp
-        + outer_offsets[:, None] * reduction_size * inner_size
-        + cols[None, :] * inner_size
+        + outer_offsets[:, None] * reduction_size * inner_i64
+        + cols[None, :] * inner_i64
         + inner_offsets[:, None]
     )
     data = tl.load(ptrs, mask=valid, other=0.0)
@@ -914,8 +918,8 @@ def median_fp32_strided_key_select_kernel(
     first_nan = tl.argmax(nan_i32, axis=1)
     nan_value = tl.load(
         inp
-        + outer_offsets * reduction_size * inner_size
-        + first_nan * inner_size
+        + outer_offsets * reduction_size * inner_i64
+        + first_nan * inner_i64
         + inner_offsets,
         mask=out_mask,
         other=0.0,
@@ -943,8 +947,8 @@ def median_fp32_strided_key_select_kernel(
     selected_key_first = tl.argmax(key_match.to(tl.int32), axis=1)
     selected_value = tl.load(
         inp
-        + outer_offsets * reduction_size * inner_size
-        + selected_key_first * inner_size
+        + outer_offsets * reduction_size * inner_i64
+        + selected_key_first * inner_i64
         + inner_offsets,
         mask=out_mask,
         other=0.0,
@@ -1467,7 +1471,7 @@ def median_backward_count_kernel(
     n_elements,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = tle.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = offsets < n_elements
     data = tl.load(inp + offsets, mask=valid, other=0.0)
     median_value = tl.load(value)
@@ -1487,7 +1491,7 @@ def median_backward_write_kernel(
     n_elements,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = tle.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = offsets < n_elements
     data = tl.load(inp + offsets, mask=valid, other=0.0)
     median_value = tl.load(value)
@@ -1516,10 +1520,10 @@ def median_dim_backward_kernel(
     launch is needed: an element keeps ``grad_values`` only when its offset
     along ``dim`` equals the median index the forward saved for that slice.
     """
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = tle.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = offsets < total_elements
     inner_offsets = offsets % inner_size
-    outer_offsets = offsets // (reduction_size * inner_size)
+    outer_offsets = offsets // (tl.cast(reduction_size, tl.int64) * inner_size)
     dim_offsets = (offsets // inner_size) % reduction_size
     src = outer_offsets * inner_size + inner_offsets
     grad = tl.load(grad_values + src, mask=valid, other=0.0)

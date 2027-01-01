@@ -23,6 +23,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ logger = logging.getLogger(__name__)
 def _huber_loss_element_kernel(
     x_ptr, y_ptr, out_ptr, n_elements, delta, BLOCK_SIZE: tl.constexpr
 ):
-    pid = tl.program_id(axis=0)
+    pid = tle.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
@@ -58,7 +59,7 @@ def _huber_loss_reduce_kernel(
 ):
     # Stage 1: compute the per-element huber loss and store one partial sum
     # per program into `mid`. No atomics -- avoids serialization.
-    pid = tl.program_id(axis=0)
+    pid = tle.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements

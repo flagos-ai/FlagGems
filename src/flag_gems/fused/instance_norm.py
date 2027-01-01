@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.type_utils import get_accumulator_dtype
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ def instance_norm_persistent_kernel(
 ):
     # using 1d tile makes code clean
     # Map the program id to the row of X and Y it should compute.
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     m_mask = pid < M
     c_offsets = pid % C
 
@@ -107,7 +108,7 @@ def instance_norm_persistent_kernel_multiline(
     HAS_WEIGHT_BIAS: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     m_offsets = pid * TILE_M + tl.arange(0, TILE_M)
     m_mask = m_offsets < M
     c_offsets = m_offsets % C
@@ -160,7 +161,7 @@ def instance_norm_loop_kernel(
     HAS_WEIGHT_BIAS: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     m_mask = pid < M
     c_offsets = pid % C
 
@@ -255,7 +256,7 @@ def instance_norm_use_running_stats_kernel(
 ):
     # using 1d tile makes code clean
     # Map the program id to the row of X and Y it should compute.
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     m_mask = pid < M
     c_offsets = pid % C
 
@@ -294,7 +295,7 @@ def update_running_stats_kernel(
     BLOCK_BATCH_SIZE: tl.constexpr = 1,
     BLOCK_CHANNEL_SIZE: tl.constexpr = 2048,
 ):
-    cid = tl.program_id(0) * BLOCK_CHANNEL_SIZE + tl.arange(0, BLOCK_CHANNEL_SIZE)
+    cid = tle.program_id(0) * BLOCK_CHANNEL_SIZE + tl.arange(0, BLOCK_CHANNEL_SIZE)
     col_mask = cid < C
     running_mean = tl.load(running_mean_ptr + cid, mask=col_mask).to(tl.float32)
     running_var = tl.load(running_var_ptr + cid, mask=col_mask).to(tl.float32)
@@ -348,7 +349,7 @@ def instance_norm_backward_kernel(
     BLOCK_COL_SIZE: tl.constexpr,
     HAS_WEIGHT_BIAS: tl.constexpr,
 ):
-    pid = tl.program_id(0) * BLOCK_ROW_SIZE + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
+    pid = tle.program_id(0) * BLOCK_ROW_SIZE + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
     c_offsets = pid % C
     row_mask = pid < M
     dY += pid * N
@@ -415,7 +416,7 @@ def weight_bias_backward_kernel(
     BLOCK_BATCH_SIZE: tl.constexpr,
     BLOCK_COL_SIZE: tl.constexpr,
 ):
-    cid = tl.program_id(0)[None]
+    cid = tle.program_id(0)[None]
     cid = cid[:, None]
     dW += cid
     dB += cid
