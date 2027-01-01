@@ -19,6 +19,20 @@ import flag_gems
 
 from . import base, consts
 
+_GENERIC_RECIPROCAL = pytest.mark.skipif(
+    flag_gems.vendor_name in ("cambricon", "enflame", "kunlunxin", "tsingmicro"),
+    reason=(
+        "these backends register a reciprocal that takes real values only; the "
+        "native reciprocal of a complex tensor was not tried on Enflame either "
+        "(aten::neg of a complex tensor aborts the process there, "
+        "tests/test_detach_copy.py)"
+    ),
+)
+_COMPLEX_SUPPORTED = pytest.mark.skipif(
+    not flag_gems.runtime.device.support_complex,
+    reason="Complex tensors are not supported on this backend",
+)
+
 
 @pytest.mark.reciprocal
 @pytest.mark.skipif(
@@ -31,6 +45,18 @@ def test_reciprocal():
     bench.run()
 
 
+@_GENERIC_RECIPROCAL
+@_COMPLEX_SUPPORTED
+@pytest.mark.reciprocal
+def test_reciprocal_complex():
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="reciprocal_complex",
+        torch_op=torch.reciprocal,
+        dtypes=consts.COMPLEX_DTYPES,
+    )
+    bench.run()
+
+
 @pytest.mark.reciprocal_backward
 def test_reciprocal_backward():
     bench = base.UnaryPointwiseBenchmark(
@@ -38,6 +64,30 @@ def test_reciprocal_backward():
         torch_op=torch.reciprocal,
         gems_op=flag_gems.reciprocal,
         dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()
+
+
+class ReciprocalComplexBackwardBenchmark(base.UnaryPointwiseBenchmark):
+    def unpack_to_args_kwargs(self, input_tuple):
+        # The base class marks floating point inputs only: a complex one needs it too.
+        args, kwargs = super().unpack_to_args_kwargs(input_tuple)
+        for arg in args:
+            if torch.is_tensor(arg) and arg.is_complex():
+                arg.requires_grad_(True)
+        return args, kwargs
+
+
+@_GENERIC_RECIPROCAL
+@_COMPLEX_SUPPORTED
+@pytest.mark.reciprocal_backward
+def test_reciprocal_complex_backward():
+    bench = ReciprocalComplexBackwardBenchmark(
+        op_name="reciprocal_complex_backward",
+        torch_op=torch.reciprocal,
+        gems_op=flag_gems.reciprocal,
+        dtypes=consts.COMPLEX_DTYPES,
         is_backward=True,
     )
     bench.run()

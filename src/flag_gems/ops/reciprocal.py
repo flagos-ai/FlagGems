@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.neg import neg_func
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
@@ -41,7 +42,118 @@ def reciprocal_func(x, DTYPE: tl.constexpr):
     return 1.0 / x.to(DTYPE)
 
 
+@pointwise_dynamic(
+    is_tensor=[True, True],
+    num_outputs=2,
+    promotion_methods=[(0, 1, "DEFAULT"), (0, 1, "DEFAULT")],
+)
+@triton.jit
+def reciprocal_complex_func(ar, ai):
+    # Smith's method: the ratio of the two components is at most 1, so a component
+    # too large to be squared does not overflow on the way to a tiny result. The
+    # parts are combined as ATen combines them, which also gives a zero its sign.
+    compute: tl.constexpr = tl.float64 if ar.dtype == tl.float64 else tl.float32
+    a = ar.to(compute)
+    b = ai.to(compute)
+    by_real = tl.abs(a) >= tl.abs(b)
+    ratio = tl.where(by_real, b / a, a / b)
+    denominator = tl.where(by_real, a + b * ratio, b + a * ratio)
+    real = tl.where(by_real, 1.0, ratio + 0.0) / denominator
+    imag = tl.where(by_real, 0.0 - ratio, -1.0) / denominator
+    # 1 / (0 + 0j) is an infinity with an undefined phase. ATen divides 1 and 0
+    # by |a| and |b| there, with |x| taken as ``x < 0 ? -x : x``, so that a
+    # negative zero keeps its sign; the formulas above give NaN twice.
+    zero = (a == 0.0) & (b == 0.0)
+    real = tl.where(zero, 1.0 / tl.where(a < 0, -a, a), real)
+    imag = tl.where(zero, 0.0 / tl.where(b < 0, -b, b), imag)
+    # ATen gives the reciprocal (0, 0) of a value with one infinite component. With
+    # a NaN or two infinite components, every part is NaN there, as it is here.
+    infinite = tl.abs(a) == float("inf")
+    other_infinite = tl.abs(b) == float("inf")
+    one_infinite = (
+        (infinite | other_infinite) & ~(infinite & other_infinite) & (a == a) & (b == b)
+    )
+    real = tl.where(one_infinite, 0.0, real)
+    imag = tl.where(one_infinite, 0.0, imag)
+    return real, imag
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, True, True],
+    num_outputs=2,
+    promotion_methods=[(0, 1, 2, 3, "DEFAULT"), (0, 1, 2, 3, "DEFAULT")],
+)
+@triton.jit
+def reciprocal_complex_backward_func(gr, gi, rr, ri):
+    # The derivative of 1 / z is reached through its conjugate: -grad * conj(result) squared.
+    compute: tl.constexpr = tl.float64 if gr.dtype == tl.float64 else tl.float32
+    g_real = -gr.to(compute)
+    g_imag = -gi.to(compute)
+    conj_real = rr.to(compute)
+    conj_imag = -ri.to(compute)
+    t_real = g_real * conj_real - g_imag * conj_imag
+    t_imag = g_real * conj_imag + g_imag * conj_real
+    return (
+        t_real * conj_real - t_imag * conj_imag,
+        t_real * conj_imag + t_imag * conj_real,
+    )
+
+
+def _reciprocal_complex_planes(source, out):
+    """Write the reciprocal of the complex tensor ``source`` into ``out``, both through their planes."""
+    read = torch.view_as_real(source)
+    write = torch.view_as_real(out)
+    reciprocal_complex_func(
+        read[..., 0], read[..., 1], out0=write[..., 0], out1=write[..., 1]
+    )
+
+
+def _physical_view(tensor):
+    """``tensor`` as a view of its storage, without a lazy conjugate or negative bit.
+
+    The bits are cleared on a new view, never on the caller's tensor: ``conj`` and
+    ``resolve_conj`` are registered operators, and the former returns a copy.
+    """
+    if not (tensor.is_conj() or tensor.is_neg()):
+        return tensor
+    view = tensor.as_strided(tensor.shape, tensor.stride(), tensor.storage_offset())
+    torch._C._set_conj(view, False)
+    torch._C._set_neg(view, False)
+    return view
+
+
+def _without_lazy_bits(tensor):
+    """The tensor that a view with a lazy conjugate or negative bit stands for.
+
+    The kernels read the storage as it is, and ``view_as_real`` refuses the conjugate bit.
+    """
+    if not (tensor.is_conj() or tensor.is_neg()):
+        return tensor
+    physical = _physical_view(tensor)
+    if not tensor.is_complex():
+        # The copy kernel of some backends leaves the negative bit out. The negation
+        # kernel reads the storage and gives it the sign on every one of them.
+        return neg_func(physical)
+    materialised = torch.empty_like(tensor)
+    materialised.copy_(tensor)
+    return materialised
+
+
 def _reciprocal_impl(A, out=None):
+    if out is None:
+        # Out of place, the values the view stands for are read.
+        A = _without_lazy_bits(A)
+    if A.is_complex():
+        if out is None:
+            out = torch.empty_like(A)
+            _reciprocal_complex_planes(A, out)
+        else:
+            # In place, the kernel reads and writes the storage under the view, as
+            # on master. The reciprocal commutes with the conjugate and the
+            # negative, so the view then stands for the reciprocal of its values.
+            physical = _physical_view(A)
+            _reciprocal_complex_planes(physical, physical)
+        return out
     compute, result = promoted_dtypes(A, kind="INT_TO_FLOAT")
     output = pointwise_output((A,), result, out)
     if compute == result == output.dtype == torch.float64 and A.device.type == "npu":
@@ -118,6 +230,23 @@ def reciprocal_backward(grad_output: torch.Tensor, result: torch.Tensor):
     if n_elements == 0:
         return grad_input
 
+    grad_output = _without_lazy_bits(grad_output)
+    result = _without_lazy_bits(result)
+
+    if grad_output.is_complex():
+        grad = torch.view_as_real(grad_output)
+        saved = torch.view_as_real(result)
+        write = torch.view_as_real(grad_input)
+        reciprocal_complex_backward_func(
+            grad[..., 0],
+            grad[..., 1],
+            saved[..., 0],
+            saved[..., 1],
+            out0=write[..., 0],
+            out1=write[..., 1],
+        )
+        return grad_input
+
     if (
         grad_output.device.type == "npu"
         and result.device == grad_output.device
@@ -172,12 +301,7 @@ class ReciprocalFunction(torch.autograd.Function):
 
 def reciprocal(A):
     logger.debug("GEMS RECIPROCAL")
-    if (
-        isinstance(A, torch.Tensor)
-        and A.requires_grad
-        and torch.is_grad_enabled()
-        and not A.is_complex()
-    ):
+    if isinstance(A, torch.Tensor) and A.requires_grad and torch.is_grad_enabled():
         return ReciprocalFunction.apply(A)
     return _reciprocal_impl(A)
 
