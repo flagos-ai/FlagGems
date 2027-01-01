@@ -942,6 +942,9 @@ from .multi_margin_loss import (
 from .multilabel_margin_loss import multilabel_margin_loss
 from .multilabel_margin_loss_backward import multilabel_margin_loss_backward
 from .multilabel_margin_loss_forward import multilabel_margin_loss_forward
+from .multilabel_margin_loss_forward_backward import (  # noqa: F401
+    multilabel_margin_loss_forward_backward,
+)
 from .multinomial import multinomial
 from .multiply import multiply
 from .multiply_ import multiply_
@@ -2378,6 +2381,7 @@ __all__ = [
     "multilabel_margin_loss",
     "multilabel_margin_loss_backward",
     "multilabel_margin_loss_forward",
+    "multilabel_margin_loss_forward_backward",
     "multinomial",
     "multiply",
     "multiply_",

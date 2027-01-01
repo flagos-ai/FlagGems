@@ -987,6 +987,24 @@ log_softmax_out:
     - [64, 512, 512]
   shape_desc: "(B), M, N"
 
+multilabel_margin_loss_forward:
+  shapes:
+    - [64, 64]
+    - [256, 64]
+    - [64, 512]
+    - [256, 512]
+    - [64, 1024]
+  shape_desc: "N, C"
+
+multilabel_margin_loss_forward_backward:
+  shapes:
+    - [64, 64]
+    - [256, 64]
+    - [64, 512]
+    - [256, 512]
+    - [64, 1024]
+  shape_desc: "N, C"
+
 # max_pool2d_with_indices benchmark shapes (N, C, H, W), same as the
 # _MAX_POOL2D_SHAPES_4D list in benchmark/test_max_pool2d.py.
 max_pool2d_with_indices:
