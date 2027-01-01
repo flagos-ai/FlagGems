@@ -93,6 +93,7 @@ from .as_strided_scatter import as_strided_scatter
 from .asin import asin
 from .asin_ import asin_
 from .asinh_ import asinh_
+from .atan2 import atan2
 from .atan2_ import atan2_
 from .atanh_ import atanh_
 from .attention import (  # noqa: F401
@@ -821,6 +822,7 @@ __all__ = [
     "asin",
     "asin_",
     "asinh_",
+    "atan2",
     "atan2_",
     "atanh_",
     "avg_pool3d",
