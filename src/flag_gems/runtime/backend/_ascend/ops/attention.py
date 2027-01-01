@@ -122,18 +122,20 @@ def _attn_fwd_inner(
                 qk = qk * qk_scale * LOG2E + tl.where(mask, 0, -1.0e6)
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk -= m_ij[:, None]
+            safe_m_ij = tl.where(m_ij != -float("inf"), m_ij, 0.0)
+            qk -= safe_m_ij[:, None]
         else:
             qk *= qk_scale * LOG2E
             if HAS_ATTN_MASK:
-                qk = qk + attn_mask
+                qk = qk + attn_mask * LOG2E
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
+            safe_m_ij = tl.where(m_ij != -float("inf"), m_ij, 0.0)
+            qk = qk - safe_m_ij[:, None]
 
         p = tl.math.exp2(qk)
         l_ij = tl.sum(p, 1)
         # -- update m_i and l_i
-        alpha = tl.math.exp2(m_i - m_ij)
+        alpha = tl.math.exp2(m_i - safe_m_ij)
         l_i = l_i * alpha + l_ij
         # -- update output accumulator --
         acc = acc * alpha[:, None]
@@ -791,13 +793,15 @@ def _attn_fwd_d256_inner(
                 qk = qk * qk_scale * LOG2E + tl.where(mask, 0, -1.0e6)
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk -= m_ij[:, None]
+            safe_m_ij = tl.where(m_ij != -float("inf"), m_ij, 0.0)
+            qk -= safe_m_ij[:, None]
         else:
             qk *= qk_scale * LOG2E
             if HAS_ATTN_MASK:
-                qk = qk + attn_mask
+                qk = qk + attn_mask * LOG2E
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
+            safe_m_ij = tl.where(m_ij != -float("inf"), m_ij, 0.0)
+            qk = qk - safe_m_ij[:, None]
 
         p = tl.math.exp2(qk)
         # Preserve FP32 probabilities for the online normalization sum.
@@ -812,7 +816,7 @@ def _attn_fwd_d256_inner(
         # Start PV before the independent vector updates to the softmax state.
         pv = tl.dot(p, value, allow_tf32=False)
         l_ij = tl.sum(p_full, 1)
-        alpha = tl.math.exp2(m_i - m_ij)
+        alpha = tl.math.exp2(m_i - safe_m_ij)
         l_i = l_i * alpha + l_ij
         acc = acc * alpha[:, None] + pv
         # update m_i and l_i
@@ -1442,7 +1446,9 @@ def _aligned_d256_forward(
     if attn_mask is not None:
         HAS_ATTN_MASK = True
         if attn_mask.dtype == torch.bool:
-            attn_mask = attn_mask.to(query.dtype) * -1.0e6
+            attn_mask = torch.zeros_like(attn_mask, dtype=torch.float32).masked_fill_(
+                ~attn_mask, float("-inf")
+            )
         stride_attn_mask_batch = attn_mask.stride(0)
         stride_attn_mask_head = attn_mask.stride(1)
         stride_attn_mask_q_seqlen = attn_mask.stride(2)
@@ -1846,7 +1852,9 @@ def scaled_dot_product_attention_forward(
     if attn_mask is not None:
         HAS_ATTN_MASK = True
         if attn_mask.dtype == torch.bool:
-            attn_mask = attn_mask.to(query.dtype) * -1.0e6
+            attn_mask = torch.zeros_like(attn_mask, dtype=torch.float32).masked_fill_(
+                ~attn_mask, float("-inf")
+            )
         # The kernel indexes [B, H_q, S_q, S_k], so singleton and omitted
         # mask dimensions must have zero stride after broadcasting.
         (
