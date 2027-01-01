@@ -16,7 +16,9 @@
 """Euclidean distance (pairwise L2) for 2D inputs, Triton Ascend implementation.
 
 out[i, j] = sqrt( sum_d (x1[i, d] - x2[j, d])^2 )
-x1: (N, D), x2: (M, D), out: (N, M), all fp32 row-major contiguous.
+x1: (N, D), x2: (M, D), out: (N, M) share one dtype (fp16, bf16 or fp32) and are
+row-major contiguous. The differences are squared and summed in fp32 whatever the
+input dtype.
 
 Direct form: each program owns a tile of the output [BM rows of x1] x
 [CHUNK cols of x2]. The x2 tile [CHUNK, BLOCK_D] is loaded once into
@@ -56,22 +58,29 @@ def _euclidean_dist_kernel(
     d_mask = d_offsets < D
 
     # Load the x2 tile [CHUNK, BLOCK_D] once; reuse across all BM x1 rows.
+    # Squares and sums are fp32: an fp16 square overflows once |x1 - x2| > 256.
     x2_tile = tl.load(
         x2_ptr + m_offsets[:, None] * D + d_offsets[None, :],
         mask=m_mask[:, None] & d_mask[None, :],
         other=0.0,
-    )
+    ).to(tl.float32)
 
     for i in tl.static_range(BM):
         n = pid_n * BM + i
         if n < N:
             # Load one x1 row [BLOCK_D]; masked d-lanes are 0 so padded
             # lanes contribute exactly (0 - 0) = 0 to the sum.
-            x1_row = tl.load(x1_ptr + n * D + d_offsets, mask=d_mask, other=0.0)
+            x1_row = tl.load(x1_ptr + n * D + d_offsets, mask=d_mask, other=0.0).to(
+                tl.float32
+            )
             diff = x1_row[None, :] - x2_tile  # [CHUNK, BLOCK_D]
             acc = tl.sum(diff * diff, axis=1)  # [CHUNK]
             dist = tl.sqrt(acc)
-            tl.store(out_ptr + n * M + m_offsets, dist, mask=m_mask)
+            tl.store(
+                out_ptr + n * M + m_offsets,
+                dist.to(out_ptr.dtype.element_ty),
+                mask=m_mask,
+            )
 
 
 @triton.jit
@@ -106,12 +115,18 @@ def _euclidean_dist_chunked_kernel(
                     x2_ptr + m_offsets[:, None] * D + d_off[None, :],
                     mask=m_mask[:, None] & d_ok[None, :],
                     other=0.0,
+                ).to(tl.float32)
+                x1_row = tl.load(x1_ptr + n * D + d_off, mask=d_ok, other=0.0).to(
+                    tl.float32
                 )
-                x1_row = tl.load(x1_ptr + n * D + d_off, mask=d_ok, other=0.0)
                 diff = x1_row[None, :] - x2_tile
                 acc += tl.sum(diff * diff, axis=1)
             dist = tl.sqrt(acc)
-            tl.store(out_ptr + n * M + m_offsets, dist, mask=m_mask)
+            tl.store(
+                out_ptr + n * M + m_offsets,
+                dist.to(out_ptr.dtype.element_ty),
+                mask=m_mask,
+            )
 
 
 def _next_pow2(n):
@@ -119,6 +134,11 @@ def _next_pow2(n):
     while p < n:
         p <<= 1
     return p
+
+
+# A program keeps four CHUNK x BLOCK_D fp32 tiles and one BLOCK_D row in UB. The
+# product is capped so both kernels fit the 192 KiB UB of Ascend 910B.
+_UB_TILE_ELEMENTS = 8192
 
 
 def euclidean_dist(x1, x2):
@@ -137,10 +157,14 @@ def euclidean_dist(x1, x2):
     else:
         CHUNK = 16
 
+    if D <= 1024:
+        BLOCK_D = _next_pow2(D)
+    else:
+        BLOCK_D = 1024
+    CHUNK = min(CHUNK, _UB_TILE_ELEMENTS // BLOCK_D)
     grid = (triton.cdiv(M, CHUNK), triton.cdiv(N, BM))
 
     if D <= 1024:
-        BLOCK_D = _next_pow2(D)
         _euclidean_dist_kernel[grid](
             x1,
             x2,
@@ -153,7 +177,6 @@ def euclidean_dist(x1, x2):
             BM=BM,
         )
     else:
-        BLOCK_D = 1024
         _euclidean_dist_chunked_kernel[grid](
             x1,
             x2,
