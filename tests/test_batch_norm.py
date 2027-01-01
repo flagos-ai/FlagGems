@@ -38,6 +38,10 @@ SHAPES = [
 ]
 
 
+def _cpu_batch_norm_ref_input(tensor):
+    return None if tensor is None else tensor.cpu().double()
+
+
 @pytest.mark.native_batch_norm
 # Cover representative 3D and 4D batch-normalization inputs.
 @pytest.mark.parametrize("shape", [(4, 3, 8, 8), (2, 4, 16)])
@@ -55,11 +59,24 @@ def test_native_batch_norm(shape, dtype, affine, caplog):
     running_mean = torch.zeros(channel_count, dtype=dtype, device=flag_gems.device)
     running_var = torch.ones(channel_count, dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp, True)
-    ref_weight = utils.to_reference(weight, True)
-    ref_bias = utils.to_reference(bias, True)
-    ref_running_mean = utils.to_reference(running_mean, True)
-    ref_running_var = utils.to_reference(running_var, True)
+    if flag_gems.vendor_name == "ascend" and not cfg.TO_CPU:
+        # Ascend may save variance instead of invstd in the third output.
+        # Use CPU ATen for the full training reference, including running stats.
+        ref_inp = _cpu_batch_norm_ref_input(inp)
+        ref_weight = _cpu_batch_norm_ref_input(weight)
+        ref_bias = _cpu_batch_norm_ref_input(bias)
+        ref_running_mean = _cpu_batch_norm_ref_input(running_mean)
+        ref_running_var = _cpu_batch_norm_ref_input(running_var)
+    else:
+        ref_inp = utils.to_reference(inp, True)
+        ref_weight = utils.to_reference(weight, True)
+        ref_bias = utils.to_reference(bias, True)
+        ref_running_mean = utils.to_reference(running_mean, True)
+        ref_running_var = utils.to_reference(running_var, True)
+    if flag_gems.vendor_name == "kunlunxin" and not cfg.TO_CPU:
+        # FP32 references can alias the inputs, and native updates both in place.
+        ref_running_mean = ref_running_mean.clone()
+        ref_running_var = ref_running_var.clone()
     ref_result = torch.ops.aten.native_batch_norm.default(
         ref_inp,
         ref_weight,
@@ -95,7 +112,15 @@ def test_native_batch_norm(shape, dtype, affine, caplog):
     utils.gems_assert_close(result[1], ref_result[1], dtype, reduce_dim=reduce_dim)
     utils.gems_assert_close(result[2], ref_result[2], dtype, reduce_dim=reduce_dim)
     utils.gems_assert_close(running_mean, ref_running_mean, dtype)
-    utils.gems_assert_close(running_var, ref_running_var, dtype)
+    if flag_gems.vendor_name == "kunlunxin" and not cfg.TO_CPU:
+        # Native XPU updates running_var with the biased batch variance.
+        # Recompute the unbiased update from the initial ones and momentum 0.1.
+        sample_dims = (0, *range(2, inp.ndim))
+        batch_var = inp.cpu().float().var(dim=sample_dims, unbiased=True)
+        expected_running_var = 0.9 + 0.1 * batch_var
+        utils.gems_assert_close(running_var, expected_running_var, dtype)
+    else:
+        utils.gems_assert_close(running_var, ref_running_var, dtype)
 
 
 @pytest.mark.batch_norm
@@ -244,16 +269,28 @@ def test_native_batch_norm_no_running_stats(shape, dtype, affine):
     )
     bias = torch.randn_like(weight) if affine else None
 
-    ref_result = torch.ops.aten.native_batch_norm.default(
-        utils.to_reference(inp, True),
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
-        None,
-        None,
-        True,
-        0.1,
-        1e-5,
-    )
+    if flag_gems.vendor_name == "ascend" and not cfg.TO_CPU:
+        ref_result = torch.ops.aten.native_batch_norm.default(
+            _cpu_batch_norm_ref_input(inp),
+            _cpu_batch_norm_ref_input(weight),
+            _cpu_batch_norm_ref_input(bias),
+            None,
+            None,
+            True,
+            0.1,
+            1e-5,
+        )
+    else:
+        ref_result = torch.ops.aten.native_batch_norm.default(
+            utils.to_reference(inp, True),
+            utils.to_reference(weight, True),
+            utils.to_reference(bias, True),
+            None,
+            None,
+            True,
+            0.1,
+            1e-5,
+        )
 
     result = flag_gems.native_batch_norm(
         inp,

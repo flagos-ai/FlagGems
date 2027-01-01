@@ -563,6 +563,13 @@ def native_batch_norm(
     """
     logger.debug("GEMS_KUNLUNXIN NATIVE_BATCH_NORM")
 
+    has_rm = running_mean is not None
+    has_rv = running_var is not None
+    if has_rm != has_rv:
+        raise ValueError(
+            "running_mean and running_var must either both be None or neither be None"
+        )
+
     input_3d = make_3d_for_bn(input)
     if not input_3d.is_contiguous():
         input_3d = input_3d.contiguous()
@@ -575,8 +582,6 @@ def native_batch_norm(
     save_inv_std = torch.empty_like(save_mean)
 
     training = bool(training)
-    has_rm = running_mean is not None
-    has_rv = running_var is not None
     if not training and not (has_rm and has_rv):
         return output.view_as(input), save_mean, save_inv_std
     if count == 0 or n_slices == 0:
