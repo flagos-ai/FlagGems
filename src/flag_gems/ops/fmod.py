@@ -109,6 +109,16 @@ def _fmod_impl(A, B, out=None):
             from flag_gems.runtime.backend._ascend.fmod_fp32 import fmod_low_tensor
 
             return fmod_low_tensor(A, B, compute, out0=output)
+        if result == output.dtype == torch.float64 and A.device.type == "npu":
+            from flag_gems.runtime.backend._ascend.fmod_fp64 import (
+                SIGNED_FP64_SOURCE_DTYPES,
+                tensor_forward,
+            )
+
+            if (A.dtype == torch.float64 or A.dtype in SIGNED_FP64_SOURCE_DTYPES) and (
+                B.dtype == torch.float64 or B.dtype in SIGNED_FP64_SOURCE_DTYPES
+            ):
+                return tensor_forward(A, B, output)
         return fmod_func(A, B, compute, out0=output)
     if result == output.dtype == torch.float64 and A.device.type == "npu":
         from flag_gems.runtime.backend._ascend.fmod_fp64 import (
@@ -126,6 +136,12 @@ def _fmod_impl(A, B, out=None):
         and (_MUSA_FMOD_WIDE_SCALAR or A.numel() == 1)
     ):
         scalar_dtype = torch.float32
+    # Scalar overloads use wrapped-number semantics.  Narrow floating
+    # divisors are rounded to the promoted storage dtype before the kernel
+    # widens them for arithmetic (for example BF16 -0.999 becomes -1.0).
+    scalar_round_dtype = output.dtype if out is not None else result
+    if scalar_round_dtype in (torch.float16, torch.bfloat16):
+        B = torch.tensor(B, dtype=scalar_round_dtype).item()
     scalar, is_bits = scalar_payload(B, scalar_dtype)
     return fmod_func_tensor_scalar(
         A, scalar, kernel_dtype(scalar_dtype), is_bits, out0=output

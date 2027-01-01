@@ -242,6 +242,11 @@ def fmod_scalar_(A, B):
     pow2 = False
     double = A.dtype == torch.float64
     if A.is_floating_point():
+        # In-place scalar overloads retain the input storage dtype when
+        # wrapping a Python divisor. Round narrow floating scalars before
+        # widening into the binary decomposition below.
+        if A.dtype in (torch.float16, torch.bfloat16):
+            B = torch.tensor(B, dtype=A.dtype).item()
         d = abs(float(B))
         if not d or math.isnan(d):
             ey = 2049 if double else 257

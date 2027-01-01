@@ -66,7 +66,7 @@ def test_fmod_scalar_inplace_ascend(shape, scalar, dtype):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = scalar if scalar != 0 else 1.0
     ref_inp1 = to_reference(inp1.clone(), True)
-    ref_out = ref_fmod(ref_inp1, inp2)
+    ref_out = ref_fmod(ref_inp1, inp2, scalar_dtype=dtype)
     res_out = flag_gems.fmod_scalar_(inp1, inp2)
     atol = 1e-3 if abs(scalar) < 0.01 else 1e-4
     gems_assert_close(res_out, ref_out, dtype, atol=atol)

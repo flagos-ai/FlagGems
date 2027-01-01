@@ -84,20 +84,11 @@ def _input_binary64_bits(value, NEG_IN: tl.constexpr, SOURCE_INT_BITS: tl.conste
         return bits | tl.where(negative, -0x8000000000000000, 0)
 
 
-@pointwise_dynamic(
-    is_tensor=[True, False, False, False, False],
-    dtypes=[None, None, tl.constexpr, tl.constexpr, tl.constexpr],
-    promotion_methods=[(0, "DEFAULT")],
-)
 @triton.jit
-def _fmod_fp64_scalar_bits(
-    x, y, NEG_IN: tl.constexpr, NEG_OUT: tl.constexpr, SOURCE_INT_BITS: tl.constexpr
-):
+def _fmod_fp64_bits(x, y, NEG_OUT: tl.constexpr):
     sign_mask: tl.constexpr = -0x8000000000000000
     inf: tl.constexpr = 0x7FF0000000000000
     quiet: tl.constexpr = 0x0008000000000000
-    x = _input_binary64_bits(x, NEG_IN, SOURCE_INT_BITS)
-    y = y.to(tl.int64)
     ax = x & 0x7FFFFFFFFFFFFFFF
     ay = y & 0x7FFFFFFFFFFFFFFF
     reduce = (ax >= ay) & (ax < inf) & (ay > 0) & (ay < inf)
@@ -126,6 +117,47 @@ def _fmod_fp64_scalar_bits(
     return result
 
 
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, "DEFAULT")],
+)
+@triton.jit
+def _fmod_fp64_scalar_bits(
+    x, y, NEG_IN: tl.constexpr, NEG_OUT: tl.constexpr, SOURCE_INT_BITS: tl.constexpr
+):
+    x = _input_binary64_bits(x, NEG_IN, SOURCE_INT_BITS)
+    return _fmod_fp64_bits(x, y.to(tl.int64), NEG_OUT)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False, False, False, False],
+    dtypes=[
+        None,
+        None,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+    ],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
+@triton.jit
+def _fmod_fp64_tensor_bits(
+    x,
+    y,
+    NEG_X: tl.constexpr,
+    NEG_Y: tl.constexpr,
+    NEG_OUT: tl.constexpr,
+    SOURCE_INT_BITS_X: tl.constexpr,
+    SOURCE_INT_BITS_Y: tl.constexpr,
+):
+    x = _input_binary64_bits(x, NEG_X, SOURCE_INT_BITS_X)
+    y = _input_binary64_bits(y, NEG_Y, SOURCE_INT_BITS_Y)
+    return _fmod_fp64_bits(x, y, NEG_OUT)
+
+
 def _raw_bits(tensor):
     # Same itemsize preserves storage, offsets and strides.
     physical = tensor._neg_view() if tensor.is_neg() else tensor
@@ -145,5 +177,22 @@ def scalar_forward(inp, value, out):
         storage, int_bits = source_storage(inp)
         _fmod_fp64_scalar_bits(
             storage, bits, inp.is_neg(), out.is_neg(), int_bits, out0=_raw_bits(out)
+        )
+    return out
+
+
+def tensor_forward(lhs, rhs, out):
+    if out.numel() != 0:
+        lhs_storage, lhs_int_bits = source_storage(lhs)
+        rhs_storage, rhs_int_bits = source_storage(rhs)
+        _fmod_fp64_tensor_bits(
+            lhs_storage,
+            rhs_storage,
+            lhs.is_neg(),
+            rhs.is_neg(),
+            out.is_neg(),
+            lhs_int_bits,
+            rhs_int_bits,
+            out0=_raw_bits(out),
         )
     return out
