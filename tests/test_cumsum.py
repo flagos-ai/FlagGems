@@ -374,8 +374,16 @@ def test_cumsum_scalar_invalid_dim():
     and flag_gems.vendor_name not in ("kunlunxin",),
     reason="Backend does not yet expose the shared 0-D contract",
 )
-def test_cumsum_out_scalar(dim):
-    inp = torch.tensor(2, dtype=torch.int32, device=flag_gems.device)
+@pytest.mark.parametrize(
+    "input_dtype, dtype, out_dtype",
+    [
+        (torch.int32, None, torch.int64),
+        (torch.int32, torch.int32, torch.int32),
+        (torch.float16, torch.float32, torch.float32),
+    ],
+)
+def test_cumsum_out_scalar(dim, input_dtype, dtype, out_dtype):
+    inp = torch.tensor(2, dtype=input_dtype, device=flag_gems.device)
     # MuDNN rejects one of the two valid scalar axes; independent CPU ATen
     # is the reference while the actual operator still runs on MUSA.
     ref_inp = (
@@ -383,11 +391,11 @@ def test_cumsum_out_scalar(dim):
         if flag_gems.vendor_name in ("mthreads", "enflame")
         else utils.to_reference(inp)
     )
-    out = torch.empty((), dtype=torch.int64, device=flag_gems.device)
-    ref_out_buf = torch.empty((), dtype=torch.int64, device=ref_inp.device)
+    out = torch.empty((), dtype=out_dtype, device=flag_gems.device)
+    ref_out_buf = torch.empty((), dtype=out_dtype, device=ref_inp.device)
 
-    torch.cumsum(ref_inp, dim=dim, out=ref_out_buf)
-    ret = flag_gems.cumsum_out(inp, dim=dim, out=out)
+    torch.cumsum(ref_inp, dim=dim, dtype=dtype, out=ref_out_buf)
+    ret = flag_gems.cumsum_out(inp, dim=dim, dtype=dtype, out=out)
 
     assert ret is out
     assert out.shape == ref_out_buf.shape == ()
