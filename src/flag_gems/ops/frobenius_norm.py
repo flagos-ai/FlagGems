@@ -54,6 +54,27 @@ def _prune_frobenius_norm_configs(configs, named_args, **kwargs):
     return configs
 
 
+@triton.jit
+def _sum_squares(
+    X,
+    row_mask,
+    N,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
+    SCALE: tl.constexpr,
+):
+    sums = tl.zeros([BLOCK_M, BLOCK_N], dtype=ACC_DTYPE)
+    for off in range(0, N, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        mask = row_mask & (cols < N)
+        values = tl.load(X + cols, mask, other=0.0).to(ACC_DTYPE)
+        if SCALE != 1.0:
+            values *= SCALE
+        sums += values * values
+    return tl.sum(sums, axis=1)
+
+
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("frobenius_norm"),
@@ -67,25 +88,28 @@ def _prune_frobenius_norm_configs(configs, named_args, **kwargs):
 )
 @triton.jit
 def frobenius_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    inp_dtype = X.type.element_ty
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
         acc_dtype = tl.float32
-    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask & col_mask
-        a = tl.load(X + cols, mask, other=0.0).to(acc_dtype)
-        _sum += a * a
-    sum = tl.sum(_sum, axis=1)
-    out = tl.sqrt(sum)[:, None]
+    sum_squares = _sum_squares(X, row_mask, N, BLOCK_M, BLOCK_N, acc_dtype, 1.0)
+    out = tl.sqrt(sum_squares)[:, None]
+    if inp_dtype == tl.float32 or inp_dtype == tl.bfloat16:
+        overflow = sum_squares == float("inf")
+        if tl.sum(overflow.to(tl.int32), axis=0) > 0:
+            # Leave headroom for the squared sum of any finite FP32 row.
+            scale: tl.constexpr = 2.0**-96
+            scaled_sum_squares = _sum_squares(
+                X, row_mask & overflow[:, None], N, BLOCK_M, BLOCK_N, acc_dtype, scale
+            )
+            scaled_out = (tl.sqrt(scaled_sum_squares) * (1.0 / scale))[:, None]
+            out = tl.where(overflow[:, None], scaled_out, out)
     tl.store(Out, out, row_mask)
 
 
