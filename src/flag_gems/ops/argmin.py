@@ -24,6 +24,7 @@ from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.device_info import get_sm_count
 from flag_gems.utils.limits import get_dtype_max
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,162 @@ def _collapsed_stride(shape, strides):
 
 def heur_block_n(args):
     return min(4096, triton.next_power_of_2(args["N"]))
+
+
+@triton.jit
+def _argmin_1d_with_nan(vals, offs, IS_FP: tl.constexpr, BLOCK_N: tl.constexpr):
+    min_val, min_idx = tl.min(
+        vals, axis=0, return_indices=True, return_indices_tie_break_left=True
+    )
+    if IS_FP:
+        is_nan = vals != vals
+        has_nan = tl.max(is_nan.to(tl.int32), axis=0) != 0
+        if has_nan:
+            nan_idx = tl.min(tl.where(is_nan, offs, BLOCK_N), axis=0)
+            min_val = tl.full((), float("nan"), dtype=vals.dtype)
+            min_idx = nan_idx
+    return min_val, min_idx
+
+
+@libentry()
+@triton.jit(do_not_specialize=["STRIDE_OUTER", "STRIDE_REDUCE"])
+def _argmin_split_stage1_kernel(
+    inp,
+    mid_val,
+    mid_idx,
+    N,
+    STRIDE_OUTER,
+    STRIDE_REDUCE,
+    chunk_size,
+    num_splits,
+    UNIT_REDUCE_STRIDE: tl.constexpr,
+    IS_FP: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = ext.program_id(0).to(tl.int64)
+    split = ext.program_id(1).to(tl.int64)
+    start = split * chunk_size
+    end = tl.minimum(start + chunk_size, N)
+    row_base = inp + row * STRIDE_OUTER
+
+    dtype = inp.type.element_ty
+    acc_type = tl.float32 if (dtype == tl.float16 or dtype == tl.bfloat16) else dtype
+    if IS_FP:
+        pad_val = float("inf")
+    else:
+        pad_val = get_dtype_max(dtype)
+
+    best_val = tl.full((), pad_val, dtype=acc_type)
+    best_idx = tl.full((), start, dtype=tl.int64)
+    found_nan = tl.full((), 0, dtype=tl.int32)
+
+    offs = tl.arange(0, BLOCK_N)
+    n_elems = (end - start).to(tl.int32)
+    for off in range(0, n_elems, BLOCK_N):
+        if found_nan == 0:
+            cols = start + off + offs
+            mask = cols < end
+            if UNIT_REDUCE_STRIDE:
+                ptrs = row_base + cols
+            else:
+                ptrs = row_base + cols * STRIDE_REDUCE
+            vals = tl.load(ptrs, mask=mask, other=pad_val)
+            if dtype == tl.float16 or dtype == tl.bfloat16:
+                vals = vals.to(tl.float32)
+            local_min, local_idx = _argmin_1d_with_nan(vals, offs, IS_FP, BLOCK_N)
+            local_pos = start + off + local_idx.to(tl.int64)
+            if IS_FP:
+                local_is_nan = local_min != local_min
+                update = (local_min < best_val) | local_is_nan | (off == 0)
+                best_val = tl.where(update, local_min, best_val)
+                best_idx = tl.where(update, local_pos, best_idx)
+                found_nan = tl.where(local_is_nan, 1, found_nan)
+            else:
+                update = (local_min < best_val) | (off == 0)
+                best_val = tl.where(update, local_min, best_val)
+                best_idx = tl.where(update, local_pos, best_idx)
+
+    out_off = row * num_splits + split
+    tl.store(mid_val + out_off, best_val)
+    tl.store(mid_idx + out_off, best_idx)
+
+
+@libentry()
+@triton.jit
+def _argmin_split_stage2_kernel(
+    mid_val,
+    mid_idx,
+    out_index,
+    num_splits,
+    IS_FP: tl.constexpr,
+    BLOCK_SPLITS: tl.constexpr,
+):
+    row = ext.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_SPLITS)
+    mask = offs < num_splits
+    dtype = mid_val.type.element_ty
+    if IS_FP:
+        pad_val = float("inf")
+    else:
+        pad_val = get_dtype_max(dtype)
+    vals = tl.load(mid_val + row * num_splits + offs, mask=mask, other=pad_val)
+    _, win_split = _argmin_1d_with_nan(vals, offs, IS_FP, BLOCK_SPLITS)
+    win_idx = tl.load(mid_idx + row * num_splits + win_split.to(tl.int64))
+    tl.store(out_index + row, win_idx)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["STRIDE_OUTER", "STRIDE_REDUCE"])
+def _argmin_inner_1row_kernel(
+    inp,
+    out_index,
+    N,
+    STRIDE_OUTER,
+    STRIDE_REDUCE,
+    UNIT_REDUCE_STRIDE: tl.constexpr,
+    IS_FP: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = ext.program_id(0).to(tl.int64)
+    row_base = inp + row * STRIDE_OUTER
+
+    dtype = inp.type.element_ty
+    acc_type = tl.float32 if (dtype == tl.float16 or dtype == tl.bfloat16) else dtype
+    if IS_FP:
+        pad_val = float("inf")
+    else:
+        pad_val = get_dtype_max(dtype)
+
+    best_val = tl.full((), pad_val, dtype=acc_type)
+    best_idx = tl.full((), 0, dtype=tl.int64)
+    found_nan = tl.full((), 0, dtype=tl.int32)
+
+    offs = tl.arange(0, BLOCK_N)
+    for off in range(0, N, BLOCK_N):
+        if found_nan == 0:
+            cols = off + offs.to(tl.int64)
+            mask = cols < N
+            if UNIT_REDUCE_STRIDE:
+                ptrs = row_base + cols
+            else:
+                ptrs = row_base + cols * STRIDE_REDUCE
+            vals = tl.load(ptrs, mask=mask, other=pad_val)
+            if dtype == tl.float16 or dtype == tl.bfloat16:
+                vals = vals.to(tl.float32)
+            local_min, local_idx = _argmin_1d_with_nan(vals, offs, IS_FP, BLOCK_N)
+            local_pos = off + local_idx.to(tl.int64)
+            if IS_FP:
+                local_is_nan = local_min != local_min
+                update = (local_min < best_val) | local_is_nan | (off == 0)
+                best_val = tl.where(update, local_min, best_val)
+                best_idx = tl.where(update, local_pos, best_idx)
+                found_nan = tl.where(local_is_nan, 1, found_nan)
+            else:
+                update = (local_min < best_val) | (off == 0)
+                best_val = tl.where(update, local_min, best_val)
+                best_idx = tl.where(update, local_pos, best_idx)
+
+    tl.store(out_index + row, best_idx)
 
 
 @libentry()
@@ -357,22 +514,90 @@ def argmin(inp, dim=None, keepdim=False, *, dtype=None):
             triton.cdiv(M, meta["BLOCK_M"]),
             K,
         )
-        if K == 1 and inp.dtype != torch.int32 and inp.dtype != torch.int16:
+        if K == 1:
             stride_outer = _collapsed_stride(shape[:dim], inp.stride()[:dim])
             if stride_outer is None:
                 inp = contiguous(inp)
                 stride_outer = N
             stride_reduce = inp.stride(dim)
+            sm_count = get_sm_count()
+            min_chunk = 4096 if M < 2 * sm_count else 32768
+            num_splits = (
+                min(triton.cdiv(4 * sm_count, M), min(256, N // min_chunk))
+                if (M > 0 and N >= 16384)
+                else 1
+            )
             with torch_device_fn.device(inp.device):
-                argmin_kernel_opt_k1[grid](
-                    inp,
-                    out_index,
-                    M,
-                    N,
-                    stride_outer,
-                    stride_reduce,
-                    stride_reduce == 1,
-                )
+                if num_splits >= 2:
+                    chunk_size = triton.cdiv(N, num_splits)
+                    num_splits = triton.cdiv(N, chunk_size)
+                    acc_dtype = (
+                        torch.float32
+                        if inp.dtype in (torch.float16, torch.bfloat16)
+                        else inp.dtype
+                    )
+                    mid_val = torch.empty(
+                        (M, num_splits), dtype=acc_dtype, device=inp.device
+                    )
+                    mid_idx = torch.empty(
+                        (M, num_splits), dtype=torch.int64, device=inp.device
+                    )
+                    _argmin_split_stage1_kernel[(M, num_splits)](
+                        inp,
+                        mid_val,
+                        mid_idx,
+                        N,
+                        stride_outer,
+                        stride_reduce,
+                        chunk_size,
+                        num_splits,
+                        UNIT_REDUCE_STRIDE=(stride_reduce == 1),
+                        IS_FP=inp.is_floating_point(),
+                        BLOCK_N=4096,
+                        num_warps=8,
+                    )
+                    _argmin_split_stage2_kernel[(M,)](
+                        mid_val,
+                        mid_idx,
+                        out_index,
+                        num_splits,
+                        IS_FP=inp.is_floating_point(),
+                        BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+                        num_warps=1 if num_splits <= 32 else 2,
+                    )
+                elif N >= 1024:
+                    block_n = min(4096, triton.next_power_of_2(N))
+                    _argmin_inner_1row_kernel[(M,)](
+                        inp,
+                        out_index,
+                        N,
+                        stride_outer,
+                        stride_reduce,
+                        UNIT_REDUCE_STRIDE=(stride_reduce == 1),
+                        IS_FP=inp.is_floating_point(),
+                        BLOCK_N=block_n,
+                        num_warps=8 if block_n >= 4096 else 4,
+                    )
+                elif inp.dtype != torch.int32 and inp.dtype != torch.int16:
+                    argmin_kernel_opt_k1[grid](
+                        inp,
+                        out_index,
+                        M,
+                        N,
+                        stride_outer,
+                        stride_reduce,
+                        stride_reduce == 1,
+                    )
+                else:
+                    if not inp.is_contiguous():
+                        inp = contiguous(inp)
+                    argmin_kernel[grid](
+                        inp,
+                        out_index,
+                        M,
+                        N,
+                        K,
+                    )
 
         else:
             if not inp.is_contiguous():
