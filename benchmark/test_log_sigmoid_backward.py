@@ -29,22 +29,13 @@ _MIN_PERFORMANCE_ELEMENTS = 1024 * 1024
 
 
 def torch_log_sigmoid_backward(grad_output, inp, buffer):
-    if _HAS_NATIVE_ASCEND_KERNEL:
-        return torch.ops.aten.log_sigmoid_backward(grad_output, inp, buffer)
-
-    # Some Ascend PyTorch builds do not provide this ATen C kernel. In that
-    # case compare against the equivalent composition of native device ops.
-    return grad_output * torch.sigmoid(-inp)
+    return torch.ops.aten.log_sigmoid_backward(grad_output, inp, buffer)
 
 
 def torch_log_sigmoid_backward_out(grad_output, inp, buffer, *, grad_input):
-    if _HAS_NATIVE_ASCEND_KERNEL:
-        return torch.ops.aten.log_sigmoid_backward.grad_input(
-            grad_output, inp, buffer, grad_input=grad_input
-        )
-
-    grad_input.copy_(grad_output * torch.sigmoid(-inp))
-    return grad_input
+    return torch.ops.aten.log_sigmoid_backward.grad_input(
+        grad_output, inp, buffer, grad_input=grad_input
+    )
 
 
 class LogSigmoidBackwardBenchmark(base.UnaryPointwiseBenchmark):
@@ -82,9 +73,13 @@ class LogSigmoidBackwardOutBenchmark(LogSigmoidBackwardBenchmark):
 )
 @pytest.mark.log_sigmoid_backward
 def test_log_sigmoid_backward():
+    if not _HAS_NATIVE_ASCEND_KERNEL:
+        torch_op = None
+    else:
+        torch_op = torch_log_sigmoid_backward
     bench = LogSigmoidBackwardBenchmark(
         op_name="log_sigmoid_backward",
-        torch_op=torch_log_sigmoid_backward,
+        torch_op=torch_op,
         gems_op=flag_gems.log_sigmoid_backward,
         dtypes=consts.FLOAT_DTYPES,
     )
@@ -97,9 +92,13 @@ def test_log_sigmoid_backward():
 )
 @pytest.mark.log_sigmoid_backward_out
 def test_log_sigmoid_backward_out():
+    if not _HAS_NATIVE_ASCEND_KERNEL:
+        torch_op = None
+    else:
+        torch_op = torch_log_sigmoid_backward_out
     bench = LogSigmoidBackwardOutBenchmark(
         op_name="log_sigmoid_backward_out",
-        torch_op=torch_log_sigmoid_backward_out,
+        torch_op=torch_op,
         gems_op=flag_gems.log_sigmoid_backward_out,
         dtypes=consts.FLOAT_DTYPES,
     )

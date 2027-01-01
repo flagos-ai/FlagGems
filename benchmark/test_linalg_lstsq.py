@@ -205,13 +205,16 @@ class LstsqBenchmark(base.Benchmark):
 
 @pytest.mark.linalg_lstsq
 def test_linalg_lstsq():
+    if _COMPOSED_REF:
+        # torch.linalg.lstsq has no device kernel (or refuses the wide half)
+        # here. Do not pass a composed torch reference; leave torch_op=None
+        # and use --base-data for compared_speedup.
+        torch_op = None
+    else:
+        torch_op = torch.linalg.lstsq
     bench = LstsqBenchmark(
         op_name="linalg_lstsq",
-        torch_op=(
-            _lstsq_via_qr
-            if _DEVICE_REF
-            else (_lstsq_ref if _COMPOSE_WIDE else torch.linalg.lstsq)
-        ),
+        torch_op=torch_op,
         gems_op=(
             (lambda A, b, **kw: flag_gems.linalg_lstsq(A, b, driver="gels"))
             if _COMPOSED_REF

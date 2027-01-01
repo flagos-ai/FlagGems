@@ -145,9 +145,9 @@ def _composed_cholesky_solve_out(rhs, factor, upper=False, *, out):
 @pytest.mark.cholesky_solve
 def test_cholesky_solve():
     if IS_ASCEND:
-        # torch.cholesky_solve has no native NPU implementation. Compare the
-        # fused Ascend kernel against two native solve_triangular operators.
-        torch_op = _composed_cholesky_solve
+        # torch.cholesky_solve has no native NPU implementation. Do not pass a
+        # composed torch reference; leave torch_op=None and use --base-data.
+        torch_op = None
         gems_op = cholesky_solve
         dtypes = [torch.float32]
     else:
@@ -169,7 +169,7 @@ def test_cholesky_solve():
 @pytest.mark.cholesky_solve_out
 def test_cholesky_solve_out():
     if IS_ASCEND:
-        torch_op = _composed_cholesky_solve_out
+        torch_op = None
         gems_op = cholesky_solve_out
         dtypes = [torch.float32]
     else:

@@ -69,10 +69,16 @@ def _torch_polygamma1(a, out=None):
 
 @pytest.mark.polygamma
 def test_polygamma():
+    if _DEVICE_REF:
+        torch_op = None
+        gems_op = lambda a: flag_gems.polygamma(1, a)
+    else:
+        torch_op = _torch_polygamma1
+        gems_op = None
     bench = _UnaryBenchmark(
         op_name="polygamma",
-        torch_op=_torch_polygamma1,
-        gems_op=(lambda a: flag_gems.polygamma(1, a)) if _DEVICE_REF else None,
+        torch_op=torch_op,
+        gems_op=gems_op,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
@@ -80,12 +86,16 @@ def test_polygamma():
 
 @pytest.mark.polygamma_
 def test_polygamma_inplace():
+    if _DEVICE_REF:
+        torch_op = None
+        gems_op = lambda a: flag_gems.polygamma_(a, 1)
+    else:
+        torch_op = lambda a: a.polygamma_(1)
+        gems_op = None
     bench = _UnaryBenchmark(
         op_name="polygamma_",
-        torch_op=lambda a: (
-            a.copy_(_torch_polygamma1(a)) if _DEVICE_REF else a.polygamma_(1)
-        ),
-        gems_op=(lambda a: flag_gems.polygamma_(a, 1)) if _DEVICE_REF else None,
+        torch_op=torch_op,
+        gems_op=gems_op,
         dtypes=consts.FLOAT_DTYPES,
         is_inplace=True,
     )
@@ -94,12 +104,16 @@ def test_polygamma_inplace():
 
 @pytest.mark.polygamma_out
 def test_polygamma_out():
+    if _DEVICE_REF:
+        torch_op = None
+        gems_op = lambda a, out: flag_gems.polygamma_out(1, a, out)
+    else:
+        torch_op = lambda a, out: _torch_polygamma1(a, out=out)
+        gems_op = None
     bench = _UnaryOutBenchmark(
         op_name="polygamma_out",
-        torch_op=lambda a, out: _torch_polygamma1(a, out=out),
-        gems_op=(
-            (lambda a, out: flag_gems.polygamma_out(1, a, out)) if _DEVICE_REF else None
-        ),
+        torch_op=torch_op,
+        gems_op=gems_op,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
