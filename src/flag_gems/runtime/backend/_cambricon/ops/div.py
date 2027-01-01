@@ -112,6 +112,10 @@ true_div_func_scalar_tensor.register_complex(
 def true_divide(A, B):
     logger.debug("GEMS_CAMBRICON TRUE_DIVIDE")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            A = A.float()
+        if B.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            B = B.float()
         return true_div_func(A, B, False)
     elif isinstance(A, torch.Tensor):
         if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
