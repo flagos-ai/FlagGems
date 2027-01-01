@@ -14,8 +14,7 @@
 
 import logging
 
-from flag_gems.ops.im2col import im2col
-from flag_gems.ops.slow_conv_transpose2d import slow_conv_transpose2d
+import flag_gems
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +48,7 @@ def slow_conv_dilated2d_backward(
         - ((grad_output.shape[2 + i] - 1) * st - 2 * p + dl * (k - 1) + 1)
         for i, (st, p, dl, k) in enumerate(zip((sh, sw), (ph, pw), (dh, dw), (kh, kw)))
     ]
-    gi = slow_conv_transpose2d(
+    gi = flag_gems.slow_conv_transpose2d(
         grad_output,
         weight,
         list(kernel_size),
@@ -58,7 +57,7 @@ def slow_conv_dilated2d_backward(
         output_padding=out_pad,
         dilation=list(dilation),
     )
-    gw = im2col(
+    gw = flag_gems.im2col(
         input,
         list(kernel_size),
         dilation=list(dilation),
