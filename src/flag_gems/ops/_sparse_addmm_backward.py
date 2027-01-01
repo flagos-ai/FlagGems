@@ -44,6 +44,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.coalesce import coalesce
+from flag_gems.ops.convert_indices_from_coo_to_csr import (
+    _convert_indices_from_coo_to_csr,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -495,8 +499,18 @@ def _csr_of(mat1):
             device=mat1.device,
         )
     if mat1.layout is torch.sparse_coo:
-        coalesced = mat1.coalesce() if not mat1.is_coalesced() else mat1
-        return coalesced.to_sparse_csr()
+        if mat1.device.type == "flagos":
+            indices = mat1._indices()
+            with torch_device_fn.device(mat1.device):
+                crow = _convert_indices_from_coo_to_csr(indices[0], mat1.shape[0])
+            return torch.sparse_csr_tensor(  # allow-torch-compute: wrap stored entries
+                crow,
+                indices[1].contiguous(),
+                mat1._values().contiguous(),
+                size=mat1.shape,
+                device=mat1.device,
+            )
+        return mat1.to_sparse_csr()
     raise RuntimeError(
         f"_sparse_addmm_backward: mat1 must be CSR, CSC or COO, "
         f"but got {mat1.layout}"
@@ -556,10 +570,9 @@ def _sparse_mat1_grad(mat1, dense, alpha):
     layout = mat1.layout
     if layout is torch.sparse_coo:
         # Coalesced COO indices and its CSR conversion share row-major order.
-        pattern = mat1.coalesce()
-        values = _sample_csr(_csr_of(pattern), dense, alpha)
+        values = _sample_csr(_csr_of(mat1), dense, alpha)
         return torch.sparse_coo_tensor(  # allow-torch-compute: container constructor
-            pattern.indices(),
+            mat1._indices(),
             values,
             size=mat1.shape,
             dtype=mat1.dtype,
@@ -595,7 +608,7 @@ def _dense_grad_mat2(mat1, grad_output, alpha):
     out = torch.empty((K, N), dtype=grad_output.dtype, device=grad_output.device)
     if K == 0 or N == 0:
         return out
-    if mat1.values().numel() == 0:
+    if mat1._nnz() == 0:
         return out.zero_()
     # ``mat1.T @ grad_output`` needs the CSR form of mat1 itself.  For CSC
     # input the stored entries are already mat1.T in CSR order, which is the
@@ -653,6 +666,24 @@ def sparse_addmm_backward(
             f"_sparse_addmm_backward: mat1 must be CSR, CSC or COO, "
             f"but got {mat1.layout}"
         )
+
+    if (
+        mat1.layout is torch.sparse_coo
+        and not mat1.is_coalesced()
+        and (needs_input_grad[1] or needs_input_grad[2])
+    ):
+        if mat1.device.type == "flagos":
+            with torch_device_fn.device(mat1.device):
+                packed = torch.sparse_coo_tensor(  # allow-torch-compute: wrap packed COO storage
+                    mat1._indices().contiguous(),
+                    mat1._values().contiguous(),
+                    size=mat1.shape,
+                    device=mat1.device,
+                    is_coalesced=False,
+                )
+                mat1 = coalesce(packed)
+        else:
+            mat1 = mat1.coalesce()
 
     grad_self = _bias_grad(self, grad_output, beta) if needs_input_grad[0] else None
     grad_mat1 = None
