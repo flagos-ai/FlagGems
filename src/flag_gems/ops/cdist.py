@@ -150,6 +150,13 @@ def _cdist_forward(
     for d in batch_out:
         batch_size *= d
 
+    # Return early for zero-sized tensors to avoid ambiguous reshape(-1, ...)
+    # and invalid/zero-work kernel launches (including next_power_of_2(0)).
+    if batch_size == 0 or P == 0 or R == 0:
+        return torch.empty((*batch_out, P, R), dtype=x1.dtype, device=x1.device)
+    if M == 0:
+        return torch.zeros((*batch_out, P, R), dtype=x1.dtype, device=x1.device)
+
     # Broadcast and flatten batch dimensions
     # Right-pad shorter batch dims with leading 1s, then expand to common shape
     x1_expanded = x1.view(
@@ -159,8 +166,8 @@ def _cdist_forward(
         *([1] * (len(batch_out) - len(batch_dims_x2))), *batch_dims_x2, R, M
     ).expand(*batch_out, R, M)
 
-    x1_flat = x1_expanded.reshape(-1, P, M)
-    x2_flat = x2_expanded.reshape(-1, R, M)
+    x1_flat = x1_expanded.reshape(batch_size, P, M)
+    x2_flat = x2_expanded.reshape(batch_size, R, M)
 
     # Create output tensor
     output = torch.empty((batch_size, P, R), dtype=x1.dtype, device=x1.device)
