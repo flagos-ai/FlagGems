@@ -175,6 +175,7 @@ def test_argmin_wide_split_and_inner(shape, keepdim, dtype):
 
 
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_argmin_wide_split_nan_inf_ties(dtype):
     inp = torch.full((6, 20003), float("inf"), dtype=dtype, device=flag_gems.device)
