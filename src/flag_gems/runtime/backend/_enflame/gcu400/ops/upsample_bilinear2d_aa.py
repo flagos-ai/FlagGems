@@ -25,6 +25,7 @@ it uses a separate kernel that walks the whole (interpolate_h x interpolate_w) s
 
 import logging
 import math
+import warnings
 from typing import Optional, Tuple
 
 import torch
@@ -402,7 +403,7 @@ def _needs_wide_index(dst_size, num, den):
     return (2 * dst_size + 3) * num + 3 * den > 2147483647
 
 
-def _upsample_bilinear2d_aa(
+def upsample_bilinear2d_aa(
     input: torch.Tensor,
     output_size: Tuple[int],
     align_corners: bool = False,
@@ -508,3 +509,20 @@ def _upsample_bilinear2d_aa(
                 num_warps=4,
             )
     return output
+
+
+def _upsample_bilinear2d_aa(
+    input: torch.Tensor,
+    output_size: Tuple[int],
+    align_corners: bool = False,
+    scales_h: Optional[float] = None,
+    scales_w: Optional[float] = None,
+):
+    warnings.warn(
+        "_upsample_bilinear2d_aa is deprecated "
+        "and will be removed in a future release; "
+        "use upsample_bilinear2d_aa instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return upsample_bilinear2d_aa(input, output_size, align_corners, scales_h, scales_w)

@@ -128,7 +128,7 @@ def test_sparse_mm(monkeypatch):
         op_name="sparse_mm",
         input_fn=_input_fn,
         torch_op=_torch_sparse_mm,
-        gems_op=flag_gems._sparse_mm,
+        gems_op=flag_gems.sparse_mm,
         dtypes=consts.FLOAT_DTYPES,
     )
 

@@ -73,7 +73,7 @@ class ScaledGroupedMMV2Benchmark(base.Benchmark):
             torch._scaled_grouped_mm_v2,
             dtypes=[torch.float8_e4m3fn],
         )
-        self.set_gems(flag_gems._scaled_grouped_mm_v2)
+        self.set_gems(flag_gems.scaled_grouped_mm_v2)
 
     def set_shapes(self, shape_file_path=None):
         # Group counts from 4 to 16 with growing per-group GEMM sizes; covers

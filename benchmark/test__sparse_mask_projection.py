@@ -355,7 +355,7 @@ def test_sparse_mask_projection():
         case_fn=_case_fn,
         build_inputs_fn=_build_inputs_fn,
         torch_op=torch.ops.aten._sparse_mask_projection,
-        gems_op=getattr(flag_gems, "_sparse_mask_projection", None),
+        gems_op=getattr(flag_gems, "sparse_mask_projection", None),
         dtypes=_bench_dtypes(),
     )
     bench.run()

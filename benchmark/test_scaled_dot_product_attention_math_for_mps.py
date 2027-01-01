@@ -82,7 +82,7 @@ def test_scaled_dot_product_attention_math_for_mps(is_causal):
         dropout_mask=None,
         scale=None,
     ):
-        return flag_gems._scaled_dot_product_attention_math_for_mps(
+        return flag_gems.scaled_dot_product_attention_math_for_mps(
             query,
             key,
             value,

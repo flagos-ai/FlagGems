@@ -55,7 +55,7 @@ def test_upsample_nearest_exact3d_backward(input_size, output_size, scales, dtyp
         ref = torch.ops.aten._upsample_nearest_exact3d_backward.default(
             utils.to_reference(grad_output), output_size, input_size, *scales
         )
-    result = flag_gems._upsample_nearest_exact3d_backward(
+    result = flag_gems.upsample_nearest_exact3d_backward(
         grad_output, output_size, input_size, *scales
     )
 
@@ -85,7 +85,7 @@ def test_upsample_nearest_exact3d_backward_uint8():
         ref = torch.ops.aten._upsample_nearest_exact3d_backward.default(
             grad_output, output_size, input_size
         )
-    result = flag_gems._upsample_nearest_exact3d_backward(
+    result = flag_gems.upsample_nearest_exact3d_backward(
         grad_output, output_size, input_size
     )
     assert torch.equal(result, ref)
@@ -103,7 +103,7 @@ def test_upsample_nearest_exact3d_backward_noncontiguous(dtype):
     ref = torch.ops.aten._upsample_nearest_exact3d_backward.default(
         utils.to_reference(grad_output), output_size, input_size
     )
-    result = flag_gems._upsample_nearest_exact3d_backward(
+    result = flag_gems.upsample_nearest_exact3d_backward(
         grad_output, output_size, input_size
     )
     utils.gems_assert_close(result, ref, dtype)

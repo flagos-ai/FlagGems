@@ -22,7 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._unsafe_masked_index_put_accumulate import reduce_values
+from flag_gems.ops.unsafe_masked_index_put_accumulate import reduce_values
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic

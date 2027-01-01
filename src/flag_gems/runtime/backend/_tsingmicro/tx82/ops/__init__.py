@@ -14,7 +14,6 @@
 
 from .__ilshift__ import __ilshift__
 from ._masked_scale import _masked_scale
-from ._resize_output import _resize_output
 from .abs import abs, abs_
 from .acos import acos
 from .acosh import acosh, acosh_
@@ -191,6 +190,7 @@ from .repeat_interleave import (
     repeat_interleave_self_tensor,
     repeat_interleave_tensor,
 )
+from .resize_output import _resize_output, resize_output
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .rrelu_with_noise_functional import rrelu_with_noise_functional
 from .rsqrt import rsqrt, rsqrt_
@@ -512,6 +512,7 @@ __all__ = [
     "repeat_interleave_self_int",
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
+    "resize_output",
     "rms_norm",
     "rrelu_with_noise_functional",
     "rsqrt",

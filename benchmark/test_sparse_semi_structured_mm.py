@@ -133,7 +133,7 @@ class _GemsSparseMMAdapter:
     op with its (mat1, mat1_meta, mat2) prefix."""
 
     def __call__(self, mat1, mat1_meta, mat2, packed, meta, permuted_mat2):
-        return flag_gems._sparse_semi_structured_mm(mat1, mat1_meta, mat2)
+        return flag_gems.sparse_semi_structured_mm(mat1, mat1_meta, mat2)
 
 
 @pytest.mark.sparse_semi_structured_mm

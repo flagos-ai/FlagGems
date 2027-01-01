@@ -34,6 +34,7 @@ def _reference_resize_output_(inp, size, device):
 
 
 @pytest.mark.resize_output_
+@pytest.mark.underscore_resize_output_
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_resize_output_(shape, dtype):
@@ -61,7 +62,7 @@ def test_resize_output_(shape, dtype):
     ref_out = _reference_resize_output_(ref_inp, target_size, ref_device)
 
     inp1 = inp.clone()
-    res_out = flag_gems._resize_output_(inp1, target_size, device)
+    res_out = flag_gems.resize_output_(inp1, target_size, device)
 
     # Check shape matches
     assert (

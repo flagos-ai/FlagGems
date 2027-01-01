@@ -58,7 +58,7 @@ def test_rowwise_prune(shape, dtype, idx_dtype):
     if not utils.TO_CPU:
         ref_out = ref_out.to(device=flag_gems.device)
         ref_indices = ref_indices.to(device=flag_gems.device)
-    res_out, res_indices = flag_gems._rowwise_prune(weight, mask, idx_dtype)
+    res_out, res_indices = flag_gems.rowwise_prune(weight, mask, idx_dtype)
 
     utils.gems_assert_equal(res_out, ref_out)
     assert res_indices.dtype == idx_dtype
@@ -83,7 +83,7 @@ def test_rowwise_prune_all_kept(shape, dtype):
     if not utils.TO_CPU:
         ref_out = ref_out.to(device=flag_gems.device)
         ref_indices = ref_indices.to(device=flag_gems.device)
-    res_out, res_indices = flag_gems._rowwise_prune(weight, mask, torch.int32)
+    res_out, res_indices = flag_gems.rowwise_prune(weight, mask, torch.int32)
 
     utils.gems_assert_equal(res_out, ref_out)
     utils.gems_assert_equal(res_indices, ref_indices)
@@ -107,7 +107,7 @@ def test_rowwise_prune_none_kept(shape, dtype):
     if not utils.TO_CPU:
         ref_out = ref_out.to(device=flag_gems.device)
         ref_indices = ref_indices.to(device=flag_gems.device)
-    res_out, res_indices = flag_gems._rowwise_prune(weight, mask, torch.int64)
+    res_out, res_indices = flag_gems.rowwise_prune(weight, mask, torch.int64)
 
     assert res_out.shape == (0, K)
     utils.gems_assert_equal(res_indices, ref_indices)

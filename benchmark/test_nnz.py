@@ -65,7 +65,7 @@ def test_nnz():
     bench = NnzBenchmark(
         op_name="nnz",
         torch_op=torch.ops.aten._nnz,
-        gems_op=flag_gems._nnz,
+        gems_op=flag_gems.nnz,
         dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES + consts.BOOL_DTYPES,
     )
     bench.run()

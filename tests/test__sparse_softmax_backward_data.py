@@ -219,6 +219,7 @@ def _sparse_ref(t):
 
 
 @pytest.mark.sparse_softmax_backward_data
+@pytest.mark.underscore_sparse_softmax_backward_data
 @pytest.mark.parametrize("case", CASE_ROWS)
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_softmax_backward_data(case, dtype):
@@ -230,7 +231,7 @@ def test__sparse_softmax_backward_data(case, dtype):
         case.dim,
         _sparse_ref(self_tensor),
     )
-    res = flag_gems._sparse_softmax_backward_data(grad, output, case.dim, self_tensor)
+    res = flag_gems.sparse_softmax_backward_data(grad, output, case.dim, self_tensor)
 
     # The value comparison does not cover the coalesced flag the kernel must set.
     assert res.is_coalesced()
@@ -268,7 +269,7 @@ def test__sparse_softmax_backward_data_wide_support(dtype):
         dim,
         _sparse_ref(self_tensor),
     )
-    res = flag_gems._sparse_softmax_backward_data(grad, output, dim, self_tensor)
+    res = flag_gems.sparse_softmax_backward_data(grad, output, dim, self_tensor)
 
     assert res.is_coalesced()
     tu.assert_result_close(res, ref)
@@ -293,7 +294,7 @@ def test__sparse_softmax_backward_data_out(shape, dtype):
         _sparse_ref(self_tensor),
         out=ref_buffer,
     )
-    res = flag_gems._sparse_softmax_backward_data(
+    res = flag_gems.sparse_softmax_backward_data(
         grad, output, -1, self_tensor, out=res_buffer
     )
 
@@ -326,7 +327,7 @@ def test__sparse_softmax_backward_data_special_values(dtype, scenario):
         SPECIAL_ROW.dim,
         _sparse_ref(self_tensor),
     )
-    res = flag_gems._sparse_softmax_backward_data(
+    res = flag_gems.sparse_softmax_backward_data(
         grad, output, SPECIAL_ROW.dim, self_tensor
     )
 
@@ -354,7 +355,7 @@ def test__sparse_softmax_backward_data_unsupported_dtype(dtype):
     grad, output, self_tensor = _make_inputs(Row((5, 7), -1, 2, ["-1", "1"]), dtype)
 
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_softmax_backward_data(grad, output, -1, self_tensor)
+        flag_gems.sparse_softmax_backward_data(grad, output, -1, self_tensor)
 
 
 @pytest.mark.sparse_softmax_backward_data
@@ -378,7 +379,7 @@ def test__sparse_softmax_backward_data_invalid_dim(shape, dim, sparse_dim):
     # maybe_wrap_dim reports an out-of-range dim as IndexError; a candidate may
     # surface the same invalid argument as a RuntimeError.
     with pytest.raises((IndexError, RuntimeError)):
-        flag_gems._sparse_softmax_backward_data(grad, output, dim, self_tensor)
+        flag_gems.sparse_softmax_backward_data(grad, output, dim, self_tensor)
 
 
 def _incompatible_output(kind):
@@ -403,7 +404,7 @@ def test__sparse_softmax_backward_data_incompatible_output(kind):
     grad, _, self_tensor = _make_inputs(Row((5, 7), -1, 2, ["-1", "1"]), torch.float32)
 
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_softmax_backward_data(
+        flag_gems.sparse_softmax_backward_data(
             grad, _incompatible_output(kind), -1, self_tensor
         )
 
@@ -415,7 +416,7 @@ def test__sparse_softmax_backward_data_dense_inputs_rejected():
     dense = tu.make_input(torch.float32, (5, 7), ["-1", "1"])
 
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_softmax_backward_data(dense, dense, -1, dense)
+        flag_gems.sparse_softmax_backward_data(dense, dense, -1, dense)
 
 
 def test_sparse_softmax_backward_data_dispatch():
@@ -454,7 +455,7 @@ def test_sparse_softmax_backward_data_dispatch():
         )
         ref = torch.ops.aten._sparse_softmax_backward_data(grad, out, 1, inp)
         o = torch.empty_like(ref)
-    res = flag_gems._sparse_softmax_backward_data(grad, out, 1, inp)
+    res = flag_gems.sparse_softmax_backward_data(grad, out, 1, inp)
     res_out = flag_gems._sparse_softmax_backward_data_out(grad, out, 1, inp, out=o)
     assert res.shape == ref.shape
     assert torch.equal(res._indices().cpu(), ref._indices().cpu())
@@ -517,7 +518,7 @@ def test__sparse_softmax_backward_data_negative_dim_entry_local(dim, dtype):
         dim,
         _sparse_ref(self_tensor),
     )
-    res = flag_gems._sparse_softmax_backward_data(grad, output, dim, self_tensor)
+    res = flag_gems.sparse_softmax_backward_data(grad, output, dim, self_tensor)
 
     assert res.is_coalesced()
     tu.assert_result_close(res, ref)
@@ -536,7 +537,7 @@ def test__sparse_softmax_backward_data_negative_dim_differs_from_pooled(dim, dty
     """
     grad, output, self_tensor = _colliding_coords_case(dim, dtype, flag_gems.device)
 
-    res = flag_gems._sparse_softmax_backward_data(
+    res = flag_gems.sparse_softmax_backward_data(
         grad, output, dim, self_tensor
     ).coalesce()
     ref = torch.ops.aten._sparse_softmax_backward_data(
@@ -611,9 +612,7 @@ def test_sparse_softmax_backward_parallel_paths(dtype, shape, sparse_dim, dim, n
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad), _sparse_ref(out), dim, _sparse_ref(placeholder)
     ).coalesce()
-    res = flag_gems._sparse_softmax_backward_data(
-        grad, out, dim, placeholder
-    ).coalesce()
+    res = flag_gems.sparse_softmax_backward_data(grad, out, dim, placeholder).coalesce()
     utils.gems_assert_equal(res.indices(), utils.to_reference(ref.indices()))
     utils.gems_assert_close(res.values(), utils.to_reference(ref.values()), dtype)
 
@@ -640,9 +639,7 @@ def test_sparse_softmax_backward_small_duplicate_and_mismatched_support(dtype, d
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad), _sparse_ref(out), dim, _sparse_ref(placeholder)
     ).coalesce()
-    res = flag_gems._sparse_softmax_backward_data(
-        grad, out, dim, placeholder
-    ).coalesce()
+    res = flag_gems.sparse_softmax_backward_data(grad, out, dim, placeholder).coalesce()
     utils.gems_assert_equal(res.indices(), utils.to_reference(ref.indices()))
     utils.gems_assert_close(res.values(), utils.to_reference(ref.values()), dtype)
 
@@ -663,10 +660,10 @@ def test_sparse_softmax_backward_small_coalesce_boundaries(dtype, nnz):
     indices = torch.randint(0, 4, (2, nnz), generator=generator).to(device)
     values = (torch.arange(nnz, dtype=dtype, device=device) % 8) / 8
     src = torch.sparse_coo_tensor(indices, values, (256, 256), device=device)
-    impl = importlib.import_module("flag_gems.ops._sparse_softmax_backward_data")
+    impl = importlib.import_module("flag_gems.ops.sparse_softmax_backward_data")
     if flag_gems.vendor_name == "enflame":
         impl = importlib.import_module(
-            "flag_gems.runtime.backend._enflame.gcu400.ops._sparse_softmax_backward_data"
+            "flag_gems.runtime.backend._enflame.gcu400.ops.sparse_softmax_backward_data"
         )
     result_i, result_v, result_n = impl._ssbd_coalesce(src)
     ref = src.coalesce()
@@ -697,7 +694,7 @@ def test_sparse_softmax_backward_gradient_support_larger_than_output(dtype, dim)
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad), _sparse_ref(output), dim, _sparse_ref(placeholder)
     ).coalesce()
-    res = flag_gems._sparse_softmax_backward_data(
+    res = flag_gems.sparse_softmax_backward_data(
         grad, output, dim, placeholder
     ).coalesce()
     utils.gems_assert_equal(res.indices(), utils.to_reference(ref.indices()))
@@ -720,7 +717,7 @@ def test_sparse_softmax_backward_sparse_domain_duplicate_coalesce(dtype, nnz):
     indices = torch.randint(0, 4, (2, nnz), generator=generator).to(device)
     values = (torch.arange(nnz, dtype=dtype, device=device) % 8) / 8
     src = torch.sparse_coo_tensor(indices, values, (256, 256), device=device)
-    impl = importlib.import_module("flag_gems.ops._sparse_softmax_backward_data")
+    impl = importlib.import_module("flag_gems.ops.sparse_softmax_backward_data")
     result_i, result_v, result_n = impl._ssbd_coalesce(src)
     ref = src.coalesce()
     assert result_n == ref._nnz()
@@ -753,7 +750,7 @@ def test_sparse_softmax_backward_dense_tail_tiled(dtype, width):
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad), _sparse_ref(output), 1, _sparse_ref(placeholder)
     ).coalesce()
-    res = flag_gems._sparse_softmax_backward_data(
+    res = flag_gems.sparse_softmax_backward_data(
         grad, output, 1, placeholder
     ).coalesce()
     utils.gems_assert_equal(res.indices(), utils.to_reference(ref.indices()))
@@ -774,7 +771,7 @@ def test_sparse_softmax_backward_coalesce_fallback_dtypes(dtype):
     indices = torch.tensor([[2, 2, 5, 8], [4, 4, 6, 9]], device=device)
     values = torch.tensor([1, 1, 0, 1], dtype=dtype, device=device)
     src = torch.sparse_coo_tensor(indices, values, (256, 256), device=device)
-    impl = importlib.import_module("flag_gems.ops._sparse_softmax_backward_data")
+    impl = importlib.import_module("flag_gems.ops.sparse_softmax_backward_data")
     result_i, result_v, result_n = impl._ssbd_coalesce(src)
     ref = src.coalesce()
     assert result_n == ref._nnz()
@@ -802,7 +799,7 @@ def test_sparse_softmax_backward_uncoalesced_strided_values():
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad), _sparse_ref(out), -1, _sparse_ref(placeholder)
     ).coalesce()
-    res = flag_gems._sparse_softmax_backward_data(grad, out, -1, placeholder).coalesce()
+    res = flag_gems.sparse_softmax_backward_data(grad, out, -1, placeholder).coalesce()
     utils.gems_assert_equal(res.indices(), utils.to_reference(ref.indices()))
     utils.gems_assert_close(
         res.values(), utils.to_reference(ref.values()), torch.float32
@@ -821,7 +818,7 @@ def test_matching_indices_strided_values():
     out = torch.sparse_coo_tensor(
         idx, torch.tensor([0.25, 0.75], device=device), (1, 2), is_coalesced=True
     )
-    res = flag_gems._sparse_softmax_backward_data(grad, out, 1, out)
+    res = flag_gems.sparse_softmax_backward_data(grad, out, 1, out)
     expected = torch.tensor([-0.375, 0.375], device=device)
     utils.gems_assert_equal(res._values(), utils.to_reference(expected))
 

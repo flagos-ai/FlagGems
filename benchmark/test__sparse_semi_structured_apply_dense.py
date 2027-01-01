@@ -133,7 +133,7 @@ def test__sparse_semi_structured_apply_dense():
         case_fn=_case_fn,
         build_inputs_fn=_build_inputs_fn,
         torch_op=torch.ops.aten._sparse_semi_structured_apply_dense,
-        gems_op=getattr(flag_gems, "_sparse_semi_structured_apply_dense", None),
+        gems_op=getattr(flag_gems, "sparse_semi_structured_apply_dense", None),
         dtypes=dtypes,
     )
     bench.run()

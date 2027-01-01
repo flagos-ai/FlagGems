@@ -87,7 +87,7 @@ def test_slow_conv2d_backward(shape, weight_shape, kernel_size, stride, padding,
     ref_weight = _reference_input(weight, True)
     ref_grad_output = _reference_input(grad_output, True)
 
-    gi, gw, gb = flag_gems.ops._slow_conv2d_backward(
+    gi, gw, gb = flag_gems.ops.slow_conv2d_backward(
         grad_output,
         inp,
         weight,
@@ -149,12 +149,12 @@ def test_slow_conv2d_backward_dispatches_to_gems(caplog):
     )
 
     caplog.clear()
-    with caplog.at_level("DEBUG", logger="flag_gems.ops._slow_conv2d_backward"):
+    with caplog.at_level("DEBUG", logger="flag_gems.ops.slow_conv2d_backward"):
         # Tests must not call use_gems(); only_enable is the sanctioned
         # registration API and reaches the same registrar.
         previous_registrar = flag_gems.current_work_registrar
         try:
-            flag_gems.only_enable(include=["_slow_conv2d_backward"])
+            flag_gems.only_enable(include=["slow_conv2d_backward"])
             gi, gw, gb = torch.ops.aten._slow_conv2d_backward.output_mask(
                 grad_output,
                 inp,
@@ -168,7 +168,7 @@ def test_slow_conv2d_backward_dispatches_to_gems(caplog):
             flag_gems.current_work_registrar = previous_registrar
             flag_gems.teardown_flaggems_logging()
 
-    assert "GEMS _SLOW_CONV2D_BACKWARD" in caplog.text
+    assert "GEMS SLOW_CONV2D_BACKWARD" in caplog.text
     assert gi.device == gw.device == gb.device == inp.device
     utils.gems_assert_close(gi, ref_gi, dtype, reduce_dim=kernel_size[0])
     utils.gems_assert_close(gw, ref_gw, dtype, reduce_dim=weight_shape[0])
@@ -214,7 +214,7 @@ def test_slow_conv2d_backward_output_mask_combinations(output_mask, dtype):
     ref_inp = utils.to_reference(inp, True)
     ref_weight = utils.to_reference(weight, True)
 
-    res = flag_gems.ops._slow_conv2d_backward(
+    res = flag_gems.ops.slow_conv2d_backward(
         grad_output, inp, weight, kernel_size, stride, padding, output_mask
     )
     ref = torch.ops.aten._slow_conv2d_backward.output_mask(
@@ -249,7 +249,7 @@ def test_slow_conv2d_backward_float64_exact():
         (shape[0], weight_shape[0], 8, 8), dtype=torch.float64, device=flag_gems.device
     )
 
-    res = flag_gems.ops._slow_conv2d_backward(
+    res = flag_gems.ops.slow_conv2d_backward(
         grad_output, inp, weight, kernel_size, stride, padding, [True, True, True]
     )
     # The reference lives where `--ref cpu` puts it, so build it from the

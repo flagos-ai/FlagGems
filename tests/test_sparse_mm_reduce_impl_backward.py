@@ -293,7 +293,7 @@ def test_sparse_mm_reduce_impl_backward(M, N, K, layout, sparsity, dtype):
         if reduce in ("amax", "amin"):
             arg_out = _make_arg_out(csr, weight, reduce)
         ref_gv, ref_go = _reference_grads(csr, grad_out, weight, reduce)
-        res_self, res_other = flag_gems._sparse_mm_reduce_impl_backward(
+        res_self, res_other = flag_gems.sparse_mm_reduce_impl_backward(
             sparse, grad_out, weight, reduce, arg_out
         )
 
@@ -336,17 +336,17 @@ def test_sparse_mm_reduce_impl_backward_output_mask(M, N, K, reduce, dtype):
         arg_out = _make_arg_out(csr, weight, reduce)
 
     # full mask reproduces the reference pair
-    full = flag_gems._sparse_mm_reduce_impl_backward(
+    full = flag_gems.sparse_mm_reduce_impl_backward(
         sparse, grad_out, weight, reduce, arg_out, (True, True)
     )
 
-    only0 = flag_gems._sparse_mm_reduce_impl_backward(
+    only0 = flag_gems.sparse_mm_reduce_impl_backward(
         sparse, grad_out, weight, reduce, arg_out, (True, False)
     )
-    only1 = flag_gems._sparse_mm_reduce_impl_backward(
+    only1 = flag_gems.sparse_mm_reduce_impl_backward(
         sparse, grad_out, weight, reduce, arg_out, (False, True)
     )
-    none = flag_gems._sparse_mm_reduce_impl_backward(
+    none = flag_gems.sparse_mm_reduce_impl_backward(
         sparse, grad_out, weight, reduce, arg_out, (False, False)
     )
 
@@ -378,7 +378,7 @@ def test_sparse_mm_reduce_impl_backward_empty_rows(dtype):
             arg_out = torch.full(
                 (M, N), sparse._nnz(), dtype=torch.int64, device=device
             )
-        res_self, res_other = flag_gems._sparse_mm_reduce_impl_backward(
+        res_self, res_other = flag_gems.sparse_mm_reduce_impl_backward(
             sparse, grad_out, weight, reduce, arg_out
         )
         if reduce in ("sum", "mean", "amax", "amin"):
@@ -415,7 +415,7 @@ def test_sparse_mm_reduce_impl_backward_large_n():
         if reduce in ("amax", "amin"):
             arg_out = _make_arg_out(csr, weight, reduce)
         ref_gv, ref_go = _reference_grads(csr, grad_out, weight, reduce)
-        res_self, res_other = flag_gems._sparse_mm_reduce_impl_backward(
+        res_self, res_other = flag_gems.sparse_mm_reduce_impl_backward(
             sparse, grad_out, weight, reduce, arg_out
         )
         assert torch.allclose(
@@ -431,7 +431,7 @@ def test_sparse_mm_reduce_impl_backward_rejects_strided_self():
     grad_out = torch.randn((4, 4), device=device)
     weight = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm_reduce_impl_backward(dense, grad_out, weight, "sum")
+        flag_gems.sparse_mm_reduce_impl_backward(dense, grad_out, weight, "sum")
 
 
 @pytest.mark.sparse_mm_reduce_impl_backward
@@ -441,7 +441,7 @@ def test_sparse_mm_reduce_impl_backward_rejects_shape_mismatch():
     grad_out = torch.randn((3, 4), device=device)
     weight = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm_reduce_impl_backward(sparse, grad_out, weight, "sum")
+        flag_gems.sparse_mm_reduce_impl_backward(sparse, grad_out, weight, "sum")
 
 
 @pytest.mark.sparse_mm_reduce_impl_backward
@@ -451,7 +451,7 @@ def test_sparse_mm_reduce_impl_backward_rejects_unknown_reduce():
     grad_out = torch.randn((4, 4), device=device)
     weight = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm_reduce_impl_backward(sparse, grad_out, weight, "argmax")
+        flag_gems.sparse_mm_reduce_impl_backward(sparse, grad_out, weight, "argmax")
 
 
 @pytest.mark.sparse_mm_reduce_impl_backward
@@ -461,7 +461,7 @@ def test_sparse_mm_reduce_impl_backward_rejects_prod():
     grad_out = torch.randn((4, 4), device=device)
     weight = torch.randn((4, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_mm_reduce_impl_backward(sparse, grad_out, weight, "prod")
+        flag_gems.sparse_mm_reduce_impl_backward(sparse, grad_out, weight, "prod")
 
 
 @pytest.mark.sparse_mm_reduce_impl_backward
@@ -487,7 +487,7 @@ def test_sparse_mm_reduce_impl_backward_strided_inputs(reduce):
     if reduce in ("amax", "amin"):
         arg_out = _make_arg_out(csr, weight, reduce)
     ref_gv, ref_go = _reference_grads(csr, grad_out, weight, reduce)
-    res_self, res_other = flag_gems._sparse_mm_reduce_impl_backward(
+    res_self, res_other = flag_gems.sparse_mm_reduce_impl_backward(
         sparse, grad_out, weight, reduce, arg_out
     )
     utils.gems_assert_close(res_self.values().cpu(), ref_gv.cpu(), dtype, atol=1e-4)
@@ -505,16 +505,16 @@ def test_dispatch_reaches_gems_impl():
     import unittest.mock
 
     calls = {"count": 0}
-    real_impl = flag_gems._sparse_mm_reduce_impl_backward
+    real_impl = flag_gems.sparse_mm_reduce_impl_backward
 
     def spy(*args, **kwargs):
         calls["count"] += 1
         return real_impl(*args, **kwargs)
 
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
-    mapping["_sparse_mm_reduce_impl_backward"] = [
+    mapping["sparse_mm_reduce_impl_backward"] = [
         ("_sparse_mm_reduce_impl_backward", spy) + tuple(item[2:])
-        for item in mapping.get("_sparse_mm_reduce_impl_backward", [])
+        for item in mapping.get("sparse_mm_reduce_impl_backward", [])
     ]
     sparse = torch.eye(4, device=flag_gems.device).to_sparse_csr()
     grad_out = torch.randn(4, 4, device=flag_gems.device)
@@ -523,7 +523,7 @@ def test_dispatch_reaches_gems_impl():
         # only_enable is the CI-compliant activation path (use_gems() is
         # banned in test files) and is idempotent for an already-registered
         # op, so no explicit teardown is needed.
-        flag_gems.only_enable(include=["_sparse_mm_reduce_impl_backward"])
+        flag_gems.only_enable(include=["sparse_mm_reduce_impl_backward"])
         res_self, _ = torch.ops.aten._sparse_mm_reduce_impl_backward(
             sparse,
             grad_out,

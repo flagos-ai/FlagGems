@@ -268,6 +268,7 @@ from .scaled_dot_product_attention_forward import (
 )
 from .scaled_dot_product_attention_math_for_mps import (
     _scaled_dot_product_attention_math_for_mps,
+    scaled_dot_product_attention_math_for_mps,
 )
 from .segment_reduce import segment_reduce, segment_reduce_out
 from .sigmoid import sigmoid
@@ -305,7 +306,10 @@ from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .triplet_margin_loss import triplet_margin_loss
 from .unique import _unique2, unique2
-from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
+from .unsafe_masked_index_put_accumulate import (
+    _unsafe_masked_index_put_accumulate,
+    unsafe_masked_index_put_accumulate,
+)
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
@@ -599,6 +603,7 @@ __all__ = [
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_forward",
+    "scaled_dot_product_attention_math_for_mps",
     "segment_reduce",
     "segment_reduce_out",
     "sigmoid",
@@ -634,6 +639,7 @@ __all__ = [
     "triangular_solve_out",
     "triplet_margin_loss",
     "unique2",
+    "unsafe_masked_index_put_accumulate",
     "upsample_linear1d",
     "upsample_nearest2d",
     "var_mean",

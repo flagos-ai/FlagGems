@@ -647,6 +647,7 @@ for _row in _REGATHER_ROWS:
 
 
 @pytest.mark.sparse_sum_backward
+@pytest.mark.underscore_sparse_sum_backward
 @pytest.mark.parametrize("row", tu.selected_cases(_COPY_ROWS, quick=_QUICK_ROWS))
 @pytest.mark.parametrize("value_range", tu.selected_ranges())
 @pytest.mark.parametrize("dtype", _COPY_PATH_DTYPES)
@@ -656,7 +657,7 @@ def test__sparse_sum_backward(dtype, value_range, row):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, value_range)
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     # Index remapping plus a value copy: no rounding is introduced.
     tu.assert_result_equal(res_out, ref_out)
@@ -672,7 +673,7 @@ def test__sparse_sum_backward_shapes(dtype, value_range, row):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, value_range)
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     tu.assert_result_equal(res_out, ref_out)
 
@@ -687,7 +688,7 @@ def test__sparse_sum_backward_dim_forms(dtype, value_range, row):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, value_range)
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     tu.assert_result_equal(res_out, ref_out)
 
@@ -702,7 +703,7 @@ def test__sparse_sum_backward_dim_forms_large(dtype, value_range, row):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, value_range)
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     # The result layout is whatever the native operator defines - it is part of what is
     # compared here - so the candidate is checked against the native result rather than
@@ -720,7 +721,7 @@ def test__sparse_sum_backward_zero_nnz_and_zero_axis(dtype, value_range, row):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, value_range)
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     # Empty coordinates and zero-size axes stay a pure copy, so the check is exact.
     tu.assert_result_equal(res_out, ref_out)
@@ -736,7 +737,7 @@ def test__sparse_sum_backward_noncontiguous(dtype, row):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, ["-1", "1"], noncontig=True)
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     tu.assert_result_equal(res_out, ref_out)
 
@@ -755,7 +756,7 @@ def test__sparse_sum_backward_stored_offsets(dtype, row):
     )
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     tu.assert_result_equal(res_out, ref_out)
 
@@ -779,7 +780,7 @@ def test__sparse_sum_backward_out(dtype, row):
     ref_buf = _empty_out(ref_inp, dtype)
     res_buf = _empty_out(inp, dtype)
     torch.ops.aten._sparse_sum_backward.out(ref_grad, ref_inp, dims, out=ref_buf)
-    res_ret = flag_gems._sparse_sum_backward(grad, inp, dims, out=res_buf)
+    res_ret = flag_gems.sparse_sum_backward(grad, inp, dims, out=res_buf)
 
     # The candidate must return the supplied buffer, and that buffer must hold the
     # result; no reference-buffer identity is asserted.
@@ -796,7 +797,7 @@ def test__sparse_sum_backward_uncoalesced_self(dtype, row):
     grad = _make_grad(inp.coalesce(), shape, sparse_dim, dims, dtype, ["-1", "1"])
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     # Unique coordinates, so no merging arithmetic happens and the check is exact.
     tu.assert_result_equal(res_out, ref_out)
@@ -816,7 +817,7 @@ def test__sparse_sum_backward_duplicate_coordinates(dtype, row):
     grad = _make_grad(inp.coalesce(), shape, sparse_dim, dims, dtype, ["-1", "1"])
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     # Coalescing adds the colliding values, so this path does carry merging
     # arithmetic: compared with the shared tolerance instead of the exact one, and
@@ -834,7 +835,7 @@ def test__sparse_sum_backward_special_values(dtype, scenario, row):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, ["-1", "1"], values=payload)
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     # Matching nan / inf positions are part of the reference semantics.
     tu.assert_result_equal(res_out, ref_out)
@@ -850,7 +851,7 @@ def test__sparse_sum_backward_copy_special_values(dtype, scenario, row):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, ["-1", "1"], values=payload)
 
     ref_out = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
-    res_out = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res_out = flag_gems.sparse_sum_backward(grad, inp, dims)
 
     # A copy path, so the special pattern carries through unchanged; the scenario list
     # only contains specials this dtype can represent.
@@ -872,7 +873,7 @@ def test__sparse_sum_backward_regather_rejects_non_float_dtypes(dtype):
     grad = _make_grad(inp, shape, sparse_dim, dims, dtype, ["-1", "1"])
 
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_sum_backward(grad, inp, dims)
+        flag_gems.sparse_sum_backward(grad, inp, dims)
 
 
 @pytest.mark.sparse_sum_backward
@@ -881,7 +882,7 @@ def test__sparse_sum_backward_negative_dense_self():
     inp = torch.randn((4, 5), device=flag_gems.device)
     grad = tu.make_input(torch.float32, (5,), ["-1", "1"])
     with pytest.raises(_INVALID_INPUT_ERRORS):
-        flag_gems._sparse_sum_backward(grad, inp, [0])
+        flag_gems.sparse_sum_backward(grad, inp, [0])
 
 
 @pytest.mark.sparse_sum_backward
@@ -889,7 +890,7 @@ def test__sparse_sum_backward_negative_out_of_range_dim():
     inp = _sparse_self((4, 5), 2, torch.float32, ["-1", "1"], 3)
     grad = _make_grad(inp, (4, 5), 2, (), torch.float32, ["-1", "1"])
     with pytest.raises(_INVALID_INPUT_ERRORS):
-        flag_gems._sparse_sum_backward(grad, inp, [5])
+        flag_gems.sparse_sum_backward(grad, inp, [5])
 
 
 @pytest.mark.sparse_sum_backward
@@ -901,7 +902,7 @@ def test__sparse_sum_backward_negative_aliased_dim():
     inp = _sparse_self((4, 5), 2, torch.float32, ["-1", "1"], 3)
     grad = tu.make_input(torch.float32, _grad_shape((4, 5), [0, -2]), ["-1", "1"])
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_sum_backward(grad, inp, [0, -2])
+        flag_gems.sparse_sum_backward(grad, inp, [0, -2])
 
 
 @pytest.mark.sparse_sum_backward
@@ -911,7 +912,7 @@ def test__sparse_sum_backward_negative_sparse_grad_for_summed_dims():
     inp = _sparse_self((4, 5), 2, torch.float32, ["-1", "1"], 3)
     grad = _make_grad(inp, (4, 5), 2, (), torch.float32, ["-1", "1"])
     with pytest.raises(_INVALID_INPUT_ERRORS):
-        flag_gems._sparse_sum_backward(grad, inp, [0, 1])
+        flag_gems.sparse_sum_backward(grad, inp, [0, 1])
 
 
 def test_sparse_sum_backward_dispatch():
@@ -923,7 +924,7 @@ def test_sparse_sum_backward_dispatch():
     grad = torch.ops.aten._sparse_sum(inp, dims)
     ref = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
     o = torch.empty_like(ref, device=flag_gems.device)
-    res = flag_gems._sparse_sum_backward(grad, inp, dims)
+    res = flag_gems.sparse_sum_backward(grad, inp, dims)
     res_out = flag_gems._sparse_sum_backward_out(grad, inp, dims, out=o)
     assert res.shape == ref.shape
     assert res_out is o

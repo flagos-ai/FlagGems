@@ -50,6 +50,6 @@ def test_pad_circular(shape, pad, dtype):
     ref_inp = utils.to_reference(inp)
     ref_out = torch.ops.aten._pad_circular(ref_inp, pad)
 
-    res_out = flag_gems._pad_circular(inp, pad)
+    res_out = flag_gems.pad_circular(inp, pad)
 
     utils.gems_assert_equal(res_out, ref_out)

@@ -141,7 +141,6 @@ from ._fused_moving_avg_obs_fq_helper import _fused_moving_avg_obs_fq_helper
 from ._fused_rms_norm_backward import _fused_rms_norm_backward
 from ._masked_scale import _masked_scale
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
-from ._upsample_bilinear2d_aa import _upsample_bilinear2d_aa
 from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from ._weight_norm import _weight_norm
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -277,7 +276,10 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
-from .native_multi_head_attention import _native_multi_head_attention
+from .native_multi_head_attention import (
+    _native_multi_head_attention,
+    native_multi_head_attention,
+)
 from .new_zeros import new_zeros, new_zeros_out
 from .nll_loss2d import nll_loss2d
 from .nll_loss_nd_backward import nll_loss_forward, nll_loss_nd_backward
@@ -354,6 +356,7 @@ from .uniform import uniform
 from .unique import _unique2
 from .unsafe_index_put import unsafe_index_put, unsafe_index_put_backward
 from .upsample_bilinear2d import upsample_bilinear2d
+from .upsample_bilinear2d_aa import _upsample_bilinear2d_aa, upsample_bilinear2d_aa
 from .upsample_linear1d_backward import upsample_linear1d_backward
 from .upsample_nearest3d_backward import upsample_nearest3d_backward
 from .upsample_nearest3d_backward_grad_input import (
@@ -373,7 +376,6 @@ _HAS_TENSOR_DESCRIPTOR = (
     importlib.util.find_spec("triton.tools.tensor_descriptor") is not None
 )
 
-native_multi_head_attention = _native_multi_head_attention
 
 __all__ = [
     "_adaptive_avg_pool2d_backward",
@@ -747,6 +749,7 @@ __all__ = [
     "unsafe_index_put",
     "unsafe_index_put_backward",
     "upsample_bilinear2d",
+    "upsample_bilinear2d_aa",
     "upsample_linear1d_backward",
     "upsample_nearest3d_backward",
     "upsample_nearest3d_backward_grad_input",
@@ -785,6 +788,7 @@ if get_device_capability(current_device())[0] >= 3:
             "atan2_",
             "_upsample_nearest_exact2d_backward",
             "_upsample_bilinear2d_aa",
+            "upsample_bilinear2d_aa",
             "ldl_factor_ex",
             "_thnn_fused_lstm_cell_backward_impl",
             "lcm_",
@@ -810,6 +814,7 @@ if get_device_capability(current_device())[0] >= 3:
             "_masked_scale",
             "_thnn_fused_lstm_cell_backward_impl",
             "_upsample_bilinear2d_aa",
+            "upsample_bilinear2d_aa",
             "_upsample_nearest_exact2d_backward",
             "adaptive_max_pool3d_backward",
             "addmv_",

@@ -14,6 +14,7 @@
 
 import logging
 import math
+import warnings
 from typing import Optional, Tuple
 
 import numpy as np
@@ -434,13 +435,13 @@ def _launch_row(input, output, rheight, rwidth, NC, C, OH, OW, IH, IW, need_mask
     return output
 
 
-def _upsample_nearest_exact2d(
+def upsample_nearest_exact2d(
     input: torch.Tensor,
     output_size: Optional[Tuple[int, int]] = None,
     scales_h: Optional[float] = None,
     scales_w: Optional[float] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_KUNLUNXIN _UPSAMPLE_NEAREST_EXACT2D")
+    logger.debug("GEMS_KUNLUNXIN UPSAMPLE_NEAREST_EXACT2D")
     assert input.device.type == device
     if input.ndim != 4:
         raise ValueError(
@@ -470,14 +471,14 @@ def _upsample_nearest_exact2d(
     )
 
 
-def _upsample_nearest_exact2d_out(
+def upsample_nearest_exact2d_out(
     input: torch.Tensor,
     output_size: Optional[Tuple[int, int]] = None,
     scales_h: Optional[float] = None,
     scales_w: Optional[float] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_KUNLUNXIN _UPSAMPLE_NEAREST_EXACT2D_OUT")
+    logger.debug("GEMS_KUNLUNXIN UPSAMPLE_NEAREST_EXACT2D_OUT")
     assert input.device.type == device
     if input.ndim != 4:
         raise ValueError(
@@ -520,4 +521,42 @@ def _upsample_nearest_exact2d_out(
     return _launch_row(input, out, rheight, rwidth, NC, C, OH, OW, IH, IW, need_mask)
 
 
-__all__ = ["_upsample_nearest_exact2d", "_upsample_nearest_exact2d_out"]
+def _upsample_nearest_exact2d(
+    input: torch.Tensor,
+    output_size: Optional[Tuple[int, int]] = None,
+    scales_h: Optional[float] = None,
+    scales_w: Optional[float] = None,
+):
+    warnings.warn(
+        "_upsample_nearest_exact2d is deprecated "
+        "and will be removed in a future release; "
+        "use upsample_nearest_exact2d instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return upsample_nearest_exact2d(input, output_size, scales_h, scales_w)
+
+
+def _upsample_nearest_exact2d_out(
+    input: torch.Tensor,
+    output_size: Optional[Tuple[int, int]] = None,
+    scales_h: Optional[float] = None,
+    scales_w: Optional[float] = None,
+    out: Optional[torch.Tensor] = None,
+):
+    warnings.warn(
+        "_upsample_nearest_exact2d_out is deprecated "
+        "and will be removed in a future release; "
+        "use upsample_nearest_exact2d_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return upsample_nearest_exact2d_out(input, output_size, scales_h, scales_w, out)
+
+
+__all__ = [
+    "_upsample_nearest_exact2d",
+    "upsample_nearest_exact2d",
+    "_upsample_nearest_exact2d_out",
+    "upsample_nearest_exact2d_out",
+]

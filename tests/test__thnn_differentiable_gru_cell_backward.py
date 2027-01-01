@@ -111,7 +111,7 @@ def test_thnn_differentiable_gru_cell_backward(
         *_reference_args(args)
     )
 
-    result = flag_gems._thnn_differentiable_gru_cell_backward(*args)
+    result = flag_gems.thnn_differentiable_gru_cell_backward(*args)
 
     _assert_outputs_close(result, reference, dtype, batch_size)
 
@@ -129,7 +129,7 @@ def test_thnn_differentiable_gru_cell_backward_noncontiguous(dtype):
         *_reference_args(args)
     )
 
-    result = flag_gems._thnn_differentiable_gru_cell_backward(*args)
+    result = flag_gems.thnn_differentiable_gru_cell_backward(*args)
 
     _assert_outputs_close(result, reference, dtype, batch_size)
 
@@ -147,7 +147,7 @@ def test_thnn_differentiable_gru_cell_backward_empty(shape):
         *_reference_args(args)
     )
 
-    result = flag_gems._thnn_differentiable_gru_cell_backward(*args)
+    result = flag_gems.thnn_differentiable_gru_cell_backward(*args)
 
     _assert_outputs_close(result, reference, dtype, batch_size)
 
@@ -156,6 +156,6 @@ def test_thnn_differentiable_gru_cell_backward_invalid_shape():
     args = _make_inputs(2, 8, torch.float32)
     bad_input_gates = torch.randn(2, 23, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._thnn_differentiable_gru_cell_backward(
+        flag_gems.thnn_differentiable_gru_cell_backward(
             args[0], bad_input_gates, args[2], args[3], None, None
         )

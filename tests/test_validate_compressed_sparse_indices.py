@@ -87,7 +87,7 @@ def test_validate_compressed_sparse_indices(index_dtype, shape, strided_batch, l
     ref = torch.ops.aten._validate_compressed_sparse_indices.default(
         is_crow, comp, plain, shape[0], shape[1], plain.shape[-1]
     )
-    res = flag_gems._validate_compressed_sparse_indices(
+    res = flag_gems.validate_compressed_sparse_indices(
         is_crow, comp, plain, shape[0], shape[1], plain.shape[-1]
     )
     assert res is ref is None
@@ -132,7 +132,7 @@ if case == "endpoint": comp[0] = 1
 elif case == "bounds": plain[0] = 3
 elif case == "negative": plain[0] = -1
 else: plain[1] = plain[0]
-flag_gems._validate_compressed_sparse_indices(sys.argv[2] == "True", comp, plain, 2, 3, 3)
+flag_gems.validate_compressed_sparse_indices(sys.argv[2] == "True", comp, plain, 2, 3, 3)
 flag_gems.runtime.torch_device_fn.synchronize()
 """
     # pytest.ini adds src to this interpreter only; child Python processes
@@ -174,7 +174,7 @@ def test_validate_compressed_sparse_indices_large_batch(is_crow, cdim):
         is None
     )
     assert (
-        flag_gems._validate_compressed_sparse_indices(is_crow, comp, plain, cdim, 3, 0)
+        flag_gems.validate_compressed_sparse_indices(is_crow, comp, plain, cdim, 3, 0)
         is None
     )
     flag_gems.runtime.torch_device_fn.synchronize()
@@ -194,7 +194,7 @@ def test_validate_compressed_sparse_indices_invalid_metadata():
             True, comp, plain, shape[0], shape[1], plain.shape[-1]
         )
     with pytest.raises(RuntimeError):
-        flag_gems._validate_compressed_sparse_indices(
+        flag_gems.validate_compressed_sparse_indices(
             True, comp, plain, shape[0], shape[1], plain.shape[-1]
         )
 
@@ -207,11 +207,11 @@ def test_validate_compressed_sparse_indices_dispatch(caplog):
     library = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     caplog.set_level(
-        logging.DEBUG, logger="flag_gems.ops._validate_compressed_sparse_indices"
+        logging.DEBUG, logger="flag_gems.ops.validate_compressed_sparse_indices"
     )
     try:
         flag_gems.only_enable(
-            lib=library, include=["_validate_compressed_sparse_indices"]
+            lib=library, include=["validate_compressed_sparse_indices"]
         )
         comp = torch.tensor([0, 1], dtype=torch.int64, device=flag_gems.device)
         plain = torch.tensor([0], dtype=torch.int64, device=flag_gems.device)
@@ -223,8 +223,8 @@ def test_validate_compressed_sparse_indices_dispatch(caplog):
         )
         flag_gems.runtime.torch_device_fn.synchronize()
         assert any(
-            record.name == "flag_gems.ops._validate_compressed_sparse_indices"
-            and record.getMessage() == "GEMS _VALIDATE_COMPRESSED_SPARSE_INDICES"
+            record.name == "flag_gems.ops.validate_compressed_sparse_indices"
+            and record.getMessage() == "GEMS VALIDATE_COMPRESSED_SPARSE_INDICES"
             for record in caplog.records
         ), "the ATen call did not reach the registered FlagGems implementation"
     finally:

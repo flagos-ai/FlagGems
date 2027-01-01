@@ -13,15 +13,15 @@ device = flag_gems.device
 # private torch._... alias across PyTorch versions.
 sdpa_math = torch.ops.aten._scaled_dot_product_attention_math
 generic_math = (
-    flag_gems._scaled_dot_product_attention_math.__module__
-    == "flag_gems.ops._scaled_dot_product_attention_math"
+    flag_gems.scaled_dot_product_attention_math.__module__
+    == "flag_gems.ops.scaled_dot_product_attention_math"
 )
 
 
 @pytest.fixture
 def math_caplog(caplog, monkeypatch):
     op_logger = logging.getLogger(
-        utils.gems_log_logger(flag_gems._scaled_dot_product_attention_math)
+        utils.gems_log_logger(flag_gems.scaled_dot_product_attention_math)
     )
     # Exercise capture even when another test disabled log propagation.
     monkeypatch.setattr(op_logger, "propagate", False)
@@ -37,6 +37,7 @@ def math_caplog(caplog, monkeypatch):
 # scale values. attn_mask is only used when is_causal=False because the aten
 # op rejects attn_mask+is_causal=True.
 @pytest.mark.scaled_dot_product_attention_math
+@pytest.mark.underscore_scaled_dot_product_attention_math
 @pytest.mark.parametrize(
     "batch, num_head, q_seq_len, kv_seq_len, head_size, use_mask, is_causal, scale",
     [
@@ -96,7 +97,7 @@ def test_scaled_dot_product_attention_math(
         ref_q, ref_k, ref_v, attn_mask=ref_mask, is_causal=is_causal, scale=scale
     )
 
-    res_out, res_weights = flag_gems._scaled_dot_product_attention_math(
+    res_out, res_weights = flag_gems.scaled_dot_product_attention_math(
         q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale
     )
 
@@ -160,7 +161,7 @@ def test_scaled_dot_product_attention_math_gqa(
         scale=0.25,
         enable_gqa=True,
     )
-    gems_op = flag_gems._scaled_dot_product_attention_math
+    gems_op = flag_gems.scaled_dot_product_attention_math
     with math_caplog.at_level("DEBUG", logger=utils.gems_log_logger(gems_op)):
         res_out, res_weights = gems_op(
             q,
@@ -173,7 +174,7 @@ def test_scaled_dot_product_attention_math_gqa(
         )
 
     assert (
-        f"{utils.gems_log_prefix(gems_op)} _SCALED_DOT_PRODUCT_ATTENTION_MATH"
+        f"{utils.gems_log_prefix(gems_op)} SCALED_DOT_PRODUCT_ATTENTION_MATH"
         in math_caplog.text
     )
     utils.gems_assert_close(res_out, ref_out, dtype, atol=3e-2)
@@ -199,14 +200,14 @@ def test_scaled_dot_product_attention_math_positional_dropout_mask_gqa(math_capl
         scale=0.25,
         enable_gqa=True,
     )
-    gems_op = flag_gems._scaled_dot_product_attention_math
+    gems_op = flag_gems.scaled_dot_product_attention_math
     with math_caplog.at_level("DEBUG", logger=utils.gems_log_logger(gems_op)):
         res_out, res_weights = gems_op(
             q, k, v, None, 0.0, False, dropout_mask, scale=0.25, enable_gqa=True
         )
 
     assert (
-        f"{utils.gems_log_prefix(gems_op)} _SCALED_DOT_PRODUCT_ATTENTION_MATH"
+        f"{utils.gems_log_prefix(gems_op)} SCALED_DOT_PRODUCT_ATTENTION_MATH"
         in math_caplog.text
     )
     utils.gems_assert_close(res_out, ref_out, q.dtype, atol=3e-2)
@@ -220,11 +221,11 @@ def test_scaled_dot_product_attention_math_broadcast_heads(math_caplog):
     k = torch.randn(2, 1, 8, 16, dtype=q.dtype, device=device)
     v = torch.randn(2, 1, 8, 16, dtype=q.dtype, device=device)
     ref_out, ref_weights = sdpa_math(q.cpu(), k.cpu(), v.cpu(), enable_gqa=False)
-    gems_op = flag_gems._scaled_dot_product_attention_math
+    gems_op = flag_gems.scaled_dot_product_attention_math
     with math_caplog.at_level("DEBUG", logger=utils.gems_log_logger(gems_op)):
         res_out, res_weights = gems_op(q, k, v, enable_gqa=False)
     assert (
-        f"{utils.gems_log_prefix(gems_op)} _SCALED_DOT_PRODUCT_ATTENTION_MATH"
+        f"{utils.gems_log_prefix(gems_op)} SCALED_DOT_PRODUCT_ATTENTION_MATH"
         in math_caplog.text
     )
 
@@ -240,11 +241,11 @@ def test_scaled_dot_product_attention_math_legacy_positional_scale(math_caplog):
     k = torch.randn_like(q)
     v = torch.randn_like(q)
     ref_out, ref_weights = sdpa_math(q.cpu(), k.cpu(), v.cpu(), scale=0.5)
-    gems_op = flag_gems._scaled_dot_product_attention_math
+    gems_op = flag_gems.scaled_dot_product_attention_math
     with math_caplog.at_level("DEBUG", logger=utils.gems_log_logger(gems_op)):
         res_out, res_weights = gems_op(q, k, v, None, 0.0, False, 0.5)
     assert (
-        f"{utils.gems_log_prefix(gems_op)} _SCALED_DOT_PRODUCT_ATTENTION_MATH"
+        f"{utils.gems_log_prefix(gems_op)} SCALED_DOT_PRODUCT_ATTENTION_MATH"
         in math_caplog.text
     )
 
@@ -262,13 +263,13 @@ def test_scaled_dot_product_attention_math_empty_heads(
     k = torch.empty(2, key_heads, 8, 16, dtype=q.dtype, device=device)
     v = torch.empty(2, value_heads, 8, 16, dtype=q.dtype, device=device)
     ref_out, ref_weights = sdpa_math(q.cpu(), k.cpu(), v.cpu())
-    gems_op = flag_gems._scaled_dot_product_attention_math
+    gems_op = flag_gems.scaled_dot_product_attention_math
 
     with math_caplog.at_level("DEBUG", logger=utils.gems_log_logger(gems_op)):
         res_out, res_weights = gems_op(q, k, v)
 
     assert (
-        f"{utils.gems_log_prefix(gems_op)} _SCALED_DOT_PRODUCT_ATTENTION_MATH"
+        f"{utils.gems_log_prefix(gems_op)} SCALED_DOT_PRODUCT_ATTENTION_MATH"
         in math_caplog.text
     )
     assert res_out.shape == ref_out.shape and res_out.dtype == ref_out.dtype
@@ -295,7 +296,7 @@ def test_scaled_dot_product_attention_math_empty_heads_invalid_broadcast(
     with pytest.raises(RuntimeError):
         sdpa_math(q.cpu(), k.cpu(), v.cpu())
     with pytest.raises(RuntimeError, match="key and value heads must match"):
-        flag_gems._scaled_dot_product_attention_math(q, k, v)
+        flag_gems.scaled_dot_product_attention_math(q, k, v)
 
 
 @pytest.mark.scaled_dot_product_attention_math
@@ -306,7 +307,7 @@ def test_scaled_dot_product_attention_math_empty_grid(batch, q_seq_len):
     key = torch.empty(batch, 2, 8, 16, dtype=query.dtype, device=device)
     value = torch.empty_like(key)
     expected_out, expected_weights = sdpa_math(query.cpu(), key.cpu(), value.cpu())
-    out, weights = flag_gems._scaled_dot_product_attention_math(query, key, value)
+    out, weights = flag_gems.scaled_dot_product_attention_math(query, key, value)
 
     assert out.device == weights.device == query.device
     torch.testing.assert_close(out.cpu(), expected_out)
@@ -321,7 +322,7 @@ def test_scaled_dot_product_attention_math_invalid_gqa(key_heads, value_heads):
     k = torch.randn(2, key_heads, 8, 16, dtype=q.dtype, device=device)
     v = torch.randn(2, value_heads, 8, 16, dtype=q.dtype, device=device)
     with pytest.raises(RuntimeError, match="query heads must be divisible"):
-        flag_gems._scaled_dot_product_attention_math(q, k, v, enable_gqa=True)
+        flag_gems.scaled_dot_product_attention_math(q, k, v, enable_gqa=True)
 
 
 @pytest.mark.scaled_dot_product_attention_math
@@ -332,11 +333,11 @@ def test_flaggems_sdpa_math_dispatch_gqa(math_caplog):
     k = torch.randn(2, 2, 8, 16, dtype=q.dtype, device=device)
     v = torch.randn(2, 2, 8, 16, dtype=q.dtype, device=device)
     ref_out, _ = sdpa_math(q.cpu(), k.cpu(), v.cpu(), enable_gqa=True)
-    gems_op = flag_gems._scaled_dot_product_attention_math
+    gems_op = flag_gems.scaled_dot_product_attention_math
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     lib = torch.library.Library("aten", "IMPL")
     try:
-        flag_gems.only_enable(lib=lib, include=["_scaled_dot_product_attention_math"])
+        flag_gems.only_enable(lib=lib, include=["scaled_dot_product_attention_math"])
         with math_caplog.at_level("DEBUG", logger=utils.gems_log_logger(gems_op)):
             with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
                 res_out = torch.nn.functional.scaled_dot_product_attention(
@@ -347,7 +348,7 @@ def test_flaggems_sdpa_math_dispatch_gqa(math_caplog):
         flag_gems.current_work_registrar = previous_registrar
 
     assert (
-        f"{utils.gems_log_prefix(gems_op)} _SCALED_DOT_PRODUCT_ATTENTION_MATH"
+        f"{utils.gems_log_prefix(gems_op)} SCALED_DOT_PRODUCT_ATTENTION_MATH"
         in math_caplog.text
     )
     utils.gems_assert_close(res_out, ref_out, q.dtype, atol=3e-2)

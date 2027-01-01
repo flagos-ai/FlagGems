@@ -172,7 +172,7 @@ def test_neg_view_copy(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = _reference_copy(ref_inp)
-    res_out = flag_gems._neg_view_copy(inp)
+    res_out = flag_gems.neg_view_copy(inp)
 
     _assert_copy_semantics(res_out, ref_out, inp, ref_inp)
 
@@ -185,7 +185,7 @@ def test_neg_view_copy_value_ranges(shape, dtype, value_range):
     ref_inp = utils.to_reference(inp)
 
     ref_out = _reference_copy(ref_inp)
-    res_out = flag_gems._neg_view_copy(inp)
+    res_out = flag_gems.neg_view_copy(inp)
 
     _assert_copy_semantics(res_out, ref_out, inp, ref_inp)
 
@@ -201,7 +201,7 @@ def test_neg_view_copy_out(shape, dtype):
 
     ref_out = _reference_copy_out(ref_inp, shape, ref_inp.dtype)
     out = torch.full(shape, 7, dtype=dtype, device=flag_gems.device)
-    res_ret = flag_gems._neg_view_copy(inp, out=out)
+    res_ret = flag_gems.neg_view_copy(inp, out=out)
 
     # The .out variant must write into and return the caller's buffer itself.
     assert res_ret is out
@@ -217,7 +217,7 @@ def test_neg_view_copy_out_value_ranges(shape, dtype, value_range):
 
     ref_out = _reference_copy_out(ref_inp, shape, ref_inp.dtype)
     out = torch.full(shape, 7, dtype=dtype, device=flag_gems.device)
-    res_ret = flag_gems._neg_view_copy(inp, out=out)
+    res_ret = flag_gems.neg_view_copy(inp, out=out)
 
     assert res_ret is out
     _assert_copy_semantics(res_ret, ref_out, inp, ref_inp)
@@ -238,7 +238,7 @@ def test_neg_view_copy_out_resizes_mismatched_buffer(out_shape, dtype):
     ref_out = _reference_copy(ref_inp)
 
     out = torch.empty(out_shape, dtype=dtype, device=flag_gems.device)
-    res_ret = flag_gems._neg_view_copy(inp, out=out)
+    res_ret = flag_gems.neg_view_copy(inp, out=out)
 
     assert res_ret is out
     assert out.shape == inp.shape
@@ -252,15 +252,15 @@ def test_neg_view_copy_out_rejects_mismatched_contract():
 
     bad_dtype = torch.empty(inp.shape, dtype=torch.float16, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._neg_view_copy(inp, out=bad_dtype)
+        flag_gems.neg_view_copy(inp, out=bad_dtype)
 
     if flag_gems.device != "cpu":
         host_out = torch.empty(inp.shape, dtype=inp.dtype)
         with pytest.raises(RuntimeError):
-            flag_gems._neg_view_copy(inp, out=host_out)
+            flag_gems.neg_view_copy(inp, out=host_out)
 
     with pytest.raises(TypeError):
-        flag_gems._neg_view_copy(inp, out=object())
+        flag_gems.neg_view_copy(inp, out=object())
 
 
 _SPECIAL_PAYLOADS = {
@@ -292,7 +292,7 @@ def test_neg_view_copy_special_values(dtype, scenario):
     ref_inp = utils.to_reference(values)
 
     ref_out = _reference_copy(ref_inp)
-    res_out = flag_gems._neg_view_copy(values)
+    res_out = flag_gems.neg_view_copy(values)
 
     # Exactness checks are device-independent; observe both outputs on the host.
     utils.gems_assert_equal(res_out.cpu(), ref_out.cpu(), equal_nan=True)
@@ -317,7 +317,7 @@ def test_neg_view_copy_non_contiguous(shape, dtype):
     assert not inp.is_contiguous()
 
     ref_out = _reference_copy(ref_inp)
-    res_out = flag_gems._neg_view_copy(inp)
+    res_out = flag_gems.neg_view_copy(inp)
 
     _assert_copy_semantics(res_out, ref_out, inp, ref_inp)
 
@@ -332,7 +332,7 @@ def test_neg_view_copy_empty(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = _reference_copy(ref_inp)
-    res_out = flag_gems._neg_view_copy(inp)
+    res_out = flag_gems.neg_view_copy(inp)
 
     _assert_copy_semantics(res_out, ref_out, inp, ref_inp)
 
@@ -353,7 +353,7 @@ def test_neg_view_copy_backward(shape, dtype):
     ref_out = _reference_copy(ref_inp)
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_grad)[0]
 
-    res_out = flag_gems._neg_view_copy(inp)
+    res_out = flag_gems.neg_view_copy(inp)
     _assert_copy_semantics(res_out, ref_out, inp, ref_inp)
 
     assert res_out.requires_grad
@@ -376,7 +376,7 @@ def test_neg_view_copy_rejects_unsupported_dtypes(dtype):
     with pytest.raises(RuntimeError):
         torch.ops.aten._neg_view_copy(utils.to_reference(inp))
     with pytest.raises((TypeError, ValueError, RuntimeError)):
-        flag_gems._neg_view_copy(inp)
+        flag_gems.neg_view_copy(inp)
 
 
 @pytest.mark.neg_view_copy
@@ -384,4 +384,4 @@ def test_neg_view_copy_rejects_non_tensor():
     with pytest.raises(RuntimeError):
         torch.ops.aten._neg_view_copy(3.14)
     with pytest.raises((TypeError, ValueError, RuntimeError)):
-        flag_gems._neg_view_copy(3.14)
+        flag_gems.neg_view_copy(3.14)

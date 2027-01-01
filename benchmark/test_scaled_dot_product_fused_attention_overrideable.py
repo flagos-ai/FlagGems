@@ -59,7 +59,7 @@ def test_scaled_dot_product_fused_attention_overrideable(is_causal):
         return_debug_mask=False,
         scale=None,
     ):
-        return flag_gems._scaled_dot_product_fused_attention_overrideable(
+        return flag_gems.scaled_dot_product_fused_attention_overrideable(
             query, key, value, attn_bias, dropout_p, is_causal, return_debug_mask, scale
         )
 

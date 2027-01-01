@@ -130,7 +130,7 @@ def test_vjp(op, dtype, variant, strided):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return flag_gems._unsafe_masked_index_put_accumulate(
+    return flag_gems.unsafe_masked_index_put_accumulate(
         x, p["mask"], p["indices"], inputs[1]
     )
 
@@ -180,7 +180,7 @@ def test_registered_forward_backward(op):
 
     grad = torch.randn_like(expected)
     want = torch.autograd.grad(expected, refs, grad)
-    included = "_unsafe_masked_index_put_accumulate"
+    included = "unsafe_masked_index_put_accumulate"
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=[included])
@@ -410,7 +410,7 @@ def test_negative_indices_value_gradients(strided):
     for got, want in zip(direct, expected):
         utils.gems_assert_equal(got, utils.to_reference(want))
     for _ in range(2):
-        y = flag_gems._unsafe_masked_index_put_accumulate(x, mask, indices, values)
+        y = flag_gems.unsafe_masked_index_put_accumulate(x, mask, indices, values)
         actual = torch.autograd.grad(y, (x, values), grad)
         for got, want in zip(actual, expected):
             utils.gems_assert_equal(got, utils.to_reference(want))

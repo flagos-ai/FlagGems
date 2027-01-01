@@ -55,7 +55,7 @@ def test_pad_packed_sequence(batch_size, max_length, batch_first, dtype):
         ref_data, batch_sizes, batch_first, 0.0, max_length
     )
 
-    res_out, res_lengths = flag_gems._pad_packed_sequence(
+    res_out, res_lengths = flag_gems.pad_packed_sequence(
         data, batch_sizes, batch_first, 0.0, max_length
     )
 
@@ -85,7 +85,7 @@ def test_pad_packed_sequence_padding(batch_size, max_length, padding_value):
         ref_data, batch_sizes, False, padding_value, max_length
     )
 
-    res_out, res_lengths = flag_gems._pad_packed_sequence(
+    res_out, res_lengths = flag_gems.pad_packed_sequence(
         data, batch_sizes, False, padding_value, max_length
     )
 

@@ -132,7 +132,7 @@ def test_sparse_semi_structured_addmm(shape, dtype):
     mat2 = torch.randn(4 * K4, N, dtype=dtype, device=flag_gems.device)
 
     ref_out = _pytorch_ref(input_tensor, mat1, mat1_meta, mat2)
-    res_out = flag_gems._sparse_semi_structured_addmm(
+    res_out = flag_gems.sparse_semi_structured_addmm(
         input_tensor, mat1, mat1_meta, mat2
     )
 
@@ -166,7 +166,7 @@ def test_sparse_semi_structured_addmm_with_alpha_beta(shape, dtype):
     mat2 = torch.randn(4 * K4, N, dtype=dtype, device=flag_gems.device)
 
     ref_out = _pytorch_ref(input_tensor, mat1, mat1_meta, mat2, alpha=alpha, beta=beta)
-    res_out = flag_gems._sparse_semi_structured_addmm(
+    res_out = flag_gems.sparse_semi_structured_addmm(
         input_tensor, mat1, mat1_meta, mat2, alpha=alpha, beta=beta
     )
 

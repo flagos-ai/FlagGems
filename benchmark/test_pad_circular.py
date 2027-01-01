@@ -47,7 +47,7 @@ def test_pad_circular():
     bench = PadCircularBenchmark(
         op_name="_pad_circular",
         torch_op=torch.ops.aten._pad_circular,
-        gems_op=flag_gems._pad_circular,
+        gems_op=flag_gems.pad_circular,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()

@@ -13,11 +13,11 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
 
-from flag_gems.ops._sparse_addmm import _sparse_addmm_impl
 from flag_gems.ops._sparse_addmm_backward import _bias_grad as _generic_bias_grad
 from flag_gems.ops._sparse_addmm_backward import (
     _bias_reduction,
@@ -30,6 +30,7 @@ from flag_gems.ops._sparse_addmm_backward import (
 from flag_gems.ops._sparse_addmm_backward import (
     sparse_addmm_backward as _generic_backward,
 )
+from flag_gems.ops.sparse_addmm import _sparse_addmm_impl
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -117,10 +118,21 @@ class _SparseAddmmFunction(_GenericSparseAddmmFunction):
         return (*grads, None, None)
 
 
-def _sparse_addmm(self, mat1, mat2, *, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ASCEND _SPARSE_ADDMM")
+def sparse_addmm(self, mat1, mat2, *, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_ASCEND SPARSE_ADDMM")
     if torch.is_grad_enabled() and (
         self.requires_grad or mat1.requires_grad or mat2.requires_grad
     ):
         return _SparseAddmmFunction.apply(self, mat1, mat2, beta, alpha)
     return _sparse_addmm_impl(self, mat1, mat2, beta=beta, alpha=alpha)
+
+
+def _sparse_addmm(self, mat1, mat2, *, beta=1.0, alpha=1.0):
+    warnings.warn(
+        "_sparse_addmm is deprecated "
+        "and will be removed in a future release; "
+        "use sparse_addmm instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return sparse_addmm(self, mat1, mat2, beta=beta, alpha=alpha)

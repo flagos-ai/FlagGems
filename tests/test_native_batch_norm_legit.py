@@ -89,7 +89,7 @@ def test_native_batch_norm_legit(shape, dtype, affine, training):
         res_out,
         res_save_mean,
         res_save_var,
-    ) = flag_gems._native_batch_norm_legit(
+    ) = flag_gems.native_batch_norm_legit(
         inp,
         weight,
         bias,
@@ -131,7 +131,7 @@ def test_native_batch_norm_legit_no_stats(shape, dtype, affine):
         0.1,
         1e-5,
     )
-    result = flag_gems._native_batch_norm_legit_no_stats(
+    result = flag_gems.native_batch_norm_legit_no_stats(
         inp, weight, bias, True, 0.1, 1e-5
     )
 
@@ -193,7 +193,7 @@ def test_native_batch_norm_legit_out(overload, dtype):
             save_mean=ref_mean,
             save_invstd=ref_invstd,
         )
-        result = flag_gems._native_batch_norm_legit_out(
+        result = flag_gems.native_batch_norm_legit_out(
             inp,
             weight,
             bias,
@@ -220,7 +220,7 @@ def test_native_batch_norm_legit_out(overload, dtype):
             save_mean=ref_mean,
             save_invstd=ref_invstd,
         )
-        result = flag_gems._native_batch_norm_legit_no_stats_out(
+        result = flag_gems.native_batch_norm_legit_no_stats_out(
             inp,
             weight,
             bias,
@@ -279,7 +279,7 @@ def test_native_batch_norm_legit_backward(shape, dtype, affine, training):
         None if weight is None else weight.detach().clone().requires_grad_(True)
     )
     res_bias = None if bias is None else bias.detach().clone().requires_grad_(True)
-    out, save_mean, save_invstd = flag_gems._native_batch_norm_legit(
+    out, save_mean, save_invstd = flag_gems.native_batch_norm_legit(
         res_inp,
         res_weight,
         res_bias,
@@ -363,7 +363,7 @@ def test_native_batch_norm_legit_backward_noncontiguous(dtype):
         # ``--ref cpu``) and keeps the layout being exercised.
         ref_leaf = utils.to_reference(value, True)
         ref_inp = ref_leaf.detach().clone().requires_grad_(True)
-        res_out = flag_gems._native_batch_norm_legit(
+        res_out = flag_gems.native_batch_norm_legit(
             res_inp,
             weight,
             None,
@@ -416,7 +416,7 @@ def test_native_batch_norm_legit_backward_output_mask(dtype, mask):
     # the number of reduced elements (same rule as test_batch_norm_backward).
     reduction = math.prod(shape) // channels
     _bn_legit_bwd_run = importlib.import_module(
-        "flag_gems.ops._native_batch_norm_legit"
+        "flag_gems.ops.native_batch_norm_legit"
     )._bn_legit_bwd_run
     res = _bn_legit_bwd_run(
         grad,
@@ -465,7 +465,7 @@ def test_native_batch_norm_legit_backward_mixed_precision_bias_dtype():
     rv = torch.ones((2,), dtype=torch.float32, device=device)
     grad_out = torch.ones((1, 2, 65536), dtype=torch.float16, device=device)
 
-    out, _, _ = flag_gems._native_batch_norm_legit(
+    out, _, _ = flag_gems.native_batch_norm_legit(
         x, w, b, rm.clone(), rv.clone(), False, 0.1, 1e-5
     )
     (gb,) = torch.autograd.grad(out, b, grad_out)
@@ -487,7 +487,7 @@ def test_native_batch_norm_legit_backward_strided_weight():
     rv = torch.ones((2,), dtype=torch.float32, device=device)
     grad_out = torch.randn_like(x)
 
-    out, _, _ = flag_gems._native_batch_norm_legit(
+    out, _, _ = flag_gems.native_batch_norm_legit(
         x, w, b, rm.clone(), rv.clone(), False, 0.1, 1e-5
     )
     (res_gx,) = torch.autograd.grad(out, x, grad_out)
@@ -521,7 +521,7 @@ def test_native_batch_norm_legit_backward_fp64():
     rv = torch.ones((3,), dtype=torch.float64, device=device)
     grad_out = torch.randn_like(x)
 
-    out, _, _ = flag_gems._native_batch_norm_legit(
+    out, _, _ = flag_gems.native_batch_norm_legit(
         x, w, b, rm.clone(), rv.clone(), True, 0.1, 1e-5
     )
     res_gx, res_gw, res_gb = torch.autograd.grad(out, (x, w, b), grad_out)

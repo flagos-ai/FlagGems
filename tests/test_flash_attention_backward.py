@@ -1491,7 +1491,7 @@ def test_scaled_dot_product_cudnn_attention_backward_dense_empty_cumseq(dtype):
         philox_seed,
         philox_offset,
         _,
-    ) = flag_gems._scaled_dot_product_cudnn_attention(
+    ) = flag_gems.scaled_dot_product_cudnn_attention(
         Q,
         K,
         V,

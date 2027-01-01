@@ -127,7 +127,7 @@ def test_accuracy_thnn_fused_gru_cell(shape, dtype, with_bias):
         hidden_bias = torch.randn_like(input_bias)
     reference = _reference(input_gates, hidden_gates, hx, input_bias, hidden_bias)
 
-    result = flag_gems._thnn_fused_gru_cell(
+    result = flag_gems.thnn_fused_gru_cell(
         input_gates, hidden_gates, hx, input_bias, hidden_bias
     )
 
@@ -147,7 +147,7 @@ def test_accuracy_thnn_fused_gru_cell_noncontiguous(dtype):
     ]
     reference = _reference(input_gates, hidden_gates, hx, input_bias, hidden_bias)
 
-    result = flag_gems._thnn_fused_gru_cell(
+    result = flag_gems.thnn_fused_gru_cell(
         input_gates, hidden_gates, hx, input_bias, hidden_bias
     )
 
@@ -159,7 +159,7 @@ def test_accuracy_thnn_fused_gru_cell_noncontiguous(dtype):
 def test_accuracy_thnn_fused_gru_cell_empty(shape):
     input_gates, hidden_gates, hx = _make_inputs(*shape, torch.float32)
     reference = _reference(input_gates, hidden_gates, hx)
-    result = flag_gems._thnn_fused_gru_cell(input_gates, hidden_gates, hx)
+    result = flag_gems.thnn_fused_gru_cell(input_gates, hidden_gates, hx)
     _assert_close(result, reference, torch.float32)
 
 
@@ -169,7 +169,7 @@ def test_accuracy_thnn_fused_gru_cell_hidden_bias_without_input_bias():
     input_gates, hidden_gates, hx = _make_inputs(batch_size, hidden_size, torch.float32)
     hidden_bias = torch.randn(3 * hidden_size, device=flag_gems.device)
     reference = _reference(input_gates, hidden_gates, hx, hidden_bias=hidden_bias)
-    result = flag_gems._thnn_fused_gru_cell(
+    result = flag_gems.thnn_fused_gru_cell(
         input_gates, hidden_gates, hx, hidden_bias=hidden_bias
     )
     _assert_close(result, reference, torch.float32)
@@ -180,7 +180,7 @@ def test_accuracy_thnn_fused_gru_cell_rejects_input_bias_only():
     input_gates, hidden_gates, hx = _make_inputs(2, 7, torch.float32)
     input_bias = torch.randn(21, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._thnn_fused_gru_cell(
+        flag_gems.thnn_fused_gru_cell(
             input_gates, hidden_gates, hx, input_bias=input_bias
         )
 
@@ -207,7 +207,7 @@ def test_thnn_fused_gru_cell_rejects_unsupported_dtype(dtype):
     with pytest.raises(native_error):
         torch.ops.aten._thnn_fused_gru_cell(input_gates, hidden_gates, hx)
     with pytest.raises(RuntimeError):
-        flag_gems._thnn_fused_gru_cell(input_gates, hidden_gates, hx)
+        flag_gems.thnn_fused_gru_cell(input_gates, hidden_gates, hx)
 
 
 def _make_noncontiguous_outputs(batch_size, hidden_size, dtype):
@@ -228,7 +228,7 @@ def test_accuracy_thnn_fused_gru_cell_out(dtype):
     reference = _reference_out(input_gates, hidden_gates, hx, input_bias, hidden_bias)
     outputs = _make_noncontiguous_outputs(batch_size, hidden_size, dtype)
 
-    result = flag_gems._thnn_fused_gru_cell_out(
+    result = flag_gems.thnn_fused_gru_cell_out(
         input_gates,
         hidden_gates,
         hx,
@@ -247,7 +247,7 @@ def test_accuracy_thnn_fused_gru_cell_out_resize():
     input_gates, hidden_gates, hx = _make_inputs(2, 7, torch.float32)
     reference = _reference_out(input_gates, hidden_gates, hx)
     outputs = tuple(torch.empty(0, device=flag_gems.device) for _ in range(2))
-    result = flag_gems._thnn_fused_gru_cell_out(
+    result = flag_gems.thnn_fused_gru_cell_out(
         input_gates, hidden_gates, hx, out0=outputs[0], out1=outputs[1]
     )
     assert result[0] is outputs[0] and result[1] is outputs[1]
@@ -273,7 +273,7 @@ def test_thnn_fused_gru_cell_out_aliases_input(operand_index, output_index):
         )
     outputs = list(_make_noncontiguous_outputs(17, 37, torch.float32))
     outputs[output_index] = args[operand_index]
-    result = flag_gems._thnn_fused_gru_cell_out(*args, out0=outputs[0], out1=outputs[1])
+    result = flag_gems.thnn_fused_gru_cell_out(*args, out0=outputs[0], out1=outputs[1])
     assert result[output_index] is outputs[output_index]
     _assert_close(result, reference, torch.float32)
 
@@ -296,7 +296,7 @@ def test_thnn_fused_gru_cell_out_rejects_invalid_dtype(output_index):
     )
     outputs[output_index] = outputs[output_index].to(bad_dtype)
     with pytest.raises(RuntimeError):
-        flag_gems._thnn_fused_gru_cell_out(
+        flag_gems.thnn_fused_gru_cell_out(
             input_gates,
             hidden_gates,
             hx,
@@ -318,7 +318,7 @@ def test_thnn_fused_gru_cell_out_rejects_invalid_device(output_index):
         outputs[output_index].shape, device=wrong_device
     )
     with pytest.raises(RuntimeError):
-        flag_gems._thnn_fused_gru_cell_out(
+        flag_gems.thnn_fused_gru_cell_out(
             input_gates,
             hidden_gates,
             hx,
@@ -333,7 +333,7 @@ def test_thnn_fused_gru_cell_out_rejects_overlapping_outputs():
     storage = torch.empty((2, 35), device=flag_gems.device)
     out0 = storage[:, :7]
     with pytest.raises(RuntimeError):
-        flag_gems._thnn_fused_gru_cell_out(
+        flag_gems.thnn_fused_gru_cell_out(
             input_gates, hidden_gates, hx, out0=out0, out1=storage
         )
 
@@ -364,7 +364,7 @@ def test_thnn_fused_gru_cell_backward_end_to_end(dtype, with_bias):
     ref_hy, ref_workspace = torch.ops.aten._thnn_fused_gru_cell(
         input_gates, hidden_gates, hx, input_bias, hidden_bias
     )
-    hy, workspace = flag_gems._thnn_fused_gru_cell(
+    hy, workspace = flag_gems.thnn_fused_gru_cell(
         input_gates, hidden_gates, hx, input_bias, hidden_bias
     )
     grad_hy = torch.randn_like(hy)

@@ -123,7 +123,7 @@ def test_sparse_addmm(monkeypatch):
         op_name="sparse_addmm",
         input_fn=_input_fn,
         torch_op=_torch_sparse_addmm,
-        gems_op=flag_gems._sparse_addmm,
+        gems_op=flag_gems.sparse_addmm,
         dtypes=consts.FLOAT_DTYPES,
     )
 
@@ -148,7 +148,7 @@ def test_sparse_addmm_out(monkeypatch):
         op_name="sparse_addmm_out",
         input_fn=_input_fn_out,
         torch_op=_torch_sparse_addmm,
-        gems_op=flag_gems._sparse_addmm_out,
+        gems_op=flag_gems.sparse_addmm_out,
         dtypes=consts.FLOAT_DTYPES,
     )
 
@@ -255,7 +255,7 @@ def test_sparse_addmm_backward():
         op_name="sparse_addmm",
         input_fn=_input_fn,
         torch_op=_torch_sparse_addmm,
-        gems_op=flag_gems._sparse_addmm,
+        gems_op=flag_gems.sparse_addmm,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

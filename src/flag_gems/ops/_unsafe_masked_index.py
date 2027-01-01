@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._unsafe_masked_index_put_accumulate import reduce_values
+from flag_gems.ops.unsafe_masked_index_put_accumulate import reduce_values
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.indexing import (
     _expanded_strides,

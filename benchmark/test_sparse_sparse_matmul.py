@@ -86,7 +86,7 @@ def test_sparse_sparse_matmul(monkeypatch):
         op_name="sparse_sparse_matmul",
         input_fn=_input_fn,
         torch_op=_torch_sparse_sparse_matmul,
-        gems_op=flag_gems._sparse_sparse_matmul,
+        gems_op=flag_gems.sparse_sparse_matmul,
         dtypes=consts.FLOAT_DTYPES,
     )
 
@@ -159,7 +159,7 @@ def test_sparse_sparse_matmul_backward():
         op_name="sparse_sparse_matmul",
         input_fn=_input_fn,
         torch_op=_torch_sparse_sparse_matmul,
-        gems_op=flag_gems._sparse_sparse_matmul,
+        gems_op=flag_gems.sparse_sparse_matmul,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

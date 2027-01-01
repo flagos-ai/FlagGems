@@ -120,7 +120,7 @@ def test_sparse_addmm(M, N, K, layout, sparsity, beta, alpha, dtype):
     bias = torch.randn((M, N), dtype=dtype, device=device)
 
     ref = _reference(bias, dense, mat2, beta, alpha)
-    res = flag_gems._sparse_addmm(bias, mat1, mat2, beta=beta, alpha=alpha)
+    res = flag_gems.sparse_addmm(bias, mat1, mat2, beta=beta, alpha=alpha)
 
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(res, ref, dtype, atol=atol)
@@ -140,7 +140,7 @@ def test_sparse_addmm_broadcast(bias_kind, dtype):
     bias = _bias_for(bias_kind, M, N, dtype, device)
 
     ref = _reference(bias, dense, mat2, 1.5, 0.75)
-    res = flag_gems._sparse_addmm(bias, mat1, mat2, beta=1.5, alpha=0.75)
+    res = flag_gems.sparse_addmm(bias, mat1, mat2, beta=1.5, alpha=0.75)
 
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(res, ref, dtype, atol=atol)
@@ -160,7 +160,7 @@ def test_sparse_addmm_out(dtype):
 
     out = torch.empty((M, N), dtype=dtype, device=device)
     ref = _reference(bias, dense, mat2, 1.0, 1.0)
-    res = flag_gems._sparse_addmm_out(bias, mat1, mat2, out=out)
+    res = flag_gems.sparse_addmm_out(bias, mat1, mat2, out=out)
 
     assert res.data_ptr() == out.data_ptr()
     atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
@@ -183,7 +183,7 @@ def test_sparse_addmm_noncontiguous(noncontig_mat2):
     bias = torch.randn((M, 1), dtype=dtype, device=device).expand(M, N)
 
     ref = _reference(bias, dense, mat2, 1.0, 1.0)
-    res = flag_gems._sparse_addmm(bias, mat1, mat2)
+    res = flag_gems.sparse_addmm(bias, mat1, mat2)
     utils.gems_assert_close(res, ref, dtype, atol=1e-4)
 
 
@@ -194,7 +194,7 @@ def test_sparse_addmm_rejects_shape_mismatch():
     mat1 = torch.randn((4, 4), device=device).to_sparse()
     mat2 = torch.randn((3, 4), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_addmm(bias, mat1, mat2)
+        flag_gems.sparse_addmm(bias, mat1, mat2)
 
 
 @pytest.mark.sparse_addmm
@@ -210,7 +210,7 @@ def test_sparse_addmm_dense_mat1_fallback():
     # cases; a plain torch.addmm reference on CUDA uses TF32 and is less
     # accurate than the result under test.
     ref = _reference(bias, mat1, mat2, 1.0, 1.0)
-    res = flag_gems._sparse_addmm(bias, mat1, mat2)
+    res = flag_gems.sparse_addmm(bias, mat1, mat2)
     utils.gems_assert_close(res, ref, torch.float32, atol=1e-4)
 
 
@@ -221,7 +221,7 @@ def test_sparse_addmm_dense_mat1_uses_gems_addmm():
     # compute APIs). Structural assertion via a spy on the module-level symbol.
     import sys
 
-    impl_module = sys.modules["flag_gems.ops._sparse_addmm"]
+    impl_module = sys.modules["flag_gems.ops.sparse_addmm"]
     calls = {"count": 0}
     real_addmm = impl_module.addmm
 
@@ -234,7 +234,7 @@ def test_sparse_addmm_dense_mat1_uses_gems_addmm():
     mat1 = torch.randn(4, 4, device=device)
     mat2 = torch.randn(4, 4, device=device)
     with unittest.mock.patch.object(impl_module, "addmm", spy):
-        res = flag_gems._sparse_addmm(bias, mat1, mat2)
+        res = flag_gems.sparse_addmm(bias, mat1, mat2)
 
     assert calls["count"] == 1, "dense mat1 did not use the Gems addmm path"
     assert res.shape == (4, 4)
@@ -249,7 +249,7 @@ def test_sparse_addmm_out_resize():
     mat1 = torch.randn((4, 4), device=device).to_sparse_csr()
     mat2 = torch.randn((4, 4), device=device)
     out = torch.zeros(1, 1, device=device)
-    res = flag_gems._sparse_addmm_out(bias, mat1, mat2, out=out)
+    res = flag_gems.sparse_addmm_out(bias, mat1, mat2, out=out)
     assert out.shape == (4, 4)
     utils.gems_assert_close(res, utils.to_reference(out), torch.float32, atol=1e-5)
 
@@ -261,7 +261,7 @@ def test_dispatch_reaches_gems_impl():
     # FULL_CONFIG_BY_FUNC, so the mapping entry is swapped for a spy and the
     # aten call must land there (a fallback to aten would skip it).
     calls = {"count": 0}
-    real_impl = flag_gems._sparse_addmm
+    real_impl = flag_gems.sparse_addmm
 
     def spy(*args, **kwargs):
         calls["count"] += 1
@@ -269,9 +269,9 @@ def test_dispatch_reaches_gems_impl():
 
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
     entries = []
-    for item in mapping.get("_sparse_addmm", []):
+    for item in mapping.get("sparse_addmm", []):
         entries.append(("_sparse_addmm", spy) + tuple(item[2:]))
-    mapping["_sparse_addmm"] = entries
+    mapping["sparse_addmm"] = entries
     tensor_list = [
         torch.randn(4, 4, device=flag_gems.device),
         torch.eye(4, device=flag_gems.device).to_sparse_csr(),
@@ -281,7 +281,7 @@ def test_dispatch_reaches_gems_impl():
         # only_enable is the CI-compliant way to activate the registration
         # (use_gems() is banned in test files). The registrar is idempotent for
         # an already-registered op, so the include list needs no teardown.
-        flag_gems.only_enable(include=["_sparse_addmm"])
+        flag_gems.only_enable(include=["sparse_addmm"])
         res_out = torch.ops.aten._sparse_addmm(*tensor_list)
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"
@@ -300,7 +300,7 @@ def test_sparse_addmm_out_dense_mat1():
     ref = _reference(bias, mat1, mat2, 1.0, 1.0)
 
     out = torch.zeros(4, 4, device=device)
-    res = flag_gems._sparse_addmm_out(bias, mat1, mat2, out=out)
+    res = flag_gems.sparse_addmm_out(bias, mat1, mat2, out=out)
     assert res is out
     utils.gems_assert_close(res, utils.to_reference(ref), torch.float32, atol=1e-4)
 
@@ -313,7 +313,7 @@ def test_out_overload_dispatch_reaches_gems_impl():
     import unittest.mock
 
     calls = {"count": 0}
-    real_impl = flag_gems._sparse_addmm_out
+    real_impl = flag_gems.sparse_addmm_out
 
     def spy(*args, **kwargs):
         calls["count"] += 1
@@ -322,15 +322,15 @@ def test_out_overload_dispatch_reaches_gems_impl():
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
     entries = [
         ("_sparse_addmm.out", spy) + tuple(item[2:])
-        for item in mapping.get("_sparse_addmm_out", [])
+        for item in mapping.get("sparse_addmm_out", [])
     ]
-    mapping["_sparse_addmm_out"] = entries
+    mapping["sparse_addmm_out"] = entries
     bias = torch.randn(4, 4, device=flag_gems.device)
     mat1 = torch.eye(4, device=flag_gems.device).to_sparse_csr()
     mat2 = torch.randn(4, 4, device=flag_gems.device)
     out = torch.zeros(4, 4, device=flag_gems.device)
     with unittest.mock.patch.object(flag_gems, "FULL_CONFIG_BY_FUNC", mapping):
-        flag_gems.only_enable(include=["_sparse_addmm_out"])
+        flag_gems.only_enable(include=["sparse_addmm_out"])
         res_out = torch.ops.aten._sparse_addmm.out(bias, mat1, mat2, out=out)
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"

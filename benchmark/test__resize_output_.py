@@ -59,7 +59,7 @@ def resize_output_input_fn(shape, dtype, device):
 def test_resize_output_():
     # Note: PyTorch doesn't have _resize_output_ implemented for CUDA, so we use
     # a dummy torch_op that calls our gems implementation as the "baseline"
-    from flag_gems import _resize_output_ as gems_resize_output_
+    from flag_gems import resize_output_ as gems_resize_output_
 
     def dummy_torch_op(inp, size, device):
         # Use the same in-place implementation as GEMS for baseline

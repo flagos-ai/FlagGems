@@ -28,14 +28,12 @@ from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
 )
-from ._pad_enum import _pad_enum
 from ._prelu_kernel import _prelu_kernel
 from ._prelu_kernel_backward import _prelu_kernel_backward
 from ._prelu_kernel_backward import _prelu_kernel_backward as prelu_kernel_backward
 from ._safe_softmax import _safe_softmax
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
-from ._upsample_nearest_exact3d_backward import _upsample_nearest_exact3d_backward
 from .absolute import absolute
 from .absolute_ import absolute_
 from .acos_ import acos_
@@ -538,6 +536,7 @@ from .ones import ones
 from .ones_like import ones_like
 from .outer import outer
 from .pad import pad
+from .pad_enum import _pad_enum, pad_enum
 from .pad_sequence import pad_sequence
 from .pairwise_distance import pairwise_distance
 from .permute_copy import permute_copy
@@ -620,7 +619,7 @@ from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
 from .softshrink_out import softshrink_out
 from .sort import sort, sort_stable
-from .sparse_addmm_backward import _sparse_addmm, sparse_addmm_backward
+from .sparse_addmm_backward import _sparse_addmm, sparse_addmm, sparse_addmm_backward
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
 from .special_erf import special_erf
 from .special_erfc import special_erfc
@@ -684,6 +683,10 @@ from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest3d_backward import upsample_nearest3d_backward
 from .upsample_nearest3d_backward_grad_input import (
     upsample_nearest3d_backward_grad_input,
+)
+from .upsample_nearest_exact3d_backward import (
+    _upsample_nearest_exact3d_backward,
+    upsample_nearest_exact3d_backward,
 )
 from .upsample_nearest_exact3d_backward_grad_input import (
     upsample_nearest_exact3d_backward_grad_input,
@@ -1264,6 +1267,7 @@ __all__ = [
     "ones_like",
     "outer",
     "pad",
+    "pad_enum",
     "pad_sequence",
     "pairwise_distance",
     "permute_copy",
@@ -1363,6 +1367,7 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_addmm",
     "sparse_addmm_backward",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
@@ -1429,6 +1434,7 @@ __all__ = [
     "upsample_nearest2d",
     "upsample_nearest3d_backward",
     "upsample_nearest3d_backward_grad_input",
+    "upsample_nearest_exact3d_backward",
     "upsample_nearest_exact3d_backward_grad_input",
     "value_selecting_reduction_backward",
     "var",

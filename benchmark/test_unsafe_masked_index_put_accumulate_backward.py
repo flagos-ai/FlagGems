@@ -32,7 +32,7 @@ def forward(inputs, p):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return flag_gems._unsafe_masked_index_put_accumulate(
+    return flag_gems.unsafe_masked_index_put_accumulate(
         x, p["mask"], p["indices"], inputs[1]
     )
 

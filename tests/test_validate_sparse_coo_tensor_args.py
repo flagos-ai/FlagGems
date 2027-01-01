@@ -67,7 +67,7 @@ def test_validate_sparse_coo_tensor_args(dtype, nnz, rank, coalesced):
     size = (max(nnz, 1),) + (1,) * (rank - 1) if rank else ()
     before = indices.clone()
     ref = _validate_reference(indices, values, size, coalesced, False)
-    res = flag_gems._validate_sparse_coo_tensor_args(
+    res = flag_gems.validate_sparse_coo_tensor_args(
         indices, values, size, coalesced, False
     )
     assert res is ref is None
@@ -121,7 +121,7 @@ def test_validate_sparse_coo_tensor_args_invalid(case):
     with pytest.raises(RuntimeError) as native_error:
         _validate_reference(indices, values, (2, 2), True)
     with pytest.raises(RuntimeError) as gems_error:
-        flag_gems._validate_sparse_coo_tensor_args(indices, values, (2, 2), True)
+        flag_gems.validate_sparse_coo_tensor_args(indices, values, (2, 2), True)
     assert str(gems_error.value) == str(native_error.value)
 
 
@@ -137,7 +137,7 @@ def test_validate_sparse_coo_tensor_args_dense_and_scalar():
             is None
         )
         assert (
-            flag_gems._validate_sparse_coo_tensor_args(indices, values, (3, 4)) is None
+            flag_gems.validate_sparse_coo_tensor_args(indices, values, (3, 4)) is None
         )
     empty = torch.empty((0, 1), dtype=torch.int64, device=flag_gems.device)
     scalar = torch.tensor(1.0, device=flag_gems.device)
@@ -145,7 +145,7 @@ def test_validate_sparse_coo_tensor_args_dense_and_scalar():
         torch.ops.aten._validate_sparse_coo_tensor_args.default(empty, scalar, ())
         is None
     )
-    assert flag_gems._validate_sparse_coo_tensor_args(empty, scalar, ()) is None
+    assert flag_gems.validate_sparse_coo_tensor_args(empty, scalar, ()) is None
 
 
 @pytest.mark.validate_sparse_coo_tensor_args
@@ -172,7 +172,7 @@ def test_validate_sparse_coo_tensor_args_invalid_high_rank(case):
     with pytest.raises(RuntimeError) as native_error:
         _validate_reference(indices, values, size, True, False)
     with pytest.raises(RuntimeError) as gems_error:
-        flag_gems._validate_sparse_coo_tensor_args(indices, values, size, True, False)
+        flag_gems.validate_sparse_coo_tensor_args(indices, values, size, True, False)
     assert str(gems_error.value) == str(native_error.value)
 
 
@@ -192,7 +192,7 @@ def test_validate_sparse_coo_tensor_args_values_nnz(value_nnz, coalesced):
     values = torch.zeros(value_nnz, device=flag_gems.device)
     assert _validate_reference(indices, values, (2, 2), coalesced, False) is None
     assert (
-        flag_gems._validate_sparse_coo_tensor_args(
+        flag_gems.validate_sparse_coo_tensor_args(
             indices, values, (2, 2), coalesced, False
         )
         is None
@@ -211,9 +211,7 @@ def test_validate_sparse_coo_tensor_args_singleton_uncoalesced_values():
         is None
     )
     assert (
-        flag_gems._validate_sparse_coo_tensor_args(
-            indices, values, (2, 2), False, False
-        )
+        flag_gems.validate_sparse_coo_tensor_args(indices, values, (2, 2), False, False)
         is None
     )
 
@@ -240,7 +238,7 @@ def test_validate_sparse_coo_tensor_args_strided_offset(rank, nnz):
     before = storage.clone()
     assert _validate_reference(indices, values, size, True, False) is None
     assert (
-        flag_gems._validate_sparse_coo_tensor_args(indices, values, size, True, False)
+        flag_gems.validate_sparse_coo_tensor_args(indices, values, size, True, False)
         is None
     )
     utils.gems_assert_equal(storage, utils.to_reference(before))
@@ -277,7 +275,7 @@ def test_validate_sparse_coo_tensor_args_error_across_tiles(case):
     with pytest.raises(RuntimeError) as native_error:
         _validate_reference(indices, values, (1025, 1), True, False)
     with pytest.raises(RuntimeError) as gems_error:
-        flag_gems._validate_sparse_coo_tensor_args(
+        flag_gems.validate_sparse_coo_tensor_args(
             indices, values, (1025, 1), True, False
         )
     assert str(gems_error.value) == str(native_error.value)
@@ -301,7 +299,7 @@ def test_validate_sparse_coo_tensor_args_index_dtype_message(dtype):
     with pytest.raises(RuntimeError) as native_error:
         torch.ops.aten._validate_sparse_coo_tensor_args.default(indices, values, (1, 1))
     with pytest.raises(RuntimeError) as gems_error:
-        flag_gems._validate_sparse_coo_tensor_args(indices, values, (1, 1))
+        flag_gems.validate_sparse_coo_tensor_args(indices, values, (1, 1))
     assert str(gems_error.value) == str(native_error.value)
 
 
@@ -313,10 +311,10 @@ def test_validate_sparse_coo_tensor_args_dispatch(caplog):
     library = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     caplog.set_level(
-        logging.DEBUG, logger="flag_gems.ops._validate_sparse_coo_tensor_args"
+        logging.DEBUG, logger="flag_gems.ops.validate_sparse_coo_tensor_args"
     )
     try:
-        flag_gems.only_enable(lib=library, include=["_validate_sparse_coo_tensor_args"])
+        flag_gems.only_enable(lib=library, include=["validate_sparse_coo_tensor_args"])
         indices = torch.tensor([[0], [0]], device=flag_gems.device)
         values = torch.zeros(1, device=flag_gems.device)
         assert (
@@ -327,8 +325,8 @@ def test_validate_sparse_coo_tensor_args_dispatch(caplog):
         )
         flag_gems.runtime.torch_device_fn.synchronize()
         assert any(
-            record.name == "flag_gems.ops._validate_sparse_coo_tensor_args"
-            and record.getMessage() == "GEMS _VALIDATE_SPARSE_COO_TENSOR_ARGS"
+            record.name == "flag_gems.ops.validate_sparse_coo_tensor_args"
+            and record.getMessage() == "GEMS VALIDATE_SPARSE_COO_TENSOR_ARGS"
             for record in caplog.records
         ), "the ATen call did not reach the registered FlagGems implementation"
     finally:
@@ -340,7 +338,7 @@ def test_validate_sparse_coo_tensor_args_dispatch(caplog):
 @pytest.mark.underscore_validate_sparse_coo_tensor_args
 @pytest.mark.skipif(not _KL3, reason="KL3 tile statistics")
 def test_validate_sparse_coo_tensor_args_merge_tail(monkeypatch):
-    validate = flag_gems._validate_sparse_coo_tensor_args
+    validate = flag_gems.validate_sparse_coo_tensor_args
     backend = import_module(validate.__module__)
     # Force a second merge level and a one-column tail on the wide path.
     monkeypatch.setattr(backend, "_BLOCK", 64)
@@ -362,7 +360,7 @@ def test_validate_sparse_coo_tensor_args_merge_tail(monkeypatch):
 @pytest.mark.underscore_validate_sparse_coo_tensor_args
 @pytest.mark.skipif(not _KL3, reason="KL3 broadcast coordinates")
 def test_validate_sparse_coo_tensor_args_broadcast_columns():
-    validate = flag_gems._validate_sparse_coo_tensor_args
+    validate = flag_gems.validate_sparse_coo_tensor_args
     indices = torch.ones((1, 1), dtype=torch.int64, device=flag_gems.device)
     indices = indices.expand(1, 1025)
     values = torch.zeros(1025, device=flag_gems.device)

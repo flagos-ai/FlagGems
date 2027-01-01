@@ -269,6 +269,7 @@ def _offset_input(rows, cols, layout, dtype, value_range):
 
 
 @pytest.mark.sparse_semi_structured_apply_dense
+@pytest.mark.underscore_sparse_semi_structured_apply_dense
 @_ATEN_REFERENCE_SKIP
 @pytest.mark.parametrize("shape,dtype,value_range,layout,mask_pattern", _MAIN_CASES)
 @pytest.mark.skipif(
@@ -286,7 +287,7 @@ def test__sparse_semi_structured_apply_dense(
     ref_mask = tu.to_reference(mask)
 
     ref_out = _apply_reference(ref_inp, ref_mask)
-    res_out = flag_gems._sparse_semi_structured_apply_dense(inp, mask)
+    res_out = flag_gems.sparse_semi_structured_apply_dense(inp, mask)
 
     tu.assert_result_equal(res_out, ref_out)
 
@@ -321,7 +322,7 @@ def test__sparse_semi_structured_apply_dense_special_values(
     ref_mask = tu.to_reference(mask)
 
     ref_out = _apply_reference(ref_inp, ref_mask)
-    res_out = flag_gems._sparse_semi_structured_apply_dense(inp, mask)
+    res_out = flag_gems.sparse_semi_structured_apply_dense(inp, mask)
 
     tu.assert_result_equal(res_out, ref_out)
 
@@ -343,7 +344,7 @@ def test__sparse_semi_structured_apply_dense_mask_layout(shape, layout, dtype):
     ref_mask = tu.to_reference(mask)
 
     ref_out = _apply_reference(ref_inp, ref_mask)
-    res_out = flag_gems._sparse_semi_structured_apply_dense(inp, mask)
+    res_out = flag_gems.sparse_semi_structured_apply_dense(inp, mask)
 
     tu.assert_result_equal(res_out, ref_out)
 
@@ -370,7 +371,7 @@ def test__sparse_semi_structured_apply_dense_offset_views(
     ref_mask = tu.to_reference(mask)
 
     ref_out = _apply_reference(ref_inp, ref_mask)
-    res_out = flag_gems._sparse_semi_structured_apply_dense(inp, mask)
+    res_out = flag_gems.sparse_semi_structured_apply_dense(inp, mask)
 
     tu.assert_result_equal(res_out, ref_out)
 
@@ -442,7 +443,7 @@ def test__sparse_semi_structured_apply_dense_unsupported_dtype(dtype):
     mask = _make_mask(_SHAPE_BASIC[0], _SHAPE_BASIC[1], "ones", flag_gems.device)
 
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_semi_structured_apply_dense(inp, mask)
+        flag_gems.sparse_semi_structured_apply_dense(inp, mask)
 
 
 @pytest.mark.sparse_semi_structured_apply_dense
@@ -452,7 +453,7 @@ def test__sparse_semi_structured_apply_dense_invalid_input_rank(shape):
     mask = _make_mask(_SHAPE_BASIC[0], _SHAPE_BASIC[1], "ones", flag_gems.device)
 
     with pytest.raises((RuntimeError, IndexError)):
-        flag_gems._sparse_semi_structured_apply_dense(inp, mask)
+        flag_gems.sparse_semi_structured_apply_dense(inp, mask)
 
 
 @pytest.mark.sparse_semi_structured_apply_dense
@@ -466,7 +467,7 @@ def test__sparse_semi_structured_apply_dense_invalid_input_layout(layout_case):
     mask = _make_mask(_SHAPE_BASIC[0], _SHAPE_BASIC[1], "ones", flag_gems.device)
 
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_semi_structured_apply_dense(inp, mask)
+        flag_gems.sparse_semi_structured_apply_dense(inp, mask)
 
 
 @pytest.mark.sparse_semi_structured_apply_dense
@@ -476,7 +477,7 @@ def test__sparse_semi_structured_apply_dense_invalid_mask(defect):
     mask = _invalid_mask(defect, flag_gems.device)
 
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_semi_structured_apply_dense(inp, mask)
+        flag_gems.sparse_semi_structured_apply_dense(inp, mask)
 
 
 @_ATEN_REFERENCE_SKIP
@@ -484,7 +485,7 @@ def test_sparse_semi_structured_apply_dense_dispatch():
     """Smoke-test the dispatcher path."""
     x = torch.randn(32, 64, dtype=torch.float16, device=flag_gems.device)
     tm = torch.randint(0, 256, (4, 8, 8), dtype=torch.uint8, device=flag_gems.device)
-    res = flag_gems._sparse_semi_structured_apply_dense(x, tm)
+    res = flag_gems.sparse_semi_structured_apply_dense(x, tm)
     ref = _apply_reference(x, tm)
     assert torch.equal(res.cpu(), ref.cpu())
 
@@ -512,10 +513,10 @@ def test_dense_unaligned_mask_kl3(dtype, split, monkeypatch):
     if split:
         # Force both grid axes and the wide index path on a small tensor.
         backend = importlib.import_module(
-            flag_gems._sparse_semi_structured_apply_dense.__module__
+            flag_gems.sparse_semi_structured_apply_dense.__module__
         )
         monkeypatch.setattr(backend, "_MAX_GRID_PROGRAMS", 2)
         monkeypatch.setattr(backend, "_INT32_MAX", 10)
-    result = flag_gems._sparse_semi_structured_apply_dense(x, mask)
+    result = flag_gems.sparse_semi_structured_apply_dense(x, mask)
     expected = _apply_reference(words, mask)
     utils.gems_assert_equal(result.cpu().view(torch.int16), expected)

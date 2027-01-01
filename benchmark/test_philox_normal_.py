@@ -61,7 +61,7 @@ def test_philox_normal_(dtype):
     bench = PhiloxNormalBenchmark(
         op_name="philox_normal_",
         torch_op=_philox_normal_op,
-        gems_op=flag_gems.ops._philox_normal_,
+        gems_op=flag_gems.ops.philox_normal_,
         dtypes=[dtype],
     )
     bench.run()

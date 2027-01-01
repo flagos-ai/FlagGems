@@ -277,7 +277,7 @@ def test_sparse_semi_structured_linear(M, K, dtype):
     meta = choice.to(torch.int8)
 
     ref_out = _pytorch_ref(input, weight, choice)
-    res_out = flag_gems._sparse_semi_structured_linear(input, weight, meta)
+    res_out = flag_gems.sparse_semi_structured_linear(input, weight, meta)
 
     _assert_close(res_out, ref_out, dtype, atol=_atol_for(dtype))
     _maybe_cross_check_native(res_out, input, weight, choice, dtype=dtype)
@@ -297,7 +297,7 @@ def test_sparse_semi_structured_linear_with_bias(M, K, dtype):
     meta = choice.to(torch.int8)
 
     ref_out = _pytorch_ref(input, weight, choice, bias=bias)
-    res_out = flag_gems._sparse_semi_structured_linear(input, weight, meta, bias=bias)
+    res_out = flag_gems.sparse_semi_structured_linear(input, weight, meta, bias=bias)
 
     _assert_close(res_out, ref_out, dtype, atol=_atol_for(dtype))
     _maybe_cross_check_native(res_out, input, weight, choice, dtype=dtype, bias=bias)
@@ -314,7 +314,7 @@ def test_sparse_semi_structured_linear_n_ne_k(M, K, N, dtype):
     meta = choice.to(torch.int8)
 
     ref_out = _pytorch_ref(input, weight, choice)
-    res_out = flag_gems._sparse_semi_structured_linear(input, weight, meta)
+    res_out = flag_gems.sparse_semi_structured_linear(input, weight, meta)
 
     _assert_close(res_out, ref_out, dtype, atol=_atol_for(dtype))
     _maybe_cross_check_native(res_out, input, weight, choice, dtype=dtype)
@@ -332,7 +332,7 @@ def test_sparse_semi_structured_linear_activation(activation, dtype):
     meta = choice.to(torch.int8)
 
     ref_out = _pytorch_ref(input, weight, choice, activation=activation)
-    res_out = flag_gems._sparse_semi_structured_linear(
+    res_out = flag_gems.sparse_semi_structured_linear(
         input, weight, meta, activation=activation
     )
 
@@ -355,7 +355,7 @@ def test_sparse_semi_structured_linear_with_bias_shapes(M, K, dtype):
     meta = choice.to(torch.int8)
 
     ref_out = _pytorch_ref(input, weight, choice, bias=bias)
-    res_out = flag_gems._sparse_semi_structured_linear(input, weight, meta, bias=bias)
+    res_out = flag_gems.sparse_semi_structured_linear(input, weight, meta, bias=bias)
 
     _assert_close(res_out, ref_out, dtype, atol=_atol_for(dtype))
     _maybe_cross_check_native(res_out, input, weight, choice, dtype=dtype, bias=bias)
@@ -387,7 +387,7 @@ def test_sparse_semi_structured_linear_non_contiguous_weight(dtype):
     meta = choice.to(torch.int8)
 
     ref_out = _pytorch_ref(input, w_contig, choice)
-    res_nc = flag_gems._sparse_semi_structured_linear(input, w_nc, meta)
+    res_nc = flag_gems.sparse_semi_structured_linear(input, w_nc, meta)
 
     _assert_close(res_nc, ref_out, dtype, atol=_atol_for(dtype))
     _maybe_cross_check_native(res_nc, input, w_contig, choice, dtype=dtype)
@@ -414,7 +414,7 @@ def test_sparse_semi_structured_linear_out_dtype(M, dtype, out_dtype):
     meta = choice.to(torch.int8)
 
     ref_out = _pytorch_ref(input, weight, choice, out_dtype=out_dtype)
-    res_out = flag_gems._sparse_semi_structured_linear(
+    res_out = flag_gems.sparse_semi_structured_linear(
         input, weight, meta, out_dtype=out_dtype
     )
 
@@ -445,6 +445,6 @@ def test_sparse_semi_structured_linear_strided_weight(dtype):
     meta = choice.to(torch.int8)
 
     ref_out = _pytorch_ref(input, w_contig, choice)
-    res_out = flag_gems._sparse_semi_structured_linear(input, w_strided, meta)
+    res_out = flag_gems.sparse_semi_structured_linear(input, w_strided, meta)
 
     _assert_close(res_out, ref_out, dtype, atol=_atol_for(dtype))

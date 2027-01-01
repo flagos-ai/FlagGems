@@ -15,6 +15,7 @@
 import logging
 import math
 import os
+import warnings
 
 import torch
 
@@ -1525,7 +1526,7 @@ def _scaled_dot_product_flash_attention(
     )
 
 
-def _scaled_dot_product_attention_math(
+def scaled_dot_product_attention_math(
     query,
     key,
     value,
@@ -1543,7 +1544,7 @@ def _scaled_dot_product_attention_math(
     two-pass kernel with top-left causal alignment and return the materialized
     attention weights required by the aten math contract.
     """
-    logger.debug("GEMS_KUNLUNXIN _SCALED_DOT_PRODUCT_ATTENTION_MATH")
+    logger.debug("GEMS_KUNLUNXIN SCALED_DOT_PRODUCT_ATTENTION_MATH")
     if dropout_p != 0.0:
         raise NotImplementedError(
             "_scaled_dot_product_attention_math: dropout > 0 is not supported"
@@ -1563,7 +1564,7 @@ def _scaled_dot_product_attention_math(
     return output, weights
 
 
-def _scaled_dot_product_attention_math_for_mps(
+def scaled_dot_product_attention_math_for_mps(
     query,
     key,
     value,
@@ -1581,7 +1582,7 @@ def _scaled_dot_product_attention_math_for_mps(
     kernels and materialize the weights with the top-left causal alignment
     that the aten math contract expects.
     """
-    logger.debug("GEMS_KUNLUNXIN _SCALED_DOT_PRODUCT_ATTENTION_MATH_FOR_MPS")
+    logger.debug("GEMS_KUNLUNXIN SCALED_DOT_PRODUCT_ATTENTION_MATH_FOR_MPS")
     if dropout_p != 0.0:
         raise NotImplementedError(
             "_scaled_dot_product_attention_math_for_mps: dropout > 0 is not "
@@ -1607,7 +1608,7 @@ def _scaled_dot_product_attention_math_for_mps(
     return output, weights
 
 
-def _scaled_dot_product_cudnn_attention(
+def scaled_dot_product_cudnn_attention(
     query,
     key,
     value,
@@ -1625,7 +1626,7 @@ def _scaled_dot_product_cudnn_attention(
     shapes here, so use the vendor two-pass kernels.  The return signature
     mirrors ``aten::_scaled_dot_product_cudnn_attention``.
     """
-    logger.debug("GEMS_KUNLUNXIN _SCALED_DOT_PRODUCT_CUDNN_ATTENTION")
+    logger.debug("GEMS_KUNLUNXIN SCALED_DOT_PRODUCT_CUDNN_ATTENTION")
     if dropout_p != 0.0:
         raise NotImplementedError(
             "_scaled_dot_product_cudnn_attention: dropout > 0 is not supported"
@@ -2625,3 +2626,90 @@ def flash_attn_varlen_func(
         )
 
     return (out, softmax_lse) if return_softmax_lse else out
+
+
+def _scaled_dot_product_attention_math(
+    query,
+    key,
+    value,
+    attn_mask=None,
+    dropout_p=0.0,
+    is_causal=False,
+    dropout_mask=None,
+    *,
+    scale=None,
+    enable_gqa=False,
+):
+    warnings.warn(
+        "_scaled_dot_product_attention_math is deprecated "
+        "and will be removed in a future release; "
+        "use scaled_dot_product_attention_math instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return scaled_dot_product_attention_math(
+        query,
+        key,
+        value,
+        attn_mask,
+        dropout_p,
+        is_causal,
+        dropout_mask,
+        scale=scale,
+        enable_gqa=enable_gqa,
+    )
+
+
+def _scaled_dot_product_attention_math_for_mps(
+    query,
+    key,
+    value,
+    attn_mask=None,
+    dropout_p=0.0,
+    is_causal=False,
+    dropout_mask=None,
+    *,
+    scale=None,
+):
+    warnings.warn(
+        "_scaled_dot_product_attention_math_for_mps is deprecated "
+        "and will be removed in a future release; "
+        "use scaled_dot_product_attention_math_for_mps instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return scaled_dot_product_attention_math_for_mps(
+        query, key, value, attn_mask, dropout_p, is_causal, dropout_mask, scale=scale
+    )
+
+
+def _scaled_dot_product_cudnn_attention(
+    query,
+    key,
+    value,
+    attn_bias=None,
+    compute_log_sumexp=True,
+    dropout_p=0.0,
+    is_causal=False,
+    return_debug_mask=False,
+    *,
+    scale=None,
+):
+    warnings.warn(
+        "_scaled_dot_product_cudnn_attention is deprecated "
+        "and will be removed in a future release; "
+        "use scaled_dot_product_cudnn_attention instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return scaled_dot_product_cudnn_attention(
+        query,
+        key,
+        value,
+        attn_bias,
+        compute_log_sumexp,
+        dropout_p,
+        is_causal,
+        return_debug_mask,
+        scale=scale,
+    )

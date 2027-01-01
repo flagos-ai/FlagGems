@@ -22,6 +22,7 @@ from .accuracy_utils import gems_assert_close
 
 
 @pytest.mark.scaled_dot_product_attention_math_for_mps
+@pytest.mark.underscore_scaled_dot_product_attention_math_for_mps
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("num_head", [4, 8])
 @pytest.mark.parametrize("seq_len", [16, 32, 128])
@@ -56,7 +57,7 @@ def test_scaled_dot_product_attention_math_for_mps(
     ref_output = utils.to_reference(ref_output.to(dtype))
     ref_weights = utils.to_reference(ref_weights.to(dtype))
 
-    output, attn_weights = flag_gems._scaled_dot_product_attention_math_for_mps(
+    output, attn_weights = flag_gems.scaled_dot_product_attention_math_for_mps(
         q, k, v, is_causal=is_causal
     )
 
@@ -86,7 +87,7 @@ def test_scaled_dot_product_attention_math_for_mps_all_negative_logits(
     k = -2 * q
     v = q
 
-    output, attn_weights = flag_gems._scaled_dot_product_attention_math_for_mps(
+    output, attn_weights = flag_gems.scaled_dot_product_attention_math_for_mps(
         q, k, v, is_causal=is_causal
     )
 
@@ -115,7 +116,7 @@ def test_scaled_dot_product_attention_math_for_mps_negative_nonsquare(
     q = torch.ones((1, 1, q_len, 64), dtype=dtype, device=flag_gems.device)
     k = torch.full((1, 1, kv_len, 64), -2.0, dtype=dtype, device=flag_gems.device)
     v = torch.ones_like(k)
-    output, weights = flag_gems._scaled_dot_product_attention_math_for_mps(
+    output, weights = flag_gems.scaled_dot_product_attention_math_for_mps(
         q, k, v, is_causal=is_causal
     )
     allowed = torch.ones(q_len, kv_len, dtype=torch.float64)
@@ -153,7 +154,7 @@ def test_scaled_dot_product_attention_math_for_mps_weights_match_output(
     v = torch.zeros_like(q)
     v[:, :, :half, :] = 10000.0
 
-    output, attn_weights = flag_gems._scaled_dot_product_attention_math_for_mps(
+    output, attn_weights = flag_gems.scaled_dot_product_attention_math_for_mps(
         q, k, v, is_causal=is_causal
     )
 

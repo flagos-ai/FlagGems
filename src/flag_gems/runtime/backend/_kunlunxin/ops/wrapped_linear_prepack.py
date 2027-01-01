@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -181,8 +182,8 @@ def unpack_linear_weight(packed_weight, out_channel, in_channel=None):
     return weight, metadata, bias
 
 
-def _wrapped_linear_prepack(weight, weight_scale, weight_zero_point, bias):
-    logger.debug("GEMS_KUNLUNXIN _WRAPPED_LINEAR_PREPACK")
+def wrapped_linear_prepack(weight, weight_scale, weight_zero_point, bias):
+    logger.debug("GEMS_KUNLUNXIN WRAPPED_LINEAR_PREPACK")
     if weight.dtype != torch.float32:
         raise RuntimeError(f"Quantize only works on Float Tensor, got {weight.dtype}")
     if weight.ndim != 2:
@@ -248,3 +249,14 @@ def _wrapped_linear_prepack(weight, weight_scale, weight_zero_point, bias):
                 BLOCK_SIZE=block_size,
             )
     return packed
+
+
+def _wrapped_linear_prepack(weight, weight_scale, weight_zero_point, bias):
+    warnings.warn(
+        "_wrapped_linear_prepack is deprecated "
+        "and will be removed in a future release; "
+        "use wrapped_linear_prepack instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return wrapped_linear_prepack(weight, weight_scale, weight_zero_point, bias)

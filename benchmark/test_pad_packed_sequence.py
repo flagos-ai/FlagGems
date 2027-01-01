@@ -69,7 +69,7 @@ def test_pad_packed_sequence():
     bench = PadPackedSequenceBenchmark(
         op_name="pad_packed_sequence",
         torch_op=torch.ops.aten._pad_packed_sequence,
-        gems_op=flag_gems._pad_packed_sequence,
+        gems_op=flag_gems.pad_packed_sequence,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()

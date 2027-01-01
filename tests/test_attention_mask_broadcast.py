@@ -25,7 +25,7 @@ def _attention(api, q, k, v, bias):
     if api == "sdpa":
         return flag_gems.scaled_dot_product_attention(q, k, v, attn_mask=bias)
     if api == "scaled_cudnn":
-        return flag_gems._scaled_dot_product_cudnn_attention(
+        return flag_gems.scaled_dot_product_cudnn_attention(
             q, k, v, bias, False, 0.0, False, False
         )[0]
     return flag_gems.cudnn_attention_forward(

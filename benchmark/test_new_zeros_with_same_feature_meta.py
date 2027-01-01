@@ -40,7 +40,7 @@ def test_new_zeros_with_same_feature_meta():
     bench = NewZerosWithSameFeatureMetaBenchmark(
         op_name="new_zeros_with_same_feature_meta",
         torch_op=torch.ops.aten._new_zeros_with_same_feature_meta.default,
-        gems_op=flag_gems._new_zeros_with_same_feature_meta,
+        gems_op=flag_gems.new_zeros_with_same_feature_meta,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()

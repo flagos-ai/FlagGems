@@ -88,7 +88,7 @@ def test_sparse_semi_structured_addmm():
     bench = SparseSemiStructuredAddmmBenchmark(
         op_name="sparse_semi_structured_addmm",
         torch_op=_sparse_semi_structured_addmm_ref,
-        gems_op=flag_gems._sparse_semi_structured_addmm,
+        gems_op=flag_gems.sparse_semi_structured_addmm,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()

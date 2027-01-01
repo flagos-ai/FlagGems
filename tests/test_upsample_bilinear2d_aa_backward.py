@@ -56,7 +56,7 @@ def upsample_bilinear2d_aa_backward_call(
     grad_4d = grad.reshape(n, c, out_h, out_w)
 
     if use_flag_gems:
-        out = flag_gems._upsample_bilinear2d_aa_backward(
+        out = flag_gems.upsample_bilinear2d_aa_backward(
             grad_4d,
             [out_h, out_w],
             list(shape_4d),

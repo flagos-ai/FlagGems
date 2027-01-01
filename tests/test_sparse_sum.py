@@ -245,7 +245,7 @@ def test_sparse_sum_default(shape, dtype):
     device = flag_gems.device
     sparse = _make_sparse(shape, dtype, device, seed=7)
     ref = torch.ops.aten._sparse_sum(_ref_input(sparse))
-    result = flag_gems._sparse_sum(sparse)
+    result = flag_gems.sparse_sum(sparse)
     _compare(result, ref, dtype)
 
 
@@ -256,7 +256,7 @@ def test_sparse_sum_default_empty(dtype):
     device = flag_gems.device
     sparse = _make_sparse((5, 4), dtype, device, density=0.0)
     ref = torch.ops.aten._sparse_sum(_ref_input(sparse))
-    result = flag_gems._sparse_sum(sparse)
+    result = flag_gems.sparse_sum(sparse)
     _compare(result, ref, dtype)
     assert result.shape == ()
 
@@ -274,7 +274,7 @@ def test_sparse_sum_default_uncoalesced(dtype):
     sparse = torch.sparse_coo_tensor(indices, values, (2, 2), device=device)
     assert not sparse.is_coalesced()
     ref = torch.ops.aten._sparse_sum(_ref_input(sparse))
-    result = flag_gems._sparse_sum(sparse)
+    result = flag_gems.sparse_sum(sparse)
     _compare(result, ref, dtype)
 
 
@@ -432,7 +432,7 @@ def test_sparse_sum_hybrid_dense_dims(dtype):
 
     ref_sparse = _ref_input(sparse)
     ref = torch.ops.aten._sparse_sum(ref_sparse)
-    _compare(flag_gems._sparse_sum(sparse), ref, dtype)
+    _compare(flag_gems.sparse_sum(sparse), ref, dtype)
     for dims in _all_dims(4):
         ref = torch.ops.aten._sparse_sum.dim(ref_sparse, list(dims))
         result = flag_gems._sparse_sum_dim(sparse, list(dims))
@@ -488,7 +488,7 @@ def test_sparse_sum_integer_promotion(dtype):
 
     ref_sparse = _ref_input(sparse)
     ref = torch.ops.aten._sparse_sum(ref_sparse)
-    result = flag_gems._sparse_sum(sparse)
+    result = flag_gems.sparse_sum(sparse)
     _compare(result, ref, dtype)
 
     # Narrowing to int8 wraps around exactly like the int64 accumulator cast.
@@ -521,7 +521,7 @@ def test_sparse_sum_dense_input_raises():
     device = flag_gems.device
     dense = torch.randn(4, 5, device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_sum(dense)
+        flag_gems.sparse_sum(dense)
     with pytest.raises(RuntimeError):
         flag_gems._sparse_sum_dim(dense, [0])
 
@@ -535,7 +535,7 @@ def test_sparse_sum_csr_input_raises():
     val = torch.tensor([1.0, 2.0, 3.0], device=device)
     csr = torch.sparse_csr_tensor(crow, col, val, size=(2, 3), device=device)
     with pytest.raises(RuntimeError):
-        flag_gems._sparse_sum(csr)
+        flag_gems.sparse_sum(csr)
 
 
 @pytest.mark.sparse_sum
@@ -571,7 +571,7 @@ def test_sparse_sum_complex():
     vals = torch.tensor([1 + 2j, 3 - 1j, -2 + 5j], dtype=torch.complex64, device=device)
     idx = torch.tensor([[0, 1, 2]], dtype=torch.int64, device=device)
     sp = torch.sparse_coo_tensor(idx, vals, (3,)).coalesce()
-    res = flag_gems._sparse_sum(sp)
+    res = flag_gems.sparse_sum(sp)
     ref = torch.ops.aten._sparse_sum(_ref_input(sp))
     assert res.dtype == ref.dtype
     utils.gems_assert_close(res.cpu(), ref.cpu(), torch.complex64, atol=1e-5)
@@ -585,16 +585,15 @@ def test_dispatch_reaches_gems_impl():
     import unittest.mock
 
     calls = {"count": 0}
-    real_impl = flag_gems._sparse_sum
+    real_impl = flag_gems.sparse_sum
 
     def spy(*args, **kwargs):
         calls["count"] += 1
         return real_impl(*args, **kwargs)
 
     mapping = dict(flag_gems.FULL_CONFIG_BY_FUNC)
-    mapping["_sparse_sum"] = [
-        ("_sparse_sum", spy) + tuple(item[2:])
-        for item in mapping.get("_sparse_sum", [])
+    mapping["sparse_sum"] = [
+        ("_sparse_sum", spy) + tuple(item[2:]) for item in mapping.get("sparse_sum", [])
     ]
     device = flag_gems.device
     vals = torch.randn(4, device=device)
@@ -604,7 +603,7 @@ def test_dispatch_reaches_gems_impl():
         # only_enable is the CI-compliant activation path (use_gems() is
         # banned in test files) and is idempotent for an already-registered
         # op, so no explicit teardown is needed.
-        flag_gems.only_enable(include=["_sparse_sum"])
+        flag_gems.only_enable(include=["sparse_sum"])
         res = torch.ops.aten._sparse_sum(sp)
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"

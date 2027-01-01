@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+import warnings
 
 import torch
 
@@ -20,8 +21,8 @@ from .copy import copy_
 logger = logging.getLogger(__name__)
 
 
-def _resize_output(inp: torch.Tensor, size, device):
-    logger.debug("GEMS_KUNLUNXIN _RESIZE_OUTPUT")
+def resize_output(inp: torch.Tensor, size, device):
+    logger.debug("GEMS_KUNLUNXIN RESIZE_OUTPUT")
 
     if not isinstance(size, tuple):
         size = tuple(size)
@@ -39,8 +40,8 @@ def _resize_output(inp: torch.Tensor, size, device):
     return out
 
 
-def _resize_output_(inp: torch.Tensor, size, device):
-    logger.debug("GEMS_KUNLUNXIN _RESIZE_OUTPUT_")
+def resize_output_(inp: torch.Tensor, size, device):
+    logger.debug("GEMS_KUNLUNXIN RESIZE_OUTPUT_")
 
     if not isinstance(size, tuple):
         size = tuple(size)
@@ -63,3 +64,25 @@ def _resize_output_(inp: torch.Tensor, size, device):
 
     inp.resize_(size)
     return inp
+
+
+def _resize_output(inp: torch.Tensor, size, device):
+    warnings.warn(
+        "_resize_output is deprecated "
+        "and will be removed in a future release; "
+        "use resize_output instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return resize_output(inp, size, device)
+
+
+def _resize_output_(inp: torch.Tensor, size, device):
+    warnings.warn(
+        "_resize_output_ is deprecated "
+        "and will be removed in a future release; "
+        "use resize_output_ instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return resize_output_(inp, size, device)

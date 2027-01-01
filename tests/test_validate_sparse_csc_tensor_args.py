@@ -81,7 +81,7 @@ def test_validate_sparse_csc_tensor_args(index_dtype, shape, strided_batch, dtyp
     ref = torch.ops.aten._validate_sparse_csc_tensor_args.default(
         comp, plain, values, size, check_pinning=False
     )
-    res = flag_gems._validate_sparse_csc_tensor_args(
+    res = flag_gems.validate_sparse_csc_tensor_args(
         comp, plain, values, size, check_pinning=False
     )
     assert res is ref is None
@@ -124,7 +124,7 @@ else: plain[1] = plain[0]
 values = torch.zeros(3, device=flag_gems.device)
 size = (3, 2)
 layout = torch.sparse_csr
-flag_gems._validate_sparse_csc_tensor_args(comp, plain, values, size)
+flag_gems.validate_sparse_csc_tensor_args(comp, plain, values, size)
 flag_gems.runtime.torch_device_fn.synchronize()
 """
     # pytest.ini adds src to this interpreter only; child Python processes
@@ -167,6 +167,6 @@ def test_validate_sparse_csc_tensor_args_invalid_metadata():
             comp, plain, values, size, check_pinning=False
         )
     with pytest.raises(RuntimeError):
-        flag_gems._validate_sparse_csc_tensor_args(
+        flag_gems.validate_sparse_csc_tensor_args(
             comp, plain, values, size, check_pinning=False
         )

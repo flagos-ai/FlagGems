@@ -141,7 +141,7 @@ def _gems_grads(grad_output, bias, mat1, mat2, beta, alpha):
     res_bias = bias.detach().clone().requires_grad_(True)
     res_mat1 = _detach_requires_grad(mat1)
     res_mat2 = mat2.detach().clone().requires_grad_(True)
-    out = flag_gems._sparse_addmm(res_bias, res_mat1, res_mat2, beta=beta, alpha=alpha)
+    out = flag_gems.sparse_addmm(res_bias, res_mat1, res_mat2, beta=beta, alpha=alpha)
     grads = torch.autograd.grad(out, (res_bias, res_mat1, res_mat2), grad_output)
     return grads, out
 
@@ -373,7 +373,7 @@ def test_sparse_addmm_backward_dispatch(dtype):
     # activate dispatch: use_gems() is banned in test files), so the aten call
     # lands on the FlagGems device entry and the autograd bridge owns the
     # differentiable path.
-    flag_gems.only_enable(include=["_sparse_addmm"])
+    flag_gems.only_enable(include=["sparse_addmm"])
     out = torch.ops.aten._sparse_addmm(bias, mat1, mat2, beta=1.5, alpha=0.75)
     assert "_SparseAddmmFunctionBackward" in type(out.grad_fn).__name__
     grads = torch.autograd.grad(out, (bias,), grad_output)
@@ -408,7 +408,7 @@ def test_sparse_addmm_backward_single_kernel_attribution(dtype):
     res_bias = bias.detach().clone().requires_grad_(True)
     res_mat1 = _detach_requires_grad(mat1)
     res_mat2 = mat2.detach().clone().requires_grad_(True)
-    out = flag_gems._sparse_addmm(res_bias, res_mat1, res_mat2)
+    out = flag_gems.sparse_addmm(res_bias, res_mat1, res_mat2)
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         torch.autograd.grad(out, (res_bias, res_mat1, res_mat2), grad_output)
@@ -460,7 +460,7 @@ def test_sparse_addmm_backward_inference_unchanged(dtype):
     mat2 = torch.randn((K, N), dtype=dtype, device=device)
     bias = torch.randn((M, N), dtype=dtype, device=device)
 
-    out = flag_gems._sparse_addmm(bias, mat1, mat2, beta=1.5, alpha=0.75)
+    out = flag_gems.sparse_addmm(bias, mat1, mat2, beta=1.5, alpha=0.75)
     assert out.grad_fn is None
     if _cpu_reference():
         ref = 1.5 * bias.cpu().double() + 0.75 * (

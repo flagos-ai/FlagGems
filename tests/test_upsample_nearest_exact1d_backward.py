@@ -88,7 +88,7 @@ def test_upsample_nearest_exact1d_backward(shape, dtype, noncontiguous):
         ref_grad_output, output_size, input_size
     )
     expected_device, expected_dtype = grad_output.device, grad_output.dtype
-    result = flag_gems._upsample_nearest_exact1d_backward(
+    result = flag_gems.upsample_nearest_exact1d_backward(
         grad_output, output_size, input_size
     )
     assert isinstance(result, torch.Tensor)
@@ -116,7 +116,7 @@ def test_upsample_nearest_exact1d_backward_with_scale(input_w, output_w, scale, 
         ref_grad_output, output_size, input_size, scale
     )
     expected_device, expected_dtype = grad_output.device, grad_output.dtype
-    result = flag_gems._upsample_nearest_exact1d_backward(
+    result = flag_gems.upsample_nearest_exact1d_backward(
         grad_output, output_size, input_size, scale
     )
     assert isinstance(result, torch.Tensor)
@@ -163,7 +163,7 @@ def test_upsample_nearest_exact1d_backward_grad_input(dtype, noncontiguous):
     original_out_stride = (
         grad_input.stride() if tuple(grad_input.shape) == tuple(input_size) else None
     )
-    result = flag_gems._upsample_nearest_exact1d_backward_grad_input(
+    result = flag_gems.upsample_nearest_exact1d_backward_grad_input(
         grad_output,
         (13,),
         input_size,
@@ -201,7 +201,7 @@ def test_upsample_nearest_exact1d_backward_empty(shape):
         ref_grad_output, (output_w,), input_size
     )
     expected_device, expected_dtype = grad_output.device, grad_output.dtype
-    result = flag_gems._upsample_nearest_exact1d_backward(
+    result = flag_gems.upsample_nearest_exact1d_backward(
         grad_output, (output_w,), input_size
     )
     assert isinstance(result, torch.Tensor)
@@ -226,7 +226,7 @@ def test_upsample_nearest_exact1d_backward_uint8():
         grad_output, (17,), (2, 3, 5)
     )
     expected_device, expected_dtype = grad_output.device, grad_output.dtype
-    result = flag_gems._upsample_nearest_exact1d_backward(grad_output, (17,), (2, 3, 5))
+    result = flag_gems.upsample_nearest_exact1d_backward(grad_output, (17,), (2, 3, 5))
     assert isinstance(result, torch.Tensor)
     assert result.device == expected_device
     assert result.dtype == expected_dtype
@@ -242,6 +242,6 @@ def test_upsample_nearest_exact1d_backward_uint8():
 def test_upsample_nearest_exact1d_backward_invalid_size(output_size, input_size):
     grad_output = torch.randn((1, 1, max(output_size[0], 1)), device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._upsample_nearest_exact1d_backward(
+        flag_gems.upsample_nearest_exact1d_backward(
             grad_output, output_size, input_size
         )

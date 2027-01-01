@@ -92,7 +92,7 @@ def test_nnz_coo_plain(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = ref_inp._nnz()
-    res_out = flag_gems._nnz(inp)
+    res_out = flag_gems.nnz(inp)
     dispatched = torch.ops.aten._nnz(inp)
 
     _assert_int_and_equal(res_out, ref_out, "plain")
@@ -114,7 +114,7 @@ def test_nnz_coo_hybrid(shape, dtype):
         ref_inp = utils.to_reference(inp)
 
         ref_out = ref_inp._nnz()
-        res_out = flag_gems._nnz(inp)
+        res_out = flag_gems.nnz(inp)
 
         _assert_int_and_equal(res_out, ref_out, f"hybrid sparse_dim={sparse_dim}")
         assert res_out == 3
@@ -128,8 +128,8 @@ def test_nnz_coo_hybrid(shape, dtype):
 def test_nnz_matches_values_formula(shape):
     """Pinned formula: _nnz == _values().shape[0] for sparse COO."""
     inp = _make_coo(shape, len(shape), torch.float32, nnz=5, seed=7)
-    assert flag_gems._nnz(inp) == inp._values().shape[0]
-    assert flag_gems._nnz(inp) == utils.to_reference(inp)._nnz()
+    assert flag_gems.nnz(inp) == inp._values().shape[0]
+    assert flag_gems.nnz(inp) == utils.to_reference(inp)._nnz()
 
 
 @pytest.mark.nnz
@@ -144,7 +144,7 @@ def test_nnz_empty(shape, sparse_dim, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = ref_inp._nnz()
-    res_out = flag_gems._nnz(inp)
+    res_out = flag_gems.nnz(inp)
 
     _assert_int_and_equal(res_out, ref_out, "empty")
     assert res_out == 0
@@ -159,8 +159,8 @@ def test_nnz_single_entry(dtype):
     inp = _make_coo((3, 4, 5), 2, dtype, nnz=1, seed=3)
     ref_inp = utils.to_reference(inp)
 
-    _assert_int_and_equal(flag_gems._nnz(inp), ref_inp._nnz(), "single-entry")
-    assert flag_gems._nnz(inp) == 1
+    _assert_int_and_equal(flag_gems.nnz(inp), ref_inp._nnz(), "single-entry")
+    assert flag_gems.nnz(inp) == 1
     assert inp._indices().shape == (2, 1)
 
 
@@ -181,15 +181,15 @@ def test_nnz_uncoalesced(dtype):
     assert not inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
 
-    res_out = flag_gems._nnz(inp)
+    res_out = flag_gems.nnz(inp)
     _assert_int_and_equal(res_out, ref_inp._nnz(), "uncoalesced")
     # Three stored entries share coordinate (0, 1), but each is counted.
     assert res_out == 5
     # Coalescing merges duplicates: the count shrinks to unique coordinates
     # ((0, 1), (1, 2), (2, 3)).
     coalesced = inp.coalesce()
-    _assert_int_and_equal(flag_gems._nnz(coalesced), ref_inp.coalesce()._nnz(), "coal")
-    assert flag_gems._nnz(coalesced) == 3
+    _assert_int_and_equal(flag_gems.nnz(coalesced), ref_inp.coalesce()._nnz(), "coal")
+    assert flag_gems.nnz(coalesced) == 3
 
 
 @pytest.mark.nnz
@@ -211,7 +211,7 @@ def test_nnz_zero_values_still_count(dtype):
         indices.to(flag_gems.device), values, (4, 4), device=flag_gems.device
     )
 
-    res_out = flag_gems._nnz(inp)
+    res_out = flag_gems.nnz(inp)
     ref_out = utils.to_reference(inp)._nnz()
     assert isinstance(res_out, int)
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
@@ -238,7 +238,7 @@ def test_nnz_compressed_layouts(layout):
         inp = t.to_sparse_bsc((2, 2))
         plain = inp.row_indices()
 
-    res_out = flag_gems._nnz(inp)
+    res_out = flag_gems.nnz(inp)
     ref_out = utils.to_reference(inp)._nnz()
     _assert_int_and_equal(res_out, ref_out, layout)
     # Pinned: the count equals the plain-indices trailing dimension, not the
@@ -270,7 +270,7 @@ def test_nnz_compressed_batched(layout):
         inp = t.to_sparse_bsc((2, 2))
         plain = inp.row_indices()
 
-    res_out = flag_gems._nnz(inp)
+    res_out = flag_gems.nnz(inp)
     ref_out = utils.to_reference(inp)._nnz()
     _assert_int_and_equal(res_out, ref_out, f"batched {layout}")
     # One index row per batch; the count is per-batch, not the sum.
@@ -286,7 +286,7 @@ def test_nnz_compressed_zero_nnz(layout):
     """Zero-nnz compressed tensors report 0."""
     z = torch.zeros(4, 4, device=flag_gems.device)
     inp = z.to_sparse_csr() if layout == "csr" else z.to_sparse_csc()
-    res_out = flag_gems._nnz(inp)
+    res_out = flag_gems.nnz(inp)
     ref_out = utils.to_reference(inp)._nnz()
     _assert_int_and_equal(res_out, ref_out, f"zero {layout}")
     assert res_out == 0
@@ -302,7 +302,7 @@ def test_nnz_dense_raises():
     with pytest.raises(NotImplementedError):
         utils.to_reference(inp)._nnz()
     with pytest.raises(NotImplementedError):
-        flag_gems._nnz(inp)
+        flag_gems.nnz(inp)
 
 
 @pytest.mark.nnz
@@ -318,7 +318,7 @@ def test_nnz_dispatch_stability():
     # The registration is on the Sparse/SparseCsr dispatch keys; exercise the
     # dispatcher-routed paths repeatedly (a recursion bug or stale state would
     # surface here) and across an unrelated op dispatch (_dimI) in between.
-    flag_gems.only_enable(include=["_nnz"])
+    flag_gems.only_enable(include=["nnz"])
 
     sparse = _make_coo((2, 3), 2, torch.float32, nnz=5, seed=11)
     uncoalesced = torch.sparse_coo_tensor(
@@ -336,7 +336,7 @@ def test_nnz_dispatch_stability():
     # Cross-op interference: dispatching a related metadata op afterwards must
     # not corrupt or re-route _nnz (the impl holds no mutable state; the _dimI
     # registration is not part of this op's contract).
-    flag_gems.only_enable(include=["_nnz", "_dimI"])
+    flag_gems.only_enable(include=["nnz", "_dimI"])
     assert torch.ops.aten._dimI(sparse) == 2
 
     for _ in range(3):

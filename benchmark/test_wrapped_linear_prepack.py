@@ -40,5 +40,5 @@ def test_wrapped_linear_prepack_benchmark():
         torch_op=torch.ops.aten._wrapped_linear_prepack,
         dtypes=[torch.float32],
     )
-    bench.set_gems(flag_gems._wrapped_linear_prepack)
+    bench.set_gems(flag_gems.wrapped_linear_prepack)
     bench.run()

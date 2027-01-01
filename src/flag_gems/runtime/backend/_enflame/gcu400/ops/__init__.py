@@ -90,21 +90,25 @@ from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_atten
 from ._scaled_dot_product_flash_attention import (
     _scaled_dot_product_flash_attention as scaled_dot_product_flash_attention,
 )
-from ._scaled_dot_product_fused_attention_overrideable import (
+from .scaled_dot_product_fused_attention_overrideable import (
     _scaled_dot_product_fused_attention_overrideable,
+    scaled_dot_product_fused_attention_overrideable,
 )
 from ._upsample_nearest_exact1d import (  # noqa: F401
     _upsample_nearest_exact1d,
     _upsample_nearest_exact1d_out,
     _upsample_nearest_exact1d_vec,
 )
-from ._upsample_nearest_exact2d import (  # noqa: F401
+from .upsample_nearest_exact2d import (  # noqa: F401
     _upsample_nearest_exact2d,
+    upsample_nearest_exact2d,
     _upsample_nearest_exact2d_out,
+    upsample_nearest_exact2d_out,
     _upsample_nearest_exact2d_vec,
 )
-from ._upsample_nearest_exact3d import (  # noqa: F401
+from .upsample_nearest_exact3d import (  # noqa: F401
     _upsample_nearest_exact3d,
+    upsample_nearest_exact3d,
     _upsample_nearest_exact3d_out,
     _upsample_nearest_exact3d_vec,
 )
@@ -289,7 +293,10 @@ from .exponential_ import exponential_
 from .eye import eye
 from .eye_m import eye_m
 from ._sparse_semi_structured_apply import _sparse_semi_structured_apply
-from ._sparse_semi_structured_mm import _sparse_semi_structured_mm
+from .sparse_semi_structured_mm import (
+    _sparse_semi_structured_mm,
+    sparse_semi_structured_mm,
+)
 from .logcumsumexp_out import logcumsumexp_out
 from .feature_dropout import feature_dropout, feature_dropout_
 from .fill import (
@@ -615,7 +622,7 @@ from .unique import (  # noqa: F401
 )
 from .upsample_bicubic2d import upsample_bicubic2d
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
-from .upsample_bilinear2d_aa import _upsample_bilinear2d_aa
+from .upsample_bilinear2d_aa import _upsample_bilinear2d_aa, upsample_bilinear2d_aa
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest1d import upsample_nearest1d
 from .upsample_nearest2d import upsample_nearest2d
@@ -899,15 +906,27 @@ from ._list_to_tensor import _list_to_tensor
 from ._masked_scale import _masked_scale
 from ._masked_softmax import _masked_softmax
 from ._masked_softmax_backward import _masked_softmax_backward
-from ._native_batch_norm_legit import (
+from .native_batch_norm_legit import (
     _native_batch_norm_legit,
+    native_batch_norm_legit,
     _native_batch_norm_legit_no_stats,
+    native_batch_norm_legit_no_stats,
     _native_batch_norm_legit_no_stats_out,
+    native_batch_norm_legit_no_stats_out,
     _native_batch_norm_legit_out,
+    native_batch_norm_legit_out,
 )
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
-from ._native_multi_head_attention import _native_multi_head_attention
-from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
+from .native_multi_head_attention import (
+    _native_multi_head_attention,
+    native_multi_head_attention,
+)
+from .neg_view_copy import (
+    _neg_view_copy,
+    neg_view_copy,
+    _neg_view_copy_out,
+    neg_view_copy_out,
+)
 from .nested_from_padded import (
     _nested_from_padded,
     nested_from_padded,
@@ -937,15 +956,18 @@ from .nested_tensor_softmax_with_shape import (
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from .nested_view_from_jagged import _nested_view_from_jagged, nested_view_from_jagged
 from ._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
-from ._new_zeros_with_same_feature_meta import _new_zeros_with_same_feature_meta
-from ._nnz import _nnz
-from ._pack_padded_sequence import _pack_padded_sequence
-from ._pad_circular import _pad_circular
-from ._pad_enum import _pad_enum
-from ._pad_packed_sequence import _pad_packed_sequence
+from .new_zeros_with_same_feature_meta import (
+    _new_zeros_with_same_feature_meta,
+    new_zeros_with_same_feature_meta,
+)
+from .nnz import _nnz, nnz
+from .pack_padded_sequence import _pack_padded_sequence, pack_padded_sequence
+from .pad_circular import _pad_circular, pad_circular
+from .pad_enum import _pad_enum, pad_enum
+from .pad_packed_sequence import _pad_packed_sequence, pad_packed_sequence
 from ._pdist_backward import _pdist_backward
 from ._pdist_forward import _pdist_forward
-from ._philox_normal_ import _philox_normal_
+from .philox_normal_ import _philox_normal_, philox_normal_
 from ._philox_uniform_ import _philox_uniform_
 from ._pin_memory import _pin_memory
 from ._prelu_kernel import _prelu_kernel
@@ -954,28 +976,39 @@ from ._remove_batch_dim import _remove_batch_dim
 from ._reshape_alias_copy import _reshape_alias_copy
 from ._reshape_copy import _reshape_copy
 from ._reshape_from_tensor import _reshape_from_tensor
-from ._resize_output import _resize_output
-from ._resize_output_ import _resize_output_
-from ._rowwise_prune import _rowwise_prune
-from ._sample_dirichlet import _sample_dirichlet
+from .resize_output import _resize_output, resize_output
+from .resize_output_ import _resize_output_, resize_output_
+from .rowwise_prune import _rowwise_prune, rowwise_prune
+from .sample_dirichlet import _sample_dirichlet, sample_dirichlet
 from ._saturate_weight_to_fp16 import _saturate_weight_to_fp16
-from ._scaled_dot_product_attention_math import _scaled_dot_product_attention_math
-from ._scaled_dot_product_attention_math_for_mps import (
-    _scaled_dot_product_attention_math_for_mps,
+from .scaled_dot_product_attention_math import (
+    _scaled_dot_product_attention_math,
+    scaled_dot_product_attention_math,
 )
-from ._scaled_dot_product_cudnn_attention import _scaled_dot_product_cudnn_attention
-from ._scaled_dot_product_efficient_attention import (
+from .scaled_dot_product_attention_math_for_mps import (
+    _scaled_dot_product_attention_math_for_mps,
+    scaled_dot_product_attention_math_for_mps,
+)
+from .scaled_dot_product_cudnn_attention import (
+    _scaled_dot_product_cudnn_attention,
+    scaled_dot_product_cudnn_attention,
+)
+from .scaled_dot_product_efficient_attention import (
     _scaled_dot_product_efficient_attention,
+    scaled_dot_product_efficient_attention,
 )
 from ._scaled_dot_product_fused_attention_overrideable_backward import (
     scaled_dot_product_fused_attention_overrideable_backward,
 )
-from ._scaled_grouped_mm_v2 import _scaled_grouped_mm_v2
+from .scaled_grouped_mm_v2 import _scaled_grouped_mm_v2, scaled_grouped_mm_v2
 from ._scaled_mm_v2 import _scaled_mm_v2
-from ._slow_conv2d_backward import _slow_conv2d_backward
-from ._slow_conv2d_forward import _slow_conv2d_forward
-from ._sobol_engine_ff_ import _sobol_engine_ff_
-from ._sobol_engine_initialize_state_ import _sobol_engine_initialize_state_
+from .slow_conv2d_backward import _slow_conv2d_backward, slow_conv2d_backward
+from .slow_conv2d_forward import _slow_conv2d_forward, slow_conv2d_forward
+from .sobol_engine_ff_ import _sobol_engine_ff_, sobol_engine_ff_
+from .sobol_engine_initialize_state_ import (
+    _sobol_engine_initialize_state_,
+    sobol_engine_initialize_state_,
+)
 from ._sobol_engine_scramble_ import _sobol_engine_scramble_
 from ._sparse_log_softmax import (
     _sparse_log_softmax,
@@ -986,82 +1019,148 @@ from ._sparse_log_softmax_backward_data import (
     _sparse_log_softmax_backward_data,
     _sparse_log_softmax_backward_data_out,
 )
-from ._sparse_mask_projection import (
+from .sparse_mask_projection import (
     _sparse_mask_projection,
+    sparse_mask_projection,
     _sparse_mask_projection_out,
 )
-from ._sparse_mm import _sparse_mm
+from .sparse_mm import _sparse_mm, sparse_mm
 from ._sparse_softmax import _sparse_softmax, _sparse_softmax_int, _sparse_softmax_out
-from ._sparse_softmax_backward_data import (
+from .sparse_softmax_backward_data import (
     _sparse_softmax_backward_data,
+    sparse_softmax_backward_data,
     _sparse_softmax_backward_data_out,
 )
-from ._sparse_addmm import _sparse_addmm, _sparse_addmm_out
+from .sparse_addmm import (
+    _sparse_addmm,
+    sparse_addmm,
+    _sparse_addmm_out,
+    sparse_addmm_out,
+)
 from ._sparse_addmm_backward import sparse_addmm_backward
-from ._sparse_sum import (
+from .sparse_sum import (
     _sparse_sum,
+    sparse_sum,
     _sparse_sum_dim,
     _sparse_sum_dim_dtype,
     _sparse_sum_dim_out,
     _sparse_sum_dtype,
 )
-from ._sparse_sum_backward import _sparse_sum_backward, _sparse_sum_backward_out
-from ._sparse_sparse_matmul import _sparse_sparse_matmul, _sparse_sparse_matmul_out
-from ._sparse_sparse_matmul import sparse_sparse_matmul_backward
-from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl
-from ._sparse_mm_reduce_impl_backward import _sparse_mm_reduce_impl_backward
-from ._sparse_semi_structured_addmm import _sparse_semi_structured_addmm
-from ._sparse_semi_structured_linear import _sparse_semi_structured_linear
-from ._sparse_semi_structured_tile import _sparse_semi_structured_tile
+from .sparse_sum_backward import (
+    _sparse_sum_backward,
+    sparse_sum_backward,
+    _sparse_sum_backward_out,
+)
+from .sparse_sparse_matmul import (
+    _sparse_sparse_matmul,
+    sparse_sparse_matmul,
+    _sparse_sparse_matmul_out,
+)
+from .sparse_sparse_matmul import sparse_sparse_matmul_backward
+from .sparse_mm_reduce_impl import _sparse_mm_reduce_impl, sparse_mm_reduce_impl
+from .sparse_mm_reduce_impl_backward import (
+    _sparse_mm_reduce_impl_backward,
+    sparse_mm_reduce_impl_backward,
+)
+from .sparse_semi_structured_addmm import (
+    _sparse_semi_structured_addmm,
+    sparse_semi_structured_addmm,
+)
+from .sparse_semi_structured_linear import (
+    _sparse_semi_structured_linear,
+    sparse_semi_structured_linear,
+)
+from .sparse_semi_structured_tile import (
+    _sparse_semi_structured_tile,
+    sparse_semi_structured_tile,
+)
 from ._spsolve import spsolve
 from ._stack import _stack
 from ._standard_gamma import standard_gamma
 from ._standard_gamma_grad import standard_gamma_grad
-from ._thnn_differentiable_gru_cell_backward import (
+from .thnn_differentiable_gru_cell_backward import (
     _thnn_differentiable_gru_cell_backward,
+    thnn_differentiable_gru_cell_backward,
 )
-from ._thnn_fused_gru_cell import _thnn_fused_gru_cell, _thnn_fused_gru_cell_out
+from .thnn_fused_gru_cell import (
+    _thnn_fused_gru_cell,
+    thnn_fused_gru_cell,
+    _thnn_fused_gru_cell_out,
+    thnn_fused_gru_cell_out,
+)
 from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
-from ._thnn_fused_lstm_cell_backward import _thnn_fused_lstm_cell_backward
+from .thnn_fused_lstm_cell_backward import (
+    _thnn_fused_lstm_cell_backward,
+    thnn_fused_lstm_cell_backward,
+)
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from ._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from ._unpack_dual import _unpack_dual
 from ._unsafe_masked_index import _unsafe_masked_index
 from ._unsafe_masked_index import unsafe_masked_index_backward
-from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
-from ._unsafe_masked_index_put_accumulate import (
+from .unsafe_masked_index_put_accumulate import (
+    _unsafe_masked_index_put_accumulate,
+    unsafe_masked_index_put_accumulate,
+)
+from .unsafe_masked_index_put_accumulate import (
     unsafe_masked_index_put_accumulate_backward,
 )
-from ._upsample_bilinear2d_aa_backward import _upsample_bilinear2d_aa_backward
+from .upsample_bilinear2d_aa_backward import (
+    _upsample_bilinear2d_aa_backward,
+    upsample_bilinear2d_aa_backward,
+)
 from ._upsample_lanczos2d_aa_backward import (
     upsample_lanczos2d_aa_backward,
     upsample_lanczos2d_aa_backward_grad_input,
 )
-from ._upsample_nearest_exact1d_backward import (
+from .upsample_nearest_exact1d_backward import (
     _upsample_nearest_exact1d_backward,
+    upsample_nearest_exact1d_backward,
     _upsample_nearest_exact1d_backward_grad_input,
+    upsample_nearest_exact1d_backward_grad_input,
 )
-from ._upsample_nearest_exact3d_backward import (
+from .upsample_nearest_exact3d_backward import (
     _upsample_nearest_exact3d_backward,
+    upsample_nearest_exact3d_backward,
     _upsample_nearest_exact3d_backward_grad_input,
 )
-from ._validate_compressed_sparse_indices import _validate_compressed_sparse_indices
-from ._validate_sparse_bsc_tensor_args import _validate_sparse_bsc_tensor_args
-from ._validate_sparse_bsr_tensor_args import _validate_sparse_bsr_tensor_args
-from ._validate_sparse_coo_tensor_args import _validate_sparse_coo_tensor_args
-from ._validate_sparse_csc_tensor_args import _validate_sparse_csc_tensor_args
-from ._validate_sparse_compressed_tensor_args import (
+from .validate_compressed_sparse_indices import (
+    _validate_compressed_sparse_indices,
+    validate_compressed_sparse_indices,
+)
+from .validate_sparse_bsc_tensor_args import (
+    _validate_sparse_bsc_tensor_args,
+    validate_sparse_bsc_tensor_args,
+)
+from .validate_sparse_bsr_tensor_args import (
+    _validate_sparse_bsr_tensor_args,
+    validate_sparse_bsr_tensor_args,
+)
+from .validate_sparse_coo_tensor_args import (
+    _validate_sparse_coo_tensor_args,
+    validate_sparse_coo_tensor_args,
+)
+from .validate_sparse_csc_tensor_args import (
+    _validate_sparse_csc_tensor_args,
+    validate_sparse_csc_tensor_args,
+)
+from .validate_sparse_compressed_tensor_args import (
     _validate_sparse_compressed_tensor_args,
+    validate_sparse_compressed_tensor_args,
 )
 from ._validate_sparse_csr_tensor_args import _validate_sparse_csr_tensor_args
 from ._values_copy import _values_copy, _values_copy_out
-from ._weight_int4pack_mm_with_scales_and_zeros import (
+from .weight_int4pack_mm_with_scales_and_zeros import (
     _weight_int4pack_mm_with_scales_and_zeros,
+    weight_int4pack_mm_with_scales_and_zeros,
 )
 from ._weight_norm import _weight_norm
 from ._weight_norm_differentiable_backward import weight_norm_differentiable_backward
-from ._wrapped_linear_prepack import _wrapped_linear_prepack
-from ._wrapped_quantized_linear_prepacked import _wrapped_quantized_linear_prepacked
+from .wrapped_linear_prepack import _wrapped_linear_prepack, wrapped_linear_prepack
+from .wrapped_quantized_linear_prepacked import (
+    _wrapped_quantized_linear_prepacked,
+    wrapped_quantized_linear_prepacked,
+)
 from .acos_ import acos_
 from .adaptive_avg_pool2d import (
     _adaptive_avg_pool2d_out as adaptive_avg_pool2d_out,
@@ -3177,10 +3276,15 @@ __all__ = [
     "narrow_copy",
     "narrow_copy_backward",
     "native_batch_norm",
+    "native_batch_norm_legit",
+    "native_batch_norm_legit_no_stats",
+    "native_batch_norm_legit_no_stats_out",
+    "native_batch_norm_legit_out",
     "native_channel_shuffle",
     "native_dropout_backward",
     "native_group_norm",
     "native_layer_norm",
+    "native_multi_head_attention",
     "native_norm",
     "ne",
     "ne_",
@@ -3188,6 +3292,8 @@ __all__ = [
     "ne_scalar_",
     "neg",
     "neg_",
+    "neg_view_copy",
+    "neg_view_copy_out",
     "negative",
     "negative_",
     "nested_compute_contiguous_strides_offsets",
@@ -3209,6 +3315,7 @@ __all__ = [
     "new_ones",
     "new_zeros",
     "new_zeros_out",
+    "new_zeros_with_same_feature_meta",
     "nextafter",
     "nextafter_",
     "nll_loss2d",
@@ -3217,6 +3324,7 @@ __all__ = [
     "nll_loss_backward",
     "nll_loss_forward",
     "nnpack_spatial_convolution",
+    "nnz",
     "nonzero",
     "nonzero_numpy",
     "nonzero_static",
@@ -3245,11 +3353,16 @@ __all__ = [
     "orgqr",
     "orgqr_out",
     "ormqr",
+    "pack_padded_sequence",
     "pad",
+    "pad_circular",
+    "pad_enum",
+    "pad_packed_sequence",
     "pad_sequence",
     "pairwise_distance",
     "pdist",
     "permute_copy",
+    "philox_normal_",
     "pin_memory",
     "pinverse",
     "pixel_shuffle",
@@ -3349,6 +3462,8 @@ __all__ = [
     "resize_as",
     "resize_as_",
     "resize_as_sparse_",
+    "resize_output",
+    "resize_output_",
     "resolve_conj",
     "resolve_neg",
     "rms_norm",
@@ -3372,6 +3487,7 @@ __all__ = [
     "row_indices_copy_out",
     "row_stack",
     "row_stack_out",
+    "rowwise_prune",
     "rrelu",
     "rrelu_",
     "rrelu_with_noise",
@@ -3386,16 +3502,23 @@ __all__ = [
     "rsub_tensor",
     "rwkv_ka_fusion",
     "rwkv_mm_sparsity",
+    "sample_dirichlet",
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
+    "scaled_dot_product_attention_math",
+    "scaled_dot_product_attention_math_for_mps",
+    "scaled_dot_product_cudnn_attention",
     "scaled_dot_product_cudnn_attention_backward",
+    "scaled_dot_product_efficient_attention",
     "scaled_dot_product_efficient_attention_backward",
     "scaled_dot_product_flash_attention",
     "scaled_dot_product_flash_attention_backward",
+    "scaled_dot_product_fused_attention_overrideable",
     "scaled_dot_product_fused_attention_overrideable_backward",
     "scaled_grouped_mm",
+    "scaled_grouped_mm_v2",
     "scaled_mm",
     "scaled_mm_out",
     "scaled_softmax_backward",
@@ -3453,6 +3576,8 @@ __all__ = [
     "slice_copy_out",
     "slice_scatter",
     "slogdet",
+    "slow_conv2d_backward",
+    "slow_conv2d_forward",
     "slow_conv_dilated2d",
     "slow_conv_dilated2d_out",
     "slow_conv_dilated3d",
@@ -3465,6 +3590,8 @@ __all__ = [
     "smooth_l1_loss",
     "smooth_l1_loss_backward",
     "smooth_l1_loss_out",
+    "sobol_engine_ff_",
+    "sobol_engine_initialize_state_",
     "soft_margin_loss",
     "soft_margin_loss_backward",
     "softmax",
@@ -3481,7 +3608,9 @@ __all__ = [
     "sort",
     "sort_backward",
     "sort_stable",
+    "sparse_addmm",
     "sparse_addmm_backward",
+    "sparse_addmm_out",
     "sparse_broadcast_to",
     "sparse_broadcast_to_copy",
     "sparse_bsc_tensor",
@@ -3508,12 +3637,24 @@ __all__ = [
     "sparse_dim",
     "sparse_mask",
     "sparse_mask_out",
+    "sparse_mask_projection",
+    "sparse_mm",
+    "sparse_mm_reduce_impl",
+    "sparse_mm_reduce_impl_backward",
     "sparse_resize_",
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
+    "sparse_semi_structured_addmm",
     "sparse_semi_structured_apply",
+    "sparse_semi_structured_linear",
+    "sparse_semi_structured_mm",
+    "sparse_semi_structured_tile",
+    "sparse_softmax_backward_data",
+    "sparse_sparse_matmul",
     "sparse_sparse_matmul_backward",
+    "sparse_sum",
+    "sparse_sum_backward",
     "spdiags",
     "special_airy_ai",
     "special_airy_ai_out",
@@ -3662,6 +3803,10 @@ __all__ = [
     "tensordot",
     "tensordot_out",
     "thnn_conv2d",
+    "thnn_differentiable_gru_cell_backward",
+    "thnn_fused_gru_cell",
+    "thnn_fused_gru_cell_out",
+    "thnn_fused_lstm_cell_backward",
     "threshold",
     "threshold_",
     "threshold_backward",
@@ -3717,6 +3862,7 @@ __all__ = [
     "unsafe_index_put",
     "unsafe_index_put_backward",
     "unsafe_masked_index_backward",
+    "unsafe_masked_index_put_accumulate",
     "unsafe_masked_index_put_accumulate_backward",
     "unsafe_view",
     "unsafe_view_backward",
@@ -3724,6 +3870,8 @@ __all__ = [
     "upsample_bicubic2d_backward",
     "upsample_bicubic2d_backward_grad_input",
     "upsample_bilinear2d",
+    "upsample_bilinear2d_aa",
+    "upsample_bilinear2d_aa_backward",
     "upsample_bilinear2d_backward",
     "upsample_bilinear2d_backward_grad_input",
     "upsample_lanczos2d_aa_backward",
@@ -3739,8 +3887,20 @@ __all__ = [
     "upsample_nearest3d",
     "upsample_nearest3d_backward",
     "upsample_nearest3d_backward_grad_input",
+    "upsample_nearest_exact1d_backward",
+    "upsample_nearest_exact1d_backward_grad_input",
+    "upsample_nearest_exact2d",
+    "upsample_nearest_exact2d_out",
+    "upsample_nearest_exact3d",
+    "upsample_nearest_exact3d_backward",
     "upsample_trilinear3d",
     "upsample_trilinear3d_backward",
+    "validate_compressed_sparse_indices",
+    "validate_sparse_bsc_tensor_args",
+    "validate_sparse_bsr_tensor_args",
+    "validate_sparse_compressed_tensor_args",
+    "validate_sparse_coo_tensor_args",
+    "validate_sparse_csc_tensor_args",
     "validate_sparse_csr_tensor_args",
     "value_selecting_reduction_backward",
     "values",
@@ -3761,6 +3921,7 @@ __all__ = [
     "view_copy",
     "vstack",
     "weight_int4pack_mm",
+    "weight_int4pack_mm_with_scales_and_zeros",
     "weight_int8pack_mm",
     "weight_norm",
     "weight_norm_differentiable_backward",
@@ -3771,6 +3932,8 @@ __all__ = [
     "where_scalar_self",
     "where_self",
     "where_self_out",
+    "wrapped_linear_prepack",
+    "wrapped_quantized_linear_prepacked",
     "xlogy",
     "xlogy_",
     "xlogy_backward",

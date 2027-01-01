@@ -67,7 +67,7 @@ def test_upsample_bilinear2d_aa():
         # The op is in the gcu300 CUSTOMIZED_UNUSED_OPS list, so the aten
         # dispatch would measure the vendor op; compare against the FlagGems
         # Triton kernel explicitly.
-        gems_op=flag_gems._upsample_bilinear2d_aa,
+        gems_op=flag_gems.upsample_bilinear2d_aa,
         dtypes=dtypes,
     )
     bench.run()

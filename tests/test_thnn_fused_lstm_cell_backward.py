@@ -117,7 +117,7 @@ def test_thnn_fused_lstm_cell_backward_rejects_unsupported_dtype(dtype):
         with pytest.raises(RuntimeError):
             utils.ref_thnn_fused_lstm_cell_backward(*args)
         with pytest.raises(RuntimeError, match="only supports"):
-            flag_gems._thnn_fused_lstm_cell_backward(*args)
+            flag_gems.thnn_fused_lstm_cell_backward(*args)
 
 
 def _make_args(
@@ -196,7 +196,7 @@ def test_thnn_fused_lstm_cell_backward(dtype, shape, has_bias):
     args = _make_args(*shape, dtype, has_bias=has_bias)
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
-        result = flag_gems._thnn_fused_lstm_cell_backward(*args)
+        result = flag_gems.thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, shape[0])
 
 
@@ -216,7 +216,7 @@ def test_thnn_fused_lstm_cell_backward_optional_grads(dtype, has_grad_hy, has_gr
     )
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
-        result = flag_gems._thnn_fused_lstm_cell_backward(*args)
+        result = flag_gems.thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, 5)
 
 
@@ -233,7 +233,7 @@ def test_thnn_fused_lstm_cell_backward_noncontiguous(dtype):
     )
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
-        result = flag_gems._thnn_fused_lstm_cell_backward(*args)
+        result = flag_gems.thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, 5)
 
 
@@ -270,7 +270,7 @@ def test_thnn_fused_lstm_cell_backward_end_to_end(dtype, has_bias):
         reference = utils.ref_thnn_fused_lstm_cell_backward(
             grad_hy, grad_cy, cx, cy, workspace, has_bias
         )
-        result = flag_gems._thnn_fused_lstm_cell_backward(
+        result = flag_gems.thnn_fused_lstm_cell_backward(
             grad_hy, grad_cy, cx, cy, workspace, has_bias
         )
 
@@ -301,12 +301,12 @@ def test_thnn_fused_lstm_cell_backward_flat_workspace(
     # bias kernel, whose masked tail is known to be inaccurate on this backend.
     args = list(_make_args(batch_size, hidden_size, torch.float32))
     args[4] = args[4].reshape(workspace_shape)
-    generic = importlib.import_module("flag_gems.ops._thnn_fused_lstm_cell_backward")
+    generic = importlib.import_module("flag_gems.ops.thnn_fused_lstm_cell_backward")
     with torch.no_grad():
         reference = list(generic._thnn_fused_lstm_cell_backward(*args))
         reference[3] = reference[0].sum(0)
         reference[4] = reference[3]
-        result = flag_gems._thnn_fused_lstm_cell_backward(*args)
+        result = flag_gems.thnn_fused_lstm_cell_backward(*args)
     assert result[0].shape == workspace_shape
     assert result[1].shape == workspace_shape
     _assert_outputs(result, tuple(reference), torch.float32, batch_size)
@@ -321,7 +321,7 @@ def test_thnn_fused_lstm_cell_backward_reshaped_workspace(workspace_shape):
     args[4] = args[4].reshape(workspace_shape)
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
-        result = flag_gems._thnn_fused_lstm_cell_backward(*args)
+        result = flag_gems.thnn_fused_lstm_cell_backward(*args)
 
     assert result[0].shape == workspace_shape
     assert result[1].shape == workspace_shape
@@ -341,7 +341,7 @@ def test_thnn_fused_lstm_cell_backward_large_bias_shape(dtype, shape):
     args = _make_args(*shape, dtype, has_bias=True)
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
-        result = flag_gems._thnn_fused_lstm_cell_backward(*args)
+        result = flag_gems.thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, shape[0])
 
 
@@ -353,7 +353,7 @@ def test_thnn_fused_lstm_cell_backward_empty(shape):
     args = _make_args(*shape, torch.float32)
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
-        result = flag_gems._thnn_fused_lstm_cell_backward(*args)
+        result = flag_gems.thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, torch.float32, shape[0])
 
 
@@ -390,7 +390,7 @@ def test_thnn_fused_lstm_cell_backward_special_values():
 
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
-        result = flag_gems._thnn_fused_lstm_cell_backward(*args)
+        result = flag_gems.thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, torch.float32, 1)
 
     for actual, expected in zip(result, reference):
@@ -405,7 +405,7 @@ def test_thnn_fused_lstm_cell_backward_special_values():
 def test_thnn_fused_lstm_cell_backward_requires_no_grad():
     args = _make_args(2, 4, torch.float32)
     with pytest.raises(RuntimeError, match="grad mode disabled"):
-        flag_gems._thnn_fused_lstm_cell_backward(*args)
+        flag_gems.thnn_fused_lstm_cell_backward(*args)
 
 
 @pytest.mark.thnn_fused_lstm_cell_backward
@@ -416,7 +416,7 @@ def test_thnn_fused_lstm_cell_backward_flat_launcher_stream_and_device(monkeypat
     if flag_gems.vendor_name != "kunlunxin":
         return
     op_module = importlib.import_module(
-        "flag_gems.runtime.backend._kunlunxin.ops._thnn_fused_lstm_cell_backward"
+        "flag_gems.runtime.backend._kunlunxin.ops.thnn_fused_lstm_cell_backward"
     )
 
     class FakeLaunchers:

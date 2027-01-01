@@ -84,7 +84,7 @@ def test_neg_view_copy_out():
     bench = NegViewCopyOutBenchmark(
         op_name="neg_view_copy_out",
         torch_op=torch.neg if IS_KUNLUNXIN else torch.ops.aten._neg_view_copy.out,
-        gems_op=flag_gems._neg_view_copy if IS_KUNLUNXIN else None,
+        gems_op=flag_gems.neg_view_copy if IS_KUNLUNXIN else None,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
