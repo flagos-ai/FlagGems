@@ -319,3 +319,28 @@ def test_logaddexp_backward_fp64_precision():
     )
     utils.gems_assert_close(gx, ref_gx, torch.float64)
     utils.gems_assert_close(gy, ref_gy, torch.float64)
+
+
+@pytest.mark.logaddexp
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_logaddexp_special_values(dtype):
+    inf = float("inf")
+    nan = float("nan")
+    x = torch.tensor(
+        [inf, -inf, inf, -inf, inf, -inf, 3.0, nan, 3.0, nan, inf, -inf],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    y = torch.tensor(
+        [inf, -inf, -inf, inf, 2.0, 2.0, 2.0, 2.0, nan, inf, nan, nan],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+
+    ref_out = torch.logaddexp(x, y)
+    res_out = flag_gems.logaddexp(x, y)
+    torch.testing.assert_close(res_out, ref_out, equal_nan=True)
+
+    res_buf = torch.empty_like(x)
+    flag_gems.logaddexp_out(x, y, out=res_buf)
+    torch.testing.assert_close(res_buf, ref_out, equal_nan=True)

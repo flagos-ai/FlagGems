@@ -128,7 +128,13 @@ def logaddexp_func(x, y):
     y_f32 = y.to(tl.float32)
     m = tl.maximum(x_f32, y_f32)
     delta = x_f32 - y_f32
-    return m + tl.log(1.0 + tl.exp(-tl.abs(delta)))
+    res = m + tl.log(1.0 + tl.exp(-tl.abs(delta)))
+    # `delta` is NaN when x and y are equal infinities (inf - inf); the result
+    # is then m, e.g. logaddexp(inf, inf) = inf, logaddexp(-inf, -inf) = -inf.
+    res = tl.where(delta != delta, m, res)
+    # Genuine NaN inputs must still propagate NaN.
+    is_nan = (x_f32 != x_f32) | (y_f32 != y_f32)
+    return tl.where(is_nan, float("nan"), res)
 
 
 @pointwise_dynamic(
