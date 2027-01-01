@@ -217,3 +217,153 @@ def test_instance_norm_running_var_non_negative(shape):
         eps=1e-5,
     )
     assert bool(torch.all(running_var >= 0)), "running_var must stay non-negative"
+
+
+@pytest.mark.instance_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.parametrize("n", [64, 257, 4097])
+def test_instance_norm_large_finite(n):
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn((2, 3, n), generator=generator)
+    x[0, :2] *= 1e20
+    x[0, 2] *= 1e18
+    x[1, 0] = torch.where(x[1, 0] > 0, 3e38, -3e38)
+    x = x.to(device)
+
+    # Use double precision on the CPU so the reference can square every input.
+    ref = x.cpu().double()
+    centered = ref - ref.mean(dim=-1, keepdim=True)
+    ref = centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True) + 1e-5)
+
+    out = flag_gems.instance_norm(x)
+
+    torch.testing.assert_close(out.cpu(), ref.float(), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.instance_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.parametrize(
+    ("n", "values"),
+    [
+        (64, (3e38, -3e38)),
+        (257, (1e27, 3e38)),
+        (4096, (1e30, 3e38)),
+        (4097, (1e25, 1e34, 3e38)),
+        (8192, (1e30, 3e38)),
+    ],
+)
+def test_instance_norm_large_finite_constant(n, values):
+    generator = torch.Generator().manual_seed(0)
+    ordinary = torch.randn((1, 1, n), generator=generator)
+
+    rows = [torch.full((1, 1, n), v, dtype=torch.float32) for v in values]
+    base_v = torch.tensor(values[0], dtype=torch.float32)
+    near_const = torch.full((1, 1, n), base_v.item(), dtype=torch.float32)
+    near_const[0, 0, -1] = torch.nextafter(
+        base_v, torch.tensor(float("inf"), dtype=torch.float32)
+    )
+    rows.extend([near_const, ordinary])
+    x = torch.cat(rows, dim=1).to(device)
+
+    ref = x.cpu().double()
+    centered = ref - ref.mean(dim=-1, keepdim=True)
+    ref = centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True) + 1e-5)
+
+    out = flag_gems.instance_norm(x, eps=1e-5)
+    torch.testing.assert_close(out.cpu(), ref.float(), rtol=1e-5, atol=1e-5)
+
+    # Ordinary rows in a mixed tile must not be perturbed by overflowing peers.
+    x_ordinary_peers = torch.cat(
+        [torch.zeros_like(ordinary) for _ in range(len(rows) - 1)] + [ordinary], dim=1
+    ).to(device)
+    out_ordinary_peers = flag_gems.instance_norm(x_ordinary_peers, eps=1e-5)
+    assert torch.equal(out[:, -1:, :], out_ordinary_peers[:, -1:, :])
+
+    # Verify saved mean/rstd in original units via running stats and backward.
+    c = len(values)
+    x_const = torch.cat(
+        [torch.full((1, 1, n), v, dtype=torch.float32) for v in values], dim=1
+    ).to(device)
+    x_const.requires_grad_(True)
+    weight = torch.linspace(0.5, 1.5, c, dtype=torch.float32, device=device)
+    weight.requires_grad_(True)
+    bias = torch.linspace(-1.0, 1.0, c, dtype=torch.float32, device=device)
+    bias.requires_grad_(True)
+    running_mean = torch.zeros(c, dtype=torch.float32, device=device)
+    running_var = torch.ones(c, dtype=torch.float32, device=device)
+
+    out_wb = flag_gems.instance_norm(
+        x_const,
+        weight=weight,
+        bias=bias,
+        running_mean=running_mean,
+        running_var=running_var,
+        use_input_stats=True,
+        momentum=0.1,
+        eps=1e-5,
+    )
+    out_grad = torch.randn((1, c, n), generator=generator, dtype=torch.float32).to(
+        device
+    )
+    in_grad, w_grad, b_grad = torch.autograd.grad(
+        out_wb, (x_const, weight, bias), out_grad
+    )
+
+    x64 = x_const.detach().cpu().double().requires_grad_(True)
+    w64 = weight.detach().cpu().double().requires_grad_(True)
+    b64 = bias.detach().cpu().double().requires_grad_(True)
+    c64 = x64 - x64.mean(dim=-1, keepdim=True)
+    var64 = c64.square().mean(dim=-1, keepdim=True)
+    ref_wb = c64 * torch.rsqrt(var64 + 1e-5) * w64.view(1, c, 1) + b64.view(1, c, 1)
+    ref_in_grad, ref_w_grad, ref_b_grad = torch.autograd.grad(
+        ref_wb, (x64, w64, b64), out_grad.cpu().double()
+    )
+    ref_rm = 0.1 * x64.detach().mean(dim=(0, 2))
+    ref_rv = 0.9 * torch.ones(c, dtype=torch.float64) + 0.1 * (
+        var64.detach().reshape(c) * n / (n - 1)
+    )
+
+    torch.testing.assert_close(
+        out_wb.detach().cpu(), ref_wb.detach().float(), rtol=1e-5, atol=1e-5
+    )
+    torch.testing.assert_close(running_mean.cpu(), ref_rm.float(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(running_var.cpu(), ref_rv.float(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(in_grad.cpu(), ref_in_grad.float(), rtol=1e-4, atol=1e-3)
+    torch.testing.assert_close(w_grad.cpu(), ref_w_grad.float(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(b_grad.cpu(), ref_b_grad.float(), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.instance_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.parametrize(("n", "val"), [(64, 3e38), (257, 1e27), (4097, 1e34)])
+def test_instance_norm_large_finite_edge_semantics(n, val):
+    x_const = torch.full((1, 2, n), val, dtype=torch.float32, device=device)
+    out_zero_eps = flag_gems.instance_norm(x_const, eps=0.0)
+    assert torch.isnan(out_zero_eps).all()
+
+    one_nan = torch.full((1, 1, n), val, dtype=torch.float32)
+    one_nan[0, 0, -1] = float("nan")
+    one_inf = torch.full((1, 1, n), val, dtype=torch.float32)
+    one_inf[0, 0, -1] = float("inf")
+    mixed_inf = torch.full((1, 1, n), float("inf"), dtype=torch.float32)
+    mixed_inf[0, 0, n // 2 :] = float("-inf")
+
+    non_finite = torch.cat(
+        [
+            torch.full((1, 1, n), float("nan"), dtype=torch.float32),
+            one_nan,
+            torch.full((1, 1, n), float("inf"), dtype=torch.float32),
+            torch.full((1, 1, n), float("-inf"), dtype=torch.float32),
+            one_inf,
+            mixed_inf,
+        ],
+        dim=1,
+    ).to(device)
+    out_non_finite = flag_gems.instance_norm(non_finite, eps=1e-5)
+    assert torch.isnan(out_non_finite).all()
