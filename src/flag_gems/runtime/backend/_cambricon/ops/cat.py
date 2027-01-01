@@ -363,22 +363,24 @@ def _cat_prepare(
 def cat(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    if any(
-        t.ndim == 0
+    from flag_gems.ops.cat import _needs_graph_op
+    from flag_gems.ops.cat import cat as common_cat
+
+    if _needs_graph_op(tensors) or any(
+        (torch.is_grad_enabled() and t.requires_grad)
+        or t.ndim == 0
         or t.numel() == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
         or t.dtype != tensors[0].dtype
         for t in tensors
     ):
-        from flag_gems.ops.cat import cat as common_cat
-
         return common_cat(tensors, dim)
     logger.debug("GEMS_CAMBRICON CAT")
 
     mode, payload = _cat_prepare(tensors, dim)
     if mode == "single":
-        return payload
+        return payload.clone()
     if mode == "empty":
         out_shape, dtype, device = payload
         return torch.empty(out_shape, dtype=dtype, device=device)

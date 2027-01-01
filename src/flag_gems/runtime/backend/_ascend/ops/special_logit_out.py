@@ -46,8 +46,17 @@ def _logit_kernel(
 
 def special_logit_out(input, eps=None, out=None):
     logger.debug("GEMS_ASCEND SPECIAL_LOGIT_OUT")
+    if not isinstance(input, torch.Tensor):
+        raise TypeError("input must be a torch.Tensor")
+    if not input.is_floating_point():
+        raise TypeError("special_logit expected a floating point tensor as input")
+
     if out is None:
         out = torch.empty_like(input)
+    if out.shape != input.shape:
+        raise ValueError("out tensor must have the same shape as input")
+    if out.dtype != input.dtype:
+        raise TypeError("For special_logit.out, out.dtype must match input.dtype")
 
     numel = input.numel()
 

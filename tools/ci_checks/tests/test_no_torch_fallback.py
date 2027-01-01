@@ -114,3 +114,82 @@ def test_fused_operator_files_are_checked(tmp_path, operator_dir):
     path.touch()
     assert in_scope(path)
     assert default_files(tmp_path) == [path]
+
+
+def test_renamed_file_checks_only_newly_added_lines(tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    from tools.ci_checks import check_no_torch_fallback as mod
+
+    monkeypatch.chdir(tmp_path)
+    mod._RENAME_CACHE.clear()
+    old = tmp_path / "src/flag_gems/ops/_demo.py"
+    old.parent.mkdir(parents=True)
+    old.write_text(
+        "import torch\n"
+        "def _demo(x):\n"
+        "    a = 1\n"
+        "    b = 2\n"
+        "    c = 3\n"
+        "    return torch.stack([x, x])\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "core.autocrlf", "false"], cwd=tmp_path, check=True
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "base",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    base = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True
+    ).strip()
+
+    new = tmp_path / "src/flag_gems/ops/demo.py"
+    subprocess.run(
+        ["git", "mv", "src/flag_gems/ops/_demo.py", "src/flag_gems/ops/demo.py"],
+        cwd=tmp_path,
+        check=True,
+    )
+    new.write_text(
+        "import torch\n"
+        "def demo(x):\n"
+        "    a = 1\n"
+        "    b = 2\n"
+        "    c = 3\n"
+        "    return torch.stack([x, x])\n",
+        encoding="utf-8",
+    )
+    mod._RENAME_CACHE.clear()
+    rel = Path("src/flag_gems/ops/demo.py")
+    assert check_file(rel, mod.added_lines(rel, base, None)) == []
+
+    new.write_text(
+        "import torch\n"
+        "def demo(x):\n"
+        "    a = 1\n"
+        "    b = 2\n"
+        "    c = 3\n"
+        "    _ = torch.add(x, x)\n"
+        "    return torch.stack([x, x])\n",
+        encoding="utf-8",
+    )
+    mod._RENAME_CACHE.clear()
+    assert check_file(rel, mod.added_lines(rel, base, None)) == [
+        f"{rel}:6: forbidden torch compute call torch.add()"
+    ]

@@ -40,6 +40,45 @@ def test_zero(shape, dtype):
     utils.gems_assert_close(act_out, ref_out, dtype)
 
 
+@pytest.mark.zero
+@pytest.mark.parametrize("shape", ZERO_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_zero_small_int(shape, dtype):
+    # ATen zero is a fill-0 kernel for every dtype including int8/uint8;
+    # the output keeps the input dtype.
+    x = torch.randint(-128, 128, shape, dtype=torch.int32, device=flag_gems.device).to(
+        dtype
+    )
+    ref_x = utils.to_reference(x)
+    act_x = x.clone()
+
+    ref_out = torch.ops.aten.zero(ref_x)
+    act_out = flag_gems.zero(act_x)
+
+    assert act_out.dtype == dtype
+    utils.gems_assert_equal(act_out, ref_out)
+
+
+@pytest.mark.zero
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 accuracy coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("shape", [(32, 17)])
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_zero_float8(shape, dtype):
+    # ATen zero is a fill-0 for float8 as well; all-zero byte patterns are
+    # exact, so compare at the byte level.
+    x = torch.ones(32, 17, dtype=dtype, device=flag_gems.device)
+    act_x = x.clone()
+
+    ref_out = torch.ops.aten.zero(utils.to_reference(x))
+    act_out = flag_gems.zero(act_x)
+
+    assert act_out.dtype == dtype
+    utils.gems_assert_equal(act_out.view(torch.uint8), ref_out.view(torch.uint8))
+
+
 @pytest.mark.zero_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(

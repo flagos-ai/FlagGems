@@ -38,8 +38,8 @@ on:
         type: boolean
         default: false
 
-# Permissions are inherited: ordinary CI is read-only; command.yaml supplies
-# pull-requests: write for its report. No caller is granted additional access.
+# Permissions are inherited from the caller. The on-demand workflow publishes
+# PR comments in a separate job.
 jobs:
   test:
     runs-on: ${{ fromJSON(inputs.target).runner_label }}
@@ -78,17 +78,17 @@ jobs:
           git clean -ffdx 2>/dev/null || true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         continue-on-error: true
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
       - name: Preserve CI scripts before checking out another revision
         run: |
           scripts_dir=$(mktemp -d "$RUNNER_TEMP/backend-test.XXXXXX")
           cp .github/scripts/backend-*.sh "$scripts_dir/"
           echo "BACKEND_TEST_SCRIPTS=$scripts_dir" >> "$GITHUB_ENV"
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
         if: inputs.checkout_ref != ''
         with:
           ref: ${{ inputs.checkout_ref }}
-      - uses: flagos-ai/FlagOps/actions/setup-project@main
+      - uses: flagos-ai/FlagOps/actions/setup-project@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
         if: fromJSON(inputs.target).container == ''
         with:
           backend: ${{ fromJSON(inputs.target).backend }}
@@ -104,7 +104,20 @@ jobs:
         if: fromJSON(inputs.target).container != '' && fromJSON(inputs.target).gpu_check != ''
         env:
           GPU_CHECK_SCRIPT: ${{ fromJSON(inputs.target).gpu_check }}
-        run: bash "$GPU_CHECK_SCRIPT"
+        run: |
+          if [[ "$TEST_MODE" == ondemand ]]; then
+            gpu_output=$(mktemp)
+            trap 'rm -f "$gpu_output"' EXIT
+            bash "$GPU_CHECK_SCRIPT" | tee "$gpu_output"
+            available_gpus=$(sed -n 's/^Available GPUs: //p' "$gpu_output")
+            if [[ ! "$available_gpus" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+              echo '::error::The GPU check did not report a valid GPU list.'
+              exit 1
+            fi
+            printf 'AVAILABLE_GPUS=%s\n' "$available_gpus" >> "$GITHUB_ENV"
+          else
+            bash "$GPU_CHECK_SCRIPT"
+          fi
       - name: Precompile FlagGems Python bytecode
         if: fromJSON(inputs.target).container == ''
         run: |
@@ -122,14 +135,31 @@ jobs:
           else
             bash "$BACKEND_TEST_SCRIPTS/backend-changed-test.sh"
           fi
-      - name: Run on-demand comparison and publish report
+      - name: Run on-demand comparison
         if: inputs.test_mode == 'ondemand'
-        uses: flagos-ai/FlagOps/actions/run-ondemand-test@main
+        run: bash --login "$BACKEND_TEST_SCRIPTS/backend-ondemand-test.sh"
+      - name: Upload on-demand test logs
+        if: inputs.test_mode == 'ondemand'
+        id: ondemand-logs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        continue-on-error: true
         with:
-          test-command: bash --login "$BACKEND_TEST_SCRIPTS/backend-ondemand-test.sh"
-          artifact-name: ${{ inputs.ops }}-${{ fromJSON(inputs.target).backend }}
-          comment-message-id: ${{ inputs.ops }}-${{ fromJSON(inputs.target).alias }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ inputs.ops }}-${{ fromJSON(inputs.target).backend }}
+          path: results/
+          if-no-files-found: error
+      - name: Link on-demand test logs
+        if: inputs.test_mode == 'ondemand' && steps.ondemand-logs.outputs.artifact-url != ''
+        env:
+          ARTIFACT_URL: ${{ steps.ondemand-logs.outputs.artifact-url }}
+        run: printf '\n---\n\n[Download the full log](%s)\n' "$ARTIFACT_URL" >> report.md
+      - name: Upload on-demand test report
+        if: inputs.test_mode == 'ondemand'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: ondemand-report
+          path: report.md
+          if-no-files-found: error
+          overwrite: true
       - name: Upload coverage and summary
         if: always() && inputs.coverage && inputs.test_mode == 'full' && steps.run-tests.outcome != 'skipped'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1

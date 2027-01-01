@@ -155,6 +155,27 @@ argmin:
 
 log_softmax:
 - META:
+    BLOCK_M: 16
+    BLOCK_N: 256
+  num_warps: 8
+  num_stages: 2
+  num_ctas: 1
+  maxnreg: null
+- META:
+    BLOCK_M: 16
+    BLOCK_N: 128
+  num_warps: 8
+  num_stages: 2
+  num_ctas: 1
+  maxnreg: null
+- META:
+    BLOCK_M: 32
+    BLOCK_N: 128
+  num_warps: 8
+  num_stages: 2
+  num_ctas: 1
+  maxnreg: null
+- META:
     BLOCK_M: 8
     BLOCK_N: 64
 - META:
@@ -1416,3 +1437,9 @@ linear:
     BLOCK_M: 64
     BLOCK_N: 128
     BLOCK_K: 128
+
+conv3d_forward:
+- META:
+    BLOCK_NI_DO_HO_WO: 256
+    BLOCK_CO: 16
+    BLOCK_CI: 16

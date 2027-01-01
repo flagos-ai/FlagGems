@@ -20,7 +20,11 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import tl_extra_shim
+from flag_gems.ops.softplus import _check_overlap
+from flag_gems.ops.softplus import softplus as _shared_softplus
+from flag_gems.ops.softplus import softplus_backward_out as _shared_backward_out
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 """Bounded compiled-code cache using public Triton launchers.
 
@@ -80,6 +84,12 @@ def _block_for(itemsize):
 
 
 @triton.jit
+def _decode_double(bits):
+    # Triton infers i32 for small Python ints, including the bits of +0.0.
+    return tl.cast(tl.cast(bits, tl.int64), tl.float64, bitcast=True)
+
+
+@triton.jit
 def _softplus_bwd_contig(
     g_ptr,
     x_ptr,
@@ -104,8 +114,8 @@ def _softplus_bwd_contig(
     if F64:
         gv = g.to(tl.float64)
         xv = x.to(tl.float64)
-        b = tl.cast(beta_bits, tl.float64, bitcast=True)
-        th = tl.cast(thresh_bits, tl.float64, bitcast=True)
+        b = _decode_double(beta_bits)
+        th = _decode_double(thresh_bits)
     else:
         gv = g.to(tl.float32)
         xv = x.to(tl.float32)
@@ -210,8 +220,8 @@ def _softplus_bwd_strided(
     if F64:
         gv = g.to(tl.float64)
         xv = x.to(tl.float64)
-        b = tl.cast(beta_bits, tl.float64, bitcast=True)
-        th = tl.cast(thresh_bits, tl.float64, bitcast=True)
+        b = _decode_double(beta_bits)
+        th = _decode_double(thresh_bits)
     else:
         gv = g.to(tl.float32)
         xv = x.to(tl.float32)
@@ -245,8 +255,8 @@ def _softplus_fwd_contig(
     x = tl.load(x_ptr + offs, mask=mask, other=0.0)
     if F64:
         xv = x.to(tl.float64)
-        b = tl.cast(beta_bits, tl.float64, bitcast=True)
-        th = tl.cast(thresh_bits, tl.float64, bitcast=True)
+        b = _decode_double(beta_bits)
+        th = _decode_double(thresh_bits)
     else:
         xv = x.to(tl.float32)
         b = beta
@@ -255,7 +265,7 @@ def _softplus_fwd_contig(
     y = (
         tl.where(t > th, xv, tl_extra_shim.log1p(tl_extra_shim.exp(t)) / b)
         if F64
-        else tl.where(t > th, xv, tl.log(1.0 + tl.exp(t)) / b)
+        else tl.where(t > th, xv, tl_extra_shim.log1p(tl.exp(t)) / b)
     )
     tl.store(o_ptr + offs, y.to(o_ptr.dtype.element_ty), mask=mask)
 
@@ -388,7 +398,44 @@ def _backward(g, x, beta, threshold):
     return _backward_broadcast(g, x, beta, threshold)
 
 
-class _SoftplusFunction(torch.autograd.Function):
+def _prepare_backward(x, beta, threshold):
+    # Store only metadata and a public launcher, never the saved tensor or the
+    # stream. The autograd engine can replay a retained graph on a new stream.
+    n, device = x.numel(), x.get_device()
+    block = _block_for(x.element_size())
+    grid = (triton.cdiv(n, block), 1, 1)
+    args = (n, beta, threshold, 0, 0, block, False, False)
+    run = None
+    small = 0 < n < 2**31 and x.dtype != torch.float64
+
+    def backward(g, saved):
+        nonlocal run
+        # Saved tensor hooks can restore noncontiguous or offset views.
+        if (
+            small
+            and g.is_contiguous()
+            and saved.is_contiguous()
+            and g.dtype == saved.dtype
+            and not (g.data_ptr() & 15 or saved.data_ptr() & 15)
+            and torch_device_fn.current_device() == device
+        ):
+            out = torch.empty_like(g)
+            if run is None:
+                compiled = _softplus_bwd_contig[grid](
+                    g, saved, out, *args, num_warps=_NUM_WARPS
+                )
+                if compiled is not None:
+                    run = compiled[grid]
+            else:
+                run(g, saved, out, *args)
+            return out
+        with torch_device_fn.device(saved.device):
+            return _backward(g, saved, beta, threshold)
+
+    return backward
+
+
+class PointwiseBackwardFunction(torch.autograd.Function):
     """Autograd bridge for direct functional use.
 
     Both the forward value and the backward value are produced by the Triton
@@ -400,8 +447,7 @@ class _SoftplusFunction(torch.autograd.Function):
         if not x.is_contiguous():
             raise RuntimeError("softplus forward helper requires a dense input")
         ctx.save_for_backward(x)
-        ctx.beta = beta
-        ctx.threshold = threshold
+        ctx.prepared = _prepare_backward(x, beta, threshold)
         out = torch.empty_like(x)
         n = out.numel()
         if n == 0:
@@ -428,8 +474,31 @@ class _SoftplusFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        if torch.is_grad_enabled():
+            return _once_backward(ctx, grad_output)
         (x,) = ctx.saved_tensors
-        return (_backward(grad_output, x, ctx.beta, ctx.threshold), None, None)
+        return ctx.prepared(grad_output, x), None, None
+
+
+@torch.autograd.function.once_differentiable
+def _once_backward(ctx, grad_output):
+    return PointwiseBackwardFunction.backward(ctx, grad_output)
+
+
+def softplus(self, beta=1.0, threshold=20.0):
+    logger.debug("GEMS_HYGON SOFTPLUS")
+    # The shared autograd function binds its own backward. Keep dense training
+    # on the Hygon kernels so repeated gradients reuse the compiled launcher.
+    if (
+        torch.is_grad_enabled()
+        and self.requires_grad
+        and self.is_contiguous()
+        and self.ndim <= 8
+        and self.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        with torch_device_fn.device(self.device):
+            return PointwiseBackwardFunction.apply(self, float(beta), float(threshold))
+    return _shared_softplus(self, beta, threshold)
 
 
 def softplus_backward(grad_output, self=None, beta=1.0, threshold=20.0):
@@ -438,6 +507,51 @@ def softplus_backward(grad_output, self=None, beta=1.0, threshold=20.0):
         beta = float(beta)
     if type(threshold) is not float:
         threshold = float(threshold)
-    if self is None:
-        return _SoftplusFunction.apply(grad_output, beta, threshold)
-    return _backward(grad_output, self, beta, threshold)
+    if self is not None:
+        if grad_output.device != self.device:
+            raise RuntimeError("gradient and input must be on the same device")
+        if not torch.promote_types(grad_output.dtype, self.dtype).is_floating_point:
+            raise RuntimeError("softplus_backward requires a floating result dtype")
+    with torch_device_fn.device(grad_output.device):
+        if self is None:
+            return PointwiseBackwardFunction.apply(grad_output, beta, threshold)
+        return _backward(grad_output, self, beta, threshold)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False], promotion_methods=[(0, 1, "DEFAULT")]
+)
+@triton.jit
+def _softplus_bf16_out(grad, x, beta, threshold):
+    # The out overload rounds both operands to the destination dtype first.
+    # HCU cannot lower a direct FP64 to BF16 conversion.
+    g = grad.to(tl.float32).to(tl.bfloat16).to(tl.float32)
+    v = x.to(tl.float32).to(tl.bfloat16).to(tl.float32)
+    z = v * beta
+    ez = tl_extra_shim.exp(z)
+    return tl.where(z > threshold, g, g * ez / (ez + 1.0))
+
+
+def softplus_backward_out(grad_output, self, beta=1.0, threshold=20.0, *, grad_input):
+    logger.debug("GEMS_HYGON SOFTPLUS_BACKWARD_OUT")
+    if (
+        not isinstance(grad_input, torch.Tensor)
+        or grad_input.dtype != torch.bfloat16
+        or torch.float64 not in (grad_output.dtype, self.dtype)
+    ):
+        return _shared_backward_out(
+            grad_output, self, beta, threshold, grad_input=grad_input
+        )
+    if grad_output.is_complex() or self.is_complex():
+        raise RuntimeError("backward requires real-valued inputs")
+    if grad_output.device != self.device or grad_input.device != self.device:
+        raise RuntimeError("gradient, input and destination must be on the same device")
+    _check_overlap(grad_input, grad_output)
+    _check_overlap(grad_input, self)
+    shape = torch.broadcast_shapes(grad_output.shape, self.shape)
+    if grad_input.shape != shape:
+        grad_input.resize_(shape)
+    with torch_device_fn.device(self.device):
+        return _softplus_bf16_out(
+            grad_output, self, float(beta), float(threshold), out0=grad_input
+        )

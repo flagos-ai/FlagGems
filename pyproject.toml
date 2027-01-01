@@ -42,20 +42,7 @@ requires-python = ">=3.10.0"
 license = { text = "Apache Software License" }
 
 authors = [
-    { name = "Zhixin Li", email = "strongspoon@outlook.com" },
-    { name = "Tongxin Bai", email = "waffle.bai@gmail.com" },
-    { name = "Yuming Huang", email = "jokmingwong@gmail.com" },
-    { name = "Feiyu Chen", email = "iclementine@outlook.com" },
-    { name = "Ruilin Yang", email = "rlyanger01@gmail.com"},
-    { name = "Zhen Wang", email = "516310189@qq.com"},
-    { name = "Hui Guo", email = "sunnycase@live.cn"},
-    { name = "Xiaoyan Liu", email = "18811205590@163.com"},
-    { name = "Chunlie Men", email = "menchunlei@163.com"},
-    { name = "Hang Xiao", email = "vincent.xiao.me@gmail.com"},
-    { name = "Yiqun Huang", email = "huangyiqun@mail.bnu.edu.cn"},
-    { name = "Jinjin Tian", email = "kiddyjinjin@gmail.com"},
-    { name = "Yang Zheng", email = "zhengyang_pku@163.com"},
-    { name = "Jinjie Liu", email = "sgjzfzzf@gmail.com"},
+    { name = "The FlagOS contributors" },
 ]
 
 classifiers = [
@@ -347,8 +334,6 @@ mthreads = [
 ]
 
 thead = [
-    # Benchmark provider for optest SDK 2.2.1 and its native Torch 2.13.0 stack.
-    "deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.1.0+v1.1.0.ppu2.2.1/deep_gemm-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=e42a871992a434fe102e0a3a8a72b4da4b3b9be1197368cfbc990c635a751404",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",

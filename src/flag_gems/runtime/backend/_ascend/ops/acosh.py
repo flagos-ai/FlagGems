@@ -27,17 +27,25 @@ from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
 
-# The shared Ascend default tile (512) leaves this compare/select kernel
-# underfed; 4096 matches ATen's throughput and stays inside the 192 KiB UB.
-_CONFIG = replace(get_codegen_config(), max_tile_size=4096)
+# libdevice.acosh fits 7168 fp32 lanes in the 192 KiB unified buffer (8192
+# overflows UB).  7168 measured 1.14-1.20x of ATen on 4096x4096 and ~1.05x
+# on 1G elements, where the 4096 tile was ~0.97x.
+_CONFIG = replace(get_codegen_config(), max_tile_size=7168)
+# Integer inputs load 64-bit lanes before the fp32 promotion, which overflows
+# the 192 KiB UB at 7168; 6144 is the largest compiling tile for int64.
+_CONFIG_INT = replace(get_codegen_config(), max_tile_size=6144)
 
 
 @triton.jit
 def acosh_value(value):
+    # libdevice.acosh is the single fast path on the vector unit; its
+    # internal x*x overflows for x > ~1.8e19, so very large inputs take the
+    # overflow-free log(x) + ln(2) form, and values below 1 yield NaN.
     value = value.to(tl.float32)
-    distance = value - 1.0
-    radicand = tl.sqrt(distance) * tl.sqrt(value + 1.0)
-    result = libdevice.log1p(distance + radicand)
+    result = libdevice.acosh(value)
+    # libdevice.acosh's internal x*x overflows for x > ~1.8e19, and it maps
+    # large negative inputs to +/-inf instead of ATen's NaN, so both edges
+    # need an explicit select.
     large_result = tl.log(value) + 0.6931471805599453
     result = tl.where(value > 1.0e19, large_result, result)
     return tl.where(value >= 1.0, result, float("nan"))
@@ -45,6 +53,9 @@ def acosh_value(value):
 
 _acosh_pointwise = pointwise_dynamic(
     promotion_methods=[(0, "INT_TO_FLOAT")], config=_CONFIG
+)(acosh_value)
+_acosh_pointwise_int = pointwise_dynamic(
+    promotion_methods=[(0, "INT_TO_FLOAT")], config=_CONFIG_INT
 )(acosh_value)
 
 
@@ -59,4 +70,6 @@ def acosh(A):
     logger.debug("GEMS_ASCEND ACOSH")
     if torch.is_grad_enabled() and A.requires_grad and not A.is_complex():
         return _AscendAcoshFunction.apply(A)
+    if isinstance(A, torch.Tensor) and not A.dtype.is_floating_point:
+        return _acosh_pointwise_int(A)
     return _acosh_pointwise(A)

@@ -83,6 +83,40 @@ def test_arctanh_out(shape, dtype):
 
 
 @pytest.mark.arctanh_out
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_arctanh_out_small_int(shape, dtype):
+    # ATen promotes integer inputs to float32 (INT_TO_FLOAT); arctanh's
+    # domain is [-1, 1], so byte values are mapped into {-1, 0, 1} — the
+    # |x| -> 1 boundary maps to ±inf. The out buffer must be float32: ATen
+    # rejects an integer out buffer for the promoted float result.
+    inp = utils.randint_in_range(shape, dtype)
+    inp = torch.where(
+        inp % 3 == 0,
+        torch.zeros((), dtype=dtype),
+        torch.where(
+            inp % 3 == 1,
+            torch.ones((), dtype=dtype),
+            torch.full((), -1, dtype=dtype),
+        ),
+    ).to(flag_gems.device)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp, True).cpu()
+    else:
+        ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.empty(ref_inp.shape, dtype=torch.float32, device=ref_inp.device)
+    torch.arctanh(ref_inp, out=ref_out)
+
+    res_out = torch.empty(inp.shape, dtype=torch.float32, device=flag_gems.device)
+    flag_gems.arctanh_out(inp, out=res_out)
+
+    assert res_out.dtype == torch.float32
+    # uint8's -1 slot wraps to 255, outside arctanh's domain on both sides
+    # (ATen and the FlagGems kernel both return NaN there).
+    utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
+
+
+@pytest.mark.arctanh_out
 @pytest.mark.parametrize("shape", list(utils.POINTWISE_NONCONTIG_SHAPES) + [(256,)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_arctanh_out_noncontiguous(shape, dtype):

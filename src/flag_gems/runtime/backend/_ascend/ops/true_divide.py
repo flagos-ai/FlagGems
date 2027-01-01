@@ -33,6 +33,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
+
 logger = logging.getLogger(__name__)
 
 _FLAT_BLOCK = 4096
@@ -383,22 +385,41 @@ def run(self, other, out=None, **kwargs):
     return torch.tensor(a / b)
 
 
+def _normalize_operands(args, kwargs, *, inplace=False):
+    """Move a 0-dim CPU scalar operand next to the device tensor (#6960)."""
+    if len(args) >= 2:
+        a, b = args[0], args[1]
+        a, b = normalize_binary_devices(a, b, inplace=inplace)
+        args = (a, b) + tuple(args[2:])
+    else:
+        a = kwargs.get("self")
+        b = kwargs.get("other")
+        if a is not None and b is not None:
+            a, b = normalize_binary_devices(a, b, inplace=inplace)
+            kwargs = dict(kwargs, self=a, other=b)
+    return args, kwargs
+
+
 def true_divide_tensor(*args, **kwargs):
+    args, kwargs = _normalize_operands(args, kwargs)
     logger.debug("GEMS_ASCEND TRUE_DIVIDE")
     return run(*args, **kwargs)
 
 
 def true_divide(*args, **kwargs):
+    args, kwargs = _normalize_operands(args, kwargs)
     logger.debug("GEMS_ASCEND TRUE_DIVIDE")
     return run(*args, **kwargs)
 
 
 def true_divide_out(*args, **kwargs):
+    args, kwargs = _normalize_operands(args, kwargs)
     logger.debug("GEMS_ASCEND TRUE_DIVIDE_OUT")
     return run(*args, **kwargs)
 
 
 def true_divide_(*args, **kwargs):
+    args, kwargs = _normalize_operands(args, kwargs, inplace=True)
     logger.debug("GEMS_ASCEND TRUE_DIVIDE_")
     # In-place: delegate to run with out=self
     a = args[0] if args else kwargs.get("self")
@@ -406,6 +427,7 @@ def true_divide_(*args, **kwargs):
 
 
 def true_divide_tensor_(*args, **kwargs):
+    args, kwargs = _normalize_operands(args, kwargs, inplace=True)
     logger.debug("GEMS_ASCEND TRUE_DIVIDE_TENSOR_")
     a = args[0] if args else kwargs.get("self")
     return run(*args, out=a, **{k: v for k, v in kwargs.items() if k != "out"})
