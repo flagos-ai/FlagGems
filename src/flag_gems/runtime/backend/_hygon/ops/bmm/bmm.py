@@ -824,11 +824,222 @@ def _small_contiguous_bmm(
     regular._native_dot(A, B, Out, M, N, K, 1, 32, TN, 64, 2)
 
 
+@lru_cache(maxsize=16)
+def _is_gfx938(device):
+    props = torch.cuda.get_device_properties(device)
+    return "gfx938" in str(getattr(props, "gcnArchName", ""))
+
+
+@libentry()
+@triton.jit
+def _complex64_bmm_fused_kernel(
+    A,
+    B,
+    Out,
+    M,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    EVEN_MN: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    batch = tl.program_id(2).to(tl.int64)
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    k0 = tl.arange(0, BK)
+
+    a64 = A.to(tl.pointer_type(tl.uint64)) + batch * M * K
+    b64 = B.to(tl.pointer_type(tl.uint64)) + batch * K * N
+    o64 = Out.to(tl.pointer_type(tl.uint64)) + batch * M * N
+
+    mask_m = m[:, None] < M
+    mask_n = n[None, :] < N
+
+    rr = tl.zeros((BM, BN), dtype=tl.float32)
+    ii = tl.zeros((BM, BN), dtype=tl.float32)
+    ri = tl.zeros((BM, BN), dtype=tl.float32)
+    ir = tl.zeros((BM, BN), dtype=tl.float32)
+
+    for k_start in range(0, K, BK):
+        k = k_start + k0
+        a_ptrs = a64 + m[:, None] * K + k[None, :]
+        b_ptrs = b64 + k[:, None] * N + n[None, :]
+        if EVEN_MN and EVEN_K:
+            av = tl.load(a_ptrs)
+            bv = tl.load(b_ptrs)
+        else:
+            mask_k = k < K
+            av = tl.load(a_ptrs, mask=mask_m & mask_k[None, :], other=0)
+            bv = tl.load(b_ptrs, mask=mask_k[:, None] & mask_n, other=0)
+        ar = av.to(tl.uint32).to(tl.float32, bitcast=True)
+        ai = (av >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+        br = bv.to(tl.uint32).to(tl.float32, bitcast=True)
+        bi = (bv >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+        rr = tl.dot(ar, br, rr, input_precision="ieee")
+        ii = tl.dot(ai, bi, ii, input_precision="ieee")
+        ri = tl.dot(ar, bi, ri, input_precision="ieee")
+        ir = tl.dot(ai, br, ir, input_precision="ieee")
+
+    out_re = (rr - ii).to(tl.uint32, bitcast=True).to(tl.uint64)
+    out_im = (ri + ir).to(tl.uint32, bitcast=True).to(tl.uint64)
+    packed = out_re | (out_im << 32)
+    o_ptrs = o64 + m[:, None] * N + n[None, :]
+    if EVEN_MN:
+        tl.store(o_ptrs, packed)
+    else:
+        tl.store(o_ptrs, packed, mask=mask_m & mask_n)
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _combine_complex_bmm_kernel(
+    RR,
+    II,
+    RI,
+    IR,
+    OutReal,
+    MN,
+    N,
+    COUNT,
+    D0,
+    D1,
+    D2,
+    D3,
+    SIGN_II: tl.constexpr,
+    SIGN_RI: tl.constexpr,
+    SIGN_IR: tl.constexpr,
+    NEG_REAL: tl.constexpr,
+    NEG_IMAG: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    x = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = x < COUNT
+    b = x // MN
+    rem = x % MN
+    m = rem // N
+    n = rem % N
+    rr = tl.load(RR + x, mask=mask, other=0)
+    ii = tl.load(II + x, mask=mask, other=0)
+    ri = tl.load(RI + x, mask=mask, other=0)
+    ir = tl.load(IR + x, mask=mask, other=0)
+    re = rr + ii * SIGN_II
+    im = ri * SIGN_RI + ir * SIGN_IR
+    if NEG_REAL:
+        re = -re
+    if NEG_IMAG:
+        im = -im
+    base = OutReal + b * D0 + m * D1 + n * D2
+    tl.store(base, re, mask=mask)
+    tl.store(base + D3, im, mask=mask)
+
+
+def _dispatch_bmm_complex(A, B, out):
+    batch, M, K = A.shape
+    N = B.shape[2]
+    if batch == 0 or M == 0 or N == 0:
+        return out
+    if K == 0:
+        copy_tensor(out, out, zero=True)
+        return out
+    if (
+        A.dtype == torch.complex64
+        and B.dtype == torch.complex64
+        and out.dtype == torch.complex64
+        and M <= 128
+        and N <= 128
+        and K <= 256
+        and all(
+            t.is_contiguous()
+            and not t.is_conj()
+            and not t.is_neg()
+            and t.data_ptr() % 8 == 0
+            for t in (A, B, out)
+        )
+    ):
+        with torch_device_fn.device(A.device):
+            if _is_gfx938(A.device):
+                bm = 16 if M <= 32 else 32
+                bn = 16 if N <= 32 else 32
+                bk = 16 if K <= 32 else 32
+                grid = (triton.cdiv(M, bm), triton.cdiv(N, bn), batch)
+                _complex64_bmm_fused_kernel[grid](
+                    torch.view_as_real(A),
+                    torch.view_as_real(B),
+                    torch.view_as_real(out),
+                    M,
+                    N,
+                    K,
+                    BM=bm,
+                    BN=bn,
+                    BK=bk,
+                    EVEN_MN=(M % bm == 0 and N % bn == 0),
+                    EVEN_K=(K % bk == 0),
+                    num_warps=4,
+                    num_stages=1,
+                )
+                return out
+
+    a_conj = A.is_conj()
+    b_conj = B.is_conj()
+    out_conj = out.is_conj()
+    a_neg = A.is_neg()
+    b_neg = B.is_neg()
+    out_neg = out.is_neg()
+
+    a_ri = torch.view_as_real(A.conj() if a_conj else A)
+    b_ri = torch.view_as_real(B.conj() if b_conj else B)
+    out_ri = torch.view_as_real(out.conj() if out_conj else out)
+    ar, ai = a_ri[..., 0], a_ri[..., 1]
+    br, bi = b_ri[..., 0], b_ri[..., 1]
+    real_dtype = ar.dtype
+
+    rr = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    ii = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    ri = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    ir = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    _dispatch_bmm(ar, br, rr)
+    _dispatch_bmm(ai, bi, ii)
+    _dispatch_bmm(ar, bi, ri)
+    _dispatch_bmm(ai, br, ir)
+
+    sign_ii = -1.0 if (a_conj == b_conj) else 1.0
+    sign_ri = -1.0 if b_conj else 1.0
+    sign_ir = -1.0 if a_conj else 1.0
+    neg_all = (a_neg != b_neg) != out_neg
+    neg_real = neg_all
+    neg_imag = neg_all != out_conj
+
+    count = batch * M * N
+    with torch_device_fn.device(A.device):
+        _combine_complex_bmm_kernel[(triton.cdiv(count, 1024),)](
+            rr,
+            ii,
+            ri,
+            ir,
+            out_ri,
+            M * N,
+            N,
+            count,
+            *out_ri.stride(),
+            SIGN_II=sign_ii,
+            SIGN_RI=sign_ri,
+            SIGN_IR=sign_ir,
+            NEG_REAL=neg_real,
+            NEG_IMAG=neg_imag,
+            BLOCK=1024,
+        )
+    return out
+
+
 def _dispatch_bmm(A, B, out):
     batch, M, K = A.shape
     N = B.shape[2]
     if batch == 0 or M == 0 or N == 0:
         return out
+    if A.is_complex():
+        return _dispatch_bmm_complex(A, B, out)
     device = A.device
     guard = (
         nullcontext()
@@ -892,7 +1103,14 @@ def _validate_inputs(A, B):
         raise RuntimeError("incompatible matrix dimensions")
     if A.dtype != B.dtype or A.device != B.device:
         raise RuntimeError("bmm inputs must have the same dtype and device")
-    if A.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+    if A.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.complex64,
+        torch.complex128,
+    ):
         raise RuntimeError(f"bmm does not support {A.dtype}")
 
 
@@ -915,12 +1133,11 @@ class BmmFunction(torch.autograd.Function):
         A, B = ctx.saved_tensors
         # The engine disables grad during backward, so these calls take the
         # kernel path directly instead of re-entering BmmFunction.
-        grad_A = (
-            _bmm_forward(grad, B.transpose(-1, -2)) if ctx.needs_input_grad[0] else None
-        )
-        grad_B = (
-            _bmm_forward(A.transpose(-1, -2), grad) if ctx.needs_input_grad[1] else None
-        )
+        # Complex matmul backward uses conjugate transposes (A^H and B^H).
+        B_adj = B.conj().transpose(-1, -2) if B.is_complex() else B.transpose(-1, -2)
+        A_adj = A.conj().transpose(-1, -2) if A.is_complex() else A.transpose(-1, -2)
+        grad_A = _bmm_forward(grad, B_adj) if ctx.needs_input_grad[0] else None
+        grad_B = _bmm_forward(A_adj, grad) if ctx.needs_input_grad[1] else None
         return grad_A, grad_B
 
 
@@ -971,6 +1188,20 @@ def _copy_scale(
 def copy_tensor(src, dst, scale=1.0, *, zero=False):
     """Copy/scale up to three dimensions, including strides and dtype conversion."""
     if src.numel() == 0:
+        return dst
+    if src.is_complex() or dst.is_complex():
+        dst_conj = dst.is_conj()
+        dst_ri = torch.view_as_real(dst.conj() if dst_conj else dst)
+        if zero:
+            copy_tensor(dst_ri[..., 0], dst_ri[..., 0], zero=True)
+            copy_tensor(dst_ri[..., 1], dst_ri[..., 1], zero=True)
+            return dst
+        src_conj = src.is_conj()
+        src_ri = torch.view_as_real(src.conj() if src_conj else src)
+        neg_scale = -scale if (src.is_neg() != dst.is_neg()) else scale
+        imag_scale = -neg_scale if (src_conj != dst_conj) else neg_scale
+        copy_tensor(src_ri[..., 0], dst_ri[..., 0], scale=neg_scale)
+        copy_tensor(src_ri[..., 1], dst_ri[..., 1], scale=imag_scale)
         return dst
     shape = (1,) * (3 - src.ndim) + tuple(src.shape)
     ss = (0,) * (3 - src.ndim) + src.stride()

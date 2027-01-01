@@ -855,3 +855,102 @@ def test_bmm_large_batch_stride():
     dx, dw = torch.autograd.grad(y, (a, w), torch.ones_like(y))
     assert torch.all(dx == 3072)
     assert torch.all(dw == batch * 14)
+
+
+@pytest.mark.bmm
+@pytest.mark.bmm_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon", reason="Hygon complex bmm support"
+)
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_hygon_bmm_complex_forward_backward_and_conj_out(dtype):
+    if dtype == torch.complex128 and torch.float64 not in utils.ALL_FLOAT_DTYPES:
+        pytest.skip("FP64 not supported on this backend")
+    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+
+    # 1x1 Wirtinger backward contract: A=1+2j, B=3+4j, grad=1 -> dA=3-4j, dB=1-2j.
+    a1_cpu = torch.tensor([[[1.0 + 2.0j]]], dtype=dtype, requires_grad=True)
+    b1_cpu = torch.tensor([[[3.0 + 4.0j]]], dtype=dtype, requires_grad=True)
+    g1_cpu = torch.tensor([[[1.0 + 0.0j]]], dtype=dtype)
+    ref_c1 = torch.bmm(a1_cpu, b1_cpu)
+    ref_da1, ref_db1 = torch.autograd.grad(ref_c1, (a1_cpu, b1_cpu), g1_cpu)
+
+    a1 = a1_cpu.detach().to(flag_gems.device).requires_grad_(True)
+    b1 = b1_cpu.detach().to(flag_gems.device).requires_grad_(True)
+    g1 = g1_cpu.to(flag_gems.device)
+    res_c1 = flag_gems.bmm(a1, b1)
+    res_da1, res_db1 = torch.autograd.grad(res_c1, (a1, b1), g1)
+    torch.testing.assert_close(res_c1.cpu(), ref_c1.detach())
+    torch.testing.assert_close(res_da1.cpu(), ref_da1)
+    torch.testing.assert_close(res_db1.cpu(), ref_db1)
+
+    # Multi-batch contiguous + non-contiguous forward/backward.
+    torch.manual_seed(0)
+    a_base = torch.complex(
+        torch.randn((2, 6, 4), dtype=real_dtype),
+        torch.randn((2, 6, 4), dtype=real_dtype),
+    )
+    b_base = torch.complex(
+        torch.randn((2, 6, 5), dtype=real_dtype),
+        torch.randn((2, 6, 5), dtype=real_dtype),
+    )
+    for noncontig in (False, True):
+        a_ref_in = (
+            (a_base.transpose(1, 2) if noncontig else a_base[:, :4, :].contiguous())
+            .detach()
+            .requires_grad_(True)
+        )
+        b_ref_in = (
+            (b_base if noncontig else b_base[:, :4, :].contiguous())
+            .detach()
+            .requires_grad_(True)
+        )
+        ref_out = torch.bmm(a_ref_in, b_ref_in)
+        g_cpu = torch.complex(
+            torch.randn(ref_out.shape, dtype=real_dtype),
+            torch.randn(ref_out.shape, dtype=real_dtype),
+        )
+        ref_da, ref_db = torch.autograd.grad(ref_out, (a_ref_in, b_ref_in), g_cpu)
+
+        a_dev_base = a_base.to(flag_gems.device)
+        b_dev_base = b_base.to(flag_gems.device)
+        a_dev = (
+            (
+                a_dev_base.transpose(1, 2)
+                if noncontig
+                else a_dev_base[:, :4, :].contiguous()
+            )
+            .detach()
+            .requires_grad_(True)
+        )
+        b_dev = (
+            (b_dev_base if noncontig else b_dev_base[:, :4, :].contiguous())
+            .detach()
+            .requires_grad_(True)
+        )
+        res_out = flag_gems.bmm(a_dev, b_dev)
+        res_da, res_db = torch.autograd.grad(
+            res_out, (a_dev, b_dev), g_cpu.to(flag_gems.device)
+        )
+        tol = 1e-3 if dtype == torch.complex64 else 1e-10
+        torch.testing.assert_close(res_out.cpu(), ref_out.detach(), rtol=tol, atol=tol)
+        torch.testing.assert_close(res_da.cpu(), ref_da, rtol=tol, atol=tol)
+        torch.testing.assert_close(res_db.cpu(), ref_db, rtol=tol, atol=tol)
+
+    # Conjugated output buffer alias preservation: out=buffer.conj().
+    tol = 1e-3 if dtype == torch.complex64 else 1e-10
+    buf_cpu = torch.zeros((2, 4, 5), dtype=dtype)
+    ref_conj_out = buf_cpu.conj()
+    a_nc = a_base.transpose(1, 2).detach()
+    b_nc = b_base.detach()
+    torch.bmm(a_nc, b_nc, out=ref_conj_out)
+
+    buf_dev = torch.zeros((2, 4, 5), dtype=dtype, device=flag_gems.device)
+    conj_out = buf_dev.conj()
+    ret = flag_gems.bmm_out(
+        a_nc.to(flag_gems.device), b_nc.to(flag_gems.device), out=conj_out
+    )
+    assert ret is conj_out
+    assert conj_out.data_ptr() == buf_dev.data_ptr()
+    torch.testing.assert_close(conj_out.cpu(), ref_conj_out, rtol=tol, atol=tol)
+    torch.testing.assert_close(buf_dev.cpu(), buf_cpu, rtol=tol, atol=tol)
