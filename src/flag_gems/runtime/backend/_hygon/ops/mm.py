@@ -253,6 +253,8 @@ def _launch_mm(
 ):
     M, K = a.shape
     N = b.shape[1]
+    if M == 0 or N == 0:
+        return c
     if K == 0:
         return c.zero_()
     if s_a0 is None:
