@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import partial
+
 import pytest
 import torch
 
@@ -110,11 +112,12 @@ def test_slice_copy():
     bench.run()
 
 
+def _torch_slice_copy_out(inp, dim, start, end, step, *, out):
+    return torch.ops.aten.slice_copy.Tensor_out(inp, dim, start, end, step, out=out)
+
+
 @pytest.mark.slice_copy_out
 def test_slice_copy_out():
-    def torch_op(inp, dim, start, end, step, out=None):
-        return torch.ops.aten.slice_copy.Tensor_out(inp, dim, start, end, step, out=out)
-
     def _input_fn_out(shape, dtype, device):
         inp = torch.randn(shape, dtype=dtype, device=device)
         for dim in _BENCH_DIMS:
@@ -126,9 +129,90 @@ def test_slice_copy_out():
 
     bench = SliceCopyBenchmark(
         op_name="slice_copy_out",
-        torch_op=torch_op,
+        torch_op=_torch_slice_copy_out,
         input_fn=_input_fn_out,
         dtypes=consts.FLOAT_DTYPES,
         get_gbps=_get_gbps,
     )
     bench.run()
+
+
+class SliceCopyStridedBenchmark(SliceCopyBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shape_desc = "base shape, view, start, end, step along dim 0"
+        self.shapes = [
+            ((4096, 4096), "transpose", 3, 11, 1),
+            ((6144, 1024), "transpose", 33, 161, 1),
+            ((2048, 6144), "transpose", 5, 69, 2),
+            ((3072, 6144), "row_slice2", 17, 81, 1),
+        ]
+
+    def record_shapes(self, inp, dim, start, end, step, *, out=None):
+        return {
+            "input": inp.size(),
+            "input_stride": inp.stride(),
+            "slice": (dim, start, end, step),
+            "out_stride": out.stride() if out is not None else "fresh",
+        }
+
+
+def _strided_case_fn(config, dtype, *, out_layout):
+    shape, layout, start, end, step = config
+    rows, cols = shape
+    inp_shape = [cols, rows] if layout == "transpose" else [rows // 2, cols]
+    out_shape = [len(range(start, end, step)), inp_shape[1]]
+    yield base.BenchmarkCasePlan(
+        shape={"input": inp_shape, "base_input": list(shape), "out": out_shape},
+        params={
+            "input_layout": layout,
+            "out_layout": out_layout,
+            "dim": 0,
+            "start": start,
+            "end": end,
+            "step": step,
+        },
+        builder_args=(config, out_layout, out_shape),
+    )
+
+
+def _strided_build_inputs_fn(plan, dtype, device):
+    config, out_layout, out_shape = plan.builder_args
+    shape, layout, start, end, step = config
+    storage = torch.randn(shape, dtype=dtype, device=device)
+    inp = storage.T if layout == "transpose" else storage[::2]
+    args = (inp, 0, start, end, step)
+    if out_layout == "fresh":
+        return args
+    if out_layout == "transposed":
+        out = torch.empty(out_shape[::-1], dtype=dtype, device=device).T
+    else:
+        out = torch.empty(out_shape, dtype=dtype, device=device)
+    return *args, {"out": out}
+
+
+def _run_strided(out_layout):
+    fresh = out_layout == "fresh"
+    bench = SliceCopyStridedBenchmark(
+        op_name="slice_copy" if fresh else "slice_copy_out",
+        torch_op=torch.slice_copy if fresh else _torch_slice_copy_out,
+        case_fn=partial(_strided_case_fn, out_layout=out_layout),
+        build_inputs_fn=_strided_build_inputs_fn,
+        dtypes=consts.FLOAT_DTYPES,
+        get_gbps=_get_gbps,
+    )
+    bench.run()
+
+
+@pytest.mark.slice_copy
+def test_slice_copy_strided_fresh():
+    _run_strided("fresh")
+
+
+@pytest.mark.slice_copy_out
+def test_slice_copy_strided_out_contiguous():
+    _run_strided("contiguous")
+
+
+@pytest.mark.slice_copy_out
+def test_slice_copy_strided_out_transposed():
+    _run_strided("transposed")

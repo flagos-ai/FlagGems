@@ -385,6 +385,7 @@ def test_slice_copy_non_contiguous_input(dtype):
             t.transpose(0, 1),
             t.permute(2, 0, 1),
             t[:, ::2, :],
+            t[:1].expand(7, -1, -1),
             t.flip(0),
             t[1:5, 2:7, :],
         ]
@@ -395,6 +396,54 @@ def test_slice_copy_non_contiguous_input(dtype):
             res_out = flag_gems.slice_copy(view, dim, 0, view.size(dim), 2)
             assert res_out.is_contiguous()
             utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.slice_copy
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "view, end, step",
+    [
+        pytest.param(lambda t: t.T, 11, 1, id="short"),
+        pytest.param(lambda t: t.T, 74, 1, id="transpose-tail"),
+        pytest.param(lambda t: t.T, 69, 2, id="step"),
+        pytest.param(lambda t: t[::2], 81, 1, id="row-stride"),
+    ],
+)
+def test_slice_copy_2d_strided_views(dtype, view, end, step):
+    # Odd dimensions exercise both masked axes of the transposed tile.
+    base = torch.randn((259, 131), dtype=dtype, device=flag_gems.device)
+    inp = view(base)
+    args = (0, 3, end, step)
+    ref = _aten_slice_copy(view(utils.to_reference(base)), *args)
+    result = flag_gems.slice_copy(inp, *args)
+    assert result.is_contiguous()
+    utils.gems_assert_equal(result, ref)
+
+    for out in (
+        inp.new_empty(ref.shape),
+        inp.new_empty(ref.shape[::-1]).T,
+    ):
+        assert flag_gems.slice_copy_out(inp, *args, out=out) is out
+        utils.gems_assert_equal(out, ref)
+
+
+@pytest.mark.slice_copy
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA allocator stats")
+def test_slice_copy_small_transposed_slice():
+    inp = torch.randn((1024, 1024), device=flag_gems.device).T
+    args = (0, 3, 19, 2)
+    ref = _aten_slice_copy(utils.to_reference(inp), *args)
+    flag_gems.slice_copy(inp, *args)  # warm up before measuring allocation traffic
+
+    # Cumulative allocated bytes include temporaries freed before the call
+    # returns, without resetting the process-wide peak memory counters.
+    key = "allocated_bytes.all.allocated"
+    before = torch.cuda.memory_stats(inp.device)[key]
+    res = flag_gems.slice_copy(inp, *args)
+    allocated = torch.cuda.memory_stats(inp.device)[key] - before
+    assert allocated < inp.nbytes
+    assert res.is_contiguous()
+    utils.gems_assert_equal(res, ref)
 
 
 @pytest.mark.slice_copy
@@ -554,9 +603,7 @@ def test_slice_copy_out_mismatched_size(dtype):
 @pytest.mark.slice_copy_out
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 def test_slice_copy_out_non_contiguous(dtype):
-    # The kernels store at flat offsets, which is only valid for a contiguous
-    # out. A transposed / strided / permuted out must still be filled correctly
-    # and must not touch storage outside the view.
+    # Direct stores and staged copies must both preserve storage outside out.
     if flag_gems.vendor_name == "enflame" and dtype in (
         torch.complex32,
         torch.complex128,
@@ -690,6 +737,65 @@ def test_slice_copy_out_overlapping(dtype):
             res_t, dim, start, end, step, out=res_t[:, out_lo : out_lo + slice_len]
         )
         assert bool((res_t == ref_t).all()), f"out_lo={out_lo} {start}:{end}:{step}"
+
+
+@pytest.mark.slice_copy_out
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA strided gather")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_slice_copy_out_lazy_destination(dtype):
+    inp = _make_input((39, 37), dtype).T
+    ref = _aten_slice_copy(utils.to_reference(inp), 0, 1, 35, 2)
+    buf = torch.empty(ref.shape, device=inp.device, dtype=dtype)
+    out = buf.conj() if dtype.is_complex else torch.ops.aten._neg_view(buf)
+    res = flag_gems.slice_copy_out(inp, 0, 1, 35, 2, out=out)
+    assert res is out
+    utils.gems_assert_equal(out, ref)
+
+
+@pytest.mark.slice_copy_out
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA allocator stats")
+@pytest.mark.parametrize("spacing", [1, 2])
+def test_slice_copy_out_strided_reuse(spacing):
+    # Vary storage offsets independently without changing sizes or strides.
+    # Repeated layouts must still read and write the current tensors.
+    key = "allocated_bytes.all.allocated"
+    for src_off, dst_off in [(0, 0), (1, 0), (0, 1), (1, 1), (5, 5)]:
+        base = torch.randn((259, 144), device=flag_gems.device)
+        inp = base[:, src_off : src_off + 131].T
+        buf = base.new_full((259, 40 * spacing), -1)
+        columns = slice(dst_off, dst_off + 33 * spacing, spacing)
+        out = buf[:, columns].T
+        expected = buf.clone()
+        expected[:, columns] = inp[3:69:2].T
+        flag_gems.slice_copy_out(inp, 0, 3, 69, 2, out=out)
+        out.fill_(-1)
+        before = torch.cuda.memory_stats(inp.device)[key]
+        result = flag_gems.slice_copy_out(inp, 0, 3, 69, 2, out=out)
+        allocated = torch.cuda.memory_stats(inp.device)[key] - before
+        assert result is out
+        assert allocated == 0
+        utils.gems_assert_equal(buf, utils.to_reference(expected))
+
+
+@pytest.mark.slice_copy
+def test_slice_copy_strided_bounds():
+    inp = torch.arange(40, device=flag_gems.device).reshape(8, 5).T
+    for start, end, step in [(1, 4, 2), (-3, None, 2), (2, 3, 2**63 - 1)]:
+        ref = _aten_slice_copy(utils.to_reference(inp), -1, start, end, step)
+        result = flag_gems.slice_copy(inp, -1, start, end, step)
+        utils.gems_assert_equal(result, ref)
+
+
+@pytest.mark.slice_copy_out
+def test_slice_copy_out_transposed_input_alias():
+    # A dense out can still overwrite rows that another tile has yet to read.
+    data = torch.randn((97, 97), device=flag_gems.device)
+    expected = utils.to_reference(data).clone()
+    expected[5:38] = _aten_slice_copy(expected.T, 0, 1, 67, 2)
+    out = data[5:38]
+    res = flag_gems.slice_copy_out(data.T, 0, 1, 67, 2, out=out)
+    assert res is out
+    utils.gems_assert_equal(data, expected)
 
 
 @pytest.mark.slice_copy_out
