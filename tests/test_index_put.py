@@ -2206,3 +2206,64 @@ def test_ascend_index_put_repeated_mixed_updates():
                 ids[axes[1]] = column
                 actual = flag_gems.index_put(x, ids, v)
                 utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend index_put_ fast path"
+)
+@pytest.mark.parametrize(
+    "shape,ids",
+    [
+        ((17,), -3),
+        ((14, 3), -1),
+        ((17, 3), [4, -1, 0]),
+        ((37, 1, 512), [0, -1, 3, 21, -4]),
+        ((33, 15), [4, -1, 0]),
+    ],
+)
+def test_index_put_ascend_trace_rows(shape, ids):
+    device = flag_gems.device
+    index = torch.tensor(ids, dtype=torch.long, device=device)
+    x = torch.arange(int(np.prod(shape)), device=device).reshape(shape)
+    values = torch.full((*index.shape, *shape[1:]), -123, dtype=x.dtype, device=device)
+    expected = (
+        utils.to_reference(x)
+        .clone()
+        .index_put_((utils.to_reference(index),), utils.to_reference(values))
+    )
+    result = flag_gems.index_put_(x, [index], values)
+    assert result is x
+    utils.gems_assert_equal(x, expected)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend row scatter")
+def test_index_put_ascend_trace_bf16_grid_stride():
+    x = torch.zeros((65539, 32), device=flag_gems.device, dtype=torch.bfloat16)
+    ids = torch.arange(x.size(0) - 1, -1, -1, device=x.device)
+    # Negative indices in later iterations must still map to unique rows.
+    ids[1::2] -= x.size(0)
+    values = torch.randn_like(x)
+    expected = (
+        utils.to_reference(x)
+        .clone()
+        .index_put_((utils.to_reference(ids),), utils.to_reference(values))
+    )
+    flag_gems.index_put_(x, [ids], values)
+    utils.gems_assert_equal(x, expected)
+
+
+@pytest.mark.index_put_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend row scatter")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("invalid", [-4098, 4097, 2**31 - 1, -(2**31)])
+def test_index_put_ascend_trace_bounds_before_write(dtype, invalid):
+    x = torch.zeros((4097, 32), device=flag_gems.device)
+    ids = torch.arange(2049, dtype=dtype, device=x.device)
+    ids[-1] = invalid
+    values = torch.ones((ids.numel(), 32), device=x.device)
+    before = utils.to_reference(x).clone()
+    with pytest.raises(IndexError):
+        flag_gems.index_put_(x, [ids], values)
+    utils.gems_assert_equal(x, before)

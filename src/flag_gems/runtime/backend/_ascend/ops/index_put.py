@@ -42,6 +42,8 @@ from flag_gems.runtime.backend._ascend.tensorview import (
     tile_fits_ub,
     tile_rows_for_ub,
 )
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
+from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 
 from .index_put_mixed import mixed_overwrite as _mixed_overwrite
 from .index_put_mixed import mixed_overwrite_eligible
@@ -977,6 +979,72 @@ def _row_copy_without_padded_tile(inp, rows, values, inplace):
     return out
 
 
+@triton.jit
+def _row_bounds_kernel(idx, flags, size, count, BLOCK: tl.constexpr):
+    # Negative indices are legal. Validate the raw signed values before the
+    # scatter, without materialising normalized indices or sharing an atomic.
+    pid = tl.program_id(0)
+    valid = tl.full((), 1, tl.int32)
+    for start in range(pid * BLOCK, count, tl.num_programs(0) * BLOCK):
+        offsets = start + tl.arange(0, BLOCK)
+        rows = tl.load(idx + offsets, offsets < count, other=0)
+        legal = (rows >= -size) & (rows < size)
+        valid = tl.minimum(valid, tl.min(legal.to(tl.int32), 0))
+    tl.store(flags + pid, valid)
+
+
+def _validate_put_rows(idx, size):
+    # Return device flags during capture. Each replay rechecks every row
+    # before any program writes. Eager callers need a synchronous IndexError.
+    with torch_device_fn.device(idx.device):
+        capture = torch_device_fn.is_current_stream_capturing()
+        count = idx.numel()
+        # A single small readback avoids launching a separate reduction.
+        if count <= 32 and not capture:
+            if not all(-size <= i < size for i in idx.reshape(-1).cpu().tolist()):
+                raise IndexError("index_put_ index out of bounds")
+            return None
+        block = 1024
+        grid = min(CORE_NUM, 64, triton.cdiv(count, block))
+        flags = torch.empty(grid, dtype=torch.int32, device=idx.device)
+        launch(_row_bounds_kernel, grid, (idx, flags), (size, count, block))
+        if capture:
+            return flags
+        if not all(flags.cpu().tolist()):
+            raise IndexError("index_put_ index out of bounds")
+        return None
+
+
+@triton.jit
+def _put_rows_kernel(
+    dst,
+    idx,
+    src,
+    flags,
+    size,
+    count,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHECKS: tl.constexpr,
+):
+    if CHECKS:
+        lanes = tl.arange(0, 64)
+        valid_flags = tl.load(flags + lanes, lanes < CHECKS, other=1)
+        if tl.min(valid_flags, 0) == 0:
+            return
+    # Each iteration writes one contiguous row. A vector of unrelated destination
+    # addresses would turn a single row DMA into element-wise stores.
+    for row in range(tl.program_id(0), count, tl.num_programs(0)):
+        target = tl.load(idx + row)
+        target = tl.where(target < 0, target + size, target)
+        valid = (target >= 0) & (target < size)
+        tl.device_assert(valid, "index_put_ index out of bounds")
+        if valid:
+            col = tl.arange(0, BLOCK)
+            data = tl.load(src + row * WIDTH + col, col < WIDTH, other=0)
+            tl.store(dst + target.to(tl.int32) * WIDTH + col, data, col < WIDTH)
+
+
 def _index_put_forward(inp, indices, values, accumulate, *, inplace=False):
     # The autograd bridge only supplies the VJP. Its forward must choose the
     # same layout, accumulator precision and provider as a no-grad call.
@@ -991,6 +1059,44 @@ def _index_put_forward(inp, indices, values, accumulate, *, inplace=False):
     ):
         common = _index_put_inplace_checked if inplace else _index_put_common_forward
         return common(inp, indices, values, accumulate)
+    if inplace and not HAS_TENSORVIEW and not accumulate and len(indices) == 1:
+        idx = indices[0]
+        if (
+            isinstance(idx, torch.Tensor)
+            and idx.ndim <= 1
+            and idx.dtype in (torch.int32, torch.int64)
+            and isinstance(values, torch.Tensor)
+            and inp.ndim > 0
+            and 0 < inp.numel() < 2**31
+            and 0 < values.numel() < 2**31
+            and values.shape == idx.shape + inp.shape[1:]
+            and inp.dtype == values.dtype
+            and inp.device == idx.device == values.device
+            and inp.is_contiguous()
+            and values.is_contiguous()
+            and idx.is_contiguous()
+            and inp.dtype
+            in (torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int64)
+        ):
+            width = inp.numel() // inp.size(0)
+            if width <= 4096:
+                count = idx.numel()
+                flags = _validate_put_rows(idx, inp.size(0))
+                # Bound the physical grid even when the compiler does not
+                # automatically map multiple logical rows to each core.
+                launch(
+                    _put_rows_kernel,
+                    min(count, CORE_NUM),
+                    (inp, idx, values, flags if flags is not None else idx),
+                    (
+                        inp.size(0),
+                        count,
+                        width,
+                        1 << (width - 1).bit_length(),
+                        0 if flags is None else flags.numel(),
+                    ),
+                )
+                return inp
     if _full_mask_accumulate_eligible(inp, indices, values, accumulate):
         return _full_mask_accumulate(inp, indices, values, inplace=inplace)
     if _point_accumulate_eligible(inp, indices, values, accumulate):
