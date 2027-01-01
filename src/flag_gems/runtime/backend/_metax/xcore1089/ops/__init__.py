@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .argmin import argmin
 from .cosine_similarity import cosine_similarity
+from .count_nonzero import count_nonzero
 
-__all__ = ["cosine_similarity"]
+__all__ = ["argmin", "cosine_similarity", "count_nonzero"]

@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import random
 import time
+from importlib import import_module
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -140,3 +143,42 @@ def test_count_nonzero_scalar(value, dim):
     res_out = flag_gems.count_nonzero(inp, dim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.count_nonzero
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 count_nonzero last-dimension reduction",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bool, torch.int32, torch.bfloat16, torch.float32]
+)
+@pytest.mark.parametrize(
+    "width,step,fast",
+    [
+        (2048, 1, False),
+        (2049, 1, True),
+        (4096, 1, True),
+        (8193, 1, True),
+        (16384, 1, True),
+        (16385, 1, False),
+        (4096, 2, False),
+    ],
+)
+def test_count_nonzero_metax_rows(dtype, width, step, fast, caplog):
+    cpu = torch.randint(-1, 2, (2, 3, width * step)).to(dtype)
+    cpu[0, 0].zero_()
+    cpu[0, 1].fill_(1)
+    if dtype.is_floating_point:
+        cpu[1, 0, :4] = torch.tensor([0.0, -0.0, torch.nan, torch.inf], dtype=dtype)
+    x = cpu.to(flag_gems.device)[..., ::step]
+    expected = torch.count_nonzero(cpu[..., ::step], dim=-1)
+    op = flag_gems.count_nonzero
+    backend = import_module(op.__module__)
+    assert backend.__name__.endswith("xcore1089.ops.count_nonzero")
+    with patch.object(backend, "_count_rows", wraps=backend._count_rows) as run:
+        with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
+            actual = op(x, dim=-1)
+    assert f"{utils.gems_log_prefix(op)} COUNT_NONZERO" in caplog.messages
+    assert run.call_count == int(fast)
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)

@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import math
+from importlib import import_module
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -57,7 +60,8 @@ def test_argmin(shape, dim, keepdim, dtype):
 
 
 requires_common_or_mthreads_argmin = pytest.mark.skipif(
-    flag_gems.argmin is not common_argmin and flag_gems.vendor_name != "mthreads",
+    flag_gems.argmin is not common_argmin
+    and flag_gems.vendor_name not in ("metax", "mthreads"),
     reason="Regression coverage for the common and MThreads argmin implementations",
 )
 
@@ -153,3 +157,56 @@ def test_argmin_fp16_nonlast_dimension(shape):
     expected = torch.argmin(values, dim=1, keepdim=True)
     actual = flag_gems.argmin(values.to(flag_gems.device), dim=1, keepdim=True)
     utils.gems_assert_close(actual, expected, torch.int64, atol=0)
+
+
+@pytest.mark.argmin
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 argmin last-dimension reduction",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("width", [128000, 128001, 151936, 262144])
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_argmin_metax_wide(dtype, width, keepdim, caplog):
+    cpu = torch.full((2, 3, width), torch.inf, dtype=dtype)
+    cpu[0, 0, -1] = -torch.inf
+    cpu[0, 1, 2047] = cpu[0, 1, -1] = -2
+    cpu[0, 2, 0] = -torch.inf
+    cpu[0, 2, 2048] = cpu[0, 2, -1] = torch.nan
+    cpu[1, 0, 0] = 0.0
+    cpu[1, 0, -1] = -0.0
+    cpu[1, 1, :] = torch.nan
+    expected = torch.argmin(cpu, dim=-1, keepdim=keepdim)
+    x = cpu.to(flag_gems.device)
+    op = flag_gems.argmin
+    backend = import_module(op.__module__)
+    assert backend.__name__.endswith("xcore1089.ops.argmin")
+    with patch.object(backend, "_wide_argmax", wraps=backend._wide_argmax) as run:
+        with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
+            actual = op(x, dim=2, keepdim=keepdim)
+    assert f"{utils.gems_log_prefix(op)} ARGMIN" in caplog.messages
+    run.assert_called_once_with(x, keepdim, minimum=True)
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.argmin
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 argmin last-dimension reduction",
+)
+@pytest.mark.parametrize(
+    "rows,width,step", [(1, 127999, 1), (33, 128000, 1), (2, 128001, 2), (1, 262145, 1)]
+)
+def test_argmin_metax_fallback(rows, width, step, caplog):
+    cpu = torch.randn(rows, width * step)
+    x = cpu.to(flag_gems.device)[:, ::step]
+    op = flag_gems.argmin
+    backend = import_module(op.__module__)
+    with patch.object(backend, "_wide_argmax", wraps=backend._wide_argmax) as run:
+        with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
+            actual = op(x, -1)
+    assert f"{utils.gems_log_prefix(op)} ARGMIN" in caplog.messages
+    run.assert_not_called()
+    torch.testing.assert_close(
+        actual.cpu(), torch.argmin(cpu[:, ::step], -1), atol=0, rtol=0
+    )
