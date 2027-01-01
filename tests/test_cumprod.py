@@ -222,6 +222,19 @@ CUMPROD_BACKWARD_SHAPE_DIMS = [
 ]
 
 
+def _backward_reference(grad, inp, dim, output):
+    # Check zero gradients and cancellation against FP64 ATen even on devices
+    # where the native cumulative product and suffix sum only support FP32.
+    def upcast(t):
+        if not utils.fp64_is_supported:
+            return t.cpu().double()
+        return utils.to_reference(t, True)
+
+    return torch.ops.aten.cumprod_backward(
+        upcast(grad), upcast(inp), dim, upcast(output)
+    )
+
+
 @pytest.mark.cumprod_backward
 @pytest.mark.parametrize("shape_dim", CUMPROD_BACKWARD_SHAPE_DIMS)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -236,10 +249,7 @@ def test_cumprod_backward(shape_dim, dtype, with_zero):
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     output = torch.cumprod(inp, dim=dim)
 
-    ref_grad = utils.to_reference(grad, True)
-    ref_inp = utils.to_reference(inp, True)
-    ref_output = utils.to_reference(output, True)
-    ref_out = torch.ops.aten.cumprod_backward(ref_grad, ref_inp, dim, ref_output)
+    ref_out = _backward_reference(grad, inp, dim, output)
 
     res_out = flag_gems.cumprod_backward(grad, inp, dim, output)
 
@@ -248,3 +258,48 @@ def test_cumprod_backward(shape_dim, dtype, with_zero):
     # reference, so allow a slightly wider absolute tolerance.
     atol = 1e-3 if dtype in (torch.float16, torch.bfloat16) else 1e-4
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim], atol=atol)
+
+
+@pytest.mark.cumprod_backward
+@pytest.mark.parametrize("batch_shape", [(), (2, 3), (2, 3, 2)])
+@pytest.mark.parametrize(
+    "values, gradients",
+    [
+        pytest.param([1.0] + [0.5] * 27, [1.0] * 28, id="geometric_decay"),
+        pytest.param([1e8, 2.0, 3.0], [1.0, 0.0, 1e-8], id="large_leading_term"),
+        pytest.param(
+            [1.0, 1.0, 1.0],
+            [-16777216.0, -1.0, 16777216.0],
+            id="signed_cancellation",
+        ),
+        pytest.param(
+            [0.0, 1.0, 1.0],
+            [-16777216.0, 16777216.0, -1.0],
+            id="first_zero_cancellation",
+        ),
+    ],
+)
+def test_cumprod_backward_suffix_cancellation(batch_shape, values, gradients, caplog):
+    # Exercise the ordinary and first-zero suffixes in all three backward kernels.
+    inp = torch.tensor(values, dtype=torch.float32, device=flag_gems.device).repeat(
+        *batch_shape, 1
+    )
+    grad = torch.tensor(gradients, dtype=torch.float32, device=flag_gems.device).repeat(
+        *batch_shape, 1
+    )
+    output = torch.cumprod(inp, dim=-1)
+    ref_out = _backward_reference(grad, inp, -1, output)
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.cumprod_backward)
+    ):
+        res_out = flag_gems.cumprod_backward(grad, inp, -1, output)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.cumprod_backward)} CUMPROD_BACKWARD"
+        in caplog.text
+    )
+
+    # An absolute tolerance would hide the incorrect sign of tiny tail gradients.
+    torch.testing.assert_close(
+        utils.to_cpu(res_out, ref_out), ref_out.to(torch.float32), rtol=1e-6, atol=0
+    )
