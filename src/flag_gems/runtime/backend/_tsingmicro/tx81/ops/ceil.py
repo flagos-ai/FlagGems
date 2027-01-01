@@ -25,7 +25,11 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def ceil_func(x):
-    return tl.ceil(x.to(tl.float32)).to(x.dtype)
+    # An integer is its own ceil.
+    if x.dtype.is_floating():
+        return tl.ceil(x.to(tl.float32)).to(x.dtype)
+    else:
+        return x
 
 
 def ceil(A):

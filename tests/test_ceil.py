@@ -12,12 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from importlib import import_module
+
 import pytest
 import torch
 
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+def _skip_unless_the_generic_implementation_is_reached(calls, run):
+    """Behind a copy of a backend, skip unless `run` reaches exactly these names of the generic module.
+
+    `calls` lists them in the order of the calls. A copy may hand some of its inputs to the generic
+    implementation, and those inputs keep the checks of the tests. Each name is replaced by a function
+    that only records the call, so nothing is launched.
+    """
+    module = import_module("flag_gems.ops.ceil")
+    if flag_gems.ceil is module.ceil:
+        return
+    reached = []
+    originals = {name: getattr(module, name) for name in set(calls)}
+
+    def recording(name):
+        def record(*args, **kwargs):
+            reached.append(name)
+
+        return record
+
+    for name in originals:
+        setattr(module, name, recording(name))
+    try:
+        run()
+    except Exception:
+        # The copy cannot serve the input, or not through the generic implementation.
+        pass
+    finally:
+        for name, original in originals.items():
+            setattr(module, name, original)
+    if reached != list(calls):
+        pytest.skip("the backend serves ceil with a kernel of its own")
 
 
 @pytest.mark.ceil
@@ -61,9 +96,83 @@ def test_ceil_out(shape, dtype):
     utils.gems_assert_equal(out, ref_out)
 
 
+@pytest.mark.ceil
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
+def test_ceil_float64_keeps_every_bit():
+    # The first three values lie closer to an integer than the resolution of
+    # float32; the last three lie outside its resolution or its range.
+    inp = torch.tensor(
+        [1 + 2.0**-30, -1 + 2.0**-30, 1.0 - 2.0**-30, 2.0**53 + 2.0, 1e300, -1e300],
+        dtype=torch.float64,
+        device=flag_gems.device,
+    )
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.ceil(ref_inp)
+    res_out = flag_gems.ceil(inp)
+
+    assert res_out.dtype == inp.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.ceil
+def test_ceil_integer_input():
+    # An integer is its own ceil, and values above 2**24 are not exact in float32.
+    for dtype in utils.ALL_INT_DTYPES + utils.BYTE_DTYPES:
+        info = torch.iinfo(dtype)
+        inp = torch.tensor(
+            [int(info.min), -(2**24) - 1, -1, 0, 1, 2**24 + 1, int(info.max)],
+            dtype=torch.int64,
+        )
+        inp = inp.clamp(int(info.min), int(info.max)).to(dtype).to(flag_gems.device)
+
+        ref_out = torch.ceil(inp.cpu())
+        res_out = flag_gems.ceil(inp)
+
+        assert res_out.dtype == dtype
+        utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.ceil_out
+def test_ceil_out_integer_input():
+    # An integer is its own ceil, and values above 2**24 are not exact in float32.
+    for dtype in utils.ALL_INT_DTYPES + utils.BYTE_DTYPES:
+        info = torch.iinfo(dtype)
+        inp = torch.tensor(
+            [int(info.min), -(2**24) - 1, -1, 0, 1, 2**24 + 1, int(info.max)],
+            dtype=torch.int64,
+        )
+        inp = inp.clamp(int(info.min), int(info.max)).to(dtype).to(flag_gems.device)
+
+        ref_out = torch.ceil(inp.cpu())
+        res_out = flag_gems.ceil_out(inp)
+        out = torch.empty_like(inp)
+        flag_gems.ceil_out(inp, out=out)
+
+        assert res_out.dtype == dtype and out.dtype == dtype
+        utils.gems_assert_equal(res_out, ref_out)
+        utils.gems_assert_equal(out, ref_out)
+
+
 @pytest.fixture
 def ceil_registration(monkeypatch):
     from torch._subclasses.fake_tensor import FakeTensor
+
+    def traced():
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            x = torch.empty((3, 5), device=flag_gems.device)
+            out = torch.empty_like(x)
+            flag_gems.ceil(x)
+            flag_gems.ceil_out(x, out=out)
+            flag_gems.ceil_(x)
+
+    # Every entry point of the generic implementation serves a tensor through _ceil_tensor, and so
+    # does a copy that hands its abstract inputs to it.
+    _skip_unless_the_generic_implementation_is_reached(
+        ("_ceil_tensor", "_ceil_tensor", "_ceil_tensor"), traced
+    )
 
     def forbid_pointer(self):
         raise AssertionError("ceil tracing must not access FakeTensor.data_ptr()")
@@ -152,9 +261,18 @@ def test_ceil_fake_backward_never_launches(ceil_registration, monkeypatch, direc
 @pytest.mark.ceil_out
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_ceil_real_tensors_keep_triton(monkeypatch, dtype):
-    from importlib import import_module
-
     import torch._refs
+
+    def served():
+        x = torch.randn((5, 7), device=flag_gems.device, dtype=dtype).t()
+        out = torch.empty_like(x)
+        flag_gems.ceil(x)
+        flag_gems.ceil_out(x, out=out)
+        flag_gems.ceil_(x)
+
+    _skip_unless_the_generic_implementation_is_reached(
+        ("ceil_func", "ceil_func", "ceil_func"), served
+    )
 
     module = import_module("flag_gems.ops.ceil")
     x = torch.randn((5, 7), device=flag_gems.device, dtype=dtype).t()

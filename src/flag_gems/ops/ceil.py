@@ -105,7 +105,13 @@ _CEIL_CODEGEN_CONFIG = replace(get_codegen_config(), prefer_block_pointer=False)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_CEIL_CODEGEN_CONFIG)
 @triton.jit
 def ceil_func(x):
-    return tl.ceil(x.to(tl.float32)).to(x.dtype)
+    # An integer is its own ceil, and float32 cannot hold every float64.
+    if x.dtype == tl.float64:
+        return tl.ceil(x)
+    elif x.dtype.is_floating():
+        return tl.ceil(x.to(tl.float32)).to(x.dtype)
+    else:
+        return x
 
 
 def _metadata_only(tensor):
