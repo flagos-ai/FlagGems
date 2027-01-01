@@ -111,6 +111,19 @@ def test_replication_pad1d_backward(shape, padding, dtype):
         padded_out = torch.ops.aten.replication_pad1d(ref_inp, padding)
         grad_output = torch.ones_like(padded_out, device=inp.device)
         ref_grad = grad_output.cpu()
+    elif flag_gems.vendor_name == "kunlunxin" and (
+        dtype.is_complex or any(p < 0 for p in padding)
+    ):
+        # The XPU native reference rejects negative padding and complex
+        # inputs, so compute the reference on CPU for those cases.
+        ref_inp = inp.cpu()
+        grad_shape = (*shape[:-1], shape[-1] + sum(padding))
+        if dtype.is_complex:
+            # XPU complex tensor fill is unsupported (randn is).
+            grad_output = torch.randn(grad_shape, dtype=dtype, device=inp.device)
+        else:
+            grad_output = torch.ones(grad_shape, dtype=dtype, device=inp.device)
+        ref_grad = grad_output.cpu()
     else:
         ref_inp = utils.to_reference(inp)
         # The backward input shape is known without running a forward kernel.
