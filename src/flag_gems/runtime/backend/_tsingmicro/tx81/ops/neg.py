@@ -51,10 +51,22 @@ def neg_func(x):
 
 
 def neg(A):
+    if A.is_complex() or A.is_neg():
+        # The kernel reads the real values in the storage: a complex tensor, or a view
+        # that stands for the negation of its storage, takes the shared implementation.
+        from flag_gems.ops.neg import neg as shared
+
+        return shared(A)
     logger.debug("GEMS_TSINGMICRO_TX81 NEG")
     return neg_func(A)
 
 
 def neg_(A):
+    if A.is_complex() or A.is_neg():
+        # The kernel reads the real values in the storage: a complex tensor, or a view
+        # that stands for the negation of its storage, takes the shared implementation.
+        from flag_gems.ops.neg import neg_ as shared
+
+        return shared(A)
     logger.debug("GEMS_TSINGMICRO_TX81 NEG_")
     return neg_func(A, out0=A)

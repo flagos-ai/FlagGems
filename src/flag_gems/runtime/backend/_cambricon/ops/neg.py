@@ -58,6 +58,12 @@ def neg_func(
 
 
 def neg(A):
+    if A.is_complex() or A.is_neg():
+        # The kernel reads the real values in the storage: a complex tensor, or a view
+        # that stands for the negation of its storage, takes the shared implementation.
+        from flag_gems.ops.neg import neg as shared
+
+        return shared(A)
     logger.debug("GEMS_CAMBRICON NEG")
     A = A.contiguous()
     out = torch.empty_like(A)
@@ -71,6 +77,12 @@ def neg(A):
 
 
 def neg_(A):
+    if A.is_complex() or A.is_neg():
+        # The kernel reads the real values in the storage: a complex tensor, or a view
+        # that stands for the negation of its storage, takes the shared implementation.
+        from flag_gems.ops.neg import neg_ as shared
+
+        return shared(A)
     logger.debug("GEMS_CAMBRICON NEG_")
     A_contig = A.contiguous()
     N = A_contig.numel()

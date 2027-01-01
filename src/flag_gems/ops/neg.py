@@ -171,6 +171,8 @@ def _make_negative_backward(inp):
 
 logger = logging.getLogger(__name__)
 
+_ADINPLACE_OR_VIEW = torch._C.DispatchKey.ADInplaceOrView
+
 
 # Triton 3.9 keeps make_block_ptr as a raising stub. Use the existing masked
 # pointer codegen on all versions, without mutating the shared backend policy.
@@ -181,6 +183,74 @@ _NEG_CODEGEN_CONFIG = replace(get_codegen_config(), prefer_block_pointer=False)
 @triton.jit
 def neg_func(x):
     return _negative_value(x)
+
+
+def _negate_into(source, out):
+    """Write ``-source`` into ``out`` and return ``out``; a complex tensor is negated as its two planes."""
+    if source.is_complex():
+        neg_func(torch.view_as_real(source), out0=torch.view_as_real(out))
+        return out
+    return neg_func(source, out0=out)
+
+
+def _physical_view(tensor):
+    """``tensor`` free of its lazy bits, and the bits it carried.
+
+    ``conj``, ``resolve_conj`` and ``resolve_neg`` are registered operators: called
+    here they would run FlagGems again. The storage is reached through a new view
+    that carries no bit instead.
+    """
+    conjugate, negative = tensor.is_conj(), tensor.is_neg()
+    if conjugate or negative:
+        tensor = tensor.as_strided(
+            tensor.shape, tensor.stride(), tensor.storage_offset()
+        )
+        torch._C._set_conj(tensor, False)
+        torch._C._set_neg(tensor, False)
+    return tensor, conjugate, negative
+
+
+def _copy_into(out, source):
+    """The values of ``source`` written into ``out``."""
+    from flag_gems.ops.copy import copy_
+
+    return copy_(out, source)
+
+
+def _neg_impl(inp):
+    """``-inp`` in a tensor of its own."""
+    if not inp.is_complex():
+        if not inp.is_neg():
+            return neg_func(inp)
+        # A real view that stands for the negated storage is negated back into the storage.
+        return _copy_into(torch.empty_like(inp), _physical_view(inp)[0])
+    # A view with a lazy bit stands for its storage conjugated and negated, and
+    # ``view_as_real`` refuses the conjugate bit: the storage is read through a
+    # bit-free view. Each plane of the result is the stored plane, with its sign
+    # flipped once more by the negation and once by each bit that applies to it.
+    physical, conjugate, negative = _physical_view(inp)
+    if not conjugate and not negative:
+        return _negate_into(physical, torch.empty_like(inp))
+    planes = torch.view_as_real(physical)
+    out = torch.empty_like(inp)
+    out_planes = torch.view_as_real(out)
+    for plane, negate in ((0, not negative), (1, negative == conjugate)):
+        if negate:
+            neg_func(planes[..., plane], out0=out_planes[..., plane])
+        else:
+            _copy_into(out_planes[..., plane], planes[..., plane])
+    return out
+
+
+def _negate_in_place(inp):
+    """Negate ``inp`` in place and return it.
+
+    Negation commutes with conjugation and with negation itself, so the storage
+    behind a view with a lazy bit is negated and the view keeps its bit.
+    """
+    physical, _, _ = _physical_view(inp)
+    _negate_into(physical, physical)
+    return inp
 
 
 try:
@@ -202,7 +272,7 @@ def _needs_graph_op(inp):
 @torch.library.custom_op("flag_gems::_neg_graph_v1", mutates_args=())
 def _neg_graph(inp: torch.Tensor) -> torch.Tensor:
     # Opaque to tracing: only real tensors reach the original Triton wrapper.
-    return neg_func(inp)
+    return _neg_impl(inp)
 
 
 @_neg_graph.register_fake
@@ -218,20 +288,31 @@ _neg_graph.register_autograd(_neg_graph_backward)
 
 
 def _neg_inplace_graph_impl(inp):
-    neg_func(inp, out0=inp)
-    return inp
+    return _negate_in_place(inp)
 
 
 def _neg_inplace_graph_fake(inp):
     return inp
 
 
+def _check_inplace(inp):
+    """The calls native rejects for an in-place operator on a tensor that requires grad."""
+    if inp.is_leaf:
+        raise RuntimeError(
+            "a leaf Variable that requires grad is being used in an in-place operation."
+        )
+    root = inp
+    while root._base is not None:
+        root = root._base
+    if root.is_leaf:
+        raise RuntimeError(
+            "a view of a leaf Variable that requires grad is being used in an in-place operation."
+        )
+
+
 def _neg_inplace_graph_autograd(inp):
     if torch.is_grad_enabled() and inp.requires_grad:
-        if inp.is_leaf:
-            raise RuntimeError(
-                "a leaf Variable that requires grad is being used in an in-place operation."
-            )
+        _check_inplace(inp)
         return NegInplaceFunction.apply(inp)
     with torch._C._AutoDispatchBelowAutograd():
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(inp)
@@ -280,14 +361,30 @@ def neg(A):
     logger.debug("GEMS NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
-    return neg_func(A)
+    return _neg_impl(A)
 
 
 def neg_(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     logger.debug("GEMS NEG_")
-    return neg_func(A, out0=A)
+    if A.is_inference() or torch._C._dispatch_tls_is_dispatch_key_excluded(
+        _ADINPLACE_OR_VIEW
+    ):
+        # An inference tensor keeps no version counter and gets no node. Any other
+        # tensor arrives with that key excluded when the autograd kernel of ATen
+        # sent the call on: the counter was advanced and the node built there.
+        return _negate_in_place(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        # Rejected before anything is written, as native does.
+        _check_inplace(A)
+        return NegInplaceFunction.apply(A)
+    # No node is built on this path, so the write has to advance the version
+    # counter itself. It comes after the launch: a launch the kernel refuses
+    # leaves the counter where it was.
+    out = _negate_in_place(A)
+    torch.autograd.graph.increment_version(A)
+    return out
 
 
 class NegInplaceFunction(torch.autograd.Function):
@@ -311,8 +408,9 @@ class NegFunction(torch.autograd.Function):
         if _needs_graph_op(A):
             ctx.backward_plan = None
             return _neg_graph(A)
-        ctx.backward_plan = _make_negative_backward(A)
-        return neg_func(A)
+        # The plan launches a kernel of real values: a complex gradient takes the path of the forward.
+        ctx.backward_plan = None if A.is_complex() else _make_negative_backward(A)
+        return _neg_impl(A)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -320,4 +418,8 @@ class NegFunction(torch.autograd.Function):
             return _neg_graph(grad_output)
         if torch.is_grad_enabled() and grad_output.requires_grad:
             return NegFunction.apply(grad_output)
+        if grad_output.is_neg():
+            # The plan reads the storage; a view that stands for its negation
+            # takes the path of the forward.
+            return _neg_graph(grad_output)
         return ctx.backward_plan(grad_output)
