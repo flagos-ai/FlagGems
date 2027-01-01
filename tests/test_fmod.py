@@ -39,6 +39,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _integer_fmod_reference_input(inp):
+    # XDNN's integer fmod support varies by dtype. Compute all integer
+    # references on CPU without casting, so even int64 inputs stay exact.
+    if flag_gems.vendor_name == "kunlunxin":
+        return inp.cpu()
+    return to_reference(inp)
+
+
 def _scalar_fmod_reference(inp, scalar, *, inplace=False):
     ref = to_reference(inp)
     if (
@@ -83,8 +91,8 @@ def test_fmod_tensor_byte(shape, dtype):
     # remainder. Positive divisors keep CPU and CUDA references identical.
     inp1 = randint_in_range(shape, dtype, low=1, high=100).to(flag_gems.device)
     inp2 = randint_in_range(shape, dtype, low=1, high=7).to(flag_gems.device)
-    ref_inp1 = to_reference(inp1)
-    ref_inp2 = to_reference(inp2)
+    ref_inp1 = _integer_fmod_reference_input(inp1)
+    ref_inp2 = _integer_fmod_reference_input(inp2)
 
     ref_out = torch.fmod(ref_inp1, ref_inp2)
     res_out = flag_gems.fmod_tensor(inp1, inp2)
@@ -140,7 +148,7 @@ def test_fmod_scalar_inplace(shape, scalar, dtype):
 def test_fmod_scalar_byte(shape, dtype):
     # fmod with an integral scalar keeps the input dtype.
     inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
-    ref_inp1 = to_reference(inp1)
+    ref_inp1 = _integer_fmod_reference_input(inp1)
 
     ref_out = torch.fmod(ref_inp1, 3)
     res_out = flag_gems.fmod_scalar(inp1, 3)
@@ -154,17 +162,8 @@ def test_fmod_scalar_byte(shape, dtype):
 @pytest.mark.parametrize("dtype", BYTE_DTYPES)
 def test_fmod_scalar_inplace_byte(shape, dtype):
     inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
-    ref_inp1 = to_reference(inp1.clone())
-
-    if flag_gems.vendor_name == "kunlunxin":
-        # KLX XDNN has no int8/uint8 fmod kernel, so the native in-place
-        # reference is unavailable on device (XDNN_UNIMPLEMENTED). Compute the
-        # same-interface reference on CPU; the candidate still runs on device
-        # and every assertion below is unchanged.
-        ref_inp1 = ref_inp1.cpu()
-        torch.fmod(ref_inp1, 3, out=ref_inp1)
-    else:
-        torch.fmod(ref_inp1, 3, out=ref_inp1)
+    ref_inp1 = _integer_fmod_reference_input(inp1.clone())
+    torch.fmod(ref_inp1, 3, out=ref_inp1)
     res_out = flag_gems.fmod_scalar_(inp1, 3)
 
     assert res_out.dtype == ref_inp1.dtype
@@ -283,10 +282,31 @@ def test_fmod_scalar_broadcast(shapes, dtype):
 
 
 @pytest.mark.fmod
+@pytest.mark.fmod_tensor
+@pytest.mark.fmod_tensor_
+@pytest.mark.parametrize("weak_scalar", [False, True])
+def test_fmod_tensor_common_dtype(weak_scalar):
+    # Casting directly to float32 misses the initial rounding to float16.
+    a = torch.tensor([65504.0, -65504.0, 1.0], dtype=torch.float16)
+    b = (
+        torch.tensor(1.0001, dtype=torch.float32)
+        if weak_scalar
+        else torch.tensor([65505])
+    )
+    expected = torch.fmod(a, b)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    actual = flag_gems.fmod_tensor(x, y)
+    assert actual.dtype == expected.dtype
+    gems_assert_equal(actual, expected)
+    assert flag_gems.fmod_tensor_(x, y) is x
+    gems_assert_equal(x, expected)
+
+
+@pytest.mark.fmod
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_fmod_preserves_wide_values(dtype):
-    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if dtype == torch.float64:
+        utils.require_fp64_storage()
     ref = torch.tensor([16777217, -16777217, 2**40 + 1], dtype=dtype)
     rhs = torch.full_like(ref, 3)
     actual = flag_gems.fmod_tensor(ref.to(flag_gems.device), rhs.to(flag_gems.device))
@@ -467,8 +487,8 @@ def test_fmod_tensor_int_range(shape, dtype, value_range):
     _, low, high = value_range
     inp = utils.make_range_input(shape, dtype, value_range)
     other = utils.randint_in_range(shape, dtype, low=1, high=7).to(flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
-    ref_other = utils.to_reference(other)
+    ref_inp = _integer_fmod_reference_input(inp.clone())
+    ref_other = _integer_fmod_reference_input(other)
 
     ref_out = torch.fmod(ref_inp, ref_other)
     res_out = flag_gems.fmod_tensor(inp, other)
@@ -523,8 +543,8 @@ def test_fmod_tensor_int_broadcast(dtype):
     inp = utils.randint_in_range(shape_a, dtype).to(flag_gems.device)
     other = utils.randint_in_range((60,), dtype, low=1, high=7).to(flag_gems.device)
     other = other.expand(shape_a)
-    ref_inp = utils.to_reference(inp.clone())
-    ref_other = utils.to_reference(other)
+    ref_inp = _integer_fmod_reference_input(inp.clone())
+    ref_other = _integer_fmod_reference_input(other)
 
     ref_out = torch.fmod(ref_inp, ref_other)
     res_out = flag_gems.fmod_tensor(inp, other)
@@ -608,3 +628,17 @@ def test_fmod_scalar_reference_rounding_before_widening(dtype, divisor):
     utils.gems_assert_equal(flag_gems.fmod_scalar(candidate, divisor), expected)
     assert flag_gems.fmod_scalar_(candidate, divisor) is candidate
     utils.gems_assert_equal(candidate, expected)
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.fmod_scalar_
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="XPU scalar rounding")
+@pytest.mark.parametrize("divisor", [-0.999, 1.00390625, 1.01171875])
+def test_kunlunxin_fmod_bf16_scalar_large_tile(divisor):
+    # Include exact quotient boundaries and ties rounding in both directions.
+    values = torch.tensor([-2.375, -1.0, 1.0, 2.375], dtype=torch.bfloat16)
+    expected = torch.fmod(values, divisor).repeat(1024, 256)
+    x = values.repeat(1024, 256).to(flag_gems.device)
+    gems_assert_equal(flag_gems.fmod_scalar(x, divisor), expected)
+    assert flag_gems.fmod_scalar_(x, divisor) is x
+    gems_assert_equal(x, expected)

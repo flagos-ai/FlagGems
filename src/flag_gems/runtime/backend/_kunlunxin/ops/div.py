@@ -22,6 +22,8 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 from torch.autograd.graph import increment_version
 
 from flag_gems.ops.div import _trunc_divide_scalars as trunc_div_scalars
+from flag_gems.ops.div import div_mode as _generic_div_mode
+from flag_gems.ops.div import trunc_divide as _generic_trunc_divide
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils.scalar_promotion import promoted_dtypes, validate_inplace_cast
 
@@ -726,6 +728,9 @@ def trunc_divide(A, B):
     a_int = _is_integer_div_operand(A)
     b_int = _is_integer_div_operand(B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        # The XPU truncation kernel assumes matching floating operand types.
+        if A.dtype != B.dtype:
+            return _generic_trunc_divide(A, B)
         if a_int and b_int:
             return trunc_div_int_func(A, B)
         return trunc_div_func(A, B)
@@ -867,6 +872,17 @@ def floor_divide_(A, B):
 
 
 def div_mode(A, B, rounding_mode=None):
+    # XPU quotient kernels use fp32 opmath. Preserve double inputs and
+    # Python float payloads when the promoted result is double.
+    if (
+        (isinstance(A, torch.Tensor) and A.dtype == torch.float64)
+        or (isinstance(B, torch.Tensor) and B.dtype == torch.float64)
+        or (
+            (isinstance(A, float) or isinstance(B, float))
+            and torch.get_default_dtype() == torch.float64
+        )
+    ):
+        return _generic_div_mode(A, B, rounding_mode)
     if rounding_mode is None:
         return true_divide(A, B)
     elif rounding_mode == "trunc":

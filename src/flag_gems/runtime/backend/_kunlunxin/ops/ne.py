@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.ne import ne as _generic_ne
 from flag_gems.ops.ne_ import ne_ as _generic_ne_
 from flag_gems.ops.ne_ import ne_scalar_ as _generic_ne_scalar_
 
@@ -53,11 +54,16 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def ne_func(x, y):
+    if not x.dtype.is_floating() or x.dtype.is_fp64():
+        return x != y
     return x.to(tl.float32) != y.to(tl.float32)
 
 
 def ne(A, B):
     logger.debug("GEMS_KUNLUNXIN NE")
+    # Mixed operands need ATen's common dtype, including weak 0-D tensors.
+    if A.dtype != B.dtype:
+        return _generic_ne(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = ne_func(A, B)

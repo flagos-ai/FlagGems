@@ -1265,8 +1265,7 @@ def test_trunc_division_mixed_tensor_schema(a_dtype, b_dtype):
 @pytest.mark.fmod
 @pytest.mark.div_mode
 def test_fp64_python_scalar_survives_runtime_abi():
-    if flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    utils.require_fp64_storage()
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame GCU replaces float64 storage with float32; "
@@ -1371,15 +1370,27 @@ def test_inplace_pointwise_rejects_floating_result_for_integer_destination():
             ref.clone().div_(2.5, rounding_mode=mode)
         with pytest.raises(RuntimeError):
             flag_gems.div_mode_(x, 2.5, rounding_mode=mode)
+        utils.gems_assert_equal(x, ref)
     with pytest.raises(RuntimeError):
         flag_gems.fmod_scalar_(x, 2.5)
+    utils.gems_assert_equal(x, ref)
+
+
+@pytest.mark.div_mode_
+@pytest.mark.parametrize("mode", [None, "trunc", "floor"])
+def test_inplace_div_rejects_float_tensor_for_integer_destination(mode):
+    ref = torch.tensor([5, -5], dtype=torch.int32)
+    x = ref.to(flag_gems.device)
+    divisor = torch.tensor([2.5, 1.5], device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.div_mode_(x, divisor, rounding_mode=mode)
+    utils.gems_assert_equal(x, ref)
 
 
 @pytest.mark.div_mode
 @pytest.mark.fmod
 def test_mixed_scalar_default_float64_keeps_allocation_dtype():
-    if flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    utils.require_fp64_storage()
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame GCU400 has no native FP64 arithmetic; fp64 Triton kernels "

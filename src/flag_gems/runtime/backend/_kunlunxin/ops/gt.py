@@ -9,7 +9,9 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.gt import gt as _generic_gt
 from flag_gems.ops.gt import gt_scalar_ as _generic_gt_scalar_
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -79,11 +81,22 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def gt_func(x, y):
+    if not x.dtype.is_floating() or x.dtype.is_fp64():
+        return x > y
     return x.to(tl.float32) > y
 
 
 def gt(A, B):
     logger.debug("GEMS_KUNLUNXIN GT")
+    if not isinstance(B, torch.Tensor):
+        return gt_scalar(A, B)
+    # Mixed operands need ATen's common dtype, including weak 0-D tensors.
+    if A.dtype != B.dtype:
+        return _generic_gt(A, B)
+    # XPU compare fusion fails to lower the broadcast sampler threshold
+    # to a boolean mask. Use the same pointwise kernel without fusion.
+    if B.numel() == 1 and A.numel() > 1:
+        return gt_func(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = gt_func(A, B)
@@ -198,6 +211,9 @@ def _gt_scalar_tiled(A, wrapped):
 
 def gt_scalar(A, B):
     logger.debug("GEMS_KUNLUNXIN GT_SCALAR")
+    if A.numel() == 0:
+        return torch.empty_like(A, dtype=torch.bool)
+    B = wrap_scalar_to_dtype(B, A.dtype)
     # bf16 fast path via BITCAST bf16->fp16 (no widen). Reinterpreting a bf16 bit
     # pattern as fp16 is order-preserving in the real value (see _bf16_as_fp16_key),
     # so `x >bf16 B  <=>  fp16bits(x) >fp16 fp16bits(B)` exactly. Viewing A as fp16

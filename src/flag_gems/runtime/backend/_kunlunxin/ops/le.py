@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.le import le as _generic_le
 from flag_gems.ops.le_ import le_ as _generic_le_
 from flag_gems.runtime import device
 
@@ -48,11 +49,16 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def le_func(x, y):
+    if not x.dtype.is_floating() or x.dtype.is_fp64():
+        return x <= y
     return x.to(tl.float32) <= y
 
 
 def le(A, B):
     logger.debug("GEMS_KUNLUNXIN LE")
+    # Mixed operands need ATen's common dtype, including weak 0-D tensors.
+    if A.dtype != B.dtype:
+        return _generic_le(A, B)
     # Native fused-compare fast path (mirrors less_equal.py, identical x <= y
     # semantics). Contiguous same-shape float tensor-tensor compares write the
     # bool result directly -- no fp32 buffer, no _copy_from -- via wide tiled

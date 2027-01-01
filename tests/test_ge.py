@@ -21,6 +21,20 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.ge
+@pytest.mark.parametrize("offset", [0, 2**24])
+def test_ge_sampler_threshold(offset, caplog):
+    # #8301: the top-k mask broadcasts a single threshold over the vocabulary.
+    # Above 2**24, rounding an odd threshold to fp32 changes the mask.
+    values = torch.arange(offset, offset + 248320).view(1, -1)
+    threshold = torch.tensor([[offset + 21 if offset else 20]])
+    ref = torch.ge(values, threshold)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.ge)):
+        out = flag_gems.ge(values.to(flag_gems.device), threshold.to(flag_gems.device))
+    assert f"{utils.gems_log_prefix(flag_gems.ge)} GE" in caplog.text
+    utils.gems_assert_close(out, ref, ref.dtype, rtol=0, atol=0)
+
+
+@pytest.mark.ge
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_ge(shape, dtype):
@@ -127,8 +141,8 @@ def test_ge_scalar(shape, dtype):
 @pytest.mark.le
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_comparisons_preserve_wide_values(dtype):
-    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
-        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    if dtype == torch.float64:
+        utils.require_fp64_storage()
     if dtype == torch.float64 and flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame GCU has no native FP64 arithmetic; "
@@ -140,6 +154,37 @@ def test_comparisons_preserve_wide_values(dtype):
     for name in ["ne", "gt", "ge", "lt", "le"]:
         expected = getattr(torch, name)(ref_a, ref_b)
         utils.gems_assert_equal(getattr(flag_gems, name)(a, b), expected)
+
+
+@pytest.mark.ne
+@pytest.mark.gt
+@pytest.mark.ge
+@pytest.mark.lt
+@pytest.mark.le
+@pytest.mark.parametrize("name", ["ne", "gt", "ge", "lt", "le"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_comparison_broadcast_order(name, dtype):
+    if dtype == torch.float64:
+        utils.require_fp64_storage()
+    # Include adjacent representable values, signed zeros and unordered pairs.
+    values = torch.tensor(
+        [
+            float("-inf"),
+            -2.0,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            1.0 + torch.finfo(dtype).eps,
+            float("inf"),
+            float("nan"),
+        ],
+        dtype=dtype,
+    )
+    expected = getattr(torch, name)(values[:, None], values[None, :])
+    x = values.to(flag_gems.device)
+    actual = getattr(flag_gems, name)(x[:, None], x[None, :])
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.ge

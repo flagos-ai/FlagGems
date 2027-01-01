@@ -256,6 +256,38 @@ def _bounds_result(counts):
 
 @libentry()
 @triton.jit
+def _index_put_extra_rows_kernel(
+    inp,
+    indices,
+    values,
+    n_indices: tl.constexpr,
+    n_rows: tl.constexpr,
+    row_width: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    column = pid * BLOCK + tl.arange(0, BLOCK)
+    for update in range(n_indices):
+        target_row = tl.load(indices + update).to(tl.int64)
+        target_row = tl.where(target_row < 0, target_row + n_rows, target_row)
+        if (target_row >= 0) & (target_row < n_rows):
+            dst = inp + target_row * row_width
+            src = values + update * row_width
+            if row_width < 64:
+                value = tl.load(src + column, mask=column < row_width)
+                tl.store(dst + column, value, mask=column < row_width)
+            else:
+                tl.store(dst + column, tl.load(src + column))
+            # A partial wide tile can overwrite the next row on P800.
+            # Cover the remainder in the last program with an in-bounds tile.
+            if row_width >= 64 and row_width % BLOCK != 0:
+                if pid == row_width // BLOCK - 1:
+                    tail = row_width - BLOCK + tl.arange(0, BLOCK)
+                    tl.store(dst + tail, tl.load(src + tail))
+
+
+@libentry()
+@triton.jit
 def _index_put_ordered_rows_kernel(
     inp,
     indices,
@@ -409,6 +441,7 @@ def _mask_blend_kernel(
     N,
     IS_ACCUMULATE: tl.constexpr,
     SCALAR_VALUES: tl.constexpr,
+    HOST_SCALAR: tl.constexpr,
     BLOCK: tl.constexpr,
     PARTIAL: tl.constexpr,
 ):
@@ -421,7 +454,9 @@ def _mask_blend_kernel(
     else:
         m = tl.load(mask_ptr + off) != 0
         cur = tl.load(inp_ptr + off)
-    if SCALAR_VALUES:
+    if HOST_SCALAR:
+        v = tl.cast(values_ptr, cur.dtype)
+    elif SCALAR_VALUES:
         v = tl.load(values_ptr)
     else:
         one = tl.where(m, 1, 0)
@@ -461,7 +496,12 @@ def _can_use_bool_blend(inp, indices, values, accumulate):
         return False
     if not inp.is_contiguous() or not mask.is_contiguous():
         return False
-    if mask.device != inp.device or values.device != inp.device:
+    if (mask.device != inp.device or values.device != inp.device) and not (
+        values.is_cpu
+        and values.ndim == 0
+        and values.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and (mask.is_cpu or mask.device == inp.device)
+    ):
         return False
     if values.dtype != inp.dtype or not values.is_contiguous():
         return False
@@ -484,6 +524,10 @@ def _bool_blend(inp, mask, values, accumulate):
     partial = numel % block != 0
     tile = max(64, triton.next_power_of_2(nb + 1))
     scalar_values = values.numel() == 1
+    host_scalar = values.is_cpu and values.ndim == 0
+    if host_scalar:
+        values = values.item()
+        mask = mask.to(inp.device)
 
     with torch_device_fn.device(inp.device):
         if scalar_values:
@@ -506,6 +550,7 @@ def _bool_blend(inp, mask, values, accumulate):
             numel,
             IS_ACCUMULATE=bool(accumulate),
             SCALAR_VALUES=scalar_values,
+            HOST_SCALAR=host_scalar,
             BLOCK=block,
             PARTIAL=partial,
         )
@@ -1424,6 +1469,25 @@ def _can_use_prefix_mask_rows(inp, indices, values, accumulate):
     )
 
 
+def _can_use_extra_rows(inp, indices, values, accumulate):
+    # P800 consumes the first slice only for an exact row replacement.
+    if accumulate or len(indices) != 1 or inp.ndim < 2 or not inp.numel():
+        return False
+    index = indices[0]
+    return (
+        isinstance(index, torch.Tensor)
+        and index.ndim == 1
+        and index.dtype in (torch.int32, torch.int64)
+        and 0 < index.numel() <= _ORDERED_ROW_MAX_UPDATES
+        and values.ndim == inp.ndim + 1
+        and values.shape[0] > 0
+        and values.shape[1:] == index.shape + inp.shape[1:]
+        and all(
+            t.is_contiguous() and t.device == inp.device for t in (inp, index, values)
+        )
+    )
+
+
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     logger.debug("GEMS_KUNLUNXIN _INDEX_PUT_IMPL_")
     indices = list(indices)
@@ -1440,7 +1504,6 @@ def _index_put_vendor_forward(inp, indices, values, accumulate, *, inplace=False
         not isinstance(values, torch.Tensor)
         or inp.is_neg()
         or values.is_neg()
-        or values.device != inp.device
         or values.dtype != inp.dtype
     ):
         return common(inp, indices, values, accumulate)
@@ -1449,6 +1512,25 @@ def _index_put_vendor_forward(inp, indices, values, accumulate, *, inplace=False
             not isinstance(index, torch.Tensor) or index.ndim == 0 or index.is_neg()
         ):
             return common(inp, indices, values, accumulate)
+    if values.device != inp.device:
+        if inplace and _can_use_bool_blend(inp, indices, values, accumulate):
+            return _bool_blend(inp, indices[0], values, accumulate)
+        return common(inp, indices, values, accumulate)
+    if inplace and _can_use_extra_rows(inp, indices, values, accumulate):
+        _check_kunlun_indices(inp, (0,), indices, True)
+        width = inp.numel() // inp.shape[0]
+        block = max(64, min(1024, triton.next_power_of_2(width + 1) // 2))
+        with torch_device_fn.device(inp.device):
+            _index_put_extra_rows_kernel[(max(1, width // block),)](
+                inp,
+                indices[0],
+                values,
+                indices[0].numel(),
+                inp.shape[0],
+                row_width=width,
+                BLOCK=block,
+            )
+        return inp
     if accumulate:
         if not indices or any(index is None for index in indices):
             return common(inp, indices, values, accumulate)

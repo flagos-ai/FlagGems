@@ -7,6 +7,10 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.fmod import fmod_scalar as _generic_fmod_scalar
+from flag_gems.ops.fmod import fmod_scalar_ as _generic_fmod_scalar_
+from flag_gems.ops.fmod import fmod_tensor as _generic_fmod_tensor
+from flag_gems.ops.fmod import fmod_tensor_ as _generic_fmod_tensor_
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import libentry
@@ -413,6 +417,12 @@ def _reject_bool(*operands):
 def fmod_tensor(A, B):
     logger.debug("GEMS FMOD_TENSOR")
     if (
+        A.dtype == torch.float64
+        or B.dtype == torch.float64
+        or (torch.is_grad_enabled() and (A.requires_grad or B.requires_grad))
+    ):
+        return _generic_fmod_tensor(A, B)
+    if (
         isinstance(B, torch.Tensor)
         and A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -479,6 +489,8 @@ def _pow2_divisor(B):
 
 def fmod_scalar(A, B):
     logger.debug("GEMS FMOD_SCALAR")
+    if A.dtype == torch.float64 or (not A.is_floating_point() and isinstance(B, float)):
+        return _generic_fmod_scalar(A, B)
     _reject_bool(A, B)
     if A.dtype in _FLOAT_DTYPES:
         br = _round_scalar_to_dtype(B, A.dtype)
@@ -500,6 +512,8 @@ def fmod_scalar(A, B):
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS FMOD_TENSOR_")
+    if A.dtype == torch.float64 or B.dtype == torch.float64:
+        return _generic_fmod_tensor_(A, B)
     if (
         isinstance(B, torch.Tensor)
         and A.dtype == B.dtype
@@ -526,6 +540,8 @@ def fmod_tensor_(A, B):
             raise NotImplementedError("\"fmod_cuda\" not implemented for 'Bool'")
         if not torch.can_cast(result, A.dtype):
             raise RuntimeError(f"result type {result} cannot be cast to {A.dtype}")
+        if result != A.dtype:
+            return _generic_fmod_tensor_(A, B)
         B = B.to(A.dtype)
         if (
             A.dtype in _FLOAT_DTYPES
@@ -548,6 +564,8 @@ def fmod_tensor_(A, B):
 
 def fmod_scalar_(A, B):
     logger.debug("GEMS FMOD_SCALAR_")
+    if A.dtype == torch.float64:
+        return _generic_fmod_scalar_(A, B)
     _reject_bool(A, B)
     if not A.is_floating_point() or isinstance(B, torch.Tensor):
         _, result = promoted_dtypes(A, B, allow_fp8_storage=isinstance(B, torch.Tensor))
