@@ -1155,6 +1155,20 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded, prefix_
             return result
 
         monkeypatch.setattr(dispatch, "_index_put_full_mask", counted_full_mask)
+    elif flag_gems.vendor_name == "metax":
+        # MetaX routes the full boolean mask directly to the native ATen
+        # provider; follow the dispatch callable rather than assuming
+        # coordinate expansion.
+        dispatch = importlib.import_module(flag_gems.index_put.__module__)
+        assert dispatch.index_put is flag_gems.index_put
+        original_full_mask = dispatch._index_put_full_mask
+
+        def counted_full_mask(*args, **kwargs):
+            result = original_full_mask(*args, **kwargs)
+            direct_mask_hits.append(True)
+            return result
+
+        monkeypatch.setattr(dispatch, "_index_put_full_mask", counted_full_mask)
     elif flag_gems.vendor_name == "kunlunxin":
         # The runtime imports vendor ops through its selected module name
         # (e.g. _kunlunxin.ops), not necessarily the package-qualified alias.
@@ -1187,6 +1201,8 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded, prefix_
     if flag_gems.vendor_name == "nvidia":
         expected_counts = (1, 0) if expanded or prefix_mask else (0, 1)
         assert (len(calls), len(direct_mask_hits)) == expected_counts
+    elif flag_gems.vendor_name == "metax":
+        assert len(calls) == 0 and len(direct_mask_hits) == 1
     elif prefix_mask:
         assert len(calls) == 1 and not direct_mask_hits
     utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
