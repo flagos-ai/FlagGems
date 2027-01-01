@@ -116,6 +116,9 @@ def softplus(self, beta=1.0, threshold=20.0):
     return pointwise_autograd(self, _softplus_forward_impl, beta, threshold)
 
 
+softplus.attaches_autograd = True
+
+
 @triton.jit
 def _softplus_backward_value(grad_output, self, beta, threshold):
     x = self if self.dtype == tl.float64 else self.to(tl.float32)

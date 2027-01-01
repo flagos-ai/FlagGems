@@ -163,6 +163,9 @@ def silu(A):
     return Silu.apply(A)
 
 
+silu.attaches_autograd = True
+
+
 class InplaceSilu(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):

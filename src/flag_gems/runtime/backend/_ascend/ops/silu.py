@@ -48,6 +48,9 @@ def silu(self):
     return generic.silu(self)
 
 
+silu.attaches_autograd = True
+
+
 def silu_(self):
     logger.debug("GEMS_ASCEND SILU_")
     import importlib

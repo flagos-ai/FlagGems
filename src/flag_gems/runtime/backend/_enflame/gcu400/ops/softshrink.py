@@ -174,6 +174,9 @@ def softshrink(input: torch.Tensor, lambd: float = 0.5):
     return pointwise_autograd(input, "softshrink", _softshrink_forward_impl, lambd)
 
 
+softshrink.attaches_autograd = True
+
+
 def softshrink_out(input: torch.Tensor, lambd: float = 0.5, out: torch.Tensor = None):
     logger.debug("GEMS_ENFLAME_GCU400 SOFTSHRINK_OUT")
     if out is None:
