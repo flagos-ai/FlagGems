@@ -15,6 +15,7 @@
 from .. import native_runtime
 from .__iand__ import __iand___scalar
 from .__ilshift__ import __ilshift__
+from .__xor__ import xor_
 from ._adaptive_avg_pool3d_backward import (
     _adaptive_avg_pool3d_backward,
     adaptive_avg_pool3d_backward_grad_input,
@@ -1473,6 +1474,7 @@ __all__ = [
     "xlogy_scalar_tensor",
     "xlogy_tensor_scalar",
     "xlogy_tensor_scalar_out",
+    "xor_",
     "zero",
     "zero_",
     "zero_out",
