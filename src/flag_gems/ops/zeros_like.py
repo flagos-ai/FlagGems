@@ -26,11 +26,13 @@ def zeros_like(
     x, *, dtype=None, layout=None, device=None, pin_memory=None, memory_format=None
 ):
     logger.debug("GEMS ZEROS_LIKE")
-    if device is None:
-        device = x.device
-    if dtype is None:
-        dtype = x.dtype
-    out = torch.empty_like(x, device=device, dtype=dtype)
+    options = {
+        "device": x.device if device is None else device,
+        "dtype": x.dtype if dtype is None else dtype,
+    }
+    if memory_format is not None:
+        options["memory_format"] = memory_format
+    out = torch.empty_like(x, **options)
     N = x.numel()
     with torch_device_fn.device(x.device):
         zeros_kernel[_zeros_grid(N)](out, N, BLOCK_SIZE=_BLOCK_SIZE)
