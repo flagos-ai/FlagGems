@@ -112,15 +112,14 @@ def _npu_round(a, b, mode):
         # Ascend cannot lower the generic floor_divide fmod. Round in
         # float32 before narrowing the output, including for half inputs.
         a, b = _float32(a), _float32(b)
-        if (
-            mode == "floor"
-            and isinstance(b, (float, int))
-            and 2**-126 <= abs(b) < 2**127
-        ):
+        if mode == "trunc":
+            # Use the corrected FP32 quotient before truncation. A separate
+            # true_divide can cross an integer boundary on Ascend.
+            result = _div_mode(a, b, mode)
+        elif isinstance(b, (float, int)) and 2**-126 <= abs(b) < 2**127:
             result = _scalar_floor(a, b)
         else:
-            q = flag_gems.true_divide(a, b)
-            result = flag_gems.floor(q) if mode == "floor" else flag_gems.trunc(q)
+            result = flag_gems.floor(flag_gems.true_divide(a, b))
         if dtype != result.dtype:
             return flag_gems.to_copy(result, dtype=dtype)
         return result

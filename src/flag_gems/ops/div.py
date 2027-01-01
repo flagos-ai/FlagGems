@@ -39,6 +39,7 @@ from flag_gems.utils.triton_lang_extension import div_rn, fmod, trunc
 logger = logging.getLogger(__name__)
 
 _NVIDIA_TRUE_DIV_RN = tl.constexpr(runtime_device.vendor_name == "nvidia")
+_ASCEND_TRUNC_DIV_RN = tl.constexpr(runtime_device.vendor_name == "ascend")
 
 
 @pointwise_dynamic(
@@ -251,6 +252,79 @@ def _float_floordiv(x, y):
 
 
 @triton.jit
+def _ascend_sub_mul_f32(x, q, y):
+    # Split 24-bit FP32 significands into 12+12 bits so all four partial
+    # products are exact without relying on FMA fusion on Ascend vector cores.
+    qh = (q.to(tl.int32, bitcast=True) & -4096).to(tl.float32, bitcast=True)
+    yh = (y.to(tl.int32, bitcast=True) & -4096).to(tl.float32, bitcast=True)
+    ql = q - qh
+    yl = y - yh
+    return x - qh * yh - qh * yl - ql * yh - ql * yl
+
+
+@triton.jit
+def _ascend_trunc_div_f32(x, y):
+    # Splat scalar operands without arithmetic to preserve signed zero/inf/NaN.
+    a = tl.where(y == y, x, x)
+    b = tl.where(x == x, y, y)
+    xb = a.to(tl.int32, bitcast=True)
+    yb = b.to(tl.int32, bitcast=True)
+    sign = (xb ^ yb) & (-2147483648)
+    signed_zero = sign.to(tl.float32, bitcast=True)
+    ax = tl.abs(a)
+    ay = tl.abs(b)
+    inf = float("inf")
+    flt_max = 3.4028234663852886e38
+
+    # Pre-scale extreme/subnormal magnitudes by exact powers of two so the
+    # 12+12 Veltkamp partial products never underflow or overflow.
+    for _ in tl.static_range(2):
+        scale_up = (
+            (ay > 0.0) & (ay < 5.551115123125783e-17) & (ax < 6.044629098073146e23)
+        )
+        ax = tl.where(scale_up, ax * 281474976710656.0, ax)
+        ay = tl.where(scale_up, ay * 281474976710656.0, ay)
+    scale_dn = (ax < inf) & (ax > 1.2676506002282294e30) & (ay > 8.470329472543003e-22)
+    ax = tl.where(scale_dn, ax * 2.3283064365386963e-10, ax)
+    ay = tl.where(scale_dn, ay * 2.3283064365386963e-10, ay)
+
+    raw = ax / ay
+    finite_pos = (ax > 0.0) & (ax < inf) & (ay > 0.0) & (ay < inf)
+    near_max = finite_pos & (raw == inf) & (ax * 2.938735877055719e-39 < ay)
+    raw = tl.where(near_max, flt_max, raw)
+
+    active = finite_pos & (raw >= 0.75) & (raw < inf)
+    ax_s = tl.where(active, ax, 1.0)
+    ay_s = tl.where(active, ay, 1.0)
+    q0 = tl.where(active, raw, 1.0)
+
+    r0 = _ascend_sub_mul_f32(ax_s, q0, ay_s)
+    q1 = q0 + r0 / ay_s
+    q1 = tl.where((q1 > 0.0) & (q1 < inf), q1, q0)
+    r1 = _ascend_sub_mul_f32(ax_s, q1, ay_s)
+
+    uq = q1.to(tl.int32, bitcast=True)
+    q_dn = (uq - 1).to(tl.float32, bitcast=True)
+    delta_dn = q1 - q_dn
+    is_pow2 = (uq & 0x007FFFFF) == 0
+    half_up = tl.where(is_pow2, delta_dn, 0.5 * delta_dn)
+    half_dn = 0.5 * delta_dn
+    thresh_up = half_up * ay_s
+    thresh_dn = half_dn * ay_s
+    odd = (uq & 1) != 0
+    step_up = (r1 > thresh_up) | ((r1 == thresh_up) & odd)
+    step_dn = ((-r1) > thresh_dn) | (((-r1) == thresh_dn) & odd)
+    uq_corr = uq + step_up.to(tl.int32) - step_dn.to(tl.int32)
+    q_corr = (sign | uq_corr).to(tl.float32, bitcast=True)
+
+    res_active = trunc(q_corr)
+    res_active = tl.where(res_active == 0.0, signed_zero, res_active)
+    fallback = trunc(a / b)
+    fallback = tl.where(fallback == 0.0, signed_zero, fallback)
+    return tl.where(active, res_active, fallback)
+
+
+@triton.jit
 def real_divide_value(
     x,
     y,
@@ -272,6 +346,8 @@ def real_divide_value(
     elif MODE == 1:
         if DTYPE.is_int():
             return x // y
+        elif _ASCEND_TRUNC_DIV_RN and DTYPE == tl.float32:
+            return _ascend_trunc_div_f32(x, y)
         else:
             return trunc(div_rn(x, y))
     else:
