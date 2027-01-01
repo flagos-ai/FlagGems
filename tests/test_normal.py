@@ -188,3 +188,53 @@ def test_normal_tensor_tensor(shape, dtype):
 
     assert torch.abs(mean - 3.0) < 0.2
     assert torch.abs(std - 10.0) < 0.2
+
+
+@pytest.mark.normal_
+@pytest.mark.parametrize(
+    "entry",
+    ["normal_", "normal_tensor_tensor", "normal_tensor_float", "normal_float_tensor"],
+)
+def test_normal_explicit_generator_contract(entry):
+    """An explicit generator must own its stream and leave the global RNG untouched
+    (Issue #3284)."""
+    shape = (256,)
+    mean = torch.zeros(shape, device=flag_gems.device)
+    std = torch.ones(shape, device=flag_gems.device)
+
+    def draw(generator):
+        if entry == "normal_":
+            return flag_gems.normal_(
+                torch.empty(shape, device=flag_gems.device),
+                0.0,
+                1.0,
+                generator=generator,
+            )
+        if entry == "normal_tensor_tensor":
+            return flag_gems.normal_tensor_tensor(mean, std, generator=generator)
+        if entry == "normal_tensor_float":
+            return flag_gems.normal_tensor_float(mean, 1.0, generator=generator)
+        return flag_gems.normal_float_tensor(0.0, std, generator=generator)
+
+    def seeded(seed):
+        generator = torch.Generator(device=flag_gems.device)
+        generator.manual_seed(seed)
+        return draw(generator)
+
+    # The same explicit generator state must be independent of the global seed.
+    torch.manual_seed(7)
+    first = seeded(1234)
+    torch.manual_seed(99)
+    second = seeded(1234)
+    assert torch.equal(first, second)
+
+    # Different explicit generator seeds must produce different streams.
+    assert not torch.equal(first, seeded(4321))
+
+    # Drawing through an explicit generator must not consume the global stream.
+    torch.manual_seed(42)
+    expected = torch.rand(16, device=flag_gems.device)
+    torch.manual_seed(42)
+    draw(torch.Generator(device=flag_gems.device).manual_seed(1234))
+    actual = torch.rand(16, device=flag_gems.device)
+    assert torch.equal(actual, expected)
