@@ -160,6 +160,13 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
     if _is_fake_or_meta(inp):
         return _clone_meta(inp, memory_format)
 
+    # Triton's argument binder does not support float8_e8m0fnu; reinterpret this
+    # 1-byte dtype as uint8, run the standard clone path with the requested
+    # layout, and view back.
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is not None and inp.dtype == e8m0_dtype:
+        return _clone_impl(inp.view(torch.uint8), memory_format).view(e8m0_dtype)
+
     # Triton has no complex dtype mapping.  Following the project convention
     # (see detach_copy, ravel, slice_copy, etc.), complex tensors are
     # reinterpreted through ``torch.view_as_real`` as interleaved (real, imag)

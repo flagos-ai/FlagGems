@@ -213,3 +213,30 @@ def test_clone_ascend_large_shapes(shape, dtype):
     res_out = flag_gems.clone(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.clone
+@pytest.mark.skipif(
+    not hasattr(torch, "float8_e8m0fnu"),
+    reason="torch.float8_e8m0fnu requires PyTorch with E8M0 FP8 support",
+)
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize(
+    "memory_format", [torch.preserve_format, torch.contiguous_format]
+)
+def test_clone_float8_e8m0fnu(transposed, memory_format):
+    raw = torch.arange(16, dtype=torch.uint8).to(flag_gems.device).reshape(4, 4)
+    if transposed:
+        raw = raw.t()
+    x = raw.view(torch.float8_e8m0fnu)
+
+    y = flag_gems.clone(x, memory_format=memory_format)
+
+    assert y.dtype == torch.float8_e8m0fnu
+    assert y.shape == x.shape
+    assert y.data_ptr() != x.data_ptr()
+    if memory_format == torch.contiguous_format:
+        assert y.is_contiguous()
+    else:
+        assert y.stride() == x.stride()
+    assert torch.equal(y.view(torch.uint8), x.view(torch.uint8))
