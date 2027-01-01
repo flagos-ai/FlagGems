@@ -59,3 +59,19 @@ def dense_norm_operand(tensor):
     if tensor is None:
         return None
     return contiguous_cast(resolve_norm_operand(tensor))
+
+
+def use_packed_rms_norm(x, rows, width, *, fused=False):
+    """Amortize row reductions only when enough short rows remain to fill the GPU."""
+    from flag_gems import runtime
+
+    if runtime.device.vendor_name != "nvidia" or rows < 2048 or not 32 <= width <= 512:
+        return False
+    if fused:
+        # Wide, unaligned rows can cost more to mask than a single-row launch.
+        return x.dtype in (torch.float16, torch.bfloat16) and (
+            width <= 256 or width % 8 == 0
+        )
+    # Standalone RMSNorm rounds before weighting. Odd widths can change the
+    # reduction order between a pitched input and its contiguous copy.
+    return x.dtype == torch.bfloat16 and width % 8 == 0

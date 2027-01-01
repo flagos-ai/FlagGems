@@ -121,6 +121,24 @@ def test_fused_rms_norm_no_weight(shape, dtype):
 
 
 @pytest.mark.fused_rms_norm
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "width, affine", [(64, False), (127, True), (511, False), (512, True)]
+)
+def test_fused_rms_norm_short_rows(dtype, width, affine):
+    x = torch.randn((2049, width), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(width, dtype=dtype, device=x.device) if affine else None
+    y, inv = flag_gems._fused_rms_norm(x, [width], weight=weight, eps=1e-5)
+    ref_x = utils.to_reference(x).float()
+    ref_inv = torch.rsqrt(ref_x.square().mean(-1) + 1e-5)
+    ref_y = ref_x * ref_inv[:, None]
+    if affine:
+        ref_y = ref_y * utils.to_reference(weight).float()
+    utils.gems_assert_close(y, ref_y.to(dtype), dtype)
+    utils.gems_assert_close(inv, ref_inv, torch.float32)
+
+
+@pytest.mark.fused_rms_norm
 def test_fused_rms_norm_aten_dispatch():
     """Ensure torch.ops.aten._fused_rms_norm dispatches to the FlagGems kernel."""
     N = 512
