@@ -18,9 +18,12 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems.ops.scatter import _can_use_dense_scatter, _validate_scatter
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.shape_utils import (
@@ -623,9 +626,312 @@ def _tle_scatter_src(inp, dim, index, src):
         return None
 
 
+@libentry()
+@triton.jit(do_not_specialize=["N", "T"])
+def _scatter_reduce_legacy_2d_kernel(
+    X,
+    I,
+    S,
+    OUT,
+    N,
+    T,
+    BO: tl.constexpr,
+    ADD: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = pid // T
+    tile = pid % T
+    offs = tile * BO + tl.arange(0, BO)
+    base = row * N
+    XTYPE: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    acc = tl.load(X + base + offs).to(XTYPE)
+    for j in range(0, N):
+        index = tl.load(I + base + j).to(tl.int32)
+        value = tl.load(S + base + j).to(XTYPE)
+        valid = (index >= 0) & (index < N)
+        match = valid & (offs == index)
+        if ADD:
+            acc += tl.where(match, value, 0.0)
+        else:
+            acc *= tl.where(match, value, 1.0)
+    tl.store(OUT + base + offs, acc)
+
+
+def _scatter_reduce_legacy_2d_forward(inp, dim, index, src, reduce):
+    """Output-centric, atomic-free fast path for dense 2D legacy reduce.
+
+    Only width 64 is profitable: the 64-lane output tile covers a whole row
+    while the source loop stays short. Wider dense ``add`` rows defer to the
+    generic row-reduction path (see ``_scatter_reduce_generic_add_route``).
+    """
+    if reduce not in ("add", "multiply"):
+        return None
+    if inp.ndim != 2 or index.ndim != 2 or src.ndim != 2:
+        return None
+    if dim not in (1, -1):
+        return None
+    if inp.dtype not in (torch.float16, torch.float32, torch.bfloat16):
+        return None
+    if src.dtype != inp.dtype or index.dtype not in (torch.int32, torch.int64):
+        return None
+    if index.shape != inp.shape or src.shape != inp.shape:
+        return None
+    if inp.device != index.device or inp.device != src.device:
+        return None
+    if not (inp.is_contiguous() and index.is_contiguous() and src.is_contiguous()):
+        return None
+    if inp.is_neg() or index.is_neg() or src.is_neg():
+        return None
+    rows, width = inp.shape
+    if rows <= 0 or width != 64:
+        return None
+    if inp.numel() >= 2**31:
+        return None
+    # XPU3: loop-carried 1-D accumulators must be exactly 64 lanes (128-lane
+    # tiles fail TritonXPUUnrollControl uni_sram), so tile every width in 64.
+    block = 64
+    tiles = width // block
+    out = torch.empty_like(inp)
+    with torch_device_fn.device(inp.device):
+        _scatter_reduce_legacy_2d_kernel[(rows * tiles,)](
+            inp,
+            index,
+            src,
+            out,
+            width,
+            tiles,
+            BO=block,
+            ADD=(reduce == "add"),
+            enable_fp_fusion=False,
+        )
+    return out
+
+
+def _scatter_reduce_generic_add_route(inp, dim, index, src, reduce):
+    """Route dense 2D legacy ``add`` on wide pow2 rows to the generic path.
+
+    At width >= 256 the generic FlagGems scatter-add path (row-wise TLE /
+    workspace reduction) is 2-25x faster than the XPU3 atomic codegen kernel
+    and the output-centric Triton kernel, and avoids XPU3 atomics.
+    """
+    if reduce != "add":
+        return False
+    if inp.ndim != 2 or index.ndim != 2 or src.ndim != 2:
+        return False
+    if dim not in (1, -1):
+        return False
+    if inp.dtype not in (torch.float16, torch.float32, torch.bfloat16):
+        return False
+    if src.dtype != inp.dtype or index.dtype not in (torch.int32, torch.int64):
+        return False
+    if index.shape != inp.shape or src.shape != inp.shape:
+        return False
+    if inp.device != index.device or inp.device != src.device:
+        return False
+    if not (inp.is_contiguous() and index.is_contiguous() and src.is_contiguous()):
+        return False
+    if inp.is_neg() or index.is_neg() or src.is_neg():
+        return False
+    rows, width = inp.shape
+    if rows <= 0 or width < 256 or width > 65536:
+        return False
+    if width & (width - 1):
+        return False
+    if inp.numel() >= 2**31:
+        return False
+    return True
+
+
+@libentry()
+@triton.jit
+def _scatter_bf16_f32_cast_in_kernel(X, S, X32, S32, BLOCK: tl.constexpr):
+    # Flat 1-D pointwise cast of two dense tensors into fp32 workspaces.
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(X32 + offs, tl.load(X + offs).to(tl.float32))
+    tl.store(S32 + offs, tl.load(S + offs).to(tl.float32))
+
+
+@libentry()
+@triton.jit
+def _scatter_f32_bf16_cast_out_kernel(O32, OUT, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(OUT + offs, tl.load(O32 + offs).to(tl.bfloat16))
+
+
+@libentry()
+@triton.jit
+def _scatter_f32_fp16_cast_out_kernel(O32, OUT, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(OUT + offs, tl.load(O32 + offs).to(tl.float16))
+
+
+@libentry()
+@triton.jit
+def _scatter_reduce_row_multiply_2d_kernel(
+    I,
+    S32,
+    OUT32,
+    N,
+    BLOCK: tl.constexpr,
+):
+    # One program owns a whole row, so every atomic update to a row cell comes
+    # from a single program.  The legacy flat grid splits rows wider than
+    # BLOCK*LOOP across several programs; XPU3 atomic_mul can then lose
+    # updates when duplicate indices collide across programs.
+    row = tl.program_id(0)
+    base = row * N
+    offs = tl.arange(0, BLOCK)
+    for start in range(0, N, BLOCK):
+        local = start + offs
+        mask = local < N
+        off = base + local
+        idx = tl.load(I + off, mask=mask, other=0).to(tl.int32)
+        valid = mask & (idx >= 0) & (idx < N)
+        val = tl.load(S32 + off, mask=valid, other=1.0)
+        tl.atomic_mul(OUT32 + base + idx, val, mask=valid, sem="relaxed")
+
+
+def _scatter_reduce_wide_multiply_2d_fast(inp, dim, index, src):
+    """Dense 2D legacy multiply for rows wider than one codegen program tile.
+
+    The legacy flat codegen kernel splits a wide row across multiple programs,
+    which makes XPU3 atomic_mul lose updates on duplicate indices.  Widen to
+    fp32 workspaces (matching the fp32 accumulation semantics) and run a
+    row-owner atomic multiply kernel: one program handles a full row, so row
+    cells never race across programs.
+    """
+    if inp.ndim != 2 or index.ndim != 2 or src.ndim != 2:
+        return None
+    if dim not in (1, -1):
+        return None
+    if inp.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    if src.dtype != inp.dtype or index.dtype not in (torch.int32, torch.int64):
+        return None
+    if index.shape != inp.shape or src.shape != inp.shape:
+        return None
+    if inp.device != index.device or inp.device != src.device:
+        return None
+    if not (inp.is_contiguous() and index.is_contiguous() and src.is_contiguous()):
+        return None
+    if inp.is_neg() or index.is_neg() or src.is_neg():
+        return None
+    rows, width = inp.shape
+    if rows <= 0 or width <= 16384:
+        return None
+    if inp.numel() >= 2**31:
+        return None
+    n = inp.numel()
+    block = 256
+    if n % block:
+        return None
+    x32 = torch.empty(inp.shape, dtype=torch.float32, device=inp.device)
+    s32 = torch.empty(src.shape, dtype=torch.float32, device=src.device)
+    with torch_device_fn.device(inp.device):
+        _scatter_bf16_f32_cast_in_kernel[(n // block,)](
+            inp, src, x32, s32, BLOCK=block, enable_fp_fusion=False
+        )
+        _scatter_reduce_row_multiply_2d_kernel[(rows,)](
+            index,
+            s32,
+            x32,
+            width,
+            BLOCK=4096,
+            enable_fp_fusion=False,
+        )
+        if inp.dtype == torch.float32:
+            return x32
+        out = torch.empty_like(inp)
+        cast_out = (
+            _scatter_f32_bf16_cast_out_kernel
+            if inp.dtype == torch.bfloat16
+            else _scatter_f32_fp16_cast_out_kernel
+        )
+        cast_out[(n // block,)](x32, out, BLOCK=block, enable_fp_fusion=False)
+    return out
+
+
+def _scatter_reduce_bf16_multiply_2d_fast(inp, dim, index, src):
+    """Dense 2D bf16 legacy multiply on wide rows via the fp32 codegen path.
+
+    The generic bf16 path uses an O(width^2) output scan (24s at 4096x4096);
+    XPU3 ``tl.atomic_mul`` has no bf16 lowering, so widen to fp32 workspaces,
+    reuse the legacy fp32 atomic kernel, and narrow once at the end.
+    """
+    if inp.ndim != 2 or index.ndim != 2 or src.ndim != 2:
+        return None
+    if dim not in (1, -1):
+        return None
+    if inp.dtype != torch.bfloat16 or src.dtype != torch.bfloat16:
+        return None
+    if index.dtype not in (torch.int32, torch.int64):
+        return None
+    if index.shape != inp.shape or src.shape != inp.shape:
+        return None
+    if inp.device != index.device or inp.device != src.device:
+        return None
+    if not (inp.is_contiguous() and index.is_contiguous() and src.is_contiguous()):
+        return None
+    if inp.is_neg() or index.is_neg() or src.is_neg():
+        return None
+    rows, width = inp.shape
+    if rows <= 0 or width < 256 or width > 16384:
+        return None
+    if width & (width - 1):
+        return None
+    if inp.numel() >= 2**31:
+        return None
+    n = inp.numel()
+    block = 256
+    if n % block:
+        return None
+    x32 = torch.empty(inp.shape, dtype=torch.float32, device=inp.device)
+    s32 = torch.empty(src.shape, dtype=torch.float32, device=src.device)
+    out = torch.empty_like(inp)
+    with torch_device_fn.device(inp.device):
+        _scatter_bf16_f32_cast_in_kernel[(n // block,)](
+            inp, src, x32, s32, BLOCK=block, enable_fp_fusion=False
+        )
+        # The legacy codegen kernel derives the destination offset from the
+        # ``inp`` strides plus ``dim_stride``: zero the scatter-dim stride
+        # (as ``scatter()`` does via ``restride_dim``) so the source column
+        # offset is not added to the destination.
+        src_view = s32.as_strided(index.shape, s32.stride())
+        inp_view = restride_dim(x32, 1, index.shape)
+        _scatter_func(
+            src_view, index, inp_view, x32, width, 1, n, "multiply", int32_offset=True
+        )
+        _scatter_f32_bf16_cast_out_kernel[(n // block,)](
+            x32, out, BLOCK=block, enable_fp_fusion=False
+        )
+    return out
+
+
 def scatter(inp, dim, index, src, reduce=None):
-    if not _can_use_dense_scatter(inp, index, src) or (
-        torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad)
+    grad_active = torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad)
+    if reduce is not None and not grad_active:
+        res = _scatter_reduce_legacy_2d_forward(inp, dim, index, src, reduce)
+        if res is not None:
+            logger.debug("GEMS_KUNLUNXIN SCATTER_2D_REDUCE_FAST")
+            return res
+    if reduce == "multiply" and not grad_active:
+        res = _scatter_reduce_wide_multiply_2d_fast(inp, dim, index, src)
+        if res is not None:
+            logger.debug("GEMS_KUNLUNXIN SCATTER_WIDE_MUL_2D_FAST")
+            return res
+    if reduce == "multiply" and inp.dtype == torch.bfloat16 and not grad_active:
+        res = _scatter_reduce_bf16_multiply_2d_fast(inp, dim, index, src)
+        if res is not None:
+            logger.debug("GEMS_KUNLUNXIN SCATTER_BF16_MUL_2D_FAST")
+            return res
+    if (
+        not _can_use_dense_scatter(inp, index, src)
+        or grad_active
+        or (reduce is not None and inp.dtype == torch.bfloat16)
+        or _scatter_reduce_generic_add_route(inp, dim, index, src, reduce)
     ):
         from flag_gems.ops.scatter import scatter as common_scatter
 
@@ -634,11 +940,6 @@ def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_KUNLUNXIN SCATTER")
     if dim < 0:
         dim += inp.ndim
-
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
 
     if reduce is None:
         # The TLE LM-staging path allocates its own output and, when the index
@@ -678,7 +979,9 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
-    if not _can_use_dense_scatter(inp, index, src):
+    if not _can_use_dense_scatter(inp, index, src) or (
+        reduce is not None and inp.dtype == torch.bfloat16
+    ):
         from flag_gems.ops.scatter import scatter_ as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)
@@ -687,11 +990,6 @@ def scatter_(inp, dim, index, src, reduce=None):
     if dim < 0:
         dim += inp.ndim
     out = inp
-
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
 
     assert (
         has_internal_overlapping(out) != MemOverlap.Yes

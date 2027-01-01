@@ -100,6 +100,10 @@ def all_kernel_1(
 def all(inp):
     logger.debug("GEMS_CAMBRICON ALL")
     M = inp.numel()
+    if M == 0:
+        dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+        return torch.ones((), dtype=dtype, device=inp.device)
+    inp = inp.contiguous()
     grid = lambda meta: (min(triton.cdiv(M, meta["BLOCK_SIZE"]), TOTAL_CORE_NUM),)
 
     out = torch.ones([], dtype=torch.int32, device=inp.device)
@@ -107,7 +111,7 @@ def all(inp):
     with torch_device_fn.device(inp.device):
         all_kernel_1[grid](inp, out, M)
 
-    return out.to(torch.bool)
+    return out.to(torch.uint8 if inp.dtype == torch.uint8 else torch.bool)
 
 
 def all_dim(inp, dim=None, keepdim=False):

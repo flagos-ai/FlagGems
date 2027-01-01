@@ -719,6 +719,54 @@ def test_slice_copy_out_non_contiguous_input():
     utils.gems_assert_equal(out, ref_out)
 
 
+@pytest.mark.slice_copy_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="kunlunxin-only slice_copy_out fast path regression",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_slice_copy_out_neg_view(dtype):
+    # A contiguous negative-view out has valid strides, so the flat-word fast
+    # path used to store to the raw storage and invert the logical sign. Stage
+    # through a temporary and copy back through the native copy; 2048 elements
+    # with step 2 exercises the inner==1 i32/packed kernels.
+    n = 2048
+    inp = _make_input((n,), dtype)
+    ref_out = _aten_slice_copy(utils.to_reference(inp), 0, 0, n, 2)
+    base = torch.zeros(tuple(ref_out.shape), dtype=dtype, device=inp.device)
+    out = torch.ops.aten._neg_view(base)
+    assert out.is_neg()
+
+    res = flag_gems.slice_copy_out(inp, 0, 0, n, 2, out=out)
+    assert res is out
+    assert out.is_neg()
+    utils.gems_assert_equal(out, ref_out)
+
+
+@pytest.mark.slice_copy_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="kunlunxin-only slice_copy_out fast path regression",
+)
+@pytest.mark.skipif(
+    not utils.complex_is_supported, reason="Complex tensors are not supported"
+)
+def test_slice_copy_out_conj_view():
+    # Complex tensors are copied through view_as_real, whose doubled inner size
+    # routes a step-2 leading-dim slice through the flat row kernel. The
+    # conjugated out view must receive logical values via staged copy-back.
+    inp = _make_input((8, 512), torch.complex64)
+    ref_out = _aten_slice_copy(utils.to_reference(inp), 0, 0, 8, 2)
+    base = torch.zeros(tuple(ref_out.shape), dtype=torch.complex64, device=inp.device)
+    out = base.conj()
+    assert out.is_conj()
+
+    res = flag_gems.slice_copy_out(inp, 0, 0, 8, 2, out=out)
+    assert res is out
+    assert out.is_conj()
+    utils.gems_assert_equal(out, ref_out)
+
+
 @pytest.mark.slice_copy
 @pytest.mark.skipif(cfg.QUICK_MODE, reason="allocates ~2 GiB")
 @pytest.mark.skipif(

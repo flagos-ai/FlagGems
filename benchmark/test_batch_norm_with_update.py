@@ -48,7 +48,7 @@ def test_batch_norm_with_update():
 
     bench = NormBenchmark(
         input_fn=batch_norm_with_update_input_fn,
-        op_name="_batch_norm_with_update",
+        op_name="batch_norm_with_update",
         torch_op=torch.ops.aten._batch_norm_with_update,
         dtypes=consts.FLOAT_DTYPES,
     )

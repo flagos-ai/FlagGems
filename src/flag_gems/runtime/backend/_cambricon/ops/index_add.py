@@ -28,49 +28,32 @@ from flag_gems.utils.code_utils import IndentedBuffer
 logger = logging.getLogger(__name__)
 
 
-def cfggen():
-    block_m = [1, 2, 4, 8]
-    block_n = [128, 1024, 2048, 4096]
-    configs = [
-        triton.Config({"BLOCK_M": m, "BLOCK_N": n}, num_warps=1)
-        for m in block_m
-        for n in block_n
-    ]
-    return configs
-
-
-@triton.autotune(configs=cfggen(), key=["M", "N"])
 @libentry()
 @triton.jit
-def index_add_kernel(
-    inp,
-    out,
-    index,
-    src,
-    M,
-    N,
-    alpha,
-    inp_len,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    pid_x = tl.program_id(axis=0)
-    pid_y = tl.program_id(axis=1)
-    rows_offsets = pid_x * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    cols_offsets = pid_y * BLOCK_N + tl.arange(0, BLOCK_N)
+def _scatter_rows(out, index, src, n, width, count, alpha, BLOCK: tl.constexpr):
+    # For the common last-axis case the row and column follow directly
+    # from the linear source offset. No rank-dependent div/mod chain.
+    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    active = pos < count
+    col = tl.load(index + (pos % n), active, other=0).to(tl.int32)
+    dst = (pos // n) * width + col
+    update = tl.load(src + pos, active, other=0) * alpha
+    tl.atomic_add(out + dst, update, mask=active, sem="relaxed")
 
-    rows_mask = rows_offsets < M
-    index_mask = cols_offsets < N
-    block_mask = rows_mask & index_mask
 
-    cur_indices = tl.load(index + cols_offsets, mask=index_mask, other=0)
-    inp_off = rows_offsets * inp_len + cur_indices[None, :]
-    cur_inp = tl.load(inp + inp_off, mask=block_mask, other=0.0)
-    src_off = rows_offsets * N + cols_offsets[None, :]
-    cur_src = tl.load(src + src_off, mask=block_mask, other=0.0)
-    cur_inp += alpha * cur_src
-
-    tl.store(out + inp_off, cur_inp, mask=block_mask)
+@libentry()
+@triton.jit
+def _add_by_row(out, index, src, n, rows, width, alpha, BLOCK: tl.constexpr):
+    # MLU590 lacks int64 atomics. Give each program exclusive ownership
+    # of complete rows so that duplicate indices accumulate in order.
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = row < rows
+    for i in range(n):
+        col = tl.load(index + i)
+        dst = row.to(tl.int64) * width + col
+        value = tl.load(out + dst, mask=mask, other=0)
+        inc = tl.load(src + row.to(tl.int64) * n + i, mask=mask, other=0)
+        tl.store(out + dst, value + inc * alpha, mask=mask)
 
 
 def index_add(inp, dim, index, src, alpha=1):
@@ -85,35 +68,48 @@ def index_add(inp, dim, index, src, alpha=1):
     assert (
         inp.ndim == src.ndim
     ), "Self and source should have the same number of dimensions"
-    assert (
-        ((inp.size(i) == src.size(i)) or i == dim) for i in range(0, inp.ndim)
+    assert all(
+        inp.size(i) == src.size(i) or i == dim % inp.ndim for i in range(inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"
 
-    inp = inp.contiguous()
+    dim %= inp.ndim
+    if src.numel() == 0:
+        return inp.clone()
     index = index.contiguous()
+    n = index.numel()
+    width = inp.shape[dim]
+    if inp.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.int32):
+        out = dim_compress(inp, dim).clone()
+        source = dim_compress(src, dim)
+        rows = src.numel() // n
+        _add_by_row[(triton.cdiv(rows, 256),)](
+            out, index, source, n, rows, width, alpha, 256
+        )
+        return out.movedim(-1, dim).contiguous()
+
+    out = inp.clone(memory_format=torch.contiguous_format)
     src = src.contiguous()
-
-    dim = dim % inp.ndim
-    inp_len = inp.size(dim)
-    N = index.numel()
-    M = src.numel() // N
-    fine_dim = inp.ndim - 1
-    if dim != fine_dim:
-        inp = dim_compress(inp, dim)
-        src = dim_compress(src, dim)
-    out = inp.clone()
-
-    grid = lambda meta: (
-        triton.cdiv(M, meta["BLOCK_M"]),
-        triton.cdiv(N, meta["BLOCK_N"]),
-    )
-    index_add_kernel[grid](inp, out, index, src, M, N, alpha, inp_len)
-    if dim != fine_dim:
-        order = [i for i in range(out.ndim - 1)]
-        order.insert(dim, fine_dim)
-        return out.permute(order).contiguous()
+    if dim == inp.ndim - 1 and max(inp.numel(), src.numel()) < 2**31:
+        count = src.numel()
+        block = 4096
+        _scatter_rows[(triton.cdiv(count, block),)](
+            out, index, src, n, width, count, alpha, block
+        )
     else:
-        return out
+        _index_add_func(
+            out,
+            index,
+            src,
+            dim,
+            out.stride(dim),
+            width,
+            n,
+            width - n,
+            src.numel(),
+            out.numel(),
+            alpha,
+        )
+    return out
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
@@ -337,6 +333,9 @@ def index_add_(inp, dim, index, src, alpha=1):
     assert (
         ((inp.size(i) == src.size(i)) or i == dim) for i in range(0, inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"
+
+    if src.numel() == 0:
+        return inp
 
     dim %= inp.ndim
     inp_stride_dim = inp.stride(dim)

@@ -21,6 +21,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend linalg eig/pinv backward depends on the unsupported native SVD/eig path",
+)
+
 # The Jacobi SVD forward computes in float32; float16/bfloat16 lack the
 # precision for convergence, so the gradient is checked in float32.
 BACKWARD_DTYPES = [torch.float32]

@@ -13,7 +13,9 @@
 # limitations under the License.
 
 from .. import native_runtime
+from .__iand__ import __iand___scalar
 from .__ilshift__ import __ilshift__
+from .__xor__ import xor_
 from ._adaptive_avg_pool3d_backward import (
     _adaptive_avg_pool3d_backward,
     adaptive_avg_pool3d_backward_grad_input,
@@ -24,11 +26,12 @@ from ._convolution_double_backward import _convolution_double_backward
 from ._cummin_helper import _cummin_helper
 from ._cummin_helper import _cummin_helper as cummin_helper
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
+from ._euclidean_dist import _euclidean_dist
 from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
 )
-from ._nested_sum_backward import _nested_sum_backward
+from ._is_all_true import _is_all_true
 from ._pad_enum import _pad_enum
 from ._prelu_kernel import _prelu_kernel
 from ._prelu_kernel_backward import _prelu_kernel_backward
@@ -66,6 +69,8 @@ from .amax import amax
 from .amin import amin
 from .amin_ import amin_
 from .aminmax import _aminmax, _aminmax_out, aminmax
+from .and_scalar import and_scalar
+from .and_tensor import and_tensor
 from .angle import angle
 from .any import any, any_dim
 from .any_dims import any_dims
@@ -78,6 +83,7 @@ from .arcsin import arcsin
 from .arcsin_ import arcsin_
 from .arcsinh import arcsinh
 from .arcsinh_ import arcsinh_
+from .arcsinh_out import arcsinh_out
 from .arctan import arctan
 from .arctan2 import arctan2_
 from .arctan_ import arctan_
@@ -90,6 +96,7 @@ from .as_strided_scatter import as_strided_scatter
 from .asin import asin
 from .asin_ import asin_
 from .asinh_ import asinh_
+from .atan2 import atan2
 from .atan2_ import atan2_
 from .atanh_ import atanh_
 from .attention import (  # noqa: F401
@@ -110,11 +117,14 @@ from .beam_search_score_ import beam_search_score_
 from .bernoulli import bernoulli, bernoulli_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .bitwise_and_scalar import bitwise_and_scalar
 from .bitwise_and_scalar_ import bitwise_and_scalar_
+from .bitwise_and_scalar_tensor import bitwise_and_scalar_tensor
 from .bitwise_and_tensor import bitwise_and_tensor
 from .bitwise_and_tensor_ import bitwise_and_tensor_
 from .bitwise_or_scalar import bitwise_or_scalar
 from .bitwise_or_scalar_ import bitwise_or_scalar_
+from .bitwise_or_scalar_tensor import bitwise_or_scalar_tensor
 from .bitwise_or_tensor import bitwise_or_tensor
 from .bitwise_or_tensor_ import bitwise_or_tensor_
 from .bitwise_xor import (
@@ -130,6 +140,7 @@ from .bmm_out import bmm_out
 from .bmm_w8a8_int8 import bmm_w8a8_int8  # noqa: F401
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
 from .bucketize import bucketize
+from .cast_Long import cast_Long  # noqa: F401
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .ceil_out import ceil_out
@@ -148,12 +159,17 @@ from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
+from .constant_pad_nd_backward import constant_pad_nd_backward
 from .conv2d import conv2d
 from .conv_depthwise3d import conv_depthwise3d
 from .conv_tbc import conv_tbc, conv_tbc_out
 from .conv_transpose3d import conv_transpose3d
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
+from .convolution_backward_overrideable import (
+    convolution_backward_overrideable,
+    convolution_backward_overrideable_out,
+)
 from .convolution_overrideable import (
     convolution_overrideable,
     convolution_overrideable_out,
@@ -184,8 +200,10 @@ from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
 from .diff import diff
+from .dim_arange import dim_arange
 from .dist import dist
 from .div_backward import div_backward
+from .div_tensor_mode import div_mode, div_mode_, div_tensor_mode, div_tensor_mode_
 from .divide import divide
 from .dot import dot
 from .dropout_ import dropout_
@@ -372,6 +390,7 @@ from .hardsigmoid_backward import hardsigmoid_backward
 from .hardsigmoid_out import hardsigmoid_out
 from .hardswish import hardswish
 from .hardswish_ import hardswish_
+from .hardswish_backward import hardswish_backward
 from .hardswish_out import hardswish_out
 from .hardtanh import hardtanh
 from .hardtanh_ import hardtanh_
@@ -407,6 +426,7 @@ from .l1_loss import l1_loss
 from .layernorm import layer_norm, native_layer_norm
 from .le_ import le_
 from .le_scalar import le_scalar
+from .le_scalar_ import le_scalar_
 from .leaky_relu import leaky_relu
 from .leaky_relu_out import leaky_relu_out
 from .lerp_tensor import lerp_tensor
@@ -421,6 +441,7 @@ from .linalg_cholesky import linalg_cholesky
 from .linalg_cond import linalg_cond, linalg_cond_p_str
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_eig import linalg_eig
 from .linalg_lstsq import linalg_lstsq
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
@@ -514,6 +535,7 @@ from .ne_ import ne_
 from .ne_scalar import ne_scalar
 from .negative import negative
 from .negative_ import negative_
+from .nested_sum_backward import _nested_sum_backward, nested_sum_backward
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
 from .new_full import new_full
 from .new_ones import new_ones
@@ -529,6 +551,7 @@ from .not_equal import not_equal
 from .not_equal_scalar import not_equal_scalar
 from .ones import ones
 from .ones_like import ones_like
+from .or_scalar import or_scalar
 from .outer import outer
 from .pad import pad
 from .pad_sequence import pad_sequence
@@ -604,6 +627,7 @@ from .silu_backward import silu_backward
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
 from .smm import smm
+from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_out
 from .smooth_l1_loss_backward import smooth_l1_loss_backward
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
@@ -640,7 +664,7 @@ from .take_along_dim import take_along_dim, take_along_dim_out
 from .tensordot import tensordot
 from .tensordot_out import tensordot_out
 from .thnn_fused_lstm_cell import thnn_fused_lstm_cell
-from .threshold import threshold, threshold_backward
+from .threshold import threshold, threshold_backward, threshold_backward_
 from .threshold_ import threshold_
 from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
@@ -701,6 +725,7 @@ from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
 __all__ = [
+    "__iand___scalar",
     "__ilshift__",
     "_adaptive_avg_pool3d",
     "_adaptive_avg_pool3d_backward",
@@ -716,6 +741,7 @@ __all__ = [
     "_embedding_bag_backward",
     "_embedding_bag_forward_only",
     "_embedding_bag_per_sample_weights_backward",
+    "_euclidean_dist",
     "_flash_attention_forward",
     "_foreach_clamp_max__ScalarList",
     "_foreach_copy_",
@@ -726,6 +752,7 @@ __all__ = [
     "_functional_sym_constrain_range",
     "_functional_sym_constrain_range_for_size",
     "_index_put_impl_",
+    "_is_all_true",
     "_linalg_svd",
     "_nested_sum_backward",
     "_pad_enum",
@@ -775,6 +802,8 @@ __all__ = [
     "amin",
     "amin_",
     "aminmax",
+    "and_scalar",
+    "and_tensor",
     "angle",
     "any",
     "any_dim",
@@ -789,6 +818,7 @@ __all__ = [
     "arcsin_",
     "arcsinh",
     "arcsinh_",
+    "arcsinh_out",
     "arctan",
     "arctan2_",
     "arctan_",
@@ -801,6 +831,7 @@ __all__ = [
     "asin",
     "asin_",
     "asinh_",
+    "atan2",
     "atan2_",
     "atanh_",
     "avg_pool3d",
@@ -812,11 +843,14 @@ __all__ = [
     "bernoulli_",
     "bilinear",
     "binary_cross_entropy_with_logits",
+    "bitwise_and_scalar",
     "bitwise_and_scalar_",
+    "bitwise_and_scalar_tensor",
     "bitwise_and_tensor",
     "bitwise_and_tensor_",
     "bitwise_or_scalar",
     "bitwise_or_scalar_",
+    "bitwise_or_scalar_tensor",
     "bitwise_or_tensor",
     "bitwise_or_tensor_",
     "bitwise_xor_scalar",
@@ -829,6 +863,7 @@ __all__ = [
     "bmm_out",
     "bmm_w8a8",
     "bucketize",
+    "cast_Long",
     "cat",
     "cat_out",
     "ceil_out",
@@ -848,6 +883,7 @@ __all__ = [
     "column_stack_out",
     "concat",
     "concatenate",
+    "constant_pad_nd_backward",
     "conv2d",
     "conv_depthwise3d",
     "conv_tbc",
@@ -856,6 +892,8 @@ __all__ = [
     "convolution",
     "convolution_backward",
     "convolution_backward_out",
+    "convolution_backward_overrideable",
+    "convolution_backward_overrideable_out",
     "convolution_overrideable",
     "convolution_overrideable_out",
     "copy",
@@ -886,8 +924,13 @@ __all__ = [
     "diagonal_copy",
     "diagonal_scatter",
     "diff",
+    "dim_arange",
     "dist",
     "div_backward",
+    "div_mode",
+    "div_mode_",
+    "div_tensor_mode",
+    "div_tensor_mode_",
     "divide",
     "dot",
     "dropout_",
@@ -1063,6 +1106,7 @@ __all__ = [
     "hardsigmoid_out",
     "hardswish",
     "hardswish_",
+    "hardswish_backward",
     "hardswish_out",
     "hardtanh",
     "hardtanh_",
@@ -1105,6 +1149,7 @@ __all__ = [
     "layer_norm",
     "le_",
     "le_scalar",
+    "le_scalar_",
     "leaky_relu",
     "leaky_relu_out",
     "lerp_tensor",
@@ -1124,6 +1169,7 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eig",
     "linalg_lstsq",
     "linalg_lu",
     "linalg_lu_factor",
@@ -1231,6 +1277,7 @@ __all__ = [
     "ne_scalar",
     "negative",
     "negative_",
+    "nested_sum_backward",
     "nested_view_from_jagged_copy",
     "new_full",
     "new_ones",
@@ -1248,6 +1295,7 @@ __all__ = [
     "not_equal_scalar",
     "ones",
     "ones_like",
+    "or_scalar",
     "outer",
     "pad",
     "pad_sequence",
@@ -1335,7 +1383,9 @@ __all__ = [
     "slice_backward",
     "slice_scatter",
     "smm",
+    "smooth_l1_loss",
     "smooth_l1_loss_backward",
+    "smooth_l1_loss_out",
     "soft_margin_loss_backward",
     "softmax",
     "softmax_backward",
@@ -1384,6 +1434,7 @@ __all__ = [
     "threshold",
     "threshold_",
     "threshold_backward",
+    "threshold_backward_",
     "topk",
     "topk_w8a16_fp8",
     "transform_bias_rescale_qkv",
@@ -1430,6 +1481,7 @@ __all__ = [
     "xlogy_scalar_tensor",
     "xlogy_tensor_scalar",
     "xlogy_tensor_scalar_out",
+    "xor_",
     "zero",
     "zero_",
     "zero_out",
@@ -1448,4 +1500,7 @@ else:
 # shared Ascend default (512); heavy kernels keep the conservative default.
 from ._wide_pointwise import apply as _apply_wide_pointwise  # noqa: E402
 
-_apply_wide_pointwise()
+# Simulated registry imports may expose placeholders for imported symbols;
+# only invoke the widening hook when a real callable was loaded.
+if callable(_apply_wide_pointwise):
+    _apply_wide_pointwise()

@@ -62,7 +62,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
+from flag_gems.ops.nested_view_from_jagged import nested_view_from_jagged
 
 # --- TUNING PARAMS START ---
 _TINY_N = 1024
@@ -198,7 +198,7 @@ def _nested_view_from_jagged_copy(
     if n_elements > 0:
         _launch_values_copy(src, values_copy)
 
-    return _nested_view_from_jagged(
+    return nested_view_from_jagged(
         values_copy,
         offsets,
         dummy,

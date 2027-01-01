@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -34,9 +35,20 @@ def celu_forward_kernel(x, alpha, inplace):
 
 def celu(A, alpha=1.0):
     logger.debug("GEMS_CAMBRICON CELU")
+    if torch.is_grad_enabled() and A.requires_grad:
+        from flag_gems.ops.celu import CeluAutograd
+
+        return CeluAutograd.apply(A, alpha, False)
     return celu_forward_kernel(A, alpha, False)
 
 
 def celu_(A, alpha=1.0):
     logger.debug("GEMS_CAMBRICON CELU_")
-    return celu_forward_kernel(A, alpha, True, out0=A)
+    from flag_gems.ops.celu import CeluAutograd, check_inplace, increment_version
+
+    check_inplace(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return CeluAutograd.apply(A, alpha, True)
+    result = celu_forward_kernel(A, alpha, True, out0=A)
+    increment_version(A)
+    return result
