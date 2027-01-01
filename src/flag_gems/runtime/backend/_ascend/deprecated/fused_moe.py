@@ -973,24 +973,20 @@ def fused_moe_kernel(
     pid_n = (pid % num_pid_in_group) // group_size_m
 
     # Create pointers for first blocks of A and B
-    offs = tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs = tl.arange(0, BLOCK_SIZE_M)
     num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
     if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
         return
     if not naive_block_assignment:
-        offs_token_id = pid_m * BLOCK_SIZE_M + offs
-        offs_token = tl.load(sorted_token_ids_ptr + offs_token_id)
+        offs_token_id = pid_m * BLOCK_SIZE_M + offs.to(tl.int64)
+        offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+        token_mask = offs_token < num_valid_tokens
+        offs_token = tl.where(token_mask, offs_token, 0)
     else:
-        offs_token = tl.where(
-            offs == 0,
-            pid_m,  # first element = pid_m
-            num_valid_tokens,  # remaining elements = constant
-        )
-    offs_token = offs_token.to(tl.int64)  # prevent int32 overflow
-
-    token_mask = offs_token < num_valid_tokens
-
-    offs_token = tl.where(token_mask, offs_token, 0)
+        # Keep the row offsets contiguous for Ascend's masked loads and stores.
+        # Each block owns just one routed token, in its first row.
+        token_mask = offs < 1
+        offs_token = pid_m + offs.to(tl.int64)
 
     off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
     if off_experts == -1:
