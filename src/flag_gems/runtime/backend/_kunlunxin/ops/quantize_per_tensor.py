@@ -36,6 +36,13 @@ On kunlunxin native/CPU ``quantize_per_tensor`` always returns a contiguous
 tensor (channels-last is not preserved), so the override allocates contiguous
 output; this also matches the reference strides in
 ``test_quantize_per_tensor_memory_format`` / ``..._keeps_layout``.
+
+For contiguous 8-bit inputs whose element count is a multiple of 4096, a TLE
+fast path streams each core's tile through LM with the cluster DMA engine and
+does the arithmetic and byte conversion with XPU vector instructions
+(``vfloat2ufix8_*``): four 16-lane vectors become one 64-byte ``vstore``.
+The remaining shapes/layouts (qint32, non-contiguous, non-divisible tails)
+keep the elementwise Triton kernel below.
 """
 
 import logging
@@ -44,6 +51,18 @@ import struct
 import torch
 import triton
 import triton.language as tl
+
+try:
+    import triton.experimental.tle.language as tle
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    _HAS_TLE_ASM = hasattr(tle, "gpu") and all(
+        hasattr(tle.gpu, a) for a in ("alloc", "copy", "local_ptr", "lmem")
+    )
+except Exception:  # triton without the XPU tile-language extension
+    tle = None
+    TensorDescriptor = None
+    _HAS_TLE_ASM = False
 
 from flag_gems.ops.quantize_per_tensor import (
     _QDTYPE_FROM_INT,
@@ -66,6 +85,241 @@ _MAGIC = 12582912.0  # 1.5 * 2^23
 # Magic-add is exact only while |v| < 2^22; the 8-bit pre-clamp window is at
 # most +-385 so this always holds.  qint32 keeps the generic nearbyint kernel.
 _WIDE_DTYPE = torch.qint32
+
+# ``vfloat2ufix8_{ll,lh,hl,hh}`` converts 16 fp32 lanes into 16 bytes and merges
+# them into one quarter of a 64-byte vector register; four quarters pack 64
+# consecutive elements into one 64-byte store.  The vector conversion saturates
+# unsigned to [0, 255] (signed int8 is written as q + 128 then xor 0x80), so the
+# clamp folds into the conversion: saturation after round-half-even equals
+# clamping to the integer bounds.  Each asm call handles one core's whole LM
+# tile (``chunks`` groups of 64 elements); the surrounding TLE copy moves the
+# tile between GM and its per-core LM buffer with the cluster DMA engine.
+_TLE_BASE_BLOCK = 4096  # elements per program for one 64-element chunk per core
+_TLE_MAX_CHUNKS = 16  # 4KB fp32 + 1KB uint8 per core stays under the 8KB LM budget
+_TLE_CLUSTER_NUM = 12
+# Relative per-program / per-chunk cost on P800 (waves * (fixed + per-chunk)):
+# measured from chunks=8/16 at 16.7M (76.7us / 63.5us) and 1M chunk sweeps.
+_TLE_FIXED_COST = 0.617
+_TLE_CHUNK_COST = 0.1476
+
+
+def _f32_bits(x):
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def _tle_quant_asm(chunks, signed):
+    """Inline asm for one LM tile of ``chunks`` * 64 elements.
+
+    Operand map: $0 dummy out, $1..$4 input LM base + {0,1024,2048,3072},
+    $5 output LM base, $6 inv_scale bits, $7 magic bits, $8 round_bias bits,
+    $9 xor mask bits (signed only).
+    """
+    lines = [
+        "vxor.u.mz vr7{mr1}, vr7, vr7;",
+        "vor.f.mz vr0{mr1}, $6, vr7;",
+        "vor.f.mz vr1{mr1}, $7, vr7;",
+        "vor.f.mz vr2{mr1}, $8, vr7;",
+    ]
+    if signed:
+        lines.append("vor.f.mz vr5{mr1}, $9, vr7;")
+    for g in range(chunks):
+        base_op = 1 + (g // 4)
+        base_off = (g % 4) * 256
+        lines.append("vxor.u.mz vr7{mr1}, vr7, vr7;")
+        for sub, quad in enumerate(("ll", "lh", "hl", "hh")):
+            in_off = base_off + sub * 64
+            lines.append(f"vload_mask16.mz vr6{{mr1}}, {in_off}(${base_op});")
+            lines.append("vmul.f.mz.rn vr6{mr1}, vr0, vr6;")
+            lines.append("vadd.f.mz.rn vr6{mr1}, vr1, vr6;")
+            lines.append("vadd.f.mz.rn vr6{mr1}, vr2, vr6;")
+            lines.append(f"vfloat2ufix8_{quad}.rz vr7, vr6;")
+        if signed:
+            lines.append("vxor.s.mz vr7{mr1}, vr7, vr5;")
+        lines.append(f"vstore_mask64.mz vr7{{mr1}}, {g * 64}($5);")
+    return "\n".join(lines)
+
+
+_TLE_CONSTRAINTS = tl.constexpr("=&r,r,r,r,r,r,r,r,r,r")
+_ASM_U1 = tl.constexpr(_tle_quant_asm(1, False))
+_ASM_S1 = tl.constexpr(_tle_quant_asm(1, True))
+_ASM_U2 = tl.constexpr(_tle_quant_asm(2, False))
+_ASM_S2 = tl.constexpr(_tle_quant_asm(2, True))
+_ASM_U4 = tl.constexpr(_tle_quant_asm(4, False))
+_ASM_S4 = tl.constexpr(_tle_quant_asm(4, True))
+_ASM_U8 = tl.constexpr(_tle_quant_asm(8, False))
+_ASM_S8 = tl.constexpr(_tle_quant_asm(8, True))
+_ASM_U16 = tl.constexpr(_tle_quant_asm(16, False))
+_ASM_S16 = tl.constexpr(_tle_quant_asm(16, True))
+
+
+@triton.jit(do_not_specialize=["inv_bits", "magic_bits", "rb_bits", "xor_bits"])
+def _quantize_per_tensor_tle_kernel(
+    x_desc,
+    out_desc,
+    inv_bits,
+    magic_bits,
+    rb_bits,
+    xor_bits,
+    BLOCK: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    SIGNED: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    xb = tle.gpu.alloc([BLOCK], dtype=tl.float32, layout=None, scope=tle.gpu.lmem)
+    ob = tle.gpu.alloc([BLOCK], dtype=tl.uint8, layout=None, scope=tle.gpu.lmem)
+    tle.gpu.copy(x_desc, xb, [BLOCK], [pid * BLOCK])
+    idx = tl.arange(0, 64)
+    pin = tle.gpu.local_ptr(xb, (idx,)).to(tl.int64, bitcast=True)
+    p0 = pin
+    p1 = pin + 1024
+    p2 = pin + 2048
+    p3 = pin + 3072
+    pout = tle.gpu.local_ptr(ob, (idx,)).to(tl.int64, bitcast=True)
+    inv_t = tl.full([64], inv_bits, tl.int64)
+    mg_t = tl.full([64], magic_bits, tl.int64)
+    rb_t = tl.full([64], rb_bits, tl.int64)
+    xr_t = tl.full([64], xor_bits, tl.int64)
+    args_list = [p0, p1, p2, p3, pout, inv_t, mg_t, rb_t, xr_t]
+    if CHUNKS == 1:
+        if SIGNED:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_S1,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+        else:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_U1,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+    elif CHUNKS == 2:
+        if SIGNED:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_S2,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+        else:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_U2,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+    elif CHUNKS == 4:
+        if SIGNED:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_S4,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+        else:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_U4,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+    elif CHUNKS == 8:
+        if SIGNED:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_S8,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+        else:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_U8,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+    else:
+        if SIGNED:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_S16,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+        else:
+            _ = tl.inline_asm_elementwise(
+                asm=_ASM_U16,
+                constraints=_TLE_CONSTRAINTS,
+                args=args_list,
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+    tle.gpu.copy(ob, out_desc, [BLOCK], [pid * BLOCK])
+
+
+def _pick_tle_chunks(n):
+    best = None
+    best_est = None
+    for chunks in (1, 2, 4, 8, 16):
+        block = _TLE_BASE_BLOCK * chunks
+        if n % block:
+            continue
+        grid = n // block
+        waves = (grid + _TLE_CLUSTER_NUM - 1) // _TLE_CLUSTER_NUM
+        est = waves * (_TLE_FIXED_COST + _TLE_CHUNK_COST * chunks)
+        if best is None or est < best_est:
+            best, best_est = chunks, est
+    return best
+
+
+def _launch_tle_quant(a, out_int, scale, zero_point, dtype, chunks):
+    signed = dtype == torch.qint8
+    shift = 128 if signed else 0
+    xor_bits = 0x8080808080808080 if signed else 0
+    inv_bits = _f32_bits(_inv_scale_fp32(scale))
+    magic_bits = _f32_bits(_MAGIC)
+    rb_bits = _f32_bits(float(int(zero_point) + shift) - _MAGIC)
+    block = _TLE_BASE_BLOCK * chunks
+    n = a.numel()
+    # Build the 1-D descriptors straight from the operands: the descriptor
+    # carries its own shape/strides and only needs ``base.data_ptr()``, so no
+    # ``view(-1)`` is needed (viewing a quantized tensor's dtype view hangs on
+    # this torch_xmlir build).
+    out_u8 = out_int if out_int.dtype == torch.uint8 else out_int.view(torch.uint8)
+    x_desc = TensorDescriptor(a, [n], [1], [block])
+    out_desc = TensorDescriptor(out_u8, [n], [1], [block])
+    _quantize_per_tensor_tle_kernel[(n // block,)](
+        x_desc,
+        out_desc,
+        inv_bits,
+        magic_bits,
+        rb_bits,
+        xor_bits,
+        BLOCK=block,
+        CHUNKS=chunks,
+        SIGNED=signed,
+    )
 
 
 @triton.jit(
@@ -360,7 +614,7 @@ def _linear_layout_fast(a, out_int):
         return True
     return (
         a.stride() == out_int.stride()
-        and torch.ops.aten.is_non_overlapping_and_dense(a)
+        and torch.ops.aten.is_non_overlapping_and_dense(a)  # torch-ok: layout predicate
     )
 
 
@@ -368,6 +622,24 @@ def _launch_quantize_kernel(a, out_int, scale, zero_point, qmin, qmax, dtype):
     n_elements = out_int.numel()
     if n_elements == 0:
         return out_int
+    if (
+        _HAS_TLE_ASM
+        and dtype in (torch.quint8, torch.qint8)
+        and a.is_contiguous()
+        and out_int.is_contiguous()
+    ):
+        chunks = _pick_tle_chunks(n_elements)
+        if chunks is not None:
+            try:
+                _launch_tle_quant(a, out_int, scale, zero_point, dtype, chunks)
+                return out_int
+            except Exception:
+                # Older toolchains without the TLE vector-asm path fall back
+                # to the elementwise Triton kernel below.
+                logger.debug(
+                    "GEMS_KUNLUNXIN QUANTIZE_PER_TENSOR TLE fast path unavailable",
+                    exc_info=True,
+                )
     block = _pick_block(n_elements)
     inv_scale = _inv_scale_fp32(scale)
     grid = ((n_elements + block - 1) // block,)
@@ -464,7 +736,7 @@ def _quantize_per_tensor_impl(a, scale, zero_point, dtype):
 
 
 def _make_per_tensor_from_int(int_repr, scale, zero_point):
-    result = torch._empty_affine_quantized(
+    result = torch._empty_affine_quantized(  # torch-ok: empty shell for integer storage
         0,
         scale=float(scale),
         zero_point=int(zero_point),
@@ -542,7 +814,7 @@ def quantize_per_tensor_out(a, scale, zero_point, dtype, *, out=None):
 
 def _adopt_quantizer(out, scale, zero_point):
     """Copy of the generic quantizer-adoption helper (see generic module)."""
-    alias = torch._empty_affine_quantized(
+    alias = torch._empty_affine_quantized(  # torch-ok: empty shell to adopt quantizer
         0,
         scale=float(scale),
         zero_point=int(zero_point),
