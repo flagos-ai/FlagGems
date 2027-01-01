@@ -20,7 +20,30 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
+
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _masked_softmax_inner_tile(
+    X, Mask, Out, K, inner, BLOCK_K: tl.constexpr, BLOCK_INNER: tl.constexpr
+):
+    # Adjacent lanes read adjacent columns instead of striding by inner.
+    pid = tl.program_id(0).to(tl.int64)
+    tiles = tl.cdiv(inner, BLOCK_INNER)
+    cols = (pid % tiles) * BLOCK_INNER + tl.arange(0, BLOCK_INNER)
+    rows = tl.arange(0, BLOCK_K)
+    offsets = (pid // tiles * K + rows[:, None]) * inner + cols[None, :]
+    valid = (rows[:, None] < K) & (cols[None, :] < inner)
+    masked = tl.load(Mask + offsets, mask=valid, other=True)
+    x = tl.load(X + offsets, mask=valid, other=0.0).to(tl.float32)
+    x = tl.where(masked, float("-inf"), x)
+    maximum = tl.max(x, axis=0)
+    numer = tl.where(masked, 0.0, tl.exp(x - maximum[None, :]))
+    # Keep ATen's 0/0 -> NaN behavior for fully masked columns.
+    result = numer / tl.sum(numer, axis=0)[None, :]
+    tl.store(Out + offsets, result, mask=valid)
 
 
 @triton.jit
@@ -196,6 +219,26 @@ def _masked_softmax(self, mask, dim=None, mask_type=None):
             + [1] * (input_ndim - dim - 1)
         )
         mask_contig = mask.reshape(new_shape).broadcast_to(self.shape).contiguous()
+
+    # On Ascend, a strided 2048-element block can exceed the 910B UB.
+    # Let softmax tile long reductions instead of materializing a full block.
+    if self.device.type == "npu" and inner > 1 and BLOCK_K > 1024:
+        masked = flag_gems.masked_fill(self, mask_contig, float("-inf"))
+        return flag_gems.softmax_out(masked, dim, out=output)
+
+    if inner >= 16 and 1 < K <= 1024 and M >= 1024:
+        block_inner = min(128, max(16, 4096 // BLOCK_K), triton.next_power_of_2(inner))
+        grid = (outer * triton.cdiv(inner, block_inner),)
+        _masked_softmax_inner_tile[grid](
+            self,
+            mask_contig,
+            output,
+            K,
+            inner,
+            BLOCK_K=BLOCK_K,
+            BLOCK_INNER=block_inner,
+        )
+        return output
 
     grid = (M,)
     _masked_softmax_kernel[grid](

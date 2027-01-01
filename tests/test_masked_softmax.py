@@ -104,3 +104,31 @@ def test_masked_softmax_dispatch():
 
     res_out = flag_gems._masked_softmax(x, mask, -1, 2)
     utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
+
+
+@pytest.mark.masked_softmax
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((128, 2049), 0),
+        ((16, 8, 256), 1),
+        ((32, 63, 65), -2),
+        ((4, 257, 513), 1),
+        ((2, 1024, 512), 1),
+        ((2, 1025, 513), 1),
+    ],
+)
+def test_masked_softmax_strided_columns(shape, dim, dtype):
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    mask = torch.rand(shape, device=flag_gems.device) < 0.25
+    mask[..., 0] = True
+    mask[..., 1] = False
+    # A masked NaN must not contaminate the adjacent valid rows.
+    mask.select(dim, 0)[..., 2] = True
+    x.select(dim, 0)[..., 2] = float("nan")
+    ref = torch.ops.aten._masked_softmax(
+        utils.to_reference(x, True), utils.to_reference(mask), dim, 2
+    )
+    out = flag_gems._masked_softmax(x, mask, dim, 2)
+    utils.gems_assert_close(out, ref, dtype, equal_nan=True)
