@@ -21,8 +21,11 @@ Reference semantics (torch.nn.functional.linear):
   out:    (..., N)
 """
 
+import ctypes
 import logging
 import math
+import os
+import threading
 
 import torch
 import triton
@@ -51,11 +54,49 @@ from .mm import (  # noqa: E402
 )
 
 try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
 except ImportError:  # pragma: no cover - depends on the installed Triton build
+    tle_api = None
     tle = None
 
 logger = logging.getLogger(__name__)
+
+_LINEAR_WS_TLE_PRIMITIVES = (
+    "gpu.alloc",
+    "gpu.copy",
+    "gpu.warp_specialize",
+    "gpu.wgmma",
+    "gpu.wgmma_wait",
+    "pipe",
+    "pipe.reader",
+    "pipe.reader.wait",
+    "pipe.reader.release",
+    "pipe.writer",
+    "pipe.writer.acquire",
+    "pipe.writer.commit",
+)
+
+
+def _detect_linear_tle_ws():
+    if TLE_WS_ON:
+        return True
+    if tle is None or tle_api is None:
+        return False
+    try:
+        if hasattr(tle_api, "is_primitive_supported"):
+            return all(
+                tle_api.is_primitive_supported("mthreads", name)
+                for name in _LINEAR_WS_TLE_PRIMITIVES
+            )
+        if hasattr(tle_api, "is_tle_supported"):
+            return bool(tle_api.is_tle_supported(_LINEAR_WS_TLE_PRIMITIVES))
+    except Exception:
+        return False
+    return False
+
+
+_LINEAR_TLE_WS_ON = _detect_linear_tle_ws()
 
 
 @triton.jit
@@ -155,17 +196,27 @@ def _linear_kernel(
 # O(NK) transpose copy that forwarding to addmm would otherwise pay.
 # ---------------------------------------------------------------------------
 
-# The 256x256 ring leaves 2048^2 with only 64 CTAs, so mid-size shapes switch
-# to the 256x128 ring that addmm already uses for its full-bias epilogue.
-# Both configurations fit the 192 KiB shared-memory budget.
-_WS_LINEAR_MIN_M = 2048
-_WS_LINEAR_MIN_N = 2048
+# Warp-specialized SQMMA tile thresholds on MTT S5000 (32 SMs, 192 KiB SMEM).
+# Shapes down to 128x128 benefit from TME + SQMMA trans_b; tile dimensions are
+# chosen by _select_linear_ws_config to balance CTA wave occupancy and K depth.
+_WS_LINEAR_MIN_M = 128
+_WS_LINEAR_MIN_N = 128
 _WS_LINEAR_LARGE_M = 4096
 _WS_LINEAR_LARGE_N = 4096
 _WS_LINEAR_MID_BLOCK_M = 256
 _WS_LINEAR_MID_BLOCK_N = 128
 _WS_LINEAR_MID_BLOCK_K = 32
 _WS_LINEAR_MID_STAGES = 5
+_WS_MAX_UNROLL_K_TILES = 144
+
+_WS_RUNNER_LOCK = threading.Lock()
+_WS_RUNNER_PID = None
+_WS_RUNNER_CACHE = {}
+_WS_TLS = threading.local()
+
+
+def _cdiv(a, b):
+    return (a + b - 1) // b
 
 
 @triton.jit
@@ -180,6 +231,7 @@ def _ws_linear_producer(
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
+    UNROLL_K: tl.constexpr = True,
 ):
     offset_m = pid_m * block_m
     offset_n = pid_n * block_n
@@ -189,7 +241,7 @@ def _ws_linear_producer(
         0,
         k_tiles,
         num_stages=1,
-        loop_unroll_factor=k_tiles,
+        loop_unroll_factor=k_tiles if UNROLL_K else 1,
     ):
         offset_k = k_iter * block_k
         a_slot = a_writer.acquire(k_iter)
@@ -225,6 +277,7 @@ def _ws_linear_consumer(
     block_n: tl.constexpr,
     block_k: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    UNROLL_K: tl.constexpr = True,
 ):
     offset_m = pid_m * block_m + tl.arange(0, block_m)
     offset_n = pid_n * block_n + tl.arange(0, block_n)
@@ -236,7 +289,7 @@ def _ws_linear_consumer(
         0,
         k_tiles,
         num_stages=1,
-        loop_unroll_factor=k_tiles,
+        loop_unroll_factor=k_tiles if UNROLL_K else 1,
     ):
         a_wait = a_reader.wait(k_iter)
         b_wait = b_reader.wait(k_iter)
@@ -274,6 +327,7 @@ def linear_sqmma_ws_kernel(
     pipeline_stages: tl.constexpr,
     full_panel: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    UNROLL_K: tl.constexpr = True,
 ):
     raw_bx = tl.program_id(axis=0)
     raw_by = tl.program_id(axis=1)
@@ -321,6 +375,7 @@ def linear_sqmma_ws_kernel(
                     block_n,
                     block_k,
                     HAS_BIAS,
+                    UNROLL_K,
                 ),
             ),
             (
@@ -336,6 +391,7 @@ def linear_sqmma_ws_kernel(
                     block_m,
                     block_n,
                     block_k,
+                    UNROLL_K,
                 ),
             ),
         ],
@@ -345,14 +401,16 @@ def linear_sqmma_ws_kernel(
 
 
 def _is_linear_ws_compatible(x, weight, bias, M, N, K):
-    """Warp-specialized SQMMA needs the TLE frontend, large half-precision
-    shapes and a row-major weight that wgmma can read with trans_b."""
+    """Warp-specialized SQMMA needs the TLE frontend, 16-byte aligned row-major
+    half-precision operands and a weight that wgmma can read with trans_b."""
     return (
-        TLE_WS_ON
+        _LINEAR_TLE_WS_ON
         and M >= _WS_LINEAR_MIN_M
         and N >= _WS_LINEAR_MIN_N
         and x.is_contiguous()
         and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
         and is_sqmma_compatible(x, weight, N, K)
         and (
             bias is None
@@ -366,48 +424,224 @@ def _is_linear_ws_compatible(x, weight, bias, M, N, K):
     )
 
 
-def _linear_sqmma_ws(x, weight, bias, y, M, N, K):
-    logger.debug("GEMS_MTHREADS LINEAR_SQMMA_WS")
+def _select_linear_ws_config(M, N, K):
+    """Select (block_m, block_n, block_k, stages, panel_width, unroll_k) for S5000."""
     if M >= _WS_LINEAR_LARGE_M and N >= _WS_LINEAR_LARGE_N:
-        block_m, block_n, block_k, stages = (
+        bm, bn, bk, stages, panel = (
             _WS_BLOCK_M,
             _WS_BLOCK_N,
             _WS_BLOCK_K,
             _WS_STAGES,
+            _WS_PANEL_WIDTH,
         )
-    else:
-        block_m, block_n, block_k, stages = (
+    elif M >= 1536:
+        bm, bn, bk, stages, panel = (
             _WS_LINEAR_MID_BLOCK_M,
             _WS_LINEAR_MID_BLOCK_N,
             _WS_LINEAR_MID_BLOCK_K,
             _WS_LINEAR_MID_STAGES,
+            _WS_PANEL_WIDTH,
         )
+    elif M >= 512:
+        if N >= 2048:
+            if _cdiv(M, 256) * _cdiv(N, 256) <= 64:
+                bm, bn, bk, stages, panel = (
+                    _WS_BLOCK_M,
+                    _WS_BLOCK_N,
+                    _WS_BLOCK_K,
+                    _WS_STAGES,
+                    _WS_PANEL_WIDTH,
+                )
+            else:
+                bm, bn, bk, stages, panel = (
+                    _WS_LINEAR_MID_BLOCK_M,
+                    _WS_LINEAR_MID_BLOCK_N,
+                    _WS_LINEAR_MID_BLOCK_K,
+                    _WS_LINEAR_MID_STAGES,
+                    _WS_PANEL_WIDTH,
+                )
+        elif M >= 768:
+            bm, bn, bk, stages, panel = 128, 256, 64, 3, 2
+        else:
+            bm, bn, bk, stages, panel = 128, 128, 64, 5, _WS_PANEL_WIDTH
+    elif M >= 256 and N >= 2048:
+        bm, bn, bk, stages, panel = 128, 256, 64, 3, 2
+    else:
+        bm, bn, bk, stages, panel = 128, 128, 64, 5, _WS_PANEL_WIDTH
+
+    if _cdiv(K, bk) > _WS_MAX_UNROLL_K_TILES:
+        if bk == 32 and _cdiv(K, 64) <= _WS_MAX_UNROLL_K_TILES:
+            return bm, bn, 64, 3, panel, True
+        # Keep block_m == 128 when dynamic K looping is required on S5000.
+        if N >= 256:
+            return 128, 256, 64, 3, 2, False
+        return 128, 128, 64, 5, _WS_PANEL_WIDTH, False
+    return bm, bn, bk, stages, panel, True
+
+
+_LIBMUSA = None
+
+
+def _bind_musa_primary_context(dev_idx):
+    global _LIBMUSA
+    try:
+        if _LIBMUSA is None:
+            _LIBMUSA = ctypes.CDLL("libmusa.so")
+        ctx = ctypes.c_void_p()
+        if _LIBMUSA.muCtxGetCurrent(ctypes.byref(ctx)) == 0 and not ctx.value:
+            if (
+                _LIBMUSA.muDevicePrimaryCtxRetain(
+                    ctypes.byref(ctx), ctypes.c_int(int(dev_idx))
+                )
+                == 0
+                and ctx.value
+            ):
+                _LIBMUSA.muCtxSetCurrent(ctx)
+    except Exception:
+        pass
+
+
+def _ensure_thread_device_context(device):
+    dev_idx = 0 if device.index is None else int(device.index)
+    bound = getattr(_WS_TLS, "bound_devices", None)
+    if bound is None:
+        bound = set()
+        _WS_TLS.bound_devices = bound
+    cur_idx = torch_device_fn.current_device()
+    if dev_idx not in bound:
+        torch_device_fn.set_device(dev_idx)
+        _bind_musa_primary_context(dev_idx)
+        bound.add(dev_idx)
+        if cur_idx != dev_idx:
+            torch_device_fn.set_device(cur_idx)
+            _bind_musa_primary_context(cur_idx)
+    return cur_idx != dev_idx
+
+
+def _get_tls_descriptors(x, weight, M, N, K, block_m, block_n, block_k):
+    descs = getattr(_WS_TLS, "descs", None)
+    if descs is None:
+        descs = {}
+        _WS_TLS.descs = descs
+    dkey = (M, N, K, block_m, block_n, block_k)
+    pair = descs.get(dkey)
+    if pair is None:
+        if len(descs) >= 64:
+            descs.clear()
+        desc_a = TensorDescriptor(x, [M, K], [K, 1], [block_m, block_k])
+        desc_b = TensorDescriptor(weight, [N, K], [K, 1], [block_n, block_k])
+        descs[dkey] = (desc_a, desc_b)
+        return desc_a, desc_b
+    desc_a, desc_b = pair
+    desc_a.base = x
+    desc_b.base = weight
+    return desc_a, desc_b
+
+
+def _linear_sqmma_ws(x, weight, bias, y, M, N, K):
+    global _WS_RUNNER_PID
+    logger.debug("GEMS_MTHREADS LINEAR_SQMMA_WS")
+    block_m, block_n, block_k, stages, panel_width, unroll_k = _select_linear_ws_config(
+        M, N, K
+    )
     has_bias = bias is not None
     # The consumer only dereferences bias_ptr when HAS_BIAS is set; reuse the
     # output pointer to avoid materializing a zeros(N) bias.
     bias_ptr = bias if has_bias else y
-    desc_a = TensorDescriptor.from_tensor(x, [block_m, block_k])
-    desc_b = TensorDescriptor.from_tensor(weight, [block_n, block_k])
-    grid = (triton.cdiv(N, block_n), triton.cdiv(M, block_m), 1)
-    with torch_device_fn.device(x.device):
-        linear_sqmma_ws_kernel[grid](
-            desc_a,
-            desc_b,
-            y,
-            bias_ptr,
-            M,
-            N,
-            K,
-            block_m,
-            block_n,
-            block_k,
-            _WS_PANEL_WIDTH,
-            stages,
-            grid[0] % _WS_PANEL_WIDTH == 0,
-            has_bias,
-            num_warps=_WS_NUM_WARPS,
-            num_stages=stages,
-        )
+    grid_x = _cdiv(N, block_n)
+    grid = (grid_x, _cdiv(M, block_m), 1)
+    full_panel = grid_x % panel_width == 0
+
+    need_ctx = _ensure_thread_device_context(x.device)
+    pid = os.getpid()
+    key = (
+        x.device.index,
+        x.dtype,
+        M,
+        N,
+        K,
+        block_m,
+        block_n,
+        block_k,
+        panel_width,
+        stages,
+        has_bias,
+        unroll_k,
+        y.data_ptr() % 16 == 0,
+        bias_ptr.data_ptr() % 16 == 0,
+    )
+    runner = _WS_RUNNER_CACHE.get(key) if _WS_RUNNER_PID == pid else None
+    desc_a, desc_b = _get_tls_descriptors(x, weight, M, N, K, block_m, block_n, block_k)
+    try:
+        if runner is not None and not need_ctx:
+            runner(
+                desc_a,
+                desc_b,
+                y,
+                bias_ptr,
+                M,
+                N,
+                K,
+                block_m,
+                block_n,
+                block_k,
+                panel_width,
+                stages,
+                full_panel,
+                has_bias,
+                unroll_k,
+            )
+            return
+        with torch_device_fn.device(x.device):
+            if runner is None:
+                with _WS_RUNNER_LOCK:
+                    if _WS_RUNNER_PID != pid:
+                        _WS_RUNNER_CACHE.clear()
+                        _WS_RUNNER_PID = pid
+                    runner = _WS_RUNNER_CACHE.get(key)
+                    if runner is None:
+                        compiled = linear_sqmma_ws_kernel[grid](
+                            desc_a,
+                            desc_b,
+                            y,
+                            bias_ptr,
+                            M,
+                            N,
+                            K,
+                            block_m,
+                            block_n,
+                            block_k,
+                            panel_width,
+                            stages,
+                            full_panel,
+                            has_bias,
+                            unroll_k,
+                            num_warps=_WS_NUM_WARPS,
+                            num_stages=1,
+                            enable_backend_opt=True,
+                        )
+                        _WS_RUNNER_CACHE[key] = compiled[grid]
+                        return
+            runner(
+                desc_a,
+                desc_b,
+                y,
+                bias_ptr,
+                M,
+                N,
+                K,
+                block_m,
+                block_n,
+                block_k,
+                panel_width,
+                stages,
+                full_panel,
+                has_bias,
+                unroll_k,
+            )
+    finally:
+        desc_a.base = None
+        desc_b.base = None
 
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
@@ -449,7 +683,8 @@ def linear(input, weight, bias=None):
     if _is_linear_ws_compatible(x, weight, bias, M, N, K):
         out_shape = in_shape[:-1] + (N,)
         out = torch.empty(out_shape, device=input.device, dtype=input.dtype)
-        _linear_sqmma_ws(x, weight, bias, out.reshape(M, N), M, N, K)
+        y = out if orig_dim == 2 else out.reshape(M, N)
+        _linear_sqmma_ws(x, weight, bias, y, M, N, K)
         return out
 
     # Tile dispatch on MTT S5000 (microbenchmark-verified):

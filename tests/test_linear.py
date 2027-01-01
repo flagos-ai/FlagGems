@@ -578,3 +578,27 @@ def test_linear_vendor_host_validation(kind, message):
         bias = bias.cpu()
     with pytest.raises(RuntimeError, match=message):
         flag_gems.linear(inp, weight, bias)
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads",
+    reason="MThreads vision-MLP SQMMA WS path (#7997)",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("m, k, n", [(1008, 1152, 4304), (1008, 4304, 1152)])
+@pytest.mark.parametrize("has_bias", [True, False])
+def test_mthreads_linear_vision_mlp_shapes(dtype, m, k, n, has_bias):
+    torch.manual_seed(0)
+    inp = torch.randn((m, k), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn((n, k), dtype=dtype, device=flag_gems.device)
+    bias = torch.randn((n,), dtype=dtype, device=flag_gems.device) if has_bias else None
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    ref_bias = utils.to_reference(bias, True) if has_bias else None
+    ref_out = torch.nn.functional.linear(ref_inp, ref_weight, ref_bias)
+
+    with _registered_dispatch("linear"):
+        res_out = torch.nn.functional.linear(inp, weight, bias)
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=k)
