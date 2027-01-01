@@ -15,15 +15,15 @@
 from functools import lru_cache
 
 import torch
-import triton
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
 
 @lru_cache(maxsize=16)
 def _supported(dev):
     props = torch_device_fn.get_device_properties(dev)
-    return props.major == 9 and props.multi_processor_count == 132
+    return (props.major, props.minor) == (9, 0) and _triton_version_at_least(3, 2)
 
 
 def _eligible(*xs, training=False):
@@ -40,11 +40,7 @@ def _eligible(*xs, training=False):
     ):
         return False
     dev = xs[0].device
-    if dev.type not in ("cuda", "flagos") or triton.__version__ not in (
-        "3.2.0",
-        "3.6.0",
-        "3.7.1",
-    ):
+    if dev.type not in ("cuda", "flagos"):
         return False
     if (
         torch.is_autocast_enabled(dev.type)  # allow-torch-compute: TLS query

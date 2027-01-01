@@ -53,8 +53,7 @@ def try_plane_copy_(dst, src):
         and (
             src.size(1) % 4 == 0
             or (
-                triton.__version__ == "3.6.0"
-                and 10 <= src.size(1) <= 2 * 65535
+                10 <= src.size(1) <= 2 * 65535
                 and src.size(1) % 2 == 0
                 and dst.numel() >= 40 * 1024**2
             )
