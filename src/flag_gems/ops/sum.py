@@ -164,6 +164,8 @@ def _normalize_sum_dims(inp, dim):
     if inp.ndim == 0:
         if any(d not in (0, -1) for d in dims):
             raise IndexError("Dimension out of range for a scalar tensor")
+        if len(dims) > 1:
+            raise RuntimeError("dim 0 appears multiple times in the list of dims")
         return []
     if len(set(dims)) != len(dims):
         raise RuntimeError(f"dim {dims[0]} appears multiple times in the list of dims")
