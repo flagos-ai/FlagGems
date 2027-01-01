@@ -236,3 +236,21 @@ def test_registered_padding_scalar_payload(method, shape, pads, dtype, value):
     gems_assert_equal(x.cpu(), source)
     if x.numel() and actual.numel():
         assert actual.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+
+
+@pytest.mark.constant_pad_nd
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_complex_constant_pad_nd_crop_backward(dtype):
+    if dtype == torch.complex128 and not fp64_is_supported:
+        pytest.skip("requires FP64")
+    ref = torch.randn((3, 5), dtype=dtype, requires_grad=True)
+    x = ref.detach().to(flag_gems.device).requires_grad_()
+    pad = (-1, 2)
+    value = 1.25 - 2.5j
+    expected = torch.ops.aten.constant_pad_nd.default(ref, pad, value)
+    actual = flag_gems.constant_pad_nd(x, pad, value)
+    gems_assert_equal(actual.cpu(), expected)
+    grad = torch.randn_like(expected)
+    expected.backward(grad.conj())
+    actual.backward(grad.to(x.device).conj())
+    gems_assert_equal(x.grad.cpu(), ref.grad)

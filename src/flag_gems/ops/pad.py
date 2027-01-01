@@ -568,6 +568,14 @@ def pad(self, pad, mode="constant", value=None):
                 )
             self = self.narrow(axis, start, size)
             pad[2 * i : 2 * i + 2] = [max(left, 0), max(right, 0)]
+    if self.is_complex():
+        from flag_gems.ops.stack import stack
+
+        parts = torch.view_as_real(self.resolve_conj())
+        scalar = complex(value)
+        real = _pad_func(parts[..., 0], pad, mode, scalar.real)
+        imag = _pad_func(parts[..., 1], pad, mode, scalar.imag)
+        return torch.view_as_complex(stack([real, imag], dim=-1))
     out = _pad_func(self, pad, mode, value)
     return out
 
@@ -587,6 +595,16 @@ class _ConstantPadNdFunction(torch.autograd.Function):
         (self,) = ctx.saved_tensors
         from flag_gems.ops.constant_pad_nd_backward import constant_pad_nd_backward
 
+        if self.is_complex():
+            from flag_gems.ops.stack import stack
+
+            grad = torch.view_as_real(grad_output.resolve_conj())
+            parts = torch.view_as_real(self.resolve_conj())
+            components = [
+                constant_pad_nd_backward(grad[..., i], parts[..., i], ctx.pad_list)
+                for i in range(2)
+            ]
+            return torch.view_as_complex(stack(components, dim=-1)), None, None
         return constant_pad_nd_backward(grad_output, self, ctx.pad_list), None, None
 
 
