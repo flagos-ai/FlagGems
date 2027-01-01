@@ -805,3 +805,29 @@ def test_gcu300_backward_operand_layout(dtype, layout):
         assert actual is x
     utils.gems_assert_equal(_cpu_physical_view(actual), expected)
     utils.gems_assert_equal(device.cpu(), host)
+
+
+@pytest.mark.native_layer_norm_backward
+@pytest.mark.layer_norm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA backward tiles")
+@pytest.mark.parametrize(
+    "rows, width", [(8191, 1024), (8192, 1024), (8193, 1024), (8193, 1152)]
+)
+def test_nvidia_joint_backward(rows, width):
+    x = torch.randn((rows, width), device=flag_gems.device)
+    w, b = torch.randn((2, width), device=x.device).unbind()
+    grad = torch.randn_like(x)
+    _, mean, rstd = torch.native_layer_norm(x, [width], w, b, 1e-5)
+    args = (grad, x, [width], mean, rstd, w, b, [True] * 3)
+    refs = tuple(
+        utils.to_reference(a) if isinstance(a, torch.Tensor) else a for a in args
+    )
+    expected = torch.ops.aten.native_layer_norm_backward(*refs)
+    module = inspect.getmodule(flag_gems.layer_norm_backward)
+    with patch.object(
+        module, "_generic_backward", wraps=module._generic_backward
+    ) as fallback:
+        result = flag_gems.layer_norm_backward(*args)
+    assert fallback.call_count == (1 if rows < 8192 else 0)
+    for actual, ref in zip(result, expected):
+        utils.gems_assert_close(actual, ref, x.dtype, reduce_dim=x.size(0))

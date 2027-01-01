@@ -54,8 +54,10 @@ from typing import Optional, Sequence, Tuple
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.layernorm import layer_norm_backward as _generic_backward
 from flag_gems.ops.layernorm import (
     layer_norm_loop_kernel,
     layer_norm_persistent_kernel_multiline,
@@ -199,3 +201,122 @@ def native_layer_norm(
     output, mean, rstd = layer_norm(input, normalized_shape, weight, bias, eps)
     stats_shape = input.shape[: -len(normalized_shape)] + (1,) * len(normalized_shape)
     return output, mean.view(stats_shape), rstd.view(stats_shape)
+
+
+@triton.jit
+def _joint(
+    G,
+    X,
+    U,
+    R,
+    W,
+    D,
+    P,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    B: tl.constexpr,
+    C: tl.constexpr,
+    T: tl.constexpr,
+):
+    i = tl.program_id(0)
+    c = tl.arange(0, C)
+    w = tl.load(W + c, c < N, 0.0)
+    aw = tl.full((B, C), 0.0, tl.float32)
+    ab = tl.full((B, C), 0.0, tl.float32)
+    for j in tl.range(i * B, M, B * T, num_stages=2):
+        m = j + tl.arange(0, B)
+        a = m[:, None] * N + c[None, :]
+        mask = (m[:, None] < M) & (c[None, :] < N)
+        g = tl.load(G + a, mask, 0.0)
+        x = tl.load(X + a, mask, 0.0)
+        u = tl.load(U + m, m < M, 0.0)
+        r = tl.load(R + m, m < M, 0.0)
+        z = (x - u[:, None]) * r[:, None]
+        v = g * w[None, :]
+        s = tl.sum(v, 1) / N
+        q = tl.sum(v * z, 1) / N
+        tl.store(D + a, (v - s[:, None] - z * q[:, None]) * r[:, None], mask)
+        aw += g * z
+        ab += g
+    tl.store(P + 2 * i * N + c, tl.sum(aw, 0), c < N)
+    tl.store(P + (2 * i + 1) * N + c, tl.sum(ab, 0), c < N)
+
+
+@triton.jit
+def _reduce(P, W, B, M: tl.constexpr, N: tl.constexpr, S: tl.constexpr):
+    c = tl.program_id(0) * S + tl.arange(0, S)
+    a = tl.zeros([64, S], tl.float32)
+    for i in range(0, M, 64):
+        m = i + tl.arange(0, 64)
+        a += tl.load(P + m[:, None] * (2 * N) + c[None, :], m[:, None] < M, 0.0)
+    if tl.program_id(0) < N // S:
+        tl.store(W + c, tl.sum(a, 0))
+    else:
+        tl.store(B + (c - N), tl.sum(a, 0))
+
+
+def layer_norm_backward(
+    grad_out,
+    input,
+    normalized_shape,
+    mean,
+    rstd,
+    weight=None,
+    bias=None,
+    output_mask=None,
+):
+    logger.debug("GEMS_NVIDIA LAYER_NORM_BACKWARD")
+    args = (grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask)
+    if (
+        output_mask is None
+        or tuple(output_mask) != (True, True, True)
+        or input.ndim < 2
+        or input.dtype != torch.float32
+        or input.shape[-1] not in (1024, 1152)
+        or tuple(normalized_shape) != input.shape[-1:]
+        or input.shape != grad_out.shape
+        or weight is None
+        or bias is None
+        or weight.shape != input.shape[-1:]
+        or bias.shape != weight.shape
+        or mean.shape != (*input.shape[:-1], 1)
+        or rstd.shape != mean.shape
+        or not 8192 <= mean.numel() <= 65536
+        or any(
+            x.device != input.device
+            or x.dtype != input.dtype
+            or not x.is_contiguous()
+            or x.is_neg()
+            for x in (input, grad_out, weight, bias, mean, rstd)
+        )
+    ):
+        return _generic_backward(*args)
+    m, n = mean.numel(), input.shape[-1]
+    with torch_device_fn.device(input.device):
+        # A bounded set of partials replaces a full row-wise gradient buffer.
+        groups = min(
+            m // 2,
+            4
+            * torch_device_fn.get_device_properties(input.device).multi_processor_count,
+        )
+        dx = torch.empty_like(input)
+        dw = torch.empty_like(weight)
+        db = torch.empty_like(bias)
+        partial = input.new_empty((groups, 2, n))
+        _joint[(groups,)](
+            grad_out,
+            input,
+            mean,
+            rstd,
+            weight,
+            dx,
+            partial,
+            m,
+            n,
+            2,
+            triton.next_power_of_2(n),
+            groups,
+            num_warps=2,
+        )
+        _reduce[(n // 8,)](partial, dw, db, groups, n, 16)
+        return dx, dw, db
