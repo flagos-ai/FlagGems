@@ -165,6 +165,8 @@ def test_quantile_native_out_under_registration(scalar_out, monkeypatch):
     try:
         flag_gems.only_enable(lib=lib, include=["quantile"])
         keys = flag_gems.all_registered_keys()
+        if hasattr(torch.ops.aten.quantile, "scalar"):
+            assert "quantile.scalar" in keys
         assert "quantile" in keys
         assert "quantile.out" not in keys and "quantile.scalar_out" not in keys
         result = torch.quantile(x, q, dim=-1)
