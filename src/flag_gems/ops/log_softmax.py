@@ -66,7 +66,7 @@ def log_softmax_kernel_non_inner(
                 tl.float32
             )
             m_new = tl.maximum(inp, m)
-            all_neg_inf = m_new == float("-inf")
+            all_neg_inf = (m_new == float("-inf")) & (inp == inp)
             z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
             m = m_new
 
@@ -112,7 +112,7 @@ def log_softmax_kernel(
         input_ptrs = input_ptr + offset
         inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
         m_new = tl.maximum(inp, m)
-        all_neg_inf = m_new == float("-inf")
+        all_neg_inf = (m_new == float("-inf")) & (inp == inp)
         z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
         m = m_new
 
