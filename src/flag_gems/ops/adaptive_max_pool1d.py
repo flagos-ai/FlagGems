@@ -80,6 +80,44 @@ def _adaptive_max_pool1d_uniform_kernel(
         tl.store(ind + out_off, bidx.to(tl.int64), mask=m)
 
 
+@triton.jit
+def _adaptive_max_pool1d_uniform_r2_kernel(
+    inp,
+    out,
+    ind,
+    M,
+    OL: tl.constexpr,
+    B: tl.constexpr,
+):
+    """Fast integer-ratio-2 adaptive max pool over flattened (NC, OL) outputs.
+
+    When ``IL == 2 * OL`` the two taps of output ``i`` are simply input elements
+    ``2*i`` and ``2*i + 1`` in the flattened tensor, so every tile is a fully
+    contiguous load/store.  Avoids the stride-2 gather loads the generic
+    uniform kernel emits on Ascend (which are scalarized and ~100x slower).
+    Indices are row-local, matching ATen: ``(i % OL) * 2 + tap``.
+    """
+    num_tiles = tl.cdiv(M, B)
+    out_cols = tl.arange(0, B)
+    in_cols = tl.arange(0, B * 2)
+    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        out_i = tile * B + out_cols
+        in_i = tile * (B * 2) + in_cols
+        # Rows never straddle tiles because IL == 2 * OL.
+        in_mask = in_cols < (M - tile * B) * 2
+        v = tl.load(inp + in_i, mask=in_mask, other=float("-inf"))
+        a, b = tl.split(tl.reshape(v, (B, 2)))
+        nan_b = b != b
+        pick_b = (b > a) | nan_b
+        best = tl.where(pick_b, b, a)
+        # OL is a power of two on this path: use a bitmask because Ascend
+        # lowers ``% OL`` (even for constexpr OL) to a scalarized division.
+        local_idx = (out_i & (OL - 1)) * 2 + tl.where(pick_b, 1, 0)
+        out_mask = out_i < M
+        tl.store(out + out_i, best, mask=out_mask)
+        tl.store(ind + out_i, local_idx.to(tl.int64), mask=out_mask)
+
+
 def _vendor_adaptive_max_pool2d(*args, **kwargs):
     """Resolve ``adaptive_max_pool2d`` through the vendor-aware namespace.
 
@@ -144,6 +182,22 @@ def adaptive_max_pool1d(
         )
         nc = in_n * in_c
         if nc > 0:
+            if ratio == 2 and (out_l & (out_l - 1)) == 0:
+                # Contiguous flat pairing: every output i owns inputs 2i, 2i+1.
+                m = nc * out_l
+                block = min(2048, max(64, triton.next_power_of_2(min(m, 2048))))
+                grid = (min(triton.cdiv(m, block), _MAX_GRID),)
+                with torch_device_fn.device(input.device):
+                    _adaptive_max_pool1d_uniform_r2_kernel[grid](
+                        input.contiguous(),
+                        out,
+                        indices,
+                        m,
+                        OL=out_l,
+                        B=block,
+                        num_warps=4,
+                    )
+                return out, indices
             block_o = triton.next_power_of_2(out_l)
             block_r = max(1, min(16, 4096 // block_o))
             grid = (

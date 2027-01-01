@@ -159,7 +159,10 @@ def upsample_nearest1d(
     total_in = N * C * IL
     if IL > 0 and OL == IL * 2 and total_in > 0:
         # Benchmark and common 2x case: vectorized integer-factor kernel.
-        block = 4096
+        # The expanded input/output tiles are SCALE times wider than the
+        # source tile, so keep the source tile at 2048 lanes: 4096 would need
+        # 229 KiB of UB (Ascend UB overflow in ConvertLinalgIRToBinary).
+        block = 2048
         n_tiles = triton.cdiv(total_in, block)
         grid = (min(n_tiles, _MAX_GRID),)
         if input.dtype in (torch.float16, torch.bfloat16, torch.int16):
