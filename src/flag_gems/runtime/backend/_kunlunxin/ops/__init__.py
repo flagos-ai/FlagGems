@@ -736,6 +736,7 @@ from .hardshrink_backward import (  # noqa: F401
 )
 from .hardsigmoid import hardsigmoid, hardsigmoid_, hardsigmoid_out
 from .hardsigmoid_backward import hardsigmoid_backward  # noqa: F401
+from .hardswish import hardswish, hardswish_out  # noqa: F401
 from .hardswish_ import hardswish_  # noqa: F401
 from .hardtanh import hardtanh, hardtanh_out  # noqa: F401
 from .hardtanh_ import hardtanh_  # noqa: F401
