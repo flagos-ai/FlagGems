@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.to import to_copy
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -293,7 +294,53 @@ def _prepare(tensors):
 
 def row_stack(tensors: list):
     logger.debug("GEMS ROW_STACK")
+    if (
+        torch.is_grad_enabled()
+        and isinstance(tensors, (list, tuple))
+        and any(torch.is_tensor(t) and t.requires_grad for t in tensors)
+    ):
+        return _RowStack.apply(*tensors)
+    return _row_stack_forward(tensors)
 
+
+# Only this wrapper builds the autograd node the entry declares with its
+# Autograd fallthrough.
+row_stack.attaches_autograd = True
+
+
+class _RowStack(torch.autograd.Function):
+    """Autograd node of ``row_stack``.
+
+    ``row_stack`` stacks the ``atleast_2d`` views of the inputs along dim 0, so
+    the gradient of an input is the block of rows of the output gradient that
+    holds its values, reshaped back to the shape of the input.
+    """
+
+    @staticmethod
+    def forward(ctx, *items):
+        ctx.shapes = [tuple(item.shape) for item in items]
+        ctx.dtypes = [item.dtype for item in items]
+        return _row_stack_forward(list(items))
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        grads = []
+        offset = 0
+        for shape, dtype, needs in zip(ctx.shapes, ctx.dtypes, ctx.needs_input_grad):
+            # atleast_2d makes one row of a scalar or of a vector.
+            rows = shape[0] if len(shape) > 1 else 1
+            if needs:
+                grad = grad_out.narrow(0, offset, rows).reshape(shape)
+                grads.append(
+                    grad if grad.dtype == dtype else to_copy(grad, dtype=dtype)
+                )
+            else:
+                grads.append(None)
+            offset += rows
+        return tuple(grads)
+
+
+def _row_stack_forward(tensors):
     tensors, memory_format, dtype, row_width, output_shape = _prepare(tensors)
     device = tensors[0].device
     if row_width == 0 or output_shape[0] == 0:
