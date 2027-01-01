@@ -34,6 +34,8 @@ if utils.complex_is_supported:
     COMPLEX_DTYPES.append(torch.complex64)
     if utils.fp64_is_supported:
         COMPLEX_DTYPES.append(torch.complex128)
+elif flag_gems.vendor_name == "ascend":
+    COMPLEX_DTYPES.extend([torch.complex64, torch.complex128])
 
 
 class _MusaCpuSlogdet(torch.autograd.Function):
@@ -60,6 +62,8 @@ class _MusaCpuSlogdet(torch.autograd.Function):
 
 
 def _reference_slogdet(inp):
+    if flag_gems.vendor_name == "ascend" and inp.is_complex():
+        return torch.linalg.slogdet(inp.cpu())
     if flag_gems.vendor_name == "mthreads":
         # The MUSA solver does not support complex inputs.
         if inp.is_complex():
@@ -93,14 +97,8 @@ def test_slogdet(shape, dtype):
     res_sign, res_logabsdet = flag_gems.slogdet(A)
 
     n = shape[-1]
-    torch.testing.assert_close(
-        res_sign.cpu(), ref.sign.cpu().to(res_sign.dtype), **_tols(dtype, n)
-    )
-    torch.testing.assert_close(
-        res_logabsdet.cpu(),
-        ref.logabsdet.cpu().to(res_logabsdet.dtype),
-        **_tols(dtype, n),
-    )
+    utils.gems_assert_close(res_sign, ref.sign, dtype, **_tols(dtype, n))
+    utils.gems_assert_close(res_logabsdet, ref.logabsdet, dtype, **_tols(dtype, n))
 
 
 @pytest.mark.slogdet
@@ -108,11 +106,14 @@ def test_slogdet(shape, dtype):
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
 def test_slogdet_complex(shape, dtype):
     """Complex input: sign is a unit-modulus complex number, logabsdet is real."""
+    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
     if flag_gems.vendor_name == "ascend":
-        pytest.skip(
-            "Ascend torch.randn input construction does not support complex dtypes"
+        A = torch.complex(
+            torch.randn(shape, dtype=real_dtype, device=flag_gems.device),
+            torch.randn(shape, dtype=real_dtype, device=flag_gems.device),
         )
-    A = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    else:
+        A = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_A = utils.to_reference(A)
 
     ref = _reference_slogdet(ref_A)
@@ -120,17 +121,16 @@ def test_slogdet_complex(shape, dtype):
 
     n = shape[-1]
     assert res_sign.dtype == dtype
-    assert res_logabsdet.dtype == (
-        torch.float32 if dtype == torch.complex64 else torch.float64
-    )
-    torch.testing.assert_close(res_sign.cpu(), ref.sign.cpu(), **_tols(dtype, n))
-    torch.testing.assert_close(
-        res_logabsdet.cpu(), ref.logabsdet.cpu(), **_tols(dtype, n)
+    assert res_logabsdet.dtype == real_dtype
+    utils.gems_assert_close(res_sign, ref.sign, dtype, **_tols(dtype, n))
+    utils.gems_assert_close(
+        res_logabsdet, ref.logabsdet, real_dtype, **_tols(dtype, n)
     )
     # sign * exp(logabsdet) reconstructs the determinant.
-    torch.testing.assert_close(
-        (res_sign.cpu() * torch.exp(res_logabsdet.cpu()).to(dtype)),
-        (ref.sign.cpu() * torch.exp(ref.logabsdet.cpu()).to(dtype)),
+    utils.gems_assert_close(
+        res_sign.cpu() * torch.exp(res_logabsdet.cpu()).to(dtype),
+        ref.sign.cpu() * torch.exp(ref.logabsdet.cpu()).to(dtype),
+        dtype,
         **_tols(dtype, n),
     )
 
