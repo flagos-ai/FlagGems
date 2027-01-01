@@ -473,3 +473,43 @@ def test_cudnn_batch_norm_out_fast_path(shape, dtype):
         out3=torch.empty(0, device=flag_gems.device, dtype=torch.uint8),
     )
     _check(args, result, ref, True)
+
+
+@pytest.mark.cudnn_batch_norm
+@pytest.mark.parametrize(
+    "samples,layout,generic",
+    [
+        (256, "contiguous", True),
+        (2051, "channels_last", True),
+        (2051, "contiguous", False),
+        (32771, "contiguous", False),
+    ],
+)
+def test_cudnn_batch_norm_large_finite(samples, layout, generic):
+    from flag_gems.ops.cudnn_batch_norm import cudnn_batch_norm
+
+    args = _inputs((1, 5, 1, samples), torch.float32, layout)
+    x, w, b, rm, rv = args
+    values = torch.linspace(-2, 2, samples, device=x.device)
+    x[0, 0, 0] = values * 1e20
+    x[0, 1, 0] = values * 1e38
+    x[0, 2, 0] = 1e30 + values * 4e23
+    x[0, 3].fill_(1e38)
+    factor, eps = 0.01, 0.5
+    running_mean_limit = (1 - factor) * rm.cpu().double().abs()
+    ref = _reference(args, True, factor, eps)
+    op = cudnn_batch_norm if generic else flag_gems.cudnn_batch_norm
+    out, mean, inv, reserve = op(*args, True, factor, eps)
+
+    assert out.stride() == x.stride()
+    assert reserve.numel() == 0
+    torch.testing.assert_close(out.cpu().double(), ref[0], rtol=2e-5, atol=2e-5)
+    channel_max = x.abs().amax((0, 2, 3)).cpu().double()
+    mean_error = (mean.cpu().double() - ref[1]).abs()
+    assert torch.all(mean_error <= 2e-6 * channel_max)
+    torch.testing.assert_close(inv.cpu().double(), ref[2], rtol=2e-6, atol=0)
+    running_mean_error = (rm.cpu().double() - ref[3]).abs()
+    assert torch.all(
+        running_mean_error <= 2e-6 * (running_mean_limit + factor * channel_max)
+    )
+    torch.testing.assert_close(rv.cpu(), ref[4].float(), rtol=2e-5, atol=2e-5)

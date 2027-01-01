@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 _MIN_EPSILON = 1e-5
 _STAT_BLOCK = 1024
 _ELEMENT_BLOCK = 1024
+# Leave headroom for centering, squaring, and reducing finite FP32 values.
+_BN_SCALE = tl.constexpr(2.0**-84)
+_BN_UNSCALE = tl.constexpr(2.0**84)
 _THEAD = tl.constexpr(runtime_device.vendor_name == "thead")
 
 
@@ -42,6 +45,48 @@ def _bn_rsqrt(var):
             refined = tl.fma(0.5 * refined, residual, refined)
         inv = tl.where((var > 0) & (var < float("inf")), refined, inv)
     return inv
+
+
+@triton.jit
+def _bn_partial_moments(x, anchor, mask, count, RESCALE: tl.constexpr):
+    centered = tl.where(mask, x - anchor, 0)
+    scaled = False
+    if RESCALE:
+        # Bound the unscaled sums even when merging tiles from a long channel.
+        scaled = tl.max(tl.abs(centered), 0) > 2.0**44
+        if scaled:
+            centered = tl.where(mask, x * _BN_SCALE - anchor * _BN_SCALE, 0)
+    mean = tl.sum(centered, 0) / count
+    delta = tl.where(mask, centered - mean, 0)
+    return mean, tl.sum(delta * delta, 0), scaled
+
+
+@triton.jit
+def _bn_merge_moments(
+    means, m2, counts, mask, flags, M: tl.constexpr, RESCALE: tl.constexpr
+):
+    scale = 1.0
+    if RESCALE:
+        if tl.max(flags, 0) != 0:
+            scale = _BN_SCALE
+            factor = tl.where(flags != 0, 1.0, _BN_SCALE)
+            means = means * factor
+            m2 = (m2 * factor) * factor
+    shift = tl.sum(means * counts, 0) / M
+    delta = means - shift
+    var = tl.sum(tl.where(mask, m2 + counts * delta * delta, 0), 0) / M
+    return shift, var, scale
+
+
+@triton.jit
+def _bn_running_var(var, scale, M: tl.constexpr, FACTOR: tl.constexpr):
+    # Keep the coefficient constexpr so it is materialized in var's dtype.
+    update: tl.constexpr = FACTOR * (M / (M - 1)) if M > 1 else float("nan")
+    if scale != 1.0:
+        # Apply momentum before restoring the range of the original variance.
+        return ((update * _BN_UNSCALE) * var) * _BN_UNSCALE
+    else:
+        return update * var
 
 
 def _spatial_stride(input):
@@ -84,16 +129,31 @@ def _bn_fused(
     shift = tl.sum(centered, 0) / M
     delta = tl.where(r < M, centered - shift, 0)
     var = tl.sum(delta * delta, 0) / M
-    inv = _bn_rsqrt(var + EPS)
-    mean = anchor + shift
+    scale = 1.0
+    if tl.constexpr(X.dtype.element_ty == tl.float32):
+        if not (var < float("inf")):
+            scaled_x = x * _BN_SCALE
+            scaled_anchor = anchor * _BN_SCALE
+            scaled_centered = tl.where(r < M, scaled_x - scaled_anchor, 0)
+            scaled_shift = tl.sum(scaled_centered, 0) / M
+            scaled_delta = tl.where(r < M, scaled_centered - scaled_shift, 0)
+            scaled_var = tl.sum(scaled_delta * scaled_delta, 0) / M
+            if scaled_var < float("inf"):
+                scale = _BN_SCALE
+                var = scaled_var
+                shift = scaled_shift
+                delta = scaled_delta
+    inv = _bn_rsqrt(var + (EPS * scale) * scale)
+    mean = (anchor * scale + shift) * tl.where(scale == 1.0, 1.0, _BN_UNSCALE)
     tl.store(Mean + c, mean)
-    tl.store(Inv + c, inv)
+    tl.store(Inv + c, inv * scale)
     if UPDATE:
         old_mean = tl.load(RM + c).to(acc)
         old_var = tl.load(RV + c).to(acc)
-        unbiased = var * M / (M - 1) if M > 1 else float("nan")
         tl.store(RM + c, (1 - FACTOR) * old_mean + FACTOR * mean)
-        tl.store(RV + c, (1 - FACTOR) * old_var + FACTOR * unbiased)
+        tl.store(
+            RV + c, (1 - FACTOR) * old_var + _bn_running_var(var, scale, M, FACTOR)
+        )
     w = tl.load(W + c).to(acc)
     bias = tl.load(Bias + c).to(acc)
     tl.store(Y + offsets, delta * inv * w + bias, r < M)
@@ -126,13 +186,14 @@ def _bn_partial(
     x = tl.load(X + safe_r // S * NS + c * CS + safe_r % S * SS).to(acc)
     anchor = tl.load(X + c * CS).to(acc)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
-    x = tl.where(r < M, x - anchor, 0)
     count = tl.minimum(B, M - p * B)
-    mean = tl.sum(x, 0) / count
-    delta = tl.where(r < M, x - mean, 0)
-    m2 = tl.sum(delta * delta, 0)
+    rescale: tl.constexpr = X.dtype.element_ty == tl.float32
+    mean, m2, scaled = _bn_partial_moments(x, anchor, r < M, count, rescale)
     tl.store(PMean + c * PARTS + p, mean)
-    tl.store(PM2 + c * PARTS + p, m2)
+    stride: tl.constexpr = 2 * PARTS if rescale else PARTS
+    tl.store(PM2 + c * stride + p, m2)
+    if rescale:
+        tl.store(PM2 + c * stride + PARTS + p, scaled)
 
 
 @libentry()
@@ -163,26 +224,34 @@ def _bn_merge(
     # zero the padding lanes with ``tl.where``.
     safe_p = tl.minimum(p, PARTS - 1)
     means = tl.load(PMean + c * PARTS + safe_p).to(acc)
-    m2 = tl.load(PM2 + c * PARTS + safe_p).to(acc)
+    rescale: tl.constexpr = X.dtype.element_ty == tl.float32
+    stride: tl.constexpr = 2 * PARTS if rescale else PARTS
+    m2 = tl.load(PM2 + c * stride + safe_p).to(acc)
+    flags = tl.load(PM2 + c * stride + PARTS + safe_p) if rescale else 0
     means = tl.where(p < PARTS, means, 0)
     m2 = tl.where(p < PARTS, m2, 0)
+    flags = tl.where(p < PARTS, flags, 0)
     counts = tl.where(p < PARTS, tl.minimum(STAT_B, M - p * STAT_B), 0)
-    mean = tl.sum(means * counts, 0) / M
-    delta = means - mean
-    var = tl.sum(tl.where(p < PARTS, m2 + counts * delta * delta, 0), 0) / M
-    inv = _bn_rsqrt(var + EPS)
-    tl.store(MeanDelta + c, mean)
+    shift, var, scale = _bn_merge_moments(
+        means, m2, counts, p < PARTS, flags, M, rescale
+    )
+    inv = _bn_rsqrt(var + (EPS * scale) * scale)
+    tl.store(MeanDelta + c, shift)
+    if rescale:
+        # Mark a scaled shift with a negative inverse in the private apply buffer.
+        tl.store(MeanDelta + tl.num_programs(0) + c, tl.where(scale == 1.0, inv, -inv))
     anchor = tl.load(X + c * CS).to(acc)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
-    mean += anchor
+    mean = (anchor * scale + shift) * tl.where(scale == 1.0, 1.0, _BN_UNSCALE)
     tl.store(Mean + c, mean)
-    tl.store(Inv + c, inv)
+    tl.store(Inv + c, inv * scale)
     if UPDATE:
         old_mean = tl.load(RM + c).to(acc)
         old_var = tl.load(RV + c).to(acc)
         tl.store(RM + c, (1 - FACTOR) * old_mean + FACTOR * mean)
-        unbiased = var * M / (M - 1) if M > 1 else float("nan")
-        tl.store(RV + c, (1 - FACTOR) * old_var + FACTOR * unbiased)
+        tl.store(
+            RV + c, (1 - FACTOR) * old_var + _bn_running_var(var, scale, M, FACTOR)
+        )
 
 
 @libentry()
@@ -211,12 +280,18 @@ def _bn_apply(
     w = tl.load(W + c, mask, 0).to(acc)
     bias = tl.load(Bias + c, mask, 0).to(acc)
     mean = tl.load(Mean + c, mask, 0).to(acc)
-    stat = tl.load(Stat + c, mask, 0).to(acc)
+    if TRAIN and tl.constexpr(X.dtype.element_ty == tl.float32):
+        scaled_inv = tl.load(Mean + C + c, mask, 0)
+        scale = tl.where(scaled_inv.to(tl.int32, bitcast=True) < 0, _BN_SCALE, 1.0)
+        inv = tl.abs(scaled_inv)
+    else:
+        stat = tl.load(Stat + c, mask, 0).to(acc)
+        scale = 1.0
+        inv = stat if TRAIN else _bn_rsqrt(stat + EPS)
     if TRAIN:
         anchor = tl.load(X + c * (1 if CHANNELS_LAST else S), mask, 0).to(acc)
         anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
-        x -= anchor
-    inv = stat if TRAIN else _bn_rsqrt(stat + EPS)
+        x = x * scale - anchor * scale
     tl.store(Y + i, (x - mean) * inv * w + bias, mask)
 
 
@@ -407,8 +482,15 @@ def _forward(
             partial_mean = torch.empty(
                 (c, parts), dtype=weight.dtype, device=input.device
             )
-            partial_m2 = torch.empty_like(partial_mean)
-            mean_delta = torch.empty_like(mean)
+            rescale = input.dtype == torch.float32
+            partial_m2 = torch.empty(
+                (c, 2 * parts if rescale else parts),
+                dtype=weight.dtype,
+                device=input.device,
+            )
+            mean_delta = torch.empty(
+                (2 * c if rescale else c,), dtype=mean.dtype, device=input.device
+            )
             _bn_partial[(c, parts)](
                 input,
                 partial_mean,
