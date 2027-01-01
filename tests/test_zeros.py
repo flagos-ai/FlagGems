@@ -489,3 +489,14 @@ def test_zeros_factory_capped_grid_exact(zeros_ops, checked_launches, monkeypatc
     _assert_exact(result, torch.zeros(shape, dtype=torch.float32))
     assert checked_launches
     assert all(grid == (2,) for grid, _, _ in checked_launches)
+
+
+@pytest.mark.zeros
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_zeros_complex(shape, dtype):
+    res_out = flag_gems.zeros(shape, dtype=dtype, device=flag_gems.device)
+
+    utils.gems_assert_equal(
+        res_out, torch.zeros(shape, dtype=dtype, device="cpu" if cfg.TO_CPU else device)
+    )

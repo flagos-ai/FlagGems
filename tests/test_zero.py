@@ -204,3 +204,67 @@ def test_zero__float32_multi_column_slice():
 
     utils.gems_assert_equal(actual, ref)
     assert (actual[:, :8] == 1).all()
+
+
+@pytest.mark.zero_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_zero_complex(shape, dtype):
+    out = torch.ones(shape, dtype=dtype, device=flag_gems.device)
+    ref_out = utils.to_reference(out)
+    ref_out.zero_()
+
+    flag_gems.zero_(out)
+
+    utils.gems_assert_equal(out, ref_out)
+
+
+@pytest.mark.zero_
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize("view", ["cols", "step", "column", "conjugate"])
+def test_zero__complex_strided_view(dtype, view):
+    # A strided view takes the fill kernel, which has no complex dtype: the two
+    # real parts of the storage are filled through the strides.
+    act = torch.full((4, 8), 2 + 3j, dtype=dtype, device=flag_gems.device)
+    ref = utils.to_reference(act.clone())
+
+    if view == "cols":
+        act_view, ref_view = act[:, 3:], ref[:, 3:]
+    elif view == "step":
+        act_view, ref_view = act[:, ::2], ref[:, ::2]
+    elif view == "column":
+        act_view, ref_view = act[:, 5], ref[:, 5]
+    else:
+        act_view, ref_view = act.conj()[::2], ref.conj()[::2]
+    assert not act_view.is_contiguous()
+
+    ref_view.zero_()
+    flag_gems.zero_(act_view)
+
+    utils.gems_assert_equal(act, ref)
+
+
+@pytest.mark.zero_
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("kind", ["singleton", "conj"])
+def test_zero__complex_dense_layouts(kind):
+    # A contiguous singleton none of whose strides is 1, and the conjugate view of a tensor.
+    if kind == "singleton":
+        out = torch.empty_strided(
+            (1,), (2,), dtype=torch.complex64, device=flag_gems.device
+        )
+        out.fill_(2 + 3j)
+        ref_out = utils.to_reference(out)
+    else:
+        base = torch.full(
+            (4, 6), 2 + 3j, dtype=torch.complex64, device=flag_gems.device
+        )
+        out = base.conj()
+        ref_out = utils.to_reference(out.clone())
+    ref_out.zero_()
+
+    assert flag_gems.zero_(out) is out
+
+    utils.gems_assert_equal(out, ref_out)
+    if kind == "conj":
+        utils.gems_assert_equal(base, ref_out)

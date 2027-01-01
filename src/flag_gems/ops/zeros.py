@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.complex_views import real_view
 from flag_gems.utils.shape_utils import volume
 
 device_ = device
@@ -71,8 +72,9 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
 
     out = torch.empty(size, device=device, dtype=dtype)
     N = volume(size)
+    target, count = (real_view(out), 2 * N) if dtype.is_complex else (out, N)
     with torch_device_fn.device(device):
-        zeros_kernel[_zeros_grid(N)](out, N, BLOCK_SIZE=_BLOCK_SIZE)
+        zeros_kernel[_zeros_grid(count)](target, count, BLOCK_SIZE=_BLOCK_SIZE)
     return out
 
 
@@ -144,13 +146,20 @@ def _zero_impl(x: torch.Tensor) -> torch.Tensor:
         # `zero_`.  At module scope this makes `import flag_gems` fail.
         from flag_gems.ops.fill import _fill_scalar_
 
-        _fill_scalar_(x, 0)
+        if x.dtype.is_complex:
+            # The fill kernel has no complex dtype. Each real part is a strided
+            # view of the same storage and writes where the complex element lies.
+            for part in (x.real, x.imag):
+                _fill_scalar_(part, 0)
+        else:
+            _fill_scalar_(x, 0)
         return x
     N = x.numel()
     if N == 0:
         return x
+    target, count = (real_view(x), 2 * N) if x.dtype.is_complex else (x, N)
     with torch_device_fn.device(x.device):
-        zeros_kernel[_zeros_grid(N)](x, N, BLOCK_SIZE=_BLOCK_SIZE)
+        zeros_kernel[_zeros_grid(count)](target, count, BLOCK_SIZE=_BLOCK_SIZE)
     return x
 
 
