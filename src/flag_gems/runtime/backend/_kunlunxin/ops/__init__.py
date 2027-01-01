@@ -477,7 +477,7 @@ from .ceil import ceil, ceil_, ceil_out
 from .celu import celu, celu_
 from .chain_matmul import chain_matmul, chain_matmul_out
 from .channel_shuffle import channel_shuffle
-from .cholesky_inverse import cholesky_inverse
+from .cholesky_inverse import cholesky_inverse, cholesky_inverse_backward
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .choose_qparams_optimized import choose_qparams_optimized
 from .choose_qparams_per_tensor import choose_qparams_per_tensor  # noqa: F401
@@ -1914,6 +1914,7 @@ __all__ = [
     "chain_matmul_out",
     "channel_shuffle",
     "cholesky_inverse",
+    "cholesky_inverse_backward",
     "cholesky_solve",
     "cholesky_solve_out",
     "choose_qparams_optimized",

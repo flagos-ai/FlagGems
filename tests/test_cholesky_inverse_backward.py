@@ -23,7 +23,31 @@ from . import accuracy_utils as utils
 
 CUSTOM_BACKWARD = (
     flag_gems.cholesky_inverse.__module__ == "flag_gems.ops.cholesky_inverse"
+    or getattr(flag_gems.cholesky_inverse, "attaches_autograd", False)
 )
+
+
+def _use_cpu_reference(t):
+    # --ref cpu requires the reference autograd graph on CPU. On kunlunxin the
+    # device-side native backward for an empty batch with n > 0 (e.g.
+    # (0, 4, 4)) fails in xblas bmm, so those cases also keep the reference on
+    # the CPU.
+    if flag_gems.vendor_name != "kunlunxin":
+        return False
+    if utils.TO_CPU:
+        return True
+    return t.numel() == 0 and t.shape[-1] > 0 and any(d == 0 for d in t.shape[:-2])
+
+
+def _reference_leaf(t):
+    # Device->CPU copies compact gapped strides on XPU; re-apply the source
+    # layout on CPU so strided inputs/gradients stay strided in the reference.
+    dense = t.to("cpu")
+    if tuple(dense.stride()) == tuple(t.stride()):
+        return dense
+    out = torch.empty_strided(t.size(), t.stride(), dtype=t.dtype, device="cpu")
+    out.copy_(dense)
+    return out
 
 
 def run_candidate(*args, **kwargs):
@@ -66,16 +90,26 @@ def test_cholesky_inverse_backward(dtype, shape, upper, strided):
         storage[..., 1] = value
         value = storage[..., 1]
     x = value.detach().requires_grad_()
-    ref = x.detach().clone().requires_grad_()
+    cpu_ref = _use_cpu_reference(x)
+    ref = (
+        _reference_leaf(x.detach()).requires_grad_()
+        if cpu_ref
+        else x.detach().clone().requires_grad_()
+    )
     out = run_candidate(x, upper=upper)
     expected = torch.cholesky_inverse(ref, upper=upper)
     grad = torch.randn_like(out)
     actual_grad = torch.autograd.grad(out, x, grad)[0]
-    expected_grad = torch.autograd.grad(expected, ref, grad)[0]
+    ref_grad = _reference_leaf(grad.detach()) if cpu_ref else grad
+    expected_grad = torch.autograd.grad(expected, ref, ref_grad)[0]
     tolerance = 1e-05 if dtype == torch.float32 else 1e-10
-    torch.testing.assert_close(out, expected, rtol=tolerance, atol=tolerance)
+    if cpu_ref:
+        assert out.device == x.device and actual_grad.device == x.device
+    out_cmp = out.cpu() if cpu_ref else out
+    actual_grad_cmp = actual_grad.cpu() if cpu_ref else actual_grad
+    torch.testing.assert_close(out_cmp, expected, rtol=tolerance, atol=tolerance)
     torch.testing.assert_close(
-        actual_grad, expected_grad, rtol=tolerance, atol=tolerance
+        actual_grad_cmp, expected_grad, rtol=tolerance, atol=tolerance
     )
 
 
@@ -91,16 +125,26 @@ def test_cholesky_inverse_backward_boundaries(dtype, n, upper):
     value = value.triu() if upper else value.tril()
     value = value + torch.eye(n, device=value.device, dtype=dtype) * 2
     x = value.detach().requires_grad_()
-    reference_x = value.detach().clone().requires_grad_()
+    cpu_ref = _use_cpu_reference(x)
+    reference_x = (
+        _reference_leaf(x.detach()).requires_grad_()
+        if cpu_ref
+        else x.detach().clone().requires_grad_()
+    )
     actual = run_candidate(x, upper=upper)
     expected = torch.cholesky_inverse(reference_x, upper=upper)
     grad = torch.randn((2, n, n, 2), device=x.device, dtype=dtype)[..., 1]
     actual_grad = torch.autograd.grad(actual, x, grad)[0]
-    expected_grad = torch.autograd.grad(expected, reference_x, grad)[0]
+    ref_grad = _reference_leaf(grad.detach()) if cpu_ref else grad
+    expected_grad = torch.autograd.grad(expected, reference_x, ref_grad)[0]
     tolerance = 1e-05 if dtype == torch.float32 else 1e-10
-    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+    if cpu_ref:
+        assert actual.device == x.device and actual_grad.device == x.device
+    actual_cmp = actual.cpu() if cpu_ref else actual
+    actual_grad_cmp = actual_grad.cpu() if cpu_ref else actual_grad
+    torch.testing.assert_close(actual_cmp, expected, rtol=tolerance, atol=tolerance)
     torch.testing.assert_close(
-        actual_grad, expected_grad, rtol=tolerance, atol=tolerance
+        actual_grad_cmp, expected_grad, rtol=tolerance, atol=tolerance
     )
 
 

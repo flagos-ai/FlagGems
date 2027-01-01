@@ -1591,6 +1591,7 @@ _FULL_CONFIG = (
         (
             (f"Autograd{backend_info.dispatch_key}",)
             if cholesky_inverse.__module__ == "flag_gems.ops.cholesky_inverse"
+            or getattr(cholesky_inverse, "attaches_autograd", False)
             else ()
         ),
     ),

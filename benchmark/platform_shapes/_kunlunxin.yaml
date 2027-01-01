@@ -15,6 +15,18 @@
 # Same shapes as the generic benchmark/core_shapes.yaml entry. The platform
 # file replaces, rather than extends, the generic config, so a missing
 # backward entry would silently fall back to consts.DEFAULT_SHAPES.
+cholesky_inverse_backward:
+  shapes:
+  - - 1
+    - 4
+  - - 2
+    - 16
+  - - 4
+    - 32
+  - - 2
+    - 64
+  shape_desc: backward input shape
+
 ceil_backward:
   shapes:
     - [257]
