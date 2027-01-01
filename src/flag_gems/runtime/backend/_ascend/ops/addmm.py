@@ -136,6 +136,17 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
     ]
 
 
+def prune_ascend_addmm_nt_wide_tail(n, stride_bn, dtype, meta):
+    """Reject wide column-major B tiles whose masked N tail faults MTE load2d."""
+    bn = meta["BLOCK_N"]
+    return (
+        dtype in (torch.float16, torch.bfloat16)
+        and stride_bn != 1
+        and bn > 128
+        and n % bn != 0
+    )
+
+
 def prune_910c_addmm_stage3_tail(m, n, k, meta, stages):
     """Reject stage-3 BF16 ADDMM tiles with a narrow N and near-full M tail."""
     bm, bn, bk = (meta[key] for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
@@ -155,8 +166,16 @@ class _AddMMFlagTuneTuner(ResourcePrunedGemmTuner):
     def _prune_candidates(self, configs, named_args, **kwargs):
         valid = super()._prune_candidates(configs, named_args, **kwargs)
         args = {**named_args, **kwargs}
-        if args["A"].dtype == torch.bfloat16 and is_ascend_910c():
-            m, n, k = (args[axis] for axis in ("M", "N", "K"))
+        dtype = args["A"].dtype
+        n = args["N"]
+        stride_bn = args["stride_bn"]
+        valid = [
+            config
+            for config in valid
+            if not prune_ascend_addmm_nt_wide_tail(n, stride_bn, dtype, config.kwargs)
+        ]
+        if dtype == torch.bfloat16 and is_ascend_910c():
+            m, k = args["M"], args["K"]
             return [
                 config
                 for config in valid
