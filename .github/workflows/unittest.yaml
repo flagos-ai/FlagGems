@@ -16,6 +16,7 @@ name: unit-test
 permissions:
   actions: read
   contents: read
+  statuses: read
 
 on:
   workflow_dispatch:
@@ -28,6 +29,9 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 jobs:
+  cla:
+    uses: ./.github/workflows/cla-check.yaml
+
   preprocess:
     # Runs on GitHub-hosted ubuntu-latest: this job only computes metadata via
     # the GitHub API and git (changed files, PR labels, backend matrix), needs
