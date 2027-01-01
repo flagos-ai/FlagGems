@@ -140,3 +140,19 @@ def test_count_nonzero_scalar(value, dim):
     res_out = flag_gems.count_nonzero(inp, dim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.count_nonzero
+@pytest.mark.parametrize("numel", [2**22 - 1, 2**22, 2**22 + 1])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int32, torch.float32])
+def test_count_nonzero_flat_large(numel, dtype):
+    inp = torch.ones(numel, dtype=dtype, device=flag_gems.device)
+    inp[::3] = 0
+    if dtype == torch.float32:
+        inp[0] = float("nan")
+    inp[-1] = 1
+
+    ref_out = torch.count_nonzero(utils.to_reference(inp, False))
+    res_out = flag_gems.count_nonzero(inp)
+    assert res_out.dtype == torch.int64
+    utils.gems_assert_equal(res_out, ref_out)
