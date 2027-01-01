@@ -572,7 +572,7 @@ def group_norm_kernel(
     wb_mask = wb_offset < C
 
     xy_offset = pid * num_elements + group_offset[:, None] * HW + hw_offset[None, :]
-    xy_mask = wb_offset[:, None] < C and hw_offset[None, :] < HW
+    xy_mask = (wb_offset[:, None] < C) & (hw_offset[None, :] < HW)
 
     Mean_ptr = Mean + pid
     Rstd_ptr = Rstd + pid
@@ -601,6 +601,81 @@ def group_norm_kernel(
     tl.store(Y_ptr, Y_val, mask=xy_mask)
     tl.store(Mean_ptr, mean)
     tl.store(Rstd_ptr, rstd)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["eps"])
+def group_norm_loop_kernel(
+    X,
+    Y,
+    W,
+    B,
+    Mean,
+    Rstd,
+    group_size,
+    C,
+    HW,
+    num_groups,
+    eps,
+    BLOCK_HW: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    group = pid % num_groups
+    num_elements = group_size * HW
+    pid_i64 = pid.to(tl.int64)
+    base_offset = pid_i64 * num_elements
+
+    # Shift by the group's first element to prevent catastrophic cancellation in single-pass stats.
+    x0 = tl.load(X + base_offset).to(tl.float32)
+
+    acc_sum = tl.zeros([BLOCK_HW], dtype=tl.float32)
+    acc_sq = tl.zeros([BLOCK_HW], dtype=tl.float32)
+    hw_offs_base = tl.arange(0, BLOCK_HW)
+
+    for c_local in range(0, group_size):
+        c_global = group * group_size + c_local
+        if c_global < C:
+            row_base = (pid_i64 * group_size + c_local) * HW
+            for hw_start in range(0, HW, BLOCK_HW):
+                hw_offs = hw_start + hw_offs_base
+                mask = hw_offs < HW
+                val = tl.load(X + row_base + hw_offs, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+                diff = tl.where(mask, val - x0, 0.0)
+                acc_sum += diff
+                acc_sq += diff * diff
+
+    mean_diff = tl.sum(acc_sum) / num_elements
+    mean = x0 + mean_diff
+    var = tl.maximum(tl.sum(acc_sq) / num_elements - mean_diff * mean_diff, 0.0)
+    rstd = rsqrt(var + eps)
+
+    tl.store(Mean + pid, mean)
+    tl.store(Rstd + pid, rstd)
+
+    for c_local in range(0, group_size):
+        c_global = group * group_size + c_local
+        if c_global < C:
+            if W is None:
+                weight = 1.0
+            else:
+                weight = tl.load(W + c_global).to(tl.float32)
+            if B is None:
+                bias = 0.0
+            else:
+                bias = tl.load(B + c_global).to(tl.float32)
+            scale = rstd * weight
+            shift = bias - mean * scale
+            row_base = (pid_i64 * group_size + c_local) * HW
+            for hw_start in range(0, HW, BLOCK_HW):
+                hw_offs = hw_start + hw_offs_base
+                mask = hw_offs < HW
+                val = tl.load(X + row_base + hw_offs, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+                out = val * scale + shift
+                tl.store(Y + row_base + hw_offs, out, mask=mask)
 
 
 @libentry()
@@ -726,23 +801,45 @@ def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
     mean = torch.empty((N, group), dtype=input.dtype, device=input.device)
     rstd = torch.empty((N, group), dtype=input.dtype, device=input.device)
 
+    if N == 0 or C == 0 or HxW == 0:
+        return y, mean, rstd
+
+    block_group_size = triton.next_power_of_2(group_size)
+    block_hw_size = triton.next_power_of_2(HxW)
     grid = (N * group,)
     with torch_device_fn.device(input.device):
-        group_norm_kernel[grid](
-            input,
-            y,
-            weight,
-            bias,
-            mean,
-            rstd,
-            group_size,
-            C,
-            HxW,
-            group,
-            eps,
-            BLOCK_GROUP_SIZE=triton.next_power_of_2(group_size),
-            BLOCK_HW_SIZE=triton.next_power_of_2(HxW),
-        )
+        if block_group_size * block_hw_size > 16384:
+            group_norm_loop_kernel[grid](
+                input,
+                y,
+                weight,
+                bias,
+                mean,
+                rstd,
+                group_size,
+                C,
+                HxW,
+                group,
+                eps,
+                BLOCK_HW=min(4096, block_hw_size),
+                num_warps=8,
+            )
+        else:
+            group_norm_kernel[grid](
+                input,
+                y,
+                weight,
+                bias,
+                mean,
+                rstd,
+                group_size,
+                C,
+                HxW,
+                group,
+                eps,
+                BLOCK_GROUP_SIZE=block_group_size,
+                BLOCK_HW_SIZE=block_hw_size,
+            )
     return y, mean, rstd
 
 
