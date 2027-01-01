@@ -307,6 +307,7 @@ from .triplet_margin_loss import triplet_margin_loss
 from .unique import _unique2, unique2
 from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from .upsample_linear1d import upsample_linear1d
+from .upsample_nearest1d import upsample_nearest1d
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from .var_mean import var_mean
@@ -635,6 +636,7 @@ __all__ = [
     "triplet_margin_loss",
     "unique2",
     "upsample_linear1d",
+    "upsample_nearest1d",
     "upsample_nearest2d",
     "var_mean",
     "weight_int8pack_mm",

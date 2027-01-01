@@ -53,3 +53,29 @@ def test_upsample_nearest1d():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+class MetaXStridedNearest1DBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "channels, width, scale"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(9, 542, 480), (256, 2240, 5), (128, 8080, 3), (512, 257, 8)]
+
+    def get_input_iter(self, dtype):
+        for channels, width, scale in self.shapes:
+            x = torch.randn(1, width, channels, device=self.device, dtype=dtype)
+            yield x.transpose(1, 2), [width * scale], float(scale)
+
+    def record_shapes(self, x, size, scale):
+        return x.size(1), x.size(2), int(scale)
+
+
+@pytest.mark.upsample_nearest1d
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX strided views")
+def test_metax_strided_nearest1d():
+    MetaXStridedNearest1DBenchmark(
+        op_name="upsample_nearest1d",
+        torch_op=torch.ops.aten.upsample_nearest1d.default,
+        gems_op=flag_gems.upsample_nearest1d,
+        dtypes=[torch.float32],
+    ).run()
