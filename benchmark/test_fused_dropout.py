@@ -19,6 +19,30 @@ import flag_gems
 
 from . import base, consts
 
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+def _klx_fused_dropout_ref(self, p):
+    """Device-side eager baseline for Kunlunxin.
+
+    ``torch.ops.aten._fused_dropout`` has no native XPU kernel in torch_xmlir
+    (its only registrations are Named/Tracer/Meta/Autograd, so every case
+    fails with ``BASELINE FAILED`` and ``speedup=null``). Time the equivalent
+    eager PyTorch chain instead: draw the uniform mask with the backend RNG,
+    keep each element with probability ``p`` (the same keep-probability
+    convention as ``flag_gems._fused_dropout``), write the uint8 mask and the
+    scaled output into layout-preserving buffers so non-contiguous inputs keep
+    the ATen ``empty_like`` stride contract.
+    """
+    keep = torch.rand_like(self) < p
+    mask = torch.empty_like(self, dtype=torch.uint8)
+    mask.copy_(keep)
+    output = torch.empty_like(self)
+    torch.mul(self, keep.to(self.dtype), out=output)
+    torch.div(output, p, out=output)
+    return output, mask
+
+
 # Fixed plans keep the denominator stable across collection and timing. Shapes
 # describe the returned input, including the noncontiguous layout variants.
 FUSED_DROPOUT_CASES = [
@@ -100,7 +124,11 @@ _fused_dropout_result_mark = pytest.MarkDecorator(
 def test_fused_dropout():
     bench = FusedDropoutBenchmark(
         op_name="_fused_dropout",
-        torch_op=torch.ops.aten._fused_dropout.default,
+        torch_op=(
+            _klx_fused_dropout_ref
+            if _IS_KUNLUNXIN
+            else torch.ops.aten._fused_dropout.default
+        ),
         gems_op=flag_gems._fused_dropout,
         case_fn=_case_fn,
         build_inputs_fn=_build_inputs,
