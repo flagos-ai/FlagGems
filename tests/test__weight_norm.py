@@ -83,7 +83,7 @@ def test_underscore_weight_norm(shape, dtype, dim):
     if reduce_size == 1 and dim == v.ndim - 1:
         # The native FP32 backward can also suffer cancellation. For finite
         # random inputs the derivative of g * sign(v) is zero away from v=0.
-        ref_v_grad = torch.where(v == 0, torch.full_like(v, float("nan")), 0.0)
+        ref_v_grad = torch.where(ref_v == 0, torch.full_like(ref_v, float("nan")), 0.0)
     utils.gems_assert_close(
         res_v_grad, ref_v_grad, dtype, reduce_dim=reduce_size, equal_nan=True
     )
