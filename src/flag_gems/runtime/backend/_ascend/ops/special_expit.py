@@ -79,6 +79,10 @@ def _num_vectorcore():
 
 def special_expit(A):
     logger.debug("GEMS_ASCEND SPECIAL_EXPIT")
+    if not (A.is_floating_point() or A.is_complex()):
+        from flag_gems.ops.special_expit import special_expit_forward
+
+        return special_expit_forward(A)
     A_flat = A.contiguous().view(-1)
     out = torch.empty_like(A_flat)
     numel = A_flat.numel()
