@@ -296,3 +296,31 @@ def test_erfinv_boundary_values(shape, dtype):
     res_out = flag_gems.erfinv(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.erfinv
+@pytest.mark.parametrize(
+    "dtype", [d for d in utils.ALL_FLOAT_DTYPES if d == torch.float64]
+)
+def test_erfinv_float64_steep_edges(dtype):
+    """float64 inputs next to +-1 stay finite and the exact endpoints match ATen (#12666)."""
+    inp = torch.tensor(
+        [
+            0.75,
+            0.9999989549462158,
+            0.9999999999999999,
+            -0.9999999999999999,
+            1.0,
+            -1.0,
+            1.0000000000000002,
+            -1.0000000000000002,
+        ],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.erfinv(ref_inp)
+    res_out = flag_gems.erfinv(inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
