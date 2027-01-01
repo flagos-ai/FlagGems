@@ -121,7 +121,6 @@ def verify(inputs, p, strided):
             torch.testing.assert_close(a, b)
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("variant", [0, 1, 2])
@@ -175,7 +174,6 @@ class NoNativeCompute(TorchDispatchMode):
         return func(*args, **kwargs or {})
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("op", () + ("scatter_reduce",))
 def test_registered_forward_backward(op):
@@ -236,7 +234,6 @@ def close(a, b, dtype):
         )
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("dtype", _test_scatter_reduce_edges_DTYPES)
 @pytest.mark.parametrize("seed", [0, 20261123])
@@ -260,7 +257,6 @@ def test_large_product_cpu64(dtype, seed, include_self):
         close(a, b, dtype)
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize(
     "op",
@@ -308,7 +304,6 @@ def _graph(op, dtype, variant):
     return (inputs, refs, gems_forward(inputs, p), forward(refs, p))
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize(
     "op",
@@ -342,7 +337,6 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
                 torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize(
     "op",
@@ -384,7 +378,6 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
     assert len(events) >= 3
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize(
     "op",
@@ -420,7 +413,6 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
             torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("op", ["scatter_reduce"])
 @pytest.mark.parametrize("dtype", _test_scatter_reduce_prepared_DTYPES)
@@ -541,7 +533,6 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
                 )
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("op", ["scatter_reduce"])
 @pytest.mark.parametrize("dtype", _test_scatter_reduce_prepared_DTYPES)
@@ -587,8 +578,7 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
             torch.testing.assert_close(*results, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
-@pytest.mark.scatter_reduce
-@pytest.mark.scatter_reduce_backward
+@pytest.mark.scatter_reduce_two
 @pytest.mark.parametrize("op", ["scatter_reduce"])
 @pytest.mark.parametrize("dim", [-2, 1])
 def test_scalar_scatter_invalid_dim(op, dim):
@@ -628,7 +618,6 @@ def _restore_registrar_state():
         flag_gems.current_work_registrar = previous
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("reduce", ["sum", "mean", "amax", "amin"])
 @pytest.mark.parametrize("include_self", [False, True])
@@ -677,7 +666,6 @@ def test_scatter_reduce_large_source_statistics(reduce, include_self, dtype, str
         utils.gems_assert_close(a, b, dtype)
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("reduce", ["sum", "mean", "amax", "amin"])
 @pytest.mark.parametrize("include_self", [False, True])
@@ -737,7 +725,6 @@ def test_frozen_larger_source():
     )
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("reduce, include_self", [("sum", False), ("mean", True)])
 def test_scatter_reduce_padded_columns(reduce, include_self):
@@ -784,7 +771,6 @@ def test_backward_invalid_column():
     utils.gems_assert_equal(ds, utils.to_reference(torch.zeros_like(src)))
 
 
-@pytest.mark.scatter_reduce
 @pytest.mark.scatter_reduce_backward
 def test_registered_scatter_reduce_gradient():
     x = torch.randn(3, 2, device=flag_gems.device, requires_grad=True)

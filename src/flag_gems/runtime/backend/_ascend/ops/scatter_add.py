@@ -56,7 +56,7 @@ import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
 from flag_gems.ops.scatter import _validate_scatter
-from flag_gems.ops.scatter_add import _scatter_autograd
+from flag_gems.ops.scatter_add import _invoke, _scatter_autograd, _vjp, prepare_index
 from flag_gems.utils.memory_overlap import assert_no_overlap
 from flag_gems.utils.reduction_helpers import copy_to
 from flag_gems.utils.shape_utils import (
@@ -64,6 +64,9 @@ from flag_gems.utils.shape_utils import (
     can_use_int32_index,
     has_internal_overlapping,
 )
+
+from .copy import _gather_copy
+from .scatter import _needs_strided_grad_guard, _scatter_with_grad
 
 _MAXR = 8
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
@@ -86,7 +89,13 @@ logger = logging.getLogger(__name__)
 # copy helpers
 # --------------------------------------------------------------------------- #
 def _copy(src, dst):
-    if src.data_ptr() != dst.data_ptr():
+    if src.data_ptr() == dst.data_ptr() or not src.numel():
+        return
+    # ND pointwise copies can misread strided fp32 inputs on 910B. The
+    # owner kernel needs the exact initial values, including untouched -0.
+    if not src.is_contiguous() and dst.is_contiguous() and src.dtype == dst.dtype:
+        _gather_copy(dst, src)
+    else:
         copy_to(dst, src)
 
 
@@ -833,7 +842,11 @@ def _can_use_ascend_add(inp, dim, index, src):
 
 
 def scatter_add(inp, dim, index, src):
-    if not _can_use_ascend_add(inp, dim, index, src):
+    use_ascend = _can_use_ascend_add(inp, dim, index, src)
+    if _needs_strided_grad_guard(inp, src):
+        invoke = _invoke_scatter_add if use_ascend else _invoke
+        return _scatter_with_grad(inp, dim, index, src, invoke, prepare_index, _vjp)
+    if not use_ascend:
         from flag_gems.ops.scatter_add import scatter_add as common_scatter
 
         return common_scatter(inp, dim, index, src)

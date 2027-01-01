@@ -23,17 +23,28 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
-from flag_gems.ops.scatter import LEGACY_REDUCTIONS, _can_use_dense_scatter
+from flag_gems.ops.scatter import (
+    LEGACY_REDUCTIONS,
+    _can_use_dense_scatter,
+    _invoke,
+    _validate_scatter,
+    _vjp,
+    prepare_index,
+)
 from flag_gems.ops.scatter import scatter as _generic_scatter
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.index_autograd import index_autograd
+from flag_gems.utils.reduction_helpers import contiguous_cast
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     has_internal_overlapping,
     restride_dim,
 )
 
+from .copy import copy_
 from .scatter_reduce import _scatter_reduce_with_segments
 
 logger = logging.getLogger(__name__)
@@ -716,11 +727,57 @@ def _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace):
 _SCATTER_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.bool)
 
 
-def scatter(inp, dim, index, src, reduce=None):
-    if not _can_use_dense_scatter(inp, index, src):
-        from flag_gems.ops.scatter import scatter as common_scatter
+def _scatter_with_grad(inp, dim, index, src, invoke, prepare, vjp):
+    # Keep the original index for saved-tensor hooks and version checks.
+    params = {
+        "dim": dim,
+        "index": index,
+        "need_src": src.requires_grad,
+        "matching_shape": src.shape == index.shape,
+    }
 
-        return common_scatter(inp, dim, index, src, reduce)
+    def backward(grad, inputs, params):
+        # FlagTree 0.7 can misread a strided negative view in the ND
+        # pointwise negation. Ascend copy_ applies the sign while gathering.
+        if grad.is_neg() and not grad.is_contiguous():
+            grad = copy_(
+                torch.empty_like(grad, memory_format=torch.contiguous_format), grad
+            )
+        return vjp(grad, inputs, params)
+
+    return index_autograd(
+        [inp, src], params, invoke, prepare, backward, save_inputs=False
+    )
+
+
+def _needs_strided_grad_guard(inp, src):
+    return (
+        inp.ndim > 1
+        and torch.is_grad_enabled()
+        and (inp.requires_grad or src.requires_grad)
+    )
+
+
+def scatter(inp, dim, index, src, reduce=None):
+    if reduce is None and _needs_strided_grad_guard(inp, src):
+        dim = _validate_scatter(inp, dim, index, src, reduce)
+        return _scatter_with_grad(inp, dim, index, src, _invoke, prepare_index, _vjp)
+    if not _can_use_dense_scatter(inp, index, src):
+        # On 910B the shared CAS loop can lose repeated products on strided
+        # inputs. Pack their logical values for the single-writer reduction.
+        if (
+            reduce == "multiply"
+            and inp.dtype in _SORT_DTYPES
+            and inp.ndim == index.ndim == src.ndim > 0
+            and all(0 < t.numel() < 2**31 and not t.is_neg() for t in (inp, index, src))
+            and torch_device_fn.get_device_name(inp.device).startswith("Ascend910B")
+        ):
+            dim = _validate_scatter(inp, dim, index, src, reduce)
+            inp, index, src = map(contiguous_cast, (inp, index, src))
+        else:
+            from flag_gems.ops.scatter import scatter as common_scatter
+
+            return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ASCEND SCATTER")
     if (
         reduce is None
@@ -739,7 +796,13 @@ def scatter(inp, dim, index, src, reduce=None):
         ).reshape(inp.shape)
     if reduce in LEGACY_REDUCTIONS and inp.dtype in _SCATTER_REDUCE_DTYPES:
         return _scatter_reduce_with_segments(
-            inp, dim, index, src, LEGACY_REDUCTIONS[reduce], include_self=True
+            inp,
+            dim,
+            index,
+            src,
+            LEGACY_REDUCTIONS[reduce],
+            include_self=True,
+            legacy=True,
         )
     if reduce is not None and inp.dtype == torch.bfloat16:
         return _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace=False)
