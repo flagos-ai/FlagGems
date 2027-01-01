@@ -2263,20 +2263,27 @@ def _global_pool_indices_kernel(
     m_offs = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     m_valid = m_offs < nc
     dtype = in_ptr.type.element_ty
-    min_val = _min_value(dtype)
-    acc = tl.full((BLOCK_M,), min_val, dtype=dtype)
+    neg_inf = float("-inf")
+    acc = tl.full((BLOCK_M,), neg_inf, dtype=tl.float32)
     acc_idx = tl.zeros((BLOCK_M,), dtype=tl.int32)
+    has_val = tl.zeros((BLOCK_M,), dtype=tl.int1)
     for i in range(0, spatial, BLOCK_N):
         n_offs = i + tl.arange(0, BLOCK_N)
         n_mask = n_offs < spatial
         ptr = in_ptr + m_offs[:, None] * spatial + n_offs[None, :]
-        v = tl.load(ptr, mask=m_valid[:, None] & n_mask[None, :], other=min_val)
+        v = tl.load(ptr, mask=m_valid[:, None] & n_mask[None, :], other=neg_inf)
+        v = v.to(tl.float32)
         row_max, row_idx = tl.max(v, axis=1, return_indices=True)
-        row_max = row_max.to(dtype)
-        # NaN-aware max: a NaN in the window must win (matches PyTorch).
-        is_new = (row_max > acc) | (row_max != row_max)
+        # NaN-aware max: a NaN in the window must win (matches PyTorch), while
+        # an all -inf / -FLT_MAX window still records the first real argmax.
+        is_new = (
+            ((~has_val) & m_valid)
+            | (row_max > acc)
+            | ((row_max != row_max) & (acc == acc))
+        )
         acc = tl.where(is_new, row_max, acc)
         acc_idx = tl.where(is_new, i + row_idx, acc_idx)
+        has_val = has_val | m_valid
     tl.store(out_val_ptr + m_offs, acc.to(dtype), mask=m_valid)
     tl.store(out_idx_ptr + m_offs, acc_idx.to(tl.int64), mask=m_valid)
 
