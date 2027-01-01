@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+import warnings
 
 import torch
 import triton
@@ -30,7 +31,7 @@ def _assert_async_kernel(x_ptr, scratch_ptr, MSG: tl.constexpr):
     tl.store(scratch_ptr, cond)
 
 
-def _assert_async(tensor: torch.Tensor, msg: str = "Assertion failed"):
+def assert_async(tensor: torch.Tensor, msg: str = "Assertion failed"):
     logger.debug("GEMS_CAMBRICON ASSERT_ASYNC")
     if tensor.numel() != 1:
         raise RuntimeError(
@@ -39,3 +40,14 @@ def _assert_async(tensor: torch.Tensor, msg: str = "Assertion failed"):
     scratch = torch.empty((), dtype=torch.bool, device=tensor.device)
     with torch_device_fn.device(tensor.device):
         _assert_async_kernel[(1,)](tensor, scratch, MSG=msg)
+
+
+def _assert_async(tensor: torch.Tensor, msg: str = "Assertion failed"):
+    warnings.warn(
+        "_assert_async is deprecated "
+        "and will be removed in a future release; "
+        "use assert_async instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return assert_async(tensor, msg)

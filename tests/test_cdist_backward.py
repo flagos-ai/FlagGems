@@ -84,7 +84,7 @@ def test_cdist_backward(shape, dtype, p):
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, p, ref_cdist)
     # Call the FlagGems kernel directly instead of patching the ATen op with
     # flag_gems.use_gems() so the test stays in the upstream no-context style.
-    res_out = flag_gems._cdist_backward(res_grad, res_x1, res_x2, p, res_cdist)
+    res_out = flag_gems.cdist_backward(res_grad, res_x1, res_x2, p, res_cdist)
 
     _assert_cdist_backward_close(res_out, ref_out, dtype, p)
 
@@ -110,7 +110,7 @@ def test_cdist_backward_zero_distance(p, dtype=torch.float32):
     res_cdist = ref_cdist.clone().to(flag_gems.device)
 
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, p, ref_cdist)
-    res_out = flag_gems._cdist_backward(res_grad, res_x1, res_x2, p, res_cdist)
+    res_out = flag_gems.cdist_backward(res_grad, res_x1, res_x2, p, res_cdist)
 
     _assert_cdist_backward_close(res_out, ref_out, dtype, p)
 
@@ -134,7 +134,7 @@ def test_cdist_backward_padded_lanes_no_nan(dtype=torch.float32):
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=5.0)
     res_cdist = ref_cdist.clone().to(flag_gems.device)
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, 5.0, ref_cdist)
-    res_out = flag_gems._cdist_backward(res_grad, res_x1, res_x2, 5.0, res_cdist)
+    res_out = flag_gems.cdist_backward(res_grad, res_x1, res_x2, 5.0, res_cdist)
 
     assert torch.isfinite(res_out).all(), f"non-finite gradient: {res_out}"
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -154,7 +154,7 @@ def test_cdist_backward_p_zero(dtype=torch.float32):
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=0.0)
     res_cdist = ref_cdist.clone().to(flag_gems.device)
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, 0.0, ref_cdist)
-    res_out = flag_gems._cdist_backward(res_grad, res_x1, res_x2, 0.0, res_cdist)
+    res_out = flag_gems.cdist_backward(res_grad, res_x1, res_x2, 0.0, res_cdist)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
     assert torch.count_nonzero(res_out) == 0
@@ -184,7 +184,7 @@ def test_cdist_backward_partial_zero_diff(p, dtype=torch.float32):
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=p)
     res_cdist = ref_cdist.clone().to(flag_gems.device)
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, p, ref_cdist)
-    res_out = flag_gems._cdist_backward(res_grad, res_x1, res_x2, p, res_cdist)
+    res_out = flag_gems.cdist_backward(res_grad, res_x1, res_x2, p, res_cdist)
 
     assert torch.isfinite(res_out).all()
     _assert_cdist_backward_close(res_out, ref_out, dtype, p)

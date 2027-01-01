@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -798,7 +799,7 @@ def _compute_max(grad, indices, offsets, mapping, sizes, maximum, num_weights, p
     )
 
 
-def _embedding_bag_backward(
+def embedding_bag_backward(
     grad,
     indices,
     offsets,
@@ -813,7 +814,7 @@ def _embedding_bag_backward(
     padding_idx=-1,
 ):
     """DTK 3.1 entry with explicit constexpr-tuple unwrapping."""
-    logger.debug("GEMS_HYGON _EMBEDDING_BAG_BACKWARD")
+    logger.debug("GEMS_HYGON EMBEDDING_BAG_BACKWARD")
     return _embedding_bag_backward_impl(
         grad,
         indices,
@@ -832,4 +833,41 @@ def _embedding_bag_backward(
         launch_fn=_launch_hygon,
         max_fn=_compute_max,
         reuse_accumulator=grad.dtype == torch.float64,
+    )
+
+
+def _embedding_bag_backward(
+    grad,
+    indices,
+    offsets,
+    offset2bag,
+    bag_size,
+    maximum_indices,
+    num_weights,
+    scale_grad_by_freq,
+    mode,
+    sparse,
+    per_sample_weights=None,
+    padding_idx=-1,
+):
+    warnings.warn(
+        "_embedding_bag_backward is deprecated "
+        "and will be removed in a future release; "
+        "use embedding_bag_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return embedding_bag_backward(
+        grad,
+        indices,
+        offsets,
+        offset2bag,
+        bag_size,
+        maximum_indices,
+        num_weights,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        padding_idx,
     )

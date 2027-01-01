@@ -51,7 +51,7 @@ def _ref(size, **kwargs):
 
 
 def _gems(size, **kwargs):
-    return flag_gems._empty_affine_quantized(size, **kwargs)
+    return flag_gems.empty_affine_quantized(size, **kwargs)
 
 
 def _assert_metadata(res, ref, *, size, dtype, scale, zero_point):

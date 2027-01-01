@@ -152,7 +152,7 @@ def test_thnn_differentiable_lstm_cell_backward(
         *_reference_args(args)
     )
 
-    result = flag_gems._thnn_differentiable_lstm_cell_backward(*args)
+    result = flag_gems.thnn_differentiable_lstm_cell_backward(*args)
 
     _assert_outputs_close(result, reference, dtype, batch_size)
 
@@ -174,7 +174,7 @@ def test_thnn_differentiable_lstm_cell_backward_optional_grads(
         *_reference_args(args)
     )
 
-    result = flag_gems._thnn_differentiable_lstm_cell_backward(*args)
+    result = flag_gems.thnn_differentiable_lstm_cell_backward(*args)
 
     _assert_outputs_close(result, reference, dtype, 5)
 
@@ -188,7 +188,7 @@ def test_thnn_differentiable_lstm_cell_backward_noncontiguous(dtype):
         *_reference_args(args)
     )
 
-    result = flag_gems._thnn_differentiable_lstm_cell_backward(*args)
+    result = flag_gems.thnn_differentiable_lstm_cell_backward(*args)
 
     _assert_outputs_close(result, reference, dtype, 5)
 
@@ -202,7 +202,7 @@ def test_thnn_differentiable_lstm_cell_backward_empty(shape):
         *_reference_args(args)
     )
 
-    result = flag_gems._thnn_differentiable_lstm_cell_backward(*args)
+    result = flag_gems.thnn_differentiable_lstm_cell_backward(*args)
 
     _assert_outputs_close(result, reference, torch.float32, batch_size)
 
@@ -241,7 +241,7 @@ def test_thnn_differentiable_lstm_cell_backward_special_values():
         *_reference_args(args)
     )
 
-    result = flag_gems._thnn_differentiable_lstm_cell_backward(*args)
+    result = flag_gems.thnn_differentiable_lstm_cell_backward(*args)
 
     _assert_outputs_close(result, reference, torch.float32, 1)
 
@@ -269,7 +269,7 @@ def test_thnn_differentiable_lstm_cell_backward_is_differentiable():
     )
     reference_grads = torch.autograd.grad(reference_loss, reference_args)
 
-    outputs = flag_gems._thnn_differentiable_lstm_cell_backward(*runtime_args)
+    outputs = flag_gems.thnn_differentiable_lstm_cell_backward(*runtime_args)
     loss = sum(
         (outputs[index] * weight).sum() for index, weight in zip((0, 2, 3), weights)
     )
@@ -284,12 +284,12 @@ def test_thnn_differentiable_lstm_cell_backward_invalid_shape():
     args = list(_make_args(2, 8, torch.float32))
     args[2] = torch.randn(2, 31, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._thnn_differentiable_lstm_cell_backward(*args)
+        flag_gems.thnn_differentiable_lstm_cell_backward(*args)
 
 
 @pytest.mark.thnn_differentiable_lstm_cell_backward
 def test_thnn_differentiable_lstm_cell_backward_all_grads_none_short_circuit():
-    result = flag_gems._thnn_differentiable_lstm_cell_backward(
+    result = flag_gems.thnn_differentiable_lstm_cell_backward(
         None, None, None, None, None, None, None, None
     )
     assert result == (None, None, None, None, None)

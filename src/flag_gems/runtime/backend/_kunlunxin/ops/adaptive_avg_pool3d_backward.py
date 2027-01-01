@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -257,9 +258,9 @@ def _fill_grad_input(grad_output, input, grad_input):
             )
 
 
-def _adaptive_avg_pool3d_backward(grad_output, input):
+def adaptive_avg_pool3d_backward(grad_output, input):
     """Gradient of adaptive_avg_pool3d (Kunlunxin/XPU implementation)."""
-    logger.debug("GEMS_KUNLUNXIN _ADAPTIVE_AVG_POOL3D_BACKWARD")
+    logger.debug("GEMS_KUNLUNXIN ADAPTIVE_AVG_POOL3D_BACKWARD")
 
     # Allocate a fresh contiguous buffer (torch.empty on an explicit shape is a
     # pure allocation and always contiguous, so no .contiguous() call on
@@ -298,3 +299,14 @@ def adaptive_avg_pool3d_backward_grad_input(grad_output, input, *, grad_input):
     _fill_grad_input(grad_output, input, scratch)
     _gems_copy_(grad_input, scratch)
     return grad_input
+
+
+def _adaptive_avg_pool3d_backward(grad_output, input):
+    warnings.warn(
+        "_adaptive_avg_pool3d_backward is deprecated "
+        "and will be removed in a future release; "
+        "use adaptive_avg_pool3d_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return adaptive_avg_pool3d_backward(grad_output, input)

@@ -85,7 +85,7 @@ def test_upsample_bicubic2d_aa(dtype, shape, scale, align_corners):
     ref_out = torch._C._nn._upsample_bicubic2d_aa(
         ref_i, output_size=output_size, align_corners=align_corners
     )
-    res_out = flag_gems._upsample_bicubic2d_aa(
+    res_out = flag_gems.upsample_bicubic2d_aa(
         input, output_size=output_size, align_corners=align_corners
     )
 
@@ -129,7 +129,7 @@ def upsample_bicubic2d_aa_backward_call(
     grad_4d = grad.reshape(n, c, out_h, out_w)
 
     if use_flag_gems:
-        out = flag_gems._upsample_bicubic2d_aa_backward(
+        out = flag_gems.upsample_bicubic2d_aa_backward(
             grad_4d,
             [out_h, out_w],
             list(shape_4d),

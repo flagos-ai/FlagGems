@@ -14,6 +14,7 @@
 
 import logging
 import math
+import warnings
 
 import torch
 import triton
@@ -105,7 +106,7 @@ def _cdist_forward_kernel(
     tl.store(output_ptr_batch + output_offset, result.to(output_ptr.dtype.element_ty))
 
 
-def _cdist_forward(
+def cdist_forward(
     x1: torch.Tensor, x2: torch.Tensor, p: float = 2.0, compute_mode=None
 ):
     """Compute the p-norm distance between each pair of the two collections of row vectors.
@@ -310,7 +311,8 @@ def _cdist_backward_kernel(
     tl.store(grad_x1_ptr + store_offset, grad_x1_acc, mask=mask_dim)
 
 
-def _cdist_backward(grad, x1, x2, p, cdist):
+def cdist_backward(grad, x1, x2, p, cdist):
+    logger.debug("GEMS_ENFLAME_GCU400 CDIST_BACKWARD")
     logger.debug("GEMS_ENFLAME_GCU400 _cdist_backward")
     assert x1.device == x2.device == grad.device == cdist.device
     assert x1.shape[0] == x2.shape[0] == grad.shape[0] == cdist.shape[0]
@@ -401,4 +403,28 @@ def cdist(x1: torch.Tensor, x2: torch.Tensor, p: float = 2.0, compute_mode=None)
         Tensor of shape (..., P, R) containing pairwise distances
     """
     logger.debug("GEMS_ENFLAME_GCU400 CDIST")
-    return _cdist_forward(x1, x2, p, compute_mode)
+    return cdist_forward(x1, x2, p, compute_mode)
+
+
+def _cdist_forward(
+    x1: torch.Tensor, x2: torch.Tensor, p: float = 2.0, compute_mode=None
+):
+    warnings.warn(
+        "_cdist_forward is deprecated "
+        "and will be removed in a future release; "
+        "use cdist_forward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return cdist_forward(x1, x2, p, compute_mode)
+
+
+def _cdist_backward(grad, x1, x2, p, cdist):
+    warnings.warn(
+        "_cdist_backward is deprecated "
+        "and will be removed in a future release; "
+        "use cdist_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return cdist_backward(grad, x1, x2, p, cdist)

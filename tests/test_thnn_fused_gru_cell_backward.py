@@ -153,6 +153,7 @@ def _assert_outputs_close(result, reference, dtype, batch_size, device):
 
 
 @pytest.mark.thnn_fused_gru_cell_backward
+@pytest.mark.underscore_thnn_fused_gru_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("has_bias", [False, True])
@@ -167,7 +168,7 @@ def test_thnn_fused_gru_cell_backward(dtype, shape, has_bias):
     grad_hy = torch.randn(batch_size, hidden_size, device=flag_gems.device, dtype=dtype)
     reference = _reference(grad_hy, workspace, has_bias)
 
-    result = flag_gems._thnn_fused_gru_cell_backward(grad_hy, workspace, has_bias)
+    result = flag_gems.thnn_fused_gru_cell_backward(grad_hy, workspace, has_bias)
 
     _assert_outputs_close(result, reference, dtype, batch_size, grad_hy.device)
 
@@ -195,7 +196,7 @@ def test_thnn_fused_gru_cell_backward_noncontiguous(dtype):
     assert not grad_hy.is_contiguous() and not workspace.is_contiguous()
     reference = _reference(grad_hy, workspace, True)
 
-    result = flag_gems._thnn_fused_gru_cell_backward(grad_hy, workspace, True)
+    result = flag_gems.thnn_fused_gru_cell_backward(grad_hy, workspace, True)
 
     _assert_outputs_close(result, reference, dtype, batch_size, grad_hy.device)
 
@@ -213,7 +214,7 @@ def test_thnn_fused_gru_cell_backward_empty(shape):
     workspace = torch.empty(batch_size, 5 * hidden_size, device=flag_gems.device)
     reference = _reference(grad_hy, workspace, True)
 
-    result = flag_gems._thnn_fused_gru_cell_backward(grad_hy, workspace, True)
+    result = flag_gems.thnn_fused_gru_cell_backward(grad_hy, workspace, True)
 
     _assert_outputs_close(result, reference, torch.float32, batch_size, grad_hy.device)
 
@@ -223,7 +224,7 @@ def test_thnn_fused_gru_cell_backward_invalid_workspace():
     grad_hy = torch.randn(2, 8, device=flag_gems.device)
     workspace = torch.randn(2, 39, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._thnn_fused_gru_cell_backward(grad_hy, workspace, False)
+        flag_gems.thnn_fused_gru_cell_backward(grad_hy, workspace, False)
 
 
 def _make_noncontiguous_outputs(batch_size, hidden_size, dtype):
@@ -251,7 +252,7 @@ def test_thnn_fused_gru_cell_backward_out(dtype, shape):
     reference = _reference(grad_hy, workspace, True)
     outputs = _make_noncontiguous_outputs(batch_size, hidden_size, dtype)
 
-    result = flag_gems._thnn_fused_gru_cell_backward_out(
+    result = flag_gems.thnn_fused_gru_cell_backward_out(
         grad_hy,
         workspace,
         True,
@@ -273,7 +274,7 @@ def test_thnn_fused_gru_cell_backward_out_resize():
     grad_hy = torch.randn(batch_size, hidden_size, device=flag_gems.device)
     outputs = tuple(torch.empty(0, device=flag_gems.device) for _ in range(5))
 
-    result = flag_gems._thnn_fused_gru_cell_backward_out(
+    result = flag_gems.thnn_fused_gru_cell_backward_out(
         grad_hy,
         workspace,
         True,

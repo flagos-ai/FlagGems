@@ -33,6 +33,7 @@ implementation; and the caller buffer follows the ``.out`` contract
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -292,7 +293,7 @@ def _generic_out(primal, tangent, level, out):
     the gather kernel, and tensors above the five dimensions that the unrolled
     gather kernel addresses.
     """
-    from flag_gems.ops.make_dual_copy import _make_dual_copy_out as generic_out
+    from flag_gems.ops.make_dual_copy import make_dual_copy_out as generic_out
 
     return generic_out(primal, tangent, level, out=out)
 
@@ -341,9 +342,22 @@ def run(*args, **kwargs):
     return out
 
 
-def _make_dual_copy_out(
+def make_dual_copy_out(
     primal: torch.Tensor, tangent: torch.Tensor, level: int, *, out: torch.Tensor
 ) -> torch.Tensor:
     """Write a copy of ``primal`` into ``out`` and return ``out``."""
-    logger.debug("GEMS MAKE_DUAL_COPY_OUT")
+    logger.debug("GEMS_KUNLUNXIN MAKE_DUAL_COPY_OUT")
     return run(primal=primal, tangent=tangent, level=level, out=out)
+
+
+def _make_dual_copy_out(
+    primal: torch.Tensor, tangent: torch.Tensor, level: int, *, out: torch.Tensor
+):
+    warnings.warn(
+        "_make_dual_copy_out is deprecated "
+        "and will be removed in a future release; "
+        "use make_dual_copy_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return make_dual_copy_out(primal, tangent, level, out=out)

@@ -83,7 +83,7 @@ def test_convert_indices_from_coo_to_csr(nnz, size, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten._convert_indices_from_coo_to_csr(ref_inp, size)
-    res_out = flag_gems._convert_indices_from_coo_to_csr(inp, size)
+    res_out = flag_gems.convert_indices_from_coo_to_csr(inp, size)
 
     assert res_out.dtype == torch.int64
     utils.gems_assert_equal(res_out, ref_out)
@@ -99,7 +99,7 @@ def test_convert_indices_from_coo_to_csr_out_int32_grid(out_int32, dtype):
     ref_out = torch.ops.aten._convert_indices_from_coo_to_csr(
         ref_inp, 4096, out_int32=out_int32
     )
-    res_out = flag_gems._convert_indices_from_coo_to_csr(inp, 4096, out_int32=out_int32)
+    res_out = flag_gems.convert_indices_from_coo_to_csr(inp, 4096, out_int32=out_int32)
 
     assert res_out.dtype == (torch.int32 if out_int32 else torch.int64)
     utils.gems_assert_equal(res_out, ref_out)
@@ -113,7 +113,7 @@ def test_convert_indices_from_coo_to_csr_scalar_input(value, size):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten._convert_indices_from_coo_to_csr(ref_inp, size)
-    res_out = flag_gems._convert_indices_from_coo_to_csr(inp, size)
+    res_out = flag_gems.convert_indices_from_coo_to_csr(inp, size)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -133,7 +133,7 @@ def test_convert_indices_from_coo_to_csr_offset_view():
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten._convert_indices_from_coo_to_csr(ref_inp, size)
-    res_out = flag_gems._convert_indices_from_coo_to_csr(inp, size)
+    res_out = flag_gems.convert_indices_from_coo_to_csr(inp, size)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -151,7 +151,7 @@ def test_convert_indices_from_coo_to_csr_out(out_int32):
     # native .out call needs all of its tensors on the same device.
     ref_out = torch.empty(size + 1, dtype=out_dtype, device=ref_inp.device)
 
-    res_ret = flag_gems._convert_indices_from_coo_to_csr_out(
+    res_ret = flag_gems.convert_indices_from_coo_to_csr_out(
         inp, size, out_int32=out_int32, out=res_out
     )
     ref_ret = torch.ops.aten._convert_indices_from_coo_to_csr.out(
@@ -187,7 +187,7 @@ def test_convert_indices_from_coo_to_csr_out_offset_view():
     )
     ref_buf = ref_parent.narrow(0, guard, size + 1)
 
-    res_ret = flag_gems._convert_indices_from_coo_to_csr_out(inp, size, out=res_buf)
+    res_ret = flag_gems.convert_indices_from_coo_to_csr_out(inp, size, out=res_buf)
     ref_ret = torch.ops.aten._convert_indices_from_coo_to_csr.out(
         ref_inp, size, out=ref_buf
     )
@@ -202,7 +202,7 @@ def test_convert_indices_from_coo_to_csr_out_offset_view():
 def test_convert_indices_from_coo_to_csr_rejects_non_vector(shape):
     inp = torch.zeros(shape, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._convert_indices_from_coo_to_csr(inp, 8)
+        flag_gems.convert_indices_from_coo_to_csr(inp, 8)
 
 
 # No floating dtype has a kernel: the operator is integral-only.
@@ -224,7 +224,7 @@ def test_convert_indices_from_coo_to_csr_rejects_non_vector(shape):
 def test_convert_indices_from_coo_to_csr_rejects_unsupported_dtype(dtype):
     inp = torch.zeros(4, dtype=dtype, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._convert_indices_from_coo_to_csr(inp, 8)
+        flag_gems.convert_indices_from_coo_to_csr(inp, 8)
 
 
 @pytest.mark.convert_indices_from_coo_to_csr
@@ -232,7 +232,7 @@ def test_convert_indices_from_coo_to_csr_rejects_unsupported_dtype(dtype):
 def test_convert_indices_from_coo_to_csr_rejects_negative_size(size):
     inp = torch.zeros(4, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._convert_indices_from_coo_to_csr(inp, size)
+        flag_gems.convert_indices_from_coo_to_csr(inp, size)
 
 
 @pytest.mark.convert_indices_from_coo_to_csr
@@ -240,14 +240,14 @@ def test_convert_indices_from_coo_to_csr_rejects_negative_size(size):
 def test_convert_indices_from_coo_to_csr_rejects_invalid_size(size):
     inp = torch.zeros(4, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(TypeError):
-        flag_gems._convert_indices_from_coo_to_csr(inp, size)
+        flag_gems.convert_indices_from_coo_to_csr(inp, size)
 
 
 @pytest.mark.convert_indices_from_coo_to_csr
 def test_convert_indices_from_coo_to_csr_rejects_invalid_out_int32():
     inp = torch.zeros(4, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(TypeError):
-        flag_gems._convert_indices_from_coo_to_csr(inp, 4, out_int32="x")
+        flag_gems.convert_indices_from_coo_to_csr(inp, 4, out_int32="x")
 
 
 @pytest.mark.convert_indices_from_coo_to_csr
@@ -256,4 +256,4 @@ def test_convert_indices_from_coo_to_csr_rejects_out_dtype_mismatch():
     inp = torch.zeros(4, dtype=torch.int32, device=flag_gems.device)
     out = torch.empty(5, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._convert_indices_from_coo_to_csr_out(inp, 4, out=out)
+        flag_gems.convert_indices_from_coo_to_csr_out(inp, 4, out=out)

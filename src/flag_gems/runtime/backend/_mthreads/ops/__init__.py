@@ -16,7 +16,6 @@ import importlib.util
 
 from torch_musa import current_device, get_device_capability
 
-from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
@@ -145,6 +144,10 @@ from ._upsample_bilinear2d_aa import _upsample_bilinear2d_aa
 from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from ._weight_norm import _weight_norm
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
+from .adaptive_avg_pool3d_backward import (
+    _adaptive_avg_pool3d_backward,
+    adaptive_avg_pool3d_backward,
+)
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .add import add, add_
 from .addmv_ import addmv_
@@ -196,8 +199,12 @@ from .diagonal_scatter import diagonal_scatter
 from .div import div_mode, div_mode_, floor_divide, floor_divide_, true_divide_out
 from .dropout import dropout, dropout_backward  # noqa: F401
 from .einsum import einsum
-from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
-from .embedding_bag_backward import _embedding_bag_backward
+from .embedding_bag import (
+    _embedding_bag,
+    _embedding_bag_forward_only,
+    embedding_bag_forward_only,
+)
+from .embedding_bag_backward import _embedding_bag_backward, embedding_bag_backward
 from .embedding_renorm_ import embedding_renorm_
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
@@ -503,6 +510,7 @@ __all__ = [
     "_upsample_bilinear2d_aa",
     "_upsample_nearest_exact2d_backward",
     "_weight_norm",
+    "adaptive_avg_pool3d_backward",
     "adaptive_max_pool3d_backward",
     "add",
     "add_",
@@ -558,6 +566,8 @@ __all__ = [
     "div_mode_",
     "dropout",
     "einsum",
+    "embedding_bag_backward",
+    "embedding_bag_forward_only",
     "embedding_renorm_",
     "erfinv",
     "erfinv_",

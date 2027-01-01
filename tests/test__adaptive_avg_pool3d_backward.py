@@ -94,7 +94,7 @@ def test_adaptive_avg_pool3d_backward(shape, output_size, dtype):
     )
     snapshots = [_pool3d_input_snapshot(value) for value in (grad_output, inp)]
     try:
-        actual = flag_gems._adaptive_avg_pool3d_backward(grad_output, inp)
+        actual = flag_gems.adaptive_avg_pool3d_backward(grad_output, inp)
     finally:
         for value, (metadata, contents) in zip((grad_output, inp), snapshots):
             after_metadata, after_contents = _pool3d_input_snapshot(value)

@@ -43,7 +43,7 @@ from .arctanh_ import arctanh_
 from .argmax import argmax
 from .argsort import argsort
 from .asinh_ import asinh_
-from .assert_async import _assert_async
+from .assert_async import _assert_async, assert_async
 from .atan import atan, atan_
 from .attention import (  # noqa: F401
     ScaleDotProductAttention,
@@ -273,6 +273,8 @@ from .segment_reduce import (
     _segment_reduce_backward,
     _segment_reduce_backward_out,
     segment_reduce,
+    segment_reduce_backward,
+    segment_reduce_backward_out,
     segment_reduce_out,
 )
 from .select_scatter import select_scatter
@@ -316,7 +318,10 @@ from .uniform import uniform_
 from .unique import _unique2
 from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
-from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
+from .upsample_bicubic2d_aa_backward import (
+    _upsample_bicubic2d_aa_backward,
+    upsample_bicubic2d_aa_backward,
+)
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .var import var, var_correction, var_dim
@@ -387,6 +392,7 @@ __all__ = [
     "argmax",
     "argsort",
     "asinh_",
+    "assert_async",
     "atan",
     "atan_",
     "avg_pool2d",
@@ -676,6 +682,8 @@ __all__ = [
     "scatter_reduce_",
     "scatter_reduce_out",
     "segment_reduce",
+    "segment_reduce_backward",
+    "segment_reduce_backward_out",
     "segment_reduce_out",
     "select_scatter",
     "selu",
@@ -745,6 +753,7 @@ __all__ = [
     "uniform_",
     "unique_consecutive",
     "unique_dim",
+    "upsample_bicubic2d_aa_backward",
     "upsample_linear1d",
     "upsample_nearest2d",
     "var",

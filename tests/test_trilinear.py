@@ -29,7 +29,7 @@ _NVIDIA_ONLY = pytest.mark.skipif(
 def _run_backward_case(inputs, expands, sumdim):
     res_inputs = tuple(t.detach().requires_grad_() for t in inputs)
     ref_inputs = tuple(t.detach().clone().requires_grad_() for t in inputs)
-    res_out = flag_gems._trilinear(*res_inputs, *expands, sumdim, unroll_dim=0)
+    res_out = flag_gems.trilinear(*res_inputs, *expands, sumdim, unroll_dim=0)
     ref_out = torch._trilinear(*ref_inputs, *expands, sumdim, unroll_dim=0)
     grad = torch.randn_like(res_out)
     res_grads = torch.autograd.grad(res_out, res_inputs, grad)
@@ -154,7 +154,7 @@ def test_trilinear_backward_registered_dispatch(dtype):
     lib = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
-        flag_gems.only_enable(lib=lib, include=["_trilinear"])
+        flag_gems.only_enable(lib=lib, include=["trilinear"])
         out = torch._trilinear(*inputs, [], [], [], [], unroll_dim=1)
         assert "TrilinearFunction" in type(out.grad_fn).__name__
         grads = torch.autograd.grad(out, inputs, grad)
@@ -183,7 +183,7 @@ def test_trilinear_backward_fused_kernel_count(dtype):
         torch.randn((4096,), dtype=dtype, device=flag_gems.device, requires_grad=True)
         for _ in range(3)
     )
-    out = flag_gems._trilinear(*inputs, [], [], [], [], unroll_dim=1)
+    out = flag_gems.trilinear(*inputs, [], [], [], [], unroll_dim=1)
     grad = torch.randn_like(out)
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         torch.autograd.grad(out, inputs, grad)
@@ -214,7 +214,7 @@ def test_trilinear_basic(shape, dtype):
     ref_i3 = utils.to_reference(res_i3)
 
     ref_out = torch._trilinear(ref_i1, ref_i2, ref_i3, [], [], [], [], unroll_dim=1)
-    res_out = flag_gems._trilinear(res_i1, res_i2, res_i3, [], [], [], [], unroll_dim=1)
+    res_out = flag_gems.trilinear(res_i1, res_i2, res_i3, [], [], [], [], unroll_dim=1)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -239,16 +239,14 @@ def test_trilinear_with_reduction(dtype):
 
     # Test reduction along last dimension
     ref_out = torch._trilinear(ref_i1, ref_i2, ref_i3, [], [], [], [2], unroll_dim=1)
-    res_out = flag_gems._trilinear(
-        res_i1, res_i2, res_i3, [], [], [], [2], unroll_dim=1
-    )
+    res_out = flag_gems.trilinear(res_i1, res_i2, res_i3, [], [], [], [2], unroll_dim=1)
     # Use higher atol for float16 due to accumulated precision errors
     atol = 0.005 if dtype == torch.float16 else 0.0001
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[2], atol=atol)
 
     # Test reduction along multiple dimensions
     ref_out = torch._trilinear(ref_i1, ref_i2, ref_i3, [], [], [], [1, 2], unroll_dim=1)
-    res_out = flag_gems._trilinear(
+    res_out = flag_gems.trilinear(
         res_i1, res_i2, res_i3, [], [], [], [1, 2], unroll_dim=1
     )
     atol = 0.005 if dtype == torch.float16 else 0.0001
@@ -270,7 +268,7 @@ def test_trilinear_broadcast(dtype):
     ref_i3 = utils.to_reference(res_i3)
 
     ref_out = torch._trilinear(ref_i1, ref_i2, ref_i3, [], [], [], [], unroll_dim=1)
-    res_out = flag_gems._trilinear(res_i1, res_i2, res_i3, [], [], [], [], unroll_dim=1)
+    res_out = flag_gems.trilinear(res_i1, res_i2, res_i3, [], [], [], [], unroll_dim=1)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -291,9 +289,7 @@ def test_trilinear_large_reduction(dtype):
     ref_i3 = utils.to_reference(res_i3)
 
     ref_out = torch._trilinear(ref_i1, ref_i2, ref_i3, [], [], [], [1], unroll_dim=1)
-    res_out = flag_gems._trilinear(
-        res_i1, res_i2, res_i3, [], [], [], [1], unroll_dim=1
-    )
+    res_out = flag_gems.trilinear(res_i1, res_i2, res_i3, [], [], [], [1], unroll_dim=1)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[1])
 
@@ -318,7 +314,7 @@ def test_trilinear_out(shape, dtype):
     torch.ops.aten._trilinear.out(
         ref_i1, ref_i2, ref_i3, [], [], [], [], 1, out=ref_out
     )
-    flag_gems._trilinear_out(
+    flag_gems.trilinear_out(
         res_i1, res_i2, res_i3, [], [], [], [], unroll_dim=1, out=res_out
     )
 
@@ -345,7 +341,7 @@ def test_trilinear_backward_regressions(case):
     )
     args = (*inputs, [2], [1], [0], dims)
     expected_out = torch._trilinear(*args, unroll_dim=0)
-    actual_out = flag_gems._trilinear(*args, unroll_dim=0)
+    actual_out = flag_gems.trilinear(*args, unroll_dim=0)
 
     def loss(output):
         if case == "negative":

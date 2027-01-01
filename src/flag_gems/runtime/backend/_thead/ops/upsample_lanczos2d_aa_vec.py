@@ -18,6 +18,7 @@
 
 import logging
 import math
+import warnings
 from typing import Optional, Sequence
 
 import torch
@@ -377,7 +378,7 @@ def _taps(scale):
     return support, int(math.ceil(support)) * 2 + 1
 
 
-def _upsample_lanczos2d_aa_vec(
+def upsample_lanczos2d_aa_vec(
     input: torch.Tensor,
     output_size: Optional[Sequence[int]],
     align_corners: bool,
@@ -546,3 +547,19 @@ def _upsample_lanczos2d_aa_vec(
         BLOCK_W=bw,
     )
     return out
+
+
+def _upsample_lanczos2d_aa_vec(
+    input: torch.Tensor,
+    output_size: Optional[Sequence[int]],
+    align_corners: bool,
+    scale_factors: Optional[Sequence[float]],
+):
+    warnings.warn(
+        "_upsample_lanczos2d_aa_vec is deprecated "
+        "and will be removed in a future release; "
+        "use upsample_lanczos2d_aa_vec instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return upsample_lanczos2d_aa_vec(input, output_size, align_corners, scale_factors)

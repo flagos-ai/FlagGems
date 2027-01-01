@@ -66,7 +66,7 @@ def test_assert_async():
         ],
     )
 
-    bench.set_gems(flag_gems._assert_async)
+    bench.set_gems(flag_gems.assert_async)
     bench.run()
 
 
@@ -85,5 +85,5 @@ def test__assert_async():
         ],
     )
 
-    bench.set_gems(flag_gems._assert_async)
+    bench.set_gems(flag_gems.assert_async)
     bench.run()

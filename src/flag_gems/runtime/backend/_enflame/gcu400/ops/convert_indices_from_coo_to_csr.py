@@ -36,6 +36,7 @@ trailing rows simply stay empty.
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -107,14 +108,14 @@ def _check_size(size):
     return size
 
 
-def _convert_indices_from_coo_to_csr(self, size, *, out_int32=False, out=None):
+def convert_indices_from_coo_to_csr(self, size, *, out_int32=False, out=None):
     """Convert a COO row-index vector into CSR row pointers.
 
-    ``aten::_convert_indices_from_coo_to_csr(Tensor self, int size,
+    ``aten::convert_indices_from_coo_to_csr(Tensor self, int size,
     *, bool out_int32=False) -> Tensor``. The result has length ``size + 1``
     and is int64 unless ``out_int32=True``.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _CONVERT_INDICES_FROM_COO_TO_CSR")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVERT_INDICES_FROM_COO_TO_CSR")
     inp = self
     if not isinstance(inp, torch.Tensor):
         raise TypeError(
@@ -191,12 +192,34 @@ def _convert_indices_from_coo_to_csr(self, size, *, out_int32=False, out=None):
     return out
 
 
-def _convert_indices_from_coo_to_csr_out(self, size, *, out_int32=False, out):
+def convert_indices_from_coo_to_csr_out(self, size, *, out_int32=False, out):
     """``aten::_convert_indices_from_coo_to_csr.out``: write into ``out``."""
-    logger.debug("GEMS_ENFLAME_GCU400 _CONVERT_INDICES_FROM_COO_TO_CSR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVERT_INDICES_FROM_COO_TO_CSR_OUT")
     if not isinstance(out, torch.Tensor):
         raise TypeError(
             "_convert_indices_from_coo_to_csr.out: out must be a Tensor, got "
             f"{type(out).__name__}"
         )
-    return _convert_indices_from_coo_to_csr(self, size, out_int32=out_int32, out=out)
+    return convert_indices_from_coo_to_csr(self, size, out_int32=out_int32, out=out)
+
+
+def _convert_indices_from_coo_to_csr(self, size, *, out_int32=False, out=None):
+    warnings.warn(
+        "_convert_indices_from_coo_to_csr is deprecated "
+        "and will be removed in a future release; "
+        "use convert_indices_from_coo_to_csr instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return convert_indices_from_coo_to_csr(self, size, out_int32=out_int32, out=out)
+
+
+def _convert_indices_from_coo_to_csr_out(self, size, *, out_int32=False, out):
+    warnings.warn(
+        "_convert_indices_from_coo_to_csr_out is deprecated "
+        "and will be removed in a future release; "
+        "use convert_indices_from_coo_to_csr_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return convert_indices_from_coo_to_csr_out(self, size, out_int32=out_int32, out=out)

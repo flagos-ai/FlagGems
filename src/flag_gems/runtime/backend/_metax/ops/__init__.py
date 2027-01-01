@@ -30,7 +30,11 @@ from .convolution_double_backward import _convolution_double_backward
 from .cross_attention import cross_attention
 from .cumprod_backward import cumprod_backward
 from .dequantize import dequantize
-from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
+from .embedding_bag import (
+    _embedding_bag,
+    _embedding_bag_forward_only,
+    embedding_bag_forward_only,
+)
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .exponential_ import exponential_
@@ -360,6 +364,7 @@ __all__ = [
     "cross_attention",
     "cumprod_backward",
     "dequantize",
+    "embedding_bag_forward_only",
     "erfinv",
     "erfinv_",
     "exponential_",

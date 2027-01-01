@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from ._adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
-from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
@@ -187,6 +186,10 @@ from ._scaled_dot_product_attention_math_for_mps import (
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
 from .adaptive_avg_pool2d_backward import adaptive_avg_pool2d_backward
+from .adaptive_avg_pool3d_backward import (
+    _adaptive_avg_pool3d_backward,
+    adaptive_avg_pool3d_backward,
+)
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
@@ -242,8 +245,12 @@ from .div import (
     trunc_divide_,
 )
 from .divide import divide
-from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
-from .embedding_bag_backward import _embedding_bag_backward
+from .embedding_bag import (
+    _embedding_bag,
+    _embedding_bag_forward_only,
+    embedding_bag_forward_only,
+)
+from .embedding_bag_backward import _embedding_bag_backward, embedding_bag_backward
 from .embedding_bag_dense_backward import embedding_bag_dense_backward
 from .expand_copy import expand_copy
 from .exponential import exponential
@@ -415,6 +422,8 @@ from .swiglu import swiglu
 from .thnn_fused_gru_cell_backward import (
     _thnn_fused_gru_cell_backward,
     _thnn_fused_gru_cell_backward_out,
+    thnn_fused_gru_cell_backward,
+    thnn_fused_gru_cell_backward_out,
 )
 from .tile import tile
 from .topk import topk  # noqa: F401
@@ -577,6 +586,7 @@ __all__ = [
     "_thnn_fused_lstm_cell",
     "_unique2",
     "adaptive_avg_pool2d_backward",
+    "adaptive_avg_pool3d_backward",
     "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
     "addmm",
@@ -628,7 +638,9 @@ __all__ = [
     "div_mode",
     "div_mode_",
     "divide",
+    "embedding_bag_backward",
     "embedding_bag_dense_backward",
+    "embedding_bag_forward_only",
     "expand_copy",
     "exponential",
     "exponential_",
@@ -805,6 +817,8 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_v",
     "split_with_sizes_copy",
     "swiglu",
+    "thnn_fused_gru_cell_backward",
+    "thnn_fused_gru_cell_backward_out",
     "tile",
     "topk",
     "topk_w8a16_fp8",

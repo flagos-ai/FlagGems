@@ -779,7 +779,7 @@ def test_embedding_bag_backward_iluvatar_max(dtype_name, shape):
         valid = (invalid_max > 0) & (invalid_max < rows) & (counts[:, None] > 0)
         destination = invalid_max * dim + feature
         expected_grad.view(-1).index_add_(0, destination[valid], grad.float()[valid])
-        actual_grad = flag_gems._embedding_bag_backward(
+        actual_grad = flag_gems.embedding_bag_backward(
             grad_gpu,
             indices_gpu,
             offsets_gpu,
@@ -833,7 +833,7 @@ def test_embedding_bag_backward_iluvatar_masked_indices(
         for got, ref in zip(actual, expected):
             torch.testing.assert_close(got, ref)
         grad = torch.ones_like(actual[0])
-        backward = flag_gems._embedding_bag_backward
+        backward = flag_gems.embedding_bag_backward
         got = backward(
             grad, indices, offsets, *actual[1:], 6, False, mode, sparse, None, padding
         )

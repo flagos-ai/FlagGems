@@ -39,6 +39,7 @@ through the JIT binder, which is a measurable share of the time on tiny shapes.
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -413,7 +414,7 @@ def _launch(grad_hy, workspace, has_bias, gin, ghid, ghx, gib, ghb):
             )
 
 
-def _thnn_fused_gru_cell_backward(
+def thnn_fused_gru_cell_backward(
     grad_hy,
     workspace,
     has_bias,
@@ -423,7 +424,7 @@ def _thnn_fused_gru_cell_backward(
     out3=None,
     out4=None,
 ):
-    logger.debug("GEMS_HYGON _THNN_FUSED_GRU_CELL_BACKWARD")
+    logger.debug("GEMS_HYGON THNN_FUSED_GRU_CELL_BACKWARD")
     _validate_inputs(grad_hy, workspace)
     batch_size, hidden_size = grad_hy.shape
     dtype = grad_hy.dtype
@@ -477,9 +478,40 @@ def _thnn_fused_gru_cell_backward(
     return (gin, ghid, ghx, gib, ghb)
 
 
+def thnn_fused_gru_cell_backward_out(
+    grad_hy, workspace, has_bias, out0, out1, out2, out3, out4
+):
+    logger.debug("GEMS_HYGON THNN_FUSED_GRU_CELL_BACKWARD_OUT")
+    return thnn_fused_gru_cell_backward(
+        grad_hy, workspace, has_bias, out0, out1, out2, out3, out4
+    )
+
+
+def _thnn_fused_gru_cell_backward(
+    grad_hy, workspace, has_bias, out0=None, out1=None, out2=None, out3=None, out4=None
+):
+    warnings.warn(
+        "_thnn_fused_gru_cell_backward is deprecated "
+        "and will be removed in a future release; "
+        "use thnn_fused_gru_cell_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return thnn_fused_gru_cell_backward(
+        grad_hy, workspace, has_bias, out0, out1, out2, out3, out4
+    )
+
+
 def _thnn_fused_gru_cell_backward_out(
     grad_hy, workspace, has_bias, out0, out1, out2, out3, out4
 ):
-    return _thnn_fused_gru_cell_backward(
+    warnings.warn(
+        "_thnn_fused_gru_cell_backward_out is deprecated "
+        "and will be removed in a future release; "
+        "use thnn_fused_gru_cell_backward_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return thnn_fused_gru_cell_backward_out(
         grad_hy, workspace, has_bias, out0, out1, out2, out3, out4
     )

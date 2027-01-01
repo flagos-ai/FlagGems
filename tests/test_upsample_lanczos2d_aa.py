@@ -141,7 +141,7 @@ def _assert_close(result, reference, dtype):
 def _run_functional_candidate(inp, output_size, align_corners=False):
     candidate = getattr(flag_gems, "upsample_lanczos2d_aa", None)
     if candidate is None:
-        candidate = flag_gems._upsample_lanczos2d_aa
+        candidate = flag_gems.upsample_lanczos2d_aa
     result = candidate(inp, output_size, align_corners)
     assert result.device == inp.device
     assert result.dtype == inp.dtype
@@ -221,7 +221,7 @@ def test_upsample_lanczos2d_aa_out(noncontiguous):
         out = torch.empty((1, 2, 13, 11), device=flag_gems.device).transpose(-1, -2)
     else:
         out = torch.empty(0, device=flag_gems.device)
-    result = flag_gems._upsample_lanczos2d_aa_out(input, (11, 13), out=out)
+    result = flag_gems.upsample_lanczos2d_aa_out(input, (11, 13), out=out)
     assert result is out
     _assert_close(result, reference, torch.float32)
 
@@ -241,7 +241,7 @@ def test_upsample_lanczos2d_aa_vec(use_scale_factors):
     reference = _reference(
         utils.to_reference(input), output_size, False, scales[0], scales[1]
     )
-    result = flag_gems._upsample_lanczos2d_aa_vec(input, *args)
+    result = flag_gems.upsample_lanczos2d_aa_vec(input, *args)
     _assert_close(result, reference, torch.float32)
 
 
@@ -252,7 +252,7 @@ def test_upsample_lanczos2d_aa_vec(use_scale_factors):
 def test_upsample_lanczos2d_aa_vec_requires_one_size(output_size, scale_factors):
     input = torch.randn((1, 2, 8, 10), device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        flag_gems._upsample_lanczos2d_aa_vec(input, output_size, False, scale_factors)
+        flag_gems.upsample_lanczos2d_aa_vec(input, output_size, False, scale_factors)
 
 
 @pytest.mark.upsample_lanczos2d_aa

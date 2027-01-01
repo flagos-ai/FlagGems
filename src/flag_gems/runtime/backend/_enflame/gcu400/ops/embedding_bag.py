@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import warnings
 from functools import lru_cache
 
 import torch
@@ -613,7 +614,7 @@ def _embedding_bag(
     )
 
 
-def _embedding_bag_forward_only(
+def embedding_bag_forward_only(
     weight,
     indices,
     offsets,
@@ -624,7 +625,7 @@ def _embedding_bag_forward_only(
     include_last_offset=False,
     padding_idx=-1,
 ):
-    logger.debug("GEMS_ENFLAME_GCU400 _EMBEDDING_BAG_FORWARD_ONLY")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_BAG_FORWARD_ONLY")
     return _embedding_bag_impl(
         weight,
         indices,
@@ -665,4 +666,35 @@ def embedding_bag(
         per_sample_weights,
         include_last_offset,
         -1,
+    )
+
+
+def _embedding_bag_forward_only(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+):
+    warnings.warn(
+        "_embedding_bag_forward_only is deprecated "
+        "and will be removed in a future release; "
+        "use embedding_bag_forward_only instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return embedding_bag_forward_only(
+        weight,
+        indices,
+        offsets,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        include_last_offset,
+        padding_idx,
     )

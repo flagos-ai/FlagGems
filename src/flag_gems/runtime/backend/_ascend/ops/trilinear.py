@@ -105,7 +105,7 @@ def _trilinear_compute(i1, i2, i3, expand1, expand2, expand3, sumdim):
     return prod
 
 
-def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
+def trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
     """Compute the trilinear product exp(A)-style 3-way tensor product.
 
     Broadcasts ``i1``/``i2``/``i3`` (after applying the ``expand*`` unsqueeze
@@ -113,7 +113,7 @@ def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
     and sums over ``sumdim``. ``unroll_dim`` does not affect the mathematical
     result and is accepted for aten signature compatibility.
     """
-    logger.debug("GEMS _TRILINEAR")
+    logger.debug("GEMS_ASCEND TRILINEAR")
     if not (
         isinstance(i1, torch.Tensor)
         and isinstance(i2, torch.Tensor)
@@ -139,9 +139,9 @@ def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
     return _trilinear_compute(i1, i2, i3, expand1, expand2, expand3, sumdim)
 
 
-def _trilinear_out(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1, *, out):
+def trilinear_out(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1, *, out):
     """Out variant of :func:`_trilinear` writing the result into ``out``."""
-    logger.debug("GEMS _TRILINEAR_OUT")
+    logger.debug("GEMS_ASCEND TRILINEAR_OUT")
     if not (
         isinstance(i1, torch.Tensor)
         and isinstance(i2, torch.Tensor)
@@ -173,3 +173,27 @@ def _trilinear_out(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1, 
         out.resize_(result.shape)
     copy_(out, result)
     return out
+
+
+def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
+    warnings.warn(
+        "_trilinear is deprecated "
+        "and will be removed in a future release; "
+        "use trilinear instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim)
+
+
+def _trilinear_out(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1, *, out):
+    warnings.warn(
+        "_trilinear_out is deprecated "
+        "and will be removed in a future release; "
+        "use trilinear_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return trilinear_out(
+        i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim, out=out
+    )

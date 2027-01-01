@@ -25,6 +25,7 @@ out-of-bounds fallback paths are kept from the generic implementation.
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -108,9 +109,9 @@ def _launch_flat_copy(src: torch.Tensor, dst: torch.Tensor) -> None:
     )
 
 
-def _fw_primal_copy(self: torch.Tensor, level: int) -> torch.Tensor:
+def fw_primal_copy(self: torch.Tensor, level: int) -> torch.Tensor:
     """``aten::_fw_primal_copy``: fresh copy of ``self`` (``level`` unused)."""
-    logger.debug("GEMS_KUNLUNXIN _FW_PRIMAL_COPY")
+    logger.debug("GEMS_KUNLUNXIN FW_PRIMAL_COPY")
     if not self.is_contiguous() and self.dim() > _MAXD:
         return self.contiguous()
     numel = self.numel()
@@ -134,11 +135,11 @@ def _fw_primal_copy(self: torch.Tensor, level: int) -> torch.Tensor:
     return out
 
 
-def _fw_primal_copy_out(
+def fw_primal_copy_out(
     self: torch.Tensor, level: int, *, out: torch.Tensor
 ) -> torch.Tensor:
     """``aten::_fw_primal_copy.out``: copy ``self`` into ``out``."""
-    logger.debug("GEMS_KUNLUNXIN _FW_PRIMAL_COPY_OUT")
+    logger.debug("GEMS_KUNLUNXIN FW_PRIMAL_COPY_OUT")
     if out.dtype != self.dtype:
         raise RuntimeError("_fw_primal_copy.out: dtype of input and output must match.")
     if out.device != self.device:
@@ -168,3 +169,25 @@ def _fw_primal_copy_out(
     if dst.data_ptr() != out.data_ptr():
         out.copy_(dst)
     return out
+
+
+def _fw_primal_copy(self: torch.Tensor, level: int):
+    warnings.warn(
+        "_fw_primal_copy is deprecated "
+        "and will be removed in a future release; "
+        "use fw_primal_copy instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return fw_primal_copy(self, level)
+
+
+def _fw_primal_copy_out(self: torch.Tensor, level: int, *, out: torch.Tensor):
+    warnings.warn(
+        "_fw_primal_copy_out is deprecated "
+        "and will be removed in a future release; "
+        "use fw_primal_copy_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return fw_primal_copy_out(self, level, out=out)

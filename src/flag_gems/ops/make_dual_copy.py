@@ -30,6 +30,7 @@ every element of the returned tensor.
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -164,7 +165,7 @@ def _make_dual_copy(
     return out
 
 
-def _make_dual_copy_out(
+def make_dual_copy_out(
     primal: torch.Tensor, tangent: torch.Tensor, level: int, *, out: torch.Tensor
 ) -> torch.Tensor:
     """Write a copy of ``primal`` into ``out`` and return ``out``.
@@ -190,3 +191,16 @@ def _make_dual_copy_out(
         return out
     _strided_copy(primal, out)
     return out
+
+
+def _make_dual_copy_out(
+    primal: torch.Tensor, tangent: torch.Tensor, level: int, *, out: torch.Tensor
+):
+    warnings.warn(
+        "_make_dual_copy_out is deprecated "
+        "and will be removed in a future release; "
+        "use make_dual_copy_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return make_dual_copy_out(primal, tangent, level, out=out)

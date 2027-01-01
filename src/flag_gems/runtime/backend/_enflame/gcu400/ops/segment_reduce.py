@@ -14,6 +14,7 @@
 
 import logging
 import math
+import warnings
 
 import torch
 import triton
@@ -1894,7 +1895,7 @@ def segment_reduce_out(
     return out
 
 
-def _segment_reduce_backward(
+def segment_reduce_backward(
     grad,
     output,
     data,
@@ -1906,7 +1907,7 @@ def _segment_reduce_backward(
     initial=None,
     out_buffer=None,
 ):
-    logger.debug("GEMS_ENFLAME_GCU400 _SEGMENT_REDUCE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SEGMENT_REDUCE_BACKWARD")
     # out_buffer lets the *_out variants receive the kernel result in place
     # instead of computing a temporary plus a full copy_.
     reuse_buffer = (
@@ -2012,7 +2013,7 @@ def _segment_reduce_backward(
     return grad_input
 
 
-def _segment_reduce_backward_out(
+def segment_reduce_backward_out(
     grad,
     output,
     data,
@@ -2024,11 +2025,11 @@ def _segment_reduce_backward_out(
     initial=None,
     out,
 ):
-    logger.debug("GEMS_ENFLAME_GCU400 _SEGMENT_REDUCE_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SEGMENT_REDUCE_BACKWARD_OUT")
     buffer = None
     if out.is_contiguous() and out.dtype == grad.dtype and out.numel() == data.numel():
         buffer = out.reshape(-1)
-    result = _segment_reduce_backward(
+    result = segment_reduce_backward(
         grad,
         output,
         data,
@@ -2044,3 +2045,58 @@ def _segment_reduce_backward_out(
     if result.data_ptr() != out.data_ptr():
         out.copy_(result)
     return out
+
+
+def _segment_reduce_backward(
+    grad,
+    output,
+    data,
+    reduce,
+    *,
+    lengths=None,
+    offsets=None,
+    axis=0,
+    initial=None,
+    out_buffer=None,
+):
+    warnings.warn(
+        "_segment_reduce_backward is deprecated "
+        "and will be removed in a future release; "
+        "use segment_reduce_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return segment_reduce_backward(
+        grad,
+        output,
+        data,
+        reduce,
+        lengths=lengths,
+        offsets=offsets,
+        axis=axis,
+        initial=initial,
+        out_buffer=out_buffer,
+    )
+
+
+def _segment_reduce_backward_out(
+    grad, output, data, reduce, *, lengths=None, offsets=None, axis=0, initial=None, out
+):
+    warnings.warn(
+        "_segment_reduce_backward_out is deprecated "
+        "and will be removed in a future release; "
+        "use segment_reduce_backward_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return segment_reduce_backward_out(
+        grad,
+        output,
+        data,
+        reduce,
+        lengths=lengths,
+        offsets=offsets,
+        axis=axis,
+        initial=initial,
+        out=out,
+    )

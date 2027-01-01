@@ -46,7 +46,7 @@ def test_make_per_tensor_quantized_tensor(shape, dtype):
 
     ref_inp = utils.to_reference(inp)
     ref_out = _ref(ref_inp, 0.25, 7)
-    res_out = flag_gems._make_per_tensor_quantized_tensor(inp, 0.25, 7)
+    res_out = flag_gems.make_per_tensor_quantized_tensor(inp, 0.25, 7)
 
     assert res_out.shape == ref_out.shape
     assert res_out.dtype == ref_out.dtype
@@ -62,7 +62,7 @@ def test_make_per_tensor_quantized_tensor_noncontiguous():
 
     ref_inp = utils.to_reference(inp)
     ref_out = _ref(ref_inp, 1.5, 0)
-    res_out = flag_gems._make_per_tensor_quantized_tensor(inp, 1.5, 0)
+    res_out = flag_gems.make_per_tensor_quantized_tensor(inp, 1.5, 0)
 
     assert res_out.shape == ref_out.shape
     utils.gems_assert_equal(res_out.int_repr(), ref_out.int_repr())
@@ -72,7 +72,7 @@ def test_make_per_tensor_quantized_tensor_noncontiguous():
 def test_make_per_tensor_quantized_tensor_empty():
     inp = torch.empty((0, 4), dtype=torch.uint8, device=flag_gems.device)
 
-    res_out = flag_gems._make_per_tensor_quantized_tensor(inp, 2.0, 5)
+    res_out = flag_gems.make_per_tensor_quantized_tensor(inp, 2.0, 5)
 
     assert tuple(res_out.shape) == (0, 4)
     assert res_out.dtype == torch.quint8
@@ -93,7 +93,7 @@ def test_make_per_tensor_quantized_tensor_out():
         scale=0.5,
         zero_point=3,
     )
-    res_ret = flag_gems._make_per_tensor_quantized_tensor_out(inp, 0.5, 3, out=res_out)
+    res_ret = flag_gems.make_per_tensor_quantized_tensor_out(inp, 0.5, 3, out=res_out)
 
     assert res_ret is res_out
     utils.gems_assert_equal(res_out.int_repr(), ref_out.int_repr())

@@ -109,7 +109,7 @@ def test_padded_dense_to_jagged_forward(dtype, offset_dtype):
     benchmark = PaddedDenseToJaggedForwardBenchmark(
         op_name="padded_dense_to_jagged_forward",
         torch_op=torch.ops.aten._padded_dense_to_jagged_forward,
-        gems_op=flag_gems._padded_dense_to_jagged_forward,
+        gems_op=flag_gems.padded_dense_to_jagged_forward,
         dtypes=[dtype],
     )
     benchmark.offset_dtype = offset_dtype

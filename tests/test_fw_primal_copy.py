@@ -37,7 +37,7 @@ def test_fw_primal_copy(shape, dtype):
         ref_inp = utils.to_reference(res_inp).clone()
         ref_out = torch.ops.aten._fw_primal_copy(ref_inp, 0)
 
-    res_out = flag_gems._fw_primal_copy(res_inp, 0)
+    res_out = flag_gems.fw_primal_copy(res_inp, 0)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -49,7 +49,7 @@ def test_fw_primal_copy_int(shape, dtype):
     res_inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
     ref_out = utils.to_reference(res_inp).clone()
 
-    res_out = flag_gems._fw_primal_copy(res_inp, 0)
+    res_out = flag_gems.fw_primal_copy(res_inp, 0)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -62,7 +62,7 @@ def test_fw_primal_copy_noncontiguous():
         ref_inp = utils.to_reference(res_inp).clone()
         ref_out = torch.ops.aten._fw_primal_copy(ref_inp, 0)
 
-    res_out = flag_gems._fw_primal_copy(res_inp, 0)
+    res_out = flag_gems.fw_primal_copy(res_inp, 0)
 
     assert res_out.is_contiguous()
     utils.gems_assert_close(res_out, ref_out, torch.float32)
@@ -78,7 +78,7 @@ def test_fw_primal_copy_out():
         ref_inp = utils.to_reference(res_inp).clone()
         ref_out = torch.empty_like(ref_inp)
         torch.ops.aten._fw_primal_copy.out(ref_inp, 0, out=ref_out)
-    res_ret = flag_gems._fw_primal_copy_out(res_inp, 0, out=res_out)
+    res_ret = flag_gems.fw_primal_copy_out(res_inp, 0, out=res_out)
 
     assert res_ret is res_out
     utils.gems_assert_close(res_out, ref_out, torch.float32)
@@ -132,7 +132,7 @@ def test_fw_primal_copy_high_rank(rank, kind):
         ref_inp = _ref_source(res_inp).clone()
         ref_out = torch.ops.aten._fw_primal_copy(ref_inp, 0)
 
-    res_out = flag_gems._fw_primal_copy(res_inp, 0)
+    res_out = flag_gems.fw_primal_copy(res_inp, 0)
 
     assert res_out.is_contiguous()
     assert res_out.shape == ref_out.shape
@@ -158,7 +158,7 @@ def test_fw_primal_copy_out_high_rank(rank, kind, contiguous_out):
         ref_out = _empty_out_like(ref_inp, contiguous_out)
         torch.ops.aten._fw_primal_copy.out(ref_inp, 0, out=ref_out)
 
-    res_ret = flag_gems._fw_primal_copy_out(res_inp, 0, out=res_out)
+    res_ret = flag_gems.fw_primal_copy_out(res_inp, 0, out=res_out)
 
     assert res_ret is res_out
     assert res_out.shape == ref_out.shape

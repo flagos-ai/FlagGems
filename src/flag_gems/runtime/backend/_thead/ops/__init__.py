@@ -13,7 +13,6 @@
 # limitations under the License.
 
 
-from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._conv_depthwise2d import _conv_depthwise2d
 from ._flash_attention_forward import _flash_attention_forward
 from ._resize_output_ import _resize_output_
@@ -22,6 +21,10 @@ from ._scaled_dot_product_fused_attention_overrideable import (
 )
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
+from .adaptive_avg_pool3d_backward import (
+    _adaptive_avg_pool3d_backward,
+    adaptive_avg_pool3d_backward,
+)
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .addmm import addmm, addmm_out
@@ -52,7 +55,11 @@ from .cudnn_batch_norm_backward import (  # noqa: F401
 )
 from .cudnn_convolution import cudnn_convolution
 from .diagonal_scatter import diagonal_scatter
-from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
+from .embedding_bag import (
+    _embedding_bag,
+    _embedding_bag_forward_only,
+    embedding_bag_forward_only,
+)
 from .embedding_dense_backward import embedding_dense_backward
 from .erfc import erfc
 from .flash_attention_backward import flash_attention_backward
@@ -142,7 +149,10 @@ from .tile import tile
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .unbind_copy import unbind_copy
-from .upsample_lanczos2d_aa_vec import _upsample_lanczos2d_aa_vec
+from .upsample_lanczos2d_aa_vec import (
+    _upsample_lanczos2d_aa_vec,
+    upsample_lanczos2d_aa_vec,
+)
 
 __all__ = [
     "_adaptive_avg_pool3d_backward",
@@ -158,6 +168,7 @@ __all__ = [
     "_unsafe_masked_index_put_accumulate",
     "_upsample_lanczos2d_aa_vec",
     "_upsample_nearest_exact2d_backward",
+    "adaptive_avg_pool3d_backward",
     "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
     "addmm",
@@ -184,6 +195,7 @@ __all__ = [
     "cudnn_batch_norm_backward",
     "cudnn_convolution",
     "diagonal_scatter",
+    "embedding_bag_forward_only",
     "embedding_dense_backward",
     "erfc",
     "flash_attention_backward",
@@ -268,4 +280,5 @@ __all__ = [
     "triangular_solve",
     "triangular_solve_out",
     "unbind_copy",
+    "upsample_lanczos2d_aa_vec",
 ]

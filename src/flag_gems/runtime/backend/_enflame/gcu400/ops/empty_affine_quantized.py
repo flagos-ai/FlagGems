@@ -14,7 +14,7 @@
 
 """Allocate an uninitialized per-tensor affine quantized tensor.
 
-``aten::_empty_affine_quantized(size, *, dtype, layout, device, pin_memory,
+``aten::empty_affine_quantized(size, *, dtype, layout, device, pin_memory,
 scale, zero_point, memory_format)`` is a factory with **no tensor argument**:
 it allocates fresh storage and attaches the per-tensor quantizer described by
 ``scale`` / ``zero_point``.  The buffer is uninitialized by contract, so there
@@ -54,6 +54,7 @@ Semantics of the ``.out`` variant, pinned against the native CPU ``.out`` on
 """
 
 import logging
+import warnings
 
 import torch
 
@@ -65,7 +66,7 @@ _NATIVE_FACTORY_KEY = torch._C.DispatchKeySet(torch._C.DispatchKey.QuantizedCPU)
 _NATIVE_FACTORY = torch.ops.aten._empty_affine_quantized.default
 
 
-def _empty_affine_quantized(
+def empty_affine_quantized(
     size,
     *,
     dtype=None,
@@ -133,7 +134,7 @@ def _empty_affine_quantized_out(
             + type(memory_format).__name__
         )
     size = tuple(size)
-    fresh = _empty_affine_quantized(
+    fresh = empty_affine_quantized(
         list(size),
         dtype=out.dtype,
         device=out.device,
@@ -152,3 +153,33 @@ def _empty_affine_quantized_out(
         )
     out.data = fresh
     return out
+
+
+def _empty_affine_quantized(
+    size,
+    *,
+    dtype=None,
+    layout=None,
+    device=None,
+    pin_memory=None,
+    scale=1.0,
+    zero_point=0,
+    memory_format=torch.contiguous_format,
+):
+    warnings.warn(
+        "_empty_affine_quantized is deprecated "
+        "and will be removed in a future release; "
+        "use empty_affine_quantized instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return empty_affine_quantized(
+        size,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        pin_memory=pin_memory,
+        scale=scale,
+        zero_point=zero_point,
+        memory_format=memory_format,
+    )

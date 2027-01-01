@@ -21,6 +21,7 @@ float32 for every supported dtype.
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -740,10 +741,10 @@ def _launch_gru_cell_backward(
             )
 
 
-def _thnn_fused_gru_cell_backward(
+def thnn_fused_gru_cell_backward(
     grad_hy: torch.Tensor, workspace: torch.Tensor, has_bias: bool
 ):
-    logger.debug("GEMS_KUNLUNXIN _THNN_FUSED_GRU_CELL_BACKWARD")
+    logger.debug("GEMS_KUNLUNXIN THNN_FUSED_GRU_CELL_BACKWARD")
     _validate_inputs(grad_hy, workspace)
     _reject_float64(grad_hy)
     batch_size, hidden_size = grad_hy.shape
@@ -790,7 +791,7 @@ def _thnn_fused_gru_cell_backward(
     )
 
 
-def _thnn_fused_gru_cell_backward_out(
+def thnn_fused_gru_cell_backward_out(
     grad_hy: torch.Tensor,
     workspace: torch.Tensor,
     has_bias: bool,
@@ -801,7 +802,7 @@ def _thnn_fused_gru_cell_backward_out(
     out3: torch.Tensor,
     out4: torch.Tensor,
 ):
-    logger.debug("GEMS_KUNLUNXIN _THNN_FUSED_GRU_CELL_BACKWARD_OUT")
+    logger.debug("GEMS_KUNLUNXIN THNN_FUSED_GRU_CELL_BACKWARD_OUT")
     _validate_inputs(grad_hy, workspace)
     _reject_float64(grad_hy)
     if not has_bias:
@@ -829,3 +830,46 @@ def _thnn_fused_gru_cell_backward_out(
         out4,
     )
     return out0, out1, out2, out3, out4
+
+
+def _thnn_fused_gru_cell_backward(
+    grad_hy: torch.Tensor, workspace: torch.Tensor, has_bias: bool
+):
+    warnings.warn(
+        "_thnn_fused_gru_cell_backward is deprecated "
+        "and will be removed in a future release; "
+        "use thnn_fused_gru_cell_backward instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return thnn_fused_gru_cell_backward(grad_hy, workspace, has_bias)
+
+
+def _thnn_fused_gru_cell_backward_out(
+    grad_hy: torch.Tensor,
+    workspace: torch.Tensor,
+    has_bias: bool,
+    *,
+    out0: torch.Tensor,
+    out1: torch.Tensor,
+    out2: torch.Tensor,
+    out3: torch.Tensor,
+    out4: torch.Tensor,
+):
+    warnings.warn(
+        "_thnn_fused_gru_cell_backward_out is deprecated "
+        "and will be removed in a future release; "
+        "use thnn_fused_gru_cell_backward_out instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return thnn_fused_gru_cell_backward_out(
+        grad_hy,
+        workspace,
+        has_bias,
+        out0=out0,
+        out1=out1,
+        out2=out2,
+        out3=out3,
+        out4=out4,
+    )

@@ -84,7 +84,7 @@ def test_make_per_channel_quantized_tensor(shape, axis, dtype):
     ref_scales = utils.to_reference(scales)
     ref_zero_points = utils.to_reference(zero_points)
     ref_out = _ref(ref_inp, ref_scales, ref_zero_points, axis)
-    res_out = flag_gems._make_per_channel_quantized_tensor(
+    res_out = flag_gems.make_per_channel_quantized_tensor(
         inp, scales, zero_points, axis
     )
 
@@ -104,7 +104,7 @@ def test_make_per_channel_quantized_tensor_float_zero_points(shape, axis, dtype)
     ref_scales = utils.to_reference(scales)
     ref_zero_points = utils.to_reference(zero_points)
     ref_out = _ref(ref_inp, ref_scales, ref_zero_points, axis)
-    res_out = flag_gems._make_per_channel_quantized_tensor(
+    res_out = flag_gems.make_per_channel_quantized_tensor(
         inp, scales, zero_points, axis
     )
 
@@ -132,7 +132,7 @@ def test_make_per_channel_quantized_tensor_noncontiguous(dtype):
     ref_scales = utils.to_reference(scales)
     ref_zero_points = utils.to_reference(zero_points)
     ref_out = _ref(ref_inp, ref_scales, ref_zero_points, 1)
-    res_out = flag_gems._make_per_channel_quantized_tensor(inp, scales, zero_points, 1)
+    res_out = flag_gems.make_per_channel_quantized_tensor(inp, scales, zero_points, 1)
 
     _assert_same_quantized(res_out, ref_out)
 
@@ -151,7 +151,7 @@ def test_make_per_channel_quantized_tensor_empty():
     scales = torch.rand(4, device=flag_gems.device) + 0.5
     zero_points = torch.randint(0, 10, (4,), device=flag_gems.device, dtype=torch.int64)
 
-    res_out = flag_gems._make_per_channel_quantized_tensor(inp, scales, zero_points, 1)
+    res_out = flag_gems.make_per_channel_quantized_tensor(inp, scales, zero_points, 1)
 
     assert tuple(res_out.shape) == (0, 4)
     assert res_out.dtype == torch.qint8
@@ -201,7 +201,7 @@ def test_make_per_channel_quantized_tensor_float_input(shape, axis, dtype):
     scales = torch.pow(2.0, torch.randint(-4, 0, (n,), device=flag_gems.device).float())
     zero_points = torch.randint(0, 10, (n,), device=flag_gems.device, dtype=torch.int64)
 
-    res_out = flag_gems._make_per_channel_quantized_tensor(
+    res_out = flag_gems.make_per_channel_quantized_tensor(
         inp, scales, zero_points, axis
     )
 
@@ -227,4 +227,4 @@ def test_make_per_channel_quantized_tensor_unsupported_dtype():
     zero_points = torch.zeros(8, device=flag_gems.device, dtype=torch.int64)
 
     with pytest.raises(TypeError):
-        flag_gems._make_per_channel_quantized_tensor(inp, scales, zero_points, 1)
+        flag_gems.make_per_channel_quantized_tensor(inp, scales, zero_points, 1)

@@ -52,7 +52,7 @@ def _ref(size, **kwargs):
 
 
 def _gems(size, **kwargs):
-    return flag_gems._empty_per_channel_affine_quantized(size, **kwargs)
+    return flag_gems.empty_per_channel_affine_quantized(size, **kwargs)
 
 
 def _scales(n, device, dtype=torch.float64):

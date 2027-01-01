@@ -14,7 +14,7 @@
 
 """Wrap an integer tensor as a per-channel affine quantized tensor, enflame GCU adaptation.
 
-``aten::_make_per_channel_quantized_tensor(Tensor self, Tensor scale, Tensor
+``aten::make_per_channel_quantized_tensor(Tensor self, Tensor scale, Tensor
 zero_point, int axis) -> Tensor`` derives the quantized dtype from the input
 dtype, stores ``scale`` / ``zero_point`` / ``axis`` verbatim and copies the
 input values into the ``int_repr``. Measured on the target build:
@@ -46,6 +46,7 @@ what the empty-shape accuracy test asserts.
 """
 
 import logging
+import warnings
 
 import torch
 import triton
@@ -109,7 +110,7 @@ def _pcq_quant_kernel(
         tl.store(out_ptr + offs, qi.to(tl.uint8), mask=mask)
 
 
-def _make_per_channel_quantized_tensor(
+def make_per_channel_quantized_tensor(
     self: torch.Tensor,
     scale: torch.Tensor,
     zero_point: torch.Tensor,
@@ -217,3 +218,16 @@ def _make_per_channel_quantized_tensor(
             self, raw, n, BLOCK=_BLOCK_COPY
         )
     return q
+
+
+def _make_per_channel_quantized_tensor(
+    self: torch.Tensor, scale: torch.Tensor, zero_point: torch.Tensor, axis: int
+):
+    warnings.warn(
+        "_make_per_channel_quantized_tensor is deprecated "
+        "and will be removed in a future release; "
+        "use make_per_channel_quantized_tensor instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return make_per_channel_quantized_tensor(self, scale, zero_point, axis)

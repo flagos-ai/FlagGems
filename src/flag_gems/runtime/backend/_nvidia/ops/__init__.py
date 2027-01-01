@@ -15,7 +15,7 @@
 from .bf16_sort import sort_stable
 from .cudnn_batch_norm import cudnn_batch_norm, cudnn_batch_norm_out
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
-from .embedding_bag_backward import _embedding_bag_backward
+from .embedding_bag_backward import _embedding_bag_backward, embedding_bag_backward
 from .kthvalue import kthvalue
 from .layernorm import layer_norm, native_layer_norm
 from .masked_scatter import masked_scatter
@@ -27,6 +27,7 @@ __all__ = [
     "cudnn_batch_norm",
     "cudnn_batch_norm_backward",
     "cudnn_batch_norm_out",
+    "embedding_bag_backward",
     "kthvalue",
     "layer_norm",
     "masked_scatter",
