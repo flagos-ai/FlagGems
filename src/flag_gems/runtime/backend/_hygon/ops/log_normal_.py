@@ -16,6 +16,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -61,6 +62,15 @@ def log_normal_(self, mean=1.0, std=2.0, *, generator=None):
     logger.debug("GEMS_HYGON LOG_NORMAL_")
     device = self.device
     n_elements = volume(self.shape)
+    if n_elements == 0:
+        return self
+
+    is_contiguous = self.is_contiguous()
+    out = (
+        self
+        if is_contiguous
+        else torch.empty_like(self, memory_format=torch.contiguous_format)
+    )
 
     grid = (triton.cdiv(n_elements, BLOCK_SIZE),)
     philox_seed, philox_offset = philox_backend_seed_offset(
@@ -68,7 +78,7 @@ def log_normal_(self, mean=1.0, std=2.0, *, generator=None):
     )
     with torch_device_fn.device(device):
         log_normal_kernel[grid](
-            self,
+            out,
             n_elements,
             float(mean),
             float(std),
@@ -76,4 +86,6 @@ def log_normal_(self, mean=1.0, std=2.0, *, generator=None):
             philox_offset,
             BLOCK_SIZE,
         )
+    if not is_contiguous:
+        self.copy_(out)
     return self
