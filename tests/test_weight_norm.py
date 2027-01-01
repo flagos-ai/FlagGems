@@ -73,3 +73,30 @@ def test_weight_norm(shape, dtype, dim):
     utils.gems_assert_close(
         res_g_grad, ref_g_grad, dtype, reduce_dim=reduce_size, equal_nan=True
     )
+
+
+@pytest.mark.weight_norm
+@pytest.mark.parametrize("g_value", [1.0, 256.0])
+def test_weight_norm_middle_dim_fp16_overflow(g_value):
+    v = torch.full((4, 16, 64), 260.0, dtype=torch.float16, device=flag_gems.device)
+    g = v.new_full((1, 16, 1), g_value)
+    out = flag_gems.weight_norm(v, g, dim=1)
+    # Each of the 16 norms covers 256 identical elements.
+    expected = torch.full_like(utils.to_reference(v), g_value / 16)
+    utils.gems_assert_equal(out, expected)
+
+
+@pytest.mark.weight_norm
+def test_weight_norm_middle_dim_zero_grad():
+    v = torch.zeros(
+        (4, 16, 64), dtype=torch.float32, device=flag_gems.device, requires_grad=True
+    )
+    g = v.new_ones((1, 16, 1), requires_grad=True)
+    out = flag_gems.weight_norm(v, g, dim=1)
+    dv, dg = torch.autograd.grad(out, (v, g), torch.ones_like(out))
+    # The fused forward adds float32 tiny to the squared norm.
+    expected = torch.full_like(
+        utils.to_reference(v), torch.finfo(torch.float32).tiny ** -0.5
+    )
+    utils.gems_assert_equal(dv, expected)
+    utils.gems_assert_equal(dg, torch.zeros_like(utils.to_reference(g)))
