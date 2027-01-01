@@ -140,6 +140,44 @@ def test_zero_capped_grid_covers_all_tiles(generic_zeros_ops, monkeypatch):
     )
 
 
+@pytest.mark.zeros
+@pytest.mark.zero_
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_zero_complex_and_conjugated_slice(generic_zeros_ops, dtype):
+    if dtype == torch.complex128 and torch.float64 not in utils.ALL_FLOAT_DTYPES:
+        pytest.skip("FP64 not supported on this backend")
+    real_dtype = torch.float32 if dtype == torch.complex64 else torch.float64
+
+    z = flag_gems.zeros((3, 4), dtype=dtype, device=flag_gems.device)
+    assert z.dtype == dtype
+    torch.testing.assert_close(
+        z.cpu(), torch.zeros((3, 4), dtype=dtype), rtol=0, atol=0
+    )
+
+    real = torch.arange(1, 25, dtype=real_dtype).reshape(4, 6)
+    imag = -torch.arange(101, 125, dtype=real_dtype).reshape(4, 6)
+    base_cpu = torch.complex(real, imag)
+    base = base_cpu.to(flag_gems.device)
+    view = base[:, ::2].conj()
+    view_v_before = view._version
+    base_v_before = base._version
+
+    res = flag_gems.zero_(view)
+    assert res is view
+    assert view._version == view_v_before + 1
+    assert base._version == base_v_before + 1
+    torch.testing.assert_close(
+        view.cpu(), torch.zeros((4, 3), dtype=dtype), rtol=0, atol=0
+    )
+    torch.testing.assert_close(base[:, 1::2].cpu(), base_cpu[:, 1::2], rtol=0, atol=0)
+
+    out_buf = torch.empty((4, 6), dtype=dtype, device=flag_gems.device)
+    flag_gems.zero_out(base, out=out_buf)
+    torch.testing.assert_close(
+        out_buf.cpu(), torch.zeros((4, 6), dtype=dtype), rtol=0, atol=0
+    )
+
+
 # Ascend coreDim and large-tensor regressions.
 BLOCK_SIZE = 20480
 BLOCK_SIZE_SUB = 1024

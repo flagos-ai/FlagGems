@@ -70,6 +70,9 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
         device = torch.device(device_.name)
 
     out = torch.empty(size, device=device, dtype=dtype)
+    if out.is_complex():
+        _zero_impl(out)
+        return out
     N = volume(size)
     with torch_device_fn.device(device):
         zeros_kernel[_zeros_grid(N)](out, N, BLOCK_SIZE=_BLOCK_SIZE)
@@ -120,6 +123,14 @@ class ZeroFunction(torch.autograd.Function):
 
 
 def _zero_impl(x: torch.Tensor) -> torch.Tensor:
+    if getattr(x, "is_complex", lambda: False)():
+        if x.numel() == 0:
+            return x
+        # Both components are zero regardless of the conjugate bit.
+        # Clear the conjugate bit without copying so the underlying storage
+        # alias is updated in place without re-entering public ``zero_``.
+        _zero_impl(torch.view_as_real(x.conj() if x.is_conj() else x))
+        return x
     if not x.is_contiguous():
         # fill imports sum, which imports zero_; defer this dependency until
         # package initialization has finished.
