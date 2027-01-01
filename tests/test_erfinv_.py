@@ -296,3 +296,91 @@ def test_erfinv_boundary_values(shape, dtype):
     res_out = flag_gems.erfinv(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+# Inputs of the tail (0.9975 <= |x| < 1), for the types in which they exist: float32, and float16
+# from 1 - 2 ** -11 up. bfloat16 has none below 1.
+ERFINV__TAIL_INPUTS = {
+    torch.float32: (0.99999, -0.999, 0.9985),
+    torch.float16: (0.99951171875, -0.999755859375, 0.9998779296875),
+}
+
+
+@pytest.mark.erfinv_
+@pytest.mark.parametrize(
+    "dtype", [d for d in utils.FLOAT_DTYPES if d in ERFINV__TAIL_INPUTS]
+)
+@pytest.mark.parametrize("outside", [2.0, -1.5, float("nan")])
+def test_erfinv__tail_input_beside_input_outside_domain(dtype, outside):
+    # An input outside [-1, 1] changes its own element only. The Ascend kernel evaluates the
+    # polynomial of the tail per block, so inputs of the tail and inputs outside the domain are
+    # put beside each other at every offset of a block: 2 ** 13 + 5 elements, an input of the
+    # tail every 37 and one outside the domain every 53 (the two strides share no divisor),
+    # with +-1 at the ends.
+    torch.manual_seed(0)
+    host = torch.empty(2**13 + 5, dtype=torch.float32).uniform_(-0.9, 0.9)
+    host[1::37], host[19::37], host[30::37] = ERFINV__TAIL_INPUTS[dtype]
+    host[5::53] = outside
+    host[0], host[-1] = 1.0, -1.0
+    inp = host.to(dtype).to(flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone())
+
+    ref_inp.erfinv_()
+    res_out = flag_gems.erfinv_(inp)
+
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_inp, dtype, equal_nan=True)
+
+
+@pytest.mark.erfinv_
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(
+            [-1.5, -1.0, -0.9980577, -0.5, 0.0, 0.5, 0.99999, 1.0, 2.0],
+            id="inputs-outside-the-domain-beside-the-tail",
+        ),
+        pytest.param([-0.9980577, 0.99999], id="the-tail-alone"),
+        pytest.param([0.25, 2.0, -0.75, float("nan")], id="no-input-of-the-tail"),
+    ],
+)
+def test_erfinv__row_with_inputs_outside_domain(row):
+    # The two rows of #13146 and one without an input of the tail: +-1 give +-inf, the inputs
+    # outside the domain NaN, and the other elements do not depend on their neighbours.
+    inp = torch.tensor(row, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone())
+
+    ref_inp.erfinv_()
+    res_out = flag_gems.erfinv_(inp)
+
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_inp, torch.float32, equal_nan=True)
+
+
+@pytest.mark.erfinv_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("view", ["storage[:, 1, :]", "storage[::2]"])
+def test_erfinv__view(dtype, view):
+    # A tensor that is not contiguous is updated like any other, and nothing outside it changes:
+    # the Ascend kernel walks one row, which of such a tensor is not the tensor itself.
+    torch.manual_seed(0)
+    base = torch.empty(16, dtype=torch.float32).uniform_(-0.9, 0.9).reshape(2, 2, 4)
+    storage = base.to(dtype).to(flag_gems.device)
+    if view == "storage[:, 1, :]":
+        inp = storage[:, 1, :]
+        inside = torch.zeros(2, 2, 4, dtype=torch.bool)
+        inside[:, 1, :] = True
+    else:
+        inp = storage.reshape(-1)[::2]
+        inside = torch.zeros(16, dtype=torch.bool)
+        inside[::2] = True
+        inside = inside.reshape(2, 2, 4)
+    assert not inp.is_contiguous()
+    ref_inp = utils.to_reference(inp.clone())
+
+    ref_inp.erfinv_()
+    res_out = flag_gems.erfinv_(inp)
+
+    assert res_out is inp
+    utils.gems_assert_close(inp, ref_inp, dtype)
+    assert torch.equal(storage.cpu()[~inside], base.to(dtype)[~inside])

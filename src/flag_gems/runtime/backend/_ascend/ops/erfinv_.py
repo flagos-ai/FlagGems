@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.erfinv_ import erfinv_ as generic_erfinv_
+
 logger = logging.getLogger(__name__)
 
 
@@ -68,9 +70,14 @@ def _erfinv_kernel(in_ptr, out_ptr, numel, BLOCK: tl.constexpr, LOW_PREC: tl.con
     # reduction so blocks whose elements are all w < 5 skip it entirely; blend
     # with tl.where only when branch 2 was actually computed. Correctness is
     # preserved for any block that does contain a w >= 5 element.
+    # An input outside [-1, 1] gives w = NaN. Where the maximum propagates NaN,
+    # `block_max_w >= 5.0` was false for the whole block and the inputs of the
+    # tail took the first polynomial. The negated comparison is true for NaN as
+    # well: such a block evaluates the second polynomial, and its lanes still
+    # choose between the two polynomials element by element.
     p = p1
     block_max_w = tl.max(tl.where(mask, w, 0.0))
-    if block_max_w >= 5.0:
+    if not (block_max_w < 5.0):
         w2 = tl.sqrt(w) - 3.0
         p2 = -0.000200214257
         p2 = 0.000100950558 + p2 * w2
@@ -103,6 +110,10 @@ def erfinv_(x):
     numel = x.numel()
     if numel == 0:
         return x
+    if not x.is_contiguous():
+        # The kernel walks one row. Of a tensor that is not contiguous reshape(-1) is a copy, and
+        # the result would be written into that copy instead of into x.
+        return generic_erfinv_(x)
     # The flagtree Ascend backend corrupts read-modify-write when the kernel
     # loads and stores through the same buffer (produces NaN at valid interior
     # inputs, scaling with BLOCK). Stage the input in a distinct read buffer and
