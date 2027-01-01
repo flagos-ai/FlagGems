@@ -40,6 +40,32 @@ def test_zeros_like(shape, dtype):
 
 
 @pytest.mark.zeros_like
+@pytest.mark.parametrize(
+    "memory_format, expected_stride",
+    [
+        (None, (1, 16)),
+        (torch.preserve_format, (1, 16)),
+        (torch.contiguous_format, (4, 1)),
+    ],
+)
+def test_zeros_like_dense_transpose_memory_format(memory_format, expected_stride):
+    zeros_like_mod = importlib.import_module(flag_gems.zeros_like.__module__)
+    if zeros_like_mod.__name__ not in (
+        "flag_gems.ops.zeros_like",
+        "flag_gems.runtime.backend._ascend.ops.zeros_like",
+    ):
+        pytest.skip(f"{zeros_like_mod.__name__} overrides generic zeros_like")
+    inp = torch.arange(64.0, device=device).reshape(4, 16).t()
+    kwargs = {} if memory_format is None else {"memory_format": memory_format}
+    ref_out = torch.zeros_like(utils.to_reference(inp), **kwargs)
+    res_out = flag_gems.zeros_like(inp, **kwargs)
+
+    assert res_out.stride() == expected_stride
+    assert res_out.stride() == ref_out.stride()
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.zeros_like
 def test_zeros_like_capped_grid_covers_all_tiles(monkeypatch):
     # The factory shares the zeros launcher; force several grid-stride rounds
     # and check that every element is written (Issue #8848).
