@@ -46,6 +46,7 @@ from typing import (
     overload,
 )
 
+import torch
 import triton
 
 try:
@@ -211,6 +212,10 @@ def _infer_tensor_dtypes(values: Iterable[Any]) -> Tuple[Any, ...]:
 
 
 _TENSOR_DESCRIPTOR_TYPE = None  # None = unresolved; False = unavailable; else the class
+try:
+    _TRITON_DTYPE_TYPE = triton.language.dtype
+except (AttributeError, ImportError):  # a Triton without the usual language package
+    _TRITON_DTYPE_TYPE = None
 
 
 def _descriptor_cache_key(arg):
@@ -2022,8 +2027,16 @@ class LibEntry(triton.KernelInterface):
 
         spec_key = [spec_arg(arg) for arg in spec_args]
         dns_key = [dns_arg(arg) for arg in dns_args]
-        # const args passed by position
-        const_key = [_descriptor_cache_key(arg) for arg in const_args]
+        # const args passed by position. A torch.compile guard names the key of an entry, and it
+        # cannot resolve a Triton dtype in it, so the key keeps the name of the dtype (#13075).
+        const_key = [
+            (
+                ("tl.dtype", arg.name)
+                if type(arg) is _TRITON_DTYPE_TYPE
+                else _descriptor_cache_key(arg)
+            )
+            for arg in const_args
+        ]
         return tuple(spec_key + dns_key + const_key)
 
     def _launch_options_key(self, kwargs):
@@ -2048,6 +2061,8 @@ class LibEntry(triton.KernelInterface):
         options.sort()
         return tuple(options)
 
+    # torch.compile must not trace the first run of an entry: a traced one caches None as the kernel.
+    @torch.compiler.disable
     def _first_run(self, *args, **kwargs):
         try:
             return self._first_run_once(*args, **kwargs)
