@@ -112,6 +112,35 @@ def test_addmm(M, N, K, scalar, dtype, b_column_major):
 
 
 @pytest.mark.addmm
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads SQMMA")
+@pytest.mark.parametrize("n,k", [(3456, 1152), (1152, 3456)])
+def test_addmm_bf16_column_major_projection(monkeypatch, n, k):
+    backend = importlib.import_module(flag_gems.addmm.__module__)
+    if not backend._NT_WS_ON or torch.musa.get_device_name() != "MTT S5000":
+        pytest.skip("Requires an S5000 with TLE support")
+
+    launches = []
+    launch = backend._launch_addmm_nt
+
+    def record_launch(*args):
+        launches.append(True)
+        return launch(*args)
+
+    monkeypatch.setattr(backend, "_launch_addmm_nt", record_launch)
+    # Exercise a partial M tile and replay with new operand addresses.
+    for _ in range(2):
+        x = torch.randn(1008, k).bfloat16()
+        w = (torch.randn(n, k) * (k**-0.5)).bfloat16()
+        b = torch.randn(n).bfloat16()
+        reference = torch.addmm(b.float(), x.float(), w.float().t()).bfloat16()
+        weight = w.to(flag_gems.device).t()
+        assert weight.stride() == (1, k)
+        result = flag_gems.addmm(b.to(flag_gems.device), x.to(flag_gems.device), weight)
+        torch.testing.assert_close(result.cpu(), reference, rtol=0.016, atol=0.015625)
+    assert len(launches) == 2
+
+
+@pytest.mark.addmm
 @_addmm_beta_zero_only
 @pytest.mark.parametrize("dtype", GEMM_DTYPES)
 def test_addmm_beta_zero_ignores_bias(dtype):

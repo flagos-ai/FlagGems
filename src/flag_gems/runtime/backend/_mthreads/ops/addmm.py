@@ -43,14 +43,11 @@ from .mm import (  # noqa: E402
     _ws_full_panel,
     _ws_mm_producer,
     _ws_rasterization_2d_column,
+    tle,
+    tle_api,
 )
 
-try:
-    import triton.experimental.tle.language as tle
-    from triton.experimental.tle import is_tle_supported
-except ImportError:  # pragma: no cover - depends on the installed Triton build
-    is_tle_supported = None
-    tle = None
+is_tle_supported = getattr(tle_api, "is_tle_supported", None)
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +60,7 @@ _WS_BIAS_BLOCK_N = 128
 _WS_BIAS_BLOCK_K = 32
 _WS_BIAS_STAGES = 5
 
-_ADDMM_TLE_PRIMITIVES = (
+_WS_PRIMITIVES = (
     "pipe",
     "pipe.reader",
     "pipe.reader.wait",
@@ -73,19 +70,32 @@ _ADDMM_TLE_PRIMITIVES = (
     "pipe.writer.commit",
     "gpu.alloc",
     "gpu.copy",
+    "gpu.warp_specialize",
+    "gpu.wgmma",
+    "gpu.wgmma_wait",
+)
+_ADDMM_TLE_PRIMITIVES = _WS_PRIMITIVES + (
     "gpu.alloc_barrier",
     "gpu.barrier_arrive",
     "gpu.barrier_wait",
     "gpu.buffered_tensor.subslice",
-    "gpu.warp_specialize",
-    "gpu.wgmma",
-    "gpu.wgmma_wait",
 )
 _ADDMM_TLE_ON = (
     tle is not None
     and is_tle_supported is not None
     and is_tle_supported(_ADDMM_TLE_PRIMITIVES)
 )
+
+# Older FlagTree exposes a per-primitive capability query.
+_NT_WS_ON = TLE_WS_ON
+if (
+    tle is not None
+    and is_tle_supported is None
+    and hasattr(tle_api, "is_primitive_supported")
+):
+    _NT_WS_ON = all(
+        tle_api.is_primitive_supported("mthreads", op) for op in _WS_PRIMITIVES
+    )
 
 EXPAND_CONFIG_FILENAME = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "addmm_mthreads_expand.yaml")
@@ -1380,6 +1390,125 @@ if TLE_WS_ON:
             rep=5,
         )(triton.heuristics({"full_panel": _ws_full_panel})(addmm_sqmma_ws_kernel))
     )
+
+
+@triton.jit
+def _nt_bias_consumer(
+    reader,
+    out,
+    bias,
+    pid_m,
+    pid_n,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    rows = pid_m * 256 + tl.arange(0, 256)
+    cols = pid_n * BN + tl.arange(0, BN)
+    bias_tile = tl.load(bias + cols, mask=cols < N, other=0.0)
+    acc = tl.zeros((256, BN), dtype=tl.float32)
+    for i in tl.range(0, K // BK, num_stages=1, loop_unroll_factor=K // BK):
+        tile = reader.wait(i)
+        acc = tle.gpu.wgmma(tile.slot.a, tile.slot.b, acc, trans_b=True)
+        acc = tle.gpu.wgmma_wait(0, acc)
+        reader.release(i)
+    result = acc + bias_tile[None, :]
+    tl.store(
+        out + rows[:, None] * N + cols[None, :],
+        result.to(out.dtype.element_ty),
+        mask=(rows[:, None] < M) & (cols[None, :] < N),
+    )
+
+
+@triton.jit
+def _addmm_nt_kernel(
+    a_desc,
+    b_desc,
+    out,
+    bias,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    nx = tl.num_programs(0)
+    ny = tl.num_programs(1)
+    pid_n, pid_m = _ws_rasterization_2d_column(
+        tl.program_id(0) + tl.program_id(1) * nx, nx, ny, 2, tl.cdiv(N, BN) % 2 == 0
+    )
+    stages: tl.constexpr = 4 if BK == 32 else 3
+    a = tle.gpu.alloc(
+        (stages, 256, BK),
+        dtype=a_desc.dtype,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=True,
+    )
+    b = tle.gpu.alloc(
+        (stages, BN, BK),
+        dtype=b_desc.dtype,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=True,
+    )
+    pipe = tle.pipe(capacity=stages, a=a, b=b)
+    tle.gpu.warp_specialize(
+        [
+            (
+                _nt_bias_consumer,
+                (pipe.reader(), out, bias, pid_m, pid_n, M, N, K, BN, BK),
+            ),
+            (
+                _ws_mm_producer,
+                # TRANS_B and COMBINED_PIPE put both K-major operands in one slot.
+                (
+                    pipe.writer(),
+                    pipe.writer(),
+                    a_desc,
+                    b_desc,
+                    K,
+                    pid_m,
+                    pid_n,
+                    256,
+                    BN,
+                    BK,
+                    True,
+                    True,
+                ),
+            ),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+# Each supported shape has fixed strides, dtype, alignment and tile sizes.
+# Cache only the compiled runner. Descriptors and the output are per call.
+_NT_RUNNERS = {}
+
+
+def _launch_addmm_nt(bias, mat1, mat2, M, N, K):
+    # A 128-column tile raises the small down projection from 20 to 36 CTAs.
+    bn = 128 if M == 1008 and N == 1152 else 256
+    bk = 32 if K == 1152 else 64
+    out = torch.empty((M, N), dtype=mat1.dtype, device=mat1.device)
+    a_desc = TensorDescriptor(mat1, [M, K], [K, 1], [256, bk])
+    # Describe B's physical [N, K] layout without a row-major copy.
+    b_desc = TensorDescriptor(mat2, [N, K], [K, 1], [bn, bk])
+    key = (mat1.device.index, M, N, K)
+    runner = _NT_RUNNERS.get(key)
+    args = (a_desc, b_desc, out, bias, M, N, K, bn, bk)
+    if runner is None:
+        grid = (triton.cdiv(N, bn), triton.cdiv(M, 256), 1)
+        kernel = _addmm_nt_kernel[grid](
+            *args, num_warps=bn // 16, num_stages=1, enable_backend_opt=True
+        )
+        if kernel is not None:
+            _NT_RUNNERS[key] = kernel[grid]
+    else:
+        runner(*args)
+    return out
 
 
 def is_addmm_ws_compatible(mat1, mat2, out_dtype, M, N, K):
@@ -2922,6 +3051,27 @@ def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
     _, N = mat2.shape
     if out is not None:
         assert out.shape == (M, N), "Incompatible output shape"
+
+    if (
+        _NT_WS_ON
+        and a_dtype == torch.bfloat16
+        and out is None
+        and (N, K) in ((3456, 1152), (1152, 3456))
+        and M in (1008, 9104)
+        and mat2.stride() == (1, K)
+        and mat1.is_contiguous()
+        and bias.ndim == 1
+        and bias.shape[0] == N
+        and bias.is_contiguous()
+        and mat2.dtype == bias.dtype == a_dtype
+        and mat1.device == mat2.device == bias.device
+        and _is_one(alpha)
+        and _is_one(beta)
+        and mat1.data_ptr() % 16 == mat2.data_ptr() % 16 == bias.data_ptr() % 16 == 0
+        and mat1.device.index == torch_device_fn.current_device()
+        and torch_device_fn.get_device_name(mat1.device) == "MTT S5000"
+    ):
+        return _launch_addmm_nt(bias, mat1, mat2, M, N, K)
 
     if _matches_core_fp32_contract(bias, mat1, mat2, out, beta, alpha):
         return _launch_core_fp32(bias, mat1, mat2, out)
