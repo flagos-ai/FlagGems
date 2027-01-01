@@ -392,6 +392,11 @@ def _wn_bwd_last_kernel(
         ).to(tl.float32)
         dot = tl.sum(x * w, axis=0)
         val = gv[None, :] * (w * inv[None, :] - x * (dot * inv3)[None, :])
+        if BLOCK_M == 1:
+            # For one finite nonzero input, g * sign(x) is locally constant.
+            # Subtracting two terms proportional to 1/abs(x) loses precision.
+            regular = (n > 0) & (n < float("inf")) & (tl.abs(gv) < float("inf"))
+            val = tl.where(regular[None, :] & (tl.abs(w) < float("inf")), 0.0, val)
         tl.store(vg_ptr + mv[:, None] * K + cols[None, :], val, mask=mask)
         tl.store(gg_ptr + cols * ggs, dot * inv, mask=cmask)
     else:

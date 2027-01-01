@@ -80,9 +80,30 @@ def test_underscore_weight_norm(shape, dtype, dim):
     res_v_grad, res_g_grad = torch.autograd.grad(
         res_w_out, (v, g), grad_outputs=res_w_grad
     )
+    if reduce_size == 1 and dim == v.ndim - 1:
+        # The native FP32 backward can also suffer cancellation. For finite
+        # random inputs the derivative of g * sign(v) is zero away from v=0.
+        ref_v_grad = torch.where(ref_v == 0, torch.full_like(ref_v, float("nan")), 0.0)
     utils.gems_assert_close(
         res_v_grad, ref_v_grad, dtype, reduce_dim=reduce_size, equal_nan=True
     )
     utils.gems_assert_close(
         res_g_grad, ref_g_grad, dtype, reduce_dim=reduce_size, equal_nan=True
     )
+
+
+@pytest.mark.underscore_weight_norm
+def test_underscore_weight_norm_singleton_backward():
+    v = torch.tensor(
+        [[0.00013, -0.00023, 0.0]],
+        device=flag_gems.device,
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    g = torch.full_like(v, 3.5, requires_grad=True)
+    grad = torch.full_like(v, 1.75)
+    out = flag_gems._weight_norm(v, g, 1)
+    dv, dg = torch.autograd.grad(out, (v, g), grad)
+    torch.testing.assert_close(dv[:, :2], torch.zeros_like(dv[:, :2]), rtol=0, atol=0)
+    torch.testing.assert_close(dg[:, :2], grad[:, :2] * v[:, :2].sign())
+    assert dv[0, 2].isnan() and dg[0, 2].isnan()
