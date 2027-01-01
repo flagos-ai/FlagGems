@@ -38,6 +38,14 @@ SHAPES = [
 ]
 
 
+def _training_reference(x):
+    # Ascend ATen can return saved variance in the third slot. CPU ATen
+    # gives the saved inverse standard deviation expected by this kernel.
+    if x is not None and flag_gems.vendor_name == "ascend":
+        return x.cpu().double()
+    return utils.to_reference(x, True)
+
+
 @pytest.mark.native_batch_norm
 # Cover representative 3D and 4D batch-normalization inputs.
 @pytest.mark.parametrize("shape", [(4, 3, 8, 8), (2, 4, 16)])
@@ -55,11 +63,11 @@ def test_native_batch_norm(shape, dtype, affine, caplog):
     running_mean = torch.zeros(channel_count, dtype=dtype, device=flag_gems.device)
     running_var = torch.ones(channel_count, dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp, True)
-    ref_weight = utils.to_reference(weight, True)
-    ref_bias = utils.to_reference(bias, True)
-    ref_running_mean = utils.to_reference(running_mean, True)
-    ref_running_var = utils.to_reference(running_var, True)
+    ref_inp = _training_reference(inp)
+    ref_weight = _training_reference(weight)
+    ref_bias = _training_reference(bias)
+    ref_running_mean = _training_reference(running_mean)
+    ref_running_var = _training_reference(running_var)
     ref_result = torch.ops.aten.native_batch_norm.default(
         ref_inp,
         ref_weight,
@@ -245,9 +253,9 @@ def test_native_batch_norm_no_running_stats(shape, dtype, affine):
     bias = torch.randn_like(weight) if affine else None
 
     ref_result = torch.ops.aten.native_batch_norm.default(
-        utils.to_reference(inp, True),
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
+        _training_reference(inp),
+        _training_reference(weight),
+        _training_reference(bias),
         None,
         None,
         True,
@@ -308,3 +316,32 @@ def test_native_batch_norm_mismatched_running_stats(missing):
             0.1,
             1e-5,
         )
+
+
+@pytest.mark.native_batch_norm
+def test_batch_norm_running_stats_across_calls():
+    # Start with distinct nonzero statistics so each update depends on
+    # the previous one. The final evaluation must only read them.
+    mean = torch.linspace(-2, 2, 32)
+    var = torch.linspace(1, 3, 32)
+    running_mean = mean.to(flag_gems.device).clone()
+    running_var = var.to(flag_gems.device).clone()
+    base = torch.arange(16 * 32 * 16, dtype=torch.float32).reshape(16, 32, 16)
+    for training, shift in [(True, -2.0), (True, 3.0), (False, 0.0)]:
+        x = base.remainder(13) + shift
+        expected = torch.ops.aten.native_batch_norm.default(
+            x, None, None, mean, var, training, 0.25, 1e-5
+        )[0]
+        actual = flag_gems.native_batch_norm(
+            x.to(flag_gems.device),
+            None,
+            None,
+            running_mean,
+            running_var,
+            training,
+            0.25,
+            1e-5,
+        )[0]
+        torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(running_mean.cpu(), mean)
+        torch.testing.assert_close(running_var.cpu(), var)
