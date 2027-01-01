@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import random
 import time
 
@@ -110,3 +111,46 @@ def test_circular_padding_negative_crop_on_strided_view():
     actual = flag_gems.pad(device_backing[1:4:2, 1:11:2], (-1, 2), mode="circular")
     gems_assert_equal(actual, expected)
     gems_assert_equal(device_backing, backing)
+
+
+@pytest.mark.pad
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,pad_params,value",
+    [
+        ((1, 24, 2, 128), [0, 0, 0, 62], 0.0),
+        ((1, 24, 2, 128), [0, 0, 0, 62], -3.5),
+        ((1, 8, 2, 16), [0, 12, 0, 30], 1.25),
+    ],
+)
+def test_pad_rank4_issue_9151(shape, pad_params, value, dtype):
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_x = to_reference(x)
+    ref_out = torch.nn.functional.pad(ref_x, pad_params, mode="constant", value=value)
+    res_out = flag_gems.pad(x, pad_params, mode="constant", value=value)
+    if ref_out.dtype != res_out.dtype:
+        ref_out = ref_out.to(res_out.dtype)
+    gems_assert_equal(res_out, ref_out)
+    # Also exercise generic ops/pad.py directly (on backends with a pad override,
+    # generic _pad_func is still used for fallback ranks and non-overridden backends).
+    generic_pad = importlib.import_module("flag_gems.ops.pad")
+    res_generic = generic_pad._pad_func(x, pad_params, "constant", value)
+    gems_assert_equal(res_generic, ref_out)
+
+
+@pytest.mark.pad
+@pytest.mark.parametrize(
+    "shape,pad_params,value",
+    [
+        ((4, 8, 12), [-2, -3, -1, 4], 0.5),
+        ((4, 8, 12), [2, -2, -2, 2], -1.0),
+        ((2, 0, 4), [0, 0, 1, 2], 7.0),
+        ((2, 4, 4), [-2, -2], 0.0),
+    ],
+)
+def test_pad_negative_and_empty(shape, pad_params, value):
+    x = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_x = to_reference(x)
+    ref_out = torch.nn.functional.pad(ref_x, pad_params, mode="constant", value=value)
+    res_out = flag_gems.pad(x, pad_params, mode="constant", value=value)
+    gems_assert_equal(res_out, ref_out)
