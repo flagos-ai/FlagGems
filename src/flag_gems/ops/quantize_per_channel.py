@@ -118,8 +118,8 @@ def quantize_per_channel_kernel(
         # RuntimeError; no device-side trap is needed.
         zero_point_i64 = tl.load(zero_points_ptr + axis_coord, mask=mask, other=0)
 
-        # Both the CPU and the CUDA kernel round the scaled value *first* and
-        # then add the zero-point (``zero_point + nearbyint(value * inv_scale)``),
+        # The CUDA kernel rounds the scaled value *first* and
+        # then adds the zero-point (``zero_point + nearbyint(value * inv_scale)``),
         # so the addition sits outside ``nearbyint`` here.
         #
         # The native reference precomputes ``inv_scale = 1.0f / scale`` in

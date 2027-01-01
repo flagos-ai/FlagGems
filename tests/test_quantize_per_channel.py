@@ -48,11 +48,8 @@ QUANT_SHAPES = (
 def _pow2_scales(n_channels, device=flag_gems.device):
     """Per-channel scales that are exact powers of two.
 
-    ``quantize_per_channel`` derives its result from a division by the scale.
-    A power-of-two scale is exact under both the fp32 reciprocal used by the
-    CPU reference (FBGEMM) and the fp64 division used by the device kernel, so
-    every implementation rounds the identical real value. That makes
-    ``int_repr()`` comparison able to be exact instead of tolerant.
+    Power-of-two scales give an exact FP32 reciprocal. This isolates rounding
+    and zero-point ordering from reciprocal approximation errors.
     """
     exponents = torch.randint(-3, 4, (n_channels,), device=device)
     # quantize_per_channel takes double scales; build them through the host so
@@ -123,6 +120,29 @@ def _assert_quantized_identical(res, ref):
 
 def _reference(inp, scales, zero_points, axis, dtype):
     """Reference quantized tensor, on the device selected by ``--ref``."""
+    if (
+        utils.TO_CPU
+        and flag_gems.vendor_name == "nvidia"
+        and not zero_points.is_floating_point()
+    ):
+        # PyTorch 2.13 CPU adds the integer zero point before rounding.
+        # Model CUDA's round-to-even first, including odd offsets at ties.
+        shape = [1] * inp.ndim
+        shape[axis] = -1
+        scales = scales.cpu().double()
+        zero_points = zero_points.cpu().long()
+        scaled = inp.cpu() * scales.float().reciprocal().reshape(shape)
+        shifted = scaled.round().double() + zero_points.reshape(shape)
+        storage = {
+            torch.qint8: torch.int8,
+            torch.quint8: torch.uint8,
+            torch.qint32: torch.int32,
+        }[dtype]
+        info = torch.iinfo(storage)
+        payload = shifted.clamp(info.min, info.max).to(storage)
+        return torch._make_per_channel_quantized_tensor(
+            payload, scales, zero_points, axis
+        )
     if flag_gems.vendor_name == "iluvatar":
         # The device per-channel quantizer returns zero qparams (and therefore
         # saturated payloads) for both fp32 and fp64 scale vectors on this
@@ -154,8 +174,6 @@ def test_quantize_per_channel(shape, axis, dtype):
     inp, scales, zero_points = _make_inputs(shape, axis, pow2_scales=True)
 
     ref_out = _reference(inp, scales, zero_points, axis, dtype)
-    # GEMS direct call: the kernel computes the per-channel quantization on the
-    # accelerator with fp64 division to match PyTorch's accuracy.
     res_out = flag_gems.quantize_per_channel(inp, scales, zero_points, axis, dtype)
 
     _assert_quantized_identical(res_out, ref_out)
@@ -216,7 +234,10 @@ def test_quantize_per_channel_extremes(dtype):
 )
 @pytest.mark.quantize_per_channel
 @pytest.mark.parametrize("dtype", QUANT_DTYPES)
-def test_quantize_per_channel_tie_cases(dtype):
+@pytest.mark.parametrize(
+    "zero_point", [0, 9] if flag_gems.vendor_name == "nvidia" else [0]
+)
+def test_quantize_per_channel_tie_cases(dtype, zero_point):
     """Explicit +/- half-way values must round half-to-even, like PyTorch.
 
     With a unit scale the input *is* the pre-rounding value, so each listed
@@ -230,7 +251,9 @@ def test_quantize_per_channel_tie_cases(dtype):
     )
     n_channels = len(values)
     scales = torch.ones(n_channels, dtype=torch.float64).to(flag_gems.device)
-    zero_points = torch.zeros(n_channels, device=flag_gems.device, dtype=torch.int64)
+    zero_points = torch.full(
+        (n_channels,), zero_point, device=flag_gems.device, dtype=torch.int64
+    )
 
     ref_out = _reference(inp, scales, zero_points, 1, dtype)
     res_out = flag_gems.quantize_per_channel(inp, scales, zero_points, 1, dtype)
@@ -238,7 +261,7 @@ def test_quantize_per_channel_tie_cases(dtype):
     _assert_quantized_identical(res_out, ref_out)
 
     # The expected half-to-even payload, independent of the reference.
-    expected = [int(torch.round(torch.tensor(v))) for v in values]
+    expected = [round(v) + zero_point for v in values]
     observed = res_out.int_repr().flatten().tolist()
     for value, want, got in zip(values, expected, observed):
         if dtype == torch.quint8 and want < 0:

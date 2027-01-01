@@ -259,5 +259,4 @@
 - validate_sparse_coo_tensor_args
 - validate_sparse_csc_tensor_args
 - weight_int4pack_mm_with_scales_and_zeros
-- wrapped_linear_prepack
 - wrapped_quantized_linear_prepacked
