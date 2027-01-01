@@ -21,7 +21,7 @@ from . import accuracy_utils as utils
 
 
 def _to_reference(inp, upcast=False):
-    ref = _to_reference(inp, upcast)
+    ref = utils.to_reference(inp, upcast)
     if flag_gems.vendor_name == "ascend":
         # torch_npu's native divide aborts on some scalar divisors; use the
         # CPU reference on Ascend.
