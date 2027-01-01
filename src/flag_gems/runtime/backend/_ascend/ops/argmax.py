@@ -229,15 +229,6 @@ def argmax_kernel(
 
 
 @triton.jit
-def _first_max(values, AXIS: tl.constexpr):
-    # Indexed max on Ascend prefers +0 over -0. Keep equal zeros tied.
-    if values.dtype == tl.bfloat16:
-        values = values.to(tl.float32)
-    values = tl.where(values == 0, tl.full((), 0, values.dtype), values)
-    return tl.argmax(values, AXIS, tie_break_left=True)
-
-
-@triton.jit
 def _group_max(inp, start, B: tl.constexpr, G: tl.constexpr):
     x = tl.load(inp + start + tl.arange(0, B))
     if x.dtype == tl.bfloat16:
@@ -271,18 +262,22 @@ def _argmax_grouped_rows_kernel(
     # the first winning lane, including for ties between propagated NaNs.
     if SPLIT:
         maxima = tl.load(partial + pid * (N // G) + tl.arange(0, N // G))
-        start = _first_max(maxima, 0) * G
+        _, group_idx = argmax_reduce(maxima, tl.arange(0, N // G), 0)
+        start = group_idx * G
         x = tl.load(inp + pid * N + start + tl.arange(0, G))
-        tl.store(out + pid, start + _first_max(x, 0))
+        _, lane_idx = argmax_reduce(x, tl.arange(0, G), 0)
+        tl.store(out + pid, start + lane_idx)
     else:
         maxima = _group_max(inp, pid * R * N, R * N, G)
         groups = tl.reshape(maxima, (R, N // G))
-        starts = _first_max(groups, 1) * G
+        _, group_idx = argmax_reduce(groups, tl.arange(0, N // G)[None, :], 1)
+        starts = group_idx * G
         rows = pid * R + tl.arange(0, R)
         x = tl.load(
             inp + rows[:, None] * N + starts[:, None] + tl.arange(0, G)[None, :]
         )
-        tl.store(out + rows, starts + _first_max(x, 1))
+        _, lane_idx = argmax_reduce(x, tl.arange(0, G)[None, :], 1)
+        tl.store(out + rows, starts + lane_idx)
 
 
 def _argmax_grouped_rows(inp, out, rows, n):
@@ -324,10 +319,7 @@ def argmax_row_kernel(
             (rows[:, None] < M) & (cols[None, :] < N),
             get_dtype_min(dtype),
         )
-        if dtype == tl.float16:
-            idx = _first_max(values, 1)
-        else:
-            _, idx = argmax_reduce(values, cols[None, :], 1)
+        _, idx = argmax_reduce(values, cols[None, :], 1)
         tl.store(out + rows, idx.to(tl.int64), rows < M)
 
 
