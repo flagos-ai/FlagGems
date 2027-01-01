@@ -37,6 +37,7 @@ from flag_gems.ops.sgn import _sgn_view_keys
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
+from flag_gems.ops.var import var_default  # the aten::var impl, not an operator
 from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
@@ -3754,9 +3755,32 @@ _FULL_CONFIG = (
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),
-    ("var", var),
-    ("var.correction", var_correction),
-    ("var.dim", var_dim),
+    # Leave CompositeImplicitAutograd overloads to ATen when a backend
+    # overrides them. They decompose into the selected var.correction.
+    (
+        "var",
+        var_default,
+        lambda: var is _ops.var,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "var.correction",
+        var_correction,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if var_correction is _ops.var_correction
+            else ()
+        ),
+    ),
+    # var.dim is CompositeImplicitAutograd. Even a device-only registration
+    # would displace ATen's decomposition into the differentiable var.correction.
+    (
+        "var.dim",
+        var_dim,
+        lambda: var_dim is _ops.var_dim,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     # Providers that attach VarMeanFunction own the precision-preserving
     # backward. Forward-only overrides retain ATen's autograd formula.
     (
@@ -3875,7 +3899,7 @@ for _item in _FULL_CONFIG:
     if _parent and _parent != func_name:
         FULL_CONFIG_BY_FUNC.setdefault(_parent, []).append(_item)
 
-# Friendly names for only_enable(include=[...]) when the registered impl is *.out
+# Friendly names for only_enable(include=[...]) across overloads.
 for _alias, _target in (
     ("_philox_normal_", _philox_normal_),
     ("softmax", "softmax_out"),
@@ -3883,6 +3907,9 @@ for _alias, _target in (
     ("log_softmax", "log_softmax_out"),
     ("log_softmax_backward", "log_softmax_backward_out"),
     ("rrelu_", rrelu_),
+    ("var", "var_default"),
+    ("var", "var_dim"),
+    ("var", "var_correction"),
 ):
     if _target in FULL_CONFIG_BY_FUNC:
         FULL_CONFIG_BY_FUNC.setdefault(_alias, []).extend(FULL_CONFIG_BY_FUNC[_target])
