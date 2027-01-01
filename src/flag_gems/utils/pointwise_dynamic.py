@@ -929,6 +929,15 @@ class WrapperGenerator:
                     f"tile_sizes = heuristics_for_tile_size({max_tile_size}, *shape)"
                 )
             code.writeline("tile_size = math.prod(tile_sizes)")
+            if runtime_device.vendor_name == "ascend":
+                # Ascend miscompiles masked 1-lane loads/stores of int64 data
+                # with int64 offsets (which every single-element tile emits),
+                # occasionally leaving stale or equal results.  Widen the tile
+                # to two lanes; the mask still excludes the padded lane.
+                code.writeline(
+                    "if tile_size == 1: tile_sizes = (2,) + tile_sizes[1:]"
+                )
+                code.writeline("tile_size = math.prod(tile_sizes)")
             code.writeline(
                 "num_tiles = math.prod(triton.cdiv(size, tile_size) for size, tile_size in zip(shape, tile_sizes))"
             )
@@ -973,6 +982,9 @@ class WrapperGenerator:
                 )
 
             code.writeline("tile_size = tile_sizes[0]")
+            if runtime_device.vendor_name == "ascend":
+                # See gen_task_partition: avoid a 1-lane tile on Ascend.
+                code.writeline("tile_size = max(tile_size, 2)")
             code.writeline("num_tiles = triton.cdiv(num_tasks, tile_size)")
 
             max_grid_size0 = self.config.max_grid_size[0]
