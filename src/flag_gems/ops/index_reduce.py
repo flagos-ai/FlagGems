@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
 from flag_gems.ops.div import true_divide
 from flag_gems.ops.eq import eq
 from flag_gems.ops.index_select import index_select
@@ -530,6 +531,7 @@ def _validate_args(inp, dim, index, source, reduce):
     assert reduce in ("prod", "mean", "amax", "amin"), f"Unsupported reduce: {reduce}"
     assert inp.ndim > 0, "Expected self to have at least one dimension"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+    dim = dim % inp.ndim
     assert index.ndim == 1, "Index is supposed to be a vector"
     assert index.dtype in (
         torch.int32,
@@ -766,6 +768,17 @@ def _index_reduce_impl(
 def _index_reduce_functional(
     inplace_impl, inp, dim, index, source, reduce, *, include_self=True
 ):
+    # Backend overrides supply their own forward kernel but share the gradient formula.
+    if torch.is_grad_enabled() and (inp.requires_grad or source.requires_grad):
+        return IndexReduceOpFunction.apply(
+            inp, dim, index, source, reduce, include_self, inplace_impl
+        )
+    return _index_reduce_forward(
+        inp, dim, index, source, reduce, include_self, inplace_impl
+    )
+
+
+def _index_reduce_forward(inp, dim, index, source, reduce, include_self, inplace_impl):
     out = inp.clone(memory_format=torch.contiguous_format)
     return inplace_impl(out, dim, index, source, reduce, include_self=include_self)
 
@@ -796,24 +809,20 @@ def _index_reduce_out(
 
 def index_reduce(inp, dim, index, source, reduce, *, include_self=True):
     logger.debug("GEMS INDEX_REDUCE")
-    return IndexReduceOpFunction.apply(inp, dim, index, source, reduce, include_self)
+    return _index_reduce_functional(
+        index_reduce_, inp, dim, index, source, reduce, include_self=include_self
+    )
 
 
 class IndexReduceOpFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inp, dim, index, source, reduce, include_self):
+    def forward(ctx, inp, dim, index, source, reduce, include_self, inplace_impl):
         ctx.dim = dim
         ctx.reduce = reduce
         ctx.include_self = include_self
         ctx.input_size = tuple(inp.shape)
-        out = _index_reduce_functional(
-            index_reduce_,
-            inp,
-            dim,
-            index,
-            source,
-            reduce,
-            include_self=include_self,
+        out = _index_reduce_forward(
+            inp, dim, index, source, reduce, include_self, inplace_impl
         )
         ctx.index = index
         ctx.save_for_backward(inp, source, out)
@@ -832,7 +841,7 @@ class IndexReduceOpFunction(torch.autograd.Function):
             ctx.reduce,
             ctx.include_self,
         )
-        return grad_inp, None, None, grad_source, None, None
+        return grad_inp, None, None, grad_source, None, None, None
 
 
 def _axis_view(v, ndim, d):
@@ -875,7 +884,6 @@ def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, includ
     safe_contrib = where_self(no_contrib, ones_like(contrib), contrib)
 
     at_index = index_select(grad_out, d, index)
-    out_at_index = index_select(out, d, index)
 
     if reduce == "mean":
         contrib_at_index = index_select(
@@ -898,14 +906,13 @@ def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, includ
         masked_source = where_self(
             eq(source, zeros_like(source)), ones_like(source), source
         ).to(torch.float32)
-        unit = torch.ones(M, dtype=torch.float32, device=device)
-        prod_masked_src = index_reduce(
-            _axis_view(unit, ndim, d).expand(inp.shape).contiguous(),
+        # Dispatch the auxiliary product to the same backend as the forward.
+        prod_masked_src = flag_gems.index_reduce_(
+            torch.ones(inp.shape, dtype=torch.float32, device=device),
             d,
             index,
             masked_source,
             "prod",
-            include_self=False,
         )
         idx_shape = [1] * source.ndim
         idx_shape[d] = N
@@ -928,6 +935,11 @@ def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, includ
         else:
             zero_count = zero_src_count
             total_masked = prod_masked_src
+        if inp.dtype in (torch.float16, torch.bfloat16):
+            # Avoid dividing the rounded forward product in low precision.
+            # At zero factors the masked product omits zeros, so keep the result.
+            out = where_self(eq(zero_count, zeros_like(zero_count)), total_masked, out)
+        out_at_index = index_select(out, d, index)
         zero_count_at_index = index_select(zero_count, d, index)
         single_zero = eq(zero_count_at_index, ones_like(zero_count_at_index))
         total_masked_at_index = index_select(total_masked, d, index)
@@ -958,6 +970,7 @@ def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, includ
                 zeros_like(grad_out),
             )
     else:  # amax / amin
+        out_at_index = index_select(out, d, index)
         tied_src = eq(source, out_at_index)
         idx_shape = [1] * source.ndim
         idx_shape[d] = N
