@@ -61,6 +61,25 @@ def test_col2im(config, dtype):
     gems_assert_close(res_out, ref_out, dtype, reduce_dim=kernel_h * kernel_w)
 
 
+@pytest.mark.col2im
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "spacemit", reason="SpacemiT fold dispatch"
+)
+def test_col2im_unbatched():
+    columns = torch.arange(35 * 18, dtype=torch.float32, device=flag_gems.device)
+    columns = columns.view(35, 18).t().requires_grad_()
+    args = ((5, 7), (3, 3), (1, 1), (1, 1), (1, 1))
+    result = flag_gems.ops.col2im(columns, *args)
+    ref = torch.nn.functional.fold(to_reference(columns), *args)
+    gems_assert_close(result, ref, columns.dtype, reduce_dim=9)
+
+    grad = torch.arange(result.numel(), device=result.device, dtype=result.dtype)
+    grad = grad.view_as(result)
+    (dcolumns,) = torch.autograd.grad(result, columns, grad)
+    expected = torch.nn.functional.unfold(grad, 3, padding=1)
+    gems_assert_close(dcolumns, expected, columns.dtype)
+
+
 @pytest.mark.col2im_backward
 @pytest.mark.parametrize(
     "shape,output_size,kernel_size,dilation,padding,stride",
