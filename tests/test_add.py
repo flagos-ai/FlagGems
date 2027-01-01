@@ -544,6 +544,18 @@ def test_add_contract_uses_result_dtype_for_alpha():
 
 
 @pytest.mark.add
+@pytest.mark.skipif(
+    not (utils.bf16_is_supported and utils.fp64_is_supported),
+    reason="Requires BF16 and FP64",
+)
+def test_add_bf16_with_fp64_scalar_tensor():
+    x = torch.arange(64, device=flag_gems.device, dtype=torch.bfloat16)
+    scalar = torch.tensor(0.5, device=flag_gems.device, dtype=torch.float64)
+    for a, b in ((x, scalar), (scalar, x)):
+        torch.testing.assert_close(flag_gems.add(a, b), torch.add(a, b), rtol=0, atol=0)
+
+
+@pytest.mark.add
 def test_add_contract_allows_only_cpu_scalars_across_devices():
     a = torch.ones(2, device=flag_gems.device)
     with pytest.raises(RuntimeError):
