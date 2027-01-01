@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +34,7 @@ def _acc_inner_kernel(
     chunk,
     POW,
     IS_P2: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # d == 0 -> pre == 1. Output index i reduces the contiguous block
@@ -42,11 +45,11 @@ def _acc_inner_kernel(
     start = c * chunk
     end = tl.minimum(start + chunk, inner)
     base = i * inner
-    acc = tl.zeros([BLOCK], tl.float32)
+    acc = tl.zeros([BLOCK], ACC_DTYPE)
     for q0 in range(start, end, BLOCK):
         q = q0 + tl.arange(0, BLOCK)
         mask = q < end
-        x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(ACC_DTYPE)
         if IS_P2:
             acc += x * x
         else:
@@ -65,6 +68,7 @@ def _acc_outer_kernel(
     rchunk,
     POW,
     IS_P2: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
     BC: tl.constexpr,
 ):
     # d == last -> inner == 1. View (pre, D); reduce over pre for each column.
@@ -75,9 +79,9 @@ def _acc_outer_kernel(
     cmask = cols < D
     rstart = rc * rchunk
     rend = tl.minimum(rstart + rchunk, pre)
-    acc = tl.zeros([BC], tl.float32)
+    acc = tl.zeros([BC], ACC_DTYPE)
     for p in range(rstart, rend):
-        x = tl.load(v_ptr + p * D + cols, mask=cmask, other=0.0).to(tl.float32)
+        x = tl.load(v_ptr + p * D + cols, mask=cmask, other=0.0).to(ACC_DTYPE)
         if IS_P2:
             acc += x * x
         else:
@@ -94,17 +98,18 @@ def _fused_inner_kernel(
     inner,
     POW,
     IS_P2: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # d == 0, single pass: one program per output index reduces the full
     # contiguous block and finalizes the norm inline (no atomics).
     i = tl.program_id(0)
     base = i * inner
-    acc = tl.zeros([BLOCK], tl.float32)
+    acc = tl.zeros([BLOCK], ACC_DTYPE)
     for q0 in range(0, inner, BLOCK):
         q = q0 + tl.arange(0, BLOCK)
         mask = q < inner
-        x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(ACC_DTYPE)
         if IS_P2:
             acc += x * x
         else:
@@ -114,7 +119,7 @@ def _fused_inner_kernel(
     if IS_P2:
         r = tl.sqrt(s)
     else:
-        r = tl.exp((1.0 / POW) * tl.log(s))
+        r = tl.exp(tl.log(s) / POW)
     tl.store(out_ptr + i, r)
 
 
@@ -126,6 +131,7 @@ def _fused_outer_kernel(
     D,
     POW,
     IS_P2: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
     BC: tl.constexpr,
 ):
     # d == last, single pass: one program per column block reduces all rows
@@ -133,9 +139,9 @@ def _fused_outer_kernel(
     cb = tl.program_id(0)
     cols = cb * BC + tl.arange(0, BC)
     cmask = cols < D
-    acc = tl.zeros([BC], tl.float32)
+    acc = tl.zeros([BC], ACC_DTYPE)
     for p in range(pre):
-        x = tl.load(v_ptr + p * D + cols, mask=cmask, other=0.0).to(tl.float32)
+        x = tl.load(v_ptr + p * D + cols, mask=cmask, other=0.0).to(ACC_DTYPE)
         if IS_P2:
             acc += x * x
         else:
@@ -144,7 +150,7 @@ def _fused_outer_kernel(
     if IS_P2:
         r = tl.sqrt(acc)
     else:
-        r = tl.exp((1.0 / POW) * tl.log(acc))
+        r = tl.exp(tl.log(acc) / POW)
     tl.store(out_ptr + cols, r, mask=cmask)
 
 
@@ -157,17 +163,18 @@ def _acc_generic_kernel(
     inner,
     POW,
     IS_P2: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # middle kept dim: element at p * D * inner + i * inner + q.
     i = tl.program_id(0)
-    acc = tl.zeros([BLOCK], tl.float32)
+    acc = tl.zeros([BLOCK], ACC_DTYPE)
     for p in range(pre):
         base = p * D * inner + i * inner
         for q0 in range(0, inner, BLOCK):
             q = q0 + tl.arange(0, BLOCK)
             mask = q < inner
-            x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(v_ptr + base + q, mask=mask, other=0.0).to(ACC_DTYPE)
             if IS_P2:
                 acc += x * x
             else:
@@ -185,7 +192,7 @@ def _finalize_kernel(out_ptr, D, POW, IS_P2: tl.constexpr, BLOCK: tl.constexpr):
     if IS_P2:
         r = tl.sqrt(s)
     else:
-        r = tl.exp((1.0 / POW) * tl.log(s))
+        r = tl.exp(tl.log(s) / POW)
     tl.store(out_ptr + off, r, mask=mask)
 
 
@@ -222,6 +229,10 @@ def norm_except_dim(v, pow=2, dim=0):
 
     is_p2 = float(pow) == 2.0
     pval = float(pow)
+    # float64 is reduced in float64 where the device computes in it: in float32 its square
+    # overflows above 1.8e19.
+    use_fp64 = v.dtype == torch.float64 and runtime.device.support_fp64
+    acc_dtype = tl.float64 if use_fp64 else tl.float32
 
     if numel == 0:
         acc = torch.zeros(out_shape, device=v.device, dtype=v.dtype)
@@ -244,13 +255,19 @@ def norm_except_dim(v, pow=2, dim=0):
             # kernel is needed. This removes two launches from the hot path
             # (~12us wall on H20 for a 4096x4096 fp16 input).
             acc = torch.empty(out_shape, device=v.device, dtype=v.dtype)
-            _fused_inner_kernel[(D,)](v, acc, D, inner, pval, is_p2, BLOCK)
+            _fused_inner_kernel[(D,)](
+                v, acc, D, inner, pval, is_p2, ACC_DTYPE=acc_dtype, BLOCK=BLOCK
+            )
             return acc.reshape(()) if full_norm else acc
         else:
             split = True
             chunk = (inner + nchunks - 1) // nchunks
-            acc = torch.zeros(out_shape, device=v.device, dtype=torch.float32)
-            _acc_inner_kernel[(D, nchunks)](v, acc, D, inner, chunk, pval, is_p2, BLOCK)
+            acc = torch.zeros(
+                out_shape, device=v.device, dtype=v.dtype if use_fp64 else torch.float32
+            )
+            _acc_inner_kernel[(D, nchunks)](
+                v, acc, D, inner, chunk, pval, is_p2, ACC_DTYPE=acc_dtype, BLOCK=BLOCK
+            )
     elif d == ndim - 1:
         # BC 256: column-block width for coalesced loads. Thresholds pre>=256
         # and colblocks<64 gate splitting the row reduction so wide/short
@@ -265,27 +282,35 @@ def norm_except_dim(v, pow=2, dim=0):
             # Fused single-pass kernel fully overwrites its output, so it can
             # store the input dtype directly (see the d == 0 note above).
             acc = torch.empty(out_shape, device=v.device, dtype=v.dtype)
-            _fused_outer_kernel[(colblocks,)](v, acc, pre, D, pval, is_p2, BC)
+            _fused_outer_kernel[(colblocks,)](
+                v, acc, pre, D, pval, is_p2, ACC_DTYPE=acc_dtype, BC=BC
+            )
             return acc.reshape(()) if full_norm else acc
         else:
             split = True
             rchunk = (pre + nrowchunks - 1) // nrowchunks
-            acc = torch.zeros(out_shape, device=v.device, dtype=torch.float32)
+            acc = torch.zeros(
+                out_shape, device=v.device, dtype=v.dtype if use_fp64 else torch.float32
+            )
             _acc_outer_kernel[(colblocks, nrowchunks)](
-                v, acc, pre, D, rchunk, pval, is_p2, BC
+                v, acc, pre, D, rchunk, pval, is_p2, ACC_DTYPE=acc_dtype, BC=BC
             )
     else:
         # 1024: reduction tile width for the generic middle-dim path.
         BLOCK = 1024
         split = True
-        acc = torch.zeros(out_shape, device=v.device, dtype=torch.float32)
-        _acc_generic_kernel[(D,)](v, acc, pre, D, inner, pval, is_p2, BLOCK)
+        acc = torch.zeros(
+            out_shape, device=v.device, dtype=v.dtype if use_fp64 else torch.float32
+        )
+        _acc_generic_kernel[(D,)](
+            v, acc, pre, D, inner, pval, is_p2, ACC_DTYPE=acc_dtype, BLOCK=BLOCK
+        )
 
     if split:
         # 256: finalize block width over the D reduced outputs.
         BLOCKF = 256
         _finalize_kernel[((D + BLOCKF - 1) // BLOCKF,)](acc, D, pval, is_p2, BLOCKF)
 
-    out = acc if v.dtype == torch.float32 else acc.to(v.dtype)
+    out = acc if acc.dtype == v.dtype else acc.to(v.dtype)
     # dim == -1 collapses to a 0-dim scalar (matches aten's whole-tensor norm).
     return out.reshape(()) if full_norm else out
