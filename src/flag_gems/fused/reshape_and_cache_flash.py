@@ -35,9 +35,21 @@ def reshape_and_cache_flash_kernel(
     key_cache,
     value_cache,
     slot_mapping,
-    block_stride,
-    key_stride,
-    value_stride,
+    slot_stride,
+    key_stride_t,
+    key_stride_h,
+    key_stride_d,
+    value_stride_t,
+    value_stride_h,
+    value_stride_d,
+    kc_stride_b,
+    kc_stride_s,
+    kc_stride_h,
+    kc_stride_d,
+    vc_stride_b,
+    vc_stride_s,
+    vc_stride_h,
+    vc_stride_d,
     num_heads,
     head_size,
     block_size,
@@ -46,7 +58,7 @@ def reshape_and_cache_flash_kernel(
     n: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
-    slot_idx = tl.load(slot_mapping + token_idx)
+    slot_idx = tl.load(slot_mapping + token_idx * slot_stride)
     if slot_idx < 0:
         return
 
@@ -55,23 +67,35 @@ def reshape_and_cache_flash_kernel(
     i = tl.arange(0, triton.next_power_of_2(n))
     mask = i < n
 
-    src_key_idx = token_idx * key_stride + i
-    src_value_idx = token_idx * value_stride + i
     head_idx = i // head_size
     head_offset = i % head_size
-    tgt_key_value_idx = (
-        block_idx * block_stride
-        + block_offset * num_heads * head_size
-        + head_idx * head_size
-        + head_offset
+    src_key_idx = (
+        token_idx * key_stride_t + head_idx * key_stride_h + head_offset * key_stride_d
+    )
+    src_value_idx = (
+        token_idx * value_stride_t
+        + head_idx * value_stride_h
+        + head_offset * value_stride_d
+    )
+    tgt_key_idx = (
+        block_idx * kc_stride_b
+        + block_offset * kc_stride_s
+        + head_idx * kc_stride_h
+        + head_offset * kc_stride_d
+    )
+    tgt_value_idx = (
+        block_idx * vc_stride_b
+        + block_offset * vc_stride_s
+        + head_idx * vc_stride_h
+        + head_offset * vc_stride_d
     )
 
     tgt_key = tl.load(key + src_key_idx, mask=mask)
     tgt_value = tl.load(value + src_value_idx, mask=mask)
 
     # TODO: support fp8 dtype
-    tl.store(key_cache + tgt_key_value_idx, tgt_key, mask=mask)
-    tl.store(value_cache + tgt_key_value_idx, tgt_value, mask=mask)
+    tl.store(key_cache + tgt_key_idx, tgt_key, mask=mask)
+    tl.store(value_cache + tgt_value_idx, tgt_value, mask=mask)
 
 
 def reshape_and_cache_flash(
@@ -108,11 +132,14 @@ def reshape_and_cache_flash(
         num_heads = key.size(1)
         head_size = key.size(2)
         block_size = key_cache.size(1)
+        if num_tokens == 0 or num_heads == 0 or head_size == 0:
+            return
 
-        key_stride = key.stride(0)
-        value_stride = value.stride(0)
-        block_stride = key_cache.stride(0)
-        assert key_cache.stride(0) == value_cache.stride(0)
+        slot_stride = slot_mapping.stride(0)
+        key_stride_t, key_stride_h, key_stride_d = key.stride()
+        value_stride_t, value_stride_h, value_stride_d = value.stride()
+        kc_stride_b, kc_stride_s, kc_stride_h, kc_stride_d = key_cache.stride()
+        vc_stride_b, vc_stride_s, vc_stride_h, vc_stride_d = value_cache.stride()
 
         grid = (num_tokens,)
         with torch_device_fn.device(key.device):
@@ -122,9 +149,21 @@ def reshape_and_cache_flash(
                 key_cache,
                 value_cache,
                 slot_mapping,
-                block_stride,
-                key_stride,
-                value_stride,
+                slot_stride,
+                key_stride_t,
+                key_stride_h,
+                key_stride_d,
+                value_stride_t,
+                value_stride_h,
+                value_stride_d,
+                kc_stride_b,
+                kc_stride_s,
+                kc_stride_h,
+                kc_stride_d,
+                vc_stride_b,
+                vc_stride_s,
+                vc_stride_h,
+                vc_stride_d,
                 num_heads,
                 head_size,
                 block_size,
