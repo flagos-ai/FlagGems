@@ -75,9 +75,9 @@ def amin_backward_kernel(
         input_offset = input_base + _logical_offset(
             reduced, REDUCE_SHAPES, REDUCE_INPUT_STRIDES
         )
-        value = tl.load(inp + input_offset, mask=mask)
-        count += tl.sum((value == minimum).to(tl.int32), axis=0)
-        nan_count += tl.sum((value != value).to(tl.int32), axis=0)
+        value = tl.load(inp + input_offset, mask=mask, other=0)
+        count += tl.sum(((value == minimum) & mask).to(tl.int32), axis=0)
+        nan_count += tl.sum(((value != value) & mask).to(tl.int32), axis=0)
 
     grad = tl.load(grad_output + grad_offset, mask=row_mask).to(tl.float32)
     count = tl.where(nan_count > 0, 0, count)
@@ -91,7 +91,7 @@ def amin_backward_kernel(
         output_offset = output_base + _logical_offset(
             reduced, REDUCE_SHAPES, REDUCE_OUTPUT_STRIDES
         )
-        value = tl.load(inp + input_offset, mask=mask)
+        value = tl.load(inp + input_offset, mask=mask, other=0)
         result = tl.where(value == minimum, scaled_grad, 0.0)
         # A NaN minimum compares unequal to every input value. PyTorch's
         # scale_grad_by_count consequently returns NaN for the whole group.
