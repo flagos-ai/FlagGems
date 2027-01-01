@@ -51,7 +51,20 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._sparse_log_softmax import _seg_scan_kernel
-from flag_gems.ops.sort import sort
+
+
+def _vendor_sort(*args, **kwargs):
+    """Resolve ``sort`` through the vendor-aware ``flag_gems`` namespace.
+
+    ``flag_gems.ops.sort`` is the generic CUDA-oriented radix sorter; on
+    backends that override ``sort`` (e.g. Ascend), the override is bound onto
+    ``flag_gems.sort`` at package import.  Calling the generic module directly
+    bypasses that override and fails to compile there.
+    """
+    import flag_gems
+
+    return flag_gems.sort(*args, **kwargs)
+
 
 logger = logging.getLogger(__name__)
 
@@ -309,7 +322,7 @@ def _sparsify(k, sidx, sparse_sizes, device):
         BLOCK=_AUX_BLOCK,
         num_warps=_WARPS,
     )
-    sorted_keys, _ = sort(keys)
+    sorted_keys, _ = _vendor_sort(keys)
     gstart = torch.empty(nnz, dtype=torch.int64, device=device)
     slots = torch.empty(nnz, dtype=torch.int64, device=device)
     tot = torch.zeros(1, dtype=torch.int32, device=device)

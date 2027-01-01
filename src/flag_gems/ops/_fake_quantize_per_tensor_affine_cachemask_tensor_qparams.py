@@ -45,6 +45,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
@@ -219,12 +220,12 @@ _MAX_GRID_X = 65535
 # while 8 launches of 512MB slices are fine).  Anything above this many
 # elements is therefore processed as consecutive slices.
 _CHUNK_ELEMS = 134217728  # 2**27
-_BLOCK_MAX = 131072
-_BLOCK_MAX_HUGE = 262144
-if runtime.device.vendor_name == "metax":
-    # Bound the per-thread live values to the C550's 4 KiB/thread budget.
-    _BLOCK_MAX = 16384
-    _BLOCK_MAX_HUGE = 16384
+# metax bounds the per-thread live values to the C550's 4 KiB/thread budget;
+# on ascend the kernel keeps the input, quantized output, mask and several
+# fp32 temporaries per lane live (8192 lanes still need 2228224 bits / ~272
+# KiB against the 192 KiB unified buffer), so 4096 lanes is the cap.
+_BLOCK_MAX = vendor_value(131072, metax=16384, ascend=4096)
+_BLOCK_MAX_HUGE = vendor_value(262144, metax=16384, ascend=4096)
 _MAXD = 8
 
 

@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +75,10 @@ def _fq_tiny_kernel(
         dy = tl.load(grad_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         q = tl.fdiv(x, s, ieee_rounding=True)
-        r = _rint_even(q)
-        u = r + zr
+        u = _rint_even(q + zr)
         inr = (u >= qminf) & (u <= qmaxf)
         tl.store(gs_ptr + offs, tl.where(inr, dy, 0.0), mask=mask)
-        ds_v = tl.where(inr, dy * (r - q), tl.where(u < qminf, lo * dy, hi * dy))
+        ds_v = tl.where(inr, dy * ((u - zr) - q), tl.where(u < qminf, lo * dy, hi * dy))
         dz_v = tl.where(inr, 0.0, -dy * s)
         acc_ds += tl.sum(ds_v, axis=0)
         acc_dz += tl.sum(dz_v, axis=0)
@@ -123,13 +123,14 @@ def _fake_quantize_learnable_per_tensor_affine_backward_kernel(
         x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
         q = tl.fdiv(x, s, ieee_rounding=True)
-        r = _rint_even(q)
-        u = r + zr
+        u = _rint_even(q + zr)
         inr = (u >= qminf) & (u <= qmaxf)
 
         tl.store(gs_ptr + offs, tl.where(inr, dy, 0.0), mask=mask)
 
-        acc_ds += tl.where(inr, dy * (r - q), tl.where(u < qminf, lo * dy, hi * dy))
+        acc_ds += tl.where(
+            inr, dy * ((u - zr) - q), tl.where(u < qminf, lo * dy, hi * dy)
+        )
         acc_dz += tl.where(inr, 0.0, -dy * s)
 
     tl.store(pds_ptr + pid, tl.sum(acc_ds, axis=0))
@@ -228,20 +229,25 @@ def _fake_quantize_learnable_per_tensor_affine_backward_xpu_kernel(
 
 _G = 256
 _WORK_PER_PROG = 262144
-_TINY_BLOCK = 4096
+# Ascend's tiny kernel keeps an extra fp32 load live per lane; 4096 lanes are
+# just over the 192 KiB UB (requires 1577472 bits vs 1572864 available).
+_TINY_BLOCK = vendor_value(4096, ascend=2048)
 _TINY_LIMIT = 2 * _TINY_BLOCK
 # Static launch geometry instead of a triton.autotune sweep (whose per-call
 # dispatch is not free and which picked BLOCK=8192/num_warps=8, i.e. 137ms on
 # 1G fp32).  Measured on gcu:1 at n=2**30 fp32 (12GB of traffic):
 # BLOCK=32768/nw=4 -> 35.0ms, BLOCK=65536/nw=2 -> 34.6-39.3ms,
 # BLOCK=8192/nw=4 -> 54.9ms (the old autotuned pick).
-_MAIN_BLOCK = 32768
-_MAIN_WARPS = 4
-if runtime.device.vendor_name == "metax":
-    # 32768 elements per program with 4 warps is 128 values/thread; the fp32
-    # working set spills past 4 KiB/thread. Use a smaller tile and wider CTA.
-    _MAIN_BLOCK = 8192
-    _MAIN_WARPS = 8
+# Per-vendor main tile:
+# * metax: 32768 elements per program with 4 warps is 128 values/thread; the
+#   fp32 working set spills past 4 KiB/thread, so use a smaller tile and wider
+#   CTA.
+# * ascend: the kernel keeps two fp32 accumulators and a fp32 load live per
+#   lane; 32768 lanes need ~5x the 192 KiB unified buffer (BiShengIR: "ub
+#   overflow, requires 8421888 bits") and 4096 lanes are still just over it
+#   (requires 1577472 bits while 1572864 bits are available).  2048 lanes fit.
+_MAIN_BLOCK = vendor_value(32768, metax=8192, ascend=2048)
+_MAIN_WARPS = vendor_value(4, metax=8, ascend=4)
 
 
 def _fake_quantize_learnable_per_tensor_affine_backward(

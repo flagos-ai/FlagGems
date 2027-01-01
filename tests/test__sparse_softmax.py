@@ -38,6 +38,21 @@ def _to_ref(inp):
     return tu.to_reference(inp)
 
 
+def _coalesce(inp):
+    """Coalesce a COO fixture without relying on unsupported NPU dtypes."""
+    if _IS_ASCEND:
+        coalesced = inp.detach().cpu().coalesce()
+        return torch.sparse_coo_tensor(
+            coalesced._indices().to(inp.device),
+            coalesced._values().to(inp.device),
+            inp.shape,
+            dtype=inp.dtype,
+            device=inp.device,
+            is_coalesced=True,
+        )
+    return inp.coalesce()
+
+
 # Measured on this NVIDIA target: the default half_to_float=False form has native
 # kernels for float32/float64 only, the .int dtype= form converts
 # int8/uint8/int32/int64/bfloat16/fp8 inputs to float32/float64, and float16 fails
@@ -175,7 +190,7 @@ def _make_sparse(shape, dim, support, dtype, value_range=None, scenario=None):
     if support[0] == "dup":
         # Left uncoalesced on purpose: the operator must merge duplicate columns.
         return inp
-    return inp.coalesce()
+    return _coalesce(inp)
 
 
 def _make_hybrid(shape, sparse_dim, nnz, dtype, value_range):
@@ -184,9 +199,10 @@ def _make_hybrid(shape, sparse_dim, nnz, dtype, value_range):
     dense = tuple(shape[sparse_dim:])
     indices = _linear_coords(shape[:sparse_dim], nnz)
     values = tu.make_input(dtype, (indices.shape[1],) + dense, value_range)
-    return torch.sparse_coo_tensor(
+    inp = torch.sparse_coo_tensor(
         indices, values, shape, dtype=dtype, device=flag_gems.device
-    ).coalesce()
+    )
+    return _coalesce(inp)
 
 
 def _empty_out(shape, dtype, device):
@@ -206,7 +222,7 @@ def _rejection_input(shape, dim, nnz, dtype):
     )
     if dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         return inp
-    return inp.coalesce()
+    return _coalesce(inp)
 
 
 def _upstream_like(inp, shape):
@@ -475,9 +491,11 @@ def test__sparse_softmax_backward_hybrid(dtype):
     dense = shape[sparse_dim:]
     indices = _linear_coords(shape[:sparse_dim], 24)
     values = tu.make_input(dtype, (indices.shape[1],) + dense, ["-1", "1"])
-    inp = torch.sparse_coo_tensor(
-        indices, values, shape, dtype=dtype, device=flag_gems.device
-    ).coalesce()
+    inp = _coalesce(
+        torch.sparse_coo_tensor(
+            indices, values, shape, dtype=dtype, device=flag_gems.device
+        )
+    )
     inp.requires_grad_(True)
     upstream = tu.make_input(dtype, (inp._nnz(),) + dense, ["-1", "1"])
     upstream = torch.sparse_coo_tensor(
@@ -504,9 +522,9 @@ def test__sparse_softmax_backward_all_single(dtype):
     its compact slots."""
     idx = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], device=flag_gems.device)
     vals = tu.make_input(dtype, (4,), ["-1", "1"])
-    inp = torch.sparse_coo_tensor(
-        idx, vals, (8, 4), dtype=dtype, device=flag_gems.device
-    ).coalesce()
+    inp = _coalesce(
+        torch.sparse_coo_tensor(idx, vals, (8, 4), dtype=dtype, device=flag_gems.device)
+    )
     inp.requires_grad_(True)
     upstream = torch.sparse_coo_tensor(
         idx,

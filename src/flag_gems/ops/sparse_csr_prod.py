@@ -45,10 +45,23 @@ from flag_gems.ops.cumsum import cumsum
 from flag_gems.ops.empty import empty as gems_empty
 from flag_gems.ops.index_select import index_select
 from flag_gems.ops.nonzero import nonzero
-from flag_gems.ops.sort import sort
 from flag_gems.ops.sparse_csr_tensor import sparse_csr_tensor
 from flag_gems.ops.to import to_copy
 from flag_gems.ops.zeros import zeros as gems_zeros
+
+
+def _vendor_sort(*args, **kwargs):
+    """Resolve ``sort`` through the vendor-aware ``flag_gems`` namespace.
+
+    ``flag_gems.ops.sort`` is the generic CUDA-oriented radix sorter; on
+    backends that override ``sort`` (e.g. Ascend), the override is bound onto
+    ``flag_gems.sort`` at package import.  Calling the generic module directly
+    bypasses that override and fails to compile there.
+    """
+    import flag_gems
+
+    return flag_gems.sort(*args, **kwargs)
+
 
 logger = logging.getLogger(__name__)
 
@@ -245,7 +258,9 @@ def sparse_csr_prod(self, dim, keepdim=False, *, dtype=None):
         # Stably sort the payload by column so each column owns one contiguous
         # segment -- products have no atomic primitive, so segments are folded
         # sequentially one program at a time.
-        order = sort(col)[1] if nnz else _empty(0, dtype=torch.int64, device=device)
+        order = (
+            _vendor_sort(col)[1] if nnz else _empty(0, dtype=torch.int64, device=device)
+        )
         sorted_values = index_select(values, 0, order) if nnz else values
         counts = _zeros(cols, dtype=torch.int64, device=device)
         if nnz:

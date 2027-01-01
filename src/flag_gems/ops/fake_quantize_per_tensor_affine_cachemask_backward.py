@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +29,10 @@ _MAX_GRID_X = 65535
 # 128K elements (256K for very large tensors, where the grid would otherwise
 # exceed 256 programs).
 _BLOCK_MIN = 1024
-_BLOCK_MAX = 131072
-_BLOCK_MAX_HUGE = 262144
+# 131072 fp32 lanes need ~7x the 192 KiB unified buffer on ascend (BiShengIR:
+# "ub overflow, requires 11534336 bits"); 8192 lanes compile.
+_BLOCK_MAX = vendor_value(131072, ascend=8192)
+_BLOCK_MAX_HUGE = vendor_value(262144, ascend=8192)
 
 
 def _pick_block(n):

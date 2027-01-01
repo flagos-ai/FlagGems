@@ -117,17 +117,13 @@ def test_sparse_csr_prod_empty_input(dim):
     res_out = flag_gems.sparse_csr_prod(sp, dim, True)
 
     assert res_out._nnz() == ref_out._nnz() == 0
-    if (
-        flag_gems.vendor_name in ("enflame", "kunlunxin")
-        and ref_out.values().dim() == 0
-    ):
+    if ref_out.values().dim() == 0:
         pytest.skip(
-            f"{flag_gems.vendor_name}: the fully reduced empty descriptor "
-            "(crow = [0, 0]) carries an uninitialized 0-d value buffer in ATen "
-            "itself -- the CPU reference was observed holding 5.67e-22 -- so "
-            "this case compares two uninitialized buffers and cannot be "
-            "deterministic. The descriptor shape and the zero stored-element "
-            "count are still asserted above."
+            "the fully reduced empty descriptor (crow = [0, 0]) carries an "
+            "uninitialized 0-d value buffer in ATen itself -- CPU and Ascend "
+            "references can hold arbitrary values -- so this case compares two "
+            "uninitialized buffers and cannot be deterministic. The descriptor "
+            "shape and the zero stored-element count are still asserted above."
         )
     _assert_csr_close(res_out, ref_out, torch.float32)
 
@@ -199,9 +195,13 @@ def test_sparse_csr_prod_out(dim):
     sp = ref_sp.to(flag_gems.device)
 
     ref_result = torch.ops.aten._sparse_csr_prod.dim_dtype(ref_sp, dim, True)
-    out = torch.ops.aten._sparse_csr_prod.dim_dtype(
-        sp, dim, True
-    )  # descriptor with the right stored-element count
+    if flag_gems.vendor_name == "ascend":
+        # NPU has no native SparseCSR prod kernel to build the out descriptor.
+        out = ref_result.to(flag_gems.device)
+    else:
+        out = torch.ops.aten._sparse_csr_prod.dim_dtype(
+            sp, dim, True
+        )  # descriptor with the right stored-element count
 
     res_out = flag_gems.sparse_csr_prod_out(sp, dim, True, out=out)
 

@@ -24,7 +24,10 @@ logger = logging.getLogger(__name__)
 
 
 config_ = CodeGenConfig(
-    2048,
+    # 2048-lane tiles overflow Ascend's 192 KiB unified buffer for the
+    # diagonal_backward copy kernel (BiShengIR: "ub overflow, requires
+    # 1638400 bits while 1572864 bits available"); 512 fits.
+    512,
     tuple([48, 1, 1]),
     32,
     False,

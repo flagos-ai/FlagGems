@@ -99,6 +99,9 @@ from flag_gems.ops._fake_quantize_learnable_per_tensor_affine import (
 from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
     _fake_quantize_learnable_per_tensor_affine_backward,
 )
+from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
+    _fake_quantize_learnable_per_tensor_affine_backward as fake_quantize_learnable_per_tensor_affine_backward,
+)
 from flag_gems.ops._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
 )
@@ -305,6 +308,7 @@ from flag_gems.ops._linalg_svd import _linalg_svd, linalg_svd_backward
 from flag_gems.ops._list_to_tensor import _list_to_tensor
 from flag_gems.ops._logcumsumexp import _logcumsumexp, _logcumsumexp_out
 from flag_gems.ops._lu_with_info import _lu_with_info
+from flag_gems.ops._lu_with_info import _lu_with_info as lu_with_info
 from flag_gems.ops._make_dual import _make_dual
 from flag_gems.ops._masked_scale import _masked_scale
 from flag_gems.ops._masked_softmax import _masked_softmax
@@ -412,20 +416,29 @@ from flag_gems.ops._sparse_mm_reduce_impl_backward import (
     _sparse_mm_reduce_impl_backward,
 )
 from flag_gems.ops._sparse_semi_structured_addmm import _sparse_semi_structured_addmm
+from flag_gems.ops._sparse_semi_structured_addmm import (
+    _sparse_semi_structured_addmm as sparse_semi_structured_addmm,
+)
 from flag_gems.ops._sparse_semi_structured_apply import _sparse_semi_structured_apply
 from flag_gems.ops._sparse_semi_structured_apply_dense import (
     _sparse_semi_structured_apply_dense,
 )
 from flag_gems.ops._sparse_semi_structured_linear import _sparse_semi_structured_linear
 from flag_gems.ops._sparse_semi_structured_mm import _sparse_semi_structured_mm
+from flag_gems.ops._sparse_semi_structured_mm import (
+    _sparse_semi_structured_mm as sparse_semi_structured_mm,
+)
 from flag_gems.ops._sparse_semi_structured_tile import _sparse_semi_structured_tile
 from flag_gems.ops._sparse_softmax import (
     _sparse_softmax,
     _sparse_softmax_int,
     _sparse_softmax_out,
 )
+from flag_gems.ops._sparse_softmax_backward_data import _sparse_softmax_backward_data
 from flag_gems.ops._sparse_softmax_backward_data import (
-    _sparse_softmax_backward_data,
+    _sparse_softmax_backward_data as sparse_softmax_backward_data,
+)
+from flag_gems.ops._sparse_softmax_backward_data import (
     _sparse_softmax_backward_data_out,
 )
 from flag_gems.ops._sparse_sparse_matmul import (
@@ -440,10 +453,11 @@ from flag_gems.ops._sparse_sum import (
     _sparse_sum_dim_out,
     _sparse_sum_dtype,
 )
+from flag_gems.ops._sparse_sum_backward import _sparse_sum_backward
 from flag_gems.ops._sparse_sum_backward import (
-    _sparse_sum_backward,
-    _sparse_sum_backward_out,
+    _sparse_sum_backward as sparse_sum_backward,
 )
+from flag_gems.ops._sparse_sum_backward import _sparse_sum_backward_out
 from flag_gems.ops._spsolve import spsolve
 from flag_gems.ops._stack import _stack
 from flag_gems.ops._standard_gamma import (
@@ -523,6 +537,9 @@ from flag_gems.ops._validate_sparse_csr_tensor_args import (
 from flag_gems.ops._values_copy import _values_copy, _values_copy_out
 from flag_gems.ops._weight_int4pack_mm_with_scales_and_zeros import (
     _weight_int4pack_mm_with_scales_and_zeros,
+)
+from flag_gems.ops._weight_int4pack_mm_with_scales_and_zeros import (
+    _weight_int4pack_mm_with_scales_and_zeros as weight_int4pack_mm_with_scales_and_zeros,
 )
 from flag_gems.ops._weight_norm import _weight_norm
 from flag_gems.ops._weight_norm_differentiable_backward import (
@@ -1540,7 +1557,7 @@ from flag_gems.ops.ones_like import ones_like
 from flag_gems.ops.or_scalar import or_scalar
 from flag_gems.ops.or_tensor import or_tensor
 from flag_gems.ops.orgqr import orgqr, orgqr_out
-from flag_gems.ops.ormqr import ormqr
+from flag_gems.ops.ormqr import ormqr, ormqr_backward
 from flag_gems.ops.pad import constant_pad_nd, pad
 from flag_gems.ops.pad_sequence import pad_sequence
 from flag_gems.ops.padded_dense_to_jagged_forward import _padded_dense_to_jagged_forward
@@ -2100,6 +2117,10 @@ fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
 sparse_mask_projection = _sparse_mask_projection
+
+fake_quantize_per_tensor_affine_cachemask_tensor_qparams = (
+    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams
+)
 
 __all__ = [
     "__iand___scalar",
@@ -2943,6 +2964,7 @@ __all__ = [
     "eye",
     "eye_m",
     "fake_quantize_learnable_per_tensor_affine",
+    "fake_quantize_learnable_per_tensor_affine_backward",
     "fake_quantize_per_channel_affine",
     "fake_quantize_per_channel_affine_cachemask",
     "fake_quantize_per_channel_affine_cachemask_backward",
@@ -2951,6 +2973,7 @@ __all__ = [
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_backward",
     "fake_quantize_per_tensor_affine_cachemask_out",
+    "fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
     "feature_alpha_dropout",
     "feature_alpha_dropout_",
     "feature_dropout",
@@ -3381,6 +3404,7 @@ __all__ = [
     "lu_unpack",
     "lu_unpack_backward",
     "lu_unpack_out",
+    "lu_with_info",
     "margin_ranking_loss",
     "masked_fill",
     "masked_fill_",
@@ -3563,6 +3587,7 @@ __all__ = [
     "orgqr",
     "orgqr_out",
     "ormqr",
+    "ormqr_backward",
     "pad",
     "pad_sequence",
     "pairwise_distance",
@@ -3841,7 +3866,11 @@ __all__ = [
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
+    "sparse_semi_structured_addmm",
+    "sparse_semi_structured_mm",
+    "sparse_softmax_backward_data",
     "sparse_sparse_matmul_backward",
+    "sparse_sum_backward",
     "spdiags",
     "special_airy_ai",
     "special_airy_ai_out",
@@ -4094,6 +4123,7 @@ __all__ = [
     "view_copy",
     "vstack",
     "weight_int4pack_mm",
+    "weight_int4pack_mm_with_scales_and_zeros",
     "weight_int8pack_mm",
     "weight_norm_differentiable_backward",
     "weight_norm_interface",

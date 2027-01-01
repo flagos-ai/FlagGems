@@ -438,6 +438,10 @@ def test_batched_ormqr_all_parameter_gradients(left, transpose, strided):
 
 @pytest.mark.ormqr
 @pytest.mark.ormqr_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="TF32 is a CUDA-only setting on Ascend",
+)
 @pytest.mark.parametrize(
     "dtype", [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
 )
@@ -493,6 +497,10 @@ def test_ormqr_rejects_unsupported_dtype(dtype, needs_grad):
 
 @pytest.mark.ormqr
 @pytest.mark.ormqr_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="TF32 is a CUDA-only setting on Ascend",
+)
 @pytest.mark.parametrize(
     "left,transpose", [(False, False), (False, True), (True, False), (True, True)]
 )

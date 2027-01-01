@@ -21,8 +21,21 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.topk import _get_finfo_val, _get_iinfo_val, argsort
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vendor_utils import vendor_value
+
+_IS_ASCEND = runtime_device.vendor_name == "ascend"
+# Ascend's unified buffer cannot hold a (TILE_R, TILE_N) int64 accumulator
+# larger than ~96 KiB: the 16 x 1024 tile (128 KiB) plus its temporaries
+# overflows the 192 KiB UB and BiShengIR aborts with "ub overflow".  Halve both
+# rungs there; the next_power_of_2(256) bins are still covered by the same
+# number of r_start iterations.
+_HIST_TILE_N = vendor_value(1024, ascend=512)
+_HIST_TILES_PER_CTA = vendor_value(8, ascend=4)
+_HIST_TILE_R = vendor_value(16, ascend=8)
+_SWEEP_TILE_N = vendor_value(2048, ascend=1024)
 
 
 def contiguous_strides(shape):
@@ -606,13 +619,13 @@ def radix_sort(arr, k_bits=8, descending=False):
     dtype = arr.dtype
     num_bits = 1 if dtype == torch.bool else (arr.itemsize * 8)
 
-    TILE_N = 1024
-    tiles_n_per_cta = 8
+    TILE_N = _HIST_TILE_N
+    tiles_n_per_cta = _HIST_TILES_PER_CTA
     CTA_TILE_N = tiles_n_per_cta * TILE_N
 
     num_bins = 2**k_bits
     n_passes = triton.cdiv(num_bits, k_bits)
-    TILE_R = 16
+    TILE_R = _HIST_TILE_R
 
     grid_n = triton.cdiv(n, CTA_TILE_N)
     grid_for_global_hist = (m * grid_n, 1, 1)
@@ -651,7 +664,7 @@ def radix_sort(arr, k_bits=8, descending=False):
 
         TILE_R = 8
         grid_r = triton.cdiv(num_bins, TILE_R)
-        TILE_N = 2048
+        TILE_N = _SWEEP_TILE_N
         grid_n = triton.cdiv(n, TILE_N)
         grid_for_sweep = (m * grid_n, grid_r)
 
@@ -661,9 +674,17 @@ def radix_sort(arr, k_bits=8, descending=False):
         # histogram -> scan -> scatter pipeline instead.
         use_phased_sweep = grid_n > 32
         scan_block = min(triton.next_power_of_2(grid_n), 256)
-        status = torch.empty(
-            (m, num_bins, grid_n), device=arr.device, dtype=torch.uint32
-        )
+        if _IS_ASCEND:
+            # aclnnInplaceZero (and most Ascend npu kernels) reject uint32.
+            # Zero an int32 buffer and hand the kernel a uint32 view of the
+            # same storage, so its pointer element type is still uint32.
+            status = torch.zeros(
+                (m, num_bins, grid_n), device=arr.device, dtype=torch.int32
+            ).view(torch.uint32)
+        else:
+            status = torch.empty(
+                (m, num_bins, grid_n), device=arr.device, dtype=torch.uint32
+            )
 
         for i in range(0, n_passes):
             bit_offset = i * k_bits
@@ -706,7 +727,10 @@ def radix_sort(arr, k_bits=8, descending=False):
                     descending,
                 )
             else:
-                status.zero_()
+                if _IS_ASCEND:
+                    status.view(torch.int32).zero_()
+                else:
+                    status.zero_()
                 sweep[grid_for_sweep](
                     arr_in,
                     indices_in,

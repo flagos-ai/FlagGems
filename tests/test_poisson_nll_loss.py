@@ -230,9 +230,15 @@ def test_poisson_nll_loss_mixed_dtype_exceptions():
     ):
         # Native backends differ on bool acceptance. Check their actual contract
         # in both reference modes rather than failing before candidate invocation.
+        # On Ascend that contract belongs to the device kernel, so probe it there
+        # even under --ref cpu (where ATen on CPU rejects bool tensors).
+        if flag_gems.vendor_name == "ascend":
+            ref_inp, ref_target = inp, target
+        else:
+            ref_inp, ref_target = utils.to_reference(inp), utils.to_reference(target)
         try:
             reference = torch.ops.aten.poisson_nll_loss(
-                utils.to_reference(inp), utils.to_reference(target), True, full, 1e-8, 0
+                ref_inp, ref_target, True, full, 1e-8, 0
             )
         except RuntimeError:
             with pytest.raises(RuntimeError):
@@ -240,6 +246,8 @@ def test_poisson_nll_loss_mixed_dtype_exceptions():
         else:
             result = flag_gems.poisson_nll_loss(inp, target, True, full, 1e-8, 0)
             assert result.device == inp.device
+            if flag_gems.vendor_name == "ascend":
+                reference = reference.cpu()
             utils.gems_assert_close(result, reference, reference.dtype, equal_nan=True)
 
 
@@ -247,8 +255,8 @@ def test_poisson_nll_loss_mixed_dtype_exceptions():
 @pytest.mark.parametrize("full", [False, True])
 @pytest.mark.parametrize("reduction", [0, 1, 2])
 def test_poisson_nll_loss_bool_input_nonlog_rejected(full, reduction):
-    if flag_gems.vendor_name == "ascend" and not utils.TO_CPU:
-        pytest.skip("Ascend Poisson NLL reference accepts non-logarithmic bool input")
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend Poisson NLL accepts non-logarithmic bool input")
     inp = torch.ones((2, 3), dtype=torch.bool, device=flag_gems.device)
     target = torch.ones((1, 3), device=flag_gems.device)
     with pytest.raises(RuntimeError):

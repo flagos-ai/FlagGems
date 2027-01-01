@@ -173,6 +173,10 @@ def _assert_close(result, reference, atol=None, reduce_dim=1):
     """
     dtype = result.dtype
     assert dtype == reference.dtype
+    if flag_gems.vendor_name == "ascend" and dtype.is_complex:
+        # Ascend aclnnIsClose rejects complex tensors; compare on CPU.
+        result = result.cpu()
+        reference = reference.cpu()
     if dtype.is_floating_point or dtype.is_complex:
         if atol is None:
             atol = 1e-3 if dtype == torch.bfloat16 and reduce_dim > 1 else 1e-4

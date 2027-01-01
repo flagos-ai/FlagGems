@@ -75,6 +75,13 @@ def test_fake_quantize_per_tensor_affine_cachemask_backward_mask_semantics():
     # sign is not part of the operator contract, but signed zero still is.
     res_not_nan = ~torch.isnan(res_out)
     ref_not_nan = ~torch.isnan(ref_out)
+    if flag_gems.vendor_name == "ascend":
+        # NPU signbit can report False for a stored negative zero, so compare
+        # the sign bits on the host.
+        res_out = res_out.cpu()
+        ref_out = ref_out.cpu()
+        res_not_nan = res_not_nan.cpu()
+        ref_not_nan = ref_not_nan.cpu()
     utils.gems_assert_equal(
         torch.signbit(res_out)[res_not_nan], torch.signbit(ref_out)[ref_not_nan]
     )
