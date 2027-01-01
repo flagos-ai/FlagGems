@@ -153,3 +153,30 @@ def test_argmin_fp16_nonlast_dimension(shape):
     expected = torch.argmin(values, dim=1, keepdim=True)
     actual = flag_gems.argmin(values.to(flag_gems.device), dim=1, keepdim=True)
     utils.gems_assert_close(actual, expected, torch.int64, atol=0)
+
+
+@pytest.mark.argmin
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="regression test for Ascend"
+)
+def test_argmin_large_flattened_index():
+    inp = torch.ones((200, 2560, 3), dtype=torch.float32, device=flag_gems.device)
+    inp.flatten()[1024 * 1200] = -1
+    ref_out = torch.argmin(inp.cpu())
+
+    res_out = flag_gems.argmin(inp)
+
+    torch.testing.assert_close(res_out.cpu(), ref_out, atol=0, rtol=0)
+
+
+@pytest.mark.argmin
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="regression test for Ascend"
+)
+def test_argmin_flattened_nan_index():
+    inp = torch.tensor([3.0, float("nan"), -5.0, float("nan")], device=flag_gems.device)
+    ref_out = torch.argmin(inp.cpu())
+
+    res_out = flag_gems.argmin(inp)
+
+    torch.testing.assert_close(res_out.cpu(), ref_out, atol=0, rtol=0)
