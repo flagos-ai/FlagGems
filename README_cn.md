@@ -14,31 +14,33 @@
  limitations under the License.
  -->
 
-[<img width="2182" height="602" alt="github+banner-20260130" src="https://github.com/flagos-ai/FlagGems/blob/master/.github/assets/banner-20260130.png" />](https://flagos.io/)
+[<img width="100%" alt="github+banner-20260130" src="https://github.com/flagos-ai/FlagGems/blob/master/.github/assets/banner-20260130.png" />](https://flagos.io/)
 
-中文版 | [English](https://github.com/flagos-ai/FlagGems/blob/master/READMEREADME.md)
+中文版 | [English](https://github.com/flagos-ai/FlagGems/blob/master/README.md)
 
 <div align="right">
   <a href="https://www.linkedin.com/company/flagos-community" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Linkedin.png" alt="LinkIn" width="32" height="32" />
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Linkedin.png" alt="LinkIn" width="32" />
   </a>
 
   <a href="https://www.youtube.com/@FlagOS_Official" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/youtube.png" alt="YouTube" width="32" height="32" />
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/youtube.png" alt="YouTube" width="32" />
   </a>
 
   <a href="https://x.com/FlagOS_Official" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/x.png" alt="X" width="32" height="32" />
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/x.png" alt="X" width="32" />
   </a>
 
   <a href="https://www.facebook.com/FlagOSCommunity" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Facebook.png" alt="Facebook" width="32" height="32" />
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Facebook.png" alt="Facebook" width="32" />
   </a>
 
   <a href="https://discord.com/invite/ubqGuFMTNE" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/discord.png" alt="Discord" width="32" height="32" />
+    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/discord.png" alt="Discord" width="32" />
   </a>
 </div>
+
+遇到 FlagGems 使用问题，或想参与开发？[加入 FlagOS 社区 Slack](https://github.com/flagos-ai/community/blob/main/README_CN.md#slack)，在 **#community** 用中文或英文交流。
 
 
 ## 介绍
@@ -75,6 +77,10 @@ FlagGems 通过对 PyTorch 的后端 ATen 算子进行覆盖重写，实现算�
 
 - 参考文档[开始使用](https://flagos-ai.github.io/FlagGems/zh-cn/getting-started/)快速安装使用 FlagGems。
 - 参考文档[使用方法](https://flagos-ai.github.io/FlagGems/zh-cn/usage/)了解详细用法。
+
+## 算子性能测试结果
+
+各硬件平台的算子性能数据见仓库根目录的[`FlagGems-performance.md`](./FlagGems-performance.md)（英文）。
 
 ## 供测试的模型
 

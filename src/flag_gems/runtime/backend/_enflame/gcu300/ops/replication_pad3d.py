@@ -105,7 +105,7 @@ def replicationpad3d_kernel(
 
 
 def replication_pad3d(x, padding):
-    logger.debug("GEMS_ENFLAME REPLICATION_PAD3D")
+    logger.debug("GEMS_ENFLAME_GCU300 REPLICATION_PAD3D")
     if isinstance(padding, int):
         pad_l = pad_r = pad_t = pad_b = pad_f = pad_ba = padding
     else:

@@ -59,3 +59,26 @@ def test_underscore_linalg_det():
     )
     bench.set_gems(_gems_linalg_det)
     bench.run()
+
+
+_LINALG_DET_BACKWARD_DTYPES = [torch.float32]
+
+
+@pytest.mark.linalg_det_backward
+def test_underscore_linalg_det_backward():
+    # Only the determinant is differentiable. Both timing and --kernel-check
+    # need a single tensor for the upstream gradient.
+    def _torch_linalg_det(A):
+        return torch.ops.aten._linalg_det(A)[0]
+
+    def _gems_linalg_det(A):
+        return flag_gems.ops._linalg_det(A)[0]
+
+    bench = LinalgDetBenchmark(
+        op_name="_linalg_det",
+        torch_op=_torch_linalg_det,
+        dtypes=_LINALG_DET_BACKWARD_DTYPES,
+        is_backward=True,
+    )
+    bench.set_gems(_gems_linalg_det)
+    bench.run()

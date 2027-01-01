@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Zero-copy same-itemsize reinterpretations of the quantized storage.
 _VIEW_DTYPE = {
@@ -55,6 +59,7 @@ def _dequantize_tail(
 
 
 def dequantize(a):
+    logger.debug("GEMS_METAX DEQUANTIZE")
     x = a.view(_VIEW_DTYPE[a.dtype])
     n_elements = x.numel()
     # new_empty inherits device/layout without building a device object.

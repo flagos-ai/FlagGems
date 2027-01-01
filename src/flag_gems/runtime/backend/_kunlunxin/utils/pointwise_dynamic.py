@@ -14,6 +14,8 @@
 
 import importlib
 import os
+import threading
+import weakref
 from typing import Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -22,7 +24,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig, get_codegen_con
 from triton.runtime.jit import JITFunction
 
 from flag_gems.utils.code_cache import code_cache_dir
-from flag_gems.utils.code_utils import IndentedBuffer
+from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     all_c_contiguous,
@@ -36,8 +38,23 @@ from flag_gems.utils.shape_utils import (
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_promotion
 
-_BAD_TILE_SIZE_1D = 32768
-_BAD_TILE_SIZE_1D_FALLBACK = 16384
+# 1D tile upper bounds for the XPU lowering. A tile of 64 KiB (32768 bf16
+# elements) or more is mis-lowered on xpu3 and silently produces wrong values,
+# so cap by bytes as well as by elements. The element bound keeps the previous
+# 32768-element fallback for the 1-byte dtypes.
+#
+# The mis-lowering only shows up when a tile is lowered as a gather
+# (broadcast / strided operands). A dense, row-major contiguous tile lowers to
+# a plain block copy and is correct at any size (measured on P800: a
+# (4096, 4096) fp32/bf16 same-shape tile of 2M+ elements is bit-exact). Cap
+# only the gather case, otherwise every pointwise op pays the small-tile /
+# large-grid geometry and regresses on large tensors.
+_BAD_TILE_BYTES_1D = 32768
+_BAD_TILE_MAX_ELEMS_1D = 16384
+# Previous narrow guard, kept verbatim for dense tiles so their geometry is
+# unchanged from before the byte-based cap (tile_size == 32768 only).
+_LEGACY_BAD_TILE_SIZE_1D = 32768
+_LEGACY_BAD_TILE_SIZE_1D_FALLBACK = 16384
 
 
 def _type_name(type) -> str:
@@ -815,6 +832,7 @@ class WrapperGenerator:
         if ndim == 0:
             code.writeline("num_warps = 1")
             code.writeline("num_ctas = 1")
+            code.writeline("grid = (num_ctas, 1, 1)")
         else:
             code.writeline("shape = out0.shape")
             code.writeline("num_tasks = out0.numel()")
@@ -837,7 +855,22 @@ class WrapperGenerator:
                 "   num_ctas = 12 # XPU BLOCK_NUM",
                 "   num_tiles = 12 # XPU BLOCK_NUM",
             ]
-            code.writeline("_geo = _PW_GEO_CACHE.get(num_tasks)")
+            code.writeline(
+                "# A dense (row-major contiguous) tile lowers to a plain block"
+                " copy on XPU and is safe at any size; the xpu3 large-tile"
+                " mis-lowering only appears for gather (broadcast/strided)"
+                " operands, so only those need the small-tile fallback."
+            )
+            code.writeline("_need_safe_tile = not _pw_dense(out0.shape, out0.stride())")
+            for i in range(self.fx.num_input_tensors()):
+                code.writeline(
+                    f"if not _need_safe_tile: _need_safe_tile = not _pw_dense("
+                    f"in{i}.shape, in{i}.stride())"
+                )
+            code.writeline(
+                "_geo_key = (num_tasks, out0.element_size(), _need_safe_tile)"
+            )
+            code.writeline("_geo = _PW_GEO_CACHE.get(_geo_key)")
             code.writeline("if _geo is None:")
             with code.indent():
                 if self.config.num_ctas_1d > 0:
@@ -859,17 +892,32 @@ class WrapperGenerator:
                 code.writeline(
                     "tile_size = triton.next_power_of_2(triton.cdiv(num_tasks, num_tiles)) # XPU BLOCK_NUM"
                 )
-                code.writeline(f"if tile_size == {_BAD_TILE_SIZE_1D}: # XPU BAD TILE")
-                code.writeline(f"    tile_size = {_BAD_TILE_SIZE_1D_FALLBACK}")
-                code.writeline("    num_tiles = triton.cdiv(num_tasks, tile_size)")
-                code.writeline("    num_ctas = num_tiles")
+                code.writeline("if _need_safe_tile: # XPU BAD TILE (gather)")
+                with code.indent():
+                    code.writeline(
+                        f"max_tile_size = min({_BAD_TILE_BYTES_1D} // out0.element_size(),"
+                        f" {_BAD_TILE_MAX_ELEMS_1D})"
+                    )
+                    code.writeline("if tile_size > max_tile_size:")
+                    with code.indent():
+                        code.writeline("tile_size = max_tile_size")
+                        code.writeline("num_tiles = triton.cdiv(num_tasks, tile_size)")
+                        code.writeline("num_ctas = num_tiles")
+                code.writeline(
+                    f"elif tile_size == {_LEGACY_BAD_TILE_SIZE_1D}:"
+                    " # XPU BAD TILE (legacy, dense)"
+                )
+                with code.indent():
+                    code.writeline(f"tile_size = {_LEGACY_BAD_TILE_SIZE_1D_FALLBACK}")
+                    code.writeline("num_tiles = triton.cdiv(num_tasks, tile_size)")
+                    code.writeline("num_ctas = num_tiles")
 
                 code.writeline("tiles_per_cta = triton.cdiv(num_tiles, num_ctas)")
                 code.writeline("num_warps = heuristics_for_num_warps(tile_size)")
                 code.writeline("one_tile_per_cta = tiles_per_cta==1")
                 code.writeline("grid = (num_ctas, 1, 1)")
                 code.writeline(
-                    "_geo = _PW_GEO_CACHE[num_tasks] = ("
+                    "_geo = _PW_GEO_CACHE[_geo_key] = ("
                     "num_ctas, tile_size, tiles_per_cta, num_warps, one_tile_per_cta, grid)"
                 )
             code.writeline(
@@ -1040,6 +1088,28 @@ class WrapperGenerator:
                     code.writeline("buffer_size_limit=2048,")
                 if self.config.isCloseVectorization:
                     code.writeline("isCloseVectorization=True,")
+                if not self.config.isCloseVectorization and schema.num_input_tensors():
+                    # Only tensor arguments carry a dtype. A mixed Scalar/Tensor
+                    # signature (div.Scalar_Tensor, pow.Scalar,
+                    # remainder.Scalar_Tensor, normal.Tensor_float, ...) puts a
+                    # Python scalar at an argument index below
+                    # num_input_tensors(), so iterate over arguments and keep
+                    # only tensors instead of assuming the first N are tensors.
+                    # bool -> f32 lowers fine; only narrow integer inputs hit the
+                    # vector-widen bug, and keeping bool out avoids disabling
+                    # vectorization for mask operands.
+                    _widen = [
+                        f"({self.input_name(i)}.dtype.is_floating_point is False"
+                        f" and {self.input_name(i)}.dtype != torch.bool"
+                        f" and {self.input_name(i)}.element_size() < out0.element_size())"
+                        for i in range(schema.num_inputs())
+                        if schema.is_tensor(i)
+                    ]
+                    code.writeline(
+                        "isCloseVectorization="
+                        + " or ".join(_widen)
+                        + ", # XPU int widen"
+                    )
                 if self.config.isCloseInterleave:
                     code.writeline("isCloseInterleave=True,")
                 if self.config.isCloseDtypeConvert:
@@ -1118,9 +1188,21 @@ class ModuleGenerator:
         code.writeline("from flag_gems.runtime import torch_device_fn")
         code.newline()
         code.writeline(
-            "# 1D-tile geometry depends only on num_tasks for a given config."
+            "# 1D-tile geometry depends only on num_tasks, dtype and layout."
         )
         code.writeline("_PW_GEO_CACHE = {}")
+        code.newline()
+        code.writeline(
+            "def _pw_dense(shape, strides):\n"
+            "    # Row-major contiguous check: XPU lowers such a tile as a block copy.\n"
+            "    step = 1\n"
+            "    for size, stride in zip(reversed(shape), reversed(strides)):\n"
+            "        if size != 1:\n"
+            "            if stride != step:\n"
+            "                return False\n"
+            "            step *= size\n"
+            "    return True\n"
+        )
         code.newline()
         return code
 
@@ -1133,6 +1215,21 @@ class ModuleGenerator:
             code = self.wrapper_gen.codegen_nd_tile(code)
             code = self.kernel_gen.codegen_nd_tile(code)
         return code
+
+
+_LIVE_FUNCTIONS: "weakref.WeakSet[PointwiseDynamicFunction]" = weakref.WeakSet()
+
+
+def _reset_after_fork():
+    pid = os.getpid()
+    for fn in list(_LIVE_FUNCTIONS):
+        fn.pid = pid
+        fn._lock = threading.Lock()
+        fn.overloads = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 class PointwiseDynamicFunction:
@@ -1148,10 +1245,12 @@ class PointwiseDynamicFunction:
         self._scalar_fn = scalar_fn
         self._scalar_fn_cache_key = scalar_fn.cache_key
         self.pid = os.getpid()
+        self._lock = threading.Lock()
 
         self.config: CodeGenConfig = config or get_codegen_config()
 
         self.overloads: Mapping[int, Callable] = {}
+        _LIVE_FUNCTIONS.add(self)
 
     def __call__(self, *args, **kwargs):
         ndim, args, kwargs = self.prepare_args(*args, **kwargs)
@@ -1284,46 +1383,52 @@ class PointwiseDynamicFunction:
         return tuple(item.unwrap() for item in tensors)
 
     def instantiate(self, ndim):
-        if ndim in self.overloads:
-            return self.overloads[ndim]
+        overload = self.overloads.get(ndim)
+        if overload is not None:
+            return overload
 
-        code = IndentedBuffer()
+        with self._lock:
+            overload = self.overloads.get(ndim)
+            if overload is not None:
+                return overload
 
-        scalar_fn_name = self._scalar_fn.__name__
-        kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
-        wrapper_name = f"{scalar_fn_name}_wrapper_rank_{ndim}"
-        module_gen = ModuleGenerator(
-            self.fx,
-            self._scalar_fn,
-            ndim,
-            kernel_name,
-            wrapper_name,
-            self.config,
-        )
-        module_gen.codegen(code)
+            code = IndentedBuffer()
 
-        file_name = (
-            f"pointwise_dynamic_{self._scalar_fn_cache_key}_{kernel_name}_"
-            f"{'1d_tile_' if self.config.prefer_1d_tile else ''}"
-            f"{'bptr_' if (not self.config.prefer_1d_tile and self.config.prefer_block_pointer) else ''}"
-            f"pid_{self.pid}.py"
-        )
-        with open(code_cache_dir() / file_name, "wt", encoding="utf-8") as f:
-            f.write(code.getvalue())
+            scalar_fn_name = self._scalar_fn.__name__
+            kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
+            wrapper_name = f"{scalar_fn_name}_wrapper_rank_{ndim}"
+            module_gen = ModuleGenerator(
+                self.fx,
+                self._scalar_fn,
+                ndim,
+                kernel_name,
+                wrapper_name,
+                self.config,
+            )
+            module_gen.codegen(code)
 
-        spec = importlib.util.spec_from_file_location(
-            f"_gen_module_{self._scalar_fn_cache_key}_rank_{ndim}_pid_{self.pid}",
-            f.name,
-        )
-        m = importlib.util.module_from_spec(spec)
+            file_name = (
+                f"pointwise_dynamic_{self._scalar_fn_cache_key}_{kernel_name}_"
+                f"{'1d_tile_' if self.config.prefer_1d_tile else ''}"
+                f"{'bptr_' if (not self.config.prefer_1d_tile and self.config.prefer_block_pointer) else ''}"
+                f"pid_{self.pid}.py"
+            )
+            file_path = code_cache_dir() / file_name
+            write_atomic(file_path, code.getvalue())
 
-        spec.loader.exec_module(m)
-        m.__dict__.update(self._scalar_fn.__globals__)
-        m.__dict__[self._scalar_fn.__name__] = self._scalar_fn
+            spec = importlib.util.spec_from_file_location(
+                f"_gen_module_{self._scalar_fn_cache_key}_rank_{ndim}_pid_{self.pid}",
+                str(file_path),
+            )
+            m = importlib.util.module_from_spec(spec)
 
-        overload = getattr(m, wrapper_name)
-        self.overloads[ndim] = overload
-        return overload
+            spec.loader.exec_module(m)
+            m.__dict__.update(self._scalar_fn.__globals__)
+            m.__dict__[self._scalar_fn.__name__] = self._scalar_fn
+
+            overload = getattr(m, wrapper_name)
+            self.overloads[ndim] = overload
+            return overload
 
 
 def pointwise_dynamic(

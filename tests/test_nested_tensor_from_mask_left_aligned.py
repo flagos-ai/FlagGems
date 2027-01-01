@@ -52,10 +52,6 @@ def _make_mask(N, L, kind, device):
     return torch.randint(0, 2, (N, L), dtype=torch.bool, device=device)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="nested tensor not supported on this device",
-)
 @pytest.mark.nested_tensor_from_mask_left_aligned
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -71,15 +67,11 @@ def test_nested_tensor_from_mask_left_aligned(shape, dtype, kind):
     ref_out = torch.ops.aten._nested_tensor_from_mask_left_aligned(
         utils.to_reference(t), utils.to_reference(mask)
     )
-    res_out = flag_gems._nested_tensor_from_mask_left_aligned(t, mask)
+    res_out = flag_gems.nested_tensor_from_mask_left_aligned(t, mask)
 
     utils.gems_assert_equal(torch.tensor(res_out), torch.tensor(ref_out))
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="nested tensor not supported on this device",
-)
 @pytest.mark.nested_tensor_from_mask_left_aligned
 @pytest.mark.parametrize("shape", [(0, 3), (4, 1)])
 def test_nested_tensor_from_mask_left_aligned_edge(shape):
@@ -93,6 +85,6 @@ def test_nested_tensor_from_mask_left_aligned_edge(shape):
     ref_out = torch.ops.aten._nested_tensor_from_mask_left_aligned(
         utils.to_reference(t), utils.to_reference(mask)
     )
-    res_out = flag_gems._nested_tensor_from_mask_left_aligned(t, mask)
+    res_out = flag_gems.nested_tensor_from_mask_left_aligned(t, mask)
 
     utils.gems_assert_equal(torch.tensor(res_out), torch.tensor(ref_out))

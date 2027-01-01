@@ -47,6 +47,10 @@ class NestedTensorFromTensorListBenchmark(base.Benchmark):
         return 0.0
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
 @pytest.mark.nested_tensor_from_tensor_list
 @pytest.mark.parametrize(
     "dtype",
@@ -56,7 +60,7 @@ def test_nested_tensor_from_tensor_list(dtype):
     bench = NestedTensorFromTensorListBenchmark(
         op_name="nested_tensor_from_tensor_list",
         torch_op=torch.ops.aten._nested_tensor_from_tensor_list,
-        gems_op=flag_gems._nested_tensor_from_tensor_list,
+        gems_op=flag_gems.nested_tensor_from_tensor_list,
         dtypes=[dtype],
     )
     bench.run()

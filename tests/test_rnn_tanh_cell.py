@@ -26,11 +26,13 @@ from .accuracy_utils import (
     QUICK_MODE,
     fp64_is_supported,
     gems_assert_close,
+    randn,
     to_reference,
 )
 from .conftest import TO_CPU
 
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+IS_ASCEND = flag_gems.vendor_name == "ascend"
 
 # (batch, input_size, hidden_size)
 SHAPES = (
@@ -149,7 +151,7 @@ def test_accuracy_rnn_tanh_cell_zero_sized(batch, input_size, hidden_size):
     if res_out.numel():
         # An empty reduction leaves only the biases, so the result is still
         # well defined and must match the reference.
-        if IS_KUNLUNXIN and input_size == 0:
+        if (IS_KUNLUNXIN or IS_ASCEND) and input_size == 0:
             ref_out = _reference(
                 to_reference(input, True).cpu(),
                 to_reference(hx, True).cpu(),
@@ -221,14 +223,18 @@ def test_accuracy_rnn_tanh_cell_invalid_input():
 
 
 @pytest.mark.rnn_tanh_cell
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex64; tensor creation fails before flag_gems is reached",
+)
 def test_accuracy_rnn_tanh_cell_complex_rejected():
     """Complex input is rejected, as it is by ATen."""
     batch, input_size, hidden_size = 4, 8, 8
     dev = flag_gems.device
-    input = torch.randn(batch, input_size, dtype=torch.complex64, device=dev)
-    hx = torch.randn(batch, hidden_size, dtype=torch.complex64, device=dev)
-    w_ih = torch.randn(hidden_size, input_size, dtype=torch.complex64, device=dev)
-    w_hh = torch.randn(hidden_size, hidden_size, dtype=torch.complex64, device=dev)
+    input = randn(batch, input_size, dtype=torch.complex64, device=dev)
+    hx = randn(batch, hidden_size, dtype=torch.complex64, device=dev)
+    w_ih = randn(hidden_size, input_size, dtype=torch.complex64, device=dev)
+    w_hh = randn(hidden_size, hidden_size, dtype=torch.complex64, device=dev)
 
     with pytest.raises(RuntimeError):
         flag_gems.rnn_tanh_cell(input, hx, w_ih, w_hh)

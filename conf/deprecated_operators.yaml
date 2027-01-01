@@ -1,18 +1,159 @@
 ops:
-- id: apply_repetition_penalties
-  description: 'Modifies logit tensors in place to penalize tokens that have already
-    appeared in the generated sequence.
-
-    '
+- id: _efficientzerotensor
+  description: Deprecated alias of efficientzerotensor (kept for v5.5.0 compatibility).
   for:
-  - _C.apply_repetition_penalties_
+  - _efficientzerotensor
   labels:
-  - fused
-  - vLLM
+  - aten
   kind:
-  - NeuralNetwork
+  - Tensor
   stages:
-  - stable: '5.0'
+  - alpha: 5.5.0
+- id: _nested_from_padded
+  description: Deprecated alias of nested_from_padded (kept for v5.5.0 compatibility).
+  for:
+  - _nested_from_padded
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_from_padded_and_nested_example
+  description: Deprecated alias of nested_from_padded_and_nested_example (kept for
+    v5.5.0 compatibility).
+  for:
+  - _nested_from_padded_and_nested_example
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_from_padded_tensor
+  description: Deprecated alias of nested_from_padded_tensor (kept for v5.5.0 compatibility).
+  for:
+  - _nested_from_padded_tensor
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
+- id: _nested_select_backward
+  description: Deprecated alias of nested_select_backward (kept for v5.5.0 compatibility).
+  for:
+  - _nested_select_backward
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_sum_backward
+  description: Deprecated alias of nested_sum_backward (kept for v5.5.0 compatibility).
+  for:
+  - _nested_sum_backward
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: _nested_tensor_from_mask
+  description: Deprecated alias of nested_tensor_from_mask (kept for v5.5.0 compatibility).
+  for:
+  - _nested_tensor_from_mask
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _nested_tensor_from_mask_left_aligned
+  description: Deprecated alias of nested_tensor_from_mask_left_aligned (kept for
+    v5.5.0 compatibility).
+  for:
+  - _nested_tensor_from_mask_left_aligned
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
+- id: _nested_tensor_from_tensor_list
+  description: Deprecated alias of nested_tensor_from_tensor_list (kept for v5.5.0
+    compatibility).
+  for:
+  - _nested_tensor_from_tensor_list
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _nested_tensor_size
+  description: Deprecated alias of nested_tensor_size (kept for v5.5.0 compatibility).
+  for:
+  - _nested_tensor_size
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_tensor_softmax_with_shape
+  description: Deprecated alias of nested_tensor_softmax_with_shape (kept for v5.5.0
+    compatibility).
+  for:
+  - _nested_tensor_softmax_with_shape
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _nested_tensor_strides
+  description: Deprecated alias of nested_tensor_strides (kept for v5.5.0 compatibility).
+  for:
+  - _nested_tensor_strides
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_view_from_buffer
+  description: Deprecated alias of nested_view_from_buffer (kept for v5.5.0 compatibility).
+  for:
+  - _nested_view_from_buffer
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_view_from_buffer_backward
+  description: Deprecated alias of nested_view_from_buffer_backward (kept for v5.5.0
+    compatibility).
+  for:
+  - _nested_view_from_buffer_backward
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: _nested_view_from_jagged
+  description: Deprecated alias of nested_view_from_jagged (kept for v5.5.0 compatibility).
+  for:
+  - _nested_view_from_jagged
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: apply_rotary_pos_emb
   description: 'A method to incorporate positional information into the Transformer
     architecture.
@@ -105,18 +246,6 @@ ops:
   - Quantization
   stages:
   - beta: '5.3'
-- id: cutlass_scaled_mm
-  description: Multiplies quantized matrices with input scaling and optional bias,
-    writing the result into the provided output tensor.
-  for:
-  - cutlass_scaled_mm_sm_90
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - LinearAlg
-  stages:
-  - beta: '5.0'
 - id: dequantize_and_gather_k_cache
   description: 'Dequantizes FP8 K-cache entries and gathers them into a BF16 tensor
     for DeepSeekV4 attention.
@@ -228,6 +357,40 @@ ops:
   - vLLM
   - DeepSeekV4
   - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+- id: fp8_mqa_logits
+  description: 'For each token in the given E4M3 tensor, iterate all tokens from two
+    other given tensors,
+
+    calculate the logit.
+
+    '
+  for:
+  - vllm.utils.deep_gemm.fp8_mqa_logits
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+- id: fp8_paged_mqa_logits
+  description: 'The `fp8_paged_mqa_logits` operator is used in the decoding phase
+    of DeepSeek sparse attention.
+
+    '
+  for:
+  - fp8_paged_mqa_logits
+  name:
+  - fp8_paged_mqa_logits
+  source:
+  - vllm
+  labels:
+  - fused
+  - vLLM
   kind:
   - NeuralNetwork
   stages:
@@ -374,23 +537,16 @@ ops:
   stages:
   - alpha: '5.0'
   - beta: '5.3'
-- id: grouped_topk
-  description: 'A specialized routing mechanism used in Mixture-of-Experts (MoE) models
-    (like DeepSeek-V3/R1)
-
-    to select top-k experts by first grouping them, rather than selecting globally.
-
-    '
+- id: get_paged_mqa_logits_metadata
+  description: Build scheduling metadata for paged MQA logits.
   for:
-  - _moe_C.grouped_topk
+  - vllm.utils.deep_gemm.get_paged_mqa_logits_metadata
   labels:
-  - fused
-  - NoCPU
   - vLLM
   kind:
-  - MoE
+  - NeuralNetwork
   stages:
-  - stable: '5.0'
+  - beta: '5.3'
 - id: hc_head_fused_kernel
   description: 'The head fusion kernel for MHC (Manifold-Constrained Hyper-Connections).
 
@@ -564,18 +720,6 @@ ops:
   - Attention
   stages:
   - stable: '3.0'
-- id: silu_and_mul
-  description: A custom operator in vLLM as activation function for SwiGLU.
-  for:
-  - silu_and_mul
-  labels:
-  - fused
-  - pointwise
-  - vLLM
-  kind:
-  - Activation
-  stages:
-  - stable: '2.0'
 - id: silu_and_mul_out
   description: A variant of `silu_and_mul` with an extra `out` argument.
   for:
@@ -612,23 +756,6 @@ ops:
   - Activation
   stages:
   - stable: '5.3'
-- id: skip_layer_norm
-  description: 'An optimized operation used in Transformer models to improve performance
-
-    by combining residual connection (skip connection) addition and Layer Normalization
-
-    (LayerNorm) into a single kernel.
-
-    '
-  for:
-  - skip_layer_norm
-  labels:
-  - fused
-  - Transformer
-  kind:
-  - NeuralNetwork
-  stages:
-  - stable: '2.0'
 - id: sparse_attn_triton
   description: Sparse attention with attention-sink.
   for:
@@ -689,22 +816,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-- id: topk_softmax
-  description: 'Selects the k most likely next-token candicates, sets all others to
-    zero,
-
-    and renormalize the prbabilities of these top candidates.
-
-    '
-  for:
-  - _moe_C.topk_softmax
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - MoE
-  stages:
-  - stable: '4.0'
 - id: topk_softplus_sqrt
   description: 'Fused softplus + sqrt + top-k selection and optional renormalization
 
@@ -746,3 +857,13 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: w8a8_block_fp8_matmul
+  description: Performs matrix multiplication with block-wise quantization.
+  for:
+  - vllm.model_executor.layers.quantization.utils.fp8_utils.w8a8_block_fp8_matmul
+  labels:
+  - vLLM
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.3'

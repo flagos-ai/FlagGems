@@ -20,8 +20,11 @@ import torch
 import flag_gems
 
 from . import base
-from .conftest import Config, emit_record_logger, update_result
-from .consts import BenchmarkMetrics, BenchmarkResult
+from .conftest import Config, emit_record_logger
+from .consts import BenchmarkMetrics
+
+# The skip_native marker below is the only deviation from the shared path; a
+# vendor whose native baseline is available keeps the original code path.
 
 # Benchmark shapes: (M, N, K, qGroupSize)
 # M=activation rows, N=output channels, K=feature dim, qGroupSize=quantization group size
@@ -164,13 +167,18 @@ class WeightInt4PackMmBenchmark(base.Benchmark):
         metric = BenchmarkMetrics()
         args = list(input_item)
         metric.shape_detail = self.record_shapes(*args)
+        # Honour skip_native the same way base.Benchmark does: on vendors
+        # whose torch stack has no aten kernel for the int4 packer there is no
+        # native baseline and only the gems latency is measured. Other vendors
+        # keep measuring the baseline unconditionally.
         try:
-            if "latency_base" in self.to_bench_metrics:
+            if "latency_base" in self.to_bench_metrics and not Config.skip_native:
                 metric.latency_base = self.get_latency(self.torch_op, *args)
             if "latency" in self.to_bench_metrics:
                 metric.latency = self.get_latency(self.gems_op, *args)
             if "speedup" in self.to_bench_metrics:
-                metric.speedup = metric.latency_base / metric.latency
+                if metric.latency_base is not None and metric.latency is not None:
+                    metric.speedup = metric.latency_base / metric.latency
         except (RuntimeError, Exception) as e:
             metric.error_msg = str(e)
             pytest.fail(str(e))
@@ -191,6 +199,11 @@ class WeightInt4PackMmBenchmark(base.Benchmark):
             return
 
         self.init_user_config()
+        # This benchmark overrides run(), so mirror Benchmark.run()'s CPU-only
+        # dispatch: without it --kernel-check leaves kernel_check_records empty
+        # and pytest_sessionfinish fails the run with no diagnostic.
+        if getattr(Config, "kernel_check", False):
+            return self._run_kernel_check_cases()
         for dtype in self.to_bench_dtypes:
             metrics = []
             input_iter = self.get_input_iter(dtype)
@@ -212,18 +225,19 @@ class WeightInt4PackMmBenchmark(base.Benchmark):
                 metrics.append(metric)
                 gc.collect()
 
-            result = BenchmarkResult(
-                level=Config.bench_level.value,
-                op_name=self.op_name,
-                dtype=str(dtype),
-                mode=Config.mode.value,
-                result=metrics,
-            )
-            print(result)
-            update_result(self.op_name, result.to_json())
-            emit_record_logger(result.to_json())
+            # Keep structured records for the runner and JSON text for the logger.
+            self._emit_result(dtype, metrics)
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame", "metax"],
+    reason=(
+        "no device kernel for aten::_convert_weight_to_int4pack (torch_gcu "
+        "PrivateUse1 / MACA build), which the aten::_weight_int4pack_mm "
+        "baseline needs to repack the weight; the CPU fallback cannot serve "
+        "the benchmark, so there is no native baseline"
+    ),
+)
 @pytest.mark.weight_int4pack_mm
 def test_weight_int4pack_mm():
     bench = WeightInt4PackMmBenchmark(

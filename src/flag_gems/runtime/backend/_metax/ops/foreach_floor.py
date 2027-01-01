@@ -33,9 +33,13 @@ Dispatch:
   * non-dense tensors -> rank-specialized strided kernel, one launch each.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 10
 _SLOTS = 16
@@ -401,6 +405,7 @@ def _launch_strided(x, o, n, is_float, is_16, cfg):
 
 
 def foreach_floor(self):
+    logger.debug("GEMS_METAX FOREACH_FLOOR")
     global _CURRENT_DEVICE
     if isinstance(self, torch.Tensor):
         tensors = (self,)

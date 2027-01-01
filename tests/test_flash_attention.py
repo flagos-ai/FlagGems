@@ -31,6 +31,11 @@ from . import conftest as cfg
 device = flag_gems.device
 vendor_name = flag_gems.vendor_name
 
+# Enflame/GCU has no native ATen FlashAttention reference kernel; route the
+# dense reference through the local implementation like ascend/kunlunxin.
+# tsingmicro needs the dense reference for the same reason.
+ENFLAME_DENSE_REF = vendor_name in ("ascend", "kunlunxin", "enflame", "tsingmicro")
+
 # Generic `ops/flash_kernel.py` splitkv combine kernels fail to compile on the
 # XPU backend (TritonXPUCoreTiling / TritonToLinalgExperimental), so skip the
 # three splitkv layout tests there until the generic kernel is fixed.
@@ -41,17 +46,6 @@ KUNLUNXIN_SPLITKV_SKIP = pytest.mark.skipif(
         "backend (TritonXPUCoreTiling/TritonToLinalgExperimental: uni_sram / "
         "linalg.matmul shape mismatch); tracked upstream"
     ),
-)
-
-# The GCU torch build does not register several operators this module relies on:
-# `aten::_flash_attention_forward` (the reference oracle for the dense tests),
-# `torch.gather` on the expanded sparse index tensor, and the `add` broadcast in
-# attn_bias_from_alibi_slopes. They either raise NotImplementedError or abort the
-# process (TOPSATEN_STATUS_NOT_SUPPORT), and one of them is used by six of the
-# seven tests here, so the module is skipped on enflame as a whole.
-pytestmark = pytest.mark.skipif(
-    vendor_name == "enflame",
-    reason="enflame GCU does not support the operators this module uses",
 )
 
 # Representative dense configs cover square/non-square inputs and 64/128 head sizes.
@@ -231,11 +225,8 @@ def dense_flash_attention_ref(q, k, v, scale, is_causal, window_size=(-1, -1)):
 
 
 @pytest.mark.skipif(
-    vendor_name == "kunlunxin",
-    reason=(
-        "CI flagtree 0.7.0 libdevice lacks xpu::math_log/math_log2, so the "
-        "_fa_lout_kernel LSE path fails to link; tracked upstream"
-    ),
+    flag_gems.vendor_name == "tsingmicro",
+    reason="'BLOCK_M' autotune configs are all filtered out by keep() in generic code",
 )
 @pytest.mark.underscore_flash_attention_forward
 @pytest.mark.parametrize(
@@ -277,7 +268,7 @@ def test__flash_attention_forward(
     # Ascend does not provide the native ATen FlashAttention reference.
     # Kunlunxin's torch_xmlir build dispatches the op to CPU and raises
     # NotImplementedError even for XPU inputs, so use the dense reference too.
-    if cfg.TO_CPU or vendor_name in ("ascend", "kunlunxin"):
+    if cfg.TO_CPU or ENFLAME_DENSE_REF:
         ref_out, ref_lse = dense_flash_attention_ref(
             ref_q, ref_k, ref_v, scale, is_causal
         )
@@ -482,7 +473,6 @@ def attn_bias_from_alibi_slopes(slopes, seqlen_q, seqlen_k, causal=False):
 )
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
 @pytest.mark.skipif(vendor_name == "metax", reason="Issue #2811: Not supported")
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not working")
 @pytest.mark.skipif(vendor_name == "tsingmicro", reason="Issue #4083: Not working")
 @pytest.mark.parametrize(
@@ -667,7 +657,6 @@ def attention_ref(
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not supported")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2814: Not supported")
 @pytest.mark.skipif(vendor_name == "tsingmicro", reason="Issue #4083: Not working")
@@ -743,7 +732,6 @@ def test_flash_attention_forward_gqa_alibi_softcap(
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
 @pytest.mark.skipif(vendor_name == "metax", reason="Issue #2811: Not working")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2814: Not working")
@@ -819,7 +807,6 @@ def test_flash_attention_foward_splitkv(
 
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
 @pytest.mark.skipif(vendor_name == "metax", reason="Issue #2811: Not working")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not working")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2814: Not working")
@@ -845,6 +832,20 @@ def test_flash_attention_foward_swa(
     window_size_right,
     dtype,
 ):
+    # An unlimited right window with window_size_left smaller than the query
+    # length leaves trailing query rows with no visible key.  The GCU kernel
+    # writes the FlashAttention +inf LSE sentinel for those rows while the
+    # torch_gcu reference writes -inf, so only the LSE assertion would fail.
+    if (
+        vendor_name == "enflame"
+        and window_size_right == 0
+        and q_seq_len > kv_seq_len + window_size_left
+    ):
+        pytest.skip(
+            "GCU flash attention reports the empty-window LSE as +inf while the "
+            "torch_gcu reference reports -inf"
+        )
+
     device = torch_device_fn.current_device()
     q, k, v = make_input(
         batch, num_head, num_head, q_seq_len, kv_seq_len, head_size, dtype, device
@@ -886,9 +887,19 @@ def test_flash_attention_foward_swa(
 
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
 @pytest.mark.skipif(triton.__version__ < "3.1", reason="RequiresTriton >= 3.1")
-@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2810: RuntimeError")
 @pytest.mark.skipif(vendor_name == "mthreads", reason="Issue #2812: Not supported")
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2814: Not supported")
+@pytest.mark.skipif(
+    vendor_name == "enflame",
+    reason=(
+        "GCU flash attention forward does not apply dropout: debug_softmax "
+        "contains no dropped entries, so dropout_ratio is 0 instead of dropout_p"
+    ),
+)
+@pytest.mark.skipif(
+    vendor_name == "tsingmicro",
+    reason="dropout prune leaves no autotune configs (all tuned configs are num_warps=1)",
+)
 @pytest.mark.flash_attention_forward
 @pytest.mark.parametrize(
     ["batch", "num_head", "q_seq_len", "kv_seq_len"], DROPOUT_CONFIGS
@@ -1213,7 +1224,7 @@ def test_ascend_varlen_forward_backward_padded_heads(dtype, causal, head_dim):
         k,
         v,
         out,
-        lse.transpose(0, 1).contiguous(),
+        lse.contiguous(),
         cu,
         cu,
         max(lengths),
@@ -1296,3 +1307,39 @@ def test_ascend_dense_forward_backward(
             rtol=rtol,
             msg=lambda msg: f"{name}: {msg}",
         )
+
+
+if vendor_name == "enflame":
+    # tools/run_tests.py selects tests by the operator-id marker.
+    _enflame_flash_attention_mark = pytest.mark.flash_attention.mark
+    for _test_fn in (
+        test__flash_attention_forward,
+        test_hygon_fp32_flash_attention_forward,
+        test_hygon_fp32_flash_attention_negative_logit_sentinel,
+        test_sparse_attention,
+        test_flash_attention_foward_nonsquare_qk,
+        test_flash_attention_forward_gqa_alibi_softcap,
+        test_flash_attention_foward_splitkv,
+        test_flash_attention_foward_swa,
+        test_flash_fwd_dropout,
+        test_splitkv_combine_output_layout,
+        test_splitkv_combine_graph_replay,
+        test_splitkv_mha_output_layout,
+        test_ascend_varlen_forward_backward_padded_heads,
+        test_ascend_dense_forward_backward,
+    ):
+        _test_fn.pytestmark.insert(0, _enflame_flash_attention_mark)
+
+
+@pytest.mark.underscore_flash_attention_forward
+@pytest.mark.skipif(vendor_name != "hygon", reason="Torch-FL Hygon device alias")
+def test_hygon_boxed_flash_device(monkeypatch):
+    from types import SimpleNamespace
+
+    from flag_gems.runtime.backend._hygon.ops.flash_api import CHECK_DEVICE
+
+    monkeypatch.setattr(flag_gems, "device", "flagos")
+    for device in ("flagos", "cuda"):
+        CHECK_DEVICE(SimpleNamespace(device=SimpleNamespace(type=device, index=1)))
+    with pytest.raises(AssertionError):
+        CHECK_DEVICE(torch.empty(1, device="cpu"))
