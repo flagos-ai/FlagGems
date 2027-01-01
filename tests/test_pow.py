@@ -578,6 +578,29 @@ def test_pow_meta_matches_kernel(pow_registration, overload, layout):
 
 
 @pytest.mark.pow
+@pytest.mark.pow_scalar
+@pytest.mark.pow_tensor_scalar
+@pytest.mark.pow_tensor_tensor
+@pytest.mark.parametrize("overload", _POW_OVERLOADS)
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend output layout")
+def test_pow_transposed_output_values(pow_registration, overload):
+    base = (
+        torch.arange(1, 36, dtype=torch.float32, device=flag_gems.device).view(7, 5).t()
+    )
+    operands = {
+        "Scalar": (2.0, base),
+        "Tensor_Scalar": (base, 2.0),
+        "Tensor_Tensor": (base, torch.full((7,), 2.0, device=base.device)),
+    }[overload]
+    actual = torch.pow(*operands)
+    reference = torch.pow(
+        *(t.cpu() if isinstance(t, torch.Tensor) else t for t in operands)
+    )
+    assert actual.stride() == base.stride()
+    torch.testing.assert_close(actual.cpu(), reference)
+
+
+@pytest.mark.pow
 @pytest.mark.pow_tensor_scalar
 @pytest.mark.parametrize("exponent", [3, 3.0])
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])

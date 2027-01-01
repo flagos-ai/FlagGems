@@ -521,10 +521,7 @@ def _pointwise_meta(kernel, *args):
     tensors = [arg for i, arg in enumerate(args) if schema.is_tensor(i)]
     shape = torch.broadcast_shapes(*(t.shape for t in tensors))
     like = next((t for t in tensors if t.shape == shape), None)
-    # NPU empty_like allocates a contiguous output for these pointwise
-    # kernels even for a dense transposed input. FakeTensor empty_like
-    # preserves that transpose, so describe the real allocation explicitly.
-    if like is None or tensors[0].device.type == "npu":
+    if like is None:
         return torch.empty(shape, dtype=dtype, device=tensors[0].device)
     return torch.empty_like(like, dtype=dtype)
 
