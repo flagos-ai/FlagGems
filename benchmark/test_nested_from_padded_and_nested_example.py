@@ -23,7 +23,7 @@ from . import base, consts
 
 
 def _gems_op(padded, example):
-    return flag_gems._nested_from_padded_and_nested_example(padded, example)
+    return flag_gems.nested_from_padded_and_nested_example(padded, example)
 
 
 def _native_op(padded, example):

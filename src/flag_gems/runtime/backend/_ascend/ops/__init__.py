@@ -28,7 +28,6 @@ from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
 )
-from ._nested_sum_backward import _nested_sum_backward
 from ._pad_enum import _pad_enum
 from ._prelu_kernel import _prelu_kernel
 from ._prelu_kernel_backward import _prelu_kernel_backward
@@ -377,6 +376,7 @@ from .hardsigmoid_backward import hardsigmoid_backward
 from .hardsigmoid_out import hardsigmoid_out
 from .hardswish import hardswish
 from .hardswish_ import hardswish_
+from .hardswish_backward import hardswish_backward
 from .hardswish_out import hardswish_out
 from .hardtanh import hardtanh
 from .hardtanh_ import hardtanh_
@@ -520,6 +520,7 @@ from .ne_ import ne_
 from .ne_scalar import ne_scalar
 from .negative import negative
 from .negative_ import negative_
+from .nested_sum_backward import _nested_sum_backward, nested_sum_backward
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
 from .new_full import new_full
 from .new_ones import new_ones
@@ -610,6 +611,7 @@ from .silu_backward import silu_backward
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
 from .smm import smm
+from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_out
 from .smooth_l1_loss_backward import smooth_l1_loss_backward
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
@@ -646,7 +648,7 @@ from .take_along_dim import take_along_dim, take_along_dim_out
 from .tensordot import tensordot
 from .tensordot_out import tensordot_out
 from .thnn_fused_lstm_cell import thnn_fused_lstm_cell
-from .threshold import threshold, threshold_backward
+from .threshold import threshold, threshold_backward, threshold_backward_
 from .threshold_ import threshold_
 from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
@@ -1072,6 +1074,7 @@ __all__ = [
     "hardsigmoid_out",
     "hardswish",
     "hardswish_",
+    "hardswish_backward",
     "hardswish_out",
     "hardtanh",
     "hardtanh_",
@@ -1241,6 +1244,7 @@ __all__ = [
     "ne_scalar",
     "negative",
     "negative_",
+    "nested_sum_backward",
     "nested_view_from_jagged_copy",
     "new_full",
     "new_ones",
@@ -1345,7 +1349,9 @@ __all__ = [
     "slice_backward",
     "slice_scatter",
     "smm",
+    "smooth_l1_loss",
     "smooth_l1_loss_backward",
+    "smooth_l1_loss_out",
     "soft_margin_loss_backward",
     "softmax",
     "softmax_backward",
@@ -1394,6 +1400,7 @@ __all__ = [
     "threshold",
     "threshold_",
     "threshold_backward",
+    "threshold_backward_",
     "topk",
     "topk_w8a16_fp8",
     "transform_bias_rescale_qkv",

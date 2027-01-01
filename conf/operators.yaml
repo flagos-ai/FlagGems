@@ -10343,6 +10343,29 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: fused_moving_avg_obs_fq_helper_backward
+  description: |
+    Backward pass of `_fused_moving_avg_obs_fq_helper`: the input gradient is
+    `grad * mask`, where the mask marks elements whose
+    `round(x/scale)+zero_point` landed inside the `[quant_min, quant_max]`
+    range (range-masked straight-through estimator; clamped out-of-range
+    elements receive zero gradient). The mask is recomputed in the kernel from
+    the final quantization parameters, matching the historical ATen backward;
+    per-channel broadcast follows the ch_axis=0 layout of the FlagGems
+    forward. This Torch build has no standalone
+    `aten::_fused_moving_avg_obs_fq_helper_backward` schema, so the kernel is
+    exposed as an explicit entry point; the native gradient flows through the
+    FusedMovingAvgObsFqHelperBackward0 autograd node.
+  for:
+  - fused_moving_avg_obs_fq_helper_backward
+  labels:
+  - aten
+  - quantization
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: fused_sgd_
   description: 'The in-place version of `fused_sgd()`. Covers both the default overload
     and
@@ -16557,6 +16580,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: mvlgamma_backward
+  description: Computes the input gradient of mvlgamma by summing digamma terms and
+    applying the upstream gradient in one Triton kernel.
+  for:
+  - mvlgamma
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: nan_to_num
   description: 'Replaces `NaN`, positive infinity, and negative infinity values in
     `input`
@@ -23766,6 +23801,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: special_i1e_backward
+  description: First and second derivatives of torch.special.i1e through autograd.
+  for:
+  - special_i1e
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: special_i1e_out
   description: 'A variant of `special_i1e()` that saves the output to the provided
     `out` tensor.

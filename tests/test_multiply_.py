@@ -220,3 +220,20 @@ def test_multiply_tensor_scalar__spec(shape, dtype, param):
     res_out = flag_gems.multiply_(inp1, scalar)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.multiply_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin complex multiply"
+)
+@pytest.mark.parametrize("conj_rhs", [False, True])
+def test_klx_multiply_conjugate_destination(conj_rhs):
+    a = torch.tensor([1 + 2j, -2 + 3j], dtype=torch.complex64)
+    b = torch.tensor([-2 - 3j, 4 + 1j], dtype=torch.complex64)
+    base = a.to(flag_gems.device)
+    dst = base.conj()
+    rhs = b.to(flag_gems.device)
+    want = a.conj() * (b.conj() if conj_rhs else b)
+    result = flag_gems.multiply_(dst, rhs.conj() if conj_rhs else rhs)
+    assert result is dst
+    torch.testing.assert_close(base.cpu(), want.conj().resolve_conj())

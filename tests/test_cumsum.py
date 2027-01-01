@@ -68,13 +68,7 @@ def test_cumsum(shape, dtype):
         ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.cumsum(ref_inp, dim=dim)
-    # Issue 2806: This customization doesn't look correct.
-    if flag_gems.vendor_name == "kunlunxin":
-        from flag_gems.runtime.backend._kunlunxin import ops as kl_ops
-
-        res_out = kl_ops.cumsum(inp, dim=dim)
-    else:
-        res_out = flag_gems.cumsum(inp, dim=dim)
+    res_out = flag_gems.cumsum(inp, dim=dim)
 
     # Derive the check dtype transparently from the operator's own output
     # instead of special-casing vendor backends by name (issue #2807). On the

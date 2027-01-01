@@ -1,4 +1,159 @@
 ops:
+- id: _efficientzerotensor
+  description: Deprecated alias of efficientzerotensor (kept for v5.5.0 compatibility).
+  for:
+  - _efficientzerotensor
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _nested_from_padded
+  description: Deprecated alias of nested_from_padded (kept for v5.5.0 compatibility).
+  for:
+  - _nested_from_padded
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_from_padded_and_nested_example
+  description: Deprecated alias of nested_from_padded_and_nested_example (kept for
+    v5.5.0 compatibility).
+  for:
+  - _nested_from_padded_and_nested_example
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_from_padded_tensor
+  description: Deprecated alias of nested_from_padded_tensor (kept for v5.5.0 compatibility).
+  for:
+  - _nested_from_padded_tensor
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
+- id: _nested_select_backward
+  description: Deprecated alias of nested_select_backward (kept for v5.5.0 compatibility).
+  for:
+  - _nested_select_backward
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_sum_backward
+  description: Deprecated alias of nested_sum_backward (kept for v5.5.0 compatibility).
+  for:
+  - _nested_sum_backward
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: _nested_tensor_from_mask
+  description: Deprecated alias of nested_tensor_from_mask (kept for v5.5.0 compatibility).
+  for:
+  - _nested_tensor_from_mask
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _nested_tensor_from_mask_left_aligned
+  description: Deprecated alias of nested_tensor_from_mask_left_aligned (kept for
+    v5.5.0 compatibility).
+  for:
+  - _nested_tensor_from_mask_left_aligned
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
+- id: _nested_tensor_from_tensor_list
+  description: Deprecated alias of nested_tensor_from_tensor_list (kept for v5.5.0
+    compatibility).
+  for:
+  - _nested_tensor_from_tensor_list
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _nested_tensor_size
+  description: Deprecated alias of nested_tensor_size (kept for v5.5.0 compatibility).
+  for:
+  - _nested_tensor_size
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_tensor_softmax_with_shape
+  description: Deprecated alias of nested_tensor_softmax_with_shape (kept for v5.5.0
+    compatibility).
+  for:
+  - _nested_tensor_softmax_with_shape
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: 5.5.0
+- id: _nested_tensor_strides
+  description: Deprecated alias of nested_tensor_strides (kept for v5.5.0 compatibility).
+  for:
+  - _nested_tensor_strides
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_view_from_buffer
+  description: Deprecated alias of nested_view_from_buffer (kept for v5.5.0 compatibility).
+  for:
+  - _nested_view_from_buffer
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: _nested_view_from_buffer_backward
+  description: Deprecated alias of nested_view_from_buffer_backward (kept for v5.5.0
+    compatibility).
+  for:
+  - _nested_view_from_buffer_backward
+  labels:
+  - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: _nested_view_from_jagged
+  description: Deprecated alias of nested_view_from_jagged (kept for v5.5.0 compatibility).
+  for:
+  - _nested_view_from_jagged
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: apply_rotary_pos_emb
   description: 'A method to incorporate positional information into the Transformer
     architecture.

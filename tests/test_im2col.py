@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
 import flag_gems
+from flag_gems.utils.libentry import clear_libentry_dispatch_cache
 
 from . import accuracy_utils as utils
 
@@ -27,6 +30,28 @@ IM2COL_CONFIGS = [
     ((5, 4), (2, 2), (2, 1), (1, 2)),
     ((1, 1), (1, 1), (0, 0), (1, 1)),
 ]
+# A vision encoder hands im2col channels-last inputs of a few shapes, over and over.
+CHANNELS_LAST_SHAPES = [
+    (1, 36, 36, 32),
+    (1, 72, 78, 1024),
+    (1, 72, 78, 1024),
+    (1, 36, 36, 32),
+]
+needs_bf16 = pytest.mark.skipif(not utils.bf16_is_supported, reason="No bfloat16")
+generic_kernel = pytest.mark.skipif(
+    flag_gems.runtime.device.device_count == 0
+    or flag_gems.im2col is not importlib.import_module("flag_gems.ops.im2col").im2col,
+    reason="No device, or the backend replaces the generic kernel",
+)
+
+
+def _input(layout, n, h, w, c, dtype):
+    """An input of (batch, channels, height, width), stored in the layout named."""
+    if layout == "channels_last":
+        return torch.randn((n, h, w, c), dtype=dtype, device=flag_gems.device).permute(
+            0, 3, 1, 2
+        )
+    return torch.randn((n, c, h, w), dtype=dtype, device=flag_gems.device)
 
 
 @pytest.mark.skipif(
@@ -45,6 +70,127 @@ def test_im2col(shape, dtype, kernel_size, dilation, padding, stride):
     act_out = flag_gems.im2col(x, kernel_size, dilation, padding, stride)
 
     utils.gems_assert_close(act_out, ref_out, dtype=dtype)
+
+
+@pytest.mark.skipif(
+    flag_gems.runtime.device.device_count == 0,
+    reason="No accelerator device is available",
+)
+@needs_bf16
+@pytest.mark.im2col
+@pytest.mark.parametrize("n, h, w, c", CHANNELS_LAST_SHAPES)
+def test_im2col_channels_last_bfloat16(n, h, w, c):
+    x = _input("channels_last", n, h, w, c, torch.bfloat16)
+    ref_out = torch.ops.aten.im2col(utils.to_reference(x), 3, 1, 0, 3)
+
+    act_out = flag_gems.im2col(x, 3, stride=3)
+
+    utils.gems_assert_equal(act_out, ref_out)
+
+
+@generic_kernel
+@pytest.mark.im2col
+def test_im2col_many_images():
+    """A batch of more images than grid.z takes programs is launched in slices."""
+    n = 65536
+    x = torch.randn((n, 1, 2, 2), device=flag_gems.device)
+
+    act_out = flag_gems.im2col(x, 1)
+
+    utils.gems_assert_equal(act_out, utils.to_reference(x).reshape(n, 1, 4))
+
+
+@generic_kernel
+@pytest.mark.im2col
+def test_im2col_many_rows():
+    """More row tiles than grid.y takes programs is launched in slices."""
+    c = 65536 * 32 + 1
+    x = torch.randn((1, c, 1, 1), dtype=torch.float16, device=flag_gems.device)
+
+    act_out = flag_gems.im2col(x, 1)
+
+    utils.gems_assert_equal(act_out, utils.to_reference(x).reshape(1, c, 1))
+
+
+@generic_kernel
+@pytest.mark.im2col
+def test_im2col_row_beyond_int32():
+    """The columns are indexed with int32: more than 2**31 - 1 of them are refused."""
+    module = importlib.import_module("flag_gems.ops.im2col")
+    x = torch.zeros((1, 1, 1, 1), device=flag_gems.device)
+    out = torch.empty((1, 1, 1), device=flag_gems.device)
+
+    # A padding of 2**30 gives 2**31 + 1 output rows and as many columns.
+    with pytest.raises(ValueError, match="output columns"):
+        module._launch_im2col_kernel(x, out, 1, 1, 1, 1, 2**30, 2**30, 1, 1)
+
+
+@generic_kernel
+@pytest.mark.im2col
+@pytest.mark.parametrize(
+    "layout, n, h, w, c, dtype, kernel_size",
+    [
+        pytest.param(
+            "channels_last", 1, 36, 36, 32, torch.bfloat16, 3, marks=needs_bf16
+        ),
+        pytest.param(
+            "channels_last", 1, 72, 78, 1024, torch.bfloat16, 3, marks=needs_bf16
+        ),
+        ("contiguous", 2, 17, 19, 64, torch.float32, 3),
+        ("contiguous", 2, 9, 3, 7, torch.float16, 3),
+        # A long row: many column tiles at every block size.
+        ("contiguous", 1, 256, 256, 3, torch.float16, 1),
+    ],
+)
+def test_im2col_each_candidate(layout, n, h, w, c, dtype, kernel_size):
+    """Every candidate of the autotuner tiles the whole output.
+
+    The destination is filled with NaN first, so that a tile that is left out is seen even
+    when the allocator hands back the output of an earlier call.
+    """
+    module = importlib.import_module("flag_gems.ops.im2col")
+    entry = module.im2col_kernel
+    kernel = entry.fn
+    candidates = list(getattr(kernel, "configs", []))
+    if not candidates:
+        pytest.skip("The kernel has no autotune candidates on this backend")
+    x = _input(layout, n, h, w, c, dtype)
+    ref_out = torch.ops.aten.im2col(
+        utils.to_reference(x), kernel_size, 1, 0, kernel_size
+    )
+    saved = kernel.configs, kernel.cache
+    try:
+        for index, config in enumerate(candidates):
+            kernel.configs = [config]
+            if isinstance(kernel.cache, dict):
+                kernel.cache = {}
+            # The entry keeps the kernel of its first launch, with the block sizes of that one.
+            clear_libentry_dispatch_cache(entry)
+            act_out = torch.full(
+                tuple(ref_out.shape), float("nan"), dtype=ref_out.dtype, device=x.device
+            )
+            module._launch_im2col_kernel(
+                x,
+                act_out,
+                kernel_size,
+                kernel_size,
+                1,
+                1,
+                0,
+                0,
+                kernel_size,
+                kernel_size,
+            )
+            assert kernel.best_config is config, "the pinned candidate was not used"
+            try:
+                utils.gems_assert_equal(act_out, ref_out)
+            except AssertionError as exc:
+                raise AssertionError(
+                    f"candidate {index} {config.kwargs} leaves the output unwritten or wrong"
+                ) from exc
+    finally:
+        kernel.configs, kernel.cache = saved
+        clear_libentry_dispatch_cache(entry)
 
 
 @pytest.mark.im2col

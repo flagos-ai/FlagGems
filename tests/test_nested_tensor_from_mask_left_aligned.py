@@ -67,7 +67,7 @@ def test_nested_tensor_from_mask_left_aligned(shape, dtype, kind):
     ref_out = torch.ops.aten._nested_tensor_from_mask_left_aligned(
         utils.to_reference(t), utils.to_reference(mask)
     )
-    res_out = flag_gems._nested_tensor_from_mask_left_aligned(t, mask)
+    res_out = flag_gems.nested_tensor_from_mask_left_aligned(t, mask)
 
     utils.gems_assert_equal(torch.tensor(res_out), torch.tensor(ref_out))
 
@@ -85,6 +85,6 @@ def test_nested_tensor_from_mask_left_aligned_edge(shape):
     ref_out = torch.ops.aten._nested_tensor_from_mask_left_aligned(
         utils.to_reference(t), utils.to_reference(mask)
     )
-    res_out = flag_gems._nested_tensor_from_mask_left_aligned(t, mask)
+    res_out = flag_gems.nested_tensor_from_mask_left_aligned(t, mask)
 
     utils.gems_assert_equal(torch.tensor(res_out), torch.tensor(ref_out))

@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import math
+import sys
+from unittest import mock
 
 import pytest
 import torch
@@ -111,32 +113,49 @@ def _complex_params():
         if not hasattr(torch, name):
             continue
         dtype = getattr(torch, name)
-        for metadata in ("plain", "conj", "neg", "conj_neg"):
-            marks = []
-            try:
-                # Byte transfers avoid native complex arithmetic and FP64 casts.
-                probe_bytes = torch.zeros((2, 3), dtype=dtype).view(torch.uint8)
-                probe = probe_bytes.to(flag_gems.device).view(dtype)
-                torch.empty((2, 3), dtype=dtype, device=flag_gems.device).view(
-                    torch.uint8
-                )
-                probe.view(torch.uint8).cpu()
-                if "conj" in metadata:
-                    probe = probe.conj()
-                if "neg" in metadata:
-                    probe = torch._neg_view(probe)
-            except (NotImplementedError, RuntimeError, TypeError) as error:
-                message = str(error).lower()
-                if not any(
-                    text in message
-                    for text in ("not support", "unsupported", "not implemented")
-                ):
-                    raise
-                marks.append(
-                    pytest.mark.skip(
-                        reason=f"{flag_gems.vendor_name}: {name}/{metadata}: {error}"
+        dtype_marks = []
+        if flag_gems.vendor_name == "kunlunxin" and dtype is torch.complex128:
+            # kunlunxin reports support_fp64=False and its allocator silently
+            # narrows torch.empty(complex128) to complex64, so complex128
+            # storage does not exist on the device and this operator cannot
+            # produce an exact complex128 result there.
+            dtype_marks.append(
+                pytest.mark.skip(
+                    reason=(
+                        "kunlunxin: support_fp64 is False, so the device cannot "
+                        "allocate complex128 storage (torch.empty returns complex64)"
                     )
                 )
+            )
+        for metadata in ("plain", "conj", "neg", "conj_neg"):
+            marks = list(dtype_marks)
+            if not marks:
+                try:
+                    # Byte transfers avoid native complex arithmetic and FP64 casts.
+                    probe_bytes = torch.zeros((2, 3), dtype=dtype).view(torch.uint8)
+                    probe = probe_bytes.to(flag_gems.device).view(dtype)
+                    torch.empty((2, 3), dtype=dtype, device=flag_gems.device).view(
+                        torch.uint8
+                    )
+                    probe.view(torch.uint8).cpu()
+                    if "conj" in metadata:
+                        probe = probe.conj()
+                    if "neg" in metadata:
+                        probe = torch._neg_view(probe)
+                except (NotImplementedError, RuntimeError, TypeError) as error:
+                    message = str(error).lower()
+                    if not any(
+                        text in message
+                        for text in ("not support", "unsupported", "not implemented")
+                    ):
+                        raise
+                    marks.append(
+                        pytest.mark.skip(
+                            reason=(
+                                f"{flag_gems.vendor_name}: {name}/{metadata}: {error}"
+                            )
+                        )
+                    )
             params.append(
                 pytest.param(dtype, metadata, marks=marks, id=f"{name}-{metadata}")
             )
@@ -333,3 +352,28 @@ def test_accuracy_transpose_copy_float8(shape, dim0, dim1, non_contiguous, dtype
     result = flag_gems.transpose_copy(input, dim0, dim1)
 
     _assert_copy_layout(result.view(torch.uint8), reference.view(torch.uint8), input)
+
+
+@pytest.mark.transpose_copy
+def test_accuracy_transpose_copy_chunked_launch(monkeypatch):
+    """A copy above the per-launch word cap must split into several launches.
+
+    A leading dimension of 1 cannot shrink the work, so splitting on such a
+    dimension keeps re-launching the same word count instead of making
+    progress.
+    """
+    if flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("the chunked gather launch is a kunlunxin-only code path")
+    module = sys.modules[flag_gems.transpose_copy.__module__]
+    input = _make_input((1, 2, 60), torch.int8, "cpu").to(flag_gems.device)
+    reference = torch.ops.aten.transpose_copy.int(utils.to_reference(input), 1, 2)
+    monkeypatch.setattr(module, "_MAX_WORDS_PER_LAUNCH", 100)
+
+    kernel = module._gather_copy_kernel
+    with mock.patch.object(module, "_gather_copy_kernel") as counted:
+        counted.__getitem__.side_effect = lambda grid: kernel[grid]
+        result = flag_gems.transpose_copy(input, 1, 2)
+
+    _assert_copy_layout(result, reference, input)
+    # 120 words over a 100-word cap: more than one launch.
+    assert counted.__getitem__.call_count > 1
