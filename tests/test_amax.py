@@ -243,3 +243,27 @@ def test_amax_backward_contiguous_permutation():
     dx = torch.autograd.grad(got, x, torch.ones_like(got))[0]
     dx_ref = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
     utils.gems_assert_equal(dx, dx_ref)
+
+
+@pytest.mark.amax
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        ((1, 32768), 1),
+        ((4, 32768), 1),
+        ((17, 20003), 1),
+        ((64, 16384), 1),
+        ((32768, 4), 0),
+    ],
+)
+@pytest.mark.parametrize("keepdim", [True, False])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES + [torch.int32, torch.int64])
+def test_amax_wide_split(shape, dim, keepdim, dtype):
+    if dtype.is_floating_point:
+        inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(-1000, 1000, shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.amax(ref_inp, dim=dim, keepdim=keepdim)
+    res_out = flag_gems.amax(inp, dim=[dim], keepdim=keepdim)
+    utils.gems_assert_equal(res_out, ref_out)
