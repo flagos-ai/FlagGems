@@ -275,8 +275,9 @@ def sum_dim_kernel_non_inner(
     else:
         cdtype = input_ptr.dtype.element_ty
 
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
+    pid_m = ext.program_id(0) + ext.program_id(1) * ext.num_programs(0)
+    pid_k = ext.program_id(2)
+    row_mask = pid_m < M
 
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
@@ -290,13 +291,13 @@ def sum_dim_kernel_non_inner(
         else:
             n_offsets = tl.arange(0, TILE_N)[:, None]
         inp_offset = pid_m * N * K + n_offsets * K + k_offsets
-        mask = (n_offsets < N) & (k_offsets < K)
+        mask = row_mask & (n_offsets < N) & (k_offsets < K)
         input_ptrs = input_ptr + inp_offset
         inp = tl.load(input_ptrs, mask=mask, other=0).to(cdtype)
         out = _sum_tile(inp, axis=0, keep_dims=not bool_column)
         out_offset = pid_m * K + k_offsets
         output_ptrs = output_ptr + out_offset
-        tl.store(output_ptrs, out, mask=k_offsets < K)
+        tl.store(output_ptrs, out, mask=row_mask & (k_offsets < K))
     else:
         sum = tl.zeros([TILE_N, TILE_K], dtype=cdtype)
 
@@ -304,13 +305,13 @@ def sum_dim_kernel_non_inner(
         for start_n in range(0, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)[:, None]
             inp_offsets = pid_m * N * K + n_offsets * K + k_offsets
-            mask = (n_offsets < N) & (k_offsets < K)
+            mask = row_mask & (n_offsets < N) & (k_offsets < K)
             inp = tl.load(input_ptr + inp_offsets, mask=mask, other=0).to(cdtype)
             sum = _sum_accumulate(sum, inp)
         out = _sum_tile(sum, axis=0, keep_dims=True)
         out_offset = pid_m * K + k_offsets
         output_ptrs = output_ptr + out_offset
-        tl.store(output_ptrs, out, mask=k_offsets < K)
+        tl.store(output_ptrs, out, mask=row_mask & (k_offsets < K))
 
 
 @libentry()
@@ -331,17 +332,17 @@ def sum_dim_kernel_inner(
     else:
         cdtype = input_ptr.dtype.element_ty
 
-    pid_m = ext.program_id(0)
+    pid_m = ext.program_id(0) + ext.program_id(1) * ext.num_programs(0)
     if ONE_TILE_PER_CTA:
         n_offsets = tl.arange(0, TILE_N)
         inp_offset = pid_m * N + n_offsets
         input_ptrs = input_ptr + inp_offset
-        mask = n_offsets < N
+        mask = (pid_m < M) & (n_offsets < N)
         inp = tl.load(input_ptrs, mask=mask, other=0).to(cdtype)
         out = _sum_tile(inp, axis=0)
         out_offset = pid_m
         output_ptrs = output_ptr + out_offset
-        tl.store(output_ptrs, out)
+        tl.store(output_ptrs, out, mask=pid_m < M)
     else:
         sum = tl.zeros(
             [
@@ -352,13 +353,13 @@ def sum_dim_kernel_inner(
         for start_n in range(0, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)
             inp_offsets = pid_m * N + n_offsets
-            mask = n_offsets < N
+            mask = (pid_m < M) & (n_offsets < N)
             inp = tl.load(input_ptr + inp_offsets, mask=mask, other=0).to(cdtype)
             sum = _sum_accumulate(sum, inp)
         out = _sum_tile(sum, axis=0)
         out_offset = pid_m
         output_ptrs = output_ptr + out_offset
-        tl.store(output_ptrs, out)
+        tl.store(output_ptrs, out, mask=pid_m < M)
 
 
 @libentry()
@@ -452,10 +453,17 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                 d = dims[0]
                 M = math.prod(inp.shape[:d])
                 K = math.prod(inp.shape[d + 1 :])
+                # Bound the X dimension for large row counts on HIP.
+                grid_x = min(M, 65535)
+                grid_y = triton.cdiv(M, grid_x)
                 if K == 1:
-                    sum_dim_kernel_inner[(M,)](work, inp, M, N)
+                    sum_dim_kernel_inner[(grid_x, grid_y)](work, inp, M, N)
                 else:
-                    grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]))
+                    grid = lambda meta: (
+                        grid_x,
+                        grid_y,
+                        triton.cdiv(K, meta["TILE_K"]),
+                    )
                     sum_dim_kernel_non_inner[grid](work, inp, M, N, K)
             else:
                 inp = compress_dims(inp, dims)
