@@ -222,6 +222,8 @@ def _can_use_triton(dst: torch.Tensor, src: torch.Tensor) -> bool:
         return False
     if dst.device != src.device:
         return False
+    if src.is_neg() or dst.is_neg():
+        return False
     if dst.is_quantized or src.is_quantized:
         return False
     if src.is_complex() or dst.is_complex():

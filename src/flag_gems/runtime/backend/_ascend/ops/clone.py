@@ -166,17 +166,18 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
         return _clone_meta(inp, memory_format)
 
     # No complex dtype in Triton: copy interleaved real/imag via view_as_real.
-    if inp.is_complex():
-        # Resolve lazy conj/neg bits so view_as_real reads logical values.
-        if inp.is_conj():
-            inp = inp.resolve_conj()
-        is_neg = getattr(inp, "is_neg", None)
-        if is_neg is not None and is_neg():
-            inp = inp.resolve_neg()
+    # The storage of a view that carries a lazy conjugate or negative bit holds the
+    # values without the bit, and the kernels below would copy it as it is. copy_ hands
+    # such a view to the native kernel, which applies the bit. The dispatcher materialises
+    # the view through clone before an operator that has no kernel of its own for the bit.
+    lazy_bits = inp.is_conj() or inp.is_neg()
 
+    if inp.is_complex():
         if memory_format == torch.preserve_format:
             out = _allocate_preserve_format(inp)
-            if inp.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(inp):
+            if not lazy_bits and (
+                inp.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(inp)
+            ):
                 _launch_copy(torch.view_as_real(inp), torch.view_as_real(out))
             else:
                 out.copy_(inp)
@@ -184,7 +185,7 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
 
         if memory_format == torch.contiguous_format:
             out = torch.empty_like(inp, memory_format=torch.contiguous_format)
-            if inp.is_contiguous():
+            if not lazy_bits and inp.is_contiguous():
                 _launch_copy(torch.view_as_real(inp), torch.view_as_real(out))
             else:
                 # copy_ avoids recursing back into clone for strided inputs.
@@ -200,7 +201,9 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
     if memory_format == torch.preserve_format:
         out = _allocate_preserve_format(inp)
         # Same layout on both sides, so a flat storage copy is valid.
-        if inp.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(inp):
+        if not lazy_bits and (
+            inp.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(inp)
+        ):
             _launch_copy(inp, out)
         else:
             out.copy_(inp)
@@ -208,7 +211,7 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
 
     if memory_format == torch.contiguous_format:
         out = torch.empty_like(inp, memory_format=torch.contiguous_format)
-        if inp.is_contiguous():
+        if not lazy_bits and inp.is_contiguous():
             _launch_copy(inp, out)
         else:
             out.copy_(inp)
