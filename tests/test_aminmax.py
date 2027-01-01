@@ -1145,3 +1145,21 @@ def test_aminmax_backward_single_kernel(tmp_path):
     backward = [(name, count) for name, count in launches if "aminmax" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.aminmax
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_aminmax_wide_rows(dtype, keepdim):
+    x = torch.randn((5, 65537), device=flag_gems.device, dtype=dtype)
+    x[0, -1] = -60
+    x[1, -1] = 60
+    x[2, -1] = float("nan")
+    x[3, 0] = float("inf")
+    x[4].fill_(-float("inf"))
+    result = flag_gems.aminmax(x, dim=-1, keepdim=keepdim)
+    ref = torch.aminmax(x.cpu(), dim=-1, keepdim=keepdim)
+    for actual, expected in zip(result, ref):
+        torch.testing.assert_close(
+            actual.cpu(), expected, rtol=0, atol=0, equal_nan=True
+        )
