@@ -30,7 +30,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.kernel_utils import copy_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +51,7 @@ def _num_sm(device) -> int:
         return 1
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["TOTAL_BLOCKS"])
 def _triu_bwd_rows_kernel(
     g_ptr,
     o_ptr,
@@ -61,6 +63,7 @@ def _triu_bwd_rows_kernel(
     BLOCK_N: tl.constexpr,
     NUM_C: tl.constexpr,
     I64: tl.constexpr,
+    TOTAL_BLOCKS,
 ):
     """Contiguous case: flat (R, N) view, `ROWS` rows per program.
 
@@ -85,46 +88,53 @@ def _triu_bwd_rows_kernel(
     # decomposed here instead (cf. ``col2im_backward._tile_kernel``); the column
     # block varies fastest so consecutive programs still share a row band.
     pid = tl.program_id(0)
-    pid_c = pid % NUM_C
-    pid_r = pid // NUM_C
+    nprog = tl.num_programs(0)
+    for block_id in range(pid, TOTAL_BLOCKS, nprog):
+        pid_c = block_id % NUM_C
+        pid_r = block_id // NUM_C
 
-    c0 = pid_c * BLOCK_N
-    c1 = c0 + BLOCK_N
-    cols = c0 + tl.arange(0, BLOCK_N)
-    if I64:
-        cols = cols.to(tl.int64)
-    cin = c1 <= N
+        c0 = pid_c * BLOCK_N
 
-    r0 = pid_r * ROWS
-    for k in tl.static_range(ROWS):
-        r = r0 + k
-        if r < R:
-            i = r % M
-            lo = i + DIAG
-            lo = tl.minimum(tl.maximum(lo, 0), N)
-            if I64:
-                off = r.to(tl.int64) * N + cols
-            else:
-                off = r * N + cols
-            if c1 <= lo:
-                z = tl.zeros([BLOCK_N], dtype=o_ptr.dtype.element_ty)
-                if cin:
-                    tl.store(o_ptr + off, z)
+        c1 = c0 + BLOCK_N
+        cols = c0 + tl.arange(0, BLOCK_N)
+        if I64:
+            cols = cols.to(tl.int64)
+        cin = c1 <= N
+
+        r0 = pid_r * ROWS
+        for k in tl.static_range(ROWS):
+            r = r0 + k
+            if r < R:
+                i = r % M
+                lo = i + DIAG
+                lo = tl.minimum(tl.maximum(lo, 0), N)
+                if I64:
+                    off = r.to(tl.int64) * N + cols
                 else:
-                    tl.store(o_ptr + off, z, mask=cols < N)
-            elif c0 >= lo:
-                if cin:
-                    tl.store(o_ptr + off, tl.load(g_ptr + off))
+                    off = r * N + cols
+                if c1 <= lo:
+                    z = tl.zeros([BLOCK_N], dtype=o_ptr.dtype.element_ty)
+                    if cin:
+                        tl.store(o_ptr + off, z)
+                    else:
+                        tl.store(o_ptr + off, z, mask=cols < N)
+                elif c0 >= lo:
+                    if cin:
+                        tl.store(o_ptr + off, tl.load(g_ptr + off))
+                    else:
+                        m = cols < N
+                        tl.store(
+                            o_ptr + off, tl.load(g_ptr + off, mask=m, other=0), mask=m
+                        )
                 else:
                     m = cols < N
-                    tl.store(o_ptr + off, tl.load(g_ptr + off, mask=m, other=0), mask=m)
-            else:
-                m = cols < N
-                mm = m & (cols >= lo)
-                tl.store(o_ptr + off, tl.load(g_ptr + off, mask=mm, other=0), mask=m)
+                    mm = m & (cols >= lo)
+                    tl.store(
+                        o_ptr + off, tl.load(g_ptr + off, mask=mm, other=0), mask=m
+                    )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["TOTAL_BLOCKS"])
 def _triu_bwd_strided_kernel(
     g_ptr,
     o_ptr,
@@ -150,6 +160,7 @@ def _triu_bwd_strided_kernel(
     NDIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NUM_C: tl.constexpr,
+    TOTAL_BLOCKS,
 ):
     """General strided fallback.  pid_r enumerates the flattened
     (leading dims, M) index space; the leading-dim offset is resolved once per
@@ -157,26 +168,28 @@ def _triu_bwd_strided_kernel(
     load plus one contiguous store into the dense output."""
     # Fold column blocks into grid.x to avoid the 65535 limit on grid.y.
     pid = tl.program_id(0)
-    pid_r = (pid // NUM_C).to(tl.int64)
-    # Even a small view can span more than 2**31 elements with a large SCOL.
-    pid_c = (pid % NUM_C).to(tl.int64)
+    nprog = tl.num_programs(0)
+    for block_id in range(pid, TOTAL_BLOCKS, nprog):
+        pid_r = (block_id // NUM_C).to(tl.int64)
+        # Even a small view can span more than 2**31 elements with a large SCOL.
+        pid_c = (block_id % NUM_C).to(tl.int64)
 
-    i = pid_r % M
-    rem = pid_r // M
-    base = i * SROW
+        i = pid_r % M
+        rem = pid_r // M
+        base = i * SROW
 
-    sh = [SH0, SH1, SH2, SH3, SH4, SH5, SH6]
-    st = [ST0, ST1, ST2, ST3, ST4, ST5, ST6]
-    for d in tl.static_range(NDIM - 2, 0, -1):
-        idx = rem % sh[d - 1]
-        rem = rem // sh[d - 1]
-        base = base + idx * st[d - 1]
+        sh = [SH0, SH1, SH2, SH3, SH4, SH5, SH6]
+        st = [ST0, ST1, ST2, ST3, ST4, ST5, ST6]
+        for d in tl.static_range(NDIM - 2, 0, -1):
+            idx = rem % sh[d - 1]
+            rem = rem // sh[d - 1]
+            base = base + idx * st[d - 1]
 
-    cols = pid_c * BLOCK_N + tl.arange(0, BLOCK_N)
-    inb = cols < N
-    m = inb & ((cols - i) >= DIAG)
-    val = tl.load(g_ptr + base + cols * SCOL, mask=m, other=0)
-    tl.store(o_ptr + pid_r * N + cols, val, mask=inb)
+        cols = pid_c * BLOCK_N + tl.arange(0, BLOCK_N)
+        inb = cols < N
+        m = inb & ((cols - i) >= DIAG)
+        val = tl.load(g_ptr + base + cols * SCOL, mask=m, other=0)
+        tl.store(o_ptr + pid_r * N + cols, val, mask=inb)
 
 
 def _pad7(seq, pad):
@@ -218,7 +231,14 @@ def _launch_rows(g, out, M, N, diag, R, n_elem, n_sm):
     """
     block_n, rows, warps = _plan(n_elem, N, R, n_sm)
     num_c = triton.cdiv(N, block_n)
-    grid = (num_c * triton.cdiv(R, rows),)
+    total_blocks = num_c * triton.cdiv(R, rows)
+    grid = (
+        (
+            min(total_blocks, 65535)
+            if runtime_device.vendor_name == "ascend"
+            else total_blocks
+        ),
+    )
     with torch_device_fn.device(g.device):
         _triu_bwd_rows_kernel[grid](
             g,
@@ -231,6 +251,7 @@ def _launch_rows(g, out, M, N, diag, R, n_elem, n_sm):
             BLOCK_N=block_n,
             NUM_C=num_c,
             I64=n_elem > 2**31,
+            TOTAL_BLOCKS=total_blocks,
             num_warps=warps,
             num_stages=1,
         )
@@ -271,7 +292,9 @@ def triu_backward(
     # already a fresh dense allocation, so only the read side needs fixing up
     # and the result stays correct for any rank.
     if len(shape) - 2 > _MAX_LEADING_DIMS:
-        dense = g.contiguous()
+        # Native torch_npu copy rejects tensors above 8 dims; materialize the
+        # dense gradient with a rank-agnostic Triton strided copy instead.
+        dense = copy_tensor(g)
         _launch_rows(dense, out, M, N, diag, R, n_elem, n_sm)
         return out
 
@@ -279,8 +302,16 @@ def triu_backward(
     std = _pad7(stride[:-2], 0)
     block_n, _, warps = _plan(n_elem, N, R, n_sm)
     num_c = triton.cdiv(N, block_n)
+    total_blocks = R * num_c
+    grid = (
+        (
+            min(total_blocks, 65535)
+            if runtime_device.vendor_name == "ascend"
+            else total_blocks
+        ),
+    )
     with torch_device_fn.device(g.device):
-        _triu_bwd_strided_kernel[(R * num_c,)](
+        _triu_bwd_strided_kernel[grid](
             g,
             out,
             M,
@@ -293,6 +324,7 @@ def triu_backward(
             NDIM=len(shape),
             BLOCK_N=block_n,
             NUM_C=num_c,
+            TOTAL_BLOCKS=total_blocks,
             num_warps=warps,
             num_stages=1,
         )
