@@ -934,9 +934,7 @@ class WrapperGenerator:
                 # with int64 offsets (which every single-element tile emits),
                 # occasionally leaving stale or equal results.  Widen the tile
                 # to two lanes; the mask still excludes the padded lane.
-                code.writeline(
-                    "if tile_size == 1: tile_sizes = (2,) + tile_sizes[1:]"
-                )
+                code.writeline("if tile_size == 1: tile_sizes = (2,) + tile_sizes[1:]")
                 code.writeline("tile_size = math.prod(tile_sizes)")
             code.writeline(
                 "num_tiles = math.prod(triton.cdiv(size, tile_size) for size, tile_size in zip(shape, tile_sizes))"
