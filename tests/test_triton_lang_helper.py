@@ -24,3 +24,11 @@ def test_patch_missing_nearbyint_uses_rint():
     patched = triton_lang_helper._patch_missing_symbols(module, ("nearbyint",))
 
     assert patched.nearbyint is rint
+
+
+def test_patch_missing_acos_uses_fallback():
+    module = SimpleNamespace()
+
+    patched = triton_lang_helper._patch_missing_symbols(module, ("acos",))
+
+    assert patched.acos is triton_lang_helper._FALLBACK_SYMBOLS["acos"]

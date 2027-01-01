@@ -80,6 +80,38 @@ def _fallback_asin(x):
 
 
 @triton.jit
+def _fallback_acos(x):
+    # Pure-triton acosf (FreeBSD/musl polynomial), used when a backend's
+    # libdevice lacks a native acos (e.g. the Ascend FlagTree build that only
+    # exposes triton.language.math). It also avoids libdevice atan/asin, which
+    # lower to None on some backends and would fail to compile.
+    xf = x.to(tl.float32)
+    ax = tl.abs(xf)
+    # |x| < 0.5: pio2 - (x - (pio2_lo - x * R(x^2)))
+    z = xf * xf
+    r = z * (1.6666586697e-01 + z * (-4.2743422091e-02 + z * -8.6563630030e-03))
+    r = r / (1.0 + z * -7.0662963390e-01)
+    small = 1.5707962513 - (xf - (7.5497894159e-08 - xf * r))
+    # x >= 0.5: 2 * (sqrt(z) + R(z) * sqrt(z)), z = (1 - x) / 2
+    zu = (1.0 - xf) * 0.5
+    su = tl.sqrt(zu)
+    ru = zu * (1.6666586697e-01 + zu * (-4.2743422091e-02 + zu * -8.6563630030e-03))
+    ru = ru / (1.0 + zu * -7.0662963390e-01)
+    big_pos = 2.0 * (su + ru * su)
+    # x <= -0.5: 2 * (pio2 - (sqrt(z) + (R(z) * sqrt(z) - pio2_lo)))
+    zl = (1.0 + xf) * 0.5
+    sl = tl.sqrt(zl)
+    rl = zl * (1.6666586697e-01 + zl * (-4.2743422091e-02 + zl * -8.6563630030e-03))
+    rl = rl / (1.0 + zl * -7.0662963390e-01)
+    big_neg = 2.0 * (1.5707962513 - (sl + (rl * sl - 7.5497894159e-08)))
+    y = tl.where(xf >= 0.5, big_pos, tl.where(xf <= -0.5, big_neg, small))
+    y = tl.where(xf == 1.0, 0.0, y)
+    y = tl.where(xf == -1.0, 3.141592653589793, y)
+    y = tl.where(ax > 1.0, float("nan"), y)
+    return y.to(x.dtype)
+
+
+@triton.jit
 def _fallback_tanh(x):
     return 2.0 / (1.0 + tl.exp(-2.0 * x)) - 1.0
 
@@ -1524,6 +1556,7 @@ _FALLBACK_SYMBOLS = {
     "atanh": _fallback_atanh,
     "cosh": _fallback_cosh,
     "pow": _fallback_pow,
+    "acos": _fallback_acos,
     "asin": _fallback_asin,
     "div_rn": _fallback_div_rn,
     "div_rz": _fallback_div_rz,
