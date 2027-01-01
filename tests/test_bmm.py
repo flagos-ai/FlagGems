@@ -59,6 +59,36 @@ def test_bmm(batch, M, N, K, b_column_major, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
 
 
+@pytest.mark.bmm
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("batch, width", [(128, 3072), (129, 3584)])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_bmm_four_by_four_wide_rhs(batch, width, transposed):
+    if flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name():
+        pytest.skip("requires MetaX C588")
+
+    import importlib
+
+    backend = importlib.import_module(inspect.unwrap(flag_gems.bmm).__module__)
+    a = torch.randn((batch, 4, 4), dtype=torch.float32, device=flag_gems.device)
+    if transposed:
+        a = a.transpose(1, 2)
+    b = torch.randn((batch, 4, width), dtype=a.dtype, device=a.device)
+    assert backend._select_bmm_route(a, b)[0] == "4x4"
+    assert backend._select_bmm_route(a[:127], b[:127])[0] != "4x4"
+    assert backend._select_bmm_route(a, b[..., :-1].contiguous())[0] != "4x4"
+    strided = b.transpose(1, 2).contiguous().transpose(1, 2)
+    assert backend._select_bmm_route(a, strided)[0] != "4x4"
+    assert backend._select_bmm_route(a, b, strided)[0] != "4x4"
+    expected = torch.bmm(utils.to_reference(a, True), utils.to_reference(b, True))
+    actual = flag_gems.bmm(a, b)
+    utils.gems_assert_close(actual, expected, a.dtype, reduce_dim=4)
+    out = torch.empty_like(b)
+    assert backend._select_bmm_route(a, b, out)[0] == "4x4"
+    assert flag_gems.bmm_out(a, b, out=out) is out
+    utils.gems_assert_close(out, expected, a.dtype, reduce_dim=4)
+
+
 @pytest.mark.bmm_out
 @pytest.mark.parametrize("M, N, K", MNK_SHAPES)
 @pytest.mark.parametrize("dtype", GEMM_DTYPES)

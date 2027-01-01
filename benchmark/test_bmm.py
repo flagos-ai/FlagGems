@@ -298,6 +298,23 @@ def test_bmm_w8a8_fp8():
 
 
 @pytest.mark.bmm
+def test_bmm_four_by_four_wide_rhs():
+    if flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name():
+        pytest.skip("requires MetaX C588")
+
+    class FourByFourBmm(base.Benchmark):
+        def get_input_iter(self, dtype):
+            for batch, width in ((128, 3584), (512, 3584), (1024, 3584), (128, 4096)):
+                a = torch.randn((batch, 4, 4), device=self.device, dtype=dtype)
+                b = torch.randn((batch, 4, width), device=self.device, dtype=dtype)
+                yield a.transpose(1, 2), b
+
+    FourByFourBmm(
+        op_name="bmm", torch_op=torch.bmm, gems_op=flag_gems.bmm, dtypes=[torch.float32]
+    ).run()
+
+
+@pytest.mark.bmm
 def test_hopper_attention_product(monkeypatch):
     if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
