@@ -325,3 +325,17 @@ def test_amin_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "amin" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.amin
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_amin_wide_rows(dtype, keepdim):
+    x = torch.randn((2, 3, 65537), device=flag_gems.device, dtype=dtype)
+    x[0, 0, -1] = -42
+    x[1, 0, 0] = float("nan")
+    x[1, 1, -1] = float("nan")
+    x[1, 2].fill_(float("inf"))
+    result = flag_gems.amin(x, [-1], keepdim=keepdim)
+    ref = torch.amin(x.cpu(), -1, keepdim=keepdim)
+    torch.testing.assert_close(result.cpu(), ref, rtol=0, atol=0, equal_nan=True)

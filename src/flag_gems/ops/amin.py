@@ -252,6 +252,19 @@ def amin_kernel(
     tl.store(out, all, row_mask)
 
 
+@libentry()
+@triton.jit
+def _amin_partial(X, Partial, N, PARTS: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    chunk = tl.program_id(0)
+    cols = chunk * BLOCK + tl.arange(0, BLOCK)
+    offset = row.to(tl.int64) * N + cols
+    vals = tl.load(X + offset, cols < N, float("inf")).to(tl.float32)
+    value = tl.min(vals, axis=0)
+    has_nan = tl.max((vals != vals).to(tl.int32), axis=0)
+    tl.store(Partial + row * PARTS + chunk, tl.where(has_nan, float("nan"), value))
+
+
 def _amin_impl(inp, dim=None, keepdim=False):
     if isinstance(dim, int):
         dim = [dim]
@@ -299,7 +312,21 @@ def _amin_impl(inp, dim=None, keepdim=False):
 
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
         with torch_device_fn.device(inp.device):
-            amin_kernel[grid](inp, out, M, N)
+            if (
+                runtime.device.vendor_name == "nvidia"
+                and dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and 0 < M <= 128
+                and 32768 <= N <= 2**24
+            ):
+                tile = 2048
+                parts = triton.cdiv(N, tile)
+                partial = torch.empty((M, parts), dtype=dtype, device=inp.device)
+                _amin_partial[(parts, M)](inp, partial, N, parts, tile)
+                _amin_partial[(1, M)](
+                    partial, out, parts, 1, triton.next_power_of_2(parts)
+                )
+            else:
+                amin_kernel[grid](inp, out, M, N)
         if not keepdim:
             out = out.squeeze(dim=dim)
         return out
