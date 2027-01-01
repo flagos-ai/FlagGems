@@ -43,7 +43,8 @@ def _kernel_H32_D128(
     logits_ptr,
     next_n,
     max_ctx,
-    stride_bt,
+    stride_bt_row,
+    stride_bt_col,
 ):
     pid_row = tl.program_id(0)
     pid_blk = tl.program_id(1)
@@ -71,7 +72,9 @@ def _kernel_H32_D128(
 
     # Load K [64, 128] bf16 from paged cache
     b_idx = pid_row // next_n
-    phys_blk = tl.load(block_table_ptr + b_idx * stride_bt + pid_blk)
+    phys_blk = tl.load(
+        block_table_ptr + b_idx * stride_bt_row + pid_blk * stride_bt_col
+    )
     # block_size=64, D=128 hardcoded
     k_offs = phys_blk * (64 * 128) + pos_range[:, None] * 128 + d_range[None, :]
     k_block = tl.load(kv_cache_ptr + k_offs, eviction_policy="evict_first")
@@ -114,7 +117,8 @@ def _kernel_H64_D128(
     logits_ptr,
     next_n,
     max_ctx,
-    stride_bt,
+    stride_bt_row,
+    stride_bt_col,
 ):
     pid_row = tl.program_id(0)
     pid_blk = tl.program_id(1)
@@ -139,7 +143,9 @@ def _kernel_H64_D128(
     w = tl.load(weights_ptr + pid_row * 64 + h_range, eviction_policy="evict_last")
 
     b_idx = pid_row // next_n
-    phys_blk = tl.load(block_table_ptr + b_idx * stride_bt + pid_blk)
+    phys_blk = tl.load(
+        block_table_ptr + b_idx * stride_bt_row + pid_blk * stride_bt_col
+    )
     # block_size=64, D=128 hardcoded
     k_offs = phys_blk * (64 * 128) + pos_range[:, None] * 128 + d_range[None, :]
     k_block = tl.load(kv_cache_ptr + k_offs, eviction_policy="evict_first")
@@ -216,7 +222,7 @@ def bf16_paged_mqa_logits(
     # block_size=64 hardcoded for both specializations
     num_kv_blocks = (max_context_len + 63) >> 6
     grid = (total_tokens, num_kv_blocks)
-    stride_bt = block_table.stride(0)
+    stride_bt_row, stride_bt_col = block_table.stride(0), block_table.stride(1)
 
     # H=32 specialization: num_warps=4 for smaller head count
     # H=64 specialization: num_warps=8 for larger head count
@@ -230,7 +236,8 @@ def bf16_paged_mqa_logits(
             logits,
             next_n,
             max_context_len,
-            stride_bt,
+            stride_bt_row,
+            stride_bt_col,
             num_warps=4,
             num_stages=1,
         )
@@ -244,7 +251,8 @@ def bf16_paged_mqa_logits(
             logits,
             next_n,
             max_context_len,
-            stride_bt,
+            stride_bt_row,
+            stride_bt_col,
             num_warps=8,
             num_stages=1,
         )

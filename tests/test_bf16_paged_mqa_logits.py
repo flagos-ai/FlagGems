@@ -20,6 +20,8 @@ import torch
 import flag_gems
 from flag_gems import bf16_paged_mqa_logits
 
+from . import accuracy_utils as utils
+
 device = flag_gems.device
 
 # Default model parameters (hardcoded to match kernel specializations)
@@ -214,3 +216,88 @@ def test_bf16_paged_mqa_logits_variable_ctx():
             rtol=rtol,
             atol=atol,
         )
+
+
+@pytest.mark.bf16_paged_mqa_logits
+@pytest.mark.skipif(
+    utils.gems_log_prefix(bf16_paged_mqa_logits) != "GEMS",
+    reason=(
+        "Generic bf16_paged_mqa_logits fix only; "
+        "vendor overrides are tracked separately"
+    ),
+)
+@pytest.mark.parametrize("H", [32, 64])
+@pytest.mark.parametrize("layout", ["col_slice", "transpose", "row_padded"])
+def test_bf16_paged_mqa_logits_strided_block_table(H, layout, caplog):
+    """Regression test for non-contiguous / column-strided block_table views."""
+    B, next_n, max_ctx = 2, 1, 128
+    ctx_list = [96, 128]
+    max_blocks = _ceil_div(max_ctx, BLOCK_SIZE)
+
+    torch.manual_seed(0)
+    q = torch.randn(B, next_n, H, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    weights = torch.randn(B * next_n, H, device=device, dtype=torch.float32).abs()
+    context_lens = torch.tensor(
+        [[c] for c in ctx_list], device=device, dtype=torch.int32
+    )
+    num_blocks = B * max_blocks + 4
+    kv_cache = torch.randn(
+        num_blocks, BLOCK_SIZE, 1, HEAD_DIM, device=device, dtype=torch.bfloat16
+    )
+    schedule_meta = torch.zeros(2, 2, device=device, dtype=torch.int32)
+
+    logical_bt = torch.tensor([[0, 1], [2, 3]], device=device, dtype=torch.int32)
+    if layout == "col_slice":
+        bt_raw = torch.full((B, max_blocks * 2), 999, device=device, dtype=torch.int32)
+        bt_raw[:, ::2] = logical_bt
+        block_table = bt_raw[:, ::2]
+        assert block_table.stride() == (max_blocks * 2, 2)
+    elif layout == "transpose":
+        bt_src = torch.full((max_blocks, B), 999, device=device, dtype=torch.int32)
+        bt_src[:, :] = logical_bt.t()
+        block_table = bt_src.t()
+        assert block_table.stride() == (1, B)
+    else:
+        bt_raw = torch.full((B, max_blocks + 3), 999, device=device, dtype=torch.int32)
+        bt_raw[:, :max_blocks] = logical_bt
+        block_table = bt_raw[:, :max_blocks]
+        assert block_table.stride() == (max_blocks + 3, 1)
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(bf16_paged_mqa_logits)):
+        triton_out = bf16_paged_mqa_logits(
+            q=q,
+            kv_cache=kv_cache,
+            weights=weights,
+            context_lens=context_lens,
+            block_table=block_table,
+            schedule_metadata=schedule_meta,
+            max_context_len=max_ctx,
+            clean_logits=True,
+        )
+
+    assert (
+        f"{utils.gems_log_prefix(bf16_paged_mqa_logits)} BF16_PAGED_MQA_LOGITS"
+        in caplog.text
+    )
+
+    ref_out = _reference_bf16_paged_mqa_logits(
+        utils.to_reference(q),
+        utils.to_reference(kv_cache),
+        utils.to_reference(weights),
+        utils.to_reference(context_lens),
+        utils.to_reference(block_table.contiguous()),
+        max_ctx,
+    )
+
+    atol = 1e-4 * HEAD_DIM * math.sqrt(H)
+    rtol = 1.6e-2
+    for b, cl in enumerate(ctx_list):
+        utils.gems_assert_close(
+            triton_out[b, :cl],
+            ref_out[b, :cl],
+            torch.float32,
+            atol=atol,
+            rtol=rtol,
+        )
+        if cl < max_ctx:
+            assert torch.all(torch.isneginf(triton_out[b, cl:]))
