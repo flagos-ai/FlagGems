@@ -635,6 +635,18 @@ var_mean:
   - 1024
   - 2048
 
+conv2d_bmm:
+  - META:
+      TILE_M: 64
+      TILE_N: 64
+      TILE_K: 64
+      MICRO_M: 8
+      MICRO_N: 8
+      MICRO_K: 8
+    num_ctas: 16
+    num_warps: 0
+    num_stages: 1
+
 conv2d_forward:
   - META:
       BLOCK_NI_HO_WO: 32
