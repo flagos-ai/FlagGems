@@ -75,13 +75,26 @@ def fused_add_rms_norm(x, residual, normalized_shape, weight, eps=1e-5):
     are reused elsewhere or require gradients.
     """
     logger.debug("GEMS_ASCEND FUSED_ADD_RMS_NORM")
+    # The Ascend kernel assumes separate dense buffers. Materializing a view
+    # here would lose the in-place update. Use the shared stride/alias handling.
+    if x.numel() == 0:
+        return x, residual
+    if (
+        not x.is_contiguous()
+        or not residual.is_contiguous()
+        or x.untyped_storage().data_ptr() == residual.untyped_storage().data_ptr()
+    ):
+        from flag_gems.fused.fused_add_rms_norm import (
+            fused_add_rms_norm as generic_fused_add_rms_norm,
+        )
+
+        return generic_fused_add_rms_norm(x, residual, normalized_shape, weight, eps)
+
     dim = x.ndim - len(normalized_shape)
     M = min(math.prod(x.shape[:dim]), 65535)
     N = math.prod(normalized_shape)
 
     BLOCK_SIZE = min(triton.next_power_of_2(N), 8192)
-    x = x.contiguous()
-    residual = residual.contiguous()
     weight = weight.contiguous()
 
     with torch_device_fn.device(x.device):
