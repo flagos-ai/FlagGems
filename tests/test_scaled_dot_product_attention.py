@@ -675,3 +675,74 @@ def test_scaled_dot_product_attention_ascend_d256_cached_gradients(dtype):
             atol=tolerance,
             rtol=tolerance,
         )
+
+
+@pytest.mark.scaled_dot_product_attention_forward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend attn_mask regression"
+)
+@pytest.mark.parametrize("head_dim,seq_len", [(64, 64), (256, 128)])
+@pytest.mark.parametrize("is_causal", [False, True])
+@pytest.mark.parametrize(
+    "mask_kind", ["additive", "bool", "all_masked_additive", "all_masked_bool"]
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scaled_dot_product_attention_ascend_attn_mask(
+    head_dim, seq_len, is_causal, mask_kind, dtype
+):
+    batch, heads = 1, 2
+    scale = head_dim**-0.5
+    generator = torch.Generator().manual_seed(20261229)
+    q = (torch.randn(batch, heads, seq_len, head_dim, generator=generator) * 0.5).to(
+        dtype
+    )
+    k = (torch.randn(batch, heads, seq_len, head_dim, generator=generator) * 0.5).to(
+        dtype
+    )
+    v = (torch.randn(batch, heads, seq_len, head_dim, generator=generator) * 0.5).to(
+        dtype
+    )
+
+    if mask_kind == "additive":
+        mask = (torch.randn(seq_len, seq_len, generator=generator) * 2.0).to(
+            torch.float32
+        )
+    elif mask_kind == "bool":
+        # Keep the first key unmasked for every row so standard rows stay valid.
+        mask = torch.rand(seq_len, seq_len, generator=generator) > 0.4
+        mask[:, 0] = True
+    elif mask_kind == "all_masked_additive":
+        mask = torch.zeros(seq_len, seq_len, dtype=torch.float32)
+        mask[0, :] = float("-inf")
+    else:
+        mask = torch.ones(seq_len, seq_len, dtype=torch.bool)
+        mask[0, :] = False
+
+    scores = (q.float() @ k.float().transpose(-2, -1)) * scale
+    if mask.dtype == torch.bool:
+        scores = scores.masked_fill(~mask, float("-inf"))
+    else:
+        scores = scores + mask
+    if is_causal:
+        causal = torch.ones(seq_len, seq_len, dtype=torch.bool).triu(1)
+        scores = scores.masked_fill(causal, float("-inf"))
+
+    all_masked_rows = torch.isinf(scores).all(dim=-1)
+    safe_scores = scores.masked_fill(all_masked_rows.unsqueeze(-1), 0.0)
+    probs = torch.softmax(safe_scores, dim=-1)
+    probs = probs.masked_fill(all_masked_rows.unsqueeze(-1), 0.0)
+    expected = (probs @ v.float()).to(dtype)
+
+    actual = flag_gems.scaled_dot_product_attention(
+        q.to(device),
+        k.to(device),
+        v.to(device),
+        attn_mask=mask.to(device),
+        is_causal=is_causal,
+        scale=scale,
+    ).cpu()
+
+    assert torch.isfinite(actual).all()
+    if all_masked_rows.any():
+        assert torch.all(actual[all_masked_rows] == 0)
+    utils.gems_assert_close(actual, expected, dtype)
