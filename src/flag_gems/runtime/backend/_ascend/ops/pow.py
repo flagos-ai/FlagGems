@@ -179,7 +179,12 @@ def _pow_with_layout(kernel, base, exponent):
     _, dtype = type_promotion(
         base, exponent, type_promotion=kernel.fx.output_type(0)[-1]
     )
-    layout = torch.empty_like(like, dtype=dtype, device="meta")
+    # Build the prototype on meta from sizes and strides. Passing an NPU
+    # input to empty_like would still dispatch the allocation through NPU.
+    prototype = torch.empty_strided(
+        like.shape, like.stride(), device="meta", dtype=like.dtype
+    )
+    layout = torch.empty_like(prototype, dtype=dtype)
     out = torch.empty_strided(shape, layout.stride(), device=like.device, dtype=dtype)
     return kernel(base, exponent, out0=out)
 
