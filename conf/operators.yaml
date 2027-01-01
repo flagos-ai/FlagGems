@@ -2591,6 +2591,16 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.3'
+- id: awq_gemm
+  description: Fused-dequant INT4 GEMM for AWQ-quantized weights.
+  for:
+  - awq_gemm
+  labels:
+  - BLAS
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: baddbmm
   description: 'Performs a batch matrix-matrix product of matrices in `batch1` and
     `batch2`.
