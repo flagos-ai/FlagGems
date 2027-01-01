@@ -257,7 +257,7 @@ def nll_loss_forward_kernel(
     offsets_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offsets_n < N
     tgt = tl.load(tgt_ptr + offsets_n, mask=mask_n, other=0)
-    ignore_mask = (tgt != ignore_index) & mask_n
+    ignore_mask = mask_n & (tgt != ignore_index) & (tgt >= 0) & (tgt < C)
     tgt_safe = tl.where(ignore_mask, tgt, 0)
 
     if HAS_WGT:
@@ -611,9 +611,9 @@ def nll_loss_forward_raw(self, target, weight=None, reduction=1, ignore_index=-1
     C = self.shape[-1]
     assert target.numel() == N, "Invalid target size"
 
-    self = copy_tensor(self)
-    target = copy_tensor(target)
-    weight = None if weight is None else copy_tensor(weight)
+    self = self.contiguous()
+    target = target.contiguous()
+    weight = None if weight is None else weight.contiguous()
 
     if reduction == 0:
         out = torch.empty(shape, dtype=self.dtype, device=self.device)

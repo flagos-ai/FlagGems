@@ -143,3 +143,39 @@ def test_nll_loss_nd_backward(shape, dtype, ignore_index, reduction, weight):
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.nll_loss_nd_forward
+@pytest.mark.nll_loss_nd_backward
+@pytest.mark.parametrize("reduction", ["mean", "none", "sum"])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_nll_loss_nd_noncontiguous_forward_backward(dtype, reduction):
+    base_inp = torch.randn((2, 5, 6, 4), dtype=dtype, device=flag_gems.device)
+    inp = base_inp.transpose(-1, -2).requires_grad_(True)
+    base_tgt = torch.randint(0, 5, (2, 6, 4), device=flag_gems.device)
+    target = base_tgt.transpose(-1, -2)
+    weight = torch.randn((5,), dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp.contiguous(), True).requires_grad_(True)
+    ref_target = utils.to_reference(target.contiguous())
+    ref_weight = utils.to_reference(weight, True)
+
+    ref_out = torch.nn.functional.nll_loss(
+        ref_inp, ref_target, ref_weight, reduction=reduction, ignore_index=-100
+    )
+    red_code = {"none": 0, "mean": 1, "sum": 2}[reduction]
+    res_out, total_weight = flag_gems.nll_loss_nd_forward(
+        inp, target, weight, red_code, -100
+    )
+    reduce_dim = 1 if reduction == "none" else target.numel()
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, reduce_dim=reduce_dim, equal_nan=True
+    )
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(out_grad.contiguous(), True)
+    (ref_in_grad,) = torch.autograd.grad(ref_out, ref_inp, ref_grad)
+    res_in_grad = flag_gems.nll_loss_nd_backward(
+        out_grad, inp, target, weight, red_code, -100, total_weight
+    )
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=5)
