@@ -2601,7 +2601,13 @@ _FULL_CONFIG = (
     ("mish_backward", mish_backward),
     ("mkldnn_reorder_conv2d_weight", mkldnn_reorder_conv2d_weight),
     ("mkldnn_reorder_conv2d_weight.out", mkldnn_reorder_conv2d_weight_out),
-    ("mkldnn_rnn_layer", mkldnn_rnn_layer),
+    # Only the Kunlunxin override supplies its own device LSTM backward.
+    (
+        "mkldnn_rnn_layer",
+        mkldnn_rnn_layer,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if vendor_name == "kunlunxin" else (),
+    ),
     ("mm", mm),
     ("mm.out", mm_out),
     ("mode", mode),
