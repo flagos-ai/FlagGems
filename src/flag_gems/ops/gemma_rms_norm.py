@@ -14,9 +14,11 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -53,11 +55,38 @@ def gemma_rms_norm_kernel(
     x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
 
     var = tl.sum(x * x, axis=0) / N
-    rrms = 1 / tl.sqrt(var + eps)
+    if var == float("inf"):
+        row_scale = tl.max(tl.abs(x), axis=0)
+        x_scaled = x / row_scale
+        inv_rms_scaled = 1 / tl.sqrt(tl.sum(x_scaled * x_scaled, axis=0) / N)
+        rrms = inv_rms_scaled / row_scale
+        x_normed = x_scaled * inv_rms_scaled
+    else:
+        rrms = 1 / tl.sqrt(var + eps)
+        x_normed = x * rrms
 
     # Gemma RMSNorm: weight carries a +1 unit offset, computed in fp32 to match
     # HF reference `output * (1.0 + self.weight.float())`.
     w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0).to(tl.float32)
-    y = (x * rrms * (1.0 + w)).to(cdtype)
+    y = (x_normed * (1.0 + w)).to(cdtype)
     tl.store(out_ptr + cols * y_stride_c, y, mask=mask)
     tl.store(INV_RMS + pid, rrms)
+
+
+def gemma_rms_norm(x, weight, eps=1e-5):
+    logger.debug("GEMS GEMMA_RMS_NORM")
+    x = x.contiguous()
+    weight = weight.contiguous()
+    dim = x.ndim - weight.ndim
+    M = 1
+    for size in x.shape[:dim]:
+        M *= size
+    N = x.numel() // M
+    y = torch.empty_like(x)
+    inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+    BLOCK_SIZE = triton.next_power_of_2(N)
+    with torch_device_fn.device(x.device):
+        gemma_rms_norm_kernel[(M,)](
+            y, inv_rms, x, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+        )
+    return y

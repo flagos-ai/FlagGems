@@ -10622,6 +10622,18 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: gemma_rms_norm
+  description: Applies Gemma RMS normalization with a unit offset on the weight.
+  for:
+  - gemma_rms_norm
+  labels:
+  - fused
+  - Normalization
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
+  cpp: '4.0'
 - id: geometric
   description: Draws random numbers from a geometric distribution.
   for:
