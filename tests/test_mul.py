@@ -1357,3 +1357,60 @@ def test_train_heads(hopper_device):
                 torch.autograd.grad(ref, refs, utils.to_reference(g)),
             ):
                 utils.gems_assert_close(v, r, torch.float32, reduce_dim=16)
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mul fast path")
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        # Cover both a partially paired grid and an unpaired final tile.
+        ((31, 4, 5120), (4, 5120)),
+        ((53, 4, 5120), (4, 5120)),
+        ((21, 4, 1), (21, 1, 5120)),
+        ((35, 8, 32), (35, 8, 1)),
+        ((71, 128), (71, 1)),
+        ((4099, 128), (4099, 1)),
+        ((127, 4, 1), (127, 1, 5120)),
+        ((513, 1024), (513, 1024)),
+        ((43, 128), (128,)),
+        ((641, 8), (641, 8)),
+    ],
+)
+def test_mul_ascend_trace_broadcast(left, right):
+    device = flag_gems.device
+    x = torch.randn(left, device=device)
+    y = torch.randn(
+        right, device=device, dtype=torch.bfloat16 if len(right) == 1 else x.dtype
+    )
+    expected = torch.mul(utils.to_reference(x), utils.to_reference(y))
+    utils.gems_assert_equal(flag_gems.mul(x, y), expected)
+    utils.gems_assert_equal(flag_gems.mul(y, x), expected)
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend scalar broadcast")
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.bfloat16, torch.int32, torch.int64]
+)
+def test_mul_ascend_trace_scalar(dtype):
+    x = torch.randint(-10, 10, (257,), device=flag_gems.device).to(dtype)
+    if dtype.is_floating_point:
+        s = torch.tensor(0.1, dtype=torch.float64)
+    else:
+        s = torch.tensor(-7, dtype=torch.int64, device=x.device)
+    expected = torch.mul(utils.to_reference(x), utils.to_reference(s))
+    utils.gems_assert_equal(flag_gems.mul(x, s), expected)
+    utils.gems_assert_equal(flag_gems.mul(s, x), expected)
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend int64 product")
+def test_mul_ascend_trace_int64_overflow():
+    values = [-(2**63), 2**63 - 1, -1, 0, 2**32 - 1, -(2**32) + 1, 65535, -65536]
+    x = torch.randint(-(2**62), 2**62, (4099, 1, 4), dtype=torch.int64)
+    x[:2] = torch.tensor(values).reshape(2, 1, 4)
+    for y in (torch.tensor(values).reshape(2, 4), torch.tensor(-598888899999)):
+        expected = torch.mul(utils.to_reference(x), utils.to_reference(y))
+        actual = flag_gems.mul(x.to(flag_gems.device), y.to(flag_gems.device))
+        utils.gems_assert_equal(actual.cpu(), expected)
