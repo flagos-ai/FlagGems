@@ -415,6 +415,7 @@ from .infinitely_differentiable_gelu_backward import (
 from .inner import inner
 from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
+from .is_strides_like_format import is_strides_like_format
 from .isfinite import isfinite
 from .isin import isin
 from .isneginf_out import isneginf_out
@@ -1138,6 +1139,7 @@ __all__ = [
     "int_mm",
     "int_mm_out",
     "inverse",
+    "is_strides_like_format",
     "isfinite",
     "isin",
     "isneginf_out",
