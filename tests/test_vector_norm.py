@@ -176,3 +176,188 @@ def test_accuracy_vectornorm_negative2(shape, dim, ord, keepdim, dtype):
     _assert_vectornorm_close(
         res_out, ref_out, inp, dtype, _get_reduce_dim(shape, dim), atol=1e-4
     )
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend split-N reduction regression",
+)
+@pytest.mark.parametrize("shape,dim", [((1, 262145), 1), ((2, 262145), 1)])
+@pytest.mark.parametrize("ord", ORD_LIST)
+@pytest.mark.parametrize("keepdim", KEEP_DIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_vectornorm_wide_splitn(shape, dim, ord, keepdim, dtype):
+    # Scale inputs so L1 norms over 262,145 elements stay finite in float16.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device) * 0.1
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.linalg.vector_norm(ref_inp, ord, dim, keepdim)
+    res_out = flag_gems.vector_norm(inp, ord, [dim], keepdim)
+
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, dim), atol=1e-4
+    )
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend empty-reduction ATen semantics regression",
+)
+@pytest.mark.parametrize(
+    "shape,dim,ord",
+    [
+        ((2, 0), 1, 2),
+        ((2, 0), 1, 1),
+        ((2, 0), 1, 0),
+        ((2, 0), 1, 3),
+        ((0, 0), 1, 2),
+        ((0, 0), 1, 0),
+        ((2, 0), None, 2),
+        ((2, 0), [0, 1], 1),
+        ((0, 3), 1, 2),
+        ((0, 3), 1, float("inf")),
+        ((0, 3), 1, -float("inf")),
+        ((0, 3), 1, -1),
+        ((0, 3), 1, -2),
+        ((2, 0), 0, float("inf")),
+        ((2, 0), 0, -1),
+    ],
+)
+@pytest.mark.parametrize("keepdim", KEEP_DIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_vectornorm_empty_reduction_valid(shape, dim, ord, keepdim, dtype):
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True).cpu()
+    gems_dim = [dim] if isinstance(dim, int) else dim
+
+    ref_out = torch.linalg.vector_norm(ref_inp, ord, dim, keepdim)
+    res_out = flag_gems.vector_norm(inp, ord, gems_dim, keepdim)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=1e-4)
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend empty-reduction ATen error semantics regression",
+)
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((2, 0), 1),
+        ((0, 0), 1),
+        ((0, 0), 0),
+        ((2, 0), None),
+        ((2, 0), []),
+        ((2, 0), [0, 1]),
+    ],
+)
+@pytest.mark.parametrize("ord", [float("inf"), -float("inf"), -1, -2, -0.5])
+@pytest.mark.parametrize("keepdim", KEEP_DIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_vectornorm_empty_reduction_invalid_ord_raises(shape, dim, ord, keepdim, dtype):
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    gems_dim = [dim] if isinstance(dim, int) else dim
+
+    with pytest.raises(RuntimeError):
+        flag_gems.vector_norm(inp, ord, gems_dim, keepdim)
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend NaN-propagating inf norm regression",
+)
+@pytest.mark.parametrize(
+    "shape,dim,nan_index,inf_index",
+    [
+        ((8,), None, (0,), (1,)),
+        ((8,), None, (7,), None),
+        ((262145,), None, (0,), None),
+        ((262145,), None, (262144,), None),
+        ((4, 16), 1, (0, 0), (0, 1)),
+        ((320, 16), 1, (100, 15), None),
+        ((2, 8192), 1, (0, 5000), None),
+        ((1, 262145), 1, (0, 0), None),
+        ((1, 262145), 1, (0, 262144), None),
+    ],
+)
+@pytest.mark.parametrize("ord", [float("inf"), -float("inf")])
+@pytest.mark.parametrize("keepdim", KEEP_DIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_vectornorm_inf_nan_propagation(
+    shape, dim, nan_index, inf_index, ord, keepdim, dtype
+):
+    inp = torch.full(shape, 2.0, dtype=dtype, device=flag_gems.device)
+    if inf_index is not None:
+        inp[inf_index] = float("inf")
+    inp[nan_index] = float("nan")
+    ref_inp = utils.to_reference(inp, True).cpu()
+    gems_dim = [dim] if isinstance(dim, int) else dim
+
+    ref_out = torch.linalg.vector_norm(ref_inp, ord, dim, keepdim)
+    res_out = flag_gems.vector_norm(inp, ord, gems_dim, keepdim)
+
+    assert torch.isnan(res_out.cpu()).any()
+    assert torch.equal(torch.isnan(res_out.cpu()), torch.isnan(ref_out))
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=1e-4)
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend dim and dtype validation regression",
+)
+def test_vectornorm_dim_and_dtype_validation():
+    x = torch.randn((2, 3), dtype=torch.float32, device=flag_gems.device)
+
+    for dup_dim in [(0, 0), (0, -2), [1, -1]]:
+        with pytest.raises(RuntimeError):
+            flag_gems.vector_norm(x, 2, dup_dim)
+
+    for bad_dim in [2, -3, (0, 2), (0, -3)]:
+        with pytest.raises(IndexError):
+            flag_gems.vector_norm(x, 2, bad_dim)
+
+    scalar = torch.tensor(-3.0, dtype=torch.float32, device=flag_gems.device)
+    ref_scalar = utils.to_reference(scalar, True)
+    for valid_dim in [None, [], 0, -1]:
+        ref_out = torch.linalg.vector_norm(ref_scalar, 2, valid_dim)
+        res_out = flag_gems.vector_norm(scalar, 2, valid_dim)
+        utils.gems_assert_close(res_out, ref_out, torch.float32, atol=1e-4)
+    for bad_scalar_dim in [1, -2]:
+        with pytest.raises(IndexError):
+            flag_gems.vector_norm(scalar, 2, bad_scalar_dim)
+    for dup_scalar_dim in [(0, 0), (0, -1)]:
+        with pytest.raises(RuntimeError):
+            flag_gems.vector_norm(scalar, 2, dup_scalar_dim)
+
+    # Reject dtype narrowing and cross-16-bit casts, matching ATen.
+    x_fp16 = torch.randn((4, 8), dtype=torch.float16, device=flag_gems.device)
+    x_bf16 = torch.randn((4, 8), dtype=torch.bfloat16, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.vector_norm(x, 2, [1], dtype=torch.float16)
+    with pytest.raises(RuntimeError):
+        flag_gems.vector_norm(x, 2, [1], dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        flag_gems.vector_norm(x_fp16, 2, [1], dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        flag_gems.vector_norm(x_bf16, 2, [1], dtype=torch.float16)
+
+    # Preserve valid dtype widening (fp16/bf16 -> fp32).
+    for low_x in (x_fp16, x_bf16):
+        ref_low = utils.to_reference(low_x, False)
+        ref_wide = torch.linalg.vector_norm(ref_low, 2, [1], False, dtype=torch.float32)
+        res_wide = flag_gems.vector_norm(low_x, 2, [1], False, dtype=torch.float32)
+        assert res_wide.dtype == torch.float32
+        utils.gems_assert_close(
+            res_wide, ref_wide, torch.float32, reduce_dim=low_x.shape[1], atol=1e-4
+        )
