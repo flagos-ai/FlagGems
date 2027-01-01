@@ -22,6 +22,86 @@ from flag_gems.utils.device_info import get_device_capability
 
 from .base import Benchmark
 
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+def _klx_to_sparse_semi_structured_ref(dense):
+    """Device-native composite equivalent to ``_to_sparse_semi_structured``.
+
+    Kunlunxin has no kernel for ``torch.ops.aten._to_sparse_semi_structured``.
+    Compress the dense operand with native torch tensor ops on the device,
+    following the CUTLASS semi-structured layout this op reproduces: the
+    payload is the logical row-major masked select and the metadata is the
+    per-group nibble word reordered by ``ColumnMajorInterleaved<2>``.  The
+    compact (transposed) input layout groups in memory order, matching the
+    op's strided contract.  Verified bit-exact against a CPU layout oracle for
+    fp16/bf16/fp32/int8 on the benchmark shapes.
+    """
+    dt = dense.dtype
+    if dt == torch.int8:
+        per_meta, ksparse, meta_dtype, group, interweave = 32, 4, torch.int32, 16, 2
+    elif dt == torch.float16 or dt == torch.bfloat16:
+        per_meta, ksparse, meta_dtype, group, interweave = 16, 4, torch.int16, 32, 4
+    elif dt == torch.float32:
+        per_meta, ksparse, meta_dtype, group, interweave = 8, 2, torch.int16, 32, 4
+    else:
+        raise RuntimeError("unsupported dtype for reference: {}".format(dt))
+
+    nrows, ncols = dense.shape
+    meta_nrows, meta_ncols = nrows, ncols // per_meta
+    device = dense.device
+    strides = dense.stride()
+    compact = 0 < strides[0] < strides[1]
+
+    logical = dense.contiguous().reshape(-1)
+    # Values in the order the mask buffer iterates them (memory order for the
+    # transposed compact layout, logical order otherwise).
+    v_ord = dense.t().contiguous().reshape(-1) if compact else logical
+
+    groups = v_ord.view(-1, ksparse)
+    nz = groups != 0
+    slots = torch.arange(ksparse, device=device)
+    big = ksparse + 1
+    c0 = torch.where(nz, slots, big).min(dim=1).values
+    c1 = torch.where(nz & (slots != c0[:, None]), slots, big).min(dim=1).values
+
+    if ksparse == 2:
+        mc0, mc1 = 2 * c0, 2 * c0 + 1
+    else:
+        mc0, mc1 = c0, c1
+    q = mc0 | (mc1 << 2)
+
+    ng = per_meta // ksparse
+    qw = q.view(meta_nrows * meta_ncols, ng)
+    shifts = torch.arange(ng, device=device) * 4
+    word = (qw << shifts).sum(dim=1).view(meta_nrows, meta_ncols)
+
+    m = torch.arange(meta_nrows, device=device)[:, None]
+    k = torch.arange(meta_ncols, device=device)[None, :]
+    dr0 = (m // group) * group + (m % 8) * interweave + (m % group) // 8
+    odd_r = (dr0 % 2) == 1
+    odd_c = (k % 2) == 1
+    shift = torch.where(odd_r & (~odd_c), -1, torch.where((~odd_r) & odd_c, 1, 0))
+    drow = dr0 + shift
+    dcol = k - shift
+    flat = (dcol // 2) * (2 * meta_nrows) + drow * 2 + (dcol % 2)
+    flat = flat.clamp(max=meta_nrows * meta_ncols - 1)
+    meta_flat = torch.zeros(meta_nrows * meta_ncols, dtype=torch.int64, device=device)
+    meta_flat[flat.reshape(-1)] = word.reshape(-1)
+    if meta_dtype == torch.int32:
+        meta = torch.where(meta_flat >= (1 << 31), meta_flat - (1 << 32), meta_flat).to(
+            torch.int32
+        )
+    else:
+        meta = torch.where(meta_flat >= (1 << 15), meta_flat - (1 << 16), meta_flat).to(
+            torch.int16
+        )
+    meta = meta.view(meta_nrows, meta_ncols)
+
+    packed = logical[logical != 0].view(nrows, ncols // 2)
+    return packed, meta
+
+
 # The native aten baseline mis-sizes its packed buffer on Ampere (compute
 # capability 8.x, CUTLASS 2:4 sizing off by one/two elements), so it is skipped
 # there. Hopper and later run the native 2:4 sparse conversion correctly.
@@ -81,7 +161,11 @@ class ToSparseSemiStructuredBenchmark(Benchmark):
 def test_to_sparse_semi_structured():
     bench = ToSparseSemiStructuredBenchmark(
         op_name="to_sparse_semi_structured",
-        torch_op=torch.ops.aten._to_sparse_semi_structured,
+        torch_op=(
+            _klx_to_sparse_semi_structured_ref
+            if _IS_KUNLUNXIN
+            else torch.ops.aten._to_sparse_semi_structured
+        ),
         gems_op=flag_gems.to_sparse_semi_structured,
         dtypes=[torch.float16, torch.bfloat16, torch.float32, torch.int8],
     )

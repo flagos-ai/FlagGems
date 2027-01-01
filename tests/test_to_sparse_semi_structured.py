@@ -21,6 +21,8 @@ import flag_gems
 
 from .conftest import QUICK_MODE
 
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # The GCU native kernel's float32 (1:2) metadata nibble order differs from the
 # CUTLASS 2:4 layout this implementation reproduces, so only the float32
 # metadata comparison is unavailable. Two inputs with complementary retained
@@ -121,15 +123,131 @@ def _assert_sss(dense, equal_nan=False):
     return actual, expected
 
 
+def _klx_sss_reference(dense):
+    """Pure-torch CUTLASS 2:4 / 1:2 layout reference (independent of FlagGems).
+
+    Kunlunxin has no native kernel for ``aten::_to_sparse_semi_structured``,
+    so the expected ``(packed, meta)`` pair is derived from the documented
+    layout on the host: ``packed`` is a logical row-major ``masked_select`` and
+    ``meta`` is the per-group first-two-slot nibble word reordered by
+    ``cutlass::ColumnMajorInterleaved<2>``.  A tensor whose dim0 is the
+    innermost strided dimension (the transposed fixture) groups in compact
+    (memory) order.  The result is returned on ``dense.device`` so the
+    ``assert_close`` comparisons stay device-consistent.
+    """
+    dt = dense.dtype
+    if dt == torch.int8:
+        per_meta, ksparse, meta_dtype, group, interweave = 32, 4, torch.int32, 16, 2
+    elif dt == torch.float16 or dt == torch.bfloat16:
+        per_meta, ksparse, meta_dtype, group, interweave = 16, 4, torch.int16, 32, 4
+    elif dt == torch.float32:
+        per_meta, ksparse, meta_dtype, group, interweave = 8, 2, torch.int16, 32, 4
+    else:
+        raise RuntimeError("unsupported dtype for reference: {}".format(dt))
+
+    nrows, ncols = dense.shape
+    meta_nrows, meta_ncols = nrows, ncols // per_meta
+    strides = dense.stride()
+    compact = 0 < strides[0] < strides[1]
+
+    x = dense.detach().cpu()
+    logical = x.contiguous().reshape(-1)
+    if compact:
+        # dim0 varies fastest in the mask buffer (strides (1, nrows)).
+        p = torch.arange(nrows * ncols)
+        v_ord = x[p % nrows, p // nrows]
+    else:
+        v_ord = logical
+
+    groups = v_ord.view(-1, ksparse)
+    nz = groups != 0
+    if (nz.sum(1) != ksparse // 2).any():
+        raise RuntimeError(
+            "_to_sparse_semi_structured: dense argument does not match "
+            "{} sparsity pattern".format("1:2" if ksparse == 2 else "2:4")
+        )
+    slots = torch.arange(ksparse)
+    big = ksparse + 1
+    c0 = torch.where(nz, slots[None, :], big).min(1).values
+    c1 = (
+        torch.where(nz & (slots[None, :] != c0[:, None]), slots[None, :], big)
+        .min(1)
+        .values
+    )
+    if ksparse == 2:
+        mc0, mc1 = 2 * c0, 2 * c0 + 1
+    else:
+        mc0, mc1 = c0, c1
+    q = (mc0 | (mc1 << 2)).to(torch.int64)
+
+    ng = per_meta // ksparse
+    qw = q.view(meta_nrows * meta_ncols, ng)
+    word = torch.zeros(qw.shape[0], dtype=torch.int64)
+    for j in range(ng):
+        word |= qw[:, j] << (4 * j)
+    word = word.view(meta_nrows, meta_ncols)
+
+    m = torch.arange(meta_nrows)[:, None]
+    k = torch.arange(meta_ncols)[None, :]
+    dr0 = (m // group) * group + (m % 8) * interweave + (m % group) // 8
+    odd_r = (dr0 % 2) == 1
+    odd_c = (k % 2) == 1
+    shift = torch.where(odd_r & (~odd_c), -1, torch.where((~odd_r) & odd_c, 1, 0))
+    drow = dr0 + shift
+    dcol = k - shift
+    flat = (dcol // 2) * (2 * meta_nrows) + drow * 2 + (dcol % 2)
+    flat = flat.clamp(max=meta_nrows * meta_ncols - 1)
+    meta_flat = torch.zeros(meta_nrows * meta_ncols, dtype=torch.int64)
+    meta_flat[flat.reshape(-1)] = word.reshape(-1)
+    if meta_dtype == torch.int32:
+        meta = torch.where(meta_flat >= (1 << 31), meta_flat - (1 << 32), meta_flat).to(
+            torch.int32
+        )
+    else:
+        meta = torch.where(meta_flat >= (1 << 15), meta_flat - (1 << 16), meta_flat).to(
+            torch.int16
+        )
+    meta = meta.view(meta_nrows, meta_ncols)
+
+    packed = logical[logical != 0].view(nrows, ncols // 2)
+    return packed.to(dense.device), meta.to(dense.device)
+
+
+def _assert_sss_klx(dense, equal_nan=False):
+    expected = _klx_sss_reference(dense)
+    actual = flag_gems.to_sparse_semi_structured(dense)
+    assert isinstance(actual, tuple) and len(actual) == 2
+    packed, meta = actual
+    a_packed, a_meta = expected
+    assert packed.shape == a_packed.shape
+    assert meta.shape == a_meta.shape
+    assert packed.dtype == a_packed.dtype
+    assert meta.dtype == a_meta.dtype
+    torch.testing.assert_close(packed, a_packed, rtol=0, atol=0, equal_nan=equal_nan)
+    torch.testing.assert_close(meta, a_meta, rtol=0, atol=0)
+    return actual, expected
+
+
 @pytest.mark.to_sparse_semi_structured
 @pytest.mark.parametrize("dtype", _dtype_params(DTYPES))
 @pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aten::_to_sparse_semi_structured is not supported on Ascend and has no CPU fallback kernel",
+)
 def test_to_sparse_semi_structured(shape, dtype):
-    _assert_sss(_valid_dense(shape, dtype))
+    if _IS_KUNLUNXIN:
+        _assert_sss_klx(_valid_dense(shape, dtype))
+    else:
+        _assert_sss(_valid_dense(shape, dtype))
 
 
 @pytest.mark.to_sparse_semi_structured
 @pytest.mark.parametrize("dtype", _dtype_params(DTYPES))
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aten::_to_sparse_semi_structured is not supported on Ascend and has no CPU fallback kernel",
+)
 def test_to_sparse_semi_structured_strided(dtype):
     # The mask buffer follows the tensor's own iteration order. For contiguous
     # inputs the fast kernel emits packed directly; a transposed view has dim0
@@ -137,19 +255,29 @@ def test_to_sparse_semi_structured_strided(dtype):
     # int8 needs ncols >= 64 (the fast path's metadata block); (32, 32) also
     # crashes the native reference for int8, so the base fixture uses 64 cols.
     base = _valid_dense((32, 64), dtype)
-    _assert_sss(base)
+    if _IS_KUNLUNXIN:
+        _assert_sss_klx(base)
+    else:
+        _assert_sss(base)
     # Native only produces a well-defined compact-order result for
     # fp16/bf16/fp32; int8 metadata is not well-defined for a transposed view,
     # so the transpose fixture is limited to those dtypes. Transposing 32x64
     # keeps rows a multiple of row_align: 64x32.
     if dtype in (torch.float16, torch.bfloat16, torch.float32):
         t = _valid_dense((32, 64), dtype).t()
-        _assert_sss(t)
+        if _IS_KUNLUNXIN:
+            _assert_sss_klx(t)
+        else:
+            _assert_sss(t)
 
 
 @pytest.mark.to_sparse_semi_structured
 @pytest.mark.parametrize(
     "dtype", _dtype_params([torch.float16, torch.bfloat16, torch.float32])
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aten::_to_sparse_semi_structured is not supported on Ascend and has no CPU fallback kernel",
 )
 def test_to_sparse_semi_structured_special_values(dtype):
     rows, cols = (32, 64)
@@ -171,7 +299,10 @@ def test_to_sparse_semi_structured_special_values(dtype):
         for s in range(keep):
             slot = (g + s) % ksparse
             x[:, base + slot] = specials[(g * keep + s) % specials.numel()]
-    actual, expected = _assert_sss(x, equal_nan=True)
+    if _IS_KUNLUNXIN:
+        actual, expected = _assert_sss_klx(x, equal_nan=True)
+    else:
+        actual, expected = _assert_sss(x, equal_nan=True)
     assert torch.equal(torch.signbit(actual[0]), torch.signbit(expected[0]))
 
 

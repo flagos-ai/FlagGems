@@ -1296,6 +1296,7 @@ from .threshold import threshold, threshold_, threshold_backward
 from .tile import tile
 from .to import to_copy
 from .to_dense_backward import to_dense_backward  # noqa: F401
+from .to_sparse_semi_structured import to_sparse_semi_structured  # noqa: F401
 from .topk import topk
 from .trace import trace
 from .transpose_copy import transpose_copy
@@ -2732,6 +2733,7 @@ __all__ = [
     "tile",
     "to_copy",
     "to_dense_backward",
+    "to_sparse_semi_structured",
     "topk",
     "trace",
     "transpose_copy",
