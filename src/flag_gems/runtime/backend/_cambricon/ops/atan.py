@@ -31,10 +31,15 @@ def atan_kernel(x, inplace):
     return _atan(x.to(tl.float32))
 
 
+def _atan_forward(A):
+    return atan_kernel(A, False)
+
+
 def atan(A):
+    from flag_gems.ops.atan import unary_autograd
+
     logger.debug("GEMS_CAMBRICON ATAN")
-    out = atan_kernel(A, False)
-    return out
+    return unary_autograd(A, "atan", _atan_forward)
 
 
 def atan_(A):

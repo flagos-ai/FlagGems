@@ -78,17 +78,17 @@ jobs:
           git clean -ffdx 2>/dev/null || true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         continue-on-error: true
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
       - name: Preserve CI scripts before checking out another revision
         run: |
           scripts_dir=$(mktemp -d "$RUNNER_TEMP/backend-test.XXXXXX")
           cp .github/scripts/backend-*.sh "$scripts_dir/"
           echo "BACKEND_TEST_SCRIPTS=$scripts_dir" >> "$GITHUB_ENV"
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
         if: inputs.checkout_ref != ''
         with:
           ref: ${{ inputs.checkout_ref }}
-      - uses: flagos-ai/FlagOps/actions/setup-project@main
+      - uses: flagos-ai/FlagOps/actions/setup-project@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
         if: fromJSON(inputs.target).container == ''
         with:
           backend: ${{ fromJSON(inputs.target).backend }}
