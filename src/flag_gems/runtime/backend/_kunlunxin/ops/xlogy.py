@@ -20,6 +20,15 @@ _PROMOTION = ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
 
 _GATE = 1_048_576
 
+# The XPU ``tl.log`` absolute error (~3e-8) stays below the fp32 tolerance once
+# multiplied by a scalar of this magnitude or smaller (3e-8 * 1024 ~ 3e-5 <
+# 1e-4 atol).  Above it the fp32-output scalar-tensor kernels use the
+# range-reduced polynomial ``_xlogy_accurate_log`` so huge scalars (e.g. int64
+# boundaries) keep their relative accuracy near y == 1.  16-bit outputs stay on
+# the fast path: their quantization step (~4e-3 bf16, ~1e-3 fp16) is already
+# coarser than the fast log's ~1e-4 relative error near y == 1.
+_ACCURATE_LOG_X_THRESHOLD = 1024.0
+
 # `pointwise_dynamic` derives its 1-D tile as ``next_power_of_2(numel // 12)`` and
 # specialises the generated kernel on ``numel`` (``num_tasks`` is a
 # ``tl.constexpr``), so its compile cost grows with the tensor size (one compile
@@ -82,7 +91,7 @@ def _pick_block(n_elements):
     # `pointwise_dynamic` at n >= _GATE.  The two *scalar* launchers do reach
     # them: `_launch_tensor_scalar` / `_launch_scalar_tensor` only short-circuit
     # for a 1-element Tensor operand and then hand any n to this function, so
-    # `torch.xlogy(tensor, scalar)` with n >= 1M lowers to the plain
+    # `torch.xlogy` with a tensor/scalar pair and n >= 1M lowers to the plain
     # masked/unmasked scalar kernels here.  Dropping these branches therefore
     # silently regressed those two paths (measured on XPU: fp32 n=16.7M
     # 0.078 -> 0.131 ms, fp16 n=2**30 2.51 -> 7.54 ms), so they are kept.
@@ -245,16 +254,46 @@ def xlogy_tensor_scalar_ptr_kernel_unmasked(
 
 
 @triton.jit
-def _scalar_log(y, PRECISE: tl.constexpr):
-    # XPU log loses relative accuracy near one. On |d| <= 1/16 the
-    # subtraction is exact and the log1p series through d**6 suffices.
-    if PRECISE:
-        d = y - 1.0
-        p = 0.2 - d * (1.0 / 6.0)
-        p = 1.0 / 3.0 + d * (-0.25 + d * p)
-        near = d + d * d * (-0.5 + d * p)
-        return tl.where(tl.abs(d) <= 0.0625, near, tl.log(y))
-    return tl.log(y)
+def _xlogy_accurate_log(y):
+    # Mantissa polynomial log for fp32 inputs.  The XPU ``tl.log`` is accurate
+    # in absolute terms (~3e-8) but loses relative precision near y == 1
+    # (e.g. log(0.9935) is off by ~5e-6 relative).  That absolute error is
+    # invisible once multiplied by a small scalar, but a huge scalar
+    # (|x| > ~3e3) turns it into an output error above the fp32 tolerance, so
+    # the scalar-tensor kernels switch to this range-reduced polynomial when
+    # |x| is large.  Range reduction m in [0.707, 1.414] with
+    # t = (m - 1) / (m + 1) keeps |t| <= 0.172 and the 9th-order atanh series
+    # relative error below ~1e-7 all the way to y == 1.
+    bits = y.to(tl.int32, bitcast=True)
+    abs_bits = bits & 0x7FFFFFFF
+    is_nan = abs_bits > 0x7F800000
+    neg = (bits < 0) & (abs_bits != 0)
+    is_zero = abs_bits == 0
+    is_pos_inf = abs_bits == 0x7F800000
+    subnormal = (abs_bits > 0) & (abs_bits < 0x00800000)
+    yv = tl.where(subnormal, y * 16777216.0, y)
+    ybits = yv.to(tl.int32, bitcast=True)
+    e = ((ybits >> 23) & 0xFF) - 127
+    e = tl.where(subnormal, e - 24, e)
+    m = ((ybits & 0x007FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
+    big = m > 1.4142135623730951
+    m = tl.where(big, m * 0.5, m)
+    e = tl.where(big, e + 1, e)
+    t = (m - 1.0) / (m + 1.0)
+    t2 = t * t
+    poly = (
+        2.0
+        * t
+        * (
+            1.0
+            + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0))))
+        )
+    )
+    e_f = e.to(tl.float32)
+    r = e_f * 0.693145751953125 + (poly + e_f * 1.428606765330187e-06)
+    r = tl.where(is_pos_inf, float("inf"), r)
+    r = tl.where(is_zero, float("-inf"), r)
+    return tl.where(neg | is_nan, float("nan"), r)
 
 
 @triton.jit
@@ -265,20 +304,25 @@ def xlogy_scalar_tensor_kernel(
     x_val,
     BLOCK_SIZE: tl.constexpr,
     EXACT: tl.constexpr,
-    PRECISE: tl.constexpr,
+    ACCURATE_LOG: tl.constexpr,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
     y = tl.load(y_ptr + offset, mask=mask, other=1).to(tl.float32)
     x = x_val.to(tl.float32)
-    prod = x * _scalar_log(y, PRECISE)
+    if ACCURATE_LOG:
+        log_y = _xlogy_accurate_log(y)
+    else:
+        log_y = tl.log(y)
     if EXACT:
+        prod = x * log_y
         res = tl.where(x == 0.0, 0.0, prod)
         res = tl.where(y != y, prod, res)
+        tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
     else:
-        res = prod
-    tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
+        res = x * log_y
+        tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -288,19 +332,24 @@ def xlogy_scalar_tensor_kernel_unmasked(
     x_val,
     BLOCK_SIZE: tl.constexpr,
     EXACT: tl.constexpr,
-    PRECISE: tl.constexpr,
+    ACCURATE_LOG: tl.constexpr,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     y = tl.load(y_ptr + offset).to(tl.float32)
     x = x_val.to(tl.float32)
-    prod = x * _scalar_log(y, PRECISE)
+    if ACCURATE_LOG:
+        log_y = _xlogy_accurate_log(y)
+    else:
+        log_y = tl.log(y)
     if EXACT:
+        prod = x * log_y
         res = tl.where(x == 0.0, 0.0, prod)
         res = tl.where(y != y, prod, res)
+        tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
     else:
-        res = prod
-    tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
+        res = x * log_y
+        tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -505,7 +554,7 @@ def _launch_scalar_tensor(y, out, x_val):
     x_val = float(x_val)
     block_size, num_warps, masked = _pick_block(n_elements)
     exact = _exact_scalar_tensor(n_elements, x_val)
-    precise = y.dtype == torch.float32 and abs(x_val) >= 1024.0
+    accurate_log = out.dtype == torch.float32 and abs(x_val) > _ACCURATE_LOG_X_THRESHOLD
     if masked:
         grid = (triton.cdiv(n_elements, block_size),)
         xlogy_scalar_tensor_kernel[grid](
@@ -515,7 +564,7 @@ def _launch_scalar_tensor(y, out, x_val):
             x_val,
             BLOCK_SIZE=block_size,
             EXACT=exact,
-            PRECISE=precise,
+            ACCURATE_LOG=accurate_log,
             num_warps=num_warps,
             unroll_num=UNROLL_NUM,
             buffer_size_limit=BUFFER_SIZE_LIMIT,
@@ -529,7 +578,7 @@ def _launch_scalar_tensor(y, out, x_val):
             x_val,
             BLOCK_SIZE=block_size,
             EXACT=exact,
-            PRECISE=precise,
+            ACCURATE_LOG=accurate_log,
             num_warps=num_warps,
             unroll_num=UNROLL_NUM,
             buffer_size_limit=BUFFER_SIZE_LIMIT,
@@ -758,12 +807,17 @@ def _xlogy_ts_masked(
     n_elements,
     y_val,
     BLOCK: tl.constexpr,
+    ZERO_SEL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    r = tl.where(x == 0.0, 0.0, x * tl.log(y_val))
+    lb = tl.log(y_val)
+    if ZERO_SEL:
+        r = tl.where(x == 0.0, 0.0, x * lb)
+    else:
+        r = x * lb
     tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -780,9 +834,10 @@ def _xlogy_ts_even(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(x_ptr + offs)
     lb = tl.log(y_val)
-    # ZERO_SEL can be dropped exactly when lb is finite: then x * lb already
-    # yields a (possibly signed) zero for x == 0, which is what the reference
-    # zero branch returns, and the multiply is bit-identical for x != 0.
+    # ZERO_SEL can be dropped when y is finite positive (x * lb already yields
+    # a (possibly signed) zero for x == 0, and the multiply is bit-identical for
+    # x != 0) or when y is NaN (0 * NaN must stay NaN, matching ATen's NaN
+    # precedence); it is required for y == 0, y < 0 and y == +-inf.
     # NATIVE keeps the multiply in the input dtype (only bfloat16, whose rtol of
     # 0.016 leaves ~3.3x headroom over the double-rounding bound), which removes
     # the two per-element widen/narrow conversions; every other dtype widens to
@@ -824,25 +879,30 @@ _XLOGY_TS_INF = float("inf")
 
 
 def _xlogy_ts_run(x, other):
-    out = torch.empty_like(x)
+    if x.dtype.is_floating_point:
+        out = torch.empty_like(x)
+    else:
+        _, result_dtype = type_promotion(x, other, type_promotion=_PROMOTION)
+        out = torch.empty_like(x, dtype=result_dtype)
     n = x.numel()
     if n == 0:
         return out
     y = float(other)
     esize = x.element_size()
+    fin = 0.0 < y < _XLOGY_TS_INF
+    zero_sel = not fin and y == y
     if n >= 65536:
         if esize == 4:
             block = _XLOGY_TS_PROGRAM_BYTES // esize
         else:
             block = _XLOGY_TS_PROGRAM_BYTES_16 // esize
         if n % block == 0:
-            fin = 0.0 < y < _XLOGY_TS_INF
             _xlogy_ts_even[(n // block,)](
                 x,
                 out,
                 y,
                 BLOCK=block,
-                ZERO_SEL=not fin,
+                ZERO_SEL=zero_sel,
                 NATIVE=fin and esize == 2 and x.dtype == torch.bfloat16,
                 num_warps=_XLOGY_TS_BIG_WARPS,
                 unroll_num=_XLOGY_TS_UNROLL_NUM,
@@ -856,7 +916,7 @@ def _xlogy_ts_run(x, other):
             out,
             y,
             BLOCK=small,
-            ZERO_SEL=not (0.0 < y < _XLOGY_TS_INF),
+            ZERO_SEL=zero_sel,
             NATIVE=False,
             num_warps=4,
             unroll_num=_XLOGY_TS_UNROLL_NUM,
@@ -864,6 +924,6 @@ def _xlogy_ts_run(x, other):
         )
     else:
         _xlogy_ts_masked[((n + small - 1) // small,)](
-            x, out, n, y, BLOCK=small, num_warps=4
+            x, out, n, y, BLOCK=small, ZERO_SEL=zero_sel, num_warps=4
         )
     return out
