@@ -78,10 +78,6 @@ from flag_gems.ops._dimI import _dimI
 from flag_gems.ops._dirichlet_grad import _dirichlet_grad
 from flag_gems.ops._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from flag_gems.ops._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
-from flag_gems.ops._efficientzerotensor import (
-    _efficientzerotensor,
-    _efficientzerotensor_out,
-)
 from flag_gems.ops._embedding_bag_dense_backward import _embedding_bag_dense_backward
 from flag_gems.ops._embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
@@ -330,40 +326,7 @@ from flag_gems.ops._native_batch_norm_legit_no_training import (
 )
 from flag_gems.ops._native_multi_head_attention import _native_multi_head_attention
 from flag_gems.ops._neg_view_copy import _neg_view_copy, _neg_view_copy_out
-from flag_gems.ops._nested_from_padded import (
-    _nested_from_padded,
-    nested_from_padded_backward,
-)
-from flag_gems.ops._nested_from_padded_and_nested_example import (
-    _nested_from_padded_and_nested_example,
-)
-from flag_gems.ops._nested_from_padded_tensor import _nested_from_padded_tensor
-from flag_gems.ops._nested_from_padded_tensor import (
-    _nested_from_padded_tensor_backward as nested_from_padded_tensor_backward,
-)
-from flag_gems.ops._nested_select_backward import _nested_select_backward
-from flag_gems.ops._nested_sum_backward import _nested_sum_backward
-from flag_gems.ops._nested_tensor_from_mask import (
-    _nested_tensor_from_mask,
-    nested_tensor_from_mask_backward,
-)
-from flag_gems.ops._nested_tensor_from_mask_left_aligned import (
-    _nested_tensor_from_mask_left_aligned,
-)
-from flag_gems.ops._nested_tensor_from_tensor_list import (
-    _nested_tensor_from_tensor_list,
-)
-from flag_gems.ops._nested_tensor_size import _nested_tensor_size
-from flag_gems.ops._nested_tensor_softmax_with_shape import (
-    _nested_tensor_softmax_with_shape,
-)
-from flag_gems.ops._nested_tensor_strides import _nested_tensor_strides
-from flag_gems.ops._nested_view_from_buffer import _nested_view_from_buffer
-from flag_gems.ops._nested_view_from_buffer_backward import (  # noqa: F401
-    _nested_view_from_buffer_backward,
-)
 from flag_gems.ops._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
-from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
 from flag_gems.ops._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from flag_gems.ops._new_zeros_with_same_feature_meta import (
     _new_zeros_with_same_feature_meta,
@@ -925,6 +888,11 @@ from flag_gems.ops.dot_backward import dot_backward
 from flag_gems.ops.dropout import dropout, dropout_backward  # noqa: F401
 from flag_gems.ops.dropout_ import dropout_
 from flag_gems.ops.dstack import run as dstack
+from flag_gems.ops.efficientzerotensor import (
+    _efficientzerotensor,
+    _efficientzerotensor_out,
+    efficientzerotensor,
+)
 from flag_gems.ops.elu import elu, elu_, elu_backward, elu_backward_out
 from flag_gems.ops.embedding import embedding, embedding_backward
 from flag_gems.ops.embedding_bag import (
@@ -1017,6 +985,7 @@ from flag_gems.ops.flip import flip
 from flag_gems.ops.fliplr import fliplr
 from flag_gems.ops.flipud import flipud
 from flag_gems.ops.float_power_ import (
+    float_power_,
     float_power_scalar_tensor,
     float_power_scalar_tensor_out,
     float_power_tensor_scalar,
@@ -1480,8 +1449,61 @@ from flag_gems.ops.negative_ import negative_
 from flag_gems.ops.nested_compute_contiguous_strides_offsets import (
     nested_compute_contiguous_strides_offsets,
 )
+from flag_gems.ops.nested_from_padded import (
+    _nested_from_padded,
+    nested_from_padded,
+    nested_from_padded_backward,
+)
+from flag_gems.ops.nested_from_padded_and_nested_example import (
+    _nested_from_padded_and_nested_example,
+    nested_from_padded_and_nested_example,
+)
+from flag_gems.ops.nested_from_padded_tensor import _nested_from_padded_tensor
+from flag_gems.ops.nested_from_padded_tensor import (
+    _nested_from_padded_tensor_backward as nested_from_padded_tensor_backward,
+)
+from flag_gems.ops.nested_from_padded_tensor import nested_from_padded_tensor
+from flag_gems.ops.nested_select_backward import (
+    _nested_select_backward,
+    nested_select_backward,
+)
+from flag_gems.ops.nested_sum_backward import _nested_sum_backward, nested_sum_backward
+from flag_gems.ops.nested_tensor_from_mask import (
+    _nested_tensor_from_mask,
+    nested_tensor_from_mask,
+    nested_tensor_from_mask_backward,
+)
+from flag_gems.ops.nested_tensor_from_mask_left_aligned import (
+    _nested_tensor_from_mask_left_aligned,
+    nested_tensor_from_mask_left_aligned,
+)
+from flag_gems.ops.nested_tensor_from_tensor_list import (
+    _nested_tensor_from_tensor_list,
+    nested_tensor_from_tensor_list,
+)
+from flag_gems.ops.nested_tensor_size import _nested_tensor_size, nested_tensor_size
+from flag_gems.ops.nested_tensor_softmax_with_shape import (
+    _nested_tensor_softmax_with_shape,
+    nested_tensor_softmax_with_shape,
+)
 from flag_gems.ops.nested_tensor_storage_offsets import nested_tensor_storage_offsets
+from flag_gems.ops.nested_tensor_strides import (
+    _nested_tensor_strides,
+    nested_tensor_strides,
+)
 from flag_gems.ops.nested_to_padded_tensor import nested_to_padded_tensor
+from flag_gems.ops.nested_view_from_buffer import (
+    _nested_view_from_buffer,
+    nested_view_from_buffer,
+)
+from flag_gems.ops.nested_view_from_buffer_backward import (  # noqa: F401
+    _nested_view_from_buffer_backward,
+    nested_view_from_buffer_backward,
+)
+from flag_gems.ops.nested_view_from_jagged import (
+    _nested_view_from_jagged,
+    nested_view_from_jagged,
+)
 from flag_gems.ops.new_full import new_full
 from flag_gems.ops.new_ones import new_ones
 from flag_gems.ops.new_zeros import new_zeros, new_zeros_out
@@ -1811,7 +1833,7 @@ from flag_gems.ops.special_hermite_polynomial_he import special_hermite_polynomi
 from flag_gems.ops.special_i0 import special_i0, special_i0_out
 from flag_gems.ops.special_i0e import special_i0e, special_i0e_out
 from flag_gems.ops.special_i1 import special_i1, special_i1_out
-from flag_gems.ops.special_i1e import special_i1e, special_i1e_out
+from flag_gems.ops.special_i1e import special_i1e, special_i1e_backward, special_i1e_out
 from flag_gems.ops.special_laguerre_polynomial_l import (
     special_laguerre_polynomial_l,
     special_laguerre_polynomial_l_out,
@@ -1886,7 +1908,7 @@ from flag_gems.ops.squeeze_ import squeeze_, squeeze__dim, squeeze__dims
 from flag_gems.ops.squeeze_copy import squeeze_copy
 from flag_gems.ops.sspaddmm import sspaddmm, sspaddmm_out
 from flag_gems.ops.stack import stack
-from flag_gems.ops.std import std
+from flag_gems.ops.std import std, std_backward
 from flag_gems.ops.std_mean import (
     std_mean,
     std_mean_correction,
@@ -2052,6 +2074,11 @@ from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
 
 # Keep the operator IDs and the ATen overload names bound to the same kernels.
+# Public aliases: the conf/operators.yaml ids compute_linear_combination{,_out}
+# require same-named __all__ exports once their operator is touched by a PR
+# (tools/ci_checks/check_exported_symbols.py).
+compute_linear_combination = _compute_linear_combination
+compute_linear_combination_out = _compute_linear_combination_out
 foreach_acos = _foreach_acos
 foreach_add_tensor = _foreach_add_Tensor
 foreach_add_tensor_ = _foreach_add__Tensor
@@ -2071,6 +2098,7 @@ foreach_zero_ = _foreach_zero_
 fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
+sparse_mask_projection = _sparse_mask_projection
 
 __all__ = [
     "__iand___scalar",
@@ -2731,6 +2759,8 @@ __all__ = [
     "column_stack_out",
     "combinations",
     "complex_backward",
+    "compute_linear_combination",
+    "compute_linear_combination_out",
     "concat",
     "concatenate",
     "conj",
@@ -2864,6 +2894,7 @@ __all__ = [
     "dropout_",
     "dstack",
     "efficient_attention_backward",
+    "efficientzerotensor",
     "elu",
     "elu_",
     "elu_backward",
@@ -2945,6 +2976,7 @@ __all__ = [
     "flip",
     "fliplr",
     "flipud",
+    "float_power_",
     "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",
@@ -3468,11 +3500,25 @@ __all__ = [
     "negative",
     "negative_",
     "nested_compute_contiguous_strides_offsets",
+    "nested_from_padded",
+    "nested_from_padded_and_nested_example",
     "nested_from_padded_backward",
+    "nested_from_padded_tensor",
     "nested_from_padded_tensor_backward",
+    "nested_select_backward",
+    "nested_sum_backward",
+    "nested_tensor_from_mask",
     "nested_tensor_from_mask_backward",
+    "nested_tensor_from_mask_left_aligned",
+    "nested_tensor_from_tensor_list",
+    "nested_tensor_size",
+    "nested_tensor_softmax_with_shape",
     "nested_tensor_storage_offsets",
+    "nested_tensor_strides",
     "nested_to_padded_tensor",
+    "nested_view_from_buffer",
+    "nested_view_from_buffer_backward",
+    "nested_view_from_jagged",
     "new_full",
     "new_ones",
     "new_zeros",
@@ -3788,6 +3834,7 @@ __all__ = [
     "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
+    "sparse_mask_projection",
     "sparse_resize_",
     "sparse_resize_and_clear_",
     "sparse_sampled_addmm",
@@ -3830,6 +3877,7 @@ __all__ = [
     "special_i1",
     "special_i1_out",
     "special_i1e",
+    "special_i1e_backward",
     "special_i1e_out",
     "special_laguerre_polynomial_l",
     "special_laguerre_polynomial_l_out",
@@ -3898,6 +3946,7 @@ __all__ = [
     "standard_gamma_backward",
     "standard_gamma_grad",
     "std",
+    "std_backward",
     "std_mean",
     "std_mean_correction",
     "std_mean_correction_names",

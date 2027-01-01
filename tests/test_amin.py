@@ -20,6 +20,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # QUICK_MODE keeps the matrix small so the smoke run stays under the CI timeout.
 # The full matrix covers every rank from 0-D to 5-D, every dim form (positive,
 # negative, multi-dim list, None) and keepdim in both states.
@@ -285,10 +287,16 @@ def test_amin_backward_noncontiguous_and_nan():
     )
     inp[0, 0, 0] = float("nan")
     grad = torch.randn((19, 17), dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
-    expected = torch.autograd.grad(
-        torch.amin(ref_inp, dim=2), ref_inp, utils.to_reference(grad, False)
-    )[0]
+    if IS_KUNLUNXIN:
+        ref_inp = inp.detach().cpu().requires_grad_()
+        expected = torch.autograd.grad(torch.amin(ref_inp, dim=2), ref_inp, grad.cpu())[
+            0
+        ]
+    else:
+        ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
+        expected = torch.autograd.grad(
+            torch.amin(ref_inp, dim=2), ref_inp, utils.to_reference(grad, False)
+        )[0]
     output = flag_gems.amin(inp, dim=(2,))
     result = flag_gems.amin_backward(grad, inp, output, dim=(2,))
     utils.gems_assert_close(result, expected, dtype, equal_nan=True)

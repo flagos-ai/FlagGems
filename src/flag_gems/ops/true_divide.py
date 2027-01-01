@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.div import true_divide as _div_true_divide
 from flag_gems.runtime import device
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 
 logger = logging.getLogger(__name__)
 
@@ -350,6 +351,7 @@ def _true_divide_tensor_tensor(A, B):
 def true_divide(A, B):
     """Canonical Tensor overload for element-wise true division."""
     logger.debug("GEMS TRUE_DIVIDE")
+    A, B = normalize_binary_devices(A, B)
     if (isinstance(A, torch.Tensor) and A.is_complex()) or (
         isinstance(B, torch.Tensor) and B.is_complex()
     ):

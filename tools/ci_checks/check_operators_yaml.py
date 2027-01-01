@@ -40,6 +40,7 @@ import yaml
 
 OPERATORS_YAML = Path("conf/operators.yaml")
 DEPRECATED_OPERATORS_YAML = Path("conf/deprecated_operators.yaml")
+UNRECOGNIZED_OPERATORS_YAML = Path("conf/unrecognized_operators.yaml")
 
 # Minimum stage version required for operators newly added in a PR.
 MIN_NEW_STAGE_VERSION = (5, 6)
@@ -111,9 +112,16 @@ def check_new_op_stages(new_ops: list[dict]) -> list[str]:
 def load_base_ids(base: str) -> set[str]:
     """Return all operator ids present in the base commit's yaml files."""
     ids = set()
-    for path in (OPERATORS_YAML, DEPRECATED_OPERATORS_YAML):
+    for path in (
+        OPERATORS_YAML,
+        DEPRECATED_OPERATORS_YAML,
+        UNRECOGNIZED_OPERATORS_YAML,
+    ):
         result = subprocess.run(
-            ["git", "show", f"{base}:{path}"], capture_output=True, text=True
+            ["git", "show", f"{base}:{path.as_posix()}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
         )
         if result.returncode != 0:
             # File absent in base (e.g. deprecated yaml not yet created).
