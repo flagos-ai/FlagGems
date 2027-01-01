@@ -250,6 +250,85 @@ def test_trunc_small_int_input(dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+# float64 values that float32 rounds (just below a whole number, and above 2**24)
+# or cannot hold (above its range).
+FLOAT64_TRUNC_INPUTS = [
+    -1 + 2.0**-30,
+    -0.5,
+    16777217.0,
+    -(2.0**53 + 2.0),
+    1e300,
+    -1e300,
+]
+
+
+@pytest.mark.trunc
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
+def test_trunc_float64_in_float64():
+    """float64 is truncated in its own type, not through float32."""
+    inp = torch.tensor(
+        FLOAT64_TRUNC_INPUTS, dtype=torch.float64, device=flag_gems.device
+    )
+
+    ref_out = torch.trunc(utils.to_reference(inp))
+    res_out = flag_gems.trunc(inp)
+
+    assert res_out.dtype == inp.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+    # -0.5 -> -0.0, not +0.0.
+    assert torch.signbit(res_out.cpu()[1]).item()
+
+
+@pytest.mark.trunc_
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
+def test_trunc__float64_in_float64():
+    host = torch.tensor(FLOAT64_TRUNC_INPUTS, dtype=torch.float64)
+    inp = host.to(flag_gems.device)
+
+    ref_out = host.trunc_()
+    res_out = flag_gems.trunc_(inp)
+
+    assert res_out is inp
+    utils.gems_assert_equal(inp, ref_out)
+    # -0.5 -> -0.0, not +0.0.
+    assert torch.signbit(inp.cpu()[1]).item()
+
+
+# int64 values clipped to the range of a dtype: its extremes and the first
+# integers that float32 does not hold.
+INT64_TRUNC_INPUTS = [-(2**63), -(2**24) - 1, -1, 0, 1, 2**24 + 1, 2**63 - 1]
+
+
+def _integers_outside_float32(dtype):
+    info = torch.iinfo(dtype)
+    host = torch.tensor(INT64_TRUNC_INPUTS, dtype=torch.int64)
+    return host.clamp(info.min, info.max).to(dtype)
+
+
+@pytest.mark.trunc
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
+def test_trunc_integer_input_outside_float32(dtype):
+    """An integer does not pass through float32, which rounds above 2**24."""
+    inp = _integers_outside_float32(dtype).to(flag_gems.device)
+
+    ref_out, res_out = _integer_trunc_outputs(inp)
+
+    assert res_out.dtype == dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.trunc_
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
+def test_trunc__integer_input(dtype):
+    host = _integers_outside_float32(dtype)
+    inp = host.to(flag_gems.device)
+
+    res_out = flag_gems.trunc_(inp)
+
+    assert res_out is inp
+    utils.gems_assert_equal(inp, host)
+
+
 @pytest.mark.trunc
 @pytest.mark.skipif(
     flag_gems.device != "cuda" or not utils.FP8_DTYPES,
