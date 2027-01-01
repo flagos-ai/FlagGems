@@ -980,27 +980,55 @@ def _gw_dot_kernel(
         r = kk - n * HW
         ho = r // WO
         wo = r - ho * WO
-        a = tl.load(
-            go_ptr
-            + n[None, :] * SGO_N
-            + co[:, None] * SGO_CO
-            + ho[None, :] * SGO_HO
-            + wo[None, :] * SGO_WO,
-            mask=mco[:, None] & mk[None, :],
-            other=0.0,
-        )
         ih = ho[:, None] * SH - PH + khj[None, :]
         iw = wo[:, None] * SW - PW + kwj[None, :]
         ok = mk[:, None] & mj[None, :] & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
-        b = tl.load(
-            x_ptr
-            + n[:, None] * SX_N
-            + cij[None, :] * SX_CI
-            + tl.maximum(ih, 0) * SX_H
-            + tl.maximum(iw, 0) * SX_W,
-            mask=ok,
-            other=0.0,
-        )
+        if _IS_ASCEND:
+            # As in _gi_dot_kernel: Ascend's pipelined masked loads can return
+            # uninitialized UB data (NaN) for masked-off lanes.  Clamp every
+            # address into bounds and zero the masked lanes explicitly.
+            co_c = tl.where(co < CO, co, CO - 1)
+            n_c = tl.where(n < N, n, N - 1)
+            ho_c = tl.where(ho < HO, ho, HO - 1)
+            wo_c = tl.where(wo < WO, wo, WO - 1)
+            a = tl.load(
+                go_ptr
+                + n_c[None, :] * SGO_N
+                + co_c[:, None] * SGO_CO
+                + ho_c[None, :] * SGO_HO
+                + wo_c[None, :] * SGO_WO
+            )
+            a = a * (mco[:, None] & mk[None, :]).to(a.dtype)
+            cij_c = tl.where(cij < CI, cij, CI - 1)
+            ih_c = tl.where(ih < 0, 0, tl.where(ih < H, ih, H - 1))
+            iw_c = tl.where(iw < 0, 0, tl.where(iw < W, iw, W - 1))
+            b = tl.load(
+                x_ptr
+                + n_c[:, None] * SX_N
+                + cij_c[None, :] * SX_CI
+                + ih_c * SX_H
+                + iw_c * SX_W
+            )
+            b = b * ok.to(b.dtype)
+        else:
+            a = tl.load(
+                go_ptr
+                + n[None, :] * SGO_N
+                + co[:, None] * SGO_CO
+                + ho[None, :] * SGO_HO
+                + wo[None, :] * SGO_WO,
+                mask=mco[:, None] & mk[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                x_ptr
+                + n[:, None] * SX_N
+                + cij[None, :] * SX_CI
+                + tl.maximum(ih, 0) * SX_H
+                + tl.maximum(iw, 0) * SX_W,
+                mask=ok,
+                other=0.0,
+            )
         acc = tl.dot(a, b, acc, input_precision=PREC)
         # grad_bias is a pure reduction of grad_output, and `a` is exactly the
         # gO tile this program already holds, so the whole (n, ho, wo) reduction
@@ -1052,18 +1080,33 @@ def _gw_dot_reduce_kernel(
     mco = co < CO
     jj = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mj = jj < CIKK
-    ss = tl.arange(0, BLOCK_S)
-    ms = ss < SPLIT_K
-
-    v = tl.load(
-        part_ptr
-        + ss[:, None, None] * SP_PID
-        + co[None, :, None] * SP_CO
-        + jj[None, None, :],
-        mask=ms[:, None, None] & mco[None, :, None] & mj[None, None, :],
-        other=0.0,
-    )
-    acc = tl.sum(v, axis=0)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    gb_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    # Reduce split-K in bounded blocks: loading the full (SPLIT_K, BLOCK_M,
+    # BLOCK_N) tile at once overflows Ascend's 192 KiB unified buffer for the
+    # large split counts of bigger conv shapes.
+    for s0 in range(0, SPLIT_K, BLOCK_S):
+        ss = s0 + tl.arange(0, BLOCK_S)
+        ms = ss < SPLIT_K
+        v = tl.load(
+            part_ptr
+            + ss[:, None, None] * SP_PID
+            + co[None, :, None] * SP_CO
+            + jj[None, None, :],
+            mask=ms[:, None, None] & mco[None, :, None] & mj[None, None, :],
+            other=0.0,
+        )
+        acc += tl.sum(v, axis=0)
+        # Only the pid_n == 0 program owns gb, so exactly one program reduces
+        # the grad_bias partials.
+        if HAS_B:
+            if tl.program_id(1) == 0:
+                bp = tl.load(
+                    gbp_ptr + ss[:, None] * SGB_PID + co[None, :],
+                    mask=ms[:, None] & mco[None, :],
+                    other=0.0,
+                )
+                gb_acc += tl.sum(bp, axis=0)
 
     KK = KH * KW
     cij = jj // KK
@@ -1082,17 +1125,13 @@ def _gw_dot_reduce_kernel(
         mask=mco[:, None] & mj[None, :],
     )
 
-    # Finalize the grad_bias partials produced by _gw_dot_kernel. Only the
-    # pid_n == 0 program owns gb, so exactly one program performs this.
     if HAS_B:
         if tl.program_id(1) == 0:
-            bp = tl.load(
-                gbp_ptr + ss[:, None] * SGB_PID + co[None, :],
-                mask=ms[:, None] & mco[None, :],
-                other=0.0,
+            tl.store(
+                gb_ptr + co,
+                gb_acc.to(gb_ptr.dtype.element_ty),
+                mask=mco,
             )
-            gb_acc = tl.sum(bp, axis=0)
-            tl.store(gb_ptr + co, gb_acc.to(gb_ptr.dtype.element_ty), mask=mco)
 
 
 # --------------------------------------------------------------------------- #
@@ -1271,9 +1310,13 @@ def _slow_conv2d_backward_dot(
             else gw
         )
         # fp32 partials for the fused grad_bias: one row per split-K program.
+        # On Ascend, leaving HAS_B False lets BiShengIR mis-buffer the masked
+        # dot operands in _gw_dot_kernel (grad_weight comes back corrupt); always
+        # running the cheap fused-bias partial keeps the working layout path.
+        kernel_has_b = fuse_b or _IS_ASCEND.value
         gbp = (
             torch.empty((split_k, co), dtype=acc_dtype, device=self.device)
-            if fuse_b
+            if kernel_has_b
             else gw
         )
         _gw_dot_kernel[(triton.cdiv(co, block_m), triton.cdiv(cikk, block_n), split_k)](
@@ -1299,7 +1342,7 @@ def _slow_conv2d_backward_dot(
             co * cikk,
             cikk,
             co,
-            fuse_b,
+            kernel_has_b,
             KH=kh,
             KW=kw,
             SH=sh,
@@ -1337,7 +1380,11 @@ def _slow_conv2d_backward_dot(
                 KW=kw,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
-                BLOCK_S=_next_pow2(split_k),
+                BLOCK_S=(
+                    min(_next_pow2(split_k), 8)
+                    if _IS_ASCEND.value
+                    else _next_pow2(split_k)
+                ),
                 num_warps=4,
             )
         elif fuse_b:

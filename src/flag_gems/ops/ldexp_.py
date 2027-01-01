@@ -20,7 +20,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.copy import copy_
-from flag_gems.ops.ldexp import _ldexp32
+from flag_gems.ops.ldexp import (
+    _GENERAL_CONFIG,
+    _ldexp32,
+    _ldexp32_slow,
+    _use_fast_ldexp_path,
+)
 from flag_gems.ops.neg import neg
 from flag_gems.ops.zeros_like import zeros_like
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
@@ -67,6 +72,19 @@ def ldexp_inplace_integral_func(x, other, wrap_exponent: tl.constexpr):
     if not wrap_exponent:
         exponent = tl.maximum(tl.minimum(other, 2147483647), -2147483648).to(tl.int32)
     return _ldexp32(x.to(tl.float32), exponent)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=_GENERAL_CONFIG,
+)
+@triton.jit
+def ldexp_inplace_integral_general_func(x, other, wrap_exponent: tl.constexpr):
+    exponent = other.to(tl.int32)
+    if not wrap_exponent:
+        exponent = tl.maximum(tl.minimum(other, 2147483647), -2147483648).to(tl.int32)
+    return _ldexp32_slow(x.to(tl.float32), exponent)
 
 
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
@@ -268,11 +286,12 @@ def ldexp_(self, other):
             _ldexp_complex_(self, other)
     else:
         if integral_exponent:
-            func = (
-                ldexp_inplace_integral_fp64_func
-                if result_dtype == torch.float64
-                else ldexp_inplace_integral_func
-            )
+            if result_dtype == torch.float64:
+                func = ldexp_inplace_integral_fp64_func
+            elif _use_fast_ldexp_path(self, other, self):
+                func = ldexp_inplace_integral_func
+            else:
+                func = ldexp_inplace_integral_general_func
         else:
             func = (
                 ldexp_inplace_fp64_func
