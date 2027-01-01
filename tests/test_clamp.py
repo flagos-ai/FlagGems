@@ -23,11 +23,12 @@ from . import accuracy_utils as utils
 
 
 def _reference_scalar_clamp(inp, mini, maxi):
-    # MUSA eager uses the lower bound for inverted scalar bounds. PyTorch
-    # specifies the upper bound for the finite inputs in these tests.
-    if flag_gems.vendor_name == "mthreads" and mini is not None and maxi is not None:
-        if mini > maxi:
-            return torch.full_like(inp, maxi)
+    # PyTorch specifies that the value of ``max`` is used when ``min > max``.
+    # CPU vectorized kernels (and MUSA eager) return the other bound for
+    # inverted scalar bounds once the tensor is wide enough, so spell out the
+    # documented result explicitly instead of relying on the reference kernel.
+    if mini is not None and maxi is not None and mini > maxi:
+        return torch.full_like(inp, maxi)
     return torch.clamp(inp, min=mini, max=maxi)
 
 
@@ -69,6 +70,26 @@ def test_clamp_(shape, maxi, mini, isnone, dtype):
     res_out = flag_gems.clamp_(inp, mini=mini, maxi=maxi)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.clamp
+@pytest.mark.clamp_
+@pytest.mark.parametrize("shape", [(2, 19, 7), (256,), (1024, 1024)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_clamp_inverted_scalar_bounds(shape, dtype):
+    """Inverted scalar bounds keep the documented ``max`` value (Issue #8583)."""
+    torch.manual_seed(0)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    mini, maxi = 0.001, -0.999
+    expected = torch.full_like(ref_inp, maxi)
+
+    actual = flag_gems.clamp(inp, mini=mini, maxi=maxi)
+    utils.gems_assert_equal(actual, expected)
+
+    inp_copy = inp.clone()
+    actual_inplace = flag_gems.clamp_(inp_copy, mini=mini, maxi=maxi)
+    utils.gems_assert_equal(actual_inplace, expected)
 
 
 def _reference_fp64_clamp_bounds(inp, lower, upper):
