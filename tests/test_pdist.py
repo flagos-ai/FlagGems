@@ -397,3 +397,29 @@ def test_pdist_backward_torch_dispatch(p):
     ref_out = torch.ops.aten.pdist(ref_inp, p)
     (ref_dx,) = torch.autograd.grad(ref_out, (ref_inp,), (ref_grad,))
     utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+@pytest.mark.pdist
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="regression for NVIDIA issue #13049"
+)
+@pytest.mark.parametrize("entry", ["pdist", "_pdist_forward"])
+def test_pdist_p2_scale_extremes(entry):
+    """Squaring differences must neither overflow nor underflow at extreme scales."""
+    fn = getattr(flag_gems, entry)
+    x = torch.full((8, 16), 1e20, dtype=torch.float32, device=flag_gems.device)
+    x[1::2] = -1e20
+    expected = torch.pdist(x.double().cpu(), p=2.0).float().to(flag_gems.device)
+    torch.testing.assert_close(fn(x, p=2.0), expected, rtol=1e-6, atol=0.0)
+
+    sub = torch.tensor(
+        [[1e-40, 0.0], [0.0, 0.0]], dtype=torch.float32, device=flag_gems.device
+    )
+    expected_sub = torch.tensor([1e-40], dtype=torch.float32, device=flag_gems.device)
+    torch.testing.assert_close(fn(sub, p=2.0), expected_sub, rtol=1e-6, atol=0.0)
+
+    ovf = torch.tensor(
+        [[3e38, 0.0], [-3e38, 0.0]], dtype=torch.float32, device=flag_gems.device
+    )
+    out_ovf = fn(ovf, p=2.0)
+    assert torch.isinf(out_ovf).all() and (out_ovf > 0).all()

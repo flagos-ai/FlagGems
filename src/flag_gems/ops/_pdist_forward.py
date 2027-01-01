@@ -70,7 +70,9 @@ def _pdist_forward_p2_kernel(
     i_offset = row_i * stride_x
     j_offset = row_j * stride_x
 
-    sum_sq = 0.0
+    # Scale by the largest absolute difference so squaring cannot overflow
+    # or underflow when the rows are very large or very small.
+    max_abs = 0.0
     for m in range(0, M, BLOCK_M):
         m_offsets = m + tl.arange(0, BLOCK_M)
         m_mask = m_offsets < M
@@ -83,9 +85,25 @@ def _pdist_forward_p2_kernel(
         )
 
         diff = xi - xj
+        max_abs = tl.maximum(max_abs, tl.max(tl.abs(diff)))
+
+    scale = tl.where((max_abs > 0.0) & (max_abs < float("inf")), max_abs, 1.0)
+    sum_sq = 0.0
+    for m in range(0, M, BLOCK_M):
+        m_offsets = m + tl.arange(0, BLOCK_M)
+        m_mask = m_offsets < M
+
+        xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+        xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
+
+        diff = (xi - xj) / scale
         sum_sq += tl.sum(diff * diff)
 
-    dist = tl.sqrt(sum_sq)
+    dist = tl.sqrt(sum_sq) * scale
     tl.store(out_ptr + pid, dist)
 
 
