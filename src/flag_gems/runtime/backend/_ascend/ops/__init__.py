@@ -215,6 +215,7 @@ from .embedding_bag_per_sample_weights_backward import (
 )
 from .embedding_spmdm import embedding_spmdm
 from .eq_ import eq_
+from .eq_scalar import eq_scalar
 from .eq_scalar_ import eq_scalar_
 from .erfc import erfc
 from .erfc_ import erfc_
@@ -937,6 +938,7 @@ __all__ = [
     "embedding",
     "embedding_spmdm",
     "eq_",
+    "eq_scalar",
     "eq_scalar_",
     "erfc",
     "erfc_",

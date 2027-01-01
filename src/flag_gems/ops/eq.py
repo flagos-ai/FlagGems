@@ -75,6 +75,10 @@ def eq_func_scalar(x, y):
 
 def eq_scalar(A, B):
     logger.debug("GEMS EQ_SCALAR")
+    if torch.is_tensor(B):
+        # A tensor operand follows tensor promotion/broadcasting, not the
+        # wrapped-Python-scalar path.
+        return eq(A, B)
     return eq_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype))
 
 
