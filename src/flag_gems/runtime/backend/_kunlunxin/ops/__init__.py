@@ -1089,6 +1089,7 @@ from .replication_pad2d_backward import (
 )
 from .replication_pad3d import replication_pad3d  # noqa: F401
 from .replication_pad3d_backward import replication_pad3d_backward  # noqa: F401
+from .reshape_as import reshape_as
 from .resize import resize, resize_
 from .resize_as import resize_as  # noqa: F401
 from .resize_output import _resize_output, _resize_output_  # noqa: F401
@@ -2521,6 +2522,7 @@ __all__ = [
     "replication_pad2d_backward",
     "replication_pad2d_backward_grad_input",
     "replication_pad2d_out",
+    "reshape_as",
     "reshape_from_tensor",
     "resize",
     "resize_",
