@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import random
 import time
 
@@ -38,3 +39,62 @@ def test_resolve_conj(shape, dtype):
     z = flag_gems.resolve_conj(res_y)
 
     assert not z.is_conj()
+
+
+@contextlib.contextmanager
+def registered_conj():
+    """``aten::conj``, ``aten::_conj`` and ``aten::resolve_conj`` answered by FlagGems.
+
+    A view with a conjugate bit has to be made before entering: the registered
+    ``_conj`` materialises, so it would not leave the bit set (#12721).
+    """
+    library = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=library, include=["conj", "_conj", "resolve_conj"])
+        yield
+    finally:
+        library._destroy()
+        flag_gems.current_work_registrar = previous
+
+
+def _complex(shape):
+    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return torch.complex(real, imag)
+
+
+@pytest.mark.resolve_conj
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.cfloat])
+def test_resolve_conj_registered_of_a_conjugate_view(shape, dtype):
+    """Through the registration, resolve_conj of a conjugate view stops recursing (#12721)."""
+    inp = _complex(shape)
+    view = torch._conj(inp)
+    assert view.is_conj()
+    ref = utils.to_reference(inp).conj()
+
+    with registered_conj():
+        res = view.resolve_conj()
+
+    assert not res.is_conj()
+    utils.gems_assert_close(res, ref, dtype)
+
+
+@pytest.mark.resolve_conj
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.cfloat])
+def test_conj_registered_of_a_conjugate_view(shape, dtype):
+    """conj of a conjugate view gives the values of the tensor itself, bit or not."""
+    inp = _complex(shape)
+    view = torch._conj(inp)
+    assert view.is_conj()
+    ref = utils.to_reference(inp)
+
+    with registered_conj():
+        res = view.conj()
+
+    assert not res.is_conj()
+    utils.gems_assert_close(res, ref, dtype)

@@ -22,19 +22,11 @@ logger = logging.getLogger(__name__)
 def resolve_conj(A: torch.Tensor):
     logger.debug("GEMS_CAMBRICON RESOLVE_CONJ")
     if A.is_conj():
-        # Cannot delegate to torch.ops.aten.resolve_conj.default() because
-        # FlagGems registers at the aten dispatch level and it would recurse.
-        # Cannot use resolve_conj_triton() either because it calls .contiguous()
-        # which may trigger copy_ -> resolve_conj recursion.
-        #
-        # Safe approach: use torch._C to access the underlying contiguous data
-        # via .conj().contiguous() at the C++ level, bypassing FlagGems dispatch.
-        # Actually the simplest safe approach: just negate the imaginary part manually.
-        if A.dtype == torch.complex64 or A.dtype == torch.complex128:
-            # Clone resolves conjugation physically at the C++ storage level
-            # torch.clone uses aten::clone which copies data including conj resolution
-            return A.clone()
-        else:
-            return A.clone()
-    else:
-        return A
+        # A.clone() goes through the dispatcher, and the registered clone of a
+        # complex input resolves its conjugate bit through resolve_conj again,
+        # which recursed without bound. Materialise the values the view stands
+        # for with Tensor.copy_, which applies the bit and cannot re-enter.
+        materialised = torch.empty_like(A, memory_format=torch.contiguous_format)
+        materialised.copy_(A)
+        return materialised
+    return A
