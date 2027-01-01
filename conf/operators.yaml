@@ -4198,6 +4198,18 @@ ops:
   - Math
   stages:
   - beta: '5.3'
+- id: clone
+  description: Returns a differentiable copy of the input in the requested memory
+    format, materializing lazy conjugate and negative views.
+  for:
+  - clone
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: clone_backward
   description: The backward computation of `clone()`, exercised through the autograd
     of the forward operator. ATen has no `clone_backward` schema, so this is reached

@@ -21,7 +21,10 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.neg import _negative_value, neg_func
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -128,10 +131,31 @@ def _is_fake_or_meta(inp: torch.Tensor) -> bool:
 
 
 def _clone_meta(inp: torch.Tensor, memory_format: torch.memory_format) -> torch.Tensor:
-    """Allocate the output for a metadata-only input without launching kernels."""
+    """Allocate the requested layout without reading the input."""
     if memory_format == torch.preserve_format:
         return _allocate_preserve_format(inp)
     return torch.empty_like(inp, memory_format=memory_format)
+
+
+@triton.jit
+def _negate_component(x):
+    # A complex64 copy flips even a NaN's sign bit, unlike real CUDA neg.
+    if x.dtype == tl.float32:
+        bits = x.to(tl.uint32, bitcast=True) ^ 0x80000000
+        return bits.to(tl.float32, bitcast=True)
+    return _negative_value(x)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False],
+    promotion_methods=[(0, "NO_OPMATH"), (1, "NO_OPMATH")],
+)
+@triton.jit
+def _clone_complex_parts(real, imag, negate_real, negate_imag):
+    return (
+        tl.where(negate_real, _negate_component(real), real),
+        tl.where(negate_imag, _negate_component(imag), imag),
+    )
 
 
 def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
@@ -160,6 +184,26 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
     if _is_fake_or_meta(inp):
         return _clone_meta(inp, memory_format)
 
+    # resolve_conj/resolve_neg can call clone themselves. Apply the lazy bits
+    # while copying instead, without changing the input or its aliases.
+    neg, conj = inp.is_neg(), inp.is_conj()
+    if neg or conj:
+        out = _clone_meta(inp, memory_format)
+        if inp.is_complex():
+            parts = torch.view_as_real(out)
+            # Read the interleaved storage, not a view of the logical values.
+            strides = tuple(2 * s for s in inp.stride())
+            real = StridedBuffer(inp, strides=strides, dtype=parts.dtype)
+            imag = StridedBuffer(inp, strides=strides, dtype=parts.dtype, offset=1)
+            # Each bit negates the imaginary part, so together they cancel.
+            copy_parts = _clone_complex_parts.instantiate(inp.ndim)
+            copy_parts(
+                real, imag, neg, neg != conj, out0=parts[..., 0], out1=parts[..., 1]
+            )
+        else:
+            neg_func(inp, out0=out)
+        return out
+
     # Triton has no complex dtype mapping.  Following the project convention
     # (see detach_copy, ravel, slice_copy, etc.), complex tensors are
     # reinterpreted through ``torch.view_as_real`` as interleaved (real, imag)
@@ -170,14 +214,6 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
     # memory-format requests fall back to ``Tensor.copy_`` which handles
     # arbitrary strides natively.
     if inp.is_complex():
-        # Resolve lazy conjugate/negative bits so view_as_real reads the
-        # logical values (same pattern as detach_copy).
-        if inp.is_conj():
-            inp = inp.resolve_conj()
-        is_neg = getattr(inp, "is_neg", None)
-        if is_neg is not None and is_neg():
-            inp = inp.resolve_neg()
-
         if memory_format == torch.preserve_format:
             out = _allocate_preserve_format(inp)
             if inp.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(inp):
