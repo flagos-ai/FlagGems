@@ -579,6 +579,13 @@ class LibTuner(triton.runtime.Autotuner):
                         next_power_of_2 = triton.next_power_of_2
                         try:
                             importlib.import_module("torchada")
+                        except ModuleNotFoundError:
+                            return triton.testing.do_bench(
+                                kernel_call,
+                                warmup=warmup if warmup is not None else 25,
+                                rep=rep if rep is not None else 100,
+                                quantiles=quantiles,
+                            )
                         finally:
                             triton.next_power_of_2 = next_power_of_2
                     return do_bench_cudagraph(
