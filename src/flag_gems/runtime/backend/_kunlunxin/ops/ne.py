@@ -21,12 +21,23 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.ne import ne as _generic_ne
 from flag_gems.ops.ne_ import ne_ as _generic_ne_
 from flag_gems.ops.ne_ import ne_scalar_ as _generic_ne_scalar_
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
+
+# int32/int64 and fp64 values lose precision when cast to fp32; use the
+# generic comparison kernels, which compare in an exact promoted dtype.
+_WIDE_CMP_DTYPES = (
+    torch.int32,
+    torch.int64,
+    torch.uint32,
+    torch.uint64,
+    torch.float64,
+)
 
 
 # NOTE: `kunlunAutoGrid=True` + `unroll_num=8` are what make the sibling tuned
@@ -58,6 +69,12 @@ def ne_func(x, y):
 
 def ne(A, B):
     logger.debug("GEMS_KUNLUNXIN NE")
+    if (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.dtype in _WIDE_CMP_DTYPES or B.dtype in _WIDE_CMP_DTYPES)
+    ):
+        return _generic_ne(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = ne_func(A, B)

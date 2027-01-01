@@ -21,11 +21,22 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.ge import ge as _generic_ge
 from flag_gems.ops.ge import ge_scalar as _generic_ge_scalar
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
+
+# int32/int64 and fp64 values lose precision when cast to fp32; use the
+# generic comparison kernels, which compare in an exact promoted dtype.
+_WIDE_CMP_DTYPES = (
+    torch.int32,
+    torch.int64,
+    torch.uint32,
+    torch.uint64,
+    torch.float64,
+)
 
 config_ = CodeGenConfig(
     512,
@@ -52,6 +63,8 @@ def ge(A, B):
     logger.debug("GEMS_KUNLUNXIN GE")
     if not isinstance(B, torch.Tensor):
         return ge_scalar(A, B)
+    if A.dtype in _WIDE_CMP_DTYPES or B.dtype in _WIDE_CMP_DTYPES:
+        return _generic_ge(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = ge_func(A, B)

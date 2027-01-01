@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 import math
 import os
@@ -9,11 +10,23 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.gt import gt as _generic_gt
+from flag_gems.ops.gt import gt_scalar as _generic_gt_scalar_op
 from flag_gems.ops.gt import gt_scalar_ as _generic_gt_scalar_
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
+
+# int32/int64 and fp64 values lose precision when cast to fp32; use the
+# generic comparison kernels, which compare in an exact promoted dtype.
+_WIDE_CMP_DTYPES = (
+    torch.int32,
+    torch.int64,
+    torch.uint32,
+    torch.uint64,
+    torch.float64,
+)
 
 
 def _wrap_fp16(B):
@@ -84,6 +97,12 @@ def gt_func(x, y):
 
 def gt(A, B):
     logger.debug("GEMS_KUNLUNXIN GT")
+    if not isinstance(B, torch.Tensor):
+        # aten::gt accepts a Python scalar operand and compares against the
+        # dtype-rounded scalar; route it through the scalar entry point.
+        return gt_scalar(A, B)
+    if A.dtype in _WIDE_CMP_DTYPES or B.dtype in _WIDE_CMP_DTYPES:
+        return _generic_gt(A, B)
     os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
     res = gt_func(A, B)
@@ -143,6 +162,16 @@ _GT_SCALAR_MID_NUMEL = 4194304
 _GT_SCALAR_MID_TILE = 65536
 _GT_SCALAR_MID_BSL = 16384
 _GT_SCALAR_MID_UNROLL = 16
+# Flat large-shape kernel tile width is build-specific: the FlagTree XPU build
+# saturates at 256K-element tiles while the source-triton build prefers 128K
+# (16.7M fp16 gt_scalar measured 42.8us / 39.8us, ~0.82-0.89x of native).
+try:
+    _GT_SCALAR_HAS_FLAGTREE = (
+        importlib.util.find_spec("triton.flagtree_spec") is not None
+    )
+except (ImportError, ValueError):
+    _GT_SCALAR_HAS_FLAGTREE = False
+_GT_SCALAR_FLAT_TILE = (1 << 18) if _GT_SCALAR_HAS_FLAGTREE else (1 << 17)
 
 
 @triton.jit
@@ -196,8 +225,49 @@ def _gt_scalar_tiled(A, wrapped):
     return out.view(torch.bool).reshape(A.shape)
 
 
+@triton.jit
+def gt_scalar_flat_kernel(
+    out_ptr, x_ptr, scalar, numel, TILE: tl.constexpr, MASKED: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    off = pid * TILE + tl.arange(0, TILE)
+    if MASKED:
+        mask = off < numel
+        x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
+        tl.store(out_ptr + off, (x > scalar).to(tl.int8), mask=mask)
+    else:
+        x = tl.load(x_ptr + off).to(tl.float32)
+        tl.store(out_ptr + off, (x > scalar).to(tl.int8))
+
+
+def _gt_scalar_flat(A, wrapped):
+    numel = A.numel()
+    out = torch.empty(numel, dtype=torch.int8, device=A.device)
+    tile = _GT_SCALAR_FLAT_TILE
+    grid = (triton.cdiv(numel, tile),)
+    gt_scalar_flat_kernel[grid](
+        out,
+        A.reshape(-1),
+        wrapped,
+        numel,
+        TILE=tile,
+        MASKED=(numel % tile) != 0,
+        num_warps=8,
+        buffer_size_limit=16384,
+        unroll_num=8,
+        isCloseMemoryAsync=False,
+    )
+    return out.view(torch.bool).reshape(A.shape)
+
+
 def gt_scalar(A, B):
     logger.debug("GEMS_KUNLUNXIN GT_SCALAR")
+    # Integer scalars wrap modulo the tensor dtype's width and integer
+    # comparisons must stay exact in int64/uint64 (the fp32 fast paths below
+    # lose precision above 2**24), so non-floating dtypes (and fp64) use the
+    # generic implementation, which handles ATen's scalar wrapping.
+    if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return _generic_gt_scalar_op(A, B)
     # bf16 fast path via BITCAST bf16->fp16 (no widen). Reinterpreting a bf16 bit
     # pattern as fp16 is order-preserving in the real value (see _bf16_as_fp16_key),
     # so `x >bf16 B  <=>  fp16bits(x) >fp16 fp16bits(B)` exactly. Viewing A as fp16
@@ -240,6 +310,24 @@ def gt_scalar(A, B):
             os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
             os.environ["TRITONXPU_FP16_FAST"] = "1"
             res = _gt_scalar_tiled(A, wrapped)
+            del os.environ["TRITONXPU_COMPARE_FUSION"]
+            del os.environ["TRITONXPU_FP16_FAST"]
+            return res
+    # Large half-precision fast path: flat tile, unmasked when the tensor
+    # divides the tile exactly (constexpr branch keeps the masked slow path out
+    # of the hot binary).  bf16 arrives here as its order-preserving fp16 view
+    # (converted at the top of this function).  fp32 keeps the generic path,
+    # which is faster than the flat kernel for that dtype.
+    if (
+        A.is_contiguous()
+        and A.dtype == torch.float16
+        and A.numel() > _GT_SCALAR_MID_NUMEL
+    ):
+        wrapped_finite, wrapped = _wrap_to_dtype(B, A.dtype)
+        if wrapped_finite:
+            os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
+            os.environ["TRITONXPU_FP16_FAST"] = "1"
+            res = _gt_scalar_flat(A, wrapped)
             del os.environ["TRITONXPU_COMPARE_FUSION"]
             del os.environ["TRITONXPU_FP16_FAST"]
             return res

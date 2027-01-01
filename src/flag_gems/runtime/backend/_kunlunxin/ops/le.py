@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.le import le as _generic_le
 from flag_gems.ops.le_ import le_ as _generic_le_
 from flag_gems.runtime import device
 
@@ -28,6 +29,16 @@ from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 device = device.name
+
+# int32/int64 and fp64 values lose precision when cast to fp32; use the
+# generic comparison kernels, which compare in an exact promoted dtype.
+_WIDE_CMP_DTYPES = (
+    torch.int32,
+    torch.int64,
+    torch.uint32,
+    torch.uint64,
+    torch.float64,
+)
 
 
 config_ = CodeGenConfig(
@@ -53,6 +64,12 @@ def le_func(x, y):
 
 def le(A, B):
     logger.debug("GEMS_KUNLUNXIN LE")
+    if (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.dtype in _WIDE_CMP_DTYPES or B.dtype in _WIDE_CMP_DTYPES)
+    ):
+        return _generic_le(A, B)
     # Native fused-compare fast path (mirrors less_equal.py, identical x <= y
     # semantics). Contiguous same-shape float tensor-tensor compares write the
     # bool result directly -- no fp32 buffer, no _copy_from -- via wide tiled

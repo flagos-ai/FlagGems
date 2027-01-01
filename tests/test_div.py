@@ -1272,6 +1272,8 @@ def test_fp64_python_scalar_survives_runtime_abi():
             "enflame GCU replaces float64 storage with float32; "
             "FP64 runtime ABI precision checks are unreachable"
         )
+    if not utils.fp64_is_supported:
+        pytest.skip("FP64 is not supported on this backend")
     ref = torch.tensor([1.0, 1.00000000000005, 1.0000000000002], dtype=torch.float64)
     bound = 1.0000000000001
     x = ref.to(flag_gems.device)
@@ -1385,6 +1387,8 @@ def test_mixed_scalar_default_float64_keeps_allocation_dtype():
             "enflame GCU400 has no native FP64 arithmetic; fp64 Triton kernels "
             "fail MLIR legalization and the exact FP64 reference is unreachable"
         )
+    if not utils.fp64_is_supported:
+        pytest.skip("FP64 is not supported on this backend")
     previous = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.float64)
