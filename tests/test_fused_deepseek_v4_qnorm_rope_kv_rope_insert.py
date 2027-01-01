@@ -225,3 +225,68 @@ def test_combined(num_tokens, n_heads, block_size):
 
     torch.testing.assert_close(q_tri, q_ref, rtol=RTOL_BF16, atol=ATOL_Q)
     torch.testing.assert_close(kc_tri, kc_ref, rtol=RTOL_BF16, atol=ATOL_KV)
+
+
+@pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_insert
+def test_q_path_inplace_tail_and_strided():
+    """Verify Q-path in-place RMSNorm + RoPE on exact [16, 8, 512] and strided views."""
+    torch.manual_seed(42)
+    eps, cbs = 1e-6, 16
+    num_tokens, n_heads = 16, 8
+    q, kv, k_cache, slot_mapping, position_ids, cos_sin_cache = _make_inputs(
+        num_tokens, n_heads, cbs
+    )
+    # Non-monotonic position IDs to exercise distinct cos/sin pairs across tokens
+    position_ids = torch.randint(
+        0, 1024, (num_tokens,), device=device, dtype=torch.int64
+    )
+
+    q_ref = q.clone()
+    kc_ref = k_cache.clone()
+    _reference_impl(
+        q_ref, kv, kc_ref, slot_mapping, position_ids, cos_sin_cache, eps, cbs
+    )
+
+    q_tri = q.clone()
+    kc_tri = k_cache.clone()
+    fused_deepseek_v4_qnorm_rope_kv_rope_insert(
+        q_tri, kv, kc_tri, slot_mapping, position_ids, cos_sin_cache, eps, cbs
+    )
+
+    # Check both NoPE [0:448] and RoPE tail [448:512] slices explicitly
+    torch.testing.assert_close(
+        q_tri[..., :NOPE_DIM], q_ref[..., :NOPE_DIM], rtol=RTOL_BF16, atol=ATOL_Q
+    )
+    torch.testing.assert_close(
+        q_tri[..., NOPE_DIM:], q_ref[..., NOPE_DIM:], rtol=RTOL_BF16, atol=ATOL_Q
+    )
+    torch.testing.assert_close(kc_tri, kc_ref, rtol=RTOL_BF16, atol=ATOL_KV)
+
+    # Non-contiguous outer-stride view (last dim remains contiguous)
+    q_padded = torch.randn(
+        num_tokens, n_heads * 2, HEAD_DIM, device=device, dtype=torch.bfloat16
+    )
+    q_view_ref = q_padded[:, ::2, :].clone()
+    q_view_tri = q_padded[:, ::2, :]
+    slot_dummy = torch.full((num_tokens,), -1, dtype=torch.int64, device=device)
+    _reference_impl(
+        q_view_ref,
+        kv,
+        k_cache.clone(),
+        slot_dummy,
+        position_ids,
+        cos_sin_cache,
+        eps,
+        cbs,
+    )
+    fused_deepseek_v4_qnorm_rope_kv_rope_insert(
+        q_view_tri,
+        kv,
+        k_cache.clone(),
+        slot_dummy,
+        position_ids,
+        cos_sin_cache,
+        eps,
+        cbs,
+    )
+    torch.testing.assert_close(q_view_tri, q_view_ref, rtol=RTOL_BF16, atol=ATOL_Q)
