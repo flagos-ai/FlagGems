@@ -748,6 +748,7 @@ from .histogramdd import histogramdd
 from .histogramdd_from_bin_cts import (
     _histogramdd_from_bin_cts,
     _histogramdd_from_bin_cts_out,
+    histogramdd_from_bin_cts,
 )
 from .hstack import hstack
 from .hypot import hypot, hypot_, hypot_out
@@ -2145,6 +2146,7 @@ __all__ = [
     "hinge_embedding_loss",
     "histc",
     "histogramdd",
+    "histogramdd_from_bin_cts",
     "hstack",
     "hypot",
     "hypot_",

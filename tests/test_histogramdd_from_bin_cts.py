@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
+import traceback
+from functools import wraps
+from importlib import import_module
+
 import pytest
 import torch
 
@@ -46,6 +51,50 @@ HIST_BINS = [
     [10, 10],
     [5, 5, 5],
 ]
+
+
+def _check_ascend_fp64_lowering(test):
+    if flag_gems.vendor_name != "ascend" or utils.fp64_is_supported:
+        return test
+
+    # Only Ascend Triton provides this exception. If absent, fail as usual.
+    from triton.compiler import errors
+
+    mlir_error = getattr(errors, "MLIRCompilationError", None)
+    if mlir_error is None:
+        return test
+
+    @wraps(test)
+    def run(*args, **kwargs):
+        try:
+            return test(*args, **kwargs)
+        except mlir_error as exc:
+            # Ascend job 163226497392 (auto range) and a18df866ba (bin widths).
+            # Match both the diagnostic and the actual generic kernel launch.
+            message = str(exc)
+            if (
+                "LLVM ERROR: unsupported datatype for arith::ExtFOp to hfusion"
+                in message.splitlines()
+            ):
+                kernel = "histogramdd_col_range_kernel"
+            elif re.search(
+                r'loc\("safe".*_histogramdd_from_bin_cts\.py.*'
+                r"'hivm\.hir\.vbrc' op failed to verify that operand at idx 0 "
+                r"should have element type",
+                message,
+            ):
+                kernel = "histogramdd_bin_geometry_kernel"
+            else:
+                raise
+            if not any(
+                frame.filename.endswith("/flag_gems/ops/_histogramdd_from_bin_cts.py")
+                and (frame.line or "").startswith(f"{kernel}[")
+                for frame in traceback.extract_tb(exc.__traceback__)
+            ):
+                raise
+            pytest.xfail(f"Ascend cannot lower FP64 in {kernel}")
+
+    return run
 
 
 def _make_input(shape, dtype, device):
@@ -105,6 +154,7 @@ def _assert_close(res, ref, dtype, equal_nan=False):
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("shape", HIST_SHAPES)
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_basic(shape, dtype):
     bins = _bins_for(shape)
     inp = _make_input(shape, dtype, flag_gems.device)
@@ -118,6 +168,7 @@ def test_histogramdd_from_bin_cts_basic(shape, dtype):
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("shape", HIST_SHAPES)
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_with_range(shape, dtype):
     bins = _bins_for(shape)
     ndim = shape[-1]
@@ -132,6 +183,7 @@ def test_histogramdd_from_bin_cts_with_range(shape, dtype):
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("shape", HIST_SHAPES)
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_with_weight(shape, dtype):
     bins = _bins_for(shape)
     ndim = shape[-1]
@@ -154,6 +206,7 @@ def test_histogramdd_from_bin_cts_with_weight(shape, dtype):
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("shape", HIST_SHAPES)
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_density(shape, dtype):
     bins = _bins_for(shape)
     ndim = shape[-1]
@@ -170,6 +223,7 @@ def test_histogramdd_from_bin_cts_density(shape, dtype):
 
 
 @pytest.mark.histogramdd_from_bin_cts
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_boundary_and_outliers():
     """Exact bin-boundary placement and out-of-range / NaN / inf exclusion."""
     inp = torch.tensor(
@@ -199,6 +253,110 @@ def test_histogramdd_from_bin_cts_boundary_and_outliers():
 
 
 @pytest.mark.histogramdd_from_bin_cts
+@pytest.mark.parametrize("dtype", HIST_DTYPES)
+@pytest.mark.parametrize("bounds", [(-0.1, 0.1), (-0.1, 1.0)])
+@_check_ascend_fp64_lowering
+def test_histogramdd_from_bin_cts_rounded_endpoints(dtype, bounds):
+    """Include both rounded endpoints, but neither outside neighbour."""
+    lo, hi = torch.tensor(bounds, dtype=dtype)
+    points = torch.stack(
+        [
+            torch.nextafter(lo, lo - 1),
+            lo,
+            hi,
+            torch.nextafter(hi, hi + 1),
+            lo.new_tensor(float("nan")),
+            lo.new_tensor(float("-inf")),
+            hi.new_tensor(float("inf")),
+        ]
+    ).reshape(-1, 1)
+    ref = torch._histogramdd_from_bin_cts(points, [4], range=bounds)
+    assert ref.tolist() == [1.0, 0.0, 0.0, 1.0]
+    res = flag_gems._histogramdd_from_bin_cts(
+        points.to(flag_gems.device), [4], range=bounds
+    )
+    utils.gems_assert_equal(res.to(ref.device), ref)
+
+
+@pytest.mark.histogramdd_from_bin_cts
+@pytest.mark.parametrize(
+    "lo,width", [(-14.25, 1.5), (3.125, 1.75), (32768.0, 0.015625)]
+)
+@_check_ascend_fp64_lowering
+def test_histogramdd_from_bin_cts_uniform_edge_neighbors(lo, width):
+    """A rounded arithmetic estimate must not decide which side of an edge wins."""
+    nbins = 20
+    bounds = [lo, lo + nbins * width]
+    edges = torch.linspace(*bounds, nbins + 1, dtype=torch.float32)
+    points = torch.cat(
+        [
+            edges,
+            torch.nextafter(edges, torch.full_like(edges, -float("inf"))),
+            torch.nextafter(edges, torch.full_like(edges, float("inf"))),
+            edges.new_tensor(
+                [-3e38, 3e38, -0.0, 0.0, -float("inf"), float("inf"), float("nan")]
+            ),
+        ]
+    ).reshape(-1, 1)
+    # Distinct integer weights expose opposite misplacements that cancel in counts.
+    weight = torch.arange(1, len(points) + 1, dtype=torch.float32)
+    ref = torch._histogramdd_from_bin_cts(points, [nbins], range=bounds, weight=weight)
+    res = flag_gems._histogramdd_from_bin_cts(
+        points.to(flag_gems.device),
+        [nbins],
+        range=bounds,
+        weight=weight.to(flag_gems.device),
+    )
+    utils.gems_assert_equal(res.to(ref.device), ref)
+
+
+@pytest.mark.histogramdd_from_bin_cts
+@pytest.mark.parametrize("nbins", [4, 20, 24])
+@_check_ascend_fp64_lowering
+def test_histogramdd_from_bin_cts_changing_ranges(nbins):
+    """Changing grids, even from arithmetic to scan, must reuse compiled code."""
+    points = torch.tensor([[-0.8], [-0.1], [0.25], [0.9], [1.2]], dtype=torch.float32)
+    inp = points.to(flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        backend = import_module(flag_gems._histogramdd_from_bin_cts.__module__)
+        kernels = [
+            kernel
+            for name, kernel in vars(backend).items()
+            if name.endswith("index_kernel")
+        ]
+        assert kernels
+
+    ranges = [[-0.85 + i * 0.3, 0.65 + i * 0.2] for i in range(4)]
+    ranges.extend([[-1.5, -1.5 + nbins * 0.125], [-7.0, -7.0 + nbins * 1.75]])
+    for i, bounds in enumerate(ranges):
+        ref = torch._histogramdd_from_bin_cts(points, [nbins], range=bounds)
+        res = flag_gems._histogramdd_from_bin_cts(inp, [nbins], range=bounds)
+        utils.gems_assert_equal(res.to(ref.device), ref)
+        if flag_gems.vendor_name == "kunlunxin":
+            entries = sum(len(cache) for k in kernels for cache in k.kernel_cache)
+            if i == 0:
+                warm_entries = entries
+            else:
+                assert entries == warm_entries
+
+
+@pytest.mark.histogramdd_from_bin_cts
+@_check_ascend_fp64_lowering
+def test_histogramdd_from_bin_cts_varying_bin_layout():
+    """A padded edge row ends at its own right edge, not the longest row's."""
+    points = torch.tensor(
+        [[-0.1, 0.3], [-0.1, 0.6], [0.25, 0.9], [0.9, 1.2]], dtype=torch.float32
+    )
+    inp = points.to(flag_gems.device)
+    bounds = [-0.1, 1.0, 0.3, 1.2]
+    for bins in ([4, 2], [4, 3], [3, 4]):
+        ref = torch._histogramdd_from_bin_cts(points, bins, range=bounds)
+        res = flag_gems._histogramdd_from_bin_cts(inp, bins, range=bounds)
+        utils.gems_assert_equal(res.to(ref.device), ref)
+
+
+@pytest.mark.histogramdd_from_bin_cts
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_auto_range_constant_dim():
     """A dimension whose min == max is expanded to (min - 0.5, max + 0.5)."""
     inp = torch.tensor(
@@ -214,6 +372,7 @@ def test_histogramdd_from_bin_cts_auto_range_constant_dim():
 
 
 @pytest.mark.histogramdd_from_bin_cts
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_empty_input():
     inp = torch.empty(0, 2, dtype=torch.float32, device=flag_gems.device)
     ref_inp = _to_cpu_ref(inp)
@@ -275,6 +434,7 @@ def test_histogramdd_from_bin_cts_range_bound_formatting():
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("row", [0, 150, 299])
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_auto_range_must_be_finite(bad, row):
     """A non-finite auto-range must raise like ATen.
 
@@ -299,6 +459,7 @@ def test_histogramdd_from_bin_cts_auto_range_must_be_finite(bad, row):
 
 
 @pytest.mark.histogramdd_from_bin_cts
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_finite_auto_range_unchanged():
     """The finiteness check must not reject ordinary finite data."""
     inp = torch.randn(300, 3, dtype=torch.float32, device=flag_gems.device)
@@ -312,6 +473,7 @@ def test_histogramdd_from_bin_cts_finite_auto_range_unchanged():
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("col", [0, 1, 2])
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_auto_range_reports_lowest_dimension(bad, col):
     """The reported dimension is the lowest offending one, not just any of them.
 
@@ -336,6 +498,7 @@ def test_histogramdd_from_bin_cts_auto_range_reports_lowest_dimension(bad, col):
 
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("nbins", [1, 2, 3, 4, 5, 7, 10])
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_zero_width_explicit_range(nbins):
     """An explicit zero-width range is widened, not folded into the last bin.
 
@@ -411,6 +574,7 @@ def test_histogramdd_from_bin_cts_finite_check_precedes_min_max():
 
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("nbins", [4, 5, 7])
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_zero_width_explicit_range_2d(nbins):
     """One degenerate dimension must not disturb the other dimension's binning."""
     pts = torch.tensor(
@@ -427,6 +591,7 @@ def test_histogramdd_from_bin_cts_zero_width_explicit_range_2d(nbins):
 
 
 @pytest.mark.histogramdd_from_bin_cts
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_zero_width_edges_match_linspace():
     """The widened edges themselves must match ATen's ``linspace(lo-.5, hi+.5)``.
 
@@ -455,6 +620,7 @@ def test_histogramdd_from_bin_cts_zero_width_edges_match_linspace():
 @pytest.mark.histogramdd_from_bin_cts_out
 @pytest.mark.parametrize("shape", HIST_SHAPES)
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_out(shape, dtype):
     bins = _bins_for(shape)
     ndim = shape[-1]
@@ -477,6 +643,7 @@ def test_histogramdd_from_bin_cts_out(shape, dtype):
 
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_out_weighted_density(dtype):
     # Exercise the .out path with weight + density: the returned tensor and the
     # in-place ``out`` buffer must both match the CPU reference. Grouped under
@@ -507,6 +674,7 @@ def test_histogramdd_from_bin_cts_out_weighted_density(dtype):
 
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_bin_boundary_precision(dtype):
     """Points sitting exactly on a bin edge, and one ulp either side of it.
 
@@ -543,6 +711,7 @@ def test_histogramdd_from_bin_cts_bin_boundary_precision(dtype):
 
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_density_zero_total(dtype):
     """density with a zero total count must not be forced to zero.
 
@@ -573,6 +742,7 @@ def test_histogramdd_from_bin_cts_density_zero_total(dtype):
 
 @pytest.mark.histogramdd_from_bin_cts
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_density_cancelling_weights(dtype):
     """Weights that cancel to zero give infinities, with the signs preserved."""
     rng = [0.0, 1.0, 0.0, 1.0]
@@ -597,6 +767,7 @@ def test_histogramdd_from_bin_cts_density_cancelling_weights(dtype):
 
 @pytest.mark.histogramdd_from_bin_cts_out
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_out_resize(dtype):
     """A mis-shaped out is resized in place and the caller's object is returned."""
     inp = _make_input((256, 2), dtype, flag_gems.device)
@@ -616,15 +787,64 @@ def test_histogramdd_from_bin_cts_out_resize(dtype):
 def test_histogramdd_from_bin_cts_out_dtype_mismatch():
     """A dtype mismatch raises rather than being silently cast or re-bound."""
     inp = _make_input((64, 2), torch.float32, flag_gems.device)
-    out = torch.empty((3, 3), dtype=torch.float64, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # This backend silently materialises float64 storage as float32, so
+        # ``torch.empty(..., dtype=torch.float64, device=...)`` yields a float32
+        # tensor and no mismatch would exist to reject. Use a device-real dtype
+        # (float16) as the mismatched buffer instead; ATen rejects it the same
+        # way ("Expected out tensor to have dtype float, but got c10::Half").
+        out = torch.empty((3, 3), dtype=torch.float16, device=flag_gems.device)
+    else:
+        out = torch.empty((3, 3), dtype=torch.float64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="dtype"):
         flag_gems._histogramdd_from_bin_cts_out(
             inp, [3, 3], range=_range_for(2), out=out
         )
 
 
+# Regressions for the Kunlunxin override's per-bin density normalization
+# and contiguous scratch buffer for dense transposed outputs.
+if flag_gems.vendor_name == "kunlunxin":
+
+    @pytest.mark.histogramdd_from_bin_cts
+    @pytest.mark.parametrize(
+        "lo,hi,nbins", [(12345.0, 12345.1, 4), (10000.0, 10001.0, 20)]
+    )
+    def test_histogramdd_from_bin_cts_density_rounded_widths(lo, hi, nbins):
+        """A large offset makes adjacent fp32 bin widths measurably different."""
+        edges = torch.linspace(lo, hi, nbins + 1, dtype=torch.float32)
+        points = torch.cartesian_prod(edges, edges)
+        bins = [nbins, nbins]
+        bounds = [lo, hi] * 2
+        ref = torch._histogramdd_from_bin_cts(points, bins, range=bounds, density=True)
+        res = flag_gems._histogramdd_from_bin_cts(
+            points.to(flag_gems.device), bins, range=bounds, density=True
+        )
+        _assert_close(res, ref, torch.float32)
+
+    @pytest.mark.histogramdd_from_bin_cts_out
+    @pytest.mark.parametrize("density", [False, True])
+    def test_histogramdd_from_bin_cts_out_transposed(density):
+        """A dense transpose keeps its strides under empty_like, unlike a slice."""
+        points = torch.tensor([[0.0, 0.0], [0.0, 2.0], [1.0, 1.0]], dtype=torch.float32)
+        bins = [2, 3]
+        bounds = [0.0, 1.0, 0.0, 3.0]
+        ref = torch._histogramdd_from_bin_cts(
+            points, bins, range=bounds, density=density
+        )
+        out = torch.empty((3, 2), dtype=torch.float32, device=flag_gems.device).t()
+        assert not out.is_contiguous()
+        res = flag_gems._histogramdd_from_bin_cts_out(
+            points.to(flag_gems.device), bins, range=bounds, density=density, out=out
+        )
+        assert res is out
+        assert out.stride() == (1, 2)
+        _assert_close(out, ref, torch.float32)
+
+
 @pytest.mark.histogramdd_from_bin_cts_out
 @pytest.mark.parametrize("dtype", HIST_DTYPES)
+@_check_ascend_fp64_lowering
 def test_histogramdd_from_bin_cts_out_non_contiguous(dtype):
     """A non-contiguous out of the right shape is accepted, as in ATen."""
     inp = _make_input((256, 2), dtype, flag_gems.device)

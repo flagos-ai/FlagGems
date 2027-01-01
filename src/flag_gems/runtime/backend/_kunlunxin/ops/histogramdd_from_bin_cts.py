@@ -17,22 +17,32 @@
 
 The generic op parallelises over points and accumulates into the histogram with
 global atomics. Same-address atomic accumulation is lossy on this backend
-(``atomic-sim``), so this override parallelises over output bins instead: one
-program owns one flattened bin, scans every point, and reduces locally.
+(``atomic-sim``) and a scalar read-modify-write into global memory is not
+coherent across the cores of a cluster either, so nothing may scatter into the
+output. This override therefore splits the operator into two atomic-free passes,
+each with exactly one writer per output element:
 
-The binning kernel therefore costs O(num_bins * M * N * MAX_EDGES) rather than
-O(M * N): the launch grid is (num_bins,), so the cost scales with the bin grid as
-well as with the point count. Intended performance envelope: the shapes
-``torch.histogramdd`` is used with in practice -- large point clouds over a
-coarse bin grid, i.e. ``num_bins`` up to ~8k (``20 ** N`` bins for ``N <= 3``)
-with M in the 1e3..1e6 range. That is the matrix
-``benchmark/test_histogramdd_from_bin_cts.py`` covers (``bins=[20] * N``). A large
-bin grid over a small point cloud falls outside the envelope: the per-bin scan of
-the points then dominates the actual histogramming work.
+1. **index pass** -- one program per tile of points derives each point's
+   row-major linear bin index (one boundary comparison per coordinate on
+   exactly reconstructible short grids, an edge scan otherwise) and writes
+   it to an int32 scratch buffer, using ``-1`` for points that fall outside the
+   range (including NaN and the NaN padding rows).
+2. **count pass** -- one program owns a *group* of ``BINS_PER_PROGRAM`` flattened
+   bins, walks the index buffer and accumulates ``idx == bin`` per lane. The cost
+   is ``O(num_bins * M)`` int32 compares, which is the intrinsic price of
+   "one writer per output bin" without atomics; ``BINS_PER_PROGRAM`` amortises
+   each loaded index over several compares.
+
+``num_bins`` for the shapes ``torch.histogramdd`` is used with in practice is at
+most ``20 ** 3 = 8000``; the counting pass dominates there (the index pass is two
+orders of magnitude cheaper), which is why the kernel group size and tile are
+tuned for it.
 """
 
 import logging
 import math
+from ctypes import c_float
+from functools import lru_cache
 
 import torch
 import triton
@@ -51,125 +61,353 @@ import builtins as _builtins  # noqa: E402
 
 @libentry()
 @triton.jit
-def histogramdd_from_bin_cts_kernel(
-    inp_ptr,  # (M, N) contiguous float input
-    weight_ptr,  # (M,) contiguous weights, or None
-    out_ptr,  # (num_bins,) flattened histogram buffer (accumulator)
-    M,  # padded row count (a multiple of BLOCK_SIZE)
-    REAL_M,  # original point count; rows >= REAL_M are padding
-    N,
-    left_ptr,  # (N,) left edges
-    right_ptr,  # (N,) right edges
-    edges_ptr,  # (N, MAX_EDGES) per-dimension bin edges, row-padded
-    strides_ptr,  # (N,) row-major strides in bins
-    bins_ptr,  # (N,) number of bins per dim
+def histogramdd_index_kernel(
+    inp_ptr,  # (MPAD, N) contiguous float input; rows >= REAL_M are NaN padding
+    idx_ptr,  # (MPAD,) out: flattened bin index, -1 for dropped points
+    edges_ptr,  # (N, MAX_EDGES) per-dimension bin edges, row-padded with +inf
+    params_ptr,  # (2N,) int64: [stride(n), nbins(n)] packed in one upload
     MAX_EDGES: tl.constexpr,
     N_CONST: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
     ACC_DTYPE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Compute a multi-dimensional histogram from bin counts.
+    """Map every point to its flattened row-major bin index (index pass).
 
-    One program computes one flattened bin: it scans every point, derives the
-    point's row-major bin index the same way ATen does (an upper-bound search
-    over the materialised ``linspace`` edges), and accumulates the matching
-    contributions locally. There are no global atomics -- concurrent same-address
-    ``atomic_add`` is lossy on this backend (``atomic-sim``), so a per-bin
-    reduction is used instead. Accumulation runs in fp64 so large point clouds
-    and fp64 inputs stay exact; the result is narrowed on the store.
+    One program handles BLOCK_SIZE points; the tile is padded with NaN rows so
+    there is never a partial (tail) masked load, which this backend handles
+    unreliably. A point that is outside any dimension's ``[left, right]`` range,
+    or whose coordinate is NaN/Inf, is written as ``-1`` so the counting pass can
+    drop it with a single integer compare.
+
+    Bin placement is ATen's ``count(edges <= coord) - 1`` over the materialised
+    ``linspace`` edges, evaluated by scanning the (small) edge slab with uniform
+    scalar loads -- a per-lane gather / binary search does not lower here.
     """
-    bin_id = ext.program_id(0)
-    acc = tl.zeros((), dtype=ACC_DTYPE)
+    pid = ext.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    linear = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    keep_all = tl.full((BLOCK_SIZE,), 1, dtype=tl.int32)
 
-    for start in range(0, M, BLOCK_SIZE):
-        # M is pre-padded to a multiple of BLOCK_SIZE, so there are no partial
-        # (tail) blocks and no masked loads -- the tail masked-load is
-        # unreliable on this backend. Padding rows are dropped by REAL_M, not by
-        # their NaN value: unordered (NaN) comparisons are not reliable on every
-        # compiler this kernel ships to, and a NaN row that compares true would
-        # land in the last bin and inflate it by up to BLOCK_SIZE.
-        offs = start + tl.arange(0, BLOCK_SIZE)
-        valid = offs < REAL_M
-        linear_idx = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
+    for d in tl.static_range(N_CONST):
+        coord = tl.load(inp_ptr + offs * N_CONST + d).to(ACC_DTYPE)
+        nbins = tl.load(params_ptr + N_CONST + d).to(tl.int32)
+        stride = tl.load(params_ptr + d).to(tl.int32)
 
-        # Walk over each dimension (unrolled at compile time via N_CONST).
-        for d in range(N_CONST):
-            coord = tl.load(inp_ptr + offs * N_CONST + d).to(ACC_DTYPE)
-            left = tl.load(left_ptr + d).to(ACC_DTYPE)
-            right = tl.load(right_ptr + d).to(ACC_DTYPE)
-            nbins = tl.load(bins_ptr + d)
-            stride = tl.load(strides_ptr + d)
-
-            # ATen compares in the input dtype, so keep the comparisons in
-            # ACC_DTYPE (fp32 for fp32 inputs; fp64 is downcast to fp32 on this
-            # backend anyway).
-            coord_cmp = coord
-            left_cmp = left
-            right_cmp = right
-
-            # Only count points inside [left, right]. A NaN coordinate must fail
-            # the range test, but an unordered float compare is not reliable on
-            # every compiler this kernel ships to (it can be folded to true), so
-            # drop NaN coordinates with an integer bit-pattern test first.
-            if ACC_DTYPE == tl.float64:
-                abs_bits = coord_cmp.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF
-                not_nan = abs_bits <= 0x7FF0000000000000
-            else:
-                abs_bits = coord_cmp.to(tl.int32, bitcast=True) & 0x7FFFFFFF
-                not_nan = abs_bits <= 0x7F800000
-            in_range = not_nan & (coord_cmp >= left_cmp) & (coord_cmp <= right_cmp)
-            valid = valid & in_range
-
-            # Last edge <= coord, i.e. ATen's upper_bound - 1. Padding lanes hold
-            # +inf and never count for a finite coord.
-            row = edges_ptr + d * MAX_EDGES
-            bin_idx = tl.full((BLOCK_SIZE,), -1, dtype=tl.int32)
-            for e in tl.static_range(MAX_EDGES):
+        row = edges_ptr + d * MAX_EDGES
+        # Use the actual first and last edges, rounded in the input dtype.
+        left = tl.load(row).to(ACC_DTYPE)
+        right = tl.load(row + nbins).to(ACC_DTYPE)
+        bin_idx = tl.zeros((BLOCK_SIZE,), dtype=tl.int32) - 1
+        if MAX_EDGES > 24:
+            # Unrolling long rows makes compilation prohibitively expensive.
+            # The runtime row length excludes padding but includes both ends.
+            for e in range(0, nbins + 1):
                 edge = tl.load(row + e).to(ACC_DTYPE)
-                bin_idx = tl.where(edge <= coord_cmp, bin_idx + 1, bin_idx)
-
-            # The rightmost bin is inclusive of its right edge.
-            nbins_i32 = nbins.to(tl.int32)
-            bin_idx = tl.where(bin_idx >= nbins_i32, nbins_i32 - 1, bin_idx)
-            bin_idx = tl.where(bin_idx < 0, 0, bin_idx)
-
-            linear_idx = linear_idx + bin_idx.to(tl.int64) * stride
-
-        if HAS_WEIGHT:
-            contrib = tl.load(weight_ptr + offs).to(ACC_DTYPE)
+                bin_idx = tl.where(edge <= coord, bin_idx + 1, bin_idx)
         else:
-            contrib = tl.full((BLOCK_SIZE,), 1.0, dtype=ACC_DTYPE)
+            for e in tl.static_range(MAX_EDGES):
+                # Padding is +inf and never compares <= a finite coordinate.
+                edge = tl.load(row + e).to(ACC_DTYPE)
+                bin_idx = tl.where(edge <= coord, bin_idx + 1, bin_idx)
 
-        hit = (linear_idx == bin_id.to(tl.int64)) & valid
-        # Avoid tl.where inside the reduction: that pattern miscompiles on this
-        # backend. Multiply by the hit mask instead (0.0 / 1.0), then sum.
-        acc += tl.sum(contrib * hit.to(ACC_DTYPE), axis=0)
+        # The rightmost bin is inclusive of its right edge.
+        bin_idx = tl.where(bin_idx >= nbins, nbins - 1, bin_idx)
+        bin_idx = tl.where(bin_idx < 0, 0, bin_idx)
+        linear = linear + bin_idx * stride
 
-    tl.store(out_ptr + bin_id, acc)
+        # Unordered floating comparisons are unreliable on XPU. Half and
+        # bfloat16 coordinates have already been widened to fp32 above.
+        if ACC_DTYPE == tl.float64:
+            bits = coord.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF
+            finite = bits < 0x7FF0000000000000
+        else:
+            bits = coord.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+            finite = bits < 0x7F800000
+        in_range = finite & (coord >= left) & (coord <= right)
+        keep_all = keep_all * tl.where(in_range, 1, 0)
+
+    linear = tl.where(keep_all > 0, linear, -1)
+    tl.store(idx_ptr + offs, linear)
+
+
+# Keep short shared grids upload-free. Neither the edges nor the choice of
+# arithmetic vs scan belongs in the launch key, even when ranges alternate.
+_EDGE_SLOTS = 24
+
+
+@triton.jit
+def _fp32_order_key(value):
+    # Floating compares on XPU can flush either neighbour of zero to zero.
+    # Signed magnitudes preserve their order and map both signed zeros to 0.
+    raw = value.to(tl.int32, bitcast=True)
+    magnitude = raw & 0x7FFFFFFF
+    return tl.where(raw < 0, -magnitude, magnitude)
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=["width", "inv_width"] + [f"e{i}" for i in range(_EDGE_SLOTS)]
+)
+def histogramdd_uniform_index_kernel(
+    inp_ptr,
+    idx_ptr,
+    width,
+    inv_width,
+    e0,
+    e1,
+    e2,
+    e3,
+    e4,
+    e5,
+    e6,
+    e7,
+    e8,
+    e9,
+    e10,
+    e11,
+    e12,
+    e13,
+    e14,
+    e15,
+    e16,
+    e17,
+    e18,
+    e19,
+    e20,
+    e21,
+    e22,
+    e23,
+    NBINS: tl.constexpr,
+    N_CONST: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Index a shared fp32 grid using scalar kernel arguments."""
+    edges = (
+        e0,
+        e1,
+        e2,
+        e3,
+        e4,
+        e5,
+        e6,
+        e7,
+        e8,
+        e9,
+        e10,
+        e11,
+        e12,
+        e13,
+        e14,
+        e15,
+        e16,
+        e17,
+        e18,
+        e19,
+        e20,
+        e21,
+        e22,
+        e23,
+    )
+    pid = ext.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    linear = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    keep_all = tl.full((BLOCK_SIZE,), 1, dtype=tl.int32)
+
+    for d in tl.static_range(N_CONST):
+        coord = tl.load(inp_ptr + offs * N_CONST + d)
+        key = _fp32_order_key(coord)
+        finite = (coord.to(tl.int32, bitcast=True) & 0x7FFFFFFF) < 0x7F800000
+        in_range = (
+            finite
+            & (key >= _fp32_order_key(e0))
+            & (key <= _fp32_order_key(edges[NBINS]))
+        )
+        keep_all = keep_all & in_range.to(tl.int32)
+
+        if NBINS == 1:
+            bin_idx = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+        elif inv_width > 0.0:
+            # Locate the nearest *interior* boundary. With <24 bins the
+            # estimate is accurate to much less than half a bin. Thus the
+            # answer is k-1 or k, decided by the exact edge, not the estimate.
+            # Clipping to interior edges also includes the final endpoint.
+            safe = tl.where(in_range, coord, e0)
+            near = (safe - e0) * inv_width + 0.5
+            k = tl.minimum(tl.maximum(near, 1.0), NBINS - 1.0).to(tl.int32)
+            edge = e0 + k.to(tl.float32) * width
+            bin_idx = k - (key < _fp32_order_key(edge)).to(tl.int32)
+        else:
+            bin_idx = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+            for e in tl.static_range(1, NBINS):
+                bin_idx += (key >= _fp32_order_key(edges[e])).to(tl.int32)
+
+        linear = linear * NBINS + bin_idx
+
+    linear = tl.where(keep_all > 0, linear, -1)
+    tl.store(idx_ptr + offs, linear)
 
 
 @libentry()
 @triton.jit
-def histogramdd_density_kernel(
-    hist_ptr,  # (num_bins,) counts in ACC_DTYPE
-    out_ptr,  # (num_bins,) density output (input dtype)
-    scale_ptr,  # () scalar: 1 / (total_count * bin_volume)
-    num_bins,
+def histogramdd_count_kernel(
+    idx_ptr,  # (MPAD,) flattened bin index, -1 for dropped points
+    out_ptr,  # (num_bins,) flattened histogram buffer
+    NCHUNK,  # number of BLOCK_SIZE chunks in idx
     ACC_DTYPE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Normalize counts into a density: density[i] = count[i] / (total * volume)."""
+    """Count per-point indices into the histogram, one writer per bin.
+
+    One program owns one flattened bin and walks the whole index buffer. The
+    64-bit-typed ``bin_id`` is folded into the compare as a typed constant
+    vector so the legalizer sees a single width.
+    """
+    bin_id = ext.program_id(0)
+    target = tl.full((BLOCK_SIZE,), 0, dtype=tl.int32) + bin_id
+    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    for c in range(0, NCHUNK):
+        idx = tl.load(idx_ptr + c * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE))
+        acc += (idx == target).to(tl.int32)
+    tl.store(out_ptr + bin_id, tl.sum(acc, axis=0).to(ACC_DTYPE))
+
+
+@libentry()
+@triton.jit
+def histogramdd_count4_kernel(
+    idx_ptr,  # (MPAD,) flattened bin index, -1 for dropped points
+    out_ptr,  # (num_bins,) flattened histogram buffer
+    NCHUNK,  # number of BLOCK_SIZE chunks in idx
+    ACC_DTYPE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Four bins per program: every loaded index feeds four compares.
+
+    The compare pass is ``num_bins * MPAD`` lanes, so amortising each 16-bit load
+    over four bins is what keeps the pass affordable. All four accumulators are
+    plain 1-D int32 tiles; a 2-D ``(bins, points)`` compare tile is rejected by
+    the legalizer on this backend.
+    """
     pid = ext.program_id(0)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offset < num_bins
-    count = tl.load(hist_ptr + offset, mask=mask, other=0.0)
-    scale = tl.load(scale_ptr)
-    # Stay in ACC_DTYPE so an fp64 histogram keeps full precision, and so a
-    # non-finite scale (see the density notes in the host function) propagates
-    # exactly as ATen's division does.
-    density = count.to(ACC_DTYPE) * scale.to(ACC_DTYPE)
-    tl.store(out_ptr + offset, density, mask=mask)
+    t0 = tl.full((BLOCK_SIZE,), 0, dtype=tl.int32) + pid * 4
+    t1 = tl.full((BLOCK_SIZE,), 1, dtype=tl.int32) + t0
+    t2 = tl.full((BLOCK_SIZE,), 2, dtype=tl.int32) + t0
+    t3 = tl.full((BLOCK_SIZE,), 3, dtype=tl.int32) + t0
+    a0 = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    a1 = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    a2 = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    a3 = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    for c in range(0, NCHUNK):
+        idx = tl.load(idx_ptr + c * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE))
+        a0 += (idx == t0).to(tl.int32)
+        a1 += (idx == t1).to(tl.int32)
+        a2 += (idx == t2).to(tl.int32)
+        a3 += (idx == t3).to(tl.int32)
+    base = pid * 4
+    tl.store(out_ptr + base + 0, tl.sum(a0, axis=0).to(ACC_DTYPE))
+    tl.store(out_ptr + base + 1, tl.sum(a1, axis=0).to(ACC_DTYPE))
+    tl.store(out_ptr + base + 2, tl.sum(a2, axis=0).to(ACC_DTYPE))
+    tl.store(out_ptr + base + 3, tl.sum(a3, axis=0).to(ACC_DTYPE))
+
+
+@libentry()
+@triton.jit
+def histogramdd_wcount4_kernel(
+    idx_ptr,  # (MPAD,) flattened bin index, -1 for dropped points
+    w_ptr,  # (MPAD,) per-point weight (0 for padding rows)
+    out_ptr,  # (num_bins,) flattened histogram buffer
+    NCHUNK,  # number of BLOCK_SIZE chunks in idx
+    ACC_DTYPE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Weighted variant of the four-bins-per-program counting pass.
+
+    Same compare structure as ``histogramdd_count4_kernel`` but every hit adds
+    the point's weight; still one writer per bin, so no atomic is involved.
+    """
+    pid = ext.program_id(0)
+    t0 = tl.full((BLOCK_SIZE,), 0, dtype=tl.int32) + pid * 4
+    t1 = tl.full((BLOCK_SIZE,), 1, dtype=tl.int32) + t0
+    t2 = tl.full((BLOCK_SIZE,), 2, dtype=tl.int32) + t0
+    t3 = tl.full((BLOCK_SIZE,), 3, dtype=tl.int32) + t0
+    zero = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    a0 = zero
+    a1 = zero
+    a2 = zero
+    a3 = zero
+    for c in range(0, NCHUNK):
+        off = c * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        idx = tl.load(idx_ptr + off)
+        w = tl.load(w_ptr + off)
+        h0 = tl.where(idx == t0, w, 0.0)
+        h1 = tl.where(idx == t1, w, 0.0)
+        h2 = tl.where(idx == t2, w, 0.0)
+        h3 = tl.where(idx == t3, w, 0.0)
+        a0 += h0
+        a1 += h1
+        a2 += h2
+        a3 += h3
+    base = pid * 4
+    tl.store(out_ptr + base + 0, tl.sum(a0, axis=0).to(ACC_DTYPE))
+    tl.store(out_ptr + base + 1, tl.sum(a1, axis=0).to(ACC_DTYPE))
+    tl.store(out_ptr + base + 2, tl.sum(a2, axis=0).to(ACC_DTYPE))
+    tl.store(out_ptr + base + 3, tl.sum(a3, axis=0).to(ACC_DTYPE))
+
+
+@libentry()
+@triton.jit
+def histogramdd_wcount_kernel(
+    idx_ptr,  # (MPAD,) flattened bin index, -1 for dropped points
+    w_ptr,  # (MPAD,) per-point weight (0 for padding rows)
+    out_ptr,  # (num_bins,) flattened histogram buffer
+    NCHUNK,  # number of BLOCK_SIZE chunks in idx
+    ACC_DTYPE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Weighted variant of the one-bin-per-program counting pass."""
+    bin_id = ext.program_id(0)
+    target = tl.full((BLOCK_SIZE,), 0, dtype=tl.int32) + bin_id
+    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    for c in range(0, NCHUNK):
+        off = c * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        idx = tl.load(idx_ptr + off)
+        w = tl.load(w_ptr + off)
+        acc += tl.where(idx == target, w, 0.0)
+    tl.store(out_ptr + bin_id, tl.sum(acc, axis=0).to(ACC_DTYPE))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["num_bins", "width"])
+def histogramdd_density_kernel(
+    hist_ptr,
+    out_ptr,
+    total_ptr,
+    edges_ptr,
+    params_ptr,
+    num_bins,
+    width,
+    N_CONST: tl.constexpr,
+    MAX_EDGES: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Normalize by the total, then each actual bin width in axis order."""
+    offset = ext.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    safe = tl.minimum(offset, num_bins - 1).to(tl.int32)
+    count = tl.load(hist_ptr + safe).to(ACC_DTYPE)
+    total = tl.load(total_ptr).to(ACC_DTYPE)
+    density = count / total
+    for d in tl.static_range(N_CONST):
+        if MAX_EDGES == 0:
+            # Shared fp32 grid with identical widths after rounding.
+            density = density / width
+        else:
+            stride = tl.load(params_ptr + d).to(tl.int32)
+            nbins = tl.load(params_ptr + N_CONST + d).to(tl.int32)
+            edge = d * MAX_EDGES + (safe // stride) % nbins
+            left = tl.load(edges_ptr + edge).to(ACC_DTYPE)
+            right = tl.load(edges_ptr + (edge + 1)).to(ACC_DTYPE)
+            density = density / (right - left)
+    tl.store(out_ptr + offset, density, mask=offset < num_bins)
 
 
 @libentry()
@@ -199,10 +437,7 @@ def histogramdd_col_range_kernel(
         nan_seen = 0
         inf_seen = 0
 
-        # Scalar accumulation over rows avoids tt.reduce, which is not reliably
-        # legalised on this backend for 1D tiles. M is small here (auto-range is
-        # only exercised by the accuracy tests, never the benchmark, whose inputs
-        # always pass an explicit range).
+        # Scalar accumulation avoids unreliable strided tile reductions.
         for r in range(0, M):
             v = tl.load(inp_ptr + r * N + d).to(ACC_DTYPE)
             if r < real_M:
@@ -243,96 +478,84 @@ def histogramdd_col_range_kernel(
 
 
 @libentry()
-@triton.jit
-def histogramdd_bin_geometry_kernel(
-    left_ptr,  # (N,) left edges
-    right_ptr,  # (N,) right edges
-    bins_ptr,  # (N,) bins per dimension
-    width_ptr,  # (N,) out: right - left
-    bin_width_ptr,  # (N,) out: width / bins (width == 0 -> 1)
-    N,
-    ACC_DTYPE: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """Derive per-dimension widths and bin widths on the device.
-
-    Keeps this off the host, so no ``.item()`` per dimension is needed to build the
-    kernel arguments.
-    """
-    cols = ext.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = cols < N
-    left = tl.load(left_ptr + cols, mask=mask, other=0.0).to(ACC_DTYPE)
-    right = tl.load(right_ptr + cols, mask=mask, other=0.0).to(ACC_DTYPE)
-    nbins = tl.load(bins_ptr + cols, mask=mask, other=1).to(ACC_DTYPE)
-
-    width = right - left
-    # Guard a zero width so the division in the binning kernel stays finite; such
-    # points only match the ``coord == right`` branch there anyway.
-    safe = tl.where(width == 0, 1.0, width)
-    tl.store(width_ptr + cols, width, mask=mask)
-    tl.store(bin_width_ptr + cols, safe / nbins, mask=mask)
-
-
-@libentry()
-@triton.jit
-def histogramdd_total_scale_kernel(
-    hist_ptr,  # (num_bins,) counts
-    log_width_ptr,  # () log of the absolute bin volume
-    sign_ptr,  # () sign of the bin volume
-    scale_ptr,  # () out: 1 / (total_count * bin_volume)
+@triton.jit(do_not_specialize=["num_bins"])
+def histogramdd_total_kernel(
+    hist_ptr,
+    total_ptr,
     num_bins,
     ACC_DTYPE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Sum the histogram and turn it into the density scale, entirely on device.
-
-    Replaces the host ``hist_acc.sum().item()``. The bin volume is accumulated in
-    the log domain and re-exponentiated so a many-dimensional product cannot
-    overflow before the division. The division is left unguarded on purpose: ATen
-    divides straight through, so a zero total yields inf/nan and those must
-    propagate (see the density notes in the host function).
-    """
+    """Sum counts on device. A zero total must still produce Inf/NaN."""
     total = tl.zeros((), dtype=ACC_DTYPE)
     for base in range(0, num_bins, BLOCK_SIZE):
         offs = base + tl.arange(0, BLOCK_SIZE)
-        m = offs < num_bins
-        total += tl.sum(tl.load(hist_ptr + offs, mask=m, other=0.0).to(ACC_DTYPE))
-
-    # The bin volume arrives already reduced (a signed magnitude in the log domain)
-    # because it depends only on the bins list and the edges, not on the data.
-    log_vol = tl.load(log_width_ptr).to(ACC_DTYPE)
-    sign = tl.load(sign_ptr).to(ACC_DTYPE)
-    bin_volume = sign * tl.exp(log_vol)
-    tl.store(scale_ptr, 1.0 / (total * bin_volume))
+        safe = tl.minimum(offs, num_bins - 1)
+        count = tl.load(hist_ptr + safe).to(ACC_DTYPE)
+        total += tl.sum(tl.where(offs < num_bins, count, 0.0))
+    tl.store(total_ptr, total)
 
 
-@libentry()
-@triton.jit
-def histogramdd_log_volume_kernel(
-    width_ptr,  # (N,) per-dimension width
-    bins_ptr,  # (N,) per-dimension bin count
-    log_width_ptr,  # () out: sum of log|width / bins|
-    sign_ptr,  # () out: product of the signs
-    N,
-    ACC_DTYPE: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """Reduce the per-dimension bin widths into a signed log bin volume.
+def _edge_row(lo, hi, nbins, dtype):
+    """Build edge metadata with the two-sided rounding used by ATen."""
+    half = (nbins + 1) // 2
+    if dtype == torch.float64:
+        step = (hi - lo) / nbins
+        # Python before 3.13 has no math.fma. All three denominators are
+        # powers of two: align them exactly and round just once, on division.
+        if math.isfinite(step):
+            parts = [x.as_integer_ratio() for x in (lo, hi, step)]
+            scale = max(den for _, den in parts)
+            lo_int, hi_int, step_int = (num * (scale // den) for num, den in parts)
+            return [
+                (
+                    (lo_int + i * step_int) / scale
+                    if i < half
+                    else (hi_int - (nbins - i) * step_int) / scale
+                )
+                for i in range(nbins + 1)
+            ]
+    else:
+        # Match the two fp32 roundings (difference and step), then use a
+        # double multiply-add and narrow once when packing the metadata.
+        lo, hi = c_float(lo).value, c_float(hi).value
+        step = c_float(c_float(hi - lo).value / nbins).value
+    row = [lo + i * step for i in range(half)]
+    row.extend(hi - i * step for i in range(nbins - half, -1, -1))
+    return row
 
-    Accumulating ``log|width / bins|`` and tracking the sign separately keeps a
-    high-dimensional product from overflowing or underflowing before the division
-    in ``histogramdd_total_scale_kernel``.
-    """
-    offs = tl.arange(0, BLOCK_N)
-    m = offs < N
-    width = tl.load(width_ptr + offs, mask=m, other=1.0).to(ACC_DTYPE)
-    nbins = tl.load(bins_ptr + offs, mask=m, other=1).to(ACC_DTYPE)
-    per_dim = width / nbins
-    # Masked lanes contribute log(1) == 0 to the sum and +1 to the sign product.
-    mag = tl.where(m, tl.abs(per_dim), 1.0)
-    tl.store(log_width_ptr, tl.sum(tl.log(mag), axis=0))
-    negatives = tl.sum(tl.where(m & (per_dim < 0), 1, 0), axis=0)
-    tl.store(sign_ptr, tl.where(negatives % 2 == 0, 1.0, -1.0).to(ACC_DTYPE))
+
+def _exact_inv_width(row, width):
+    """Return a runtime reciprocal, or zero to select the edge scan."""
+    tiny = 2.0**-126
+    # Keep the reciprocal normal and any flushed coordinate or subtraction
+    # smaller than a quarter bin. Repeated edges must use the scan as well.
+    if width is None or not 4 * tiny <= width <= 1 / tiny:
+        return 0.0
+    lo = row[0]
+    # Compare in exact integer units so a tiny offset lost even in a Python
+    # double sum cannot pass. Check products too: FMA contraction is optional.
+    scale = max(lo.as_integer_ratio()[1], width.as_integer_ratio()[1])
+    start, step = int(lo * scale), int(width * scale)
+    for k, edge in enumerate(row):
+        if (edge and abs(edge) < tiny) or edge * scale != start + k * step:
+            return 0.0
+        if c_float(k * width).value != k * width:
+            return 0.0
+    return c_float(1.0 / width).value
+
+
+@lru_cache(maxsize=64)
+def _uniform_edges(lo, hi, nbins):
+    # Bounded host metadata cache only; a miss never specializes on the range.
+    row = tuple(c_float(x).value for x in _edge_row(lo, hi, nbins, torch.float32))
+    # Nominally equal intervals can differ by an ulp or more after rounding.
+    width = row[1] - row[0]
+    if any(b - a != width for a, b in zip(row, row[1:])):
+        width = None
+    inv_width = _exact_inv_width(row, width)
+    edges = row + (float("inf"),) * (_EDGE_SLOTS - len(row))
+    return edges, width, inv_width
 
 
 def _format_bound(value):
@@ -346,12 +569,17 @@ def _format_bound(value):
 
 
 def _resolve_range(inp, range_, N, acc_dtype):
-    """Return (lefts, rights) tensors of shape (N,) on the input device.
+    """Return ``(lefts, rights, host_bounds)`` for the input device.
 
-    The edges are always carried in float64, whatever the input dtype: an explicit
-    ``range`` arrives as Python doubles and ATen derives the (fp32) bin edges from
-    those doubles, so narrowing the endpoints up front would perturb the bin edges
-    by an ulp and misplace points that sit exactly on one.
+    ``lefts``/``rights`` are ``(N,)`` device tensors. ``host_bounds`` is a
+    ``(lefts_host, rights_host)`` pair of Python float lists when the bounds were
+    already known on the host (an explicit ``range``), else ``None`` -- in that
+    case the caller has to bring the device-resolved bounds back for the edge
+    table. Avoiding that device->host round trip on the common explicit-range
+    path is worth it: it is one full sync per call.
+
+    Validate and widen explicit ranges before rounding the resulting edges
+    to the input dtype. No data-dependent value is a specialization key.
 
     If `range_` is None the range for each dimension is derived from the data's
     per-dimension min/max on the device, matching torch.histogramdd: a dimension
@@ -392,9 +620,9 @@ def _resolve_range(inp, range_, N, acc_dtype):
             if rng[2 * d] == rng[2 * d + 1]:
                 rng[2 * d] -= 0.5
                 rng[2 * d + 1] += 0.5
-        lefts = torch.tensor(rng[0::2], dtype=torch.float64, device=inp.device)
-        rights = torch.tensor(rng[1::2], dtype=torch.float64, device=inp.device)
-        return lefts, rights
+        # Explicit bounds stay on the host until the caller packs the edges
+        # as runtime scalar arguments or uploads the tensor of edge rows.
+        return None, None, (rng[0::2], rng[1::2])
 
     lefts = torch.empty(N, dtype=torch.float64, device=inp.device)
     rights = torch.empty(N, dtype=torch.float64, device=inp.device)
@@ -404,7 +632,7 @@ def _resolve_range(inp, range_, N, acc_dtype):
         # dimension after the degenerate-range expansion of (inf, -inf) is skipped.
         lefts.fill_(0.0)
         rights.fill_(1.0)
-        return lefts, rights
+        return lefts, rights, None
 
     BLOCK_M = 256
     # Pad to a full block so the per-column kernel has no partial (tail) masked
@@ -428,12 +656,12 @@ def _resolve_range(inp, range_, N, acc_dtype):
             padded_M,
             M,
             N,
-            ACC_DTYPE=tl.float32,
+            ACC_DTYPE=tl.float64 if acc_dtype == torch.float64 else tl.float32,
             BLOCK_M=BLOCK_M,
             SENTINEL=N,
         )
     _check_finite_auto_range(lefts, rights, nonfinite_flags, N)
-    return lefts, rights
+    return lefts, rights, None
 
 
 def _check_finite_auto_range(lefts, rights, nonfinite_flags, N):
@@ -444,7 +672,7 @@ def _check_finite_auto_range(lefts, rights, nonfinite_flags, N):
     such index identifies the offending dimension for the error message. ``%g``
     reproduces ATen's formatting.
     """
-    dim = int(nonfinite_flags.min().item())
+    dim = min(nonfinite_flags.tolist())
     if dim >= N:
         return
     raise RuntimeError(
@@ -458,8 +686,6 @@ def _histogramdd_from_bin_cts_impl(
     self, bins, *, range=None, weight=None, density=False, out=None
 ):
     """Shared implementation for the base and ``.out`` ATen variants."""
-    logger.debug("GEMS _HISTOGRAMDD_FROM_BIN_CTS")
-
     if self.ndim < 2:
         raise RuntimeError(
             "torch.histogramdd: input tensor should have at least 2 dimensions"
@@ -490,9 +716,7 @@ def _histogramdd_from_bin_cts_impl(
     M = inp.shape[0]
     out_dtype = self.dtype
 
-    # Accumulate in the input's dtype: float32 for float32 inputs and float64 for
-    # float64 inputs, so double-precision inputs keep their precision through the
-    # atomic-add reductions. (float16/bfloat16 are unsupported by the ATen op.)
+    # Keep double coordinates in fp64 and widen half/bfloat16 before bitcasts.
     acc_dtype = self.dtype
     acc_triton_dtype = tl.float64 if acc_dtype == torch.float64 else tl.float32
 
@@ -521,80 +745,69 @@ def _histogramdd_from_bin_cts_impl(
         out.zero_()
         return out
 
-    lefts, rights = _resolve_range(inp, range, N, acc_dtype)
+    lefts, rights, host_bounds = _resolve_range(inp, range, N, acc_dtype)
 
-    # Row-major stride[d] = prod(bins[d+1:]); derived from the bins list, which is
-    # already host data, so no device round-trip is involved.
-    strides_host = [1] * N
-    for d in _builtins.range(N - 2, -1, -1):
-        strides_host[d] = strides_host[d + 1] * bins_list[d + 1]
-    strides = torch.tensor(strides_host, dtype=torch.int64, device=inp.device)
-    bins_tensor = torch.tensor(bins_list, dtype=torch.int64, device=inp.device)
-
-    # Per-dimension widths and inverse bin widths are computed in a kernel: the
-    # edges may come from the data, and reading them back per dimension would both
-    # break the host-function convention and force a sync.
-    widths = torch.empty(N, dtype=torch.float64, device=inp.device)
-    bin_widths = torch.empty(N, dtype=torch.float64, device=inp.device)
-    BLOCK_N = triton.next_power_of_2(N)
-    # Edge table for the binning search: one padded row per dimension.
-    # The edges are exactly torch.linspace(left, right, nbins + 1), which is how
-    # ATen materialises its bin boundaries. We build that table on the host from
-    # the (tiny) resolved range so the boundaries are bit-identical to ATen's,
-    # then upload it. lefts/rights hold N scalars each, so the single sync is
-    # negligible; the actual histogram accumulation over the M points still runs
-    # entirely in the device kernel below.
-    max_edges = max(bins_list) + 1
-    lefts_host = lefts.detach().cpu().tolist()
-    rights_host = rights.detach().cpu().tolist()
-    edges_host = torch.full((N, max_edges), float("inf"), dtype=acc_dtype)
-    for d in _builtins.range(N):
-        # Host-side edge table: ATen materialises its bin boundaries with
-        # linspace, so reusing the same call is what keeps the edges
-        # bit-identical. Only N * (bins + 1) scalars are built here; the
-        # histogram itself is accumulated by the Triton kernel below.
-        e = torch.linspace(  # allow-torch-compute: ATen-bit-exact edges
-            lefts_host[d], rights_host[d], bins_list[d] + 1, dtype=acc_dtype
-        )
-        edges_host[d, : bins_list[d] + 1] = e
-    edges = edges_host.to(self.device)
-    with torch_device_fn.device(self.device):
-        histogramdd_bin_geometry_kernel[(triton.cdiv(N, BLOCK_N),)](
-            lefts,
-            rights,
-            bins_tensor,
-            widths,
-            bin_widths,
-            N,
-            ACC_DTYPE=tl.float64,
-            BLOCK_N=BLOCK_N,
-        )
-
-    num_bins = 1
-    for b in bins_list:
-        num_bins *= b
-
-    if density:
-        # Density rescales every count, so we need the raw counts separately.
-        hist_acc = torch.zeros(num_bins, dtype=acc_dtype, device=inp.device)
-        hist_ptr = hist_acc
+    if host_bounds is not None:
+        lefts_host, rights_host = host_bounds
     else:
-        # For the plain histogram, write straight into the output buffer: out's
-        # dtype is validated to equal the input dtype, which is also the
-        # accumulator dtype, so no final copy is needed. A non-contiguous out
-        # cannot be viewed as flat, so accumulate into a temporary instead.
-        hist_dense = out if out.is_contiguous() else torch.empty_like(out)
-        hist_dense.zero_()
-        hist_ptr = hist_dense.view(num_bins)
+        lefts_host = lefts.tolist()
+        rights_host = rights.tolist()
+
+    # All short uniform explicit fp32 grids use the same scalar ABI,
+    # including weighted and density requests. No range is hard-coded.
+    nbins = bins_list[0]
+    lo, hi = lefts_host[0], rights_host[0]
+    uniform = (
+        host_bounds is not None
+        and acc_dtype == torch.float32
+        and N <= 3
+        and nbins < _EDGE_SLOTS
+        and bins_list == [nbins] * N
+        and lefts_host == [lo] * N
+        and rights_host == [hi] * N
+    )
+    if uniform:
+        edges_arg, width, inv_width = _uniform_edges(lo, hi, nbins)
+        # Unequal widths require the actual edge rows for normalization.
+        if density and width is None:
+            uniform = False
+    if not uniform:
+        strides_host = [1] * N
+        for d in _builtins.range(N - 2, -1, -1):
+            strides_host[d] = strides_host[d + 1] * bins_list[d + 1]
+        params = torch.tensor(
+            strides_host + bins_list, dtype=torch.int64, device=inp.device
+        )
+        # Share the short scan across varying bin layouts of similar sizes.
+        max_edges = max(bins_list) + 1
+        if max_edges <= 16:
+            max_edges = triton.next_power_of_2(max_edges)
+        rows = []
+        for left, right, count in zip(lefts_host, rights_host, bins_list):
+            row = _edge_row(left, right, count, acc_dtype)
+            row.extend([float("inf")] * (max_edges - len(row)))
+            rows.append(row)
+        edges = torch.tensor(rows, dtype=acc_dtype, device=inp.device)
+
+    num_bins = out.numel()
+    # Preserve out's layout, including dense transposes: empty_like would
+    # inherit their strides and fail when viewed as a flat histogram.
+    dense = (
+        out
+        if out.is_contiguous()
+        else torch.empty(out_shape, dtype=out_dtype, device=out.device)
+    )
+    out_flat = dense.view(num_bins)
+    hist_ptr = (
+        torch.empty(num_bins, dtype=acc_dtype, device=inp.device)
+        if density
+        else out_flat
+    )
+    # Every bin has one writer unless there are no points to count.
+    if M == 0:
+        hist_ptr.zero_()
 
     if M > 0:
-        # One program per flattened bin: the grid is (num_bins,) and each program
-        # walks the M points in BLOCK_SIZE chunks, reducing into its own bin.
-        # Work therefore scales with the bin grid as well as with M (see the
-        # performance envelope in the module docstring).
-        BLOCK_SIZE = 256
-        grid = (num_bins,)
-
         has_weight = weight is not None
         if has_weight:
             weight = weight.reshape(-1).contiguous()
@@ -606,12 +819,21 @@ def _histogramdd_from_bin_cts_impl(
         else:
             weight = None
 
-        # Pad the point count up to a full block so the kernel never issues a
-        # partial (tail) masked load, which this backend handles unreliably.
-        # The padding rows are NaN (and padding weights are 0), and the kernel
-        # also masks them out by row index, so they never contribute.
-        padded_M = triton.cdiv(M, BLOCK_SIZE) * BLOCK_SIZE
-        real_M = M
+        # Both passes need full tiles: masked tail loads are unreliable. Pad
+        # short inputs to 512 rows and take the widest count tile that divides
+        # the buffer. For longer scans, keep the count loop wide but expose
+        # more index programs unless a contiguous 1-D grid is already large.
+        COUNT_TILE = 4096
+        if M <= COUNT_TILE:
+            padded_M = triton.cdiv(M, 512) * 512
+            while padded_M % COUNT_TILE:
+                COUNT_TILE //= 2
+            INDEX_BLOCK = 256
+        else:
+            padded_M = triton.cdiv(M, COUNT_TILE) * COUNT_TILE
+            INDEX_BLOCK = (
+                COUNT_TILE if N == 1 and padded_M // COUNT_TILE >= 64 else 1024
+            )
         if padded_M != M:
             padded = torch.empty((padded_M, N), dtype=inp.dtype, device=inp.device)
             padded[:M].copy_(inp)
@@ -623,86 +845,104 @@ def _histogramdd_from_bin_cts_impl(
                 )
                 padded_weight[:M].copy_(weight)
                 weight = padded_weight
-        weight_ptr = (
-            weight if has_weight else torch.empty(1, dtype=inp.dtype, device=inp.device)
-        )
-        M = padded_M
-
+        idx = torch.empty(padded_M, dtype=torch.int32, device=inp.device)
+        weight_ptr = weight if has_weight else idx
         with torch_device_fn.device(self.device):
-            histogramdd_from_bin_cts_kernel[grid](
-                inp,
-                weight_ptr,
-                hist_ptr,
-                M,
-                real_M,
-                N,
-                lefts,
-                rights,
-                edges,
-                strides,
-                bins_tensor,
-                max_edges,
-                N_CONST=N,
-                HAS_WEIGHT=has_weight,
-                ACC_DTYPE=acc_triton_dtype,
-                BLOCK_SIZE=BLOCK_SIZE,
+            # Pass 1: one flat bin index per point (-1 = dropped).
+            if uniform:
+                histogramdd_uniform_index_kernel[(padded_M // INDEX_BLOCK,)](
+                    inp,
+                    idx,
+                    width if inv_width else 0.0,
+                    inv_width,
+                    *edges_arg,
+                    NBINS=nbins,
+                    N_CONST=N,
+                    BLOCK_SIZE=INDEX_BLOCK,
+                )
+            else:
+                # TritonXPUUnrollControl fails on the runtime edge loop.
+                scan_options = {"isCloseUnrollControl": True} if max_edges > 24 else {}
+                histogramdd_index_kernel[(padded_M // INDEX_BLOCK,)](
+                    inp,
+                    idx,
+                    edges,
+                    params,
+                    MAX_EDGES=max_edges,
+                    N_CONST=N,
+                    ACC_DTYPE=acc_triton_dtype,
+                    BLOCK_SIZE=INDEX_BLOCK,
+                    **scan_options,
+                )
+
+            # Pass 2: grouping four bins reuses indices, but starves small
+            # grids of parallelism. Long weighted scans also run faster with
+            # one accumulator per program. Each bin still has a single writer.
+            single_bin = num_bins < 64 or (has_weight and M > 4096)
+            bins_per_program = 1 if single_bin else 4
+            padded_bins = triton.cdiv(num_bins, bins_per_program) * bins_per_program
+            hist_pad = (
+                hist_ptr
+                if padded_bins == num_bins
+                else torch.empty(padded_bins, dtype=acc_dtype, device=inp.device)
             )
+            count_kernel = (
+                histogramdd_wcount4_kernel if has_weight else histogramdd_count4_kernel
+            )
+            if bins_per_program != 4:
+                count_kernel = (
+                    histogramdd_wcount_kernel
+                    if has_weight
+                    else histogramdd_count_kernel
+                )
+            if has_weight:
+                count_kernel[(padded_bins // bins_per_program,)](
+                    idx,
+                    weight_ptr,
+                    hist_pad,
+                    padded_M // COUNT_TILE,
+                    ACC_DTYPE=acc_triton_dtype,
+                    BLOCK_SIZE=COUNT_TILE,
+                )
+            else:
+                count_kernel[(padded_bins // bins_per_program,)](
+                    idx,
+                    hist_pad,
+                    padded_M // COUNT_TILE,
+                    ACC_DTYPE=acc_triton_dtype,
+                    BLOCK_SIZE=COUNT_TILE,
+                )
+            if hist_pad is not hist_ptr:
+                hist_ptr.copy_(hist_pad[:num_bins])
 
     if density:
-        # density[i] = count[i] / (total_count * bin_volume), where bin_volume is
-        # the volume of a single (equal-width) N-dimensional bin, i.e. the product
-        # of the per-dimension bin widths = prod((right - left) / bins). Both the
-        # total count and bin widths are tiny scalars, so move them to the host
-        # (one sync) and compute the scale in Python instead of launching extra
-        # CUDA reductions.
-        log_vol = torch.empty((), dtype=acc_dtype, device=self.device)
-        vol_sign = torch.empty((), dtype=acc_dtype, device=self.device)
-        scale_t = torch.empty((), dtype=acc_dtype, device=self.device)
+        # Do not form total * volume: it can overflow even if the normalized
+        # result is representable. Keep zero total/width divisions unguarded.
+        total = torch.empty((), dtype=acc_dtype, device=self.device)
+        block = 1024
         with torch_device_fn.device(self.device):
-            histogramdd_log_volume_kernel[(1,)](
-                widths,
-                bins_tensor,
-                log_vol,
-                vol_sign,
-                N,
-                ACC_DTYPE=acc_triton_dtype,
-                BLOCK_N=BLOCK_N,
-            )
-            # The division is deliberately unguarded: ATen divides by the total
-            # count directly, so an empty or fully out-of-range input yields NaN
-            # and weights that cancel to zero yield +-inf. Forcing the scale to
-            # zero here would silently diverge from that.
-            histogramdd_total_scale_kernel[(1,)](
-                hist_acc,
-                log_vol,
-                vol_sign,
-                scale_t,
+            histogramdd_total_kernel[(1,)](
+                hist_ptr,
+                total,
                 num_bins,
                 ACC_DTYPE=acc_triton_dtype,
-                BLOCK_SIZE=1024,
+                BLOCK_SIZE=block,
             )
-        # A non-contiguous out (ATen accepts one) cannot be viewed as flat, so
-        # write into a temporary and copy back, preserving the caller's layout.
-        dense = out if out.is_contiguous() else torch.empty_like(out)
-        out_flat = dense.view(num_bins)
-        if num_bins > 0:
-            # One program per bin-tile; 1024 bins per program covers typical
-            # per-dimension bin counts in a single launch-friendly tile.
-            BLOCK = 1024
-            grid = (triton.cdiv(num_bins, BLOCK),)
-            with torch_device_fn.device(self.device):
-                histogramdd_density_kernel[grid](
-                    hist_acc,
-                    out_flat,
-                    scale_t,
-                    num_bins,
-                    ACC_DTYPE=acc_triton_dtype,
-                    BLOCK_SIZE=BLOCK,
-                )
-        if dense is not out:
-            out.copy_(dense)
-    elif hist_dense is not out:
-        out.copy_(hist_dense)
+            histogramdd_density_kernel[(triton.cdiv(num_bins, block),)](
+                hist_ptr,
+                out_flat,
+                total,
+                None if uniform else edges,
+                None if uniform else params,
+                num_bins,
+                width if uniform else 1.0,
+                N_CONST=N,
+                MAX_EDGES=0 if uniform else max_edges,
+                ACC_DTYPE=acc_triton_dtype,
+                BLOCK_SIZE=block,
+            )
+    if dense is not out:
+        out.copy_(dense)
 
     return out
 
@@ -711,6 +951,7 @@ def _histogramdd_from_bin_cts(self, bins, *, range=None, weight=None, density=Fa
     """aten::_histogramdd_from_bin_cts(Tensor self, int[] bins, *, float[]? range=None,
     Tensor? weight=None, bool density=False) -> Tensor
     """
+    logger.debug("GEMS_KUNLUNXIN _HISTOGRAMDD_FROM_BIN_CTS")
     return _histogramdd_from_bin_cts_impl(
         self, bins, range=range, weight=weight, density=density, out=None
     )
@@ -722,6 +963,11 @@ def _histogramdd_from_bin_cts_out(
     """aten::_histogramdd_from_bin_cts.out(Tensor self, int[] bins, *, float[]? range=None,
     Tensor? weight=None, bool density=False, Tensor(a!) out) -> Tensor(a!)
     """
+    logger.debug("GEMS_KUNLUNXIN _HISTOGRAMDD_FROM_BIN_CTS_OUT")
     return _histogramdd_from_bin_cts_impl(
         self, bins, range=range, weight=weight, density=density, out=out
     )
+
+
+# conf/operators.yaml registers this operator without the leading underscore.
+histogramdd_from_bin_cts = _histogramdd_from_bin_cts
