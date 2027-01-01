@@ -143,3 +143,54 @@ def test_nll_loss_nd_backward(shape, dtype, ignore_index, reduction, weight):
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.nll_loss_nd_forward
+@pytest.mark.skipif(flag_gems.vendor_name != "enflame", reason="Enflame mean reduction")
+@pytest.mark.parametrize("shape", [(256, 8), (3, 8, 9, 11)])
+def test_enflame_nll_mean_multiple_programs(shape):
+    # Two full blocks for 1D, two full blocks and a partial block for 2D.
+    spatial = shape[2:]
+    count = shape[0] * int(np.prod(spatial))
+    target = (torch.arange(count) % shape[1]).reshape(shape[0], *spatial)
+    weight = torch.arange(1, shape[1] + 1, dtype=torch.float32)
+    x = -torch.arange(target.numel() * shape[1], dtype=torch.float32).reshape(shape)
+    x = x.fmod(17)
+    if spatial:
+        forward = flag_gems.nll_loss2d_forward
+        reference = torch.ops.aten.nll_loss2d_forward.default
+    else:
+        forward = flag_gems.nll_loss_forward
+        reference = torch.ops.aten.nll_loss_forward.default
+
+    expected = reference(x, target, weight, 1, 0)
+    if not utils.int64_is_supported:
+        target = target.int()
+    args = [t.to(flag_gems.device) for t in (x, target, weight)]
+    for op in (forward, flag_gems.nll_loss_nd_forward):
+        loss, total_weight = op(*args, 1, 0)
+        torch.testing.assert_close(loss.cpu(), expected[0])
+        torch.testing.assert_close(total_weight.cpu(), expected[1])
+
+
+@pytest.mark.nll_loss_nd_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "enflame", reason="GCU target indexing")
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_enflame_nll_nd_backward_ignored_target(reduction):
+    x = torch.randn(2, 3, 5, requires_grad=True)
+    target = torch.tensor([[1, -100, 2, 0, 1], [2, 0, 1, 2, -100]])
+    weight = torch.tensor([1.0, 2.0, 3.0])
+    ref = torch.nn.functional.nll_loss(
+        x, target, weight, reduction=["none", "mean", "sum"][reduction]
+    )
+    grad = torch.randn_like(ref)
+    (expected,) = torch.autograd.grad(ref, x, grad)
+
+    if not utils.int64_is_supported:
+        target = target.int()
+    args = [t.to(flag_gems.device) for t in (x.detach(), target, weight)]
+    _, total = flag_gems.nll_loss_nd_forward(*args, reduction, -100)
+    actual = flag_gems.nll_loss_nd_backward(
+        grad.to(flag_gems.device), *args, reduction, -100, total
+    )
+    torch.testing.assert_close(actual.cpu(), expected)
