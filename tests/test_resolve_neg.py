@@ -76,3 +76,37 @@ def test_resolve_neg_integer(layout, dtype):
     assert out.dtype == dtype and out.device == inp.device and out.shape == raw.shape
     utils.gems_assert_equal(out.cpu(), view(ref))
     utils.gems_assert_equal(storage.cpu(), physical)
+
+
+@pytest.mark.resolve_neg
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend"
+    and (
+        flag_gems.resolve_neg.__module__ != "flag_gems.ops.resolve_neg"
+        or not utils.complex_is_supported
+    ),
+    reason="Generic or Ascend-delegated complex resolver only",
+)
+@pytest.mark.parametrize("conjugate", [False, True])
+def test_resolve_neg_complex_view(conjugate):
+    reference = torch.tensor([[1 + 2j, 3 - 4j, 5], [-6j, 7 - 8j, 9]])
+    source = reference.to(flag_gems.device)
+
+    def view(t):
+        v = t[:, ::2]
+        return v.conj() if conjugate else v
+
+    x = view(source)
+    assert flag_gems.resolve_neg(x) is x
+    negative = torch._neg_view(x)
+    expected = torch.resolve_neg(torch._neg_view(view(reference)))
+    result = flag_gems.resolve_neg(negative)
+    assert negative.is_neg() and negative.is_conj() == conjugate
+    assert not result.is_neg() and not result.is_conj()
+    assert not torch._C._is_alias_of(result, negative)
+    assert result.device == x.device and result.stride() == expected.stride()
+    utils.gems_assert_equal(
+        torch.view_as_real(result.cpu()).view(torch.int32),
+        torch.view_as_real(expected).view(torch.int32),
+    )
+    utils.gems_assert_equal(source.cpu(), reference)
