@@ -20,6 +20,12 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _run_prelu_kernel_backward(grad_output, x, weight):
+    # The override key omits the leading underscore of the built-in operator.
+    op = getattr(flag_gems, "prelu_kernel_backward", flag_gems._prelu_kernel_backward)
+    return op(grad_output, x, weight)
+
+
 def _cpu_reference(*tensors):
     """Move reference inputs to CPU for the per-element aten oracle.
 
@@ -43,7 +49,7 @@ def test_prelu_kernel_backward(shape, dtype):
     ref_grad_output, ref_x, ref_weight = _cpu_reference(grad_output, x, weight)
 
     ref_out = torch.ops.aten._prelu_kernel_backward(ref_grad_output, ref_x, ref_weight)
-    res_out = flag_gems._prelu_kernel_backward(grad_output, x, weight)
+    res_out = _run_prelu_kernel_backward(grad_output, x, weight)
 
     # Check both outputs
     utils.gems_assert_close(res_out[0], ref_out[0], dtype)
@@ -63,7 +69,7 @@ def test_prelu_kernel_backward_per_channel(shape, dtype):
     ref_grad_output, ref_x, ref_weight = _cpu_reference(grad_output, x, weight)
 
     ref_out = torch.ops.aten._prelu_kernel_backward(ref_grad_output, ref_x, ref_weight)
-    res_out = flag_gems._prelu_kernel_backward(grad_output, x, weight)
+    res_out = _run_prelu_kernel_backward(grad_output, x, weight)
 
     # Check both outputs
     utils.gems_assert_close(res_out[0], ref_out[0], dtype)
@@ -107,7 +113,7 @@ def test_prelu_kernel_backward_special_values(per_channel):
 
     ref_grad_output, ref_x, ref_weight = _cpu_reference(grad_output, x, weight)
     ref_out = torch.ops.aten._prelu_kernel_backward(ref_grad_output, ref_x, ref_weight)
-    res_out = flag_gems._prelu_kernel_backward(grad_output, x, weight)
+    res_out = _run_prelu_kernel_backward(grad_output, x, weight)
 
     utils.gems_assert_close(res_out[0], ref_out[0], torch.float32, equal_nan=True)
     utils.gems_assert_close(res_out[1], ref_out[1], torch.float32, equal_nan=True)
@@ -128,7 +134,7 @@ def test_prelu_kernel_backward_mixed_dtypes(per_channel):
     else:
         weight = torch.randn(1, dtype=torch.bfloat16, device=flag_gems.device)
 
-    res_out = flag_gems._prelu_kernel_backward(grad_output, x, weight)
+    res_out = _run_prelu_kernel_backward(grad_output, x, weight)
     assert res_out[0].dtype == x.dtype
     assert res_out[1].dtype == x.dtype
 

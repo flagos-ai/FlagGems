@@ -21,9 +21,19 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
+
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count); the kernels grid-stride over (row-block, k) tiles so large
+# shapes stay under the coreDim limit.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
+
+
+def _launch_grid(M, K, block_m):
+    tiles = triton.cdiv(M, block_m) * K
+    return (min(tiles, _MAX_GRID),)
 
 
 @libentry()
@@ -38,36 +48,45 @@ def log_softmax_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
-    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    num_m_blocks = tl.cdiv(M, BLOCK_M)
+    total_blocks = num_m_blocks * K
+    for block in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+        pid_m = block // K
+        pid_k = block % K
+        m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rows = m_offset[:, None]
+        rmask = rows < M
 
-    # TODO(chenfeiyu): consider float64 add add a utility function to get accumulator type
-    m = tl.full([BLOCK_M, BLOCK_N], value=float("-inf"), dtype=tl.float32)
-    z = tl.full([BLOCK_M, BLOCK_N], value=0.0, dtype=tl.float32)
-    for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
-        offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
-        input_ptrs = input_ptr + offset
-        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
-        m_new = tl.maximum(inp, m)
-        all_neg_inf = m_new == float("-inf")
-        z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
-        m = m_new
+        # Online single pass over N: keep a running max and rescaled sum of exp
+        # per row, then a fused store pass.
+        row_max = tl.full((BLOCK_M,), value=float("-inf"), dtype=tl.float32)
+        row_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offset = rows * (N * K) + n_offset[None, :] * K + pid_k
+            mask = rmask & (n_offset[None, :] < N)
+            inp = tl.load(input_ptr + offset, mask=mask, other=float("-inf")).to(
+                tl.float32
+            )
+            new_max = tl.maximum(row_max, tl.max(inp, 1))
+            all_neg_inf = new_max == float("-inf")
+            row_sum = tl.where(
+                all_neg_inf,
+                row_sum,
+                row_sum * tl.exp(row_max - new_max)
+                + tl.sum(tl.exp(inp - new_max[:, None]), 1),
+            )
+            row_max = new_max
+        lse = row_max + tl.log(row_sum)
 
-    m_reduced = tl.max(m, 1)
-    z = tl.sum(z * tl.exp(m - m_reduced[:, None]), 1)
-    m = m_reduced
-
-    for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
-        offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
-        input_ptrs = input_ptr + offset
-        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
-        o = inp - m[:, None] - tl.log(z[:, None])
-        tl.store(output_ptr + offset, o, mask=mask)
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offset = rows * (N * K) + n_offset[None, :] * K + pid_k
+            mask = rmask & (n_offset[None, :] < N)
+            inp = tl.load(input_ptr + offset, mask=mask, other=float("-inf")).to(
+                tl.float32
+            )
+            tl.store(output_ptr + offset, inp - lse[:, None], mask=mask)
 
 
 @libentry()
@@ -83,31 +102,34 @@ def log_softmax_backward_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
-    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    num_m_blocks = tl.cdiv(M, BLOCK_M)
+    total_blocks = num_m_blocks * K
+    for block in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+        pid_m = block // K
+        pid_k = block % K
+        m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
-    scale = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
-        offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
-        out_grad_ptrs = out_grad_ptr + offsets
-        out_grad = tl.load(out_grad_ptrs, mask=mask).to(tl.float32)
-        scale += out_grad
-    scale = tl.sum(scale, 1)
+        scale = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
+            mask = m_offset[:, None] < M and n_offset[None, :] < N
+            out_grad_ptrs = out_grad_ptr + offsets
+            out_grad = tl.load(out_grad_ptrs, mask=mask).to(tl.float32)
+            scale += out_grad
+        scale = tl.sum(scale, 1)
 
-    for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
-        offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
-        out_ptrs = out_ptr + offsets
-        out = tl.load(out_ptrs, mask=mask).to(tl.float32)
-        out_grad_ptrs = out_grad_ptr + offsets
-        out_grad = tl.load(out_grad_ptrs, mask=mask).to(tl.float32)
-        in_grad = out_grad - tl.exp(out) * scale[:, None]
-        in_grad_ptrs = in_grad_ptr + offsets
-        tl.store(in_grad_ptrs, in_grad, mask=mask)
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
+            mask = m_offset[:, None] < M and n_offset[None, :] < N
+            out_ptrs = out_ptr + offsets
+            out = tl.load(out_ptrs, mask=mask).to(tl.float32)
+            out_grad_ptrs = out_grad_ptr + offsets
+            out_grad = tl.load(out_grad_ptrs, mask=mask).to(tl.float32)
+            in_grad = out_grad - tl.exp(out) * scale[:, None]
+            in_grad_ptrs = in_grad_ptr + offsets
+            tl.store(in_grad_ptrs, in_grad, mask=mask)
 
 
 def log_softmax(self, dim, half_to_float=False):
@@ -115,6 +137,13 @@ def log_softmax(self, dim, half_to_float=False):
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
+    if self.ndim > 1 and dim != self.ndim - 1:
+        # Only the contiguous last-dim path streams full vectors; a strided
+        # reduction over a non-last dim is an order of magnitude slower, so
+        # transpose to the last dim, reduce, and transpose back.
+        moved = self.movedim(dim, -1).contiguous()
+        out = log_softmax(moved, -1, half_to_float)
+        return out.movedim(-1, dim).contiguous()
     M = 1
     N = self.shape[dim]
     for i in range(dim):
@@ -127,10 +156,7 @@ def log_softmax(self, dim, half_to_float=False):
     out = torch.empty_like(inp, dtype=dtype)
     K = inp.numel() // M // N
 
-    grid = lambda meta: (
-        triton.cdiv(M, meta["BLOCK_M"]),
-        K,
-    )
+    grid = lambda meta: _launch_grid(M, K, meta["BLOCK_M"])
     with torch_device_fn.device(inp.device):
         log_softmax_kernel[grid](
             out,
@@ -147,6 +173,13 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
+    if self.ndim > 1 and dim != self.ndim - 1:
+        # Copy into the reduced-last-dim layout once, reduce, then copy the
+        # transposed view straight into ``out`` (no extra contiguous temp).
+        moved = self.movedim(dim, -1).contiguous()
+        res = log_softmax(moved, -1, half_to_float)
+        out.copy_(res.movedim(-1, dim))
+        return out
     M = 1
     N = self.shape[dim]
     for i in range(dim):
@@ -154,10 +187,7 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
     inp = self.contiguous()
     K = inp.numel() // M // N
 
-    grid = lambda meta: (
-        triton.cdiv(M, meta["BLOCK_M"]),
-        K,
-    )
+    grid = lambda meta: _launch_grid(M, K, meta["BLOCK_M"])
     with torch_device_fn.device(inp.device):
         log_softmax_kernel[grid](
             out,
@@ -174,6 +204,14 @@ def log_softmax_backward(grad_output, output, dim, input_dtype):
 
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
+    if output.ndim > 1 and dim != output.ndim - 1:
+        res = log_softmax_backward(
+            grad_output.movedim(dim, -1).contiguous(),
+            output.movedim(dim, -1).contiguous(),
+            -1,
+            input_dtype,
+        )
+        return res.movedim(-1, dim).contiguous()
     M = 1
     N = output.shape[dim]
     for i in range(dim):
@@ -183,10 +221,7 @@ def log_softmax_backward(grad_output, output, dim, input_dtype):
     in_grad = torch.empty_like(output, dtype=input_dtype)
     K = output.numel() // M // N
 
-    grid = lambda meta: (
-        triton.cdiv(M, meta["BLOCK_M"]),
-        K,
-    )
+    grid = lambda meta: _launch_grid(M, K, meta["BLOCK_M"])
     with torch_device_fn.device(in_grad.device):
         log_softmax_backward_kernel[grid](
             output,

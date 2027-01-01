@@ -805,7 +805,6 @@ def _launch_pad_const_fast(self, out, pad_before, pad_after, dst_shape, value, n
 
     tile_elems = max(2048, min(_PAD_TILE_BYTES // elem, 16384))
     chunk = max(1024, min(_PAD_TILE_BYTES // elem, 16384))
-    value = float(value)
 
     with torch_device_fn.device(self.device):
         if rank == 1:
@@ -1157,11 +1156,33 @@ def _pad_impl(self, pad, mode="constant", value=None):
 
     if value is None:
         value = 0.0
-    value = float(value)
+    if self.dtype == torch.bool:
+        value = bool(value)
+    elif not (self.dtype.is_floating_point or self.dtype.is_complex):
+        # Keep wide integer fills exact (float() rounds beyond 2**53).
+        value = int(value)
+    else:
+        value = float(value)
 
     pad_size = len(pad)
     pad_pairs = pad_size // 2
     _validate_padding(self, pad, mode)
+
+    if mode == "circular" and any(amount < 0 for amount in pad):
+        pad = list(pad)
+        for i in range(len(pad) // 2):
+            axis = ndim - 1 - i
+            left, right = pad[2 * i : 2 * i + 2]
+            start = max(-left, 0)
+            size = self.shape[axis] - start - max(-right, 0)
+            if size < 0:
+                raise RuntimeError("negative padding exceeds the input dimension")
+            if max(left, right) > size:
+                raise RuntimeError(
+                    "circular padding exceeds the cropped input dimension"
+                )
+            self = self.narrow(axis, start, size)
+            pad[2 * i : 2 * i + 2] = [max(left, 0), max(right, 0)]
 
     if ndim == 0:
         if pad_size == 0:
@@ -1210,6 +1231,8 @@ def _pad_impl(self, pad, mode="constant", value=None):
 
 def pad(self, pad, mode="constant", value=None):
     logger.debug("GEMS_ASCEND PAD")
+    if mode == "circular" and any(amount < 0 for amount in pad):
+        return _ORIGINAL_PAD(self, pad, mode, value)
     return _pad_impl(self, pad, mode, value)
 
 

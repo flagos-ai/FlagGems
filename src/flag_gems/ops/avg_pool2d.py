@@ -122,7 +122,11 @@ def avg_pool2d_forward_kernel(
     if divisor_override != 0:
         divisor = tl.full((BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32)
     elif COUNT_INCLUDE_PAD:
-        divisor = tl.full((BLOCK_H, BLOCK_W), kernel_h * kernel_w, dtype=tl.float32)
+        h_start = h_out_offsets[:, None] * stride_h - padding_h
+        w_start = w_out_offsets[None, :] * stride_w - padding_w
+        h_end = tl.minimum(h_start + kernel_h, in_h + padding_h)
+        w_end = tl.minimum(w_start + kernel_w, in_w + padding_w)
+        divisor = ((h_end - h_start) * (w_end - w_start)).to(tl.float32)
     else:
         divisor = count_acc.to(tl.float32)
 
@@ -226,9 +230,11 @@ def avg_pool2d_backward_kernel(
                     (BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32
                 )
             elif COUNT_INCLUDE_PAD:
-                divisor = tl.full(
-                    (BLOCK_H, BLOCK_W), kernel_h * kernel_w, dtype=tl.float32
-                )
+                h_start = h_out * stride_h - padding_h
+                w_start = w_out * stride_w - padding_w
+                h_end = tl.minimum(h_start + kernel_h, in_h + padding_h)
+                w_end = tl.minimum(w_start + kernel_w, in_w + padding_w)
+                divisor = ((h_end - h_start) * (w_end - w_start)).to(tl.float32)
             else:
                 h_start = h_out * stride_h - padding_h
                 w_start = w_out * stride_w - padding_w

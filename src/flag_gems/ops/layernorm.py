@@ -428,7 +428,11 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
                 BLOCK_ROW_SIZE=min(
                     4, max(1, 4096 // (triton.next_power_of_2(N) if N <= 8192 else 256))
                 ),
-                BLOCK_COL_SIZE=triton.next_power_of_2(N) if N <= 8192 else 256,
+                BLOCK_COL_SIZE=(
+                    min(triton.next_power_of_2(N), 4096)
+                    if N <= 8192 and runtime.device.vendor_name == "ascend"
+                    else (triton.next_power_of_2(N) if N <= 8192 else 256)
+                ),
                 HAS_WEIGHT=weight is not None,
             )
     if not output_mask[1] and (not output_mask[2]):

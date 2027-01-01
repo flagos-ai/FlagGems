@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -31,6 +32,8 @@ def gt_func(x, y, inplace):
 
 def gt(A, B):
     logger.debug("GEMS_CAMBRICON GT")
+    if not isinstance(B, torch.Tensor):
+        return gt_scalar(A, B)
     return gt_func(A, B, False)
 
 
@@ -39,11 +42,17 @@ def gt(A, B):
 )
 @triton.jit
 def gt_func_scalar(x, y, inplace):
+    if x.dtype.is_fp16() or x.dtype.is_bf16():
+        y = y.to(x.dtype)
     return x > y
 
 
 def gt_scalar(A, B):
     logger.debug("GEMS_CAMBRICON GT_SCALAR")
+    from flag_gems.utils.scalar_promotion import comparison_dtype
+    from flag_gems.utils.scalar_utils import comparison_scalar
+
+    B = comparison_scalar(B, comparison_dtype(A, B))
     return gt_func_scalar(A, B, False)
 
 

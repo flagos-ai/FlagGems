@@ -86,7 +86,7 @@ def test_nested_tensor_size():
     bench = NestedTensorSizeBenchmark(
         op_name="nested_tensor_size",
         torch_op=torch.ops.aten._nested_tensor_size,
-        gems_op=flag_gems._nested_tensor_size,
+        gems_op=flag_gems.nested_tensor_size,
         dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES + consts.BOOL_DTYPES,
     )
     bench.run()

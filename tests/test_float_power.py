@@ -27,6 +27,9 @@ requires_native_fp64_on_ascend = pytest.mark.skipif(
 )
 
 DTYPES = utils.FLOAT_DTYPES + [torch.int32]
+# Low-precision dtypes native ATen float_power accepts (promotes to float64)
+# and the FlagGems kernels support: the byte dtypes and both fp8 flavors.
+LOW_DTYPES = utils.BYTE_DTYPES + utils.FP8_DTYPES
 TENSOR_TENSOR_SHAPES = [
     ((), ()),
     ((0,), (1,)),
@@ -41,6 +44,30 @@ def _make_input(shape, dtype, *, positive=False):
     if dtype.is_floating_point:
         tensor = torch.randn(shape, dtype=dtype, device=flag_gems.device)
         return tensor.abs().add_(0.25) if positive else tensor
+    return torch.randint(
+        1 if positive else -3, 5, shape, dtype=dtype, device=flag_gems.device
+    )
+
+
+def _make_low_input(shape, dtype, *, positive=False):
+    """Sample a low-precision float_power operand.
+
+    fp8 has no randn kernel, so sample in fp32 and narrow.  The positive
+    variant (bases) stays in [0.25, 4), far from the e4m3 max (448) so the
+    f64 results round-trip through the reference cleanly; the general variant
+    stays in [-4, 4), away from any e4m3/e5m2 saturation or pole.
+    """
+    if dtype in utils.FP8_DTYPES:
+        tensor = 4 * torch.rand(shape, dtype=torch.float32, device=flag_gems.device)
+        if positive:
+            return tensor.add(0.25).to(dtype)
+        return tensor.sub(2.0).to(dtype)
+    if dtype.is_floating_point:
+        tensor = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        return tensor.abs().add_(0.25) if positive else tensor
+    # uint8 has no negative range; keep the positive window for it.
+    if dtype is torch.uint8:
+        return torch.randint(1, 5, shape, dtype=dtype, device=flag_gems.device)
     return torch.randint(
         1 if positive else -3, 5, shape, dtype=dtype, device=flag_gems.device
     )
@@ -129,6 +156,22 @@ def test_float_power_tensor_tensor(shapes, dtype, caplog):
 
 @pytest.mark.float_power
 @pytest.mark.float_power_tensor_tensor
+@pytest.mark.parametrize("shapes", TENSOR_TENSOR_SHAPES)
+@pytest.mark.parametrize("dtype", LOW_DTYPES)
+def test_float_power_tensor_tensor_low_dtype(shapes, dtype):
+    # int8/uint8/fp8 inputs promote to float64 exactly like ATen's
+    # float_power: the result is always a float64 pow of the widened
+    # operands, never truncated back to the input dtype.
+    base = _make_low_input(shapes[0], dtype, positive=True)
+    exponent = _make_low_input(shapes[1], dtype)
+    ref = _float_power_reference("tensor_tensor", base, exponent)
+
+    result = flag_gems.float_power_tensor_tensor(base, exponent)
+    _assert_result(_tensor_tensor_cpu(result), ref)
+
+
+@pytest.mark.float_power
+@pytest.mark.float_power_tensor_tensor
 def test_float_power_tensor_tensor_noncontiguous_and_special_values():
     base = torch.tensor(
         [[0.0, -0.0, 1.0, -1.0], [2.0, float("inf"), float("nan"), 4.0]],
@@ -190,6 +233,21 @@ def test_float_power_tensor_scalar(shape, dtype, exponent, caplog):
         assert ref.device.type == "cpu"
         assert "GEMS_ASCEND FLOAT_POWER_TENSOR_SCALAR" in caplog.text
     _assert_result(_out_raw_cpu(result) if ascend else result, ref)
+
+
+@pytest.mark.float_power
+@pytest.mark.float_power_tensor_scalar
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", LOW_DTYPES)
+@pytest.mark.parametrize("exponent", [2.0, -0.5])
+def test_float_power_tensor_scalar_low_dtype(shape, dtype, exponent):
+    # Low-precision base tensor against a scalar exponent: ATen widens the
+    # int8/uint8/fp8 base to float64 before the pow; so does the kernel.
+    base = _make_low_input(shape, dtype, positive=True)
+    ref = _float_power_reference("tensor_scalar", base, exponent)
+
+    result = flag_gems.float_power_tensor_scalar(base, exponent)
+    _assert_result(result, ref)
 
 
 @pytest.mark.float_power
@@ -378,6 +436,23 @@ def test_float_power_scalar_tensor(shape, dtype, base, caplog):
         assert result.device == exponent.device
         assert ref.device.type == "cpu"
     _assert_result(_out_raw_cpu(result) if ascend else result, ref)
+
+
+@pytest.mark.float_power
+@pytest.mark.float_power_scalar_tensor
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", LOW_DTYPES)
+@pytest.mark.parametrize("base", [2.0, -2.0])
+def test_float_power_scalar_tensor_low_dtype(shape, dtype, base):
+    # Scalar base against a low-precision exponent tensor: ATen widens the
+    # int8/uint8/fp8 exponent to float64 before the pow; so does the kernel.
+    # A negative base needs an integral exponent, and fp8 exponents in
+    # [-2, 2) are integral-valued, so both bases stay representable.
+    exponent = _make_low_input(shape, dtype)
+    ref = _float_power_reference("scalar_tensor", base, exponent)
+
+    result = flag_gems.float_power_scalar_tensor(base, exponent)
+    _assert_result(result, ref)
 
 
 @pytest.mark.float_power
@@ -748,6 +823,23 @@ def test_float_power_tensor_tensor_out(shapes, dtype):
 
 
 @pytest.mark.float_power
+@pytest.mark.float_power_tensor_tensor_out
+@pytest.mark.parametrize("shapes", TENSOR_TENSOR_SHAPES)
+@pytest.mark.parametrize("dtype", LOW_DTYPES)
+def test_float_power_tensor_tensor_out_low_dtype(shapes, dtype):
+    # The out buffer is float64 for every input dtype, so low-precision
+    # inputs only widen the operands: int8/uint8/fp8 behave like ATen.
+    base = _make_low_input(shapes[0], dtype, positive=True)
+    exponent = _make_low_input(shapes[1], dtype)
+    operator = "float_power_tensor_tensor_out"
+    result_shape = torch.broadcast_shapes(*shapes)
+    ref = _out_reference(operator, base, exponent)
+    out = _out_buffer(operator, result_shape)
+
+    _call_out_and_assert(operator, (base, exponent), out, ref)
+
+
+@pytest.mark.float_power
 @pytest.mark.float_power_tensor_scalar_out
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -759,6 +851,20 @@ def test_float_power_tensor_scalar_out(shape, dtype):
             "cannot match"
         )
     base = _make_input(shape, dtype, positive=True)
+    operator = "float_power_tensor_scalar_out"
+    ref = _out_reference(operator, base, -0.5)
+    out = _out_buffer(operator, (0,))
+
+    _call_out_and_assert(operator, (base, -0.5), out, ref)
+
+
+@pytest.mark.float_power
+@pytest.mark.float_power_tensor_scalar_out
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", LOW_DTYPES)
+def test_float_power_tensor_scalar_out_low_dtype(shape, dtype):
+    # Low-precision base tensor with a scalar exponent into a float64 out.
+    base = _make_low_input(shape, dtype, positive=True)
     operator = "float_power_tensor_scalar_out"
     ref = _out_reference(operator, base, -0.5)
     out = _out_buffer(operator, (0,))
@@ -779,6 +885,20 @@ def test_float_power_scalar_tensor_out(shape, dtype):
             "cannot match"
         )
     exponent = _make_input(shape, dtype)
+    operator = "float_power_scalar_tensor_out"
+    ref = _out_reference(operator, 2.0, exponent)
+    out = _out_buffer(operator, shape)
+
+    _call_out_and_assert(operator, (2.0, exponent), out, ref)
+
+
+@pytest.mark.float_power
+@pytest.mark.float_power_scalar_tensor_out
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", LOW_DTYPES)
+def test_float_power_scalar_tensor_out_low_dtype(shape, dtype):
+    # Scalar base with a low-precision exponent tensor into a float64 out.
+    exponent = _make_low_input(shape, dtype)
     operator = "float_power_scalar_tensor_out"
     ref = _out_reference(operator, 2.0, exponent)
     out = _out_buffer(operator, shape)

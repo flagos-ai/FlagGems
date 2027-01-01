@@ -908,18 +908,34 @@ from ._native_batch_norm_legit import (
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
 from ._native_multi_head_attention import _native_multi_head_attention
 from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
-from ._nested_from_padded import _nested_from_padded, nested_from_padded_backward
-from ._nested_from_padded_tensor import _nested_from_padded_tensor
-from ._nested_view_from_buffer import _nested_view_from_buffer
-from ._nested_select_backward import _nested_select_backward
-from ._nested_sum_backward import _nested_sum_backward
-from ._nested_tensor_from_mask import _nested_tensor_from_mask
-from ._nested_tensor_from_mask import nested_tensor_from_mask_backward
-from ._nested_tensor_from_mask_left_aligned import _nested_tensor_from_mask_left_aligned
-from ._nested_tensor_from_tensor_list import _nested_tensor_from_tensor_list
-from ._nested_tensor_softmax_with_shape import _nested_tensor_softmax_with_shape
+from .nested_from_padded import (
+    _nested_from_padded,
+    nested_from_padded,
+    nested_from_padded_backward,
+)
+from .nested_from_padded_tensor import (
+    _nested_from_padded_tensor,
+    nested_from_padded_tensor,
+)
+from .nested_view_from_buffer import _nested_view_from_buffer, nested_view_from_buffer
+from .nested_select_backward import _nested_select_backward, nested_select_backward
+from .nested_sum_backward import _nested_sum_backward, nested_sum_backward
+from .nested_tensor_from_mask import _nested_tensor_from_mask, nested_tensor_from_mask
+from .nested_tensor_from_mask import nested_tensor_from_mask_backward
+from .nested_tensor_from_mask_left_aligned import (
+    _nested_tensor_from_mask_left_aligned,
+    nested_tensor_from_mask_left_aligned,
+)
+from .nested_tensor_from_tensor_list import (
+    _nested_tensor_from_tensor_list,
+    nested_tensor_from_tensor_list,
+)
+from .nested_tensor_softmax_with_shape import (
+    _nested_tensor_softmax_with_shape,
+    nested_tensor_softmax_with_shape,
+)
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
-from ._nested_view_from_jagged import _nested_view_from_jagged
+from .nested_view_from_jagged import _nested_view_from_jagged, nested_view_from_jagged
 from ._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from ._new_zeros_with_same_feature_meta import _new_zeros_with_same_feature_meta
 from ._nnz import _nnz
@@ -3175,10 +3191,20 @@ __all__ = [
     "negative",
     "negative_",
     "nested_compute_contiguous_strides_offsets",
+    "nested_from_padded",
     "nested_from_padded_backward",
+    "nested_from_padded_tensor",
+    "nested_select_backward",
+    "nested_sum_backward",
+    "nested_tensor_from_mask",
     "nested_tensor_from_mask_backward",
+    "nested_tensor_from_mask_left_aligned",
+    "nested_tensor_from_tensor_list",
+    "nested_tensor_softmax_with_shape",
     "nested_tensor_storage_offsets",
     "nested_to_padded_tensor",
+    "nested_view_from_buffer",
+    "nested_view_from_jagged",
     "new_full",
     "new_ones",
     "new_zeros",

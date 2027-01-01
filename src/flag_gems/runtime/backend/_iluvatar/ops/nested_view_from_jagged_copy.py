@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
+from flag_gems.ops.nested_view_from_jagged import nested_view_from_jagged
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -102,7 +102,7 @@ def _nested_view_from_jagged_copy(
     src = self.contiguous() if not self.is_contiguous() else self
     values_copy = _copy_values(src) if src.numel() else torch.empty_like(src)
 
-    return _nested_view_from_jagged(
+    return nested_view_from_jagged(
         values_copy,
         offsets,
         dummy,
