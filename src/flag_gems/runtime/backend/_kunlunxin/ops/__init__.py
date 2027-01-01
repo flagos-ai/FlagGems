@@ -371,7 +371,8 @@ from .amax import amax
 from .amax_backward import amax_backward
 from .amin import amin, amin_, amin_backward
 from .aminmax import aminmax
-from .aminmax_reduce_all import _aminmax
+from .aminmax_backward import aminmax_backward
+from .aminmax_reduce_all import _aminmax, _aminmax_out
 from .and_scalar import and_scalar
 from .and_tensor import and_tensor
 from .angle import angle
@@ -1518,6 +1519,7 @@ __all__ = [
     "_addmm_activation",
     "_addmm_activation_out",
     "_aminmax",
+    "_aminmax_out",
     "_amp_foreach_non_finite_check_and_unscale_",
     "_assert_async",
     "_batch_norm_impl_index",
@@ -1816,6 +1818,7 @@ __all__ = [
     "amin_",
     "amin_backward",
     "aminmax",
+    "aminmax_backward",
     "and_scalar",
     "and_tensor",
     "angle",
