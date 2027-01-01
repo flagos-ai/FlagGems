@@ -40,6 +40,7 @@ def rand_like(
     # hence we cannot obtain the per thread offset as in Pytorch.
     increment = triton.cdiv(N, UNROLL)
     philox_seed, philox_offset = philox_backend_seed_offset(increment)
-    with torch_device_fn.device(x.device):
-        rand_kernel[grid_fn](out, N, philox_seed, philox_offset)
+    if N:
+        with torch_device_fn.device(x.device):
+            rand_kernel[grid_fn](out, N, philox_seed, philox_offset)
     return out
