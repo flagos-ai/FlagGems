@@ -136,6 +136,46 @@ def config_prune(configs, named_args, **kwargs):
     return pruned_configs
 
 
+@triton.jit
+def _scan_column(
+    inp,
+    out,
+    M,
+    N,
+    K,
+    pid_k,
+    DTYPE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    TILE_N: tl.constexpr,
+    TILE_NUM: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    kep = tl.full([BLOCK_M, BLOCK_N, 1], float(0), tl.dtype(DTYPE))
+    for col_offset in range(0, N, BLOCK_N):
+        n_offset = col_offset + tl.arange(0, BLOCK_N)
+        # Pointers to the start of the row
+        offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
+        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+        x_ptrs = inp + offsets
+        y_ptrs = out + offsets
+
+        # Load data into NRAM
+        in_block = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.dtype(DTYPE))
+
+        x_block = cumsum_blelloch_impl(
+            in_block, DTYPE, BLOCK_M, BLOCK_N, 1, TILE_N, TILE_NUM
+        )
+        # Add last block partial sum to current block
+        x_block = tl.reshape(x_block, (BLOCK_M, BLOCK_N))
+        kep_tmp = kep[:, BLOCK_N - 1, :]
+        x_block += kep_tmp
+        kep = x_block[:, :, None]
+        # Store result back to global memory
+        tl.store(y_ptrs, x_block, mask=mask)
+
+
 @libtuner(
     configs=[
         triton.Config(
@@ -182,36 +222,32 @@ def cumsum_blelloch(
     N,
     K,
     DTYPE: tl.constexpr,
+    LARGE_GRID: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     TILE_N: tl.constexpr,
     TILE_NUM: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    kep = tl.full([BLOCK_M, BLOCK_N, 1], float(0), tl.dtype(DTYPE))
-    for col_offset in range(0, N, BLOCK_N):
-        n_offset = col_offset + tl.arange(0, BLOCK_N)
-        # Pointers to the start of the row
-        offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
-        x_ptrs = inp + offsets
-        y_ptrs = out + offsets
-
-        # Load data into NRAM
-        in_block = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.dtype(DTYPE))
-
-        x_block = cumsum_blelloch_impl(
-            in_block, DTYPE, BLOCK_M, BLOCK_N, 1, TILE_N, TILE_NUM
+    # Keep one program per column unless the suffix exceeds the grid-y limit.
+    if LARGE_GRID:
+        for pid_k in range(tl.program_id(1), K, tl.num_programs(1)):
+            _scan_column(
+                inp, out, M, N, K, pid_k, DTYPE, BLOCK_M, BLOCK_N, TILE_N, TILE_NUM
+            )
+    else:
+        _scan_column(
+            inp,
+            out,
+            M,
+            N,
+            K,
+            tl.program_id(1),
+            DTYPE,
+            BLOCK_M,
+            BLOCK_N,
+            TILE_N,
+            TILE_NUM,
         )
-        # Add last block partial sum to current block
-        x_block = tl.reshape(x_block, (BLOCK_M, BLOCK_N))
-        kep_tmp = kep[:, BLOCK_N - 1, :]
-        x_block += kep_tmp
-        kep = x_block[:, :, None]
-        # Store result back to global memory
-        tl.store(y_ptrs, x_block, mask=mask)
 
 
 def get_reduction_dim_block_size(N):
@@ -452,21 +488,25 @@ def cumsum_kernel_result(
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+    rank = max(1, inp.ndim)
+    assert -rank <= dim < rank, "Invalid dim"
+    dim %= rank
+    if dtype is None:
+        dtype = out.dtype if out is not None else inp.dtype
+        if out is None and not (dtype.is_floating_point or dtype.is_complex):
+            dtype = torch.int64
+    if dtype == torch.bool and inp.numel() > 1:
+        raise RuntimeError("cumsum is not implemented for bool output")
+    inp = inp.contiguous()
+    if out is None:
+        out = torch.empty_like(inp, dtype=dtype)
+    if inp.ndim == 0:
+        return out.copy_(inp)
     shape = inp.shape
-    dim = dim % inp.ndim
     M = 1
     N = shape[dim]
     for i in range(dim):
         M *= shape[i]
-    inp = inp.contiguous()
-
-    if dtype is None:
-        dtype = inp.dtype
-        if dtype is torch.bool:
-            dtype = torch.int32
-    if out is None:
-        out = torch.empty_like(inp, dtype=dtype)
 
     # Empty tensor: return early to avoid the zero-size division below
     # (issue #4602), matching torch.cumsum semantics.
@@ -477,10 +517,14 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
 
     blelloch_grid = lambda meta: (
         triton.cdiv(M, meta["BLOCK_M"]),
-        K,
+        min(K, MAX_GRID_SIZE_Y),
     )
 
-    dtypestr = "fp32" if torch.is_floating_point(out) else "int32"
+    dtypestr = (
+        "fp32"
+        if torch.is_floating_point(out)
+        else ("int64" if dtype == torch.int64 else "int32")
+    )
     if (M * K < TOTAL_CORE_NUM / 2) and (N > MAX_C_MLU_CUMSUM):
         # result BLOCK_N must be same as mid BLOCK_N
         mid_out = torch.empty_like(inp, dtype=dtype)
@@ -501,14 +545,22 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
                 inp, mid_out, prefix_sum_inp, M, N, K, BLOCK_N, dtypestr
             )
             cumsum_blelloch[blelloch_grid](
-                prefix_sum_inp, prefix_sum, M, triton.cdiv(N, BLOCK_N), K, dtypestr
+                prefix_sum_inp,
+                prefix_sum,
+                M,
+                triton.cdiv(N, BLOCK_N),
+                K,
+                dtypestr,
+                K > MAX_GRID_SIZE_Y,
             )
             cumsum_kernel_result[grid](
                 mid_out, prefix_sum, out, M, N, K, BLOCK_N, dtypestr
             )
     else:
         with torch_device_fn.device(inp.device):
-            cumsum_blelloch[blelloch_grid](inp, out, M, N, K, dtypestr)
+            cumsum_blelloch[blelloch_grid](
+                inp, out, M, N, K, dtypestr, K > MAX_GRID_SIZE_Y
+            )
     return out
 
 
