@@ -203,3 +203,57 @@ def test_gems_deepseek_rope(
         pytest.skip(
             "Skipping vLLM DeepseekScalingRotaryEmbedding comparison: vLLM not installed"
         )
+
+
+@pytest.mark.parametrize("q_heads, k_heads", [(8, 1), (4, 4)])
+@pytest.mark.parametrize("rotary_interleaved", [True, False])
+def test_gems_rope_inplace_backward_without_c_ext(
+    monkeypatch, q_heads, k_heads, rotary_interleaved
+):
+    import flag_gems.modules.rotary_embedding as rope_module
+
+    monkeypatch.setattr(rope_module, "use_c_extension", False)
+    init_seed(42)
+
+    dtype = torch.float32
+    batch_size, seq_len, max_seq_len, head_dim = 2, 8, 32, 64
+    gems_rope = GemsRope(
+        rotary_dim=head_dim,
+        max_position_embeddings=max_seq_len,
+        base=10000,
+        rotary_interleaved=rotary_interleaved,
+        dtype=dtype,
+        device=device,
+    )
+    position_ids = torch.randint(0, max_seq_len, (batch_size, seq_len), device=device)
+
+    q_leaf = torch.randn(
+        (batch_size, seq_len, q_heads, head_dim),
+        dtype=dtype,
+        device=device,
+        requires_grad=True,
+    )
+    k_leaf = torch.randn(
+        (batch_size, seq_len, k_heads, head_dim),
+        dtype=dtype,
+        device=device,
+        requires_grad=True,
+    )
+    grad_q = torch.randn_like(q_leaf)
+    grad_k = torch.randn_like(k_leaf)
+
+    ref_q = q_leaf.detach().clone().requires_grad_(True)
+    ref_k = k_leaf.detach().clone().requires_grad_(True)
+    q_ref, k_ref = gems_rope(ref_q, ref_k, position_ids=position_ids, inplace=False)
+    torch.autograd.backward((q_ref, k_ref), (grad_q, grad_k))
+
+    q_in = q_leaf.clone()
+    k_in = k_leaf.clone()
+    q_out, k_out = gems_rope(q_in, k_in, position_ids=position_ids, inplace=True)
+    assert q_out is q_in and k_out is k_in
+    torch.autograd.backward((q_out, k_out), (grad_q, grad_k))
+
+    assert_close(q_out, q_ref, dtype)
+    assert_close(k_out, k_ref, dtype)
+    assert_close(q_leaf.grad, ref_q.grad, dtype)
+    assert_close(k_leaf.grad, ref_k.grad, dtype)

@@ -33,6 +33,95 @@ __all__ = [
 ]
 
 
+def _gems_rope_forward_impl(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids: Optional[torch.IntTensor] = None,
+    rotary_interleaved: bool = False,
+    inplace: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_c_extension:
+        if inplace:
+            torch.ops.flag_gems.rotary_embedding_inplace(
+                query, key, cos, sin, position_ids, rotary_interleaved
+            )
+            return query, key
+        else:
+            return torch.ops.flag_gems.rotary_embedding(
+                query, key, cos, sin, position_ids, rotary_interleaved
+            )
+    else:
+        # Fallback to pure python implementation
+        if inplace:
+            flag_gems.apply_rotary_pos_emb(
+                query, key, cos, sin, position_ids, rotary_interleaved, inplace=True
+            )
+            return query, key
+        return flag_gems.apply_rotary_pos_emb(
+            query, key, cos, sin, position_ids, rotary_interleaved, inplace=False
+        )
+
+
+class _GemsRopeFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        position_ids: Optional[torch.IntTensor] = None,
+        rotary_interleaved: bool = False,
+        inplace: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        ctx.rotary_interleaved = rotary_interleaved
+        ctx.save_for_backward(cos, sin, position_ids)
+        q_out, k_out = _gems_rope_forward_impl(
+            query, key, cos, sin, position_ids, rotary_interleaved, inplace
+        )
+        if inplace:
+            ctx.mark_dirty(query, key)
+        return q_out, k_out
+
+    @staticmethod
+    def backward(
+        ctx, grad_query: Optional[torch.Tensor], grad_key: Optional[torch.Tensor]
+    ):
+        if grad_query is None and grad_key is None:
+            return None, None, None, None, None, None, None
+        cos, sin, position_ids = ctx.saved_tensors
+        dq_in = (
+            grad_query.contiguous()
+            if grad_query is not None
+            else grad_key[..., :1, :].contiguous()
+        )
+        dk_in = (
+            grad_key.contiguous()
+            if grad_key is not None
+            else dq_in[..., :1, :].contiguous()
+        )
+        dq, dk = _gems_rope_forward_impl(
+            dq_in,
+            dk_in,
+            cos,
+            -sin,
+            position_ids,
+            ctx.rotary_interleaved,
+            inplace=False,
+        )
+        return (
+            dq if grad_query is not None else None,
+            dk if grad_key is not None else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 def gems_rope_forward(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -46,21 +135,13 @@ def gems_rope_forward(
     # (torch._dynamo.exc.Unsupported "logging.Logger method not supported
     # for non-export cases"), so this entry point must not log.
     # Debug-only removal; numerics/control flow unchanged.
-    if use_c_extension:
-        if inplace:
-            torch.ops.flag_gems.rotary_embedding_inplace(
-                query, key, cos, sin, position_ids, rotary_interleaved
-            )
-            return query, key
-        else:
-            return torch.ops.flag_gems.rotary_embedding(
-                query, key, cos, sin, position_ids, rotary_interleaved
-            )
-    else:
-        # Fallback to pure python implementation
-        return flag_gems.apply_rotary_pos_emb(
+    if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad):
+        return _GemsRopeFunction.apply(
             query, key, cos, sin, position_ids, rotary_interleaved, inplace
         )
+    return _gems_rope_forward_impl(
+        query, key, cos, sin, position_ids, rotary_interleaved, inplace
+    )
 
 
 class GemsRope(nn.Module):

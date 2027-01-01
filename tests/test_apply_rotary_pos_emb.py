@@ -198,3 +198,77 @@ def test_gems_rope_inplace_matches_out_of_place():
     ref_k = utils.to_reference(ref_k, True)
     utils.gems_assert_close(q_in, ref_q, torch.float32)
     utils.gems_assert_close(k_in, ref_k, torch.float32)
+
+
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("q_heads,k_heads", [(8, 1), (4, 4)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("rotary_interleaved", [True, False])
+@pytest.mark.parametrize("has_pos_id", [True, False])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_gems_rope_forward_inplace_autograd(
+    monkeypatch, q_heads, k_heads, dtype, rotary_interleaved, has_pos_id
+):
+    import flag_gems.modules.rotary_embedding as rope_module
+
+    monkeypatch.setattr(rope_module, "use_c_extension", False)
+
+    batch_size, seq_len, max_seq_len, head_dim = 2, 8, 16, 32
+    q_leaf = torch.randn(
+        (batch_size, seq_len, q_heads, head_dim),
+        dtype=dtype,
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    k_leaf = torch.randn(
+        (batch_size, seq_len, k_heads, head_dim),
+        dtype=dtype,
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    position_ids = (
+        torch.randint(0, max_seq_len, (batch_size, seq_len), device=flag_gems.device)
+        if has_pos_id
+        else None
+    )
+    cos, sin = _get_rope_cos_sin(max_seq_len, head_dim, dtype, device=flag_gems.device)
+    grad_q = torch.randn_like(q_leaf)
+    grad_k = torch.randn_like(k_leaf)
+
+    ref_q = utils.to_reference(q_leaf.detach(), True).requires_grad_(True)
+    ref_k = utils.to_reference(k_leaf.detach(), True).requires_grad_(True)
+    ref_cos = utils.to_reference(cos, True)
+    ref_sin = utils.to_reference(sin, True)
+    ref_pos = utils.to_reference(position_ids) if position_ids is not None else None
+
+    q_ref, k_ref = _torch_apply_rotary_pos_emb(
+        ref_q, ref_k, ref_cos, ref_sin, ref_pos, rotary_interleaved
+    )
+    torch.autograd.backward(
+        (q_ref, k_ref),
+        (
+            utils.to_reference(grad_q).to(q_ref.dtype),
+            utils.to_reference(grad_k).to(k_ref.dtype),
+        ),
+    )
+
+    q_in = q_leaf.clone()
+    k_in = k_leaf.clone()
+    q_out, k_out = rope_module.gems_rope_forward(
+        q_in,
+        k_in,
+        cos,
+        sin,
+        position_ids=position_ids,
+        rotary_interleaved=rotary_interleaved,
+        inplace=True,
+    )
+    assert q_out is q_in and k_out is k_in
+    torch.autograd.backward((q_out, k_out), (grad_q, grad_k))
+
+    utils.gems_assert_close(q_out, q_ref, dtype)
+    utils.gems_assert_close(k_out, k_ref, dtype)
+    utils.gems_assert_close(q_leaf.grad, ref_q.grad, dtype)
+    utils.gems_assert_close(k_leaf.grad, ref_k.grad, dtype)
