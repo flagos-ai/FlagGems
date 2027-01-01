@@ -32,7 +32,13 @@ if cfg.QUICK_MODE:
 GRAD_MODES = [(True, True), (True, False), (False, True), (False, False)]
 
 
+def _use_cpu_reference(sample_tensor: torch.Tensor) -> bool:
+    return cfg.TO_CPU or sample_tensor.device.type == "flagos"
+
+
 def _skip_unsupported_reference(dtype):
+    if cfg.TO_CPU:
+        return
     # The reference leg builds its inputs with the native fused LSTM-cell
     # forward, which on Ascend accepts only float and half; bfloat16 inputs
     # cannot be constructed there.
@@ -44,6 +50,8 @@ def _skip_unsupported_reference(dtype):
 
 
 def _skip_unsupported_optional_grads(has_grad_hy, has_grad_cy):
+    if cfg.TO_CPU:
+        return
     # Ascend's native aclnnThnnFusedLstmCellBackward requires a non-null
     # gradCOptional tensor (it fails with EZ1001 when grad_cy is None), so the
     # native backward reference cannot serve cases with a missing gradient.
@@ -55,6 +63,8 @@ def _skip_unsupported_optional_grads(has_grad_hy, has_grad_cy):
 
 
 def _skip_unsupported_reshaped_workspace():
+    if cfg.TO_CPU:
+        return
     # Ascend's native aclnnThnnFusedLstmCellBackward validates the workspace
     # storage shape against (batch, 4 * hidden) and rejects reshaped
     # workspaces with EZ1001 "Input tensor storage dim 0 mismatch".
@@ -66,11 +76,13 @@ def _skip_unsupported_reshaped_workspace():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "reference leg unavailable: enflame native fused LSTM cell backward "
-            "requires the original (batch, 4 * hidden) workspace shape"
+            "requires the original (batch, 4 * hidden) workspace storage shape"
         )
 
 
 def _skip_unsupported_empty_shape(shape):
+    if cfg.TO_CPU:
+        return
     # Ascend's native aclnnThnnFusedLstmCellBackward rejects empty inputs:
     # CANN 9.1.1 host CheckShapeValid requires batch > 0 and hidden > 0 and
     # fails with error 161002 when either dimension is zero.
@@ -84,6 +96,142 @@ def _skip_unsupported_empty_shape(shape):
             "reference leg unavailable: enflame native fused LSTM cell backward "
             "returns uninitialized bias gradients for an empty batch"
         )
+
+
+def _cpu_forward_ref(
+    input_gates,
+    hidden_gates,
+    cx,
+    input_bias=None,
+    hidden_bias=None,
+    *,
+    out_device="cpu",
+):
+    dtype = input_gates.dtype
+    acc_dtype = torch.float64
+    batch_size, hidden_size = cx.shape
+    if batch_size == 0 or hidden_size == 0:
+        return (
+            torch.zeros((batch_size, hidden_size), dtype=dtype, device=out_device),
+            torch.zeros((batch_size, hidden_size), dtype=dtype, device=out_device),
+            torch.zeros((batch_size, 4 * hidden_size), dtype=dtype, device=out_device),
+        )
+    gates = input_gates.detach().cpu().to(acc_dtype) + hidden_gates.detach().cpu().to(
+        acc_dtype
+    )
+    if input_bias is not None:
+        gates = gates + input_bias.detach().cpu().to(acc_dtype)
+    if hidden_bias is not None:
+        gates = gates + hidden_bias.detach().cpu().to(acc_dtype)
+    i_gate, f_gate, g_gate, o_gate = gates.chunk(4, dim=1)
+    i_gate = torch.sigmoid(i_gate)
+    f_gate = torch.sigmoid(f_gate)
+    g_gate = torch.tanh(g_gate)
+    o_gate = torch.sigmoid(o_gate)
+    cy = f_gate * cx.detach().cpu().to(acc_dtype) + i_gate * g_gate
+    hy = o_gate * torch.tanh(cy)
+    workspace = torch.cat((i_gate, f_gate, g_gate, o_gate), dim=1)
+    return (
+        hy.to(dtype=dtype, device=out_device),
+        cy.to(dtype=dtype, device=out_device),
+        workspace.to(dtype=dtype, device=out_device),
+    )
+
+
+def _cpu_backward_ref(
+    grad_hy,
+    grad_cy,
+    cx,
+    cy,
+    workspace,
+    has_bias,
+    *,
+    exact_dtype=False,
+    out_device="cpu",
+):
+    if grad_hy is None and grad_cy is None:
+        return None, None, None, None, None
+
+    out_dtype = workspace.dtype
+    acc_dtype = (
+        out_dtype
+        if (exact_dtype and out_dtype in (torch.float32, torch.float64))
+        else torch.float64
+    )
+    batch_size, hidden_size = cx.shape
+    ws_shape = workspace.shape
+    if batch_size == 0 or hidden_size == 0:
+        grad_gates = torch.zeros(ws_shape, dtype=out_dtype, device=out_device)
+        grad_cx = torch.zeros(
+            (batch_size, hidden_size), dtype=out_dtype, device=out_device
+        )
+        grad_bias = (
+            torch.zeros((ws_shape[1],), dtype=out_dtype, device=out_device)
+            if has_bias
+            else None
+        )
+        return grad_gates, grad_gates, grad_cx, grad_bias, grad_bias
+
+    cx_cpu = cx.detach().cpu().to(acc_dtype)
+    cy_cpu = cy.detach().cpu().to(acc_dtype)
+    ws_flat = (
+        workspace.detach().cpu().to(acc_dtype).reshape(batch_size, 4 * hidden_size)
+    )
+
+    i_gate, f_gate, g_gate, o_gate = ws_flat.split(hidden_size, dim=1)
+    tanh_cy = torch.tanh(cy_cpu)
+
+    if grad_hy is not None:
+        ghy_cpu = grad_hy.detach().cpu().to(acc_dtype)
+        d_cy = ghy_cpu * o_gate * (1.0 - tanh_cy * tanh_cy)
+        grad_o = ghy_cpu * tanh_cy * o_gate * (1.0 - o_gate)
+    else:
+        d_cy = torch.zeros_like(cy_cpu)
+        grad_o = torch.zeros_like(cy_cpu)
+
+    if grad_cy is not None:
+        d_cy = d_cy + grad_cy.detach().cpu().to(acc_dtype)
+
+    grad_i = d_cy * g_gate * i_gate * (1.0 - i_gate)
+    grad_f = d_cy * cx_cpu * f_gate * (1.0 - f_gate)
+    grad_g = d_cy * i_gate * (1.0 - g_gate * g_gate)
+    grad_gates = (
+        torch.cat((grad_i, grad_f, grad_g, grad_o), dim=1)
+        .reshape(ws_shape)
+        .to(dtype=out_dtype, device=out_device)
+    )
+    grad_cx = (d_cy * f_gate).to(dtype=out_dtype, device=out_device)
+    grad_bias = (
+        grad_gates.to(acc_dtype).sum(dim=0).to(dtype=out_dtype, device=out_device)
+        if has_bias
+        else None
+    )
+    return grad_gates, grad_gates, grad_cx, grad_bias, grad_bias
+
+
+def _forward_ref(
+    input_gates, hidden_gates, cx, bias_ih, bias_hh, *, on_input_device=False
+):
+    if _use_cpu_reference(cx):
+        target_dev = (
+            input_gates.device
+            if on_input_device
+            else ("cpu" if cfg.TO_CPU else input_gates.device)
+        )
+        return _cpu_forward_ref(
+            input_gates, hidden_gates, cx, bias_ih, bias_hh, out_device=target_dev
+        )
+    return torch.ops.aten._thnn_fused_lstm_cell(
+        input_gates, hidden_gates, cx, bias_ih, bias_hh
+    )
+
+
+def _backward_ref(args, *, exact_dtype=False):
+    cx = args[2]
+    if _use_cpu_reference(cx):
+        target_dev = "cpu" if cfg.TO_CPU else cx.device
+        return _cpu_backward_ref(*args, exact_dtype=exact_dtype, out_device=target_dev)
+    return utils.ref_thnn_fused_lstm_cell_backward(*args)
 
 
 @pytest.mark.thnn_fused_lstm_cell_backward
@@ -114,8 +262,9 @@ def test_thnn_fused_lstm_cell_backward_rejects_unsupported_dtype(dtype):
     workspace = torch.zeros((2, 12), dtype=dtype, device=flag_gems.device)
     args = (state, state, state, state, workspace, True)
     with torch.no_grad():
-        with pytest.raises(RuntimeError):
-            utils.ref_thnn_fused_lstm_cell_backward(*args)
+        if not _use_cpu_reference(state):
+            with pytest.raises(RuntimeError):
+                utils.ref_thnn_fused_lstm_cell_backward(*args)
         with pytest.raises(RuntimeError, match="only supports"):
             flag_gems._thnn_fused_lstm_cell_backward(*args)
 
@@ -138,8 +287,8 @@ def _make_args(
         torch.randn(4 * hidden_size, dtype=dtype, device=device) if has_bias else None
     )
     with torch.no_grad():
-        hy, cy, workspace = torch.ops.aten._thnn_fused_lstm_cell(
-            input_gates, hidden_gates, cx, bias, bias
+        hy, cy, workspace = _forward_ref(
+            input_gates, hidden_gates, cx, bias, bias, on_input_device=True
         )
     grad_hy = torch.randn_like(hy) if has_grad_hy else None
     grad_cy = torch.randn_like(cy) if has_grad_cy else None
@@ -186,7 +335,6 @@ def _assert_outputs(result, reference, dtype, batch_size):
         )
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", SHAPES)
@@ -195,12 +343,11 @@ def test_thnn_fused_lstm_cell_backward(dtype, shape, has_bias):
     _skip_unsupported_reference(dtype)
     args = _make_args(*shape, dtype, has_bias=has_bias)
     with torch.no_grad():
-        reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
+        reference = _backward_ref(args)
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, shape[0])
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("has_grad_hy,has_grad_cy", GRAD_MODES)
@@ -215,12 +362,11 @@ def test_thnn_fused_lstm_cell_backward_optional_grads(dtype, has_grad_hy, has_gr
         has_grad_cy=has_grad_cy,
     )
     with torch.no_grad():
-        reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
+        reference = _backward_ref(args)
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, 5)
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_thnn_fused_lstm_cell_backward_noncontiguous(dtype):
@@ -232,12 +378,11 @@ def test_thnn_fused_lstm_cell_backward_noncontiguous(dtype):
         if isinstance(value, torch.Tensor)
     )
     with torch.no_grad():
-        reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
+        reference = _backward_ref(args)
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, 5)
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("has_bias", [False, True])
@@ -259,17 +404,18 @@ def test_thnn_fused_lstm_cell_backward_end_to_end(dtype, has_bias):
     )
 
     with torch.no_grad():
-        ref_hy, ref_cy = utils.ref_thnn_fused_lstm_cell(
-            input_gates, hidden_gates, cx, bias, bias
-        )
+        if _use_cpu_reference(cx):
+            ref_hy, ref_cy, _ = _forward_ref(input_gates, hidden_gates, cx, bias, bias)
+        else:
+            ref_hy, ref_cy = utils.ref_thnn_fused_lstm_cell(
+                input_gates, hidden_gates, cx, bias, bias
+            )
         hy, cy, workspace = flag_gems._thnn_fused_lstm_cell(
             input_gates, hidden_gates, cx, bias, bias
         )
         grad_hy = torch.randn_like(hy)
         grad_cy = torch.randn_like(cy)
-        reference = utils.ref_thnn_fused_lstm_cell_backward(
-            grad_hy, grad_cy, cx, cy, workspace, has_bias
-        )
+        reference = _backward_ref((grad_hy, grad_cy, cx, cy, workspace, has_bias))
         result = flag_gems._thnn_fused_lstm_cell_backward(
             grad_hy, grad_cy, cx, cy, workspace, has_bias
         )
@@ -279,7 +425,6 @@ def test_thnn_fused_lstm_cell_backward_end_to_end(dtype, has_bias):
     _assert_outputs(result, reference, dtype, batch_size)
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize(
     "batch_size,hidden_size,workspace_shape",
@@ -306,13 +451,13 @@ def test_thnn_fused_lstm_cell_backward_flat_workspace(
         reference = list(generic._thnn_fused_lstm_cell_backward(*args))
         reference[3] = reference[0].sum(0)
         reference[4] = reference[3]
+        reference = tuple(utils.to_reference(t) for t in reference)
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     assert result[0].shape == workspace_shape
     assert result[1].shape == workspace_shape
-    _assert_outputs(result, tuple(reference), torch.float32, batch_size)
+    _assert_outputs(result, reference, torch.float32, batch_size)
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("workspace_shape", [(1, 80), (10, 8), (20, 4)])
 def test_thnn_fused_lstm_cell_backward_reshaped_workspace(workspace_shape):
@@ -320,7 +465,7 @@ def test_thnn_fused_lstm_cell_backward_reshaped_workspace(workspace_shape):
     args = list(_make_args(5, 4, torch.float32))
     args[4] = args[4].reshape(workspace_shape)
     with torch.no_grad():
-        reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
+        reference = _backward_ref(tuple(args))
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
 
     assert result[0].shape == workspace_shape
@@ -328,7 +473,6 @@ def test_thnn_fused_lstm_cell_backward_reshaped_workspace(workspace_shape):
     _assert_outputs(result, reference, torch.float32, 5)
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", [(64, 256), (48, 1368)])
@@ -340,24 +484,22 @@ def test_thnn_fused_lstm_cell_backward_large_bias_shape(dtype, shape):
     _skip_unsupported_reference(dtype)
     args = _make_args(*shape, dtype, has_bias=True)
     with torch.no_grad():
-        reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
+        reference = _backward_ref(args)
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, shape[0])
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("shape", [(0, 8), (2, 0)])
 def test_thnn_fused_lstm_cell_backward_empty(shape):
     _skip_unsupported_empty_shape(shape)
     args = _make_args(*shape, torch.float32)
     with torch.no_grad():
-        reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
+        reference = _backward_ref(args)
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, torch.float32, shape[0])
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 def test_thnn_fused_lstm_cell_backward_special_values():
     device = flag_gems.device
@@ -389,18 +531,18 @@ def test_thnn_fused_lstm_cell_backward_special_values():
     args = grad_hy, grad_cy, cx, cy, workspace, True
 
     with torch.no_grad():
-        reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
+        reference = _backward_ref(args, exact_dtype=True)
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, torch.float32, 1)
 
     for actual, expected in zip(result, reference):
+        actual_cmp = utils.to_cpu(actual, expected)
         valid = ~torch.isnan(expected)
         utils.gems_assert_equal(
-            torch.signbit(actual)[valid], torch.signbit(expected)[valid]
+            torch.signbit(actual_cmp)[valid], torch.signbit(expected)[valid]
         )
 
 
-@pytest.mark.skipif(cfg.TO_CPU, reason="native fused LSTM cell is CUDA-only")
 @pytest.mark.thnn_fused_lstm_cell_backward
 def test_thnn_fused_lstm_cell_backward_requires_no_grad():
     args = _make_args(2, 4, torch.float32)

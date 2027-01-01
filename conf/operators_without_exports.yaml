@@ -231,7 +231,6 @@
 - thnn_fused_gru_cell_backward
 - thnn_fused_gru_cell_backward_out
 - thnn_fused_gru_cell_out
-- thnn_fused_lstm_cell_backward
 - topk_w8a16
 - trilinear
 - trilinear_out
