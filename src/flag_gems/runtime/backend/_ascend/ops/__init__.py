@@ -574,6 +574,7 @@ from .replication_pad2d_backward import (
     replication_pad2d_backward,
     replication_pad2d_backward_grad_input,
 )
+from .replication_pad3d_backward import replication_pad3d_backward
 from .resize import resize
 from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
@@ -1301,6 +1302,7 @@ __all__ = [
     "replication_pad1d_out",
     "replication_pad2d_backward",
     "replication_pad2d_backward_grad_input",
+    "replication_pad3d_backward",
     "resize",
     "resolve_neg",
     "rms_norm",
