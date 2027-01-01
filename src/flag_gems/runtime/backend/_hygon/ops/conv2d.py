@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.add import add as _gems_add
 from flag_gems.ops.conv2d import conv2d as _generic_conv2d
 from flag_gems.utils import libentry
 
@@ -734,6 +735,7 @@ def conv2d_forward_packed_weight_kernel(
     dilation_width: tl.constexpr,
     groups: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    BIAS_STRIDE: tl.constexpr,
     CHECK_SPATIAL_BOUNDS: tl.constexpr,
     BLOCK_NI_HO_WO: tl.constexpr,
     BLOCK_CI: tl.constexpr,
@@ -815,8 +817,11 @@ def conv2d_forward_packed_weight_kernel(
         acc += tl.dot(input_block, weight_block, allow_tf32=False)
 
     if HAS_BIAS:
+        # Emulate storing the no-bias BF16 result within this epilogue.
+        if output_pointer.dtype.element_ty == tl.bfloat16:
+            acc = acc.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
         bias = tl.load(
-            bias_pointer + co,
+            bias_pointer + co * BIAS_STRIDE,
             mask=co < out_c,
             other=0.0,
         ).to(tl.float32)
@@ -890,6 +895,7 @@ def conv2d_forward_packed_weight_cout16_kernel(
     dilation_width: tl.constexpr,
     groups: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    BIAS_STRIDE: tl.constexpr,
     CHECK_SPATIAL_BOUNDS: tl.constexpr,
     BLOCK_NI_HO_WO: tl.constexpr,
     BLOCK_CI: tl.constexpr,
@@ -971,8 +977,10 @@ def conv2d_forward_packed_weight_cout16_kernel(
         acc += tl.dot(input_block, weight_block, allow_tf32=False)
 
     if HAS_BIAS:
+        if output_pointer.dtype.element_ty == tl.bfloat16:
+            acc = acc.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
         bias = tl.load(
-            bias_pointer + co,
+            bias_pointer + co * BIAS_STRIDE,
             mask=co < out_c,
             other=0.0,
         ).to(tl.float32)
@@ -1111,6 +1119,7 @@ def _packed_weight_conv2d_forward(
         dilation_w,
         groups=1,
         HAS_BIAS=has_bias,
+        BIAS_STRIDE=bias.stride(0) if has_bias else 1,
         CHECK_SPATIAL_BOUNDS=check_spatial_bounds,
     )
 
@@ -1305,6 +1314,13 @@ def conv2d(
         )
 
     logger.debug("GEMS_HYGON CONV2D GENERIC_FALLBACK")
+    if (
+        input.dtype == torch.bfloat16
+        and bias is not None
+        and bias.dtype == torch.bfloat16
+    ):
+        output = _generic_conv2d(input, weight, None, stride, padding, dilation, groups)
+        return _gems_add(output, bias.reshape(1, -1, 1, 1))
     return _generic_conv2d(
         input,
         weight,
