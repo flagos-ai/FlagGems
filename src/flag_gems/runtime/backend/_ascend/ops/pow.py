@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -21,6 +22,8 @@ from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
 from flag_gems.utils.pow_special import pow_special as _pow_special_f32
+from flag_gems.utils.shape_utils import broadcast_shapes
+from flag_gems.utils.type_utils import type_promotion
 
 logger = logging.getLogger(__name__)
 
@@ -162,9 +165,33 @@ def pow_func(x, exponent):
     return _accurate_powf(x.to(tl.float32), exponent.to(tl.float32))
 
 
+def _pow_with_layout(kernel, base, exponent):
+    # Pointwise outputs follow the first operand with the full broadcast shape.
+    # NPU empty_like drops transposed strides, whereas the graph meta kernel
+    # keeps them. Supply the intended output directly to the Triton kernel.
+    tensors = [arg for arg in (base, exponent) if isinstance(arg, torch.Tensor)]
+    if all(t.is_contiguous() for t in tensors):
+        return kernel(base, exponent)
+    shape = broadcast_shapes([t.shape for t in tensors])
+    like = next((t for t in tensors if t.shape == shape), None)
+    if like is None or like.is_contiguous():
+        return kernel(base, exponent)
+    _, dtype = type_promotion(
+        base, exponent, type_promotion=kernel.fx.output_type(0)[-1]
+    )
+    # Build the prototype on meta from sizes and strides. Passing an NPU
+    # input to empty_like would still dispatch the allocation through NPU.
+    prototype = torch.empty_strided(
+        like.shape, like.stride(), device="meta", dtype=like.dtype
+    )
+    layout = torch.empty_like(prototype, dtype=dtype)
+    out = torch.empty_strided(shape, layout.stride(), device=like.device, dtype=dtype)
+    return kernel(base, exponent, out0=out)
+
+
 def pow_tensor_tensor(A, exponent):
     logger.debug("GEMS_ASCEND POW_TENSOR_TENSOR")
-    return pow_func(A, exponent)
+    return _pow_with_layout(pow_func, A, exponent)
 
 
 def pow_tensor_tensor_(A, exponent):
@@ -187,7 +214,7 @@ def pow_func_tensor_scalar(x, exponent):
 
 def pow_tensor_scalar(A, exponent):
     logger.debug("GEMS_ASCEND POW_TENSOR_SCALAR")
-    return pow_func_tensor_scalar(A, exponent)
+    return _pow_with_layout(pow_func_tensor_scalar, A, exponent)
 
 
 def pow_tensor_scalar_(A, exponent):
@@ -210,4 +237,4 @@ def pow_func_scalar_tensor(x, exponent):
 
 def pow_scalar(A, exponent):
     logger.debug("GEMS_ASCEND POW_SCALAR")
-    return pow_func_scalar_tensor(A, exponent)
+    return _pow_with_layout(pow_func_scalar_tensor, A, exponent)

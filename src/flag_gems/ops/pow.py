@@ -114,7 +114,15 @@ def tensor_tensor_gradient(x, exponent, result, g):
     return (dx, de.to(dtype))
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")])
+@pointwise_dynamic(
+    promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")],
+    # The rank-2 FP32 AOT base derivative exceeds the 910B3 UB at 512.
+    config=(
+        replace(get_codegen_config(), max_tile_size=256)
+        if device.vendor_name == "ascend"
+        else None
+    ),
+)
 @triton.jit
 def tensor_tensor_base_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype
@@ -232,16 +240,32 @@ def pow_scalar(A, exponent):
 
 def _pow_tensor_tensor_raw(A, exponent):
     logger.debug("GEMS POW_TENSOR_TENSOR")
+    if device.vendor_name == "ascend":
+        from flag_gems.runtime.backend._ascend.ops.pow import (
+            pow_tensor_tensor as ascend_pow,
+        )
+
+        return ascend_pow(A, exponent)
     return pow_func(A, exponent)
 
 
 def _pow_tensor_scalar_raw(A, exponent):
     logger.debug("GEMS POW_TENSOR_SCALAR")
+    if device.vendor_name == "ascend":
+        from flag_gems.runtime.backend._ascend.ops.pow import (
+            pow_tensor_scalar as ascend_pow,
+        )
+
+        return ascend_pow(A, exponent)
     return pow_func_tensor_scalar(A, exponent)
 
 
 def _pow_scalar_raw(A, exponent):
     logger.debug("GEMS POW_SCALAR")
+    if device.vendor_name == "ascend":
+        from flag_gems.runtime.backend._ascend.ops.pow import pow_scalar as ascend_pow
+
+        return ascend_pow(A, exponent)
     return pow_func_scalar_tensor(A, exponent)
 
 
@@ -372,25 +396,49 @@ class _PowTensorTensor(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, exponent, result = ctx.saved_tensors
-        if device.vendor_name == "kunlunxin":
-            from _kunlunxin.utils.pow_backward import _tensor_tensor_backward
-
-            return _tensor_tensor_backward(
-                x, exponent, result, grad, ctx.needs_input_grad
-            )
-        # A frozen operand does not need its derivative, temporary buffer, or
-        # broadcast reduction. Keep the established arithmetic/rounding order.
-        need_x, need_exponent = ctx.needs_input_grad
-        if need_x and need_exponent and ctx.dense_plan is not None:
+        if (
+            device.vendor_name != "kunlunxin"
+            and all(ctx.needs_input_grad)
+            and ctx.dense_plan is not None
+        ):
             values = ctx.dense_plan(x, exponent, result, grad)
             if values is not None:
                 return values
-        if not need_exponent:
-            return _tensor_tensor_base_grad(x, exponent, grad), None
-        if not need_x:
-            return None, _tensor_tensor_exponent_grad(x, exponent, result, grad)
-        dx, de = tensor_tensor_gradient(x, exponent, result, grad)
-        return (sum_to_shape(dx, x.shape), sum_to_shape(de, exponent.shape))
+        return pow_backward(grad, x, exponent, result, ctx.needs_input_grad)
+
+
+def pow_backward(grad_output, base, exponent, result, grad_input_mask=(True, True)):
+    """Return gradients for real pow operands given the saved forward result.
+
+    Python scalar operands and gradients disabled by the mask return None.
+    Tensor gradients are reduced to the original operand shapes.
+    """
+    logger.debug("GEMS POW_BACKWARD")
+    base_is_tensor = isinstance(base, torch.Tensor)
+    exponent_is_tensor = isinstance(exponent, torch.Tensor)
+    if not (base_is_tensor or exponent_is_tensor):
+        raise TypeError("pow_backward requires at least one tensor operand")
+    need_base, need_exponent = grad_input_mask
+    need_base = need_base and base_is_tensor
+    need_exponent = need_exponent and exponent_is_tensor
+    if not (need_base or need_exponent):
+        return None, None
+    if not exponent_is_tensor:
+        return _tensor_scalar_grad(base, exponent, grad_output), None
+    if not base_is_tensor:
+        return None, _scalar_tensor_grad(base, exponent, result, grad_output)
+    if device.vendor_name == "kunlunxin":
+        from _kunlunxin.utils.pow_backward import _tensor_tensor_backward
+
+        return _tensor_tensor_backward(
+            base, exponent, result, grad_output, (need_base, need_exponent)
+        )
+    if not need_exponent:
+        return _tensor_tensor_base_grad(base, exponent, grad_output), None
+    if not need_base:
+        return None, _tensor_tensor_exponent_grad(base, exponent, result, grad_output)
+    dx, de = tensor_tensor_gradient(base, exponent, result, grad_output)
+    return sum_to_shape(dx, base.shape), sum_to_shape(de, exponent.shape)
 
 
 def _half_scalar(value):

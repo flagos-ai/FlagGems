@@ -381,7 +381,14 @@ def test_scalar_forward_preserves_upstream_nan_semantics(dtype, exponent):
         [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0], dtype=dtype, device=flag_gems.device
     )
     actual = flag_gems.ops.pow_tensor_scalar(x, exponent)
-    expected = torch.pow(utils.to_reference(x, True), exponent)
+    # Use the same CPU fp64 oracle as the forward pow tests on Ascend:
+    # native NPU pow is evaluated in fp32 even when upcasting is requested.
+    ref_x = (
+        x.cpu().double()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(x, True)
+    )
+    expected = torch.pow(ref_x, exponent)
     utils.gems_assert_close(actual, expected, dtype, equal_nan=True)
 
 
@@ -562,3 +569,43 @@ def test_large_double_gradient(mode):
         torch.autograd.grad(y, inputs, grad), torch.autograd.grad(ref, inputs, grad)
     ):
         utils.gems_assert_close(got, utils.to_reference(want), x.dtype)
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
+@pytest.mark.parametrize(
+    "signature", ["tensor_tensor", "tensor_scalar", "scalar_tensor"]
+)
+@pytest.mark.parametrize(
+    "mask", [(True, True), (True, False), (False, True), (False, False)]
+)
+def test_public_pow_backward_broadcast_and_mask(signature, mask):
+    assert flag_gems.pow_backward is flag_gems.ops.pow_backward
+    base = torch.tensor([[0.75], [1.5]], dtype=torch.float32)
+    exponent = torch.tensor([1.25, 2.5, 3.0], dtype=torch.float32)
+    operands = {
+        "tensor_tensor": (base, exponent),
+        "tensor_scalar": (base, 2.5),
+        "scalar_tensor": (1.5, exponent),
+    }[signature]
+    cpu_args = tuple(
+        t.double().requires_grad_() if isinstance(t, torch.Tensor) else t
+        for t in operands
+    )
+    reference = torch.pow(*cpu_args)
+    upstream = torch.arange(1, reference.numel() + 1, dtype=torch.float64).reshape(
+        reference.shape
+    )
+    tensors = [t for t in cpu_args if isinstance(t, torch.Tensor)]
+    expected = iter(torch.autograd.grad(reference, tensors, upstream))
+    args = tuple(
+        t.to(flag_gems.device) if isinstance(t, torch.Tensor) else t for t in operands
+    )
+    saved = torch.pow(*args)
+    grads = flag_gems.pow_backward(upstream.to(saved), *args, saved, mask)
+    for arg, wanted, got in zip(cpu_args, mask, grads):
+        ref = next(expected) if isinstance(arg, torch.Tensor) else None
+        if ref is None or not wanted:
+            assert got is None
+        else:
+            utils.gems_assert_close(got, ref, torch.float32)
