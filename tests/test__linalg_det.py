@@ -239,13 +239,18 @@ def test_accuracy_linalg_det_backward_noncontiguous(dtype):
     grad = torch.tensor(0.75, dtype=dtype, device=flag_gems.device)
 
     A = base.t().detach().requires_grad_(True)
-    ref_A = to_reference(base, False).t().detach().requires_grad_(True)
+    # Native Kunlunxin backward returns the transposed gradient for this view.
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_base, ref_grad_out = base.cpu(), grad.cpu()
+    else:
+        ref_base, ref_grad_out = to_reference(base, False), to_reference(grad, False)
+    ref_A = ref_base.t().detach().requires_grad_(True)
     assert not A.is_contiguous()
 
     res_result, _, _ = flag_gems.ops._linalg_det(A)
     (res_grad,) = torch.autograd.grad(res_result, A, grad)
     ref_result, _, _ = torch.ops.aten._linalg_det(ref_A)
-    (ref_grad,) = torch.autograd.grad(ref_result, ref_A, to_reference(grad, False))
+    (ref_grad,) = torch.autograd.grad(ref_result, ref_A, ref_grad_out)
 
     assert res_grad.shape == A.shape
     # The gradient is returned in contiguous layout.  ATen mirrors the input's

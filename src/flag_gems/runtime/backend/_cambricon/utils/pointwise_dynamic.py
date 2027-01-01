@@ -328,13 +328,22 @@ class KernelGenerator:
         code.writeline(
             "KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.PrivateUse1)"
         )
+        code.writeline("def get_copy_kernel():")
+        with code.indent():
+            code.writeline("registrar = flag_gems.current_work_registrar")
+            code.writeline(
+                "if registrar is not None and 'aten::copy_' in registrar.torch_ops_map:"
+            )
+            with code.indent():
+                code.writeline("return registrar.torch_ops_map['aten::copy_']")
+            code.writeline(
+                "return torch.library.get_kernel('aten::copy_', 'PrivateUse1')"
+            )
         code.writeline("def pre_hook(kwargs, reset_only=False):")
         with code.indent():
             code.writeline("if not reset_only:")
             with code.indent():
-                code.writeline(
-                    "torch_copy_ = flag_gems.current_work_registrar.torch_ops_map['aten::copy_']"
-                )
+                code.writeline("torch_copy_ = get_copy_kernel()")
                 code.writeline(f"for name in {self.name}.fn.restore_value:")
                 with code.indent():
                     code.writeline("restore_copy = torch.empty_like(kwargs[name])")
@@ -346,9 +355,7 @@ class KernelGenerator:
         with code.indent():
             code.writeline(f"for name in {self.name}.fn.restore_value:")
             with code.indent():
-                code.writeline(
-                    "torch_copy_ = flag_gems.current_work_registrar.torch_ops_map['aten::copy_']"
-                )
+                code.writeline("torch_copy_ = get_copy_kernel()")
                 code.writeline(
                     "kwargs[name] = torch_copy_.call_boxed(KEYSET, kwargs[name], restore_copies[name])"
                 )
