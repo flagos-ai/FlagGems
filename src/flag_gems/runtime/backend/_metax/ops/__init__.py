@@ -269,6 +269,7 @@ from .scaled_dot_product_attention_forward import (
 from .scaled_dot_product_attention_math_for_mps import (
     _scaled_dot_product_attention_math_for_mps,
 )
+from .scaled_mm import scaled_mm, scaled_mm_out
 from .segment_reduce import segment_reduce, segment_reduce_out
 from .sigmoid import sigmoid
 from .silu import silu
@@ -599,6 +600,8 @@ __all__ = [
     "scalar_tensor",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_forward",
+    "scaled_mm",
+    "scaled_mm_out",
     "segment_reduce",
     "segment_reduce_out",
     "sigmoid",

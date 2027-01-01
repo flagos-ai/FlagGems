@@ -18,6 +18,7 @@ from .flash_attention_backward import flash_attention_backward
 from .linspace import linspace
 from .ones import ones
 from .ones_like import ones_like
+from .scaled_mm import scaled_mm, scaled_mm_out
 from .select_backward import select_backward
 
 __all__ = [
@@ -28,5 +29,7 @@ __all__ = [
     "linspace",
     "ones",
     "ones_like",
+    "scaled_mm",
+    "scaled_mm_out",
     "select_backward",
 ]

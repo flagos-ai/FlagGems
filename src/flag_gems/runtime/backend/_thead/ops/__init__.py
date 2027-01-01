@@ -112,6 +112,7 @@ from .replication_pad2d import replication_pad2d
 from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
 from .router_gemm import router_gemm
+from .scaled_mm import scaled_mm, scaled_mm_out
 from .scatter_reduce_ import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .searchsorted import searchsorted
 from .softplus_backward import softplus_backward
@@ -239,6 +240,8 @@ __all__ = [
     "replication_pad3d_backward",
     "rms_norm_w8a16_fp8",
     "router_gemm",
+    "scaled_mm",
+    "scaled_mm_out",
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
