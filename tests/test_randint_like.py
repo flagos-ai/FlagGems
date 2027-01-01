@@ -29,3 +29,14 @@ def test_randint_like(shape, dtype):
     ref_out = utils.to_reference(res_out)
     assert (ref_out >= 0).all()
     assert (ref_out < 10).all()
+
+
+@pytest.mark.randint_like
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_randint_like_high_one(dtype):
+    # The only value below a high of 1 is 0.
+    x = torch.randn(size=(20, 320, 15), dtype=dtype, device=flag_gems.device)
+    res_out = flag_gems.randint_like(x, 1)
+
+    assert res_out.dtype == dtype
+    assert (res_out == 0).all()

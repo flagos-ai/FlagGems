@@ -70,6 +70,26 @@ def test_accuracy_addbmm(M, N, K, scalar, dtype):
         del os.environ["MUSA_ENABLE_SQMMA"]
 
 
+@pytest.mark.addbmm
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addbmm_single_element_batch_matrices(dtype):
+    # A batch matrix of one element gives the batch stride the value 1.
+    batch, N = 3, 32
+    mat1 = torch.randn((batch, 1, 1), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((batch, 1, N), dtype=dtype, device=flag_gems.device)
+    bias = torch.randn((1, N), dtype=dtype, device=flag_gems.device)
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_mat2 = utils.to_reference(mat2, True)
+    ref_bias = utils.to_reference(bias, True)
+
+    alpha = beta = 0.5
+
+    ref_out = torch.addbmm(ref_bias, ref_mat1, ref_mat2, alpha=alpha, beta=beta)
+    res_out = flag_gems.addbmm(bias, mat1, mat2, beta=beta, alpha=alpha)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=batch)
+
+
 # Backward computes three matrix gradients, so use compact aligned and non-aligned
 # cases instead of the much larger forward-only stress shapes above.
 ADDBMM_BACKWARD_SHAPES = [

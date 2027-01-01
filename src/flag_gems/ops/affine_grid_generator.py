@@ -42,6 +42,8 @@ def affine_grid_generator_kernel(
     THETA_STRIDE1,
     THETA_STRIDE2,
     BLOCK_SIZE: tl.constexpr,
+    UNIT_H: tl.constexpr,
+    UNIT_W: tl.constexpr,
 ):
     # output has shape [N, H, W, 2]
     # theta has shape [N, 2, 3]
@@ -93,8 +95,9 @@ def affine_grid_generator_kernel(
     # align_corners=False: normalized = (2.0 * coord + 1.0) / size - 1.0
     h_float = h.to(tl.float32)
     w_float = w.to(tl.float32)
-    H_float = H.to(tl.float32)
-    W_float = W.to(tl.float32)
+    # tl.cast, not .to: a height or a width of 1 reaches the kernel as a constant, which has no .to.
+    H_float = tl.cast(H, tl.float32)
+    W_float = tl.cast(W, tl.float32)
 
     if align_corners:
         # Use step-based formula matching PyTorch's internal computation pattern,
@@ -103,6 +106,10 @@ def affine_grid_generator_kernel(
         step_y = 2.0 / (H_float - 1.0)
         norm_x = w_float * step_x - 1.0
         norm_y = h_float * step_y - 1.0
+        if UNIT_H or UNIT_W:
+            # As ATen: with aligned corners, a height or a width of 1 has its coordinate at 0.
+            norm_x = tl.where(UNIT_W, 0.0, norm_x)
+            norm_y = tl.where(UNIT_H, 0.0, norm_y)
     else:
         step_x = 2.0 / W_float
         step_y = 2.0 / H_float
@@ -159,6 +166,8 @@ def affine_grid_generator(
         theta.stride(1),
         theta.stride(2),
         BLOCK_SIZE=BLOCK_SIZE,
+        UNIT_H=H == 1,
+        UNIT_W=W == 1,
     )
 
     return output

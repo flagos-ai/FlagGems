@@ -35,6 +35,16 @@ def test_randint(shape, dtype):
 
 
 @pytest.mark.randint
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+def test_randint_high_one(dtype):
+    # The only value below a high of 1 is 0.
+    res_out = flag_gems.randint(1, (4097,), dtype=dtype, device=flag_gems.device)
+
+    assert res_out.dtype == dtype
+    assert (res_out == 0).all()
+
+
+@pytest.mark.randint
 @pytest.mark.skipif(flag_gems.vendor_name != "evas", reason="EVAS backend")
 @pytest.mark.parametrize("high", [97, 2**32, 2**40 + 7])
 def test_evas_randint_word_boundary(high):

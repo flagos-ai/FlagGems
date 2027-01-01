@@ -77,8 +77,11 @@ def _addbmm_kernel(
 
     # Loop over batch dimension to accumulate sum_b(batch1[b] @ batch2[b])
     for b in range(B):
-        b1_base = batch1_ptr + b * stride_b1_b.to(tl.int64)
-        b2_base = batch2_ptr + b * stride_b2_b.to(tl.int64)
+        # tl.cast, not .to: a batch matrix of one element makes the batch
+        # stride 1, and Triton hands an integer argument equal to 1 to the
+        # kernel as a Python int, which has no .to.
+        b1_base = batch1_ptr + b * tl.cast(stride_b1_b, tl.int64)
+        b2_base = batch2_ptr + b * tl.cast(stride_b2_b, tl.int64)
 
         a_ptrs = b1_base + offs_m[:, None] * stride_b1_m + offs_k[None, :] * stride_b1_k
         b_ptrs = b2_base + offs_k[:, None] * stride_b2_k + offs_n[None, :] * stride_b2_n

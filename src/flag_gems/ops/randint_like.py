@@ -57,7 +57,8 @@ def randint_kernel(
     u3 = uint_to_uniform_float(r3)
 
     # Scale to [0, high) and convert to int32
-    high_f = high.to(tl.float32)
+    # tl.cast, not .to: a high of 1 reaches the kernel as a constant, which has no .to.
+    high_f = tl.cast(high, tl.float32)
     i0 = (u0 * high_f).to(tl.int32)
     i1 = (u1 * high_f).to(tl.int32)
     i2 = (u2 * high_f).to(tl.int32)
