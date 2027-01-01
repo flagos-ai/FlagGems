@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.ops.sum import sum_dim
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 from flag_gems.utils.scalar_promotion import (
     FP8_STORAGE_DTYPES,
     cast_operand,
@@ -199,6 +200,7 @@ class _FmodScalar(torch.autograd.Function):
 
 def fmod_tensor(A, B):
     logger.debug("GEMS FMOD_TENSOR")
+    A, B = normalize_binary_devices(A, B)
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return _FmodTensor.apply(A, B)
     return _fmod_impl(A, B)
@@ -213,6 +215,7 @@ def fmod_scalar(A, B):
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS FMOD_TENSOR_")
+    A, B = normalize_binary_devices(A, B, inplace=True)
     return _fmod_impl(A, B, A)
 
 

@@ -446,3 +446,116 @@ def test_evas_remainder_wide_integer(monkeypatch, capturing):
     a, b = x.to(flag_gems.device), y.to(flag_gems.device)
     utils.gems_assert_equal(flag_gems.remainder(a, b), torch.remainder(x, y))
     utils.gems_assert_equal(flag_gems.floor_divide(a, b), torch.floor_divide(x, y))
+
+
+@pytest.mark.remainder
+@pytest.mark.remainder_tensor
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
+)
+@pytest.mark.parametrize("order", ["tensor_first", "scalar_first"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_remainder_cpu_0dim_tensor(order, dtype):
+    """A 0-dim CPU tensor is a legal scalar operand of a device tensor."""
+    inp = torch.tensor(
+        [[-2.5, -0.75, 0.5], [1.25, 2.75, -3.5]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    other = torch.tensor(2.0, dtype=dtype)  # CPU, 0-dim
+    assert other.device.type == "cpu" and other.ndim == 0
+
+    ref_inp = utils.to_reference(inp)
+    ref_other = utils.to_reference(other)
+    if order == "tensor_first":
+        ref_out = torch.remainder(ref_inp, ref_other)
+        res_out = flag_gems.remainder(inp, other)
+    else:
+        ref_out = torch.remainder(ref_other, ref_inp)
+        res_out = flag_gems.remainder(other, inp)
+
+    assert res_out.device == inp.device
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.remainder_
+@pytest.mark.remainder_tensor_
+@pytest.mark.skipif(
+    flag_gems.remainder_ is not flag_gems.ops.remainder_,
+    reason="requires the generic remainder_ implementation",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_remainder__cpu_0dim_tensor(dtype):
+    inp = torch.tensor(
+        [[-2.5, -0.75, 0.5], [1.25, 2.75, -3.5]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    other = torch.tensor(1.5, dtype=dtype)  # CPU, 0-dim
+    assert other.device.type == "cpu" and other.ndim == 0
+
+    ref_inp = utils.to_reference(inp.clone())
+    ref_other = utils.to_reference(other)
+
+    ref_inp.remainder_(ref_other)
+    res_out = flag_gems.remainder_(inp, other)
+
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_inp, dtype)
+
+
+@pytest.mark.remainder_backward
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
+)
+@pytest.mark.parametrize("order", ["tensor_first", "scalar_first"])
+def test_remainder_cpu_0dim_tensor_autograd(order):
+    inp = torch.tensor(
+        [[-2.25, -0.75, 0.75], [1.25, 2.75, -3.25]],
+        dtype=torch.float32,
+        device=flag_gems.device,
+    )
+    other = torch.tensor(1.5, dtype=torch.float32)  # CPU, 0-dim
+    grad = torch.randn((2, 3), dtype=torch.float32, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = other.detach().clone().requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().clone().requires_grad_()
+
+    if order == "tensor_first":
+        ref_out = torch.remainder(ref_inp, ref_other)
+        res_out = flag_gems.remainder(res_inp, res_other)
+    else:
+        ref_out = torch.remainder(ref_other, ref_inp)
+        res_out = flag_gems.remainder(res_other, res_inp)
+
+    ref_grads = torch.autograd.grad(
+        ref_out, (ref_inp, ref_other), utils.to_reference(grad)
+    )
+    res_grads = torch.autograd.grad(res_out, (res_inp, res_other), grad)
+    assert res_grads[0].device == inp.device
+    assert res_grads[1].device.type == "cpu"
+    for res_grad, ref_grad in zip(res_grads, ref_grads):
+        utils.gems_assert_close(res_grad, ref_grad, torch.float32)
+
+
+@pytest.mark.remainder
+@pytest.mark.remainder_
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder
+    or flag_gems.remainder_ is not flag_gems.ops.remainder_,
+    reason="requires the generic remainder implementation",
+)
+def test_remainder_cross_device_guards():
+    a = torch.ones(2, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.remainder(a, torch.ones(2))
+
+    destination = torch.tensor(3.0)
+    other = torch.ones((), device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.remainder_(destination, other)
+    utils.gems_assert_equal(destination, torch.tensor(3.0))

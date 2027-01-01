@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,7 @@ def _reject_bool(*operands):
 def fmod(A, B):
     logger.debug("GEMS FMOD")
     _reject_bool(A, B)
+    A, B = normalize_binary_devices(A, B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return fmod_tt(A, B)
     elif isinstance(A, torch.Tensor):
@@ -108,6 +110,7 @@ def fmod(A, B):
 def fmod_(A, B):
     logger.debug("GEMS FMOD_")
     _reject_bool(A, B)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(B, torch.Tensor):
         return fmod_tt(A, B, out0=A)
     else:
