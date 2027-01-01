@@ -932,6 +932,14 @@ class WrapperGenerator:
             max_tile_size = self.config.max_tile_size
             if _tensor_inputs_all_complex(self.fx):
                 max_tile_size = max_tile_size // 2
+            # Bound the live strided gather/scatter tile on Ascend. BiShengIR
+            # materializes temporaries per lane for runtime strides.
+            if (
+                runtime_device.vendor_name == "ascend"
+                and ndim > 1
+                and not self.config.prefer_block_pointer
+            ):
+                max_tile_size = min(max_tile_size, 32)
             fill_fixed = self._fill_scalar_fixed_tiles()
             if fill_fixed:
                 # One tile entry per dim: a 64-wide innermost tile, 1 elsewhere.
