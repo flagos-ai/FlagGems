@@ -193,6 +193,7 @@ from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
 from .diff import diff
+from .dim_arange import dim_arange
 from .dist import dist
 from .div_backward import div_backward
 from .divide import divide
@@ -908,6 +909,7 @@ __all__ = [
     "diagonal_copy",
     "diagonal_scatter",
     "diff",
+    "dim_arange",
     "dist",
     "div_backward",
     "divide",
