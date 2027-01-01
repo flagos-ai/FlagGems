@@ -1329,3 +1329,17 @@ if vendor_name == "enflame":
         test_ascend_dense_forward_backward,
     ):
         _test_fn.pytestmark.insert(0, _enflame_flash_attention_mark)
+
+
+@pytest.mark.underscore_flash_attention_forward
+@pytest.mark.skipif(vendor_name != "hygon", reason="Torch-FL Hygon device alias")
+def test_hygon_boxed_flash_device(monkeypatch):
+    from types import SimpleNamespace
+
+    from flag_gems.runtime.backend._hygon.ops.flash_api import CHECK_DEVICE
+
+    monkeypatch.setattr(flag_gems, "device", "flagos")
+    for device in ("flagos", "cuda"):
+        CHECK_DEVICE(SimpleNamespace(device=SimpleNamespace(type=device, index=1)))
+    with pytest.raises(AssertionError):
+        CHECK_DEVICE(torch.empty(1, device="cpu"))
