@@ -32,8 +32,7 @@ def relu6_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.maximum(x, 0)
-    y = tl.minimum(y, 6)
+    y = tl.where(x <= 0, 0, tl.where(x >= 6, 6, x))
     tl.store(out_ptr + offsets, y, mask=mask)
 
 

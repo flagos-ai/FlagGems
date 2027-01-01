@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def relu6_forward(x):
-    return tl.minimum(tl.maximum(x, 0), 6)
+    return tl.where(x <= 0, 0, tl.where(x >= 6, 6, x))
 
 
 def relu6_(A):

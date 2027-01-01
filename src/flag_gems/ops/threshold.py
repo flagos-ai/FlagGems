@@ -25,13 +25,13 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, False, False], promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def threshold_kernel(self, threshold, value):
-    return tl.where(self > threshold, self, value)
+    return tl.where(self <= threshold, value, self)
 
 
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def threshold_backward_kernel(grad_output, self, threshold):
-    return tl.where(self > threshold, grad_output, 0)
+    return tl.where(self <= threshold, 0, grad_output)
 
 
 def threshold(self, threshold, value):

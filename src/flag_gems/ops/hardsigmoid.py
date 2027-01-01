@@ -34,7 +34,7 @@ def hardsigmoid_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     x = tl.load(x_ptr + offsets, mask=mask)
     xf = x.to(tl.float32)
     y = xf * (1.0 / 6.0) + 0.5
-    y = tl.minimum(tl.maximum(y, 0.0), 1.0)
+    y = tl.where(y <= 0.0, 0.0, tl.where(y >= 1.0, 1.0, y))
     y = y.to(x.dtype)
 
     tl.store(out_ptr + offsets, y, mask=mask)
