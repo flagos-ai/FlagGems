@@ -34,11 +34,11 @@ _FILTER_TILE, _L1_BYTES, _HALF_L0A_BYTES = 32, 512 * 1024, 32 * 1024
 _LAUNCHERS, _LAUNCH_LOCK = {}, threading.Lock()
 
 
-def _register(suffix, core=al.CORE.CUBE):
+def _register(suffix, core=al.CORE.CUBE, symbol=None):
     name = f"{__name__.replace('.', '_')}_{suffix}"
     spec = {
         "name": name,
-        "symbol": f"convolution_load3d_{suffix}",
+        "symbol": symbol or f"convolution_load3d_{suffix}",
         "core": core,
         "pipe": al.PIPE.PIPE_ALL,
         "mode": al.MODE.SIMD,
@@ -75,12 +75,16 @@ def _pack(
     BLOCK: tl.constexpr,
     SPAN: tl.constexpr,
     GATHER_ROWS: tl.constexpr,
+    GROUPS: tl.constexpr = 1,
 ):
     positions = tl.cdiv(plane, BLOCK)
     channel_groups = tl.cdiv(channels, C0)
     input_tiles = batches.to(tl.int64) * channel_groups * positions
     weight_tiles = (
-        channel_groups * tl.cdiv(filters, FILTER_TILE) * (FILTER_TILE // GATHER_ROWS)
+        GROUPS
+        * channel_groups
+        * tl.cdiv(filters, FILTER_TILE)
+        * (FILTER_TILE // GATHER_ROWS)
     )
     for program in range(
         tl.program_id(0).to(tl.int64), input_tiles + weight_tiles, tl.num_programs(0)
@@ -111,6 +115,7 @@ def _pack(
             if SPAN > BLOCK:
                 pick = (tl.arange(0, BLOCK) * step)[None, :]
                 vals = tl.gather(vals, tl.broadcast_to(pick, (C0, BLOCK)), axis=1)
+            vals = vals.to(PackedX.dtype.element_ty)
             tl.store(dst, tl.trans(vals), boundary_check=(0,))
         else:
             index = (program - input_tiles).to(tl.int32)
@@ -119,15 +124,26 @@ def _pack(
             weight_channels = tl.minimum(C0, channels - channel_group * C0)
             first_filter = (index // channel_groups) * GATHER_ROWS
             lane = tl.arange(0, PADDED_TAPS * C0)
+            first_in_group = first_filter
+            group_base = 0
+            if GROUPS > 1:
+                padded = tl.cdiv(filters, FILTER_TILE) * FILTER_TILE
+                first_in_group = first_filter % padded
+                group_base = (
+                    (first_filter // padded).to(tl.int64) * filters * channels * taps
+                )
             wptr = tl.make_block_ptr(
-                W + channel_group * C0 * taps,
+                W + group_base + channel_group * C0 * taps,
                 (filters, weight_channels * taps),
                 (channels * taps, 1),
-                (first_filter, 0),
+                (first_in_group, 0),
                 (GATHER_ROWS, PADDED_TAPS * C0),
                 (1, 0),
             )
             values = tl.load(wptr, boundary_check=(0, 1), padding_option="zero")
+            # Keep each gathered channel block 32-byte aligned, including
+            # eight-channel groups promoted from FP16/BF16 to FP32.
+            values = values.to(PackedW.dtype.element_ty)
             idx = (lane % C0 * taps + tl.minimum(lane // C0, taps - 1))[None, :]
             packed = tl.gather(
                 values, tl.broadcast_to(idx, (GATHER_ROWS, PADDED_TAPS * C0)), axis=1
@@ -238,19 +254,30 @@ def _convolve(
             tl.store(dst, values, boundary_check=(0, 1))
 
 
-@functools.lru_cache(maxsize=1)
-def _bitcode():
-    """Build packaged Cube and Vector bitcodes with the active CANN compiler."""
+@functools.lru_cache(None)
+def _bitcode(element=None, filters=None, *, entry=None):
+    """Build bitcode or a CANN 9.0 Cube object with the active compiler."""
     source = Path(__file__).with_suffix(".cpp")
     base = (
-        "-O2 -x cce -emit-llvm -c --cce-auto-sync=off --cce-aicore-only "
-        "--cce-generic-addrspace=off -mllvm -disable-llvm-optzns -std=c++17"
+        "-O2 -x cce -c --cce-auto-sync=off --cce-aicore-only "
+        "--cce-generic-addrspace=off -std=c++17"
     ).split()
+    if entry is None:
+        base.extend(("-emit-llvm", "-mllvm", "-disable-llvm-optzns"))
+        suffix = "bc"
+    else:
+        base.append(f"-DCONV_MODE_ENTRY={entry}")
+        suffix = "o"
+    targets = [("aic", "dav-c220-cube"), ("aiv", "dav-c220-vec")]
+    if element is not None:
+        # A separate Triton kernel consumes the partial sums in convolution_mode.
+        base += [f"-DCONV_MODE_TYPE={element}", f"-DCONV_MODE_FILTERS={filters}"]
+        targets = targets[:1]
     ver = subprocess.check_output(["bisheng", "--version"])
     key = hashlib.sha256(source.read_bytes() + ver + repr(base).encode()).hexdigest()
     paths = []
-    for ext, arch in (("aic", "dav-c220-cube"), ("aiv", "dav-c220-vec")):
-        path = code_cache_dir().resolve() / f"convolution-{key}.{ext}.bc"
+    for ext, arch in targets:
+        path = code_cache_dir().resolve() / f"convolution-{key}.{ext}.{suffix}"
         if not path.is_file():
             with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
                 out_bc = Path(tmp) / path.name
@@ -265,7 +292,7 @@ def _bitcode():
                 subprocess.run(cmd, cwd=source.parent, check=True)
                 out_bc.replace(path)
         paths.append(path)
-    return paths[0], paths[1], key
+    return paths[0], paths[1] if len(paths) > 1 else None, key
 
 
 def _compiled(cube_path, vec_path, op, args, programs):
