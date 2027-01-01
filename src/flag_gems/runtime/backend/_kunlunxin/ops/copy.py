@@ -10,6 +10,7 @@ from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 from ..utils.codegen_config_utils import CodeGenConfig
 from ..utils.pointwise_dynamic import pointwise_dynamic
 from ..utils.tle_copy import tle_copy
+from .to import _CPU_KS, _XPU_NATIVE_CPU_COPY
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,14 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         return dst
 
     if dst.device != src.device:
+        # Use the same runtime transfer as to_copy. Calling Tensor.copy_ here
+        # would re-enter this kernel when the CUDA dispatch key is overridden.
+        if (
+            "cpu" in (dst.device.type, src.device.type)
+            and _XPU_NATIVE_CPU_COPY is not None
+        ):
+            _XPU_NATIVE_CPU_COPY.call_boxed(_CPU_KS, dst, src, non_blocking)
+            return dst
         raise NotImplementedError("copy_ across devices is not supported on Kunlunxin")
 
     _validate_triton_copy(dst, src)
