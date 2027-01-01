@@ -176,3 +176,34 @@ def test_accuracy_vectornorm_negative2(shape, dim, ord, keepdim, dtype):
     _assert_vectornorm_close(
         res_out, ref_out, inp, dtype, _get_reduce_dim(shape, dim), atol=1e-4
     )
+
+
+_WIDE_ROW_SHAPES_AND_DIMS = [
+    ((1, 32768), 1),
+    ((4, 32768), 1),
+    ((17, 20003), 1),
+    ((64, 16384), 1),
+    ((32768, 4), 0),
+]
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize("shape,dim", _WIDE_ROW_SHAPES_AND_DIMS)
+@pytest.mark.parametrize("ord", [2, 1, 0, float("inf"), -float("inf"), -1, -2, 3])
+@pytest.mark.parametrize("keepdim", KEEP_DIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_vectornorm_wide_split(shape, dim, ord, keepdim, dtype):
+    if flag_gems.vendor_name == "kunlunxin":
+        torch.manual_seed(0)
+        torch.cuda.manual_seed_all(0)
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.linalg.vector_norm(ref_inp, ord, dim, keepdim)
+    res_out = flag_gems.vector_norm(inp, ord, [dim], keepdim)
+
+    _assert_vectornorm_close(
+        res_out, ref_out, inp, dtype, _get_reduce_dim(shape, dim), atol=1e-4
+    )
