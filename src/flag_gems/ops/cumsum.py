@@ -65,16 +65,6 @@ def get_num_sms(idx: int) -> int:
     return get_device_properties(idx).multi_processor_count
 
 
-@tl.constexpr
-def get_scan_accum_type(inp_dtype: tl.dtype) -> tl.dtype:
-    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
-        return tl.float32
-    if inp_dtype.is_int():  # signed or not(including bool)
-        return tl.int64
-    else:
-        return inp_dtype
-
-
 @libentry()
 @triton.jit(do_not_specialize=["n_elements", "part_num"])
 def scan_part_sum_kernel(
@@ -91,7 +81,14 @@ def scan_part_sum_kernel(
 
     inp_ptrs = inp + offset
     inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
-    inp_vals = inp_vals.to(get_scan_accum_type(inp.dtype.element_ty))
+    inp_dtype: tl.constexpr = inp.dtype.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
+    inp_vals = inp_vals.to(acc_dtype)
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -155,7 +152,14 @@ def scan_part_sum_abc_kernel(
     mask = b_idx < B
     inp_ptrs = inp + offset
     inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
-    inp_vals = inp_vals.to(get_scan_accum_type(inp.dtype.element_ty))
+    inp_dtype: tl.constexpr = inp.dtype.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
+    inp_vals = inp_vals.to(acc_dtype)
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -407,7 +411,13 @@ def _scan_strided_2d(
     valid = offset < N
     # Clamp inactive lane addresses even for a view on the final storage row.
     safe_offset = tl.minimum(offset, N - 1)
-    acc_dtype: tl.constexpr = get_scan_accum_type(inp.dtype.element_ty)
+    inp_dtype: tl.constexpr = inp.dtype.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
     values = tl.load(
         inp + row * in_outer_stride + safe_offset * in_axis_stride,
         mask=valid,
@@ -449,7 +459,13 @@ def _scan_column_major(
     valid = lane < N
     if BLOCK_SIZE != N:
         lane = tl.minimum(lane, N - 1)
-    acc_dtype: tl.constexpr = get_scan_accum_type(inp.dtype.element_ty)
+    inp_dtype: tl.constexpr = inp.dtype.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
     values = tl.load(inp + column * N + lane, mask=valid, other=0.0).to(acc_dtype)
     prefix = tl.cumsum(values, axis=0)
     tl.store(out + lane * C + column, prefix, mask=valid)
@@ -817,7 +833,13 @@ def reduce_then_scan_block_sum_kernel_row(
     block_offset = pid_n * (tiles_per_cta * TILE_SIZE)
     block_end = min(block_offset + tiles_per_cta * TILE_SIZE, N)
 
-    acc_dtype: tl.constexpr = get_scan_accum_type(in_ptr.type.element_ty)
+    inp_dtype: tl.constexpr = in_ptr.type.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
     acc = tl.zeros((TILE_SIZE,), dtype=acc_dtype)
     for start in range(block_offset, block_end, TILE_SIZE):
         offsets = start + tl.arange(0, TILE_SIZE)
@@ -837,7 +859,13 @@ def reduce_then_scan_root_scan_kernel_row(in_ptr, out_ptr, N, TILE_SIZE: tl.cons
     pid = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, TILE_SIZE)
     mask = offsets < N
-    acc_dtype: tl.constexpr = get_scan_accum_type(in_ptr.type.element_ty)
+    inp_dtype: tl.constexpr = in_ptr.type.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
     x = tl.load(in_ptr + pid * N + offsets, mask=mask, other=0).to(acc_dtype)
     out = tl.cumsum(x, 0)
     tl.store(out_ptr + pid * N + offsets, out, mask=mask)
@@ -857,7 +885,13 @@ def reduce_then_scan_block_scan_kernel_row(
     pid_n = tl.program_id(1).to(tl.int64)
     block_offset = pid_n * (tiles_per_cta * TILE_SIZE)
     block_end = min(block_offset + tiles_per_cta * TILE_SIZE, N)
-    acc_dtype: tl.constexpr = get_scan_accum_type(in_ptr.type.element_ty)
+    inp_dtype: tl.constexpr = in_ptr.type.element_ty
+    if inp_dtype.is_bf16() or inp_dtype.is_fp16():
+        acc_dtype: tl.constexpr = tl.float32
+    elif inp_dtype.is_int():
+        acc_dtype: tl.constexpr = tl.int64
+    else:
+        acc_dtype: tl.constexpr = inp_dtype
 
     prefix = tl.load(
         previous_sum_ptr + pid_m * num_tiles_n + pid_n - 1, mask=pid_n > 0, other=0
