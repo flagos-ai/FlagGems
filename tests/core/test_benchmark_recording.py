@@ -8,18 +8,33 @@ from types import SimpleNamespace
 
 import pytest
 
-conftest = SimpleNamespace(pytest_runtest_logreport=None)
+conftest = SimpleNamespace(pytest_runtest_logreport=None, pytest_sessionfinish=None)
 
 
 @pytest.fixture
 def recording(monkeypatch):
     config = SimpleNamespace(
-        reference_only=False, record_json=True, reference_records=[]
+        reference_only=False,
+        record_json=True,
+        reference_records=[],
+        case_ids=None,
+        available_case_ids=set(),
+        executed_case_ids=set(),
+        skipped_case_ids=set(),
+        matched_skipped_case_ids=set(),
+        override_registry=None,
+        preflight_only=False,
     )
     records = {}
     path = Path(__file__).resolve().parents[2] / "benchmark/conftest.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    names = {"get_reason", "_record_outcome", "pytest_runtest_logreport"}
+    names = {
+        "get_reason",
+        "_record_outcome",
+        "_unused_override_names",
+        "pytest_runtest_logreport",
+        "pytest_sessionfinish",
+    }
     nodes = [
         node
         for node in tree.body
@@ -32,11 +47,15 @@ def recording(monkeypatch):
             )
         )
     ]
+    nodes.extend(
+        node
+        for node in ast.parse(path.with_name("reference.py").read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "reference_report"
+    )
     namespace = {"pytest": pytest, "Config": config, "TEST_RESULTS": records}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
-    monkeypatch.setattr(
-        conftest, "pytest_runtest_logreport", namespace["pytest_runtest_logreport"]
-    )
+    for name in ("pytest_runtest_logreport", "pytest_sessionfinish"):
+        monkeypatch.setattr(conftest, name, namespace[name])
     return config, records
 
 
@@ -123,4 +142,142 @@ def test_recording_disabled_leaves_results_untouched(recording):
     config, records = recording
     config.record_json = False
     conftest.pytest_runtest_logreport(_report("failed"))
+    assert records == {}
+
+
+def _session(exitstatus=pytest.ExitCode.OK):
+    messages = []
+    reporter = SimpleNamespace(write_line=messages.append)
+    config = SimpleNamespace(
+        pluginmanager=SimpleNamespace(get_plugin=lambda name: reporter)
+    )
+    return SimpleNamespace(exitstatus=exitstatus, config=config), messages
+
+
+@pytest.mark.parametrize(
+    "executed,outcome,expected",
+    [
+        (False, "passed", "skipped"),
+        (True, "passed", "passed"),
+        (True, "failed", "failed"),
+    ],
+)
+def test_iterator_skips_preserve_timings_and_failures(
+    recording, executed, outcome, expected
+):
+    config, records = recording
+    report = _report(outcome)
+    skipped = [f"{report.nodeid}::core::float16::{i}" for i in (0, 1)]
+    config.skipped_case_ids.update(reversed(skipped))
+    metrics = [{"latency": 1.0}]
+    if executed:
+        config.executed_case_ids.add(f"{report.nodeid}::core::float32::0")
+        records[report.opid] = {"details": metrics}
+    for phase in ("setup", "call", "teardown"):
+        conftest.pytest_runtest_logreport(
+            _report(outcome if phase == "call" else "passed", phase)
+        )
+    result = records[report.opid]
+    assert result["result"] == expected
+    assert [row["case_id"] for row in result["skipped_cases"]] == skipped
+    assert all(
+        row["test_case"] == report.nodeid and row["phase"] == "call" and row["reason"]
+        for row in result["skipped_cases"]
+    )
+    if executed:
+        assert result["details"] is metrics
+    else:
+        assert "details" not in result
+    if outcome == "failed":
+        assert result["reason"] == "failed reason"
+        conftest.pytest_runtest_logreport(_report("passed"))
+        assert result["result"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "selected,executed,record_json,failed,unresolved",
+    [
+        (("skip",), False, True, False, None),
+        (("skip", "run"), True, True, False, None),
+        (("skip", "unknown"), False, True, False, "unknown"),
+        (("foreign",), False, True, False, "foreign"),
+        (("skip",), False, False, False, None),
+        (("skip", "unknown"), False, False, False, "unknown"),
+        (("run",), True, True, False, None),
+        (("skip",), False, True, True, None),
+    ],
+    ids=[
+        "all-skip",
+        "mixed",
+        "unknown",
+        "foreign",
+        "no-json",
+        "no-json-unknown",
+        "unselected",
+        "failed",
+    ],
+)
+def test_iterator_case_selection(
+    recording, selected, executed, record_json, failed, unresolved
+):
+    config, records = recording
+    report = _report("failed" if failed else "passed")
+    ids = {
+        name: f"{report.nodeid}::core::float16::{i}"
+        for i, name in enumerate(("skip", "run", "unknown"))
+    }
+    ids["foreign"] = f"{report.nodeid}[other]::core::float16::0"
+    config.case_ids = [ids[name] for name in selected]
+    config.record_json = record_json
+    config.skipped_case_ids.update((ids["skip"], ids["foreign"]))
+    if executed:
+        config.available_case_ids.add(ids["run"])
+        config.executed_case_ids.add(ids["run"])
+    conftest.pytest_runtest_logreport(report)
+    session, messages = _session(
+        pytest.ExitCode.TESTS_FAILED if failed else pytest.ExitCode.OK
+    )
+    conftest.pytest_sessionfinish(session, session.exitstatus)
+    assert session.exitstatus == (
+        pytest.ExitCode.TESTS_FAILED if failed or unresolved else pytest.ExitCode.OK
+    )
+    if unresolved:
+        assert messages == [
+            f"FlagGems case selection failed: unknown={[ids[unresolved]]}; not_executed={[ids[unresolved]]}"
+        ]
+    else:
+        assert messages == []
+    assert config.matched_skipped_case_ids == (
+        {ids["skip"]} if "skip" in selected else set()
+    )
+    assert ids["skip"] not in config.available_case_ids | config.executed_case_ids
+    if record_json:
+        assert [
+            row["case_id"] for row in records[report.opid].get("skipped_cases", [])
+        ] == sorted(config.matched_skipped_case_ids)
+    else:
+        assert records == {}
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_reference_selection_keeps_its_own_skip_contract(recording, available):
+    config, records = recording
+    report = _report("passed")
+    case_id = f"{report.nodeid}::core::float16::0"
+    config.reference_only = True
+    config.case_ids = [case_id]
+    config.skipped_case_ids.add(case_id)
+    if available:
+        config.available_case_ids.add(case_id)
+    conftest.pytest_runtest_logreport(report)
+    assert [
+        (r["case_id"], r["nodeid"], r["operator"], r["status"])
+        for r in config.reference_records
+    ] == [(case_id, report.nodeid, report.opid, "SKIP")]
+    session, _ = _session()
+    conftest.pytest_sessionfinish(session, session.exitstatus)
+    assert session.exitstatus == (
+        pytest.ExitCode.OK if available else pytest.ExitCode.TESTS_FAILED
+    )
+    assert config.matched_skipped_case_ids == set()
     assert records == {}
