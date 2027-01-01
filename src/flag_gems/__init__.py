@@ -2903,6 +2903,18 @@ _FULL_CONFIG = (
         QUANTIZED_KEYS,
     ),
     (
+        "quantize_per_tensor_dynamic",
+        quantize_per_tensor_dynamic,
+        None,
+        (QUANTIZED_DISPATCH_KEY,),
+    ),
+    (
+        "quantize_per_tensor_dynamic.out",
+        quantize_per_tensor_dynamic_out,
+        None,
+        (QUANTIZED_DISPATCH_KEY,),
+    ),
+    (
         "quantized_batch_norm",
         quantized_batch_norm,
         None,
