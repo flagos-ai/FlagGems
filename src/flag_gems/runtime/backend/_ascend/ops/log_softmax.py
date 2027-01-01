@@ -54,33 +54,39 @@ def log_softmax_kernel(
         pid_m = block // K
         pid_k = block % K
         m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rows = m_offset[:, None]
+        rmask = rows < M
 
-        # TODO(chenfeiyu): consider float64 add add a utility function to get accumulator type
-        m = tl.full([BLOCK_M, BLOCK_N], value=float("-inf"), dtype=tl.float32)
-        z = tl.full([BLOCK_M, BLOCK_N], value=0.0, dtype=tl.float32)
+        # Online single pass over N: keep a running max and rescaled sum of exp
+        # per row, then a fused store pass.
+        row_max = tl.full((BLOCK_M,), value=float("-inf"), dtype=tl.float32)
+        row_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
         for start_n in range(0, N, BLOCK_N):
             n_offset = start_n + tl.arange(0, BLOCK_N)
-            offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-            mask = m_offset[:, None] < M and n_offset[None, :] < N
-            input_ptrs = input_ptr + offset
-            inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
-            m_new = tl.maximum(inp, m)
-            all_neg_inf = m_new == float("-inf")
-            z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
-            m = m_new
-
-        m_reduced = tl.max(m, 1)
-        z = tl.sum(z * tl.exp(m - m_reduced[:, None]), 1)
-        m = m_reduced
+            offset = rows * (N * K) + n_offset[None, :] * K + pid_k
+            mask = rmask & (n_offset[None, :] < N)
+            inp = tl.load(input_ptr + offset, mask=mask, other=float("-inf")).to(
+                tl.float32
+            )
+            new_max = tl.maximum(row_max, tl.max(inp, 1))
+            all_neg_inf = new_max == float("-inf")
+            row_sum = tl.where(
+                all_neg_inf,
+                row_sum,
+                row_sum * tl.exp(row_max - new_max)
+                + tl.sum(tl.exp(inp - new_max[:, None]), 1),
+            )
+            row_max = new_max
+        lse = row_max + tl.log(row_sum)
 
         for start_n in range(0, N, BLOCK_N):
             n_offset = start_n + tl.arange(0, BLOCK_N)
-            offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-            mask = m_offset[:, None] < M and n_offset[None, :] < N
-            input_ptrs = input_ptr + offset
-            inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
-            o = inp - m[:, None] - tl.log(z[:, None])
-            tl.store(output_ptr + offset, o, mask=mask)
+            offset = rows * (N * K) + n_offset[None, :] * K + pid_k
+            mask = rmask & (n_offset[None, :] < N)
+            inp = tl.load(input_ptr + offset, mask=mask, other=float("-inf")).to(
+                tl.float32
+            )
+            tl.store(output_ptr + offset, inp - lse[:, None], mask=mask)
 
 
 @libentry()
@@ -168,7 +174,11 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
     if self.ndim > 1 and dim != self.ndim - 1:
-        out.copy_(log_softmax(self, dim, half_to_float))
+        # Copy into the reduced-last-dim layout once, reduce, then copy the
+        # transposed view straight into ``out`` (no extra contiguous temp).
+        moved = self.movedim(dim, -1).contiguous()
+        res = log_softmax(moved, -1, half_to_float)
+        out.copy_(res.movedim(-1, dim))
         return out
     M = 1
     N = self.shape[dim]

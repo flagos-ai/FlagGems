@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import libentry
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.limits import get_dtype_min
@@ -249,6 +250,44 @@ def max_pool2d_backward_kernel(
         tl.store(grad_input_base_ptr + grad_input_offsets, grad_acc, mask=store_mask)
 
 
+@libentry()
+@triton.jit
+def max_pool2d_backward_scatter_kernel(
+    grad_output_ptr,
+    indices_ptr,
+    grad_input_ptr,
+    out_hw,
+    in_hw,
+    total,
+    BLOCK: tl.constexpr,
+):
+    """Scatter-add grad_output to the argmax positions of grad_input.
+
+    Each output element contributes to exactly one input position given by
+    ``indices`` (a per-plane flat index). ``grad_input`` is fp32, so repeated
+    winner positions accumulate exactly across windows. Indexed gathers on
+    Ascend are far slower than this atomic scatter, so the backward pass emits
+    the forward indices directly instead of re-deriving them per input site.
+    """
+    cols = tl.arange(0, BLOCK)
+    num_tiles = tl.cdiv(total, BLOCK)
+    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        offs = tile * BLOCK + cols
+        mask = offs < total
+        nc = (offs // out_hw).to(tl.int64)
+        idx = tl.load(indices_ptr + offs, mask=mask, other=0)
+        grad = tl.load(grad_output_ptr + offs, mask=mask, other=0.0)
+        # Out-of-range indices (e.g. negative values used by other callers)
+        # are masked out before they can form an invalid address.
+        valid = mask & (idx >= 0) & (idx < in_hw)
+        in_offsets = nc * in_hw + tl.where(valid, idx, 0)
+        tl.atomic_add(
+            grad_input_ptr + in_offsets,
+            grad.to(tl.float32),
+            mask=valid,
+        )
+
+
 def _parse_pool_params(kernel_size, stride, padding, dilation):
     def _parse_param(param, name, default=None):
         if param is None:
@@ -399,6 +438,26 @@ def max_pool2d_backward(
     grad_input = torch.zeros_like(input, dtype=torch.float32)
 
     if grad_input.numel() == 0:
+        return grad_input.to(grad_output.dtype)
+
+    if runtime.device.vendor_name == "ascend" and grad_output.dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        total = grad_output.numel()
+        BLOCK = 1024 if grad_output.element_size() <= 2 else 2048
+        grid = (min(triton.cdiv(total, BLOCK), _MAX_GRID),)
+        max_pool2d_backward_scatter_kernel[grid](
+            grad_output,
+            indices,
+            grad_input,
+            out_h * out_w,
+            in_h * in_w,
+            total,
+            BLOCK=BLOCK,
+            num_warps=4,
+        )
         return grad_input.to(grad_output.dtype)
 
     grid = lambda meta: (
