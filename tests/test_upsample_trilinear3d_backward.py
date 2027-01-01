@@ -5,6 +5,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.upsample_trilinear3d_backward
 @pytest.mark.parametrize("align_corners", [False, True])
@@ -30,3 +32,48 @@ def test_upsample_trilinear3d_backward(dtype, shape, scale, align_corners):
     )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.upsample_trilinear3d_backward
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="kunlunxin packed-path alignment guard")
+def test_upsample_trilinear3d_backward_odd_storage_offset():
+    base = torch.ones(65, dtype=torch.float32, device=flag_gems.device)
+    grad_output = base[1:].view(1, 1, 4, 4, 4)
+    assert grad_output.is_contiguous()
+    assert grad_output.storage_offset() == 1
+    input_size = [1, 1, 2, 2, 2]
+    output_size = [4, 4, 4]
+    ref_out = torch.ops.aten.upsample_trilinear3d_backward.default(
+        utils.to_reference(grad_output),
+        output_size,
+        input_size,
+        False,
+        None,
+        None,
+        None,
+    )
+    res_out = flag_gems.upsample_trilinear3d_backward(
+        grad_output, output_size, input_size, False, None, None, None
+    )
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+    assert (res_out == 8.0).all().item()
+
+    base = torch.randn(151, dtype=torch.float32, device=flag_gems.device)
+    grad_output = base[1:].view(1, 1, 5, 5, 6)
+    assert grad_output.is_contiguous()
+    assert grad_output.storage_offset() == 1
+    input_size = [1, 1, 3, 3, 4]
+    output_size = [5, 5, 6]
+    ref_out = torch.ops.aten.upsample_trilinear3d_backward.default(
+        utils.to_reference(grad_output),
+        output_size,
+        input_size,
+        False,
+        None,
+        None,
+        None,
+    )
+    res_out = flag_gems.upsample_trilinear3d_backward(
+        grad_output, output_size, input_size, False, None, None, None
+    )
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
