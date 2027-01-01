@@ -235,6 +235,15 @@ def fmod_scalar_(A, B):
         raise RuntimeError(
             "more than one element of the written-to tensor refers to a single memory location"
         )
+    _launch_fmod(A, B, A)
+    if direct:
+        torch.autograd.graph.increment_version(A)
+    return A
+
+
+def _launch_fmod(A, B, out):
+    """Run with matching input/output layouts, including in-place views."""
+    n = A.numel()
     # ey is the biased exponent. Two out-of-range exponents encode
     # divisors above the input range and invalid divisors respectively.
     dh = dl = ey = 0
@@ -291,13 +300,14 @@ def fmod_scalar_(A, B):
             elif n <= 1024 * cores:
                 block = 1024
             grid = (min(cores, triton.cdiv(n, block)),)
-            storage = A
+            storage, target = A, out
             if double:
                 span = 1 + sum((k - 1) * s for k, s in zip(A.shape, A.stride()))
                 storage = A.as_strided((span,), (1,)).view(torch.int32)
+                target = out.as_strided((span,), (1,)).view(torch.int32)
             _fmod_kernel[grid](
                 storage,
-                storage,
+                target,
                 n,
                 shape,
                 strides,
@@ -310,6 +320,3 @@ def fmod_scalar_(A, B):
                 double,
                 block,
             )
-    if direct:
-        torch.autograd.graph.increment_version(A)
-    return A

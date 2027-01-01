@@ -30,17 +30,21 @@ from .accuracy_utils import (
     to_reference,
 )
 
-# The Ascend backend cannot lower the fmod kernels (MLIRCompilationError);
-# tools/ascend-daily-op-blacklist.txt already excludes this file from daily
-# runs, so apply the same exclusion on per-PR backend CI.
-pytestmark = pytest.mark.skipif(
+# Enable the out-of-place scalar suite on Ascend. Tensor kernels still
+# fail to lower, and in-place cases have their own test_fmod_scalar_.py.
+_SKIP_ASCEND_UNSUPPORTED_FMOD = pytest.mark.skipif(
     flag_gems.vendor_name == "ascend",
-    reason="fmod kernels fail to lower on Ascend (MLIRCompilationError)",
+    reason="Ascend tensor overload unavailable or covered in test_fmod_scalar_.py",
 )
 
 
 def _scalar_fmod_reference(inp, scalar, *, inplace=False):
     ref = to_reference(inp)
+    if flag_gems.vendor_name == "ascend":
+        # Ascend's scalar overload follows wrapped-number semantics. Make the
+        # reference explicit so large-shape device paths cannot retain a wide
+        # Python divisor while the candidate rounds it to storage dtype.
+        return ref_fmod(ref, scalar, scalar_dtype=ref.dtype)
     if (
         flag_gems.vendor_name == "mthreads"
         and ref.device.type == "cpu"
@@ -59,6 +63,7 @@ def _scalar_fmod_reference(inp, scalar, *, inplace=False):
     return ref_fmod(ref, scalar)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
@@ -74,6 +79,7 @@ def test_fmod_tensor(shape, dtype):
     gems_assert_close(res_out, ref_out, dtype)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
@@ -107,6 +113,7 @@ def test_fmod_scalar(shape, scalar, dtype):
     gems_assert_close(res_out, ref_out, dtype, atol=atol)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor_
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -121,6 +128,7 @@ def test_fmod_tensor_inplace(shape, dtype):
     gems_assert_close(res_out, ref_out, dtype)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_scalar_
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", SCALARS)
@@ -149,6 +157,7 @@ def test_fmod_scalar_byte(shape, dtype):
     gems_assert_close(res_out, ref_out, dtype)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_scalar_
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", BYTE_DTYPES)
@@ -282,6 +291,7 @@ def test_fmod_scalar_broadcast(shapes, dtype):
     gems_assert_close(res_out, ref_out, dtype)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_fmod_preserves_wide_values(dtype):
@@ -393,6 +403,7 @@ def _make_fmod_tensor_input(dtype, shape, low, high):
     return inp
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("shape", FMOD_TENSOR_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -429,6 +440,7 @@ def test_fmod_tensor_range(shape, dtype, value_range):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("shape", FMOD_TENSOR_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
@@ -457,6 +469,7 @@ def test_fmod_tensor_range_fp8(shape, dtype, value_range):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("shape", FMOD_TENSOR_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.INT_DTYPES)
@@ -477,6 +490,7 @@ def test_fmod_tensor_int_range(shape, dtype, value_range):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("shapes", FMOD_TENSOR_BROADCAST_CASES, ids=lambda c: str(c))
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -496,6 +510,7 @@ def test_fmod_tensor_broadcast(shapes, dtype):
     gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_NONCONTIG_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -514,6 +529,7 @@ def test_fmod_tensor_noncontig(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.INT_DTYPES)
 def test_fmod_tensor_int_broadcast(dtype):
@@ -533,6 +549,7 @@ def test_fmod_tensor_int_broadcast(dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.INT_DTYPES)
 def test_fmod_tensor_int_zero_size(dtype):
@@ -543,6 +560,7 @@ def test_fmod_tensor_int_zero_size(dtype):
         assert res_out.numel() == 0
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_fmod_tensor_special_values(dtype):
@@ -565,6 +583,7 @@ def test_fmod_tensor_special_values(dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@_SKIP_ASCEND_UNSUPPORTED_FMOD
 @pytest.mark.fmod_tensor
 @pytest.mark.parametrize("dtype", utils.BOOL_TYPES)
 def test_fmod_tensor_bool_rejects(dtype):
@@ -606,5 +625,68 @@ def test_fmod_scalar_reference_rounding_before_widening(dtype, divisor):
     utils.gems_assert_equal(gold, expected)
     candidate = values.to(flag_gems.device)
     utils.gems_assert_equal(flag_gems.fmod_scalar(candidate, divisor), expected)
-    assert flag_gems.fmod_scalar_(candidate, divisor) is candidate
-    utils.gems_assert_equal(candidate, expected)
+    if flag_gems.vendor_name != "ascend":
+        assert flag_gems.fmod_scalar_(candidate, divisor) is candidate
+        utils.gems_assert_equal(candidate, expected)
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dispatch")
+@pytest.mark.parametrize(
+    "dtype, divisor",
+    [
+        (torch.float32, -0.999),
+        (torch.float32, 0.0),
+        (torch.float64, 0.1),
+        (torch.int32, -3),
+        (torch.int16, 2.5),
+        (torch.uint8, 3),
+    ],
+)
+def test_ascend_fmod_scalar_view(dtype, divisor):
+    assert flag_gems.fmod_scalar.__module__.endswith("_ascend.ops.fmod_scalar")
+    values = torch.arange(514).reshape(2, 257).to(dtype)
+    if dtype != torch.uint8:
+        values[0].neg_()
+    x = values.to(flag_gems.device)
+    expected = torch.fmod(values.t(), divisor)
+    result = flag_gems.fmod_scalar(x.t(), divisor)
+    assert result.data_ptr() != x.data_ptr()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(x.cpu(), values)
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dispatch")
+def test_ascend_fmod_scalar_special_values():
+    values = torch.tensor(
+        [-float("inf"), -4.0, -0.0, 0.0, 4.0, float("inf"), float("nan")]
+    )
+    x = values.to(flag_gems.device)
+    for divisor in (2.0, -3.0, float("inf"), float("nan")):
+        result = flag_gems.fmod_scalar(x, divisor).cpu()
+        expected = torch.fmod(values, divisor)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
+        zeros = expected == 0
+        assert torch.equal(result[zeros].signbit(), expected[zeros].signbit())
+
+    empty = torch.empty((3, 0), device=flag_gems.device, dtype=torch.int32)
+    assert flag_gems.fmod_scalar(empty, 0).shape == empty.shape
+    with pytest.raises(RuntimeError, match="ZeroDivisionError"):
+        flag_gems.fmod_scalar(empty.new_ones(1), 0)
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend promotion")
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint8, torch.bool])
+def test_ascend_fmod_scalar_promoted_double(dtype):
+    values = torch.tensor([2**30 + 1, -(2**30 + 1), 0, 255]).to(dtype)
+    divisor = 3.0000000000001
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        expected = torch.fmod(values, divisor)
+        actual = flag_gems.fmod_scalar(values.to(flag_gems.device), divisor)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    finally:
+        torch.set_default_dtype(previous)
