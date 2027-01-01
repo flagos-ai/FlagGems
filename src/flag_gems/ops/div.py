@@ -39,6 +39,7 @@ from flag_gems.utils.triton_lang_extension import div_rn, fmod, trunc
 logger = logging.getLogger(__name__)
 
 _NVIDIA_TRUE_DIV_RN = tl.constexpr(runtime_device.vendor_name == "nvidia")
+_ASCEND_TRUE_DIV_RN = tl.constexpr(runtime_device.vendor_name == "ascend")
 
 
 @pointwise_dynamic(
@@ -251,6 +252,24 @@ def _float_floordiv(x, y):
 
 
 @triton.jit
+def _ascend_div_rn(x, y):
+    """Correct the one-ulp hardware division error with a Dekker residual."""
+    q = tl.div_rn(x, y)
+    c: tl.constexpr = 4097.0
+    tq = c * q
+    qh = tq - (tq - q)
+    ql = q - qh
+    tb = c * y
+    yh = tb - (tb - y)
+    yl = y - yh
+    p = q * y
+    e = ((qh * yh - p) + qh * yl + ql * yh) + ql * yl
+    residual = (x - p) - e
+    corrected = q + tl.div_rn(residual, y)
+    return tl.where(residual == residual, corrected, q)
+
+
+@triton.jit
 def real_divide_value(
     x,
     y,
@@ -268,11 +287,15 @@ def real_divide_value(
         # Triton's FP32 intrinsic preserves both subnormals and RN rounding.
         if _NVIDIA_TRUE_DIV_RN and DTYPE == tl.float32:
             return tl.math.div_rn(x, y)
+        if _ASCEND_TRUE_DIV_RN and DTYPE == tl.float32:
+            return _ascend_div_rn(x, y)
         return div_rn(x, y)
     elif MODE == 1:
         if DTYPE.is_int():
             return x // y
         else:
+            if _ASCEND_TRUE_DIV_RN and DTYPE == tl.float32:
+                return trunc(_ascend_div_rn(x, y))
             return trunc(div_rn(x, y))
     else:
         if DTYPE.is_int():
