@@ -21,7 +21,11 @@ import triton
 
 import flag_gems
 from flag_gems.ops import flash_api
-from flag_gems.ops.flash_kernel import flash_fwd_splitkv_combine_kernel
+from flag_gems.ops.flash_kernel import (
+    flash_fwd_splitkv_combine_kernel,
+    is_even_mn,
+    is_even_mn_spec_args,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import random_utils
 
@@ -222,6 +226,44 @@ def dense_flash_attention_ref(q, k, v, scale, is_causal, window_size=(-1, -1)):
     attention = attention.masked_fill(softmax_lse[..., None] == -float("inf"), 0.0)
     output = torch.einsum("bhqk,bkhd->bqhd", attention, v.float())
     return output.to(q.dtype), softmax_lse
+
+
+@pytest.mark.flash_kernel
+@pytest.mark.flash_attention_forward
+@pytest.mark.parametrize(
+    "seqlen_q,seqlen_k,expected",
+    [(0, 128, False), (128, 0, False), (0, 0, False), (128, 128, True)],
+)
+def test_flash_attention_even_mn(seqlen_q, seqlen_k, expected):
+    args = {
+        "seqlen_q": seqlen_q,
+        "seqlen_k": seqlen_k,
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "window_size_left": -1,
+        "window_size_right": -1,
+    }
+    assert is_even_mn(seqlen_q, seqlen_k, 128, 64, -1, -1) is expected
+    assert is_even_mn_spec_args(args) is expected
+
+
+@pytest.mark.flash_api
+@pytest.mark.flash_attention_forward
+@pytest.mark.skipif(
+    flag_gems.flash_attention_forward is not flag_gems.ops.flash_attention_forward,
+    reason="requires the generic flash_attention_forward implementation",
+)
+@pytest.mark.parametrize("seqlen_q,seqlen_k", [(0, 128), (128, 0), (0, 0)])
+def test_flash_attention_forward_empty_sequence(seqlen_q, seqlen_k):
+    device = torch_device_fn.current_device()
+    q, k, v = make_input(1, 2, 2, seqlen_q, seqlen_k, 64, torch.float16, device)
+    out, lse, *_ = gems_flash_fwd(q, k, v, scale=0.125, is_causal=False)
+
+    torch.testing.assert_close(out, torch.zeros_like(q.transpose(1, 2)))
+    torch.testing.assert_close(
+        lse,
+        torch.full((1, 2, seqlen_q), float("inf"), dtype=torch.float32, device=device),
+    )
 
 
 @pytest.mark.skipif(
