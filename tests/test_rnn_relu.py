@@ -271,8 +271,6 @@ def test_rnn_relu_large_hidden(hidden_size):
 @pytest.mark.rnn_relu
 @pytest.mark.parametrize("contiguous", [True, False], ids=["contiguous", "transposed"])
 def test_rnn_relu_hx_layout(contiguous):
-    from flag_gems.ops.rnn_relu import rnn_relu
-
     seq_len, batch_size, input_size, hidden_size = 4, 3, 8, 5
     device = flag_gems.device
     dtype = torch.float32
@@ -303,7 +301,7 @@ def test_rnn_relu_hx_layout(contiguous):
         False,
         False,
     )
-    out, hidden = rnn_relu(inp, hx, params, has_biases=False)
+    out, hidden = flag_gems.rnn_relu(inp, hx, params, has_biases=False)
 
     utils.gems_assert_close(out, ref_out, dtype)
     utils.gems_assert_close(hidden, ref_hidden, dtype)
