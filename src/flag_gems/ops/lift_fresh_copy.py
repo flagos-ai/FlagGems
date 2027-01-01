@@ -27,8 +27,11 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def _copy_kernel(in_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    # Address offsets must be 64-bit: with a 32-bit product `pid * BLOCK_SIZE`
+    # wraps negative past 2**31-1 elements and the mask stops matching (the
+    # kernel then performs out-of-bounds accesses). See Issue #6954.
+    block_start = pid.to(tl.int64) * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
     x = tl.load(in_ptr + offsets, mask=mask)
     tl.store(out_ptr + offsets, x, mask=mask)
@@ -56,6 +59,7 @@ def lift_fresh_copy(*args, **kwargs):
         )
 
     x_contig = x.contiguous()
+
     out = torch.empty_like(x_contig, memory_format=torch.contiguous_format)
 
     n_elements = x_contig.numel()

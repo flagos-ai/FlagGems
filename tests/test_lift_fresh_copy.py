@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -40,6 +42,53 @@ def test_accuracy_lift_fresh_copy(shape, dtype):
     res_out = flag_gems.lift_fresh_copy(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.lift_fresh_copy
+@pytest.mark.parametrize(
+    "numel",
+    [
+        2**31 - 1,  # last numel that stays inside 32-bit offsets
+        2**31 + 1,  # first numel past the boundary: must use 64-bit offsets
+    ],
+)
+def test_lift_fresh_copy_large_numel_offsets(numel, monkeypatch):
+    """The Triton copy must handle numel > 2**31-1 with 64-bit offsets (#6954)."""
+    if torch.cuda.device_count() == 0:
+        pytest.skip("requires a CUDA-compatible device")
+    if torch.cuda.mem_get_info()[0] < numel * 2 + 2**30:
+        pytest.skip("requires ~5 GiB of free device memory")
+
+    # `flag_gems.ops.lift_fresh_copy` is the re-exported function, so import the
+    # module explicitly to patch the kernel it looks up at call time.
+    mod = importlib.import_module("flag_gems.ops.lift_fresh_copy")
+
+    launched = []
+    real_kernel = mod._copy_kernel
+
+    class ObserveKernel:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                launched.append(1)
+                return real_kernel[grid](*args, **kwargs)
+
+            return run
+
+    monkeypatch.setattr(mod, "_copy_kernel", ObserveKernel())
+
+    inp = torch.zeros(numel, dtype=torch.uint8, device=flag_gems.device)
+    inp[:4] = 7
+    inp[-4:] = 9
+
+    res = flag_gems.lift_fresh_copy(inp)
+
+    # The fast path (int64 kernel) handles both sizes without a native fallback.
+    assert launched
+    assert res.shape == inp.shape and res.dtype == inp.dtype
+    assert res.data_ptr() != inp.data_ptr()
+    assert torch.equal(res[:4], inp[:4])
+    assert torch.equal(res[-4:], inp[-4:])
+    assert res.sum().item() == 4 * 7 + 4 * 9
 
 
 @pytest.mark.lift_fresh_copy
