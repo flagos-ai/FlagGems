@@ -109,6 +109,11 @@ def _rot90_impl(input, k, dims):
     if dim0 == dim1:
         raise RuntimeError("rot90 rotation axes must be different")
 
+    if input.is_complex():
+        # Normalize axes before adding the trailing real/imaginary dimension.
+        components = torch.view_as_real(input.resolve_conj())
+        return torch.view_as_complex(_rot90_impl(components, k, (dim0, dim1)))
+
     k_norm = k % 4
     out_shape = list(input.shape)
     input_strides = list(input.stride())

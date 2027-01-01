@@ -309,3 +309,32 @@ def test_rot90_dims_general(shape, dtype, dims, k):
 
     assert res_out.shape == ref_out.shape
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.rot90
+@pytest.mark.parametrize("dims", [(1, 0), (0, 2), (-1, -3)])
+@pytest.mark.parametrize("k", [0, 1, 2, 3])
+def test_rot90_arbitrary_axes(dims, k):
+    inp = torch.arange(24, dtype=torch.float32, device=flag_gems.device).reshape(
+        2, 3, 4
+    )
+    inp = inp.transpose(0, 2)
+    ref_out = torch.rot90(utils.to_reference(inp), k, dims)
+    res_out = flag_gems.rot90(inp, k, dims)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.rot90
+@pytest.mark.parametrize("k", [0, 1, 2, 3])
+def test_rot90_conjugate_forward_backward(k):
+    ref = torch.randn(2, 3, 4, dtype=torch.complex64, requires_grad=True)
+    x = ref.detach().to(flag_gems.device).requires_grad_()
+    dims = (-1, -3)
+    expected = torch.rot90(ref.conj(), k, dims)
+    actual = flag_gems.rot90(x.conj(), k, dims)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    grad = torch.randn_like(expected)
+    expected.backward(grad.conj())
+    actual.backward(grad.to(x.device).conj())
+    utils.gems_assert_equal(x.grad.cpu(), ref.grad)
