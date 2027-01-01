@@ -15,6 +15,7 @@
 import random
 import time
 import warnings
+from importlib import import_module
 
 import pytest
 import torch
@@ -362,3 +363,32 @@ def test_var_mean_host_rejects_unsupported_dtype(dtype, error, message):
         with pytest.raises(RuntimeError) as native:
             torch.var_mean(source)
         assert str(caught.value) == str(native.value)
+
+
+@pytest.mark.var_mean
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="NVIDIA split-row var_mean dispatch"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("correction", [0, 1])
+def test_var_mean_wide_rows(dtype, correction, monkeypatch):
+    op = import_module("flag_gems.ops.var_mean")
+    partial = op._var_mean_partial
+    grids = []
+
+    class RecordPartial:
+        def __getitem__(self, grid):
+            grids.append(grid)
+            return partial[grid]
+
+    monkeypatch.setattr(op, "_var_mean_partial", RecordPartial())
+    x = torch.randn((2, 3, 65537), dtype=dtype, device=flag_gems.device)
+    if dtype == torch.float32:
+        x[0, 1] += 1e6
+    x[0, 0].fill_(17)
+    x[1, 2, -1] = 42
+    ref = torch.var_mean(x.cpu().double(), -1, correction=correction, keepdim=True)
+    result = flag_gems.var_mean(x, [-1], correction=correction, keepdim=True)
+    assert len(grids) == 1 and grids[0][0] > 1 and grids[0][1] == 6
+    for actual, expected in zip(result, ref):
+        torch.testing.assert_close(actual.cpu(), expected.to(dtype))

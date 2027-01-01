@@ -206,6 +206,51 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
 var_mean.attaches_autograd = True
 
 
+@libentry()
+@triton.jit
+def _var_mean_partial(X, Stats, N, CHUNKS: tl.constexpr, BLOCK: tl.constexpr):
+    chunk = tl.program_id(0)
+    row = tl.program_id(1)
+    start = chunk * BLOCK
+    idx = start + tl.arange(0, BLOCK)
+    mask = idx < N
+    x = tl.load(X + row.to(tl.int64) * N + idx, mask, 0.0).to(tl.float32)
+    count = tl.minimum(BLOCK, N - start)
+    mean = tl.sum(x.to(tl.float64), 0) / count
+    d = tl.where(mask, x - mean, 0.0).to(tl.float32)
+    m2 = tl.sum(d * d, 0)
+    base = row * 2 * CHUNKS + chunk
+    tl.store(Stats + base, mean)
+    tl.store(Stats + base + CHUNKS, m2)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["correction"])
+def _var_mean_combine(
+    Stats,
+    Var,
+    Mean,
+    N,
+    correction,
+    CHUNKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    row = tl.program_id(0)
+    chunk = tl.arange(0, WIDTH)
+    base = row * 2 * CHUNKS + chunk
+    mask = chunk < CHUNKS
+    means = tl.load(Stats + base, mask, 0.0)
+    m2 = tl.load(Stats + base + CHUNKS, mask, 0.0)
+    sizes = tl.where(mask, tl.minimum(BLOCK, N - chunk * BLOCK), 0).to(tl.float32)
+    mean = tl.sum(means * sizes, 0) / N
+    # Combine the within-chunk M2 with the between-chunk correction.
+    diff = means - mean
+    total = tl.sum(m2 + sizes * diff * diff, 0)
+    tl.store(Mean + row, mean)
+    tl.store(Var + row, total / tl.maximum(N - correction, 0.0))
+
+
 def _var_mean_forward(x, dim, *, correction, keepdim):
     """Compute variance and mean for FP16, BF16, FP32 or FP64.
 
@@ -245,6 +290,26 @@ def _var_mean_forward(x, dim, *, correction, keepdim):
             )
             var_mean_kernel_2[(1,)](
                 x, acc, average, direct_average, count, var, mean, N, correction, chunks
+            )
+        elif (
+            runtime.device.vendor_name == "nvidia"
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and M <= 128
+            and 32768 <= N <= 2**24
+        ):
+            tile = 2048
+            parts = triton.cdiv(N, tile)
+            stats = torch.empty((M, 2, parts), dtype=torch.float64, device=x.device)
+            _var_mean_partial[(parts, M)](x, stats, N, parts, tile)
+            _var_mean_combine[(M,)](
+                stats,
+                var,
+                mean,
+                N,
+                correction,
+                parts,
+                tile,
+                triton.next_power_of_2(parts),
             )
         else:
             var_mean_welford_kernel[(M,)](x, var, mean, M, N, correction, BLOCK_N=block)
