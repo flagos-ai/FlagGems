@@ -58,38 +58,25 @@ for _dtype_name in ["float8_e4m3fn", "float8_e5m2"]:
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
     "dtype",
-    (
-        utils.FLOAT_DTYPES + [torch.int32, torch.int64, torch.int8, torch.uint8]
-        if flag_gems.vendor_name == "cambricon"
-        else utils.FLOAT_DTYPES + [torch.int8, torch.uint8]
-    ),
+    utils.FLOAT_DTYPES
+    + [torch.int32]
+    + ([torch.int64] if utils.int64_is_supported else [])
+    + utils.SMALL_INT_DTYPES,
 )
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_copy_inplace_same_dtype(shape, dtype):
-    if flag_gems.vendor_name == "cambricon":
-        if dtype in utils.FLOAT_DTYPES:
-            src = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-        else:
-            src = torch.randint(
-                torch.iinfo(dtype).min,
-                torch.iinfo(dtype).max,
-                shape,
-                dtype=dtype,
-                device=flag_gems.device,
-            )
+    if dtype.is_floating_point:
+        src = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     else:
-        if dtype in [torch.int8, torch.uint8]:
-            src = torch.randint(
-                torch.iinfo(dtype).min,
-                torch.iinfo(dtype).max,
-                shape,
-                dtype=dtype,
-                device=flag_gems.device,
-            )
-        else:
-            src = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        src = torch.randint(
+            torch.iinfo(dtype).min,
+            torch.iinfo(dtype).max,
+            shape,
+            dtype=dtype,
+            device=flag_gems.device,
+        )
 
     ref_src = utils.to_reference(src)
     ref_dst = torch.zeros_like(ref_src)
