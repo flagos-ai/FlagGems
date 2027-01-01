@@ -73,14 +73,19 @@ def _make_sparse(M, K, dtype, device, sparsity, seed=0):
     else:
         nnz = max(1, int(M * K * (1.0 - sparsity)))
     flat = torch.randperm(M * K, generator=generator)[:nnz]
-    rows = (flat // K).to(torch.int64).to(device)
-    cols = (flat % K).to(torch.int64).to(device)
-    values = (
-        torch.randn(nnz, generator=generator, dtype=torch.float32).to(dtype).to(device)
-    )
-    return torch.sparse_coo_tensor(
-        torch.stack([rows, cols]), values, (M, K), device=device
+    rows = flat // K
+    cols = flat % K
+    values = torch.randn(nnz, generator=generator, dtype=torch.float32).to(dtype)
+    host = torch.sparse_coo_tensor(
+        torch.stack([rows, cols]), values, (M, K), device="cpu"
     ).coalesce()
+    return torch.sparse_coo_tensor(
+        host.indices().to(device),
+        host.values().to(device),
+        (M, K),
+        device=device,
+        is_coalesced=True,
+    )
 
 
 def _reference(sparse_a, sparse_b):
@@ -436,19 +441,16 @@ def _compare_sparse_grads(res, ref, dtype, atol):
     assert res.layout == torch.sparse_coo
     assert ref.layout == torch.sparse_coo
     assert res.shape == ref.shape
-    res = res.coalesce()
-    ref = ref.coalesce()
-    res_idx = res._indices().cpu()
-    ref_idx = ref._indices().cpu()
+    res = res.cpu().coalesce()
+    ref = ref.cpu().coalesce()
+    res_idx = res._indices()
+    ref_idx = ref._indices()
     assert (
         res_idx.shape == ref_idx.shape
     ), f"gradient nnz mismatch: gems {res_idx.shape[1]} vs native {ref_idx.shape[1]}"
-    utils.gems_assert_equal(res._indices(), utils.to_reference(ref._indices()))
+    utils.gems_assert_equal(res_idx, ref_idx)
     utils.gems_assert_close(
-        res._values().to(dtype),
-        utils.to_reference(ref._values().to(dtype)),
-        dtype,
-        atol=atol,
+        res._values().to(dtype), ref._values().to(dtype), dtype, atol=atol
     )
 
 
@@ -576,10 +578,10 @@ def test_coalesced_backward_mask_with_strided_storage(dtype):
     x = torch.sparse_coo_tensor(xi, xv, (5, 6), is_coalesced=True)
     g = torch.sparse_coo_tensor(gi, gv, (5, 6), is_coalesced=True)
     result = op._mask_like_grad(x, g)
-    expected = g.sparse_mask(x)
+    expected = g.cpu().sparse_mask(x.cpu())
     assert result.is_coalesced()
-    assert torch.equal(result.indices(), expected.indices())
-    utils.gems_assert_equal(result.values(), utils.to_reference(expected.values()))
+    utils.gems_assert_equal(result.indices(), expected.indices())
+    utils.gems_assert_equal(result.values(), expected.values())
 
 
 @pytest.mark.sparse_sparse_matmul_backward
@@ -603,10 +605,13 @@ def test_sparse_sparse_matmul_backward_through_to_dense(dtype):
     a_g = a.detach().clone().coalesce().requires_grad_()
     b_g = b.detach().clone().coalesce().requires_grad_()
     out = flag_gems._sparse_sparse_matmul(a_g, b_g)
-    out.to_dense().sum().backward()
+    # Torch-FL has no native COO to_dense kernel. Moving the result preserves
+    # the autograd edge back to the device-side sparse matmul.
+    loss_input = out.cpu() if out.device.type == "flagos" else out
+    loss_input.to_dense().sum().backward()
     gems_a, gems_b = a_g.grad, b_g.grad
 
-    ones = torch.ones(out.shape, dtype=out.dtype, device=out.device).to_sparse()
+    ones = torch.ones(out.shape, dtype=out.dtype, device="cpu").to_sparse()
     ref_a, ref_b = _reference_grads(ones, a, b)
 
     assert gems_a is not None and gems_b is not None
@@ -654,12 +659,12 @@ def test_sparse_sparse_matmul_backward_structural_zeros():
     assert torch.equal(g._indices(), torch.tensor([[0], [1]], device=device))
     assert torch.equal(g._values(), torch.zeros(1, dtype=g.dtype, device=device))
 
-    ref_a = a.detach().clone().requires_grad_()
-    ref_b = b.detach().clone()
+    ref_a = a.detach().cpu().requires_grad_()
+    ref_b = b.detach().cpu()
     ref_out = torch.ops.aten._sparse_sparse_matmul(ref_a, ref_b)
-    (ref_g,) = torch.autograd.grad(ref_out, (ref_a,), grad)
-    assert torch.equal(ref_g._indices(), g._indices())
-    assert torch.equal(ref_g._values(), g._values())
+    (ref_g,) = torch.autograd.grad(ref_out, (ref_a,), grad.cpu())
+    utils.gems_assert_equal(g._indices(), ref_g._indices())
+    utils.gems_assert_equal(g._values(), ref_g._values())
 
 
 @pytest.mark.sparse_sparse_matmul_backward
@@ -672,8 +677,12 @@ def test_sparse_sparse_matmul_backward_coalesced_strided_grad():
     device = flag_gems.device
     idx = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64, device=device)
     eye_vals = torch.tensor([1.0, 1.0], dtype=torch.float32, device=device)
-    a = torch.sparse_coo_tensor(idx, eye_vals.clone(), (2, 2), device=device).coalesce()
-    b = torch.sparse_coo_tensor(idx, eye_vals.clone(), (2, 2), device=device).coalesce()
+    a = torch.sparse_coo_tensor(
+        idx, eye_vals.clone(), (2, 2), device=device, is_coalesced=True
+    )
+    b = torch.sparse_coo_tensor(
+        idx, eye_vals.clone(), (2, 2), device=device, is_coalesced=True
+    )
     a.requires_grad_(True)
     b.requires_grad_(True)
 

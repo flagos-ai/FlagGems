@@ -136,6 +136,14 @@ QUANTIZED_CUDA_DISPATCH_KEY = torch._C.DispatchKey.QuantizedCUDA.name
 SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
 SPARSE_CUDA_DISPATCH_KEY = torch._C.DispatchKey.SparseCUDA.name
 SPARSE_DISPATCH_KEY = "Sparse" + backend_info.dispatch_key
+_SPGEMM_DISPATCH_KEYS = (SPARSE_DISPATCH_KEY,)
+# Hygon's CUDA alias and Torch-FL COO use different sparse dispatch keys.
+if (
+    vendor_name == "hygon"
+    and torch._C._get_privateuse1_backend_name() == "flagos"
+    and SPARSE_DISPATCH_KEY != "SparsePrivateUse1"
+):
+    _SPGEMM_DISPATCH_KEYS += ("SparsePrivateUse1",)
 QUANTIZED_DISPATCH_KEY = "Quantized" + backend_info.dispatch_key
 # ``QuantizedCUDA`` is the fixed NVIDIA key; vendor builds that rename the
 # PrivateUse1 backend (musa) dispatch quantized tensors through their own
@@ -1022,13 +1030,13 @@ _FULL_CONFIG = (
         "_sparse_sparse_matmul",
         _sparse_sparse_matmul,
         None,
-        (SPARSE_DISPATCH_KEY,),
+        _SPGEMM_DISPATCH_KEYS,
     ),
     (
         "_sparse_sparse_matmul.out",
         _sparse_sparse_matmul_out,
         None,
-        (SPARSE_DISPATCH_KEY,),
+        _SPGEMM_DISPATCH_KEYS,
     ),
     (
         "_sparse_sum",
