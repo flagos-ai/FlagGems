@@ -13,14 +13,17 @@
 # limitations under the License.
 
 import logging
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.kernel_utils import PreparedLaunch
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +97,55 @@ def count_nonzero_combin_kernel(
     tl.store(combin_ptr + pid_x * combin_N + pid_y, nonzero_count)
 
 
+@lru_cache(maxsize=16)
+def _is_910b2(device):
+    return "910B2" in torch_device_fn.get_device_name(device)
+
+
+@triton.jit
+def _count_rows_kernel(x, out, width, BLOCK: tl.constexpr):
+    row = ext.program_id(0)
+    col = tl.arange(0, BLOCK)
+    values = tl.load(x + row * width + col, mask=col < width, other=0)
+    # The local count fits in int32. Widen only the scalar result.
+    count = tl.sum((values != 0).to(tl.int32), axis=0)
+    tl.store(out + row, count.to(tl.int64))
+
+
+@lru_cache(maxsize=128)
+def _row_plan(device, dtype, rows, width):
+    # Device and dtype are part of the specialization, even for equal shapes.
+    return PreparedLaunch(
+        _count_rows_kernel, rows, (width, triton.next_power_of_2(width))
+    )
+
+
+def _count_rows(x):
+    width = x.shape[-1]
+    rows = x.numel() // width
+    out = torch.empty(x.shape[:-1], dtype=torch.int64, device=x.device)
+    with torch_device_fn.device(x.device):
+        if x.data_ptr() % 16 or out.data_ptr() % 16:
+            _count_rows_kernel[(rows,)](x, out, width, triton.next_power_of_2(width))
+        else:
+            _row_plan(x.device, x.dtype, rows, width)(x, out)
+    return out
+
+
 def count_nonzero(x, dim=None):
     logger.debug("GEMS_ASCEND COUNT_NONZERO")
+    if (
+        x.ndim >= 2
+        and dim in (-1, x.ndim - 1)
+        and 512 <= x.shape[-1] <= 8192
+        and 1 <= x.numel() // x.shape[-1] <= 4096
+        and x.dtype in (torch.int32, torch.float32)
+        and x.device.type == "npu"
+        and x.layout == torch.strided
+        and x.is_contiguous()
+        and _is_910b2(x.device.index)
+    ):
+        return _count_rows(x)
     if dim is not None and x.ndim == 0:
         assert dim in (-1, 0), "Invalid dim"
         dim = None
