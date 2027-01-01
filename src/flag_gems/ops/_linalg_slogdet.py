@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -131,6 +132,12 @@ def _linalg_slogdet(A):
         - pivots is the int32 pivot buffer (kept for schema parity)
     """
     logger.debug("GEMS _LINALG_SLOGDET")
+    # The device kernel below is forward-only, so a differentiable call needs
+    # the autograd node that carries the fused backward.  Inside
+    # ``Function.apply`` grad mode is disabled and this branch falls through to
+    # the kernel, so the two entries never recurse into each other.
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _SlogdetAutograd.apply(A)
     assert A.dim() >= 2, "Input must be at least 2D"
     assert A.shape[-1] == A.shape[-2], "Input must be square"
     # The generated slogdet kernel uses float32 arithmetic; reject unsupported dtypes explicitly.
@@ -202,3 +209,216 @@ def _linalg_slogdet(A):
         )
 
     return sign, logabsdet, LU, pivots
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _slogdet_backward_kernel(
+    A,
+    grad_logabsdet,
+    grad_A,
+    N,
+    stride_A_batch,
+    stride_grad_batch,
+    BLOCK_N: tl.constexpr,
+):
+    """Fused ``grad_logabsdet[..., None, None] * A^{-H}`` for real input.
+
+    ATen computes this in ``slogdet_backward`` (FunctionsManual.cpp) as
+    ``lu_solve``/``linalg_solve`` on a diagonal right-hand side, which costs
+    several kernel launches plus a diag_embed.  This program inverts ``A`` in
+    one register tile with Gauss-Jordan elimination and partial pivoting and
+    writes the scaled conjugate transpose directly.
+
+    ``A`` is read as a contiguous ``(batch, N, N)`` buffer.  After the k-th
+    pivot, physical row ``p_k`` of the right-hand block holds logical inverse
+    row ``k``; ``pos`` records that scatter, so the store writes
+    ``grad_A[i, pos[j]] = grad * inv[j, i]``, i.e. ``grad * A^{-H}``.
+    """
+    pid = tl.program_id(0)
+    rows = tl.arange(0, BLOCK_N)
+    cols = tl.arange(0, BLOCK_N)
+    mask = (rows[:, None] < N) & (cols[None, :] < N)
+
+    a = tl.load(
+        A + pid * stride_A_batch + rows[:, None] * N + cols[None, :],
+        mask=mask,
+        other=0.0,
+    )
+    x = tl.where(mask & (rows[:, None] == cols[None, :]), 1.0, 0.0)
+    grad = tl.load(grad_logabsdet + pid * stride_grad_batch)
+
+    zero_a = a * 0.0
+    zero_x = x * 0.0
+    used = tl.zeros((BLOCK_N,), dtype=tl.int32)
+    pos = tl.zeros((BLOCK_N,), dtype=tl.int32)
+
+    for k in range(0, N):
+        col_k = tl.sum(tl.where(cols[None, :] == k, a, zero_a), axis=1)
+        active = (rows < N) & (used == 0)
+        mag = tl.where(active, tl.abs(col_k), -1.0)
+        # One reduction instead of max+min: ``tie_break_left`` reproduces the
+        # lowest-row pivot the two-reduction search selected.
+        pivot_row = tl.argmax(mag, axis=0, tie_break_left=True)
+        pivot = tl.sum(tl.where(rows == pivot_row, col_k, 0.0), axis=0)
+        # A zero pivot means A is singular. Dividing by it (instead of masking)
+        # lets the inf/NaN propagate into the gradient, which is the native
+        # contract: ATen's slogdet_backward divides by the factorization and is
+        # likewise non-finite at a singular matrix. Masking would silently
+        # return a finite value for an undefined gradient.
+        inv_pivot = 1.0 / pivot
+
+        pivot_row_mask = rows == pivot_row
+        pivot_a = tl.sum(tl.where(pivot_row_mask[:, None], a, zero_a), axis=0)
+        pivot_x = tl.sum(tl.where(pivot_row_mask[:, None], x, zero_x), axis=0)
+        factor = col_k * inv_pivot
+        a = tl.where(
+            pivot_row_mask[:, None],
+            pivot_a * inv_pivot,
+            a - factor[:, None] * pivot_a,
+        )
+        x = tl.where(
+            pivot_row_mask[:, None],
+            pivot_x * inv_pivot,
+            x - factor[:, None] * pivot_x,
+        )
+        used = used | tl.where(pivot_row_mask, 1, 0)
+        pos = tl.where(pivot_row_mask, k, pos)
+
+    out_ptrs = grad_A + pid * stride_A_batch + cols[None, :] * N + pos[:, None]
+    tl.store(out_ptrs, x * grad, mask=mask)
+
+
+def linalg_slogdet_backward(grad_logabsdet, A):
+    """Real-input gradient of ``logabsdet`` with respect to ``A``.
+
+    Matches ``grad_A = grad_logabsdet[..., None, None] * A^{-H}`` from ATen's
+    ``slogdet_backward``.  ``sign`` carries no gradient for real input, so the
+    caller passes ``grad_sign=None``.
+    """
+    if grad_logabsdet is None:
+        return None
+    shape = A.shape
+    n = shape[-1]
+    ndim = len(shape)
+    if ndim == 2:
+        batch_size = 1
+    elif ndim == 3:
+        batch_size = shape[0]
+    else:
+        batch_size = A.numel() // (n * n) if n else 0
+    grad_A = torch.empty(shape, dtype=A.dtype, device=A.device)
+    if batch_size == 0 or n == 0:
+        return grad_A
+    A_contig = A if A.is_contiguous() else A.contiguous()
+    if grad_logabsdet.ndim == 0:
+        grad = grad_logabsdet
+        grad_stride = 0
+    else:
+        grad = (
+            grad_logabsdet
+            if grad_logabsdet.is_contiguous()
+            else grad_logabsdet.contiguous()
+        )
+        grad_stride = 1
+    block_n = _slogdet_backward_block(n)
+    warps = _slogdet_backward_warps(block_n)
+    dev_idx = A.device.index
+    needs_dev_guard = (
+        dev_idx is not None and dev_idx != torch_device_fn.current_device()
+    )
+    if batch_size <= _SLOGDET_BACKWARD_MAX_GRID:
+        if needs_dev_guard:
+            with torch_device_fn.device(A.device):
+                _slogdet_backward_kernel[(batch_size,)](
+                    A_contig,
+                    grad,
+                    grad_A,
+                    n,
+                    n * n,
+                    grad_stride,
+                    block_n,
+                    num_warps=warps,
+                )
+        else:
+            _slogdet_backward_kernel[(batch_size,)](
+                A_contig,
+                grad,
+                grad_A,
+                n,
+                n * n,
+                grad_stride,
+                block_n,
+                num_warps=warps,
+            )
+    else:
+        A_flat = A_contig.reshape(batch_size, n, n)
+        grad_A_flat = grad_A.reshape(batch_size, n, n)
+        grad_flat = grad.reshape(-1)
+        with torch_device_fn.device(A.device):
+            for start in range(0, batch_size, _SLOGDET_BACKWARD_MAX_GRID):
+                end = min(start + _SLOGDET_BACKWARD_MAX_GRID, batch_size)
+                grad_slice = grad_flat[start:end] if grad_stride else grad_flat
+                _slogdet_backward_kernel[(end - start,)](
+                    A_flat[start:end],
+                    grad_slice,
+                    grad_A_flat[start:end],
+                    n,
+                    n * n,
+                    grad_stride,
+                    block_n,
+                    num_warps=warps,
+                )
+    return grad_A
+
+
+# For small tiles (BLOCK_N <= 32), a single warp keeps every tl.sum / tl.argmax
+# pivot reduction inside warp shuffles without cross-warp shared-memory
+# barriers, cutting both kernel latency and launch overhead. Larger tiles keep
+# 4 warps to spread register pressure.
+_SLOGDET_BACKWARD_BLOCK_MIN = 8
+_SLOGDET_BACKWARD_MAX_GRID = 65535
+
+
+def _slogdet_backward_block(n):
+    if n <= 8:
+        return 8
+    if n <= 16:
+        return 16
+    if n <= 32:
+        return 32
+    return triton.next_power_of_2(n)
+
+
+def _slogdet_backward_warps(block_n):
+    return 1 if block_n <= 32 else 4
+
+
+class _SlogdetAutograd(torch.autograd.Function):
+    """Autograd node for ``aten::_linalg_slogdet`` under FlagGems dispatch.
+
+    The device-key entry is a forward-only kernel, which would otherwise hide
+    the ATen ``LinalgSlogdetBackward0`` formula from ``torch.ops.aten`` and
+    ``torch.linalg.slogdet``.  This node restores a differentiable graph whose
+    backward is the fused :func:`_slogdet_backward_kernel`; ``LU`` and
+    ``pivots`` stay non-differentiable exactly as in the ATen schema.
+    """
+
+    @staticmethod
+    def forward(ctx, A):
+        ctx.set_materialize_grads(False)
+        sign, logabsdet, LU, pivots = _linalg_slogdet(A)
+        ctx.save_for_backward(A)
+        ctx.mark_non_differentiable(LU, pivots)
+        return sign, logabsdet, LU, pivots
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_sign, grad_logabsdet, grad_LU, grad_pivots):
+        if grad_logabsdet is None or not ctx.needs_input_grad[0]:
+            return None
+        (A,) = ctx.saved_tensors
+        # The device forward only accepts real float32, where ``sign`` is a
+        # piecewise-constant +-1 and therefore has no gradient: ATen also
+        # returns an empty gradient when only ``sign`` is differentiated.
+        return linalg_slogdet_backward(grad_logabsdet, A)
