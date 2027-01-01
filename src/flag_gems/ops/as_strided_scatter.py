@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 
 logger = logging.getLogger(__name__)
 
@@ -29,9 +30,13 @@ logger = logging.getLogger(__name__)
 def _logical_offset(linear, shape: tl.constexpr, strides: tl.constexpr):
     offset = linear * 0
     for axis in tl.static_range(len(shape) - 1, -1, -1):
-        coordinate = linear % shape.value[axis]
-        linear = linear // shape.value[axis]
-        offset += coordinate * strides.value[axis]
+        coordinate = linear % (
+            shape[axis] if PLAIN_TUPLE_CONSTEXPR else shape.value[axis]
+        )
+        linear = linear // (shape[axis] if PLAIN_TUPLE_CONSTEXPR else shape.value[axis])
+        offset += coordinate * (
+            strides[axis] if PLAIN_TUPLE_CONSTEXPR else strides.value[axis]
+        )
     return offset
 
 
@@ -59,9 +64,19 @@ def as_strided_scatter_backward_kernel(
     belongs_to_view = relative >= 0
     if HAS_SOURCE:
         for axis in tl.static_range(len(DECODE_SIZE)):
-            coordinate = relative // DECODE_STRIDE.value[axis]
-            belongs_to_view &= coordinate < DECODE_SIZE.value[axis]
-            relative -= coordinate * DECODE_STRIDE.value[axis]
+            coordinate = relative // (
+                DECODE_STRIDE[axis]
+                if PLAIN_TUPLE_CONSTEXPR
+                else DECODE_STRIDE.value[axis]
+            )
+            belongs_to_view &= coordinate < (
+                DECODE_SIZE[axis] if PLAIN_TUPLE_CONSTEXPR else DECODE_SIZE.value[axis]
+            )
+            relative -= coordinate * (
+                DECODE_STRIDE[axis]
+                if PLAIN_TUPLE_CONSTEXPR
+                else DECODE_STRIDE.value[axis]
+            )
         belongs_to_view &= relative == 0
     else:
         belongs_to_view = False
@@ -78,9 +93,15 @@ def as_strided_scatter_backward_kernel(
         remaining = logical
         target = logical * 0 + STORAGE_OFFSET
         for axis in tl.static_range(len(VIEW_SIZE) - 1, -1, -1):
-            coordinate = remaining % VIEW_SIZE.value[axis]
-            remaining //= VIEW_SIZE.value[axis]
-            target += coordinate * VIEW_STRIDE.value[axis]
+            coordinate = remaining % (
+                VIEW_SIZE[axis] if PLAIN_TUPLE_CONSTEXPR else VIEW_SIZE.value[axis]
+            )
+            remaining //= (
+                VIEW_SIZE[axis] if PLAIN_TUPLE_CONSTEXPR else VIEW_SIZE.value[axis]
+            )
+            target += coordinate * (
+                VIEW_STRIDE[axis] if PLAIN_TUPLE_CONSTEXPR else VIEW_STRIDE.value[axis]
+            )
         src_grad_offset = _logical_offset(target, GRAD_SHAPE, GRAD_STRIDES)
         src_value = tl.load(grad_output + src_grad_offset, mask=src_mask)
         tl.store(grad_src + logical, src_value, mask=src_mask)

@@ -3686,6 +3686,7 @@ __all__ = [
     "tril_backward",
     "tril_indices",
     "tril_out",
+    "trilinear",
     "trilinear_backward",
     "triplet_margin_loss",
     "triu",
@@ -4102,3 +4103,7 @@ _flag_gems_vb_module = importlib.import_module("flag_gems.ops.values_backward")
 
 _flag_gems_vb_module.values_backward = values_backward
 del _flag_gems_vb_module
+
+# ``flag_gems.ops`` exports ``trilinear`` as an alias bound to the generic
+# kernel; bind this backend's override to the same name.
+trilinear = _trilinear

@@ -86,6 +86,7 @@ NO_QUICK_CPU_TESTS=(
   "tests/test_conv_depthwise2d.py"
   "tests/test_conv_depthwise3d.py"
   "tests/test_cudnn_convolution_transpose.py"
+  "tests/test_constexpr_utils.py"
 )
 
 # Benchmark test cases that should not run --kernel-check: vendor-specific or
@@ -115,6 +116,7 @@ SHARED_SMOKE_TESTS=(
   tests/test_libentry_cached_binding.py
   tests/test_pointwise_dynamic.py::test_dynamic_function_without_non_tensor_args
   tests/test_shape_utils.py
+  tests/test_constexpr_utils.py
   tests/test_tensor_wrapper.py
 )
 DAILY_DESELECT_ARGS=()

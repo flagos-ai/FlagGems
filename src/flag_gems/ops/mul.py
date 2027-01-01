@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.constexpr_utils import PLAIN_TUPLE_CONSTEXPR
 from flag_gems.utils.shape_utils import volume
 
 logger = logging.getLogger(__name__)
@@ -614,10 +615,12 @@ def mul_complex_generic_nd_runtime_meta_kernel(
 @triton.jit
 def _mul_backward_linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
     offset = 0
-    for dim in tl.static_range(len(shape.value) - 1, -1, -1):
-        coordinate = index % shape.value[dim]
-        index //= shape.value[dim]
-        offset += coordinate * strides.value[dim]
+    for dim in tl.static_range(len(shape) - 1, -1, -1):
+        coordinate = index % (shape[dim] if PLAIN_TUPLE_CONSTEXPR else shape.value[dim])
+        index //= shape[dim] if PLAIN_TUPLE_CONSTEXPR else shape.value[dim]
+        offset += coordinate * (
+            strides[dim] if PLAIN_TUPLE_CONSTEXPR else strides.value[dim]
+        )
     return offset
 
 
@@ -645,11 +648,22 @@ def _mul_backward_grad_one(
 ):
     if pid < n_elements:
         output_offset = 0
-        for dim in tl.static_range(len(target_shape.value)):
-            output_coordinate = (pid // target_divs.value[dim]) % target_shape.value[
-                dim
-            ]
-            output_offset += output_coordinate * output_strides.value[dim]
+        for dim in tl.static_range(len(target_shape)):
+            output_coordinate = (
+                pid
+                // (
+                    target_divs[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else target_divs.value[dim]
+                )
+            ) % (
+                target_shape[dim] if PLAIN_TUPLE_CONSTEXPR else target_shape.value[dim]
+            )
+            output_offset += output_coordinate * (
+                output_strides[dim]
+                if PLAIN_TUPLE_CONSTEXPR
+                else output_strides.value[dim]
+            )
 
         total_real = 0.0
         total_imag = 0.0
@@ -660,16 +674,42 @@ def _mul_backward_grad_one(
             other_offset = tl.zeros((BLOCK_REDUCE,), dtype=tl.int64)
             grad_offset = tl.zeros((BLOCK_REDUCE,), dtype=tl.int64)
 
-            for dim in tl.static_range(len(fixed_divs.value)):
-                fixed_coordinate = (pid // fixed_divs.value[dim]) % fixed_sizes.value[
-                    dim
-                ]
+            for dim in tl.static_range(len(fixed_divs)):
+                fixed_coordinate = (
+                    pid
+                    // (
+                        fixed_divs[dim]
+                        if PLAIN_TUPLE_CONSTEXPR
+                        else fixed_divs.value[dim]
+                    )
+                ) % (
+                    fixed_sizes[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else fixed_sizes.value[dim]
+                )
                 reduction_coordinate = (
-                    reduction_index // reduction_divs.value[dim]
-                ) % reduction_sizes.value[dim]
+                    reduction_index
+                    // (
+                        reduction_divs[dim]
+                        if PLAIN_TUPLE_CONSTEXPR
+                        else reduction_divs.value[dim]
+                    )
+                ) % (
+                    reduction_sizes[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else reduction_sizes.value[dim]
+                )
                 common_coordinate = fixed_coordinate + reduction_coordinate
-                other_offset += common_coordinate * other_strides.value[dim]
-                grad_offset += common_coordinate * grad_strides.value[dim]
+                other_offset += common_coordinate * (
+                    other_strides[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else other_strides.value[dim]
+                )
+                grad_offset += common_coordinate * (
+                    grad_strides[dim]
+                    if PLAIN_TUPLE_CONSTEXPR
+                    else grad_strides.value[dim]
+                )
 
             grad_real = tl.load(grad_output_ptr + grad_offset, mask=mask, other=0.0)
             grad_imag = tl.zeros((BLOCK_REDUCE,), tl.float32)
