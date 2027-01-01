@@ -116,8 +116,10 @@ def _mode_for(p):
 
 def _blocks(M, N):
     # Keep the BLOCK_M * BLOCK_N tile well under the Ascend UB budget while
-    # using a large BLOCK_N for large-N correctness cases so that per-chunk
-    # tree-ordered partials stay numerically close to the fp64 reference.
+    # using a large BLOCK_N for large-N cases so that per-chunk tree-ordered
+    # partials stay numerically close to the fp64 reference. Wide row tiles
+    # (BLOCK_M=32..128) cut the program count and dominate the native
+    # row-reduction kernel on every benchmark shape.
     if N >= 2048 and M < 1024:
         return (4, 2048)
     if N >= 512:
@@ -127,10 +129,12 @@ def _blocks(M, N):
             # programs while keeping 2 x 64x256 fp32 live tensors inside the
             # Ascend UB budget (no 64x512 tile, which would overflow).
             return (64, 256)
-        return (8, 512)
+        return (32, 512)
     if N >= 128:
-        return (8, 256)
-    return (8, 128)
+        return (32, 256)
+    if N >= 32:
+        return (32, 128)
+    return (16, 64)
 
 
 def _lastdim_norm(x, N, out, pf, pinv, mode):
