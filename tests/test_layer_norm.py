@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gzip
 import math
+import os
 
 import pytest
 import torch
@@ -1313,3 +1315,47 @@ def test_layer_norm_negative_view(operand):
         assert got.device == inp.device and got.dtype == x.dtype
         assert got.shape == expected.shape
         utils.gems_assert_close(got.cpu(), expected, x.dtype)
+
+
+@pytest.mark.layer_norm
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon replay")
+@pytest.mark.parametrize("size, error", [(1, "4 MiB"), (1 << 22, "Incompatible")])
+def test_hygon_replay_rejects_invalid_table(tmp_path, monkeypatch, size, error):
+    from flag_gems.runtime.backend._hygon.ops.layernorm import layer_norm
+
+    path = tmp_path / "invalid.gz"
+    path.write_bytes(gzip.compress(bytes(size)))
+    monkeypatch.setenv("FLAGGEMS_HYGON_RSQRT_TABLE", str(path))
+    x = torch.ones((2, 512), device=flag_gems.device)
+    with pytest.raises(ValueError, match=error):
+        layer_norm(x, (512,), x[0], x[1])
+
+
+@pytest.mark.layer_norm
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon replay")
+def test_hygon_replay_layer_norm(monkeypatch):
+    from flag_gems.runtime.backend._hygon.ops.layernorm import layer_norm
+    from flag_gems.runtime.backend._hygon.utils import replay_layernorm
+
+    key = "FLAGGEMS_HYGON_RSQRT_TABLE"
+    path = os.getenv(key)
+    monkeypatch.delenv(key, raising=False)
+    x = torch.randn(3, 768, device=flag_gems.device)
+    w, b = torch.randn_like(x[0]), torch.randn_like(x[0])
+    expected = torch.native_layer_norm(x.cpu(), (768,), w.cpu(), b.cpu(), 1e-5)
+    baseline = layer_norm(x, (768,), w, b)
+    utils.gems_assert_close(baseline[0].cpu(), expected[0], torch.float32)
+    monkeypatch.setenv(key, "missing.gz")
+    half = x.bfloat16()
+    assert layer_norm(half, (768,), w.bfloat16(), b.bfloat16())[0].dtype == half.dtype
+
+    if path:
+        monkeypatch.setenv(key, path)
+    else:
+        # Four packed zero corrections per byte. Exercise the kernel without
+        # requiring a CUDA-generated calibration file on CI workers.
+        table = torch.full((1 << 22,), 0xAA, dtype=torch.uint8, device=x.device)
+        monkeypatch.setattr(replay_layernorm, "_table", lambda *args: table)
+    actual = layer_norm(x, (768,), w, b)
+    for value, ref in zip(actual, expected):
+        utils.gems_assert_close(value.cpu(), ref.reshape(value.shape), torch.float32)

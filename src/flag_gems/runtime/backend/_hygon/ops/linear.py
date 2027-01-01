@@ -36,6 +36,74 @@ _LINEAR_FORCE_FLATTEN = os.environ.get("TORCH_LINEAR_FLATTEN_3D") == "1"
 _INT32_SAFE_ELEMENTS = 1 << 30
 
 
+@triton.jit
+def _aligned_group(left, right, acc):
+    # SM90 aligns each group before normalizing the product significands.
+    ea = tl.abs(left).to(tl.int32, bitcast=True) >> 23
+    eb = tl.abs(right).to(tl.int32, bitcast=True) >> 23
+    ec = tl.abs(acc).to(tl.int32, bitcast=True) >> 23
+    products = left[:, None, :] * right[None, :, :]
+    ep = ea[:, None, :] + eb[None, :, :] - 127
+    exponent = tl.maximum(ec, tl.max(tl.where(products == 0.0, 0, ep), 2))
+    # Retain two guard bits and truncate the group result toward zero.
+    unit = ((tl.maximum(26, tl.minimum(exponent, 254)) - 25) << 23).to(
+        tl.float32, bitcast=True
+    )
+    scale = 1.0 / unit
+    total = tl.sum((products * scale[:, :, None]).to(tl.int32), 2)
+    total += (acc * scale).to(tl.int32)
+    rounded = total.to(tl.float32)
+    overshoot = tl.abs(rounded.to(tl.int32)) > tl.abs(total)
+    bits = rounded.to(tl.int32, bitcast=True) - overshoot.to(tl.int32)
+    result = bits.to(tl.float32, bitcast=True) * unit
+    ordinary = acc + tl.sum(products, 2)
+    return tl.where(
+        (exponent >= 26) & (exponent < 254) & (tl.abs(ordinary) < float("inf")),
+        result,
+        ordinary,
+    )
+
+
+@triton.jit
+def _replay_linear_kernel(
+    X,
+    W,
+    Bias,
+    Y,
+    M,
+    N,
+    K,
+    stride_im,
+    stride_ik,
+    stride_bm,
+    stride_bn,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    rows = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    cols = (tl.program_id(1) * 4 + tl.arange(0, 4)).to(tl.int64)
+    acc = tl.zeros((BLOCK_M, 4), tl.float32)
+    for group in range(0, tl.cdiv(K, 16)):
+        kk = group * 16 + tl.arange(0, 16)
+        a = tl.load(
+            X + rows[:, None] * stride_im + kk[None, :] * stride_ik,
+            (rows[:, None] < M) & (kk[None, :] < K),
+            0.0,
+        ).to(tl.float32)
+        b = tl.load(
+            W + cols[:, None] * K + kk[None, :],
+            (cols[:, None] < N) & (kk[None, :] < K),
+            0.0,
+        ).to(tl.float32)
+        acc = _aligned_group(a, b, acc)
+    mask = (rows[:, None] < M) & (cols[None, :] < N)
+    if HAS_BIAS:
+        acc += tl.load(
+            Bias + rows[:, None] * stride_bm + cols[None, :] * stride_bn, mask, 0.0
+        ).to(tl.float32)
+    tl.store(Y + rows[:, None] * N + cols[None, :], acc, mask)
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("linear"),
@@ -271,6 +339,30 @@ def linear(input, weight, bias=None):
         bias_stride = 0
 
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
+    if (
+        input.dtype == torch.bfloat16
+        and os.environ.get("FLAGGEMS_HYGON_BF16_LINEAR_SM90") == "1"
+    ):
+        with torch_device_fn.device(input.device):
+            _replay_linear_kernel[(triton.cdiv(M, 32), triton.cdiv(N, 4))](
+                input_flat,
+                weight,
+                bias if bias is not None else weight,
+                output,
+                M,
+                N,
+                K,
+                input_flat.stride(0),
+                input_flat.stride(1),
+                bias_row_stride,
+                bias_stride,
+                HAS_BIAS=bias is not None,
+                BLOCK_M=32,
+                enable_fp_fusion=False,
+            )
+        output = output.view(*batch_dims, N)
+        return output.squeeze(0) if single_1d else output
+
     use_int64 = (
         M * K >= _INT32_SAFE_ELEMENTS
         or N * K >= _INT32_SAFE_ELEMENTS

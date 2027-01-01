@@ -578,3 +578,24 @@ def test_linear_vendor_host_validation(kind, message):
         bias = bias.cpu()
     with pytest.raises(RuntimeError, match=message):
         flag_gems.linear(inp, weight, bias)
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon replay")
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_hygon_linear_replay_call_time(monkeypatch, with_bias):
+    from flag_gems.runtime.backend._hygon.ops.linear import linear
+
+    key = "FLAGGEMS_HYGON_BF16_LINEAR_SM90"
+    monkeypatch.delenv(key, raising=False)
+    x = torch.arange(3 * 19, dtype=torch.float32).view(3, 19) % 7
+    w = torch.arange(5 * 19, dtype=torch.float32).view(5, 19) % 3
+    b = torch.arange(5, dtype=torch.float32) if with_bias else None
+    expected = torch.nn.functional.linear(x, w, b).bfloat16()
+    args = [
+        t.to(flag_gems.device, torch.bfloat16) if t is not None else None
+        for t in (x, w, b)
+    ]
+    for enabled in ("0", "1", "0"):
+        monkeypatch.setenv(key, enabled)
+        utils.gems_assert_equal(linear(*args).cpu(), expected)
