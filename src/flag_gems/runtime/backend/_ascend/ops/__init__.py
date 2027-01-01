@@ -120,6 +120,7 @@ from .bitwise_and_tensor import bitwise_and_tensor
 from .bitwise_and_tensor_ import bitwise_and_tensor_
 from .bitwise_or_scalar import bitwise_or_scalar
 from .bitwise_or_scalar_ import bitwise_or_scalar_
+from .bitwise_or_scalar_tensor import bitwise_or_scalar_tensor
 from .bitwise_or_tensor import bitwise_or_tensor
 from .bitwise_or_tensor_ import bitwise_or_tensor_
 from .bitwise_xor import (
@@ -840,6 +841,7 @@ __all__ = [
     "bitwise_and_tensor_",
     "bitwise_or_scalar",
     "bitwise_or_scalar_",
+    "bitwise_or_scalar_tensor",
     "bitwise_or_tensor",
     "bitwise_or_tensor_",
     "bitwise_xor_scalar",
