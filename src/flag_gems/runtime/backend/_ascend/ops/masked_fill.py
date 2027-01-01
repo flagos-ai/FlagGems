@@ -12,152 +12,175 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Ascend ``masked_fill`` / ``masked_fill_``.
+
+The shared implementation already handles every argument-validation, broadcast,
+checked-conversion, complex lazy-view and in-place view contract, so this
+override keeps it and only changes what is Ascend specific:
+
+* The shared Ascend pointwise tile (512) leaves the select kernel underfed:
+  on 4096x4096 it measured 0.25-0.45x of ATen.  ``masked_fill_kernel`` reads
+  the input and the mask and writes the output, and fits 8192 elements in the
+  192 KiB unified buffer for every dtype it accepts (1.4-3.5x of ATen);
+  ``masked_fill_tensor_kernel`` also reads a device fill value, so it keeps
+  4096 to stay inside UB for int64 inputs and still measures 1.4-2.5x.
+* ``float64`` and ``complex128`` inputs are served from ``int64`` bit views.
+  The Ascend vector unit has no FP64 load path, so the shared FP64 kernels do
+  not compile, while filling is a pure select that is exact on the raw 8-byte
+  words.  Lazy negative/conjugate flags are applied by flipping the sign bit,
+  mirroring the shared complex implementation.
+"""
+
 import logging
+from dataclasses import replace
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
-from flag_gems.utils import broadcastable_to, libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.ops.masked_fill import _masked_fill as _generic_masked_fill
+from flag_gems.ops.masked_fill import (
+    _physical_view,
+    _scalar_payload,
+    masked_fill_kernel,
+    masked_fill_tensor_kernel,
+)
+from flag_gems.utils import broadcastable_to, pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
 
+_SIGN_BIT = -(1 << 63)
 
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("masked_fill"), key=["N"])
+
+def _widen_kernel(kernel, tile):
+    if kernel.config.max_tile_size >= tile:
+        return
+    kernel.config = replace(kernel.config, max_tile_size=tile)
+    # Drop anything materialised under the previous config.
+    kernel.overloads = {}
+    kernel._kernel_info_cache = {}
+    kernel._materialization_cache = {}
+
+
+_widen_kernel(masked_fill_kernel, 8192)
+_widen_kernel(masked_fill_tensor_kernel, 4096)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False],
+    dtypes=[None, None, None, tl.constexpr],
+    promotion_methods=[(0, "NO_OPMATH")],
+    config=replace(get_codegen_config(), max_tile_size=8192),
+)
 @triton.jit
-def masked_fill_kernel(
-    inp,
-    expand_mask,
-    value,
-    out,
-    N,
-    BLOCK_SIZE: tl.constexpr,
-    BLOCK_SIZE_SUB: tl.constexpr,
-):
-    pid = ext.program_id(axis=0)
-    base_offset = pid * BLOCK_SIZE
-
-    # 计算需要处理的总块数
-    num_sub_blocks = BLOCK_SIZE // BLOCK_SIZE_SUB
-
-    # 循环处理每个子块
-    for sub_block_idx in range(num_sub_blocks):
-        # 计算当前子块的偏移量
-        sub_offset = base_offset + sub_block_idx * BLOCK_SIZE_SUB
-        offsets = sub_offset + tl.arange(0, BLOCK_SIZE_SUB)
-        mask = offsets < N
-
-        # 加载 input 和 mask
-        input_vals = tl.load(inp + offsets, mask=mask, other=0)
-        fill_mask_vals = tl.load(expand_mask + offsets, mask=mask, other=0).to(tl.int1)
-
-        # 先写入原始输入
-        tl.store(out + offsets, input_vals, mask=mask)
-
-        # 再在需要填充的位置覆盖写入 value
-        value_to_write = tl.full([BLOCK_SIZE_SUB], value, dtype=input_vals.dtype)
-        overwrite_vals = tl.where(
-            fill_mask_vals, value_to_write, tl.load(out + offsets, mask=mask, other=0)
-        )
-        tl.store(out + offsets, overwrite_vals, mask=mask)
+def _masked_fill_bits_kernel(inp, mask, value, FLIP_IN: tl.constexpr):
+    # ``inp`` holds the raw 8-byte words of float64/complex128 values and
+    # ``value`` the fill word; negating a value only flips its sign bit.
+    if FLIP_IN:
+        inp = inp ^ (-0x8000000000000000)
+    return tl.where(mask, tl.cast(value, tl.int64), inp)
 
 
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("masked_fill"), key=["N"])
-@triton.jit
-def masked_fill_kernel_self(
-    inp, expand_mask, value, N, BLOCK_SIZE: tl.constexpr, BLOCK_SIZE_SUB: tl.constexpr
-):
-    pid = ext.program_id(axis=0)
-    base_offset = pid * BLOCK_SIZE
+def _bits_view(tensor):
+    # Same-itemsize view keeps storage offset and strides, including on
+    # strided, broadcast and 0-dim tensors.
+    return tensor.view(torch.int64)
 
-    # 计算需要处理的总块数
-    num_sub_blocks = BLOCK_SIZE // BLOCK_SIZE_SUB
 
-    # 循环处理每个子块
-    for sub_block_idx in range(num_sub_blocks):
-        # 计算当前子块的偏移量
-        sub_offset = base_offset + sub_block_idx * BLOCK_SIZE_SUB
-        offsets = sub_offset + tl.arange(0, BLOCK_SIZE_SUB)
-        mask = offsets < N
+def _fill_float64(inp, mask, value, out):
+    inp_phys, _, inp_neg = _physical_view(inp)
+    out_phys, _, out_neg = _physical_view(out)
+    payload, _ = _scalar_payload(value, torch.float64)
+    if out_neg:
+        payload ^= _SIGN_BIT
+    _masked_fill_bits_kernel(
+        _bits_view(inp_phys),
+        mask,
+        payload,
+        inp_neg != out_neg,
+        out0=_bits_view(out_phys),
+    )
 
-        # 加载 expand_mask
-        fill_mask = tl.load(expand_mask + offsets, mask=mask, other=0).to(tl.int1)
 
-        # 构造写入的值：fill_mask==1 用 value，fill_mask==0 保留原值
-        orig = tl.load(inp + offsets, mask=mask, other=0)
-        value_vec = tl.full([BLOCK_SIZE_SUB], value, dtype=orig.dtype)
-        result = tl.where(fill_mask, value_vec, orig)
+def _fill_complex128(inp, mask, value, out):
+    inp_phys, inp_conj, inp_neg = _physical_view(inp)
+    out_phys, out_conj, out_neg = _physical_view(out)
+    negate_real = inp_neg != out_neg
+    negate_imag = (inp_conj != inp_neg) != (out_conj != out_neg)
+    in_pair = torch.view_as_real(inp_phys).view(torch.int64)
+    out_pair = torch.view_as_real(out_phys).view(torch.int64)
+    value = complex(value)
+    if out_conj:
+        value = value.conjugate()
+    if out_neg:
+        value = -value
+    payload_real, _ = _scalar_payload(value.real, torch.float64)
+    payload_imag, _ = _scalar_payload(value.imag, torch.float64)
+    _masked_fill_bits_kernel(
+        in_pair[..., 0], mask, payload_real, negate_real, out0=out_pair[..., 0]
+    )
+    _masked_fill_bits_kernel(
+        in_pair[..., 1], mask, payload_imag, negate_imag, out0=out_pair[..., 1]
+    )
 
-        # 存储结果
-        tl.store(inp + offsets, result, mask=mask)
+
+def _normalize_mask(inp, mask):
+    """Materialise a 1-D broadcast mask.
+
+    The Ascend Triton compiler fails to compile a rank-1 pointwise kernel
+    whose mask operand has zero stride (a broadcast scalar or length-1 mask
+    over a longer 1-D input); wider shapes are unaffected.  Expanding the
+    mask here is metadata-only for the common same-shape case.
+    """
+    if (
+        not (torch.is_tensor(inp) and torch.is_tensor(mask))
+        or mask.dtype != torch.bool
+        or mask.device != inp.device
+        or (mask.shape == inp.shape and 0 not in mask.stride())
+    ):
+        return mask
+    try:
+        shape = torch.broadcast_shapes(inp.shape, mask.shape)
+    except RuntimeError:
+        return mask
+    if len(shape) == 1 and (shape != mask.shape or 0 in mask.stride()):
+        return mask.expand(shape).contiguous()
+    return mask
+
+
+def _masked_fill(inp, mask, value, *, out=None):
+    if inp.dtype not in (torch.float64, torch.complex128):
+        return _generic_masked_fill(inp, _normalize_mask(inp, mask), value, out=out)
+    if mask.dtype != torch.bool:
+        raise RuntimeError("masked_fill only supports boolean masks")
+    if mask.device != inp.device:
+        raise RuntimeError("masked_fill requires input and mask on the same device")
+    if out is not None and not broadcastable_to(mask.shape, inp.shape):
+        raise RuntimeError("masked_fill_ cannot expand the input shape")
+    mask = _normalize_mask(inp, mask)
+    if isinstance(value, torch.Tensor):
+        if value.ndim != 0:
+            raise RuntimeError("masked_fill only supports a 0-dimensional value tensor")
+        # Snapshot the value as a Python scalar: it keeps the exact bits of
+        # FP64/complex128 sources, applies the checked Scalar conversion, and
+        # is immune to a value that aliases the output.
+        value = value.item()
+    if out is None:
+        shape = torch.broadcast_shapes(inp.shape, mask.shape)
+        out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    if inp.dtype == torch.float64:
+        _fill_float64(inp, mask, value, out)
+    else:
+        _fill_complex128(inp, mask, value, out)
+    return out
 
 
 def masked_fill(inp, mask, value):
     logger.debug("GEMS_ASCEND MASKED_FILL")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-    if inp.ndim == 0:
-        # inp is a single-value
-        return (
-            torch.tensor(value, dtype=inp.dtype, device=inp.device)
-            if mask.item()
-            else inp.clone()
-        )
-
-    inp = inp.contiguous()
-    mask = mask.contiguous()
-    expand_mask = mask.expand(inp.shape)
-    out = torch.empty_like(inp, dtype=inp.dtype, device=inp.device)
-
-    N = inp.numel()
-    if N == 0:
-        return out
-    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
-    masked_fill_kernel[grid](inp, expand_mask.to(torch.int), value, out, N)
-    return out
+    return _masked_fill(inp, mask, value)
 
 
 def masked_fill_(inp, mask, value):
     logger.debug("GEMS_ASCEND MASKED_FILL_")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-    if inp.ndim == 0:
-        # inp is a single-value
-        if mask.item():
-            inp[()] = value
-        return inp
-
-    inp = inp.contiguous()
-    mask = mask.contiguous()
-    expand_mask = mask.expand(inp.shape)
-
-    N = inp.numel()
-    if N == 0:
-        return inp
-    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
-    masked_fill_kernel_self[grid](inp, expand_mask.to(torch.int), value, N)
-    return inp
+    return _masked_fill(inp, mask, value, out=inp)

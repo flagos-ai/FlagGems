@@ -393,7 +393,6 @@ tests/test_quantile_contract.py  # Quantile triggers an NPU ACL stream error tha
 tests/test_quantile_q_stride_contract.py  # Quantile stride contract hits the same NPU ACL stream error
 tests/test_rad2deg.py  # Ascend rad2deg backward runtime failure and profiler kernel-count assertion
 tests/test_zero.py  # Ascend zero/zero_ functional and strided out-variant contract failures
-tests/test_masked_fill.py  # Ascend masked_fill scalar/tensor conversion, complex-view and in-place view contract failures
 tests/test_max_pool3d_with_indices.py  # Ascend max_pool3d_with_indices kernel hangs >6min on a tiny (2,3,6,6,6) input
 tests/test_special_shifted_chebyshev_polynomial_v.py  # Out-of-range tensor case disagrees with native on Ascend
 tests/test_triangular_solve.py  # Ascend triangular_solve autograd broadcast failure

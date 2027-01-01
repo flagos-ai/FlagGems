@@ -376,17 +376,6 @@ cross_entropy_loss:
     BLOCK_C: 256
     BLOCK_D: 4
 
-masked_fill:
-- gen: true
-  param_map:
-    META:
-      BLOCK_SIZE: block_n
-      BLOCK_SIZE_SUB: block_sub_n
-  block_n:
-  - 32768
-  block_sub_n:
-  - 1024
-
 all:
 - META:
     BLOCK_M: 1
