@@ -203,6 +203,8 @@ def _slow(x, decimals, out):
 
 
 def run(input, *, decimals=0, out=None):
+    if input.dtype == torch.bool:
+        raise NotImplementedError("round is not supported for bool tensors.")
     if out is None:
         out = torch.empty_like(input, memory_format=torch.contiguous_format)
     if out.shape != input.shape:

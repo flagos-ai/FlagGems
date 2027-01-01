@@ -98,6 +98,9 @@ def round_func(input, decimals=0):
     if not isinstance(input, torch.Tensor):
         raise TypeError("round expects a torch.Tensor.")
 
+    if input.dtype == torch.bool:
+        raise NotImplementedError("round is not supported for bool tensors.")
+
     if input.is_complex():
         raise TypeError("round is not supported for complex tensors.")
 
@@ -193,6 +196,9 @@ def round_out(input, *, decimals=0, out=None):
     if not isinstance(input, torch.Tensor):
         raise TypeError("round expects a torch.Tensor.")
 
+    if input.dtype == torch.bool:
+        raise NotImplementedError("round is not supported for bool tensors.")
+
     if input.is_complex():
         raise TypeError("round is not supported for complex tensors.")
 
@@ -236,6 +242,9 @@ def round_(input, *, decimals=0):
     logger.debug("GEMS_ASCEND ROUND_")
     if not isinstance(input, torch.Tensor):
         raise TypeError("round expects a torch.Tensor.")
+
+    if input.dtype == torch.bool:
+        raise NotImplementedError("round is not supported for bool tensors.")
 
     if input.is_complex():
         raise TypeError("round is not supported for complex tensors.")
