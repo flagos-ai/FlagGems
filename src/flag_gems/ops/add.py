@@ -329,7 +329,7 @@ def _add_impl(A, B, *, alpha=1):
         elif A_is_complex and not B_is_complex:
             Ar = torch.view_as_real(A)
             if isinstance(B, torch.Tensor):
-                Br = torch.view_as_real(B.to(A.dtype))
+                Br = torch.view_as_real(B.to(torch.result_type(A, B)))
             else:
                 # B is a real scalar; construct its real view directly to avoid
                 # creating a complex-dtype tensor (unsupported by Triton kernels)
@@ -344,7 +344,7 @@ def _add_impl(A, B, *, alpha=1):
         else:
             Br = torch.view_as_real(B)
             if isinstance(A, torch.Tensor):
-                Ar = torch.view_as_real(A.to(B.dtype))
+                Ar = torch.view_as_real(A.to(torch.result_type(A, B)))
             else:
                 # A is a real scalar; construct its real view directly to avoid
                 # creating a complex-dtype tensor (unsupported by Triton kernels)
@@ -370,6 +370,12 @@ def add(A, B, *, alpha=1):
     logger.debug("GEMS ADD")
     validate_alpha(A, B, alpha)
     A, B = normalize_binary_devices(A, B)
+    # A Python complex number takes part as a 0-dim tensor of the dtype ATen gives the result,
+    # before the gate that decides on the autograd node.
+    if isinstance(A, complex) and isinstance(B, torch.Tensor):
+        A = torch.tensor(A, dtype=torch.result_type(A, B), device=B.device)
+    elif isinstance(B, complex) and isinstance(A, torch.Tensor):
+        B = torch.tensor(B, dtype=torch.result_type(A, B), device=A.device)
     if (
         torch.is_grad_enabled()
         and isinstance(A, torch.Tensor)
