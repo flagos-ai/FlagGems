@@ -70,6 +70,7 @@ from .amin import amin
 from .amin_ import amin_
 from .aminmax import _aminmax, _aminmax_out, aminmax
 from .and_scalar import and_scalar
+from .and_tensor import and_tensor
 from .angle import angle
 from .any import any, any_dim
 from .any_dims import any_dims
@@ -802,6 +803,7 @@ __all__ = [
     "amin_",
     "aminmax",
     "and_scalar",
+    "and_tensor",
     "angle",
     "any",
     "any_dim",
