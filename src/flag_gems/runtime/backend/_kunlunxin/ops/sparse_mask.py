@@ -47,11 +47,11 @@ import logging
 
 import torch
 
-from flag_gems.ops._sparse_mask_projection import (
+from flag_gems.ops.sparse_mask import _SparseMaskGather
+from flag_gems.ops.sparse_mask_projection import (
     _sparse_mask_projection,
     _sparse_mask_projection_out,
 )
-from flag_gems.ops.sparse_mask import _SparseMaskGather
 from flag_gems.runtime.backend._kunlunxin.ops.sparse_coo_tensor_with_dims_and_tensors import (
     _dense_grad,
 )
