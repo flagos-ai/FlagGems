@@ -158,6 +158,31 @@ def test_operator_contract_cumsum_column_grid(width):
     utils.gems_assert_equal(actual.cpu(), expected)
 
 
+@pytest.mark.cumsum
+@pytest.mark.skipif(
+    flag_gems.cumsum is not generic_cumsum, reason="Generic column scan"
+)
+@pytest.mark.parametrize("value", [1_000_000, 3_000_000])
+def test_cumsum_integer_column_carry(value):
+    # With 1024 rows per block, only the larger value overflows int32
+    # within a block. Both overflow across blocks. The last block has one row.
+    host = torch.full((4097, 2), value, dtype=torch.int32)
+    actual = flag_gems.cumsum(host.to(flag_gems.device), dim=0)
+    torch.testing.assert_close(actual.cpu(), torch.cumsum(host, 0), rtol=0, atol=0)
+
+
+@pytest.mark.cumsum_out
+@pytest.mark.skipif(
+    flag_gems.cumsum_out is not generic_cumsum_out, reason="Generic column scan"
+)
+def test_cumsum_out_integer_column_carry():
+    host = torch.full((4097, 2), 3_000_000, dtype=torch.int32)
+    out = torch.empty_like(host, dtype=torch.int64, device=flag_gems.device)
+    actual = flag_gems.cumsum_out(host.to(flag_gems.device), dim=0, out=out)
+    assert actual is out
+    torch.testing.assert_close(out.cpu(), torch.cumsum(host, 0), rtol=0, atol=0)
+
+
 @pytest.mark.cumsum_out
 @pytest.mark.parametrize("layout", ["empty", "strided", "alias"])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
