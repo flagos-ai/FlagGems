@@ -51,20 +51,26 @@ TRACE_REDUCE_WARPS = 1
 # implement Bool ("NotImplementedError: \"trace\" not implemented for
 # 'Bool'").
 #
-# Route non-floating gcu tensors through CPU instead: torch.trace on CPU for
-# integral/complex dtypes, and torch.sum(torch.diagonal(...)) for bool (the
-# exact formula the upstream test uses for its CPU bool reference), with the
-# result copied back to the original device.  Floating-point dtypes,
-# non-gcu tensors and every other call shape pass through to the original
-# implementation untouched, so float behavior (including the benchmark's
-# native arm) is unchanged.  The rescue is also skipped while a FlagGems
-# registrar has aten::trace registered (flag_gems.enable() /
-# use_gems() context, e.g. the benchmark's candidate arm): the dispatcher
-# then routes to the FlagGems Triton kernel, which handles every integral
-# dtype and bool correctly, so callers keep the fast path.  Only the
-# functional form is shimmed, mirroring the complex isclose shim in add.py;
-# torch.Tensor.trace keeps native behavior.  Narrow, value-preserving, and
-# safe to drop once topsaten trace supports non-floating dtypes.
+# Route non-floating gcu tensors through an all-device composition instead of
+# a host round-trip: torch.sum(torch.diagonal(x), dtype=torch.int64) (the
+# exact formula the upstream test already uses for its bool reference).  Both
+# torch.diagonal and torch.sum launch native device kernels on GCU for every
+# integral/bool dtype, so the result is computed on device and the *baseline*
+# arm of the benchmark measures a real device path.  An earlier version of
+# this shim used x.cpu() -> torch.trace(cpu) -> .to(gcu), which injected two
+# large Memcpy transfers plus host compute into latency_base and inflated the
+# reported speedup of big integral tensors by ~1000x (int32 4096x4096: 34ms
+# baseline vs 15us on float32).  Floating-point dtypes, non-gcu tensors and
+# every other call shape pass through to the original implementation
+# untouched, so float behavior (including the benchmark's native arm) is
+# unchanged.  The rescue is also skipped while a FlagGems registrar has
+# aten::trace registered (flag_gems.enable() / use_gems() context, e.g. the
+# benchmark's candidate arm): the dispatcher then routes to the FlagGems
+# Triton kernel, which handles every integral dtype and bool correctly, so
+# callers keep the fast path.  Only the functional form is shimmed, mirroring
+# the complex isclose shim in add.py; torch.Tensor.trace keeps native
+# behavior.  Narrow, value-preserving, and safe to drop once topsaten trace
+# supports non-floating dtypes.
 # ---------------------------------------------------------------------------
 def _gems_trace_dispatch_active():
     try:
@@ -87,13 +93,21 @@ def _install_native_trace_shim():
             and not x.dtype.is_floating_point
             and not _gems_trace_dispatch_active()
         ):
-            target = x.device
-            cpu_x = x.cpu()
-            if cpu_x.dtype == torch.bool:
-                out = torch.sum(torch.diagonal(cpu_x))
+            # Stay on device: a host round-trip (x.cpu() -> CPU op -> .to(gcu))
+            # turned the *baseline* arm of the benchmark into two large Memcpy
+            # transfers plus host compute, inflating latency_base by ~1000x on
+            # big integral tensors (e.g. int32 4096x4096: 34ms vs 15us).  The
+            # diagonal-sum composition launches native device kernels for every
+            # integral/bool dtype, so the baseline measures a real device path.
+            if x.dtype == torch.bool:
+                out = torch.sum(  # allow-torch-compute: device-side shim
+                    torch.diagonal(x)
+                ).to(torch.int64)
             else:
-                out = torch.trace(cpu_x)
-            return out.to(target)
+                out = torch.sum(  # allow-torch-compute: device-side shim
+                    torch.diagonal(x), dtype=torch.int64
+                )
+            return out.to(device=x.device)
         return current(x, *args, **kwargs)
 
     _gcu_safe_trace._flaggems_gcu_trace_safe = True
