@@ -251,7 +251,7 @@ _FULL_CONFIG = (
     ("_adaptive_avg_pool3d", _adaptive_avg_pool3d),
     ("_adaptive_avg_pool3d.out", adaptive_avg_pool3d_out),
     ("_adaptive_avg_pool3d_backward", _adaptive_avg_pool3d_backward),
-    ("_add_relu.Tensor", _add_relu),
+    ("_add_relu.Tensor", add_relu),
     ("_add_relu_.Tensor", _add_relu_),
     ("_addmm_activation", addmm_activation),
     ("_addmm_activation.out", addmm_activation_out),
