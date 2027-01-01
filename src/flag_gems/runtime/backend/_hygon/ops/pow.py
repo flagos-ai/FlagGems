@@ -26,9 +26,15 @@ _pow = tl_extra_shim.pow
 @pointwise_dynamic(promotion_methods=[(0, 1, "BOOL_TO_LONG")])
 @triton.jit
 def pow_func(x, exponent):
-    if x.type.element_ty == tl.bfloat16:
-        return _pow(x.to(tl.float32), exponent.to(tl.float32))
-    elif x.type.element_ty == tl.float16:
+    if tl.constexpr(x.dtype.is_int() and exponent.dtype == tl.int1):
+        # Keep x**1 exact, including integers that cannot be represented in FP64.
+        return tl.where(exponent, x, 1)
+    elif tl.constexpr(
+        x.dtype == tl.bfloat16
+        or x.dtype == tl.float16
+        or (x.dtype.is_int() and exponent.dtype == tl.bfloat16)
+    ):
+        # Hygon cannot lower a direct FP64-to-BF16 store.
         return _pow(x.to(tl.float32), exponent.to(tl.float32))
     else:
         return _pow(x.to(tl.float64), exponent.to(tl.float64))
