@@ -243,3 +243,41 @@ def test_conv2d_padding(
     )
     if bias is not None:
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype)
+
+
+@pytest.mark.conv2d
+@pytest.mark.parametrize(
+    "shape, kernel, stride, padding",
+    [
+        ((2, 3, 16, 16), (8, 3, 3, 3), 2, 1),
+        ((4, 32, 32, 32), (32, 32, 3, 3), 2, 1),
+    ],
+)
+def test_conv2d_small_channels_and_strided_int64_offsets(
+    shape, kernel, stride, padding
+):
+    dtype = torch.float32
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    weight = torch.randn(
+        kernel, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    torch.backends.cudnn.allow_tf32 = False
+
+    ref_out = torch.nn.functional.conv2d(
+        ref_inp, ref_weight, stride=stride, padding=padding
+    )
+    res_out = flag_gems.conv2d(inp, weight, stride=stride, padding=padding)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    out_grad = torch.randn_like(ref_out).to(flag_gems.device)
+    ref_grad = utils.to_reference(out_grad, True)
+    ref_in_grad, ref_weight_grad = torch.autograd.grad(
+        ref_out, (ref_inp, ref_weight), ref_grad
+    )
+    res_in_grad, res_weight_grad = torch.autograd.grad(res_out, (inp, weight), out_grad)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=kernel[2])
+    utils.gems_assert_close(
+        res_weight_grad, ref_weight_grad, dtype, reduce_dim=kernel[0]
+    )
