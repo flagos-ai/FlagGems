@@ -19,8 +19,9 @@ the operands to float32 for the comparison, which on Ascend measured
 0.49-0.82x of ATen on the core benchmark shapes.  This override serves the
 contiguous float16/bfloat16/float32 fast path with a persistent grid-stride
 kernel whose grid is capped at the vector-core count and whose wide tile
-(16384 elements) fits the 192 KiB unified buffer (bfloat16 disables double
-buffering, where single buffering measured faster).  Small inputs use a tile
+(16384 elements) fits the 192 KiB unified buffer.  Float32 and bfloat16
+disable double buffering: an fp32 double-buffered tile would need 256 KiB,
+and single buffering measured faster for bfloat16.  Small inputs use a tile
 sized to the problem so a single program covers them without launch overhead.
 
 ATen compares a Python scalar after rounding it to the tensor dtype, so the
@@ -48,6 +49,7 @@ logger = logging.getLogger(__name__)
 _FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _MAX_GRID = 65535
 _WIDE_TILE = 16384
+_SINGLE_BUFFER_DTYPES = (torch.bfloat16, torch.float32)
 
 
 def _vector_cores(device):
@@ -87,7 +89,7 @@ def eq_scalar(A, B):
             # Tensor operands follow tensor promotion/broadcasting semantics.
             # Only a same-dtype, same-device 0-D tensor is safe to treat as a
             # wrapped scalar; rank>0 tensors must use the tensor comparison
-            # path (see test_eq_scalar_tensor_operand).
+            # path (see test_eq_scalar_rank1_tensor_operand).
             if (
                 B.ndim != 0
                 or B.is_complex()
@@ -111,9 +113,8 @@ def eq_scalar(A, B):
         if n >= _WIDE_TILE * 4:
             block = _WIDE_TILE
         else:
-            # next_power_of_2(65535) = 65536 would exceed the 192 KiB UB
-            # budget for an fp32 tile; keep the tile capped and let the
-            # grid-stride loop cover the remainder.
+            # next_power_of_2(n) must not exceed the UB-bounded wide tile;
+            # let the grid-stride loop cover the remainder.
             block = min(_WIDE_TILE, 1 << max(0, (n - 1).bit_length()))
         grid = min(triton.cdiv(n, block), _vector_cores(A.device), _MAX_GRID)
         with torch_device_fn.device(A.device):
@@ -123,7 +124,7 @@ def eq_scalar(A, B):
                 out,
                 n,
                 BLOCK=block,
-                multibuffer=A.dtype != torch.bfloat16,
+                multibuffer=A.dtype not in _SINGLE_BUFFER_DTYPES,
             )
         return out
     return _generic_eq_scalar(A, B)

@@ -50,14 +50,55 @@ def test_eq_scalar(shape, dtype):
 
 
 @pytest.mark.eq_scalar
-@pytest.mark.parametrize("n", [16384, 16385, 65535])
-def test_eq_scalar_wide_tile_boundary(n):
-    inp = (
-        (torch.arange(n, dtype=torch.int64) % 13).to(torch.float32).to(flag_gems.device)
-    )
+@pytest.mark.parametrize("n", [16384, 16385, 65535, 65536])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_eq_scalar_wide_tile_boundary(n, dtype):
+    inp = (torch.arange(n, dtype=torch.int64) % 13).to(dtype).to(flag_gems.device)
     ref_out = torch.eq(inp.cpu(), 7)
     res_out = flag_gems.eq_scalar(inp, 7)
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.eq_scalar
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_eq_scalar_zero_dim_tensor_operand(dtype):
+    inp_cpu = torch.tensor([1.0, 2.0, 3.0], dtype=dtype)
+    scalar_cpu = torch.tensor(2.0, dtype=dtype)
+    inp = inp_cpu.to(flag_gems.device)
+    scalar = scalar_cpu.to(flag_gems.device)
+
+    ref_out = torch.eq(inp_cpu, scalar_cpu)
+    res_out = flag_gems.eq_scalar(inp, scalar)
+
+    utils.gems_assert_equal(res_out.cpu(), ref_out)
+
+
+@pytest.mark.eq_scalar
+def test_eq_scalar_rank1_tensor_operand():
+    # Rank>0 tensor operands must keep tensor promotion and broadcast shape
+    # instead of being folded into a scalar of A's dtype.
+    inp_cpu = torch.tensor([1.0], dtype=torch.bfloat16)
+    other_cpu = torch.tensor([1.001], dtype=torch.float32)
+    inp = inp_cpu.to(flag_gems.device)
+    other = other_cpu.to(flag_gems.device)
+
+    ref_out = torch.eq(inp_cpu, other_cpu)
+    res_out = flag_gems.eq_scalar(inp, other)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_equal(res_out.cpu(), ref_out)
+
+    # 0-D A against shape-(1,) B keeps the broadcast result shape.
+    a_cpu = torch.tensor(1.0, dtype=torch.bfloat16)
+    b_cpu = torch.tensor([1.0], dtype=torch.bfloat16)
+    a = a_cpu.to(flag_gems.device)
+    b = b_cpu.to(flag_gems.device)
+
+    ref_out = torch.eq(a_cpu, b_cpu)
+    res_out = flag_gems.eq_scalar(a, b)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_equal(res_out.cpu(), ref_out)
 
 
 @pytest.mark.eq
