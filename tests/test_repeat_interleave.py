@@ -276,6 +276,11 @@ def test_repeat_interleave_negative_view(dim, transpose):
     utils.gems_assert_equal(actual.cpu(), expected)
     uniform = flag_gems.repeat_interleave_self_int(x, 2, dim)
     utils.gems_assert_equal(uniform.cpu(), torch.repeat_interleave(-host, 2, dim))
+    # With a 0-dimensional tensor of repeats the entry of Evas calls its integer form.
+    uniform = flag_gems.repeat_interleave_self_tensor(
+        x, torch.tensor(2, device=x.device), dim
+    )
+    utils.gems_assert_equal(uniform.cpu(), torch.repeat_interleave(-host, 2, dim))
     assert x.is_neg()
     utils.gems_assert_equal(storage.cpu(), data)
 
