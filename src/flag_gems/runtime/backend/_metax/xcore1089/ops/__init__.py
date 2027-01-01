@@ -13,5 +13,6 @@
 # limitations under the License.
 
 from .cosine_similarity import cosine_similarity
+from .pairwise_distance import pairwise_distance
 
-__all__ = ["cosine_similarity"]
+__all__ = ["cosine_similarity", "pairwise_distance"]
