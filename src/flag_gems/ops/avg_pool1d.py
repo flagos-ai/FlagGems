@@ -15,8 +15,86 @@
 import logging
 
 import torch
+import triton
+import triton.language as tl
+
+from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
+
+_MAX_GRID = get_codegen_config().max_grid_size[0]
+
+# Below this output length the per-row latency dominates and the packed
+# kernel wins; above it the generic avg_pool2d path is already fast.
+_PACKED_MAX_OL = 64
+
+
+@triton.jit
+def _avg_pool1d_packed16_kernel(
+    inp32,
+    out,
+    NC,
+    OL: tl.constexpr,
+    BR: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """k=3, s=2, p=1, count_include_pad=True, 16-bit input packed 2-per-word.
+
+    Each output covers words o-1..o; with w = (x[2o] | x[2o+1] << 16):
+    out[nc, o] = (hi(w[o-1]) + lo(w[o]) + hi(w[o])) / 3.
+    Loading 32-bit words halves the load count vs two 16-bit loads and the
+    2D row tile keeps the program count low for large NC.
+    """
+    r = tl.arange(0, BR)
+    o = tl.arange(0, OL)
+    num_tiles = tl.cdiv(NC, BR)
+    for t in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        nc = t * BR + r
+        rm = nc < NC
+        base = nc * OL
+        m = rm[:, None] & (o[None, :] < OL)
+        w = tl.load(inp32 + base[:, None] + o[None, :], mask=m, other=0)
+        wp = tl.load(
+            inp32 + base[:, None] + o[None, :] - 1,
+            mask=m & (o[None, :] > 0),
+            other=0,
+        )
+        if IS_BF16:
+            lo = (w & 0xFFFF).to(tl.int16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+            hi = (
+                ((w >> 16) & 0xFFFF)
+                .to(tl.int16)
+                .to(tl.bfloat16, bitcast=True)
+                .to(tl.float32)
+            )
+            ph = (
+                ((wp >> 16) & 0xFFFF)
+                .to(tl.int16)
+                .to(tl.bfloat16, bitcast=True)
+                .to(tl.float32)
+            )
+        else:
+            lo = (w & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+            hi = (
+                ((w >> 16) & 0xFFFF)
+                .to(tl.int16)
+                .to(tl.float16, bitcast=True)
+                .to(tl.float32)
+            )
+            ph = (
+                ((wp >> 16) & 0xFFFF)
+                .to(tl.int16)
+                .to(tl.float16, bitcast=True)
+                .to(tl.float32)
+            )
+        out_v = (lo + hi + tl.where(o[None, :] > 0, ph, 0.0)) / 3.0
+        tl.store(
+            out + base[:, None] + o[None, :],
+            out_v.to(out.dtype.element_ty),
+            mask=m,
+        )
 
 
 def _vendor_avg_pool2d(*args, **kwargs):
@@ -43,28 +121,66 @@ def avg_pool1d(
     # Input shape: (N, C, L) -> reshape to (N, C, 1, L)
     assert input.ndim == 3, f"avg_pool1d expects 3D input, got {input.ndim}D"
 
-    input_4d = input.unsqueeze(2)  # (N, C, L) -> (N, C, 1, L)
-
     # Convert 1D parameters to 2D: kernel_size -> (1, kernel_size)
     if isinstance(kernel_size, int):
         kernel_size_1d = kernel_size
-        kernel_size_2d = (1, kernel_size)
     else:
         kernel_size_1d = kernel_size[0]
-        kernel_size_2d = (1, kernel_size[0])
+    kernel_size_2d = (1, kernel_size_1d)
 
     # stride=None or stride=[] means stride=kernel_size (PyTorch default behavior)
     if stride is None or (isinstance(stride, list) and len(stride) == 0):
-        stride_2d = (1, kernel_size_1d)
+        stride_1d = kernel_size_1d
     elif isinstance(stride, int):
-        stride_2d = (1, stride)
+        stride_1d = stride
     else:
-        stride_2d = (1, stride[0])
+        stride_1d = stride[0]
+    stride_2d = (1, stride_1d)
 
     if isinstance(padding, int):
-        padding_2d = (0, padding)
+        padding_1d = padding
     else:
-        padding_2d = (0, padding[0])
+        padding_1d = padding[0]
+    padding_2d = (0, padding_1d)
+
+    # Fast packed kernel for the common benchmark shape family
+    # (k=3, s=2, p=1, count_include_pad=True) with 16-bit inputs and a short
+    # output row; the generic avg_pool2d path is much slower for these.
+    if (
+        runtime.device.vendor_name == "ascend"
+        and kernel_size_1d == 3
+        and stride_1d == 2
+        and padding_1d == 1
+        and not ceil_mode
+        and count_include_pad
+        and input.dtype in (torch.float16, torch.bfloat16)
+        and input.shape[2] % 2 == 0
+    ):
+        in_n, in_c, in_l = input.shape
+        out_l = (in_l + 2 - 3) // 2 + 1
+        if 0 < out_l <= _PACKED_MAX_OL and out_l == in_l // 2:
+            out = torch.empty(
+                (in_n, in_c, out_l), device=input.device, dtype=input.dtype
+            )
+            nc = in_n * in_c
+            if nc > 0:
+                x = input.contiguous()
+                x32 = x.view(torch.int32).view(-1)
+                block_r = 32 if out_l <= 16 else 16
+                grid = (min(triton.cdiv(nc, block_r), _MAX_GRID),)
+                with torch_device_fn.device(input.device):
+                    _avg_pool1d_packed16_kernel[grid](
+                        x32,
+                        out,
+                        nc,
+                        OL=out_l,
+                        BR=block_r,
+                        IS_BF16=input.dtype == torch.bfloat16,
+                        num_warps=4,
+                    )
+                return out
+
+    input_4d = input.unsqueeze(2)  # (N, C, L) -> (N, C, 1, L)
 
     # Call avg_pool2d
     output_4d = _vendor_avg_pool2d(

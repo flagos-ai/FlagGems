@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.codegen_config_utils import get_codegen_config
+
 logger = logging.getLogger(__name__)
 
 
@@ -127,6 +129,8 @@ def _blocks(M, N):
             # programs while keeping 2 x 64x256 fp32 live tensors inside the
             # Ascend UB budget (no 64x512 tile, which would overflow).
             return (64, 256)
+        if M >= 1024:
+            return (16, 512)
         return (8, 512)
     if N >= 128:
         return (8, 256)
@@ -138,7 +142,7 @@ def _lastdim_norm(x, N, out, pf, pinv, mode):
     if M == 0:
         return out
     BLOCK_M, BLOCK_N = _blocks(M, N)
-    grid = (min(triton.cdiv(M, BLOCK_M), 4096),)
+    grid = (min(triton.cdiv(M, BLOCK_M), get_codegen_config().max_grid_size[0]),)
     _norm_lastdim_kernel[grid](
         x,
         out,

@@ -313,9 +313,10 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
         raise NotImplementedError(f"vector_norm not implemented for {dtype}")
 
     compute_dtype = dtype
-    if dtype == torch.float16:
+    if dtype == torch.float16 and x.dtype != torch.float32:
+        # fp16 inputs: keep x in fp16 and let the kernels cast loads to fp32,
+        # avoiding an extra full-tensor upcast pass before the reduction.
         compute_dtype = torch.float32
-        x = x.to(torch.float32)
 
     with torch_device_fn.device(x.device):
         if (not dim) or len(dim) == x.ndim:

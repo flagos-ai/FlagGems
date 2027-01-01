@@ -62,6 +62,30 @@ def _upsample_nearest1d_int_kernel(
         tl.store(ptr_o + o_off, expanded, mask=o_off < total_in * SCALE)
 
 
+@triton.jit
+def _upsample_nearest1d_pack16_kernel(
+    ptr_o,
+    ptr_i,
+    total_in,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Exact 2x upsampling of 16-bit data via 32-bit packed stores.
+
+    Writes two copies of each 16-bit element as one 32-bit word, so the store
+    pipe moves 4 bytes per output pair instead of 2 bytes per element (about
+    half as many store instructions).  ``ptr_o`` is a 32-bit view of the
+    output and ``ptr_i`` a 16-bit view of the input.
+    """
+    cols = tl.arange(0, BLOCK_SIZE)
+    num_tiles = tl.cdiv(total_in, BLOCK_SIZE)
+    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        j = tile * BLOCK_SIZE + cols
+        m = j < total_in
+        v = tl.load(ptr_i + j, mask=m, other=0)
+        w = (v.to(tl.int32) & 0xFFFF) | ((v.to(tl.int32) & 0xFFFF) << 16)
+        tl.store(ptr_o + j, w, mask=m)
+
+
 @triton.autotune(
     configs=runtime.get_tuned_config("upsample_nearest1d"), key=["N", "C", "OL"]
 )
@@ -138,6 +162,21 @@ def upsample_nearest1d(
         block = 4096
         n_tiles = triton.cdiv(total_in, block)
         grid = (min(n_tiles, _MAX_GRID),)
+        if input.dtype in (torch.float16, torch.bfloat16, torch.int16):
+            # 16-bit types: pack the two copies of each element into one 32-bit
+            # store, which is substantially faster than two 16-bit stores.
+            block = 4096
+            n_tiles = triton.cdiv(total_in, block)
+            grid = (min(n_tiles, _MAX_GRID),)
+            with torch_device_fn.device(input.device):
+                _upsample_nearest1d_pack16_kernel[grid](
+                    output.view(torch.int32),
+                    input.contiguous().view(torch.int16),
+                    total_in,
+                    BLOCK_SIZE=block,
+                    num_warps=4,
+                )
+            return output
         with torch_device_fn.device(input.device):
             _upsample_nearest1d_int_kernel[grid](
                 output,
