@@ -266,3 +266,29 @@ def test_chunk_through_dispatch(dtype, shape, dim):
         lib._destroy()
 
     utils.gems_assert_close(dx, ref_dx, dtype)
+
+
+@pytest.mark.chunk_backward
+@pytest.mark.parametrize("dim", [-4, -5, 3, 4])
+def test_chunk_dim_out_of_range(dim):
+    """Out-of-range dims must raise instead of wrapping (Issue #7211)."""
+    inp = torch.randn((2, 3, 4), device=flag_gems.device)
+    with pytest.raises(IndexError, match="Dimension out of range"):
+        flag_gems.chunk(inp, 2, dim)
+
+
+@pytest.mark.chunk_backward
+def test_chunk_scalar_input_raises():
+    """A 0-D tensor has no dimension to split."""
+    inp = torch.tensor(1.0, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="at least a 1-dimensional tensor"):
+        flag_gems.chunk(inp, 2)
+
+
+@pytest.mark.chunk_backward
+@pytest.mark.parametrize("chunks", [0, -1])
+def test_chunk_non_positive_chunks_raises(chunks):
+    """``chunks <= 0`` must raise RuntimeError, as ATen does."""
+    inp = torch.randn((4, 6), device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="chunks.*greater than 0"):
+        flag_gems.chunk(inp, chunks)
