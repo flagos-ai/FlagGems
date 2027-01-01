@@ -93,14 +93,17 @@ def normal_distribution(shape, device, *, generator=None, out=None):
     N = volume(shape)
     if N == 0:
         return out
-    grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
-
     increment = triton.cdiv(N, UNROLL)
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )
+    block = 512
+    max_grid = 65535
+    if triton.cdiv(N, block * UNROLL) > max_grid:
+        block = max(512, triton.next_power_of_2(triton.cdiv(N, max_grid * UNROLL)))
+    grid = (triton.cdiv(N, block * UNROLL),)
     with torch_device_fn.device(device):
-        randn_kernel[grid_fn](out, N, philox_seed, philox_offset)
+        randn_kernel[grid](out, N, philox_seed, philox_offset, BLOCK=block)
     return out
 
 
@@ -143,6 +146,14 @@ def _normal__raw(self, mean=0, std=1, *, generator=None):
     logger.debug("GEMS NORMAL_")
     shape = self.shape
     device = self.device
+    if not self.is_contiguous():
+        tmp = torch.empty(shape, dtype=self.dtype, device=device)
+        normal_distribution(shape, device, generator=generator, out=tmp)
+        transform_func_float_float(tmp, std, mean, out0=tmp)
+        from flag_gems import copy_ as gems_copy_
+
+        gems_copy_(self, tmp)
+        return self
     self = normal_distribution(shape, device, generator=generator, out=self)
     transform_func_float_float(self, std, mean, out0=self)
     return self
