@@ -14,7 +14,6 @@
 
 import pytest
 import torch
-import triton
 
 import flag_gems
 from flag_gems import bmm_w8a8_fp8
@@ -298,17 +297,17 @@ def test_bmm_w8a8_fp8():
 
 
 @pytest.mark.bmm
-def test_hopper_attention_product(monkeypatch):
+def test_hopper_attention_product(request):
     if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
         pytest.skip("requires NVIDIA CUDA")
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (
-        props.major != 9
-        or props.multi_processor_count != 132
-        or triton.__version__ not in ("3.2.0", "3.6.0", "3.7.1")
-    ):
-        pytest.skip("requires validated H100 stack")
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    from flag_gems.runtime.backend._nvidia.hopper._layout import _supported
+
+    if not _supported(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires supported Hopper stack")
+    matmul = torch.backends.cuda.matmul
+    previous = matmul.allow_tf32
+    request.addfinalizer(lambda: setattr(matmul, "allow_tf32", previous))
+    matmul.allow_tf32 = True
 
     class HopperBmm(base.Benchmark):
         def get_input_iter(self, dtype):
@@ -317,6 +316,13 @@ def test_hopper_attention_product(monkeypatch):
             x = torch.randn(8, 128, 1024, device=self.device, dtype=dtype)
             w = torch.randn(3072, 1024, device=self.device, dtype=dtype)
             yield x.transpose(0, 1), w.T.expand(128, -1, -1)
+            q = torch.randn(1024, 16, 64, device=self.device, dtype=dtype).transpose(
+                0, 1
+            )
+            p = torch.randn(16, 1024, 1024, device=self.device, dtype=dtype)
+            yield q, q.mT
+            yield p, q
+            yield p.mT, q
 
     HopperBmm(
         op_name="bmm", torch_op=torch.bmm, gems_op=flag_gems.bmm, dtypes=[torch.float32]

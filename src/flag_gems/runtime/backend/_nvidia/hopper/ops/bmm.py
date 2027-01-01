@@ -136,7 +136,13 @@ def _project(a, b):
         and os.getenv("NVIDIA_TF32_OVERRIDE") != "0"
     )
     # The current device is checked on entry. Keep the guard on backward.
-    if not fast or triton.__version__ == "3.2.0":
+    TensorDescriptor = None
+    if fast:
+        try:
+            from triton.tools.tensor_descriptor import TensorDescriptor
+        except ImportError:
+            pass
+    if TensorDescriptor is None:
         x = (a.transpose(0, 1) if perm else a).view(m, k)
         w = b.select(0, 0)
         if nt:
@@ -158,8 +164,6 @@ def _project(a, b):
             num_stages=3,
         )
         return out
-
-    from triton.tools.tensor_descriptor import TensorDescriptor
 
     # The 3.7 compiler can round on transfer. Otherwise stage a bounded
     # contiguous stripe of dY and round the shared matrix only once.
@@ -361,11 +365,105 @@ def try_attention_product(a, b, *, out=None):
     return out
 
 
+@triton.jit
+def _prod(
+    A,
+    B,
+    O,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    sa: tl.constexpr,
+    ma: tl.constexpr,
+    ka: tl.constexpr,
+    sb: tl.constexpr,
+    kb: tl.constexpr,
+    nb: tl.constexpr,
+    X: tl.constexpr,
+    Y: tl.constexpr,
+    Z: tl.constexpr,
+    SWAP: tl.constexpr,
+):
+    b = tl.program_id(1)
+    p = tl.program_id(0)
+    m = (p // (N // Y)) * X + tl.arange(0, X)
+    n = (p % (N // Y)) * Y + tl.arange(0, Y)
+    acc = tl.full((X, Y), 0.0, tl.float32)
+    for i in tl.range(0, K, Z):
+        z = i + tl.arange(0, Z)
+        x = tl.load(A + b * sa + m[:, None] * ma + z[None, :] * ka)
+        y = tl.load(B + b * sb + z[:, None] * kb + n[None, :] * nb)
+        x = _round_input(x)
+        y = _round_input(y)
+        acc = tl.dot(x, y, acc, input_precision="tf32")
+    if SWAP:
+        tl.store(O + b * M * N + n[:, None] * M + m[None, :], tl.trans(acc))
+    else:
+        tl.store(O + b * M * N + m[:, None] * N + n[None, :], acc)
+
+
+def _aligned_product(a, b, swap=False):
+    batch, m, k = a.shape
+    n = b.shape[2]
+    out = a.new_empty((batch, m, n))
+    if swap:
+        a, b, m, n = b.mT, a.mT, n, m
+    x, y = (64, 128) if m == 64 else (128, 64)
+    _prod[(m // x * (n // y), batch)](
+        a,
+        b,
+        out,
+        m,
+        n,
+        k,
+        *a.stride(),
+        *b.stride(),
+        x,
+        y,
+        16 if swap else 32,
+        swap,
+        num_warps=4,
+        num_stages=5 if swap else 3,
+    )
+    return out
+
+
+def _try_aligned_product(a, b):
+    # Dense matrices with interleaved heads. Do not fold a broadcast batch.
+    h, m, k = a.shape
+    n = b.shape[2]
+    if not (
+        8 <= h <= 256
+        and m == 1024
+        and (k, n) in ((64, 1024), (1024, 64))
+        and b.shape[:2] == (h, k)
+        and b.dtype == a.dtype
+        and _eligible(a, b)
+        and torch.backends.cuda.matmul.allow_tf32
+        and os.getenv("NVIDIA_TF32_OVERRIDE") != "0"
+        and not (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))
+    ):
+        return None
+    stride = (64, h * 64, 1)
+    if k == 64 and a.stride() == stride and b.mT.stride() == stride:
+        return _aligned_product(a, b)
+    if k == 1024 and b.stride() == stride:
+        if a.mT.is_contiguous():
+            return _aligned_product(a, b)
+        if a.is_contiguous():
+            return _aligned_product(a, b, True)
+    return None
+
+
 def bmm(A, B):
     logger.debug("GEMS_NVIDIA_HOPPER BMM")
     if A.dtype == torch.float32 and A.ndim == B.ndim == 3:
         if B.stride(0) == 0 and A.size(1) <= 32:
             result = try_shared_projection(A, B)
+            if result is not None:
+                return result
+        elif A.size(1) == 1024:
+            result = _try_aligned_product(A, B)
             if result is not None:
                 return result
         elif A.size(1) >= 1025 and (A.size(2) == 64 or B.size(2) == 64):

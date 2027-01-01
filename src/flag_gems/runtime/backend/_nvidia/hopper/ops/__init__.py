@@ -14,11 +14,16 @@
 
 import triton
 
+from flag_gems.utils.triton_version_utils import _triton_version_at_least
+
 from .bmm import bmm, bmm_out  # noqa: F401
 from .cauchy import cauchy_  # noqa: F401
 from .copy_ import copy_  # noqa: F401
 from .flash_attention_backward import flash_attention_backward  # noqa: F401
 from .softmax import softmax  # noqa: F401
+
+if _triton_version_at_least(3, 2):
+    from .mul import mul  # noqa: F401
 
 if triton.__version__ >= "3.4":
     from .argmax import argmax  # noqa: F401
@@ -39,7 +44,6 @@ if triton.__version__ >= "3.4":
     )
     from .mm import mm, mm_out, router_gemm  # noqa: F401
     from .mm_w8a8_fp8 import mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
-    from .mul import mul  # noqa: F401
     from .sort import sort, sort_stable  # noqa: F401
     from .sqrt import sqrt, sqrt_  # noqa: F401
 
