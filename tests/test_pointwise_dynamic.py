@@ -27,6 +27,7 @@ if flag_gems.vendor_name == "cambricon":
         CodeGenConfig,
         ComplexMode,
         FunctionSchema,
+        PointwiseDynamicFunction,
         pointwise_dynamic,
     )
 else:
@@ -34,6 +35,7 @@ else:
         CodeGenConfig,
         ComplexMode,
         FunctionSchema,
+        PointwiseDynamicFunction,
         pointwise_dynamic,
     )
 
@@ -510,6 +512,34 @@ def test_dynamic_function_with_nd_buffer(use_1d_tile, use_block_pointer):
     assert out0 is o
     torch.testing.assert_close(out0, alpha * x + y)
     torch.testing.assert_close(out1, alpha * x - y)
+
+
+def test_use_fast_path_requires_matching_layout_of_allocated_outputs():
+    """The 1-D physical-order fast path may only collapse operands that share a
+    layout.  Outputs that still have to be allocated are C-contiguous on
+    backends whose ``empty_like`` ignores strides (torch_npu), so a permuted
+    input next to them must fall back to the rank-N path."""
+    x = torch.randn([60, 40], device=flag_gems.device).t()
+    assert not x.is_contiguous()
+    assert torch.ops.aten.is_non_overlapping_and_dense(x)
+    # the permuted input on its own is still eligible for the fast path
+    assert PointwiseDynamicFunction.use_fast_path([x])
+    # a second operand in the same permuted layout keeps the eligibility
+    y = torch.randn([60, 40], device=flag_gems.device).t()
+    assert PointwiseDynamicFunction.use_fast_path([x, y])
+    # an allocated (C-contiguous) output does not share that layout
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    assert not PointwiseDynamicFunction.use_fast_path([x, out])
+
+
+def test_permuted_dense_input_with_allocated_output():
+    """Pointwise ops on a permuted (dense, non-contiguous) input must match the
+    logical element order even when the output is allocated by the wrapper."""
+    base = torch.randn([60, 40], device=flag_gems.device)
+    x = base.t()
+    out = flag_gems.sin(x)
+    assert out.shape == x.shape
+    torch.testing.assert_close(out, torch.sin(x))
 
 
 @pytest.mark.parametrize("use_1d_tile", [True, False])
