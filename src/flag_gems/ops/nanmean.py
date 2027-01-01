@@ -26,6 +26,11 @@ _DIM_K_LIMIT = vendor_value(8192, ascend=1024)
 # auto-multi-buffered, so on ascend a 4096-lane tile needs ~2.6 Mbit of the
 # 1.57 Mbit unified buffer; 1024 lanes fit.
 _DIM_TILE_BUDGET = vendor_value(4096, ascend=1024)
+# Persistent partial-reduction geometry for the global nanmean on Ascend.  A
+# small grid minimises the per-program final reduction, which dominates the
+# medium shapes; the loop amortises it across the tiles each program walks.
+_GLOBAL_PERSISTENT_BLOCK = 2048
+_GLOBAL_PERSISTENT_GRID = 32
 
 
 @libentry()
@@ -65,6 +70,58 @@ def nanmean_kernel_1(
     cnt_val = tl.sum(valid.to(acc_dtype), axis=0)
     tl.store(mid_sum + pid, sum_val)
     tl.store(mid_cnt + pid, cnt_val)
+
+
+@libentry()
+@triton.jit
+def nanmean_persistent_kernel(
+    inp,
+    mid_sum,
+    mid_cnt,
+    out,
+    M,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Grid-strided global nanmean partial with one vector accumulator.
+
+    One-program-per-tile kernels pay a block-wide reduction for every tile and
+    are reduction-bound on Ascend; accumulating vectors across a persistent
+    grid reduces once per program instead.
+    """
+    if tl.constexpr(out.dtype.element_ty == tl.float64):
+        value_dtype = tl.float64
+        acc_dtype = tl.float64
+    elif tl.constexpr(out.dtype.element_ty == tl.float16):
+        value_dtype = tl.float16
+        acc_dtype = tl.float32
+    elif tl.constexpr(out.dtype.element_ty == tl.bfloat16):
+        value_dtype = tl.bfloat16
+        acc_dtype = tl.float32
+    else:
+        value_dtype = tl.float32
+        acc_dtype = tl.float32
+
+    # Keep the loop offsets 32-bit here: the int64 program id from
+    # triton_lang_extension defeats Ascend's contiguous vector load lowering.
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    acc_sum = tl.zeros([BLOCK_SIZE], dtype=acc_dtype)
+    acc_cnt = tl.zeros([BLOCK_SIZE], dtype=acc_dtype)
+    off = pid * BLOCK_SIZE
+    step = nprog * BLOCK_SIZE
+    while off < M:
+        offset = off + tl.arange(0, BLOCK_SIZE)
+        mask = offset < M
+        x = tl.load(inp + offset, mask=mask, other=0.0).to(value_dtype)
+        is_nan = x != x
+        valid = mask & (~is_nan)
+        x = tl.where(valid, x, 0.0).to(acc_dtype)
+        acc_sum += x
+        acc_cnt += valid.to(acc_dtype)
+        off += step
+
+    tl.store(mid_sum + pid, tl.sum(acc_sum, axis=0, dtype=acc_dtype))
+    tl.store(mid_cnt + pid, tl.sum(acc_cnt, axis=0))
 
 
 @libentry()
@@ -157,14 +214,23 @@ def _nanmean_global(inp, *, dtype=None):
         return out
 
     compute_dtype = _compute_dtype(dtype)
-    sqrt_block = triton.next_power_of_2(math.ceil(math.sqrt(M)))
-    block_size = max(min(sqrt_block, _GLOBAL_BLOCK_MAX), _GLOBAL_BLOCK_MIN)
-    mid_size = triton.cdiv(M, block_size)
+    use_persistent = _IS_ASCEND and compute_dtype == torch.float32 and M < (1 << 31)
+    if use_persistent:
+        block_size = _GLOBAL_PERSISTENT_BLOCK
+        mid_size = min(triton.cdiv(M, block_size), _GLOBAL_PERSISTENT_GRID)
+    else:
+        sqrt_block = triton.next_power_of_2(math.ceil(math.sqrt(M)))
+        block_size = max(min(sqrt_block, _GLOBAL_BLOCK_MAX), _GLOBAL_BLOCK_MIN)
+        mid_size = triton.cdiv(M, block_size)
     mid_sum = torch.empty(mid_size, dtype=compute_dtype, device=inp.device)
     mid_cnt = torch.empty(mid_size, dtype=compute_dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
-        if _IS_ASCEND and mid_size > 65535:
+        if use_persistent:
+            nanmean_persistent_kernel[(mid_size,)](
+                inp, mid_sum, mid_cnt, out, M, BLOCK_SIZE=block_size
+            )
+        elif _IS_ASCEND and mid_size > 65535:
             # Ascend maps grid dim 0 onto the hardware coreDim (max 65535),
             # so slice the input and let each launch cover <= 65535 programs.
             flat_inp = inp.reshape(-1)
@@ -392,15 +458,43 @@ def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None):
     with torch_device_fn.device(inp.device):
         if K > 1:
             block_k = _dim_block_k(M, K)
-            grid = (M, triton.cdiv(K, block_k))
-            nanmean_dim_non_inner_kernel[grid](inp, out, M, N, K, BLOCK_K=block_k)
+            if _IS_ASCEND and M > 65535:
+                # Ascend maps grid dim 0 onto the hardware coreDim (max 65535).
+                flat_inp = inp.reshape(-1)
+                for m0 in range(0, M, 65535):
+                    m1 = min(m0 + 65535, M)
+                    nanmean_dim_non_inner_kernel[(m1 - m0, triton.cdiv(K, block_k))](
+                        flat_inp[m0 * N * K : m1 * N * K],
+                        out[m0 * K : m1 * K],
+                        m1 - m0,
+                        N,
+                        K,
+                        BLOCK_K=block_k,
+                    )
+            else:
+                grid = (M, triton.cdiv(K, block_k))
+                nanmean_dim_non_inner_kernel[grid](inp, out, M, N, K, BLOCK_K=block_k)
         else:
             block_m = min(8, triton.next_power_of_2(M))
             block_n = max(1, min(1024, triton.next_power_of_2(N)))
-            grid = (triton.cdiv(M, block_m),)
-            nanmean_dim_inner_kernel[grid](
-                inp, out, M, N, BLOCK_M=block_m, BLOCK_N=block_n
-            )
+            if _IS_ASCEND and M > 65535 * block_m:
+                flat_inp = inp.reshape(-1)
+                chunk_rows = 65535 * block_m
+                for m0 in range(0, M, chunk_rows):
+                    m1 = min(m0 + chunk_rows, M)
+                    nanmean_dim_inner_kernel[(triton.cdiv(m1 - m0, block_m),)](
+                        flat_inp[m0 * N : m1 * N],
+                        out[m0:m1],
+                        m1 - m0,
+                        N,
+                        BLOCK_M=block_m,
+                        BLOCK_N=block_n,
+                    )
+            else:
+                grid = (triton.cdiv(M, block_m),)
+                nanmean_dim_inner_kernel[grid](
+                    inp, out, M, N, BLOCK_M=block_m, BLOCK_N=block_n
+                )
 
     out = out.reshape(shape)
     return out if keepdim else _squeeze_dims(out, dims)
