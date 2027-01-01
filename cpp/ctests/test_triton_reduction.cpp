@@ -103,6 +103,14 @@ TEST(reduction_op_test, nonzero) {
   EXPECT_TRUE(result.ok) << result.message;
 }
 
+TEST(reduction_op_test, nonzero_transposed) {
+  const auto device = flag_gems::test::default_device();
+  const auto input = (torch::randn({32, 1024}, device) > 0.5).transpose(0, 1);
+  ASSERT_FALSE(input.is_contiguous());
+  auto result = flag_gems::accuracy_utils::gems_assert_equal(flag_gems::nonzero(input), at::nonzero(input));
+  EXPECT_TRUE(result.ok) << result.message;
+}
+
 struct MaxDimTestParam {
   int64_t m;
   int64_t n;

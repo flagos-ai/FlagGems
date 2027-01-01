@@ -32,6 +32,22 @@ from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def nonzero_kernel(
+    mask, prefix, out, n, shape, ndim: tl.constexpr, BLOCK_SIZE: tl.constexpr
+):
+    # The C++ launcher passes a device shape pointer and a row-major output.
+    idx = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    live = idx < n
+    selected = tl.load(mask + idx, live, other=0) != 0
+    row = tl.load(prefix + idx, live, other=0) - 1
+    remaining = idx
+    for axis in tl.static_range(ndim - 1, -1, -1):
+        size = tl.load(shape + axis)
+        tl.store(out + row * ndim + axis, remaining % size, live & selected)
+        remaining = remaining // size
+
+
 @functools.lru_cache(maxsize=32)
 def _nonzero_kernel(rank):
     code = IndentedBuffer()

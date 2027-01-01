@@ -64,6 +64,17 @@ _SCAN_BLOCK = 4096
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _complex_nonzero_mask(parts, mask, n, BLOCK: tl.constexpr):
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    step = tl.num_programs(0).to(tl.int64) * BLOCK
+    for base in range(start, n, step):
+        i = base + tl.arange(0, BLOCK)
+        real = tl.load(parts + 2 * i, i < n, other=0)
+        imag = tl.load(parts + 2 * i + 1, i < n, other=0)
+        tl.store(mask + i, (real != 0) | (imag != 0), i < n)
+
+
 @libentry()
 @triton.jit
 def _nonzero_count_kernel(inp, counts, n_elements, num_tiles, TILE: tl.constexpr):
@@ -208,11 +219,13 @@ def _nonzero_impl(inp, *, as_tuple=False):
     if inp.is_neg():
         inp = inp._neg_view()
     if inp.is_complex():
-        from flag_gems.ops.logical_or import logical_or_func
-
-        parts = torch.view_as_real(inp.conj() if inp.is_conj() else inp)
+        physical = inp.conj() if inp.is_conj() else inp
+        parts = torch.view_as_real(physical.contiguous())
         inp = torch.empty(inp.shape, dtype=torch.bool, device=device)
-        logical_or_func(parts.select(-1, 0), parts.select(-1, 1), out0=inp)
+        with torch_device_fn.device(device):
+            _complex_nonzero_mask[(min(triton.cdiv(n_elements, 256), _MAX_GRID_X),)](
+                parts, inp, n_elements, BLOCK=256
+            )
     else:
         inp = inp.contiguous()
 

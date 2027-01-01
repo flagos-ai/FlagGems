@@ -157,6 +157,21 @@ def test_nonzero_conjugate_view(negative):
 
 
 @pytest.mark.nonzero
+def test_nonzero_conjugate_view_mask_tile_boundary():
+    # The logical transpose puts the imaginary and real entries on opposite
+    # sides of the 256-element mask tile boundary, with a partial final tile.
+    host = torch.zeros((2, 257), dtype=torch.complex64)
+    host[1, 127] = 0.25j
+    host[0, 128] = 0.5
+    host[1, 256] = complex(float("nan"), 0)
+    inp = host.to(flag_gems.device).T.conj()
+    expected = torch.nonzero(host.T)
+    actual = flag_gems.nonzero(inp)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    assert actual.stride() == expected.stride()
+
+
+@pytest.mark.nonzero
 @pytest.mark.nonzero_numpy
 @pytest.mark.parametrize("shape", [(513, 1024), (69, 8192), (351, 1536)])
 def test_nonzero_matrix_all_and_one_missing(shape):
