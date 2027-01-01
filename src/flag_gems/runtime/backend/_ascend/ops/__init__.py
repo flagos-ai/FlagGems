@@ -202,6 +202,7 @@ from .diff import diff
 from .dim_arange import dim_arange
 from .dist import dist
 from .div_backward import div_backward
+from .div_tensor_mode import div_mode, div_mode_, div_tensor_mode, div_tensor_mode_
 from .divide import divide
 from .dot import dot
 from .dropout_ import dropout_
@@ -924,6 +925,10 @@ __all__ = [
     "dim_arange",
     "dist",
     "div_backward",
+    "div_mode",
+    "div_mode_",
+    "div_tensor_mode",
+    "div_tensor_mode_",
     "divide",
     "dot",
     "dropout_",
