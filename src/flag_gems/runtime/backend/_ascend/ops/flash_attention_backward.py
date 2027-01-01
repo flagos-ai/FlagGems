@@ -20,6 +20,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from packaging.version import InvalidVersion, Version
 
 from flag_gems.ops.flash_attention_backward import (
     _aten_flash_backward,
@@ -28,8 +29,205 @@ from flag_gems.ops.flash_attention_backward import (
     _aten_flash_dropout,
 )
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.cann_version import get_cann_version
 
 logger = logging.getLogger(__name__)
+
+# CANN 9.1 and 9.2.1 both report Triton 3.5.1. On 9.1 the fused kernel
+# produces nonfinite gradients and the two-pass 128-row kernel overflows UB.
+try:
+    _USE_128_ROW_TILES = Version(str(get_cann_version())) >= Version("9.2.1")
+except InvalidVersion:
+    _USE_128_ROW_TILES = False
+
+
+@triton.jit(do_not_specialize=["seq", "heads"])
+def _ascend_flash_bwd_init(
+    K,
+    K32,
+    DK,
+    DV,
+    seq,
+    heads,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    bh = tl.program_id(1)
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    cols = tl.arange(0, D)
+    dst = (bh * seq + rows[:, None]) * D + cols[None, :]
+    if K32 is not None:
+        # Reuse the converted keys across all query blocks of this head.
+        base = ((bh // heads) * seq * heads + bh % heads) * D
+        src = base + rows[:, None] * heads * D + cols[None, :]
+        tl.store(K32 + dst, tl.load(K + src).to(tl.float32))
+    tl.store(DK + dst, 0.0)
+    tl.store(DV + dst, 0.0)
+
+
+@triton.jit(do_not_specialize=["seq", "heads", "scale"])
+def _ascend_flash_bwd_fused(
+    Q,
+    K,
+    V,
+    OUT,
+    DO,
+    K32,
+    LSE,
+    DQ,
+    DK,
+    DV,
+    seq,
+    heads,
+    scale,
+    D: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # A query tile owns dQ. Reuse each probability and score derivative for
+    # dV and dK before moving to the next tile. Only the diagonal needs a mask.
+    block = tl.program_id(0)
+    bh = tl.program_id(1)
+    base = ((bh // heads) * seq * heads + bh % heads) * D
+    rows = block * BLOCK + tl.arange(0, BLOCK)
+    d = tl.arange(0, D)
+    qi = base + rows[:, None] * heads * D + d[None, :]
+    q = tl.load(Q + qi)
+    grad = tl.load(DO + qi)
+    q32 = q.to(tl.float32)
+    grad32 = grad.to(tl.float32)
+    lse = tl.load(LSE + bh * seq + rows)
+    out = tl.load(OUT + qi)
+    delta = tl.sum(out.to(tl.float32) * grad32, 1)
+    dq = tl.full((BLOCK, D), 0, tl.float32)
+    end = block + 1 if CAUSAL else seq // BLOCK
+    for tile in range(end):
+        cols = tile * BLOCK + tl.arange(0, BLOCK)
+        ki = base + cols[:, None] * heads * D + d[None, :]
+        dst = (bh * seq + cols[:, None]) * D + d[None, :]
+        k = tl.load(K + ki)
+        v = tl.load(V + ki)
+        scores = tl.dot(q, tl.trans(k))
+        p = tl.where(
+            tl.abs(lse[:, None]) == float("inf"),
+            0.0,
+            tl.exp(scores * scale - lse[:, None]),
+        )
+        if CAUSAL:
+            if tile == block:
+                p = tl.where(rows[:, None] >= cols[None, :], p, 0.0)
+        dv = tl.dot(tl.trans(p), grad32, input_precision="ieee")
+        tl.atomic_add(DV + dst, dv, sem="relaxed")
+        dp = tl.dot(grad, tl.trans(v))
+        ds = p * (dp - delta[:, None])
+        dk = tl.dot(tl.trans(ds), q32, input_precision="ieee")
+        tl.atomic_add(DK + dst, dk, sem="relaxed")
+        k32 = k.to(tl.float32) if K32 is None else tl.load(K32 + dst)
+        dq = tl.dot(ds, k32, dq, input_precision="ieee")
+    tl.store(DQ + qi, dq * scale)
+
+
+@triton.jit(do_not_specialize=["seq", "heads", "scale"])
+def _ascend_flash_bwd_finish(
+    DK32,
+    DV32,
+    DK,
+    DV,
+    seq,
+    heads,
+    scale,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Reduce in contiguous head-major FP32 storage, then round once to BSHD.
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    bh = tl.program_id(1)
+    base = ((bh // heads) * seq * heads + bh % heads) * D
+    d = tl.arange(0, D)
+    dst = base + rows[:, None] * heads * D + d[None, :]
+    src = (bh * seq + rows[:, None]) * D + d[None, :]
+    tl.store(DK + dst, tl.load(DK32 + src) * scale)
+    tl.store(DV + dst, tl.load(DV32 + src))
+
+
+@triton.jit(do_not_specialize=["s", "heads", "scale", "causal"])
+def _ascend_flash_bwd_aligned(
+    Q,
+    K,
+    V,
+    O,
+    DO,
+    LSE,
+    DELTA,
+    DX,
+    DV,
+    s,
+    heads,
+    scale,
+    causal,
+    D: tl.constexpr,
+    KV: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # One program owns a complete output tile. For dK/dV, reverse the
+    # products so the output rows stay on the left throughout the loop.
+    block = tl.program_id(0)
+    bh = tl.program_id(1)
+    base = ((bh // heads) * s * heads + bh % heads) * D
+    rows = block * BLOCK + tl.arange(0, BLOCK)
+    cols = tl.arange(0, D)
+    dst = base + rows[:, None] * heads * D + cols[None, :]
+    if KV:
+        x = tl.load(K + dst)
+        y = tl.load(V + dst)
+        dv = tl.full((BLOCK, D), 0, tl.float32)
+        lo = tl.where(causal != 0, block, 0)
+        hi = s // BLOCK
+    else:
+        x = tl.load(Q + dst)
+        y = tl.load(DO + dst)
+        out = tl.load(O + dst)
+        delta = tl.sum(out.to(tl.float32) * y.to(tl.float32), 1)
+        tl.store(DELTA + bh * s + rows, delta)
+        lse = tl.load(LSE + bh * s + rows)
+        lo = 0
+        hi = tl.where(causal != 0, block + 1, s // BLOCK)
+    dx = tl.full((BLOCK, D), 0, tl.float32)
+    for tile in range(lo, hi):
+        steps = tile * BLOCK + tl.arange(0, BLOCK)
+        src = base + steps[:, None] * heads * D + cols[None, :]
+        if KV:
+            u = tl.load(Q + src)
+            v = tl.load(DO + src)
+            norm = tl.load(LSE + bh * s + steps)[None, :]
+            correction = tl.load(DELTA + bh * s + steps)[None, :]
+        else:
+            u = tl.load(K + src)
+            v = tl.load(V + src)
+            norm = lse[:, None]
+            correction = delta[:, None]
+        scores = tl.dot(x, tl.trans(u))
+        p = tl.where(tl.abs(norm) == float("inf"), 0.0, tl.exp(scores * scale - norm))
+        if (causal != 0) & (block == tile):
+            if KV:
+                p = tl.where(rows[:, None] <= steps[None, :], p, 0.0)
+            else:
+                p = tl.where(rows[:, None] >= steps[None, :], p, 0.0)
+        if KV:
+            dv += tl.dot(p, v.to(tl.float32), input_precision="ieee")
+        dp = tl.dot(y, tl.trans(v))
+        ds = p * (dp - correction)
+        if KV and D == 128:
+            # Two 128x128 FP32 accumulators would occupy all of L0C.
+            # Accumulate the transposed product outside the Cube accumulator.
+            dx += tl.trans(
+                tl.dot(tl.trans(u).to(tl.float32), tl.trans(ds), input_precision="ieee")
+            )
+        else:
+            dx += tl.dot(ds, u.to(tl.float32), input_precision="ieee")
+    tl.store(DX + dst, dx * scale)
+    if KV:
+        tl.store(DV + dst, dv)
 
 
 @triton.jit
@@ -724,27 +922,108 @@ def flash_attention_backward(
                 ROWS=8,
             )
         return dq, dk, dv
-    # Runtime sequence/head metadata shares compiled kernels across dense causal MHA.
-    # Bound every relative int32 offset and the flattened batch/head launch axis.
+    # Use complete tiles for unwindowed MHA. Retain the masked causal
+    # kernels for tails and bound the int32 offsets and launch dimensions.
+    full_tiles = (
+        _USE_128_ROW_TILES
+        and dense_inputs
+        and query.shape[1] % 128 == 0
+        and window_size_right is None
+    )
     if (
         dense_inputs
         and query.shape == key.shape
         and 512 <= query.shape[1] <= 8192
-        and query.shape[-1] == 128
+        and (query.shape[-1] == 128 or (_USE_128_ROW_TILES and query.shape[-1] == 64))
         and max_q == max_k == query.shape[1]
         and query.numel() < 2**31
         and query.shape[0] * query.shape[2] <= 65535
-        and is_causal
+        and (is_causal or full_tiles)
         and window_size_left is None
     ):
         batch, seq, heads, dim = query.shape
         dq, dk, dv = (torch.empty_like(t) for t in (query, key, value))
+        sm_scale = dim**-0.5 if scale is None else scale
+        # Atomic reductions share contiguous FP32 dK/dV buffers. Only the
+        # full traversal amortizes packing K. Cap temporary storage at 1 GiB
+        # and keep the two-pass path for deterministic reductions.
+        workspace_bytes = query.numel() * (2 if is_causal else 3) * 4
+        if (
+            full_tiles
+            and workspace_bytes <= 1 << 30
+            and not torch.are_deterministic_algorithms_enabled()  # allow-torch-compute: reads a runtime flag
+        ):
+            shape = (batch * heads, seq, dim)
+            dk32 = torch.empty(shape, device=query.device, dtype=torch.float32)
+            dv32 = torch.empty_like(dk32)
+            k32 = None if is_causal else torch.empty_like(dk32)
+            block = 128
+            grid = (seq // block, batch * heads)
+            options = (
+                dict(
+                    set_workspace_multibuffer=2,
+                    limit_auto_multi_buffer_only_for_local_buffer=False,
+                )
+                if is_causal
+                else {}
+            )
+            with torch_device_fn.device(query.device):
+                _ascend_flash_bwd_init[grid](
+                    key, k32, dk32, dv32, seq, heads, D=dim, BLOCK=block
+                )
+                _ascend_flash_bwd_fused[grid](
+                    query,
+                    key,
+                    value,
+                    out,
+                    grad_out,
+                    k32,
+                    logsumexp,
+                    dq,
+                    dk32,
+                    dv32,
+                    seq,
+                    heads,
+                    sm_scale,
+                    D=dim,
+                    CAUSAL=is_causal,
+                    BLOCK=block,
+                    **options,
+                )
+                _ascend_flash_bwd_finish[grid](
+                    dk32, dv32, dk, dv, seq, heads, sm_scale, D=dim, BLOCK=block
+                )
+            return dq, dk, dv
         delta = torch.empty(
             (batch, heads, seq), device=query.device, dtype=torch.float32
         )
+        if full_tiles:
+            grid = (seq // 128, batch * heads)
+            with torch_device_fn.device(query.device):
+                for kv in (False, True):
+                    _ascend_flash_bwd_aligned[grid](
+                        query,
+                        key,
+                        value,
+                        out,
+                        grad_out,
+                        logsumexp,
+                        delta,
+                        dk if kv else dq,
+                        dv,
+                        seq,
+                        heads,
+                        sm_scale,
+                        int(is_causal),
+                        D=dim,
+                        KV=kv,
+                        BLOCK=128,
+                        set_workspace_multibuffer=2,
+                        limit_auto_multi_buffer_only_for_local_buffer=False,
+                    )
+            return dq, dk, dv
         block = 64
         grid = (triton.cdiv(seq, block), batch * heads)
-        sm_scale = dim**-0.5 if scale is None else scale
         with torch_device_fn.device(query.device):
             _ascend_flash_bwd_dense_dq[grid](
                 query,
@@ -811,6 +1090,18 @@ def flash_attention_backward(
         and dropout_p == 0.0
     ):
         kernels = (_ascend_compensated_flash_bwd_dq, _ascend_compensated_flash_bwd_dkv)
+    # Packed forward saves [heads, tokens]. Some backward callers materialize
+    # a token-major copy. Only adapt that unambiguous, contiguous FP32 layout.
+    # A square LSE always follows the canonical head-major contract.
+    if (
+        query.ndim == 3
+        and query.shape[0] != query.shape[1]
+        and logsumexp.dtype == torch.float32
+        and logsumexp.shape == query.shape[:2]
+        and logsumexp.is_contiguous()
+    ):
+        logger.debug("Ascend packed backward: view token-major LSE as [heads, tokens]")
+        logsumexp = logsumexp.transpose(0, 1)
     return _aten_flash_backward(
         grad_out,
         query,

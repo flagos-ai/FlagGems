@@ -61,6 +61,7 @@ from .expand_copy import expand_copy
 from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
 from .feature_dropout import feature_dropout, feature_dropout_
 from .fft_ifftshift import fft_ifftshift
+from .flash_attention_backward import flash_attention_backward
 from .float_power_scalar_tensor import (
     float_power_scalar_tensor,
     float_power_scalar_tensor_out,
@@ -245,6 +246,7 @@ __all__ = [
     "feature_dropout",
     "feature_dropout_",
     "fft_ifftshift",
+    "flash_attention_backward",
     "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",

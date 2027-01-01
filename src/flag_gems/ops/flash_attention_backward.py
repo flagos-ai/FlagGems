@@ -353,12 +353,11 @@ def _prune_dense_dkv_configs(configs, named_args, **kwargs):
         # Multi-stage MUSA lowering can corrupt dK and dV on the S5000.
         return [cfg for cfg in configs if cfg.num_stages == 1]
 
-    split_dv = (
-        kwargs.get("DV_PRECISION") == "split"
-        and device.vendor_name == "metax"
-        and kwargs["HEAD_DIM"] == 128
-    )
-    return [cfg for cfg in configs if cfg != _SINGLE_STAGE_DENSE_CONFIG or split_dv]
+    if device.vendor_name == "metax" and kwargs["HEAD_DIM"] == 128:
+        # C550 has 64 KiB of shared memory. Both input and split dV need
+        # the single-stage candidate when every pipelined tile exceeds it.
+        return configs
+    return [cfg for cfg in configs if cfg != _SINGLE_STAGE_DENSE_CONFIG]
 
 
 @libentry()
@@ -2058,16 +2057,25 @@ def _aten_flash_backward(
         keep32 = struct.unpack("f", struct.pack("f", 1.0 - p32))[0]
         threshold = int(keep32 * 255.0)
         drop_scale = struct.unpack("f", struct.pack("f", 1.0 / keep32))[0]
-        if device.vendor_name not in ("nvidia", "thead") or torch.version.cuda is None:
-            raise NotImplementedError(
-                "native dropout ABI is only implemented for NVIDIA CUDA and PPU"
-            )
-        schema = torch.ops.aten._flash_attention_backward.default._schema
-        if schema.arguments[12].name != "rng_state":
-            raise NotImplementedError(
-                "legacy seed/offset dropout ABI is not implemented"
-            )
-        rng_dtype = torch.int64 if device.vendor_name == "thead" else torch.uint64
+        if device.vendor_name == "metax" and _kernel_override is not None:
+            # The MetaX kernels replay the Gems forward, which saves two
+            # signed words and quantizes the keep probability before casting.
+            rng_dtype = torch.int64
+            threshold = math.floor((1.0 - dropout_p) * 255.0)
+        else:
+            if (
+                device.vendor_name not in ("nvidia", "thead")
+                or torch.version.cuda is None
+            ):
+                raise NotImplementedError(
+                    "native dropout ABI is only implemented for NVIDIA CUDA and PPU"
+                )
+            schema = torch.ops.aten._flash_attention_backward.default._schema
+            if schema.arguments[12].name != "rng_state":
+                raise NotImplementedError(
+                    "legacy seed/offset dropout ABI is not implemented"
+                )
+            rng_dtype = torch.int64 if device.vendor_name == "thead" else torch.uint64
         if (
             rng_state is None
             or rng_state.dtype != rng_dtype
@@ -2525,7 +2533,7 @@ def scaled_dot_product_cudnn_attention_backward(
         attn_bias=attn_bias,
         bias_requires_grad=bias_requires_grad,
         compensate_dv=device.vendor_name
-        in ("mthreads", "metax", "hygon", "ascend", "thead"),
+        in ("mthreads", "metax", "hygon", "ascend", "thead", "iluvatar"),
         # Only the Iluvatar cuDNN entry aligns causal masks bottom-right for
         # q_len != kv_len; PyTorch's SDPA-style cuDNN entries use top-left.
         causal_diag=(
@@ -2653,7 +2661,7 @@ def scaled_dot_product_efficient_attention_backward(
         attn_bias=attn_bias,
         bias_requires_grad=bias_req_grad,
         compensate_dv=need_dv
-        and device.vendor_name in ("mthreads", "metax", "hygon", "ascend"),
+        and device.vendor_name in ("mthreads", "metax", "hygon", "ascend", "iluvatar"),
     )
 
     dQ_bhsd = dQ_bshd.permute(0, 2, 1, 3).contiguous()
