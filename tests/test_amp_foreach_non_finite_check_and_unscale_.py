@@ -113,6 +113,37 @@ def test_amp_foreach_non_finite_check_and_unscale_(dtype):
 @pytest.mark.amp_foreach_non_finite_check_and_unscale_
 @pytest.mark.underscore_amp_foreach_non_finite_check_and_unscale_
 @pytest.mark.parametrize("dtype", PRIMARY_FLOAT_DTYPES)
+def test_amp_foreach_non_finite_check_and_unscale__all_finite_zero_guard(dtype):
+    """An all-finite input must leave found_inf at exactly 0.0 (#5887).
+
+    Regression guard for the `~finitef(...)` bitwise-not bug: on Triton builds
+    where finitef() keeps a wider 0/1 integer return type, `~0 == -1` is truthy
+    and found_inf gets bumped even though no value is non-finite.
+    """
+    _skip_native_half_reference(dtype)
+    inv_scale = torch.tensor(2.0, device=flag_gems.device, dtype=torch.float32)
+    found_inf = torch.tensor(0.0, device=flag_gems.device, dtype=torch.float32)
+    tensors = [
+        torch.randn(16, 32, device=flag_gems.device, dtype=dtype),
+        torch.randn(8, 16, device=flag_gems.device, dtype=dtype),
+    ]
+    originals = [t.clone() for t in tensors]
+
+    _unscale_and_check(tensors, found_inf, inv_scale)
+
+    # No NaN/Inf -> the finitef predicate must be false everywhere.
+    assert found_inf.item() == 0.0
+    # inv_scale is actually applied to every element. Build the reference via
+    # to_reference so the device matches the CPU-mode comparison harness
+    # (--ref cpu moves the result to CPU; a raw device reference would not).
+    for inp, orig in zip(tensors, originals):
+        ref = utils.to_reference(orig, False) * 2.0
+        utils.gems_assert_close(inp, ref, dtype)
+
+
+@pytest.mark.amp_foreach_non_finite_check_and_unscale_
+@pytest.mark.underscore_amp_foreach_non_finite_check_and_unscale_
+@pytest.mark.parametrize("dtype", PRIMARY_FLOAT_DTYPES)
 def test_amp_foreach_non_finite_check_and_unscale__inf(dtype):
     """Test _amp_foreach_non_finite_check_and_unscale_ with inf values."""
     _skip_native_half_reference(dtype)
