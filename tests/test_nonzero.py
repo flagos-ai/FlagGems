@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops.nonzero import nonzero as generic_nonzero
 from flag_gems.utils import triton_lang_extension as ext
 
 from . import accuracy_utils as utils
@@ -278,3 +279,22 @@ def test_nonzero_wide_column_offsets(count):
     _nonzero_column_offsets[(1,)](offsets, count)
     expected = torch.arange(4, dtype=torch.int64) * count
     utils.gems_assert_equal(offsets.cpu(), expected)
+
+
+@pytest.mark.nonzero
+@pytest.mark.parametrize("shape", [(0,), (3, 0), (2, 0, 3)])
+@pytest.mark.parametrize("as_tuple", [False, True])
+def test_nonzero_empty(shape, as_tuple):
+    inp = torch.empty(shape, dtype=torch.bool, device=flag_gems.device)
+    ref = torch.nonzero(utils.to_reference(inp), as_tuple=as_tuple)
+    out = generic_nonzero(inp, as_tuple=as_tuple)
+
+    if as_tuple:
+        assert isinstance(out, tuple)
+        assert len(out) == len(ref)
+        for actual, expected in zip(out, ref):
+            assert actual.device == inp.device
+            utils.gems_assert_equal(actual, expected)
+    else:
+        assert out.device == inp.device
+        utils.gems_assert_equal(out, ref)
