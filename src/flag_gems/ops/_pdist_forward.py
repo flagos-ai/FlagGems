@@ -19,12 +19,19 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from packaging import version
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
+
+# pytorch/pytorch#173826 changed CUDA p=0 from counting NaN differences
+# as nonzero to propagating them, starting with PyTorch 2.12.
+_CUDA_PDIST_PROPAGATES_NAN = version.parse(
+    torch.__version__.split("+")[0]
+) >= version.parse("2.12")
 
 
 @libentry()
@@ -184,6 +191,7 @@ def _pdist_forward_general_kernel(
     M,
     p_val,
     stride_x,
+    PROPAGATE_NAN: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
     """Forward kernel for general p value."""
@@ -201,23 +209,42 @@ def _pdist_forward_general_kernel(
     i_offset = row_i * stride_x
     j_offset = row_j * stride_x
 
-    sum_pow = 0.0
-    for m in range(0, M, BLOCK_M):
-        m_offsets = m + tl.arange(0, BLOCK_M)
-        m_mask = m_offsets < M
+    if p_val == 0.0:
+        dist = tl.full([], 0.0, dtype=tl.float32)
+        for m in range(0, M, BLOCK_M):
+            m_offsets = m + tl.arange(0, BLOCK_M)
+            m_mask = m_offsets < M
 
-        xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
-            tl.float32
-        )
-        xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
-            tl.float32
-        )
+            xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+                tl.float32
+            )
+            xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+                tl.float32
+            )
 
-        diff = tl.abs(xi - xj)
-        powered = tl.where(diff > 0.0, tl.exp(p_val * tl.log(diff)), 0.0)
-        sum_pow += tl.sum(powered)
+            diff = tl.abs(xi - xj)
+            nonzero = tl.where(diff == 0.0, 0.0, 1.0)
+            if PROPAGATE_NAN:
+                nonzero = tl.where(diff != diff, diff, nonzero)
+            dist += tl.sum(nonzero)
+    else:
+        sum_pow = tl.full([], 0.0, dtype=tl.float32)
+        for m in range(0, M, BLOCK_M):
+            m_offsets = m + tl.arange(0, BLOCK_M)
+            m_mask = m_offsets < M
 
-    dist = tl.where(sum_pow > 0.0, tl.exp(tl.log(sum_pow) / p_val), 0.0)
+            xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0).to(
+                tl.float32
+            )
+            xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0).to(
+                tl.float32
+            )
+
+            diff = tl.abs(xi - xj)
+            powered = tl.where(diff > 0.0, tl.exp(p_val * tl.log(diff)), 0.0)
+            sum_pow += tl.sum(powered)
+
+        dist = tl.where(sum_pow > 0.0, tl.exp(tl.log(sum_pow) / p_val), 0.0)
 
     tl.store(out_ptr + pid, dist)
 
@@ -288,6 +315,7 @@ def _pdist_forward(x, p=2.0):
                 M,
                 p,
                 x.stride(0),
+                PROPAGATE_NAN=x.device.type != "cuda" or _CUDA_PDIST_PROPAGATES_NAN,
                 BLOCK_M=BLOCK_M,
             )
 
