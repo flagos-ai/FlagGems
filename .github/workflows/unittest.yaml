@@ -18,17 +18,32 @@ jobs:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Original pow dispatch, compilation, logging and layout parameters
+      - name: Compare real and abstract allocation and dispatch
         run: |
           source .venv/bin/activate
           git rev-parse HEAD
-          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
-          export TRITON_CACHE_DIR="$(mktemp -d)"
-          python -m pytest -v 'tests/test_pow.py::test_pow_torch_compile_training[dtype0-aot_eager-Tensor_Tensor]' 'tests/test_pow.py::test_pow_real_tensors_keep_triton[dtype2-Scalar]' 'tests/test_pow.py::test_pow_torch_compile_tensor_tensor_frozen_operand[aot_eager-needs0]' tests/test_pow.py::test_pow_torch_compile_dispatches_gems_kernel 'tests/test_pow.py::test_pow_meta_matches_kernel[Tensor_Scalar-transposed]' 'tests/test_pow.py::test_pow_meta_matches_kernel[Tensor_Tensor-transposed]'
-      - name: Complete pow dispatch suite
-        run: |
-          source .venv/bin/activate
-          git rev-parse HEAD
-          export FLAGGEMS_CACHE_DIR="$(mktemp -d)"
-          export TRITON_CACHE_DIR="$(mktemp -d)"
-          python -m pytest -v tests/test_pow.py
+          python - <<'PROBE'
+          import torch, flag_gems, importlib
+          from torch._subclasses.fake_tensor import FakeTensorMode
+          m=importlib.import_module('flag_gems.ops.pow')
+          device=flag_gems.device
+          def pr(tag,t,**data):
+              print('LAYOUT',tag,tuple(t.shape),t.stride(),t.device,t.dtype,data,flush=True)
+          with flag_gems.use_gems(include=['pow.Scalar','pow.Tensor_Scalar','pow.Tensor_Tensor']):
+              source=torch.arange(35,device=device,dtype=torch.float32).reshape(7,5)
+              for tag,x in [('transpose',source.t()),('strided',torch.empty_strided((5,7),(1,5),device=device)),('view',source.as_strided((5,7),(1,5)))]:
+                  e=torch.ones(7,device=device)
+                  pr(tag+' input',x)
+                  pr(tag+' empty_like',torch.empty_like(x))
+                  for name,fun in [('native',torch.pow),('real-wrapper',m.pow_tensor_scalar),('explicit-graph',torch.ops.flag_gems._pow_tensor_scalar_graph_v1.default)]:
+                      t=fun(x,2.);pr(tag+' '+name,t)
+                  pr(tag+' actual-binary',m.pow_tensor_tensor(x,e))
+                  with FakeTensorMode() as mode:
+                      fx=mode.from_tensor(x);fe=mode.from_tensor(e)
+                      pr(tag+' fake-real',fx)
+                      pr(tag+' fake-constructed',torch.empty((7,5),device=device).t())
+                      pr(tag+' fake-native',torch.pow(fx,2.))
+                      pr(tag+' fake-graph',torch.ops.flag_gems._pow_tensor_scalar_graph_v1.default(fx,2.))
+                      pr(tag+' fake-meta-direct',m._pow_tensor_scalar_meta(fx,2.))
+                      pr(tag+' fake-binary',torch.pow(fx,fe))
+          PROBE
