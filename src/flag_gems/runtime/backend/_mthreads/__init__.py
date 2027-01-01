@@ -23,7 +23,16 @@ vendor_info = VendorDescriptor(
     tle_enabled=True,
 )
 
-CUSTOMIZED_UNUSED_OPS = ()
+# The generic index_put kernel decodes every output coordinate with 64-bit
+# integer divisions and is orders of magnitude slower than the native MUSA
+# kernel on large strided writes (e.g. ``gpu[:, ids] = 0`` on a
+# [18, 33, 16, 128, 128] tensor). Keep both the public in-place entry and its
+# impl alias on the native path. Direct ``flag_gems.index_put_`` calls still
+# use the FlagGems implementation.
+CUSTOMIZED_UNUSED_OPS = (
+    "_index_put_impl_",
+    "index_put_",
+)
 
 
 __all__ = ["*"]

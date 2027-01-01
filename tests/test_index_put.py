@@ -493,6 +493,23 @@ def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid(monke
     _assert_index_put_grid(kernel, monkeypatch)
 
 
+@pytest.mark.index_put_
+def test_mthreads_index_put__native_routing_excludes_writers():
+    """Keep large strided in-place writes on the native MUSA kernels.
+
+    The shared logical-index kernel is orders of magnitude slower than native
+    MUSA for ``gpu[:, ids] = 0`` on a [18, 33, 16, 128, 128] state tensor, so
+    both the public in-place entry and its impl alias are excluded from the
+    default MUSA routing.
+    """
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("MUSA-specific routing policy")
+    from flag_gems.runtime import backend
+
+    unused = set(backend.get_unused_ops("mthreads"))
+    assert {"index_put_", "_index_put_impl_"} <= unused
+
+
 def _read_physical_rows_cpu(storage, guard, rows, stride, width):
     # Read small contiguous views of the physical backing, independently of
     # any advanced gather implementation or the operator's logical indexing.
