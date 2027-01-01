@@ -179,8 +179,6 @@
 - rshift_tensor
 - rshift_tensor_out
 - sample_dirichlet
-- scaled_dot_product_attention_math
-- scaled_dot_product_attention_math_for_mps
 - scaled_dot_product_cudnn_attention
 - scaled_dot_product_efficient_attention
 - scaled_dot_product_fused_attention_overrideable

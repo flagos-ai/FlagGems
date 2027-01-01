@@ -351,3 +351,243 @@ def test_flaggems_sdpa_math_dispatch_gqa(math_caplog):
         in math_caplog.text
     )
     utils.gems_assert_close(res_out, ref_out, q.dtype, atol=3e-2)
+
+
+if flag_gems.vendor_name == "kunlunxin":
+
+    @pytest.mark.scaled_dot_product_attention_math
+    @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+    def test_scaled_dot_product_attention_math_finite_mask_min(dtype):
+        # Equal logits give uniform weights even at the lowest finite bias.
+        # Use a partial last key tile so padding must stay out of the denominator.
+        q = torch.zeros(1, 1, 8, 16, dtype=dtype, device=device)
+        k = torch.zeros(1, 1, 17, 16, dtype=dtype, device=device)
+        v = torch.ones_like(k)
+        attn_mask = torch.full(
+            (8, 17), torch.finfo(dtype).min, dtype=dtype, device=device
+        )
+        attn_mask[1, :] = -float("inf")  # Fully masked: zero weights and output.
+        attn_mask[2, 1:-1] = -float("inf")  # Keep only the first and last real keys.
+
+        # Upcast: with all-ones values the reference's weights-times-values product
+        # accumulates the reduced-precision rounding of every key coherently, which
+        # alone exceeds the float32 tolerance.
+        ref_out, ref_weights = sdpa_math(
+            utils.to_reference(q, upcast=True),
+            utils.to_reference(k, upcast=True),
+            utils.to_reference(v, upcast=True),
+            attn_mask=utils.to_reference(attn_mask, upcast=True),
+        )
+        out, weights = flag_gems._scaled_dot_product_attention_math(
+            q, k, v, attn_mask=attn_mask
+        )
+
+        utils.gems_assert_close(out, ref_out, dtype)
+        utils.gems_assert_close(weights, ref_weights, dtype)
+
+    @pytest.mark.scaled_dot_product_attention_math
+    @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+    def test_scaled_dot_product_attention_math_value_dim(dtype):
+        """V may have its own head dim, in which case the output carries it."""
+        utils.init_seed(1234567890)
+
+        q = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+        k = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+        v = torch.randn(2, 4, 16, 64, dtype=dtype, device=device)
+
+        ref_out, ref_weights = sdpa_math(
+            utils.to_reference(q), utils.to_reference(k), utils.to_reference(v)
+        )
+
+        res_out, res_weights = flag_gems._scaled_dot_product_attention_math(q, k, v)
+
+        assert res_out.shape == ref_out.shape
+        utils.gems_assert_close(res_out, ref_out, dtype, atol=3e-2)
+        utils.gems_assert_close(res_weights, ref_weights, dtype, atol=3e-2)
+
+    @pytest.mark.scaled_dot_product_attention_math
+    @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+    def test_scaled_dot_product_attention_math_bool_attn_mask(dtype):
+        """A boolean mask means True attends, False is masked out."""
+        utils.init_seed(1234567890)
+
+        q = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+        k = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+        v = torch.randn(2, 4, 16, 32, dtype=dtype, device=device)
+        attn_mask = torch.zeros(16, 16, dtype=torch.bool, device=device)
+        attn_mask[:, ::2] = True
+        attn_mask[0, :] = True
+        # The float equivalent of a boolean mask is the additive bias 0 / -inf.
+        ref_mask = torch.where(attn_mask, 0.0, -float("inf")).to(dtype)
+
+        ref_out, ref_weights = sdpa_math(
+            utils.to_reference(q),
+            utils.to_reference(k),
+            utils.to_reference(v),
+            attn_mask=utils.to_reference(ref_mask),
+        )
+
+        res_out, res_weights = flag_gems._scaled_dot_product_attention_math(
+            q, k, v, attn_mask=attn_mask
+        )
+
+        utils.gems_assert_close(res_out, ref_out, dtype, atol=3e-2)
+        utils.gems_assert_close(res_weights, ref_weights, dtype, atol=3e-2)
+
+    math_entries = pytest.mark.parametrize(
+        "op",
+        [
+            pytest.param(
+                flag_gems._scaled_dot_product_attention_math,
+                id="math",
+                marks=pytest.mark.scaled_dot_product_attention_math,
+            ),
+            pytest.param(
+                flag_gems._scaled_dot_product_attention_math_for_mps,
+                id="math_for_mps",
+                marks=pytest.mark.scaled_dot_product_attention_math_for_mps,
+            ),
+        ],
+    )
+
+    @math_entries
+    @pytest.mark.parametrize(
+        "q_heads,k_heads,v_heads",
+        [(3, 2, 2), (3, 3, 2), (3, 2, 3), (3, 0, 1), (3, 1, 0), (0, 2, 1)],
+    )
+    def test_sdpa_math_invalid_heads(op, q_heads, k_heads, v_heads):
+        q = torch.empty(1, q_heads, 8, 16, device=device)
+        k = torch.empty(1, k_heads, 8, 16, device=device)
+        v = torch.empty(1, v_heads, 8, 16, device=device)
+        with pytest.raises(RuntimeError, match="key and value heads must match"):
+            op(q, k, v)
+
+    @pytest.mark.scaled_dot_product_attention_math
+    @pytest.mark.parametrize("k_heads,v_heads", [(0, 1), (1, 0), (2, 3), (3, 2)])
+    def test_sdpa_math_invalid_gqa_heads(k_heads, v_heads):
+        q = torch.empty(1, 3, 8, 16, device=device)
+        k = torch.empty(1, k_heads, 8, 16, device=device)
+        v = torch.empty(1, v_heads, 8, 16, device=device)
+        with pytest.raises(RuntimeError, match="query heads must be divisible"):
+            flag_gems._scaled_dot_product_attention_math(q, k, v, enable_gqa=True)
+
+    @math_entries
+    def test_sdpa_math_inconsistent_kv_length(op):
+        q = torch.empty(1, 1, 8, 16, device=device)
+        v = torch.empty(1, 1, 7, 16, device=device)
+        with pytest.raises(RuntimeError, match="key/value sequence lengths must match"):
+            op(q, q, v)
+
+    @math_entries
+    @pytest.mark.parametrize("k_heads,v_heads", [(1, 4), (4, 1)])
+    def test_sdpa_math_broadcast_heads(op, k_heads, v_heads):
+        q = torch.zeros(2, 4, 8, 16, device=device)
+        k = torch.zeros(2, k_heads, 8, 16, device=device)
+        v = torch.ones(2, v_heads, 8, 16, device=device)
+        v[1] = 2
+        out, weights = op(q, k, v)
+        utils.gems_assert_close(out, utils.to_reference(v.expand_as(q)), q.dtype)
+        expected = torch.full((2, 4, 8, 8), 1 / 8, dtype=q.dtype, device=device)
+        utils.gems_assert_close(weights, utils.to_reference(expected), q.dtype)
+
+    @math_entries
+    def test_sdpa_math_empty_heads(op):
+        q = torch.empty(1, 0, 8, 16, device=device)
+        k = torch.empty(1, 1, 17, 16, device=device)
+        v = torch.empty(1, 0, 17, 32, device=device)
+        out, weights = op(q, k, v)
+        assert out.shape == (1, 0, 8, 32)
+        assert weights.shape == (1, 0, 8, 17)
+
+    @math_entries
+    @pytest.mark.parametrize("batch,q_len", [(0, 8), (2, 0)], ids=["batch", "query"])
+    def test_sdpa_math_empty_grid(op, batch, q_len):
+        q = torch.empty(batch, 2, q_len, 16, device=device)
+        k = torch.empty(batch, 2, 64, 16, device=device)
+        v = torch.empty(batch, 2, 64, 32, device=device)
+        out, weights = op(q, k, v)
+        assert out.shape == (batch, 2, q_len, 32)
+        assert weights.shape == (batch, 2, q_len, 64)
+        assert out.device == weights.device == q.device
+        assert out.dtype == weights.dtype == q.dtype
+
+    @pytest.mark.scaled_dot_product_attention_math
+    def test_sdpa_math_fp16_gqa_decode():
+        utils.init_seed(1234567890)
+        q = torch.randn(2, 6, 1, 32, device="cpu", dtype=torch.float16)
+        k = torch.randn(2, 3, 1024, 32, device="cpu", dtype=torch.float16)
+        v = torch.randn_like(k)
+        ref_out, ref_weights = sdpa_math(
+            q.float(), k.float(), v.float(), enable_gqa=True
+        )
+        out, weights = flag_gems._scaled_dot_product_attention_math(
+            q.to(device), k.to(device), v.to(device), enable_gqa=True
+        )
+        for actual, expected in ((out, ref_out), (weights, ref_weights)):
+            assert actual.dtype == q.dtype
+            torch.testing.assert_close(
+                actual.cpu().float(), expected, rtol=0.01, atol=0.003
+            )
+
+    @math_entries
+    @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+    def test_sdpa_math_unmasked_extreme_logits(op, dtype):
+        # Only the last key has a zero logit; all other weights must underflow.
+        q = torch.zeros(1, 1, 8, 16, dtype=dtype, device=device)
+        k = torch.zeros(1, 1, 128, 16, dtype=dtype, device=device)
+        q[..., 0] = 1
+        k[..., :-1, 0] = torch.finfo(dtype).min
+        v = torch.full_like(k, 1024.0)
+        v[..., -1, :] = 0
+        out, weights = op(q, k, v, scale=1.0)
+        expected = torch.zeros(1, 1, 8, 128, dtype=dtype)
+        expected[..., -1] = 1
+        utils.gems_assert_equal(weights.cpu(), expected)
+        utils.gems_assert_equal(out.cpu(), torch.zeros_like(q, device="cpu"))
+
+    @math_entries
+    @pytest.mark.parametrize("mask_dtype", [torch.float32, torch.bool])
+    def test_sdpa_math_causal_rejects_explicit_mask(op, mask_dtype):
+        q = torch.zeros(1, 1, 8, 16, device=device)
+        mask = torch.ones(8, 8, dtype=mask_dtype, device=device)
+        with pytest.raises(RuntimeError, match="Explicit attn_mask.*is_causal=True"):
+            op(q, q, q, attn_mask=mask, is_causal=True)
+
+    @pytest.mark.scaled_dot_product_attention_math_for_mps
+    def test_sdpa_math_for_mps_rejects_explicit_mask():
+        q = torch.zeros(1, 1, 8, 16, device=device)
+        mask = torch.zeros(8, 8, device=device)
+        with pytest.raises(NotImplementedError, match="attn_mask is not supported"):
+            flag_gems._scaled_dot_product_attention_math_for_mps(
+                q, q, q, attn_mask=mask
+            )
+
+    @math_entries
+    @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+    def test_sdpa_math_mixed_finite_min_long_tail(op, dtype):
+        # Only the last real key (in a partial tile) has score zero. A spurious
+        # exp floor of ~1e-7 on the other 4096 keys gives an output near 0.5.
+        kv_len = 4097
+        q = torch.zeros(1, 1, 8, 16, dtype=dtype, device=device)
+        k = torch.zeros(1, 1, kv_len, 16, dtype=dtype, device=device)
+        v = torch.full_like(k, 1024.0)
+        v[:, :, -1, :] = 0
+        low = torch.finfo(dtype).min
+        if op is flag_gems._scaled_dot_product_attention_math_for_mps:
+            # MPS accepts no explicit mask. Build the same logits via QK instead.
+            q[..., 0] = 1
+            k[:, :, :-1, 0] = low
+            out, weights = op(q, k, v, scale=1.0)
+        else:
+            mask = torch.full((8, kv_len), low, dtype=dtype, device=device)
+            mask[:, -1] = 0
+            out, weights = op(q, k, v, attn_mask=mask)
+
+        utils.gems_assert_equal(out, utils.to_reference(torch.zeros_like(q)))
+        # Check even subnormal leaks exactly, independently of the PV matmul.
+        weights = weights.cpu()
+        assert weights.shape == (1, 1, 8, kv_len)
+        utils.gems_assert_equal(weights[..., :-1], torch.zeros_like(weights[..., :-1]))
+        utils.gems_assert_close(
+            weights[..., -1], torch.ones_like(weights[..., -1]), dtype
+        )

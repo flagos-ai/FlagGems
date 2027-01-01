@@ -237,6 +237,14 @@ from ._prelu_kernel import _prelu_kernel  # noqa: F401
 from ._prelu_kernel_backward import _prelu_kernel_backward  # noqa: F401
 from ._reshape_from_tensor import _reshape_from_tensor  # noqa: F401
 from ._rowwise_prune import _rowwise_prune  # noqa: F401
+from ._scaled_dot_product_attention_math import (
+    _scaled_dot_product_attention_math,
+    scaled_dot_product_attention_math,
+)
+from ._scaled_dot_product_attention_math_for_mps import (
+    _scaled_dot_product_attention_math_for_mps,
+    scaled_dot_product_attention_math_for_mps,
+)
 from ._scaled_dot_product_efficient_attention import (
     _scaled_dot_product_efficient_attention,
 )
@@ -400,8 +408,6 @@ from .atan2_out import atan2_out
 from .atanh import atanh, atanh_  # noqa: F401
 from .attention import (  # noqa: F401
     ScaleDotProductAttention,
-    _scaled_dot_product_attention_math,
-    _scaled_dot_product_attention_math_for_mps,
     _scaled_dot_product_cudnn_attention,
     _scaled_dot_product_flash_attention,
     cudnn_attention_forward,
@@ -1708,6 +1714,8 @@ __all__ = [
     "_resize_output_",
     "_rowwise_prune",
     "_safe_softmax",
+    "_scaled_dot_product_attention_math",
+    "_scaled_dot_product_attention_math_for_mps",
     "_scaled_dot_product_efficient_attention",
     "_scaled_dot_product_fused_attention_overrideable",
     "_segment_reduce_backward",
@@ -2553,6 +2561,8 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
+    "scaled_dot_product_attention_math",
+    "scaled_dot_product_attention_math_for_mps",
     "scaled_dot_product_efficient_attention_backward",
     "scaled_grouped_mm",
     "scaled_softmax_backward",
