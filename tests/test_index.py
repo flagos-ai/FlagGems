@@ -306,6 +306,36 @@ def test_index_1d_special_case(dtype):
 
 
 @pytest.mark.index
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float32])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_index_1d_multi_dim_index(dtype):
+    """`x[idx]` on a 1-D `x` must keep the shape of `idx` (issue #9126).
+
+    A 2-D index used to raise "Index tensor must have the same number of
+    dimensions as input tensor" on Ascend. The float path below exercises the
+    specialised adjacent-index kernel, the int64 path the general gather
+    kernel.
+    """
+    if dtype == torch.int64:
+        inp = torch.randint(0, 512, (512,), dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randn((512,), dtype=dtype, device=flag_gems.device)
+    idx = torch.randint(0, 512, (4, 32), device=flag_gems.device)
+    idx_expanded = (
+        torch.arange(0, 32, device=flag_gems.device).reshape(1, 32).expand(4, 32)
+    )
+
+    ref_inp = utils.to_reference(inp)
+    for index in (idx, idx_expanded):
+        ref_out = torch.ops.aten.index(ref_inp, [utils.to_reference(index)])
+        out = flag_gems.index(inp, [index])
+        assert out.shape == index.shape
+        utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.index
 @pytest.mark.parametrize("dtype", [torch.float32])
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
