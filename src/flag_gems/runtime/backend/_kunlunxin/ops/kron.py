@@ -14,10 +14,12 @@
 
 import logging
 import math
+import os
 
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 
 # from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -116,6 +118,7 @@ def kron_kernel(
     BLOCK_N: tl.constexpr,
     NEED_MASK: tl.constexpr,
     R: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
 ):
     pid = ext.program_id(0)
     nrb = (M + R - 1) // R
@@ -150,13 +153,21 @@ def kron_kernel(
                 mask = col < N
                 a = tl.load(a_ptr + a_base + j1, mask=mask, other=0.0).to(tl.float32)
                 b = tl.load(b_ptr + b_base + j2, mask=mask, other=0.0).to(tl.float32)
-                out = (a * b).to(c_ptr.dtype.element_ty)
-                tl.store(c_ptr + c_base + col, out, mask=mask)
             else:
+                mask = None
                 a = tl.load(a_ptr + a_base + j1).to(tl.float32)
                 b = tl.load(b_ptr + b_base + j2).to(tl.float32)
-                out = (a * b).to(c_ptr.dtype.element_ty)
-                tl.store(c_ptr + c_base + col, out)
+            product = a * b
+            if ROUND_BF16:
+                # Round the FP32 product to nearest even before a truncating store.
+                bits = product.to(tl.int32, bitcast=True)
+                rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+                product = tl.where(
+                    product != product, product, rounded.to(tl.float32, bitcast=True)
+                )
+            tl.store(
+                c_ptr + c_base + col, product.to(c_ptr.dtype.element_ty), mask=mask
+            )
 
 
 def _pick_block_n(N):
@@ -213,7 +224,15 @@ def kron(A, B):
     # (silent miscompile, verified on 8/16/32-lane tiles); mask them.
     need_mask = (N % block_n) != 0 or block_n <= 32
 
-    with torch_device_fn.device(A.device):
+    with torch_device_fn.device(A.device), bf16_fast_store(output_dtype):
+        # P800 can still truncate short vectors and single-column B broadcasts.
+        # Round these and partial vectors explicitly.
+        round_bf16 = output_dtype == torch.bfloat16 and (
+            need_mask
+            or block_n < 1024
+            or N2 == 1
+            or os.getenv("TRITONXPU_BF16_FAST") != "1"
+        )
         if batch_size == 1:
             kron_kernel[(M,)](
                 A_view[0],
@@ -232,6 +251,7 @@ def kron(A, B):
                 block_n,
                 need_mask,
                 1,
+                round_bf16,
             )
         elif A_prepared.dim() == 4 and B_prepared.dim() == 4:
             # Generic 2-D batch decompose; both inputs are 4-D after padding.
@@ -256,6 +276,7 @@ def kron(A, B):
                 block_n,
                 need_mask,
                 R,
+                round_bf16,
             )
         else:
             # Odd batch layouts (3-D inputs, rank-5+): per-batch host loop.
@@ -279,6 +300,7 @@ def kron(A, B):
                     block_n,
                     need_mask,
                     1,
+                    round_bf16,
                 )
 
     if A.dim() <= 1 and B.dim() <= 1:
