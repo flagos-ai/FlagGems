@@ -692,6 +692,10 @@ def _blocked_lu_factor(input_contiguous):
     # that stay within the Ascend 40-block-per-launch limit.
     lu_flat = lu.reshape(-1, m, n)
     pivots_flat = pivots.reshape(-1, k)
+    # Launch one batch element per kernel on Ascend batched inputs:
+    # CANN 9.1.1 leaves some batch pivots unwritten when the panel kernel
+    # runs with program_id(0) > 0 across a batched grid.
+    batch_chunk_size = 1 if batch > 1 else batch
 
     with torch_device_fn.device(input_contiguous.device):
         for k0 in range(0, k, _LU_FACTOR_PANEL):
@@ -704,8 +708,8 @@ def _blocked_lu_factor(input_contiguous):
             # and launches the panel kernel once per chunk (instead of once
             # per batch element), giving orders-of-magnitude speedup.
             trailing_m_k = m - k0
-            for b_start in range(0, batch, _ASCEND_MAX_GRID_BLOCKS):
-                b_end = min(b_start + _ASCEND_MAX_GRID_BLOCKS, batch)
+            for b_start in range(0, batch, batch_chunk_size):
+                b_end = min(b_start + batch_chunk_size, batch)
                 b_chunk = b_end - b_start
                 if trailing_m_k >= 8:
                     tile_m = _LU_FACTOR_TILE_M
@@ -743,6 +747,7 @@ def _blocked_lu_factor(input_contiguous):
             if trailing_n > 0:
                 gn = triton.cdiv(trailing_n, _LU_FACTOR_TILE_N)
                 max_batch_per_launch = max(1, _ASCEND_MAX_GRID_BLOCKS // gn)
+                max_batch_per_launch = min(max_batch_per_launch, batch_chunk_size)
                 for b_start in range(0, batch, max_batch_per_launch):
                     b_end = min(b_start + max_batch_per_launch, batch)
                     b_chunk = b_end - b_start
@@ -773,6 +778,7 @@ def _blocked_lu_factor(input_contiguous):
                         row_off = gm_start * _LU_FACTOR_TILE_M
                         spat_blocks = gm_chunk * gn
                         max_b = max(1, _ASCEND_MAX_GRID_BLOCKS // spat_blocks)
+                        max_b = min(max_b, batch_chunk_size)
                         for b_start in range(0, batch, max_b):
                             b_end = min(b_start + max_b, batch)
                             b_chunk = b_end - b_start
@@ -798,6 +804,7 @@ def _blocked_lu_factor(input_contiguous):
                         col_off = gn_start * _LU_FACTOR_TILE_N
                         spat_blocks = gm * gn_chunk
                         max_b = max(1, _ASCEND_MAX_GRID_BLOCKS // spat_blocks)
+                        max_b = min(max_b, batch_chunk_size)
                         for b_start in range(0, batch, max_b):
                             b_end = min(b_start + max_b, batch)
                             b_chunk = b_end - b_start
@@ -822,6 +829,7 @@ def _blocked_lu_factor(input_contiguous):
             panel = min(_LU_FACTOR_PANEL, k - k0)
             gn = triton.cdiv(k0, _LU_FACTOR_TILE_N)
             max_batch_per_launch = max(1, _ASCEND_MAX_GRID_BLOCKS // gn)
+            max_batch_per_launch = min(max_batch_per_launch, batch_chunk_size)
             for b_start in range(0, batch, max_batch_per_launch):
                 b_end = min(b_start + max_batch_per_launch, batch)
                 b_chunk = b_end - b_start

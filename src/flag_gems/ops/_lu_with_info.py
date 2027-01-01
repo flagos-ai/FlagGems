@@ -111,16 +111,10 @@ def _lu_with_info_impl(input, pivot=True, check_errors=True):
     import flag_gems
 
     lu_fn = getattr(flag_gems, "linalg_lu_factor", None)
-    vendor_module = getattr(lu_fn, "__module__", None)
-    if input.dim() <= 2 and vendor_module not in (
-        None,
-        "flag_gems.ops.linalg_lu_factor",
-    ):
-        lu, pivots = lu_fn(input, pivot=pivot)
-    else:
-        # The Ascend blocked override leaves pivot entries unwritten for some
-        # batched inputs; use the generic implementation for batched matrices.
+    if getattr(lu_fn, "__module__", None) in (None, "flag_gems.ops.linalg_lu_factor"):
         lu, pivots = _generic_lu_factor_impl(input, pivot=pivot)
+    else:
+        lu, pivots = lu_fn(input, pivot=pivot)
 
     batch = lu.numel() // (m * n)
     info = torch.zeros(batch_shape, device=lu.device, dtype=torch.int32)
