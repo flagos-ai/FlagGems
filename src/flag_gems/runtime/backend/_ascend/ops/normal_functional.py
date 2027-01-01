@@ -236,7 +236,7 @@ def _launch_geometry(N, cores):
 
 
 def normal_functional(self, mean=0.0, std=1.0, *, generator=None):
-    logger.debug("GEMS NORMAL_FUNCTIONAL")
+    logger.debug("GEMS_ASCEND NORMAL_FUNCTIONAL")
     shape = self.shape
     device = self.device
 

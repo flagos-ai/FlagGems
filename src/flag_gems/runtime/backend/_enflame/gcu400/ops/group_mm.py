@@ -433,7 +433,7 @@ def _block_ptr_aligned(A, B, C) -> bool:
 
 
 def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME GROUP_MM")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUP_MM")
     assert A.dim() == 2
     assert B.dim() == 3
     M, K = A.shape
@@ -500,7 +500,8 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
     # a whole row block, so the A row block is moved only once).
     if KERNEL == "rowtile":
         rowtile_upper = triton.cdiv(M, BLOCK_M)
-        rowtile_grid = (min(grid_cap, rowtile_upper),)
+        # More than one rowtile program per SP corrupts tiles nondeterministically on this backend.
+        rowtile_grid = (min(24, rowtile_upper),)
         grouped_mm_rowtile_kernel[rowtile_grid](
             *launch_args,
             BLOCK_M=BLOCK_M,

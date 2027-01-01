@@ -241,6 +241,7 @@ rshift_scalar_out: test_rshift
 rshift_tensor_out: test_rshift
 embedding_bag_forward_only: test_embedding_bag
 batch_norm_backward: test_batch_norm
+dispatch_fused_moe_kernel: test_fused_experts_impl
 cumprod_backward: test_cumprod
 erfinv: test_erfinv_
 max_pool2d_with_indices: test_max_pool2d

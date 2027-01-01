@@ -25,9 +25,13 @@ Semantics preserved:
     element-wise address reconstruction kernel, no copies are made.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # libdevice acosh matches torch's acoshf most closely
     from triton.language.extra import libdevice as _libdevice
@@ -312,6 +316,7 @@ def _flat_launch(self, n, dtype):
 
 def arccosh_(self):
     """In-place inverse hyperbolic cosine; returns the same tensor object."""
+    logger.debug("GEMS_METAX ARCCOSH_")
     if not isinstance(self, torch.Tensor):
         raise TypeError("arccosh_ expects a torch.Tensor, got %r" % type(self))
     n = self.numel()

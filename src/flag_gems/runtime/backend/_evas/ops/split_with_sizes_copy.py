@@ -104,7 +104,7 @@ def _make_split_offsets(split_sizes, device):
 
 
 def split_with_sizes_copy(inp, split_sizes, dim=0):
-    logger.debug("GEMS EVAS SPLIT_WITH_SIZES_COPY")
+    logger.debug("GEMS_EVAS SPLIT_WITH_SIZES_COPY")
 
     dim = _normalize_dim(inp, dim)
     split_sizes = _normalize_split_sizes(split_sizes)

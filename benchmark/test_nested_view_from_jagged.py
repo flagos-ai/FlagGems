@@ -68,7 +68,7 @@ def test_nested_view_from_jagged(dtype):
     bench = NestedViewFromJaggedBenchmark(
         op_name="nested_view_from_jagged",
         torch_op=torch._nested_view_from_jagged,
-        gems_op=flag_gems._nested_view_from_jagged,
+        gems_op=flag_gems.nested_view_from_jagged,
         dtypes=[dtype],
     )
     bench.run()

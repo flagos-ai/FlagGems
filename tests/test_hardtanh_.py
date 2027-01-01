@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 HARDTANH_MIN_MAX = [(-1.0, 1.0), (0.0, 1.0), (-0.5, 0.5), (-2.0, 0.5)]
 
 # Byte dtypes are supported natively and by the gems kernel; uint8 cannot take
@@ -46,11 +48,23 @@ def _hardtanh_input(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", HARDTANH_DTYPES)
 def test_hardtanh_(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.int8, torch.uint8)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "device-side aten::hardtanh_ on byte dtypes returns TOPSATEN_STATUS_NOT_SUPPORT "
+            "on GCU; --ref cpu covers it"
+        )
     inp = _hardtanh_input(shape, dtype)
     # Default limits [-1, 1] would be rejected for uint8; use a non-negative
     # range there and the default elsewhere.
     min_val, max_val = (0.0, 100.0) if dtype is torch.uint8 else (-1.0, 1.0)
-    ref_inp = utils.to_reference(inp.clone())
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.clone()).cpu()
+    else:
+        ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.hardtanh_(ref_inp, min_val, max_val)
     res_out = flag_gems.hardtanh_(inp, min_val, max_val)
@@ -65,10 +79,22 @@ def test_hardtanh_(shape, dtype):
 @pytest.mark.parametrize("min_max", HARDTANH_MIN_MAX + HARDTANH_UNSIGNED_MIN_MAX)
 def test_hardtanh__explicit(shape, dtype, min_max):
     min_val, max_val = min_max
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.int8, torch.uint8)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "device-side aten::hardtanh_ on byte dtypes returns TOPSATEN_STATUS_NOT_SUPPORT "
+            "on GCU; --ref cpu covers it"
+        )
     if dtype is torch.uint8 and min_val < 0:
         pytest.skip("ATen rejects hardtanh on unsigned types with negative limits")
     inp = _hardtanh_input(shape, dtype)
-    ref_inp = utils.to_reference(inp.clone())
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.clone()).cpu()
+    else:
+        ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.hardtanh_(ref_inp, min_val, max_val)
     res_out = flag_gems.hardtanh_(inp, min_val, max_val)
@@ -94,13 +120,43 @@ def test_hardtanh__special_values(dtype):
         -2.0,
     ]
     inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.clone()).cpu()
+    else:
+        ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.hardtanh_(ref_inp)
     res_out = flag_gems.hardtanh_(inp)
 
     assert res_out is inp
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.hardtanh_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_hardtanh__non_contiguous_view_inplace(dtype):
+    # Regression for the kunlunxin in-place override: a strided view such as
+    # base[::2] must only update its own elements. A flat-offset kernel would
+    # write consecutive storage slots and clobber the rest of base.
+    if IS_KUNLUNXIN:
+        n = 257
+        base = torch.randn(2 * n, dtype=dtype, device=flag_gems.device) * 3.0
+        ref_base = base.cpu().clone()
+        odd_before = base[1::2].clone()
+        ref_view = ref_base[::2]
+        torch.ops.aten.hardtanh_(ref_view, -1.0, 1.0)
+
+        view = base[::2]
+        res_out = flag_gems.hardtanh_(view, -1.0, 1.0)
+
+        assert res_out is view
+        assert res_out.stride() == (2,)
+        utils.gems_assert_close(res_out, ref_view, dtype)
+        # Elements outside the view must remain untouched.
+        utils.gems_assert_close(base[1::2].cpu(), odd_before.cpu(), dtype)
+        utils.gems_assert_close(base.cpu(), ref_base, dtype)
+    else:
+        pytest.skip("stride-aware in-place hardtanh_ is a kunlunxin path")
 
 
 @pytest.mark.hardtanh_

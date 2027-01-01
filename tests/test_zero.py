@@ -40,6 +40,45 @@ def test_zero(shape, dtype):
     utils.gems_assert_close(act_out, ref_out, dtype)
 
 
+@pytest.mark.zero
+@pytest.mark.parametrize("shape", ZERO_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_zero_small_int(shape, dtype):
+    # ATen zero is a fill-0 kernel for every dtype including int8/uint8;
+    # the output keeps the input dtype.
+    x = torch.randint(-128, 128, shape, dtype=torch.int32, device=flag_gems.device).to(
+        dtype
+    )
+    ref_x = utils.to_reference(x)
+    act_x = x.clone()
+
+    ref_out = torch.ops.aten.zero(ref_x)
+    act_out = flag_gems.zero(act_x)
+
+    assert act_out.dtype == dtype
+    utils.gems_assert_equal(act_out, ref_out)
+
+
+@pytest.mark.zero
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 accuracy coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("shape", [(32, 17)])
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_zero_float8(shape, dtype):
+    # ATen zero is a fill-0 for float8 as well; all-zero byte patterns are
+    # exact, so compare at the byte level.
+    x = torch.ones(32, 17, dtype=dtype, device=flag_gems.device)
+    act_x = x.clone()
+
+    ref_out = torch.ops.aten.zero(utils.to_reference(x))
+    act_out = flag_gems.zero(act_x)
+
+    assert act_out.dtype == dtype
+    utils.gems_assert_equal(act_out.view(torch.uint8), ref_out.view(torch.uint8))
+
+
 @pytest.mark.zero_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
@@ -96,3 +135,72 @@ def test_zero__non_contiguous_view(dtype, view):
     flag_gems.zero_(act_view)
 
     utils.gems_assert_equal(act, ref)
+
+
+@pytest.mark.zero
+@pytest.mark.parametrize("strided", [False, True])
+def test_zero_is_functional(strided):
+    base = torch.arange(12, device=flag_gems.device)
+    inp = base[::2] if strided else base
+    before = base.cpu().clone()
+    result = flag_gems.zero(inp)
+    assert result.data_ptr() != inp.data_ptr()
+    utils.gems_assert_equal(base, before)
+    utils.gems_assert_equal(result, torch.ops.aten.zero(inp.cpu()))
+
+
+@pytest.mark.zero_out
+def test_zero_out_resizes_and_preserves_strided_storage():
+    inp = torch.ones(4, device=flag_gems.device)
+    empty = torch.empty(0, device=flag_gems.device)
+    assert flag_gems.zero_out(inp, out=empty) is empty
+    assert empty.shape == inp.shape
+    storage = torch.full((8,), 17.0, device=flag_gems.device)
+    out = storage[::2]
+    assert flag_gems.zero_out(inp, out=out) is out
+    utils.gems_assert_equal(
+        storage, torch.tensor([0.0, 17.0, 0.0, 17.0, 0.0, 17.0, 0.0, 17.0])
+    )
+
+
+@pytest.mark.zero_
+def test_zero__int64_column_slice():
+    """`zero_` must accept a strided column slice with a storage offset (#10771).
+
+    The MetaX override used to assert contiguity for every input, rejecting a
+    valid `(3, 1)` view with stride `(8, 1)` and storage offset 3.
+    """
+    source = torch.arange(1, 25, dtype=torch.int64, device=flag_gems.device).reshape(
+        3, 8
+    )
+    actual = source.clone()
+    ref = utils.to_reference(source)
+    view = actual[:, 3:4]
+    assert view.shape == (3, 1)
+    assert view.stride() == (8, 1) and view.storage_offset() == 3
+
+    ref[:, 3:4].zero_()
+    flag_gems.zero_(view)
+
+    utils.gems_assert_equal(actual, ref)
+
+
+@pytest.mark.zero_
+def test_zero__float32_multi_column_slice():
+    """`zero_` must clear a multi-column float32 slice and keep neighbors (#10771).
+
+    Reporters also hit the MetaX contiguity check on a `(4, 8)` tail view with
+    stride `(16, 1)` and storage offset 8 sliced from a `(4, 16)` float32 buffer.
+    """
+    source = torch.ones((4, 16), dtype=torch.float32, device=flag_gems.device)
+    actual = source.clone()
+    ref = utils.to_reference(source)
+    view = actual[:, 8:]
+    assert view.shape == (4, 8)
+    assert view.stride() == (16, 1) and view.storage_offset() == 8
+
+    ref[:, 8:].zero_()
+    flag_gems.zero_(view)
+
+    utils.gems_assert_equal(actual, ref)
+    assert (actual[:, :8] == 1).all()

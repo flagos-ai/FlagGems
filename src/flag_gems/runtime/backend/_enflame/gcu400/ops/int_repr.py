@@ -383,7 +383,7 @@ def int_repr(self, out=None):
     Implements both ``aten::int_repr(Tensor self) -> Tensor`` and
     ``aten::int_repr.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)``.
     """
-    logger.debug("GEMS_ENFLAME INT_REPR")
+    logger.debug("GEMS_ENFLAME_GCU400 INT_REPR")
     if not isinstance(self, torch.Tensor):
         raise TypeError(
             "int_repr(): argument 'self' must be a Tensor, not "
@@ -428,7 +428,7 @@ def int_repr(self, out=None):
         _int_repr_flat_kernel[(1,)](in_view, out, 0, BLOCK=_BLOCK)
         return out
 
-    if stride == out.stride():
+    if dense and stride == out.stride():
         base = self.storage_offset()
         misalign = (base * out.element_size()) % _ALIGN_BYTES
         if misalign == 0 or numel < _SPLIT_MIN_ELEMS:

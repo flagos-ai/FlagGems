@@ -19,6 +19,12 @@ on:
     workflows: ['triage-collect']
     types: [completed]
 
+# Only the newest triage per PR branch matters. Without this, every push queues
+# another run on ubuntu-latest, and superseded runs delay the current one.
+concurrency:
+  group: triage-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
 permissions:
   actions: read
   contents: read
@@ -31,7 +37,7 @@ jobs:
     if: github.event.workflow_run.conclusion == 'success'
     steps:
       - name: Download PR metadata
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pr-metadata
           path: pr-metadata

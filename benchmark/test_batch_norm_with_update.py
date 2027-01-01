@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -46,11 +48,9 @@ def test_batch_norm_with_update():
 
     bench = NormBenchmark(
         input_fn=batch_norm_with_update_input_fn,
-        op_name="_batch_norm_with_update",
+        op_name="batch_norm_with_update",
         torch_op=torch.ops.aten._batch_norm_with_update,
         dtypes=consts.FLOAT_DTYPES,
     )
-    from flag_gems.ops._batch_norm_with_update import _batch_norm_with_update as gems_bn
-
-    bench.set_gems(gems_bn)
+    bench.set_gems(flag_gems._batch_norm_with_update)
     bench.run()

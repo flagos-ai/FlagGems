@@ -19,7 +19,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 logger = logging.getLogger(__name__)
 
@@ -37,14 +40,18 @@ def sgn_real_kernel(
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask, other=0)
+    # other=0.0 (not 0): an integer sentinel promotes an fp8 load to int32.
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
     if IS_BOOL:
         result = x
     else:
-        pos = x > 0
-        neg = x < 0
-        result = pos.to(x.dtype) - neg.to(x.dtype)
+        # Same float32 relay as sign_kernel: int1 -> fp8 stores are rejected
+        # by Triton, float32 -> fp8 are not.
+        xf = x.to(tl.float32)
+        pos = xf > 0
+        neg = xf < 0
+        result = pos.to(tl.float32) - neg.to(tl.float32)
 
     tl.store(out_ptr + offsets, result, mask=mask)
 
@@ -100,7 +107,32 @@ def sgn_complex_kernel(
     tl.store(out_ri_ptr + base + 1, out_imag, mask=mask)
 
 
-@triton.jit
+def _sgn_view_keys(op, fn):
+    """Intercept NPU views before ATen tries a complex-half Copy."""
+
+    def handler(key):
+        # These two keys are shared with CPU. Preserve the original boxed
+        # kernel for every device outside the Ascend registration.
+        original = torch.library.get_kernel("aten::" + op, key)
+        below = torch._C._dispatch_keyset_full_after(key) | torch._C.DispatchKeySet(key)
+
+        def dispatch(x, **kwargs):
+            if x.device.type == "npu":
+                return fn(x, **kwargs)
+            keys = torch._C._dispatch_keys(x)
+            if "out" in kwargs:
+                keys = keys | torch._C._dispatch_keys(kwargs["out"])
+            return original.call_boxed(keys & below, x, **kwargs)
+
+        return key.name, dispatch
+
+    return tuple(
+        handler(k)
+        for k in (torch._C.DispatchKey.Conjugate, torch._C.DispatchKey.Negative)
+    )
+
+
+@triton.jit(do_not_specialize=["n_elements"])
 def sgn_backward_kernel(
     x_ptr,
     grad_ptr,
@@ -110,27 +142,102 @@ def sgn_backward_kernel(
     BLOCK_SIZE: tl.constexpr,
     IS_COMPLEX: tl.constexpr,
     COMPUTE_IN_FP32: tl.constexpr,
+    RECOMPUTE_UNIT: tl.constexpr = False,
+    GRID_STRIDE: tl.constexpr = False,
+    CONJ_UNIT: tl.constexpr = False,
+    NEG_GRAD: tl.constexpr = False,
+    CONJ_GRAD: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
+    if GRID_STRIDE:
+        for tile in range(pid, tl.cdiv(n_elements, BLOCK_SIZE), tl.num_programs(0)):
+            start = tile.to(tl.int64) * BLOCK_SIZE
+            _sgn_backward_tile(
+                x_ptr,
+                grad_ptr,
+                sgn_ptr,
+                out_ptr,
+                n_elements,
+                start,
+                BLOCK_SIZE,
+                IS_COMPLEX,
+                COMPUTE_IN_FP32,
+                RECOMPUTE_UNIT,
+                True,
+                CONJ_UNIT,
+                NEG_GRAD,
+                CONJ_GRAD,
+            )
+    else:
+        _sgn_backward_tile(
+            x_ptr,
+            grad_ptr,
+            sgn_ptr,
+            out_ptr,
+            n_elements,
+            pid * BLOCK_SIZE,
+            BLOCK_SIZE,
+            IS_COMPLEX,
+            COMPUTE_IN_FP32,
+            RECOMPUTE_UNIT,
+            False,
+            False,
+            False,
+            False,
+        )
 
+
+@triton.jit
+def _load_pair(ptr, base, mask, BLOCK: tl.constexpr, PACKED: tl.constexpr):
+    if PACKED:
+        data = tl.load(ptr + base, mask, other=0.0)
+        return tl.split(tl.reshape(data, (BLOCK, 2)))
+    else:
+        return tl.load(ptr + base, mask, other=0.0), tl.load(
+            ptr + base + 1, mask, other=0.0
+        )
+
+
+@triton.jit
+def _sgn_backward_tile(
+    x_ptr,
+    grad_ptr,
+    sgn_ptr,
+    out_ptr,
+    n_elements,
+    start,
+    BLOCK: tl.constexpr,
+    IS_COMPLEX: tl.constexpr,
+    COMPUTE_IN_FP32: tl.constexpr,
+    RECOMPUTE_UNIT: tl.constexpr,
+    PACKED: tl.constexpr,
+    CONJ_UNIT: tl.constexpr,
+    NEG_GRAD: tl.constexpr,
+    CONJ_GRAD: tl.constexpr,
+):
+    offsets = start + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
     if IS_COMPLEX:
-        base = offsets * 2
-        x_real = tl.load(x_ptr + base, mask=mask, other=0.0)
-        x_imag = tl.load(x_ptr + base + 1, mask=mask, other=0.0)
-        grad_real = tl.load(grad_ptr + base, mask=mask, other=0.0)
-        grad_imag = tl.load(grad_ptr + base + 1, mask=mask, other=0.0)
-        sgn_real = tl.load(sgn_ptr + base, mask=mask, other=0.0)
-        sgn_imag = tl.load(sgn_ptr + base + 1, mask=mask, other=0.0)
+        # On Ascend transfer interleaved components together. Two strided
+        # stores otherwise serialize the real and imaginary lanes.
+        if PACKED:
+            base = start * 2 + tl.arange(0, BLOCK * 2)
+            valid = base < n_elements.to(tl.int64) * 2
+        else:
+            base = offsets * 2
+            valid = mask
+        x_real, x_imag = _load_pair(x_ptr, base, valid, BLOCK, PACKED)
+        grad_real, grad_imag = _load_pair(grad_ptr, base, valid, BLOCK, PACKED)
 
         if COMPUTE_IN_FP32:
             x_real = x_real.to(tl.float32)
             x_imag = x_imag.to(tl.float32)
             grad_real = grad_real.to(tl.float32)
             grad_imag = grad_imag.to(tl.float32)
-            sgn_real = sgn_real.to(tl.float32)
-            sgn_imag = sgn_imag.to(tl.float32)
+        if NEG_GRAD:
+            grad_real = -grad_real
+        if NEG_GRAD != CONJ_GRAD:
+            grad_imag = -grad_imag
 
         abs_real = tl.abs(x_real)
         abs_imag = tl.abs(x_imag)
@@ -144,14 +251,32 @@ def sgn_backward_kernel(
         )
         safe_denominator = tl.where(is_zero, 1.0, 2.0 * magnitude)
 
+        if RECOMPUTE_UNIT:
+            # Squaring a rounded complex-half result amplifies its error
+            # for small inputs. Reuse the FP32 norm already computed above.
+            norm = tl.where(is_zero, 1.0, magnitude)
+            sgn_real = x_real / norm
+            sgn_imag = x_imag / norm
+        else:
+            sgn_real, sgn_imag = _load_pair(sgn_ptr, base, valid, BLOCK, PACKED)
+            if COMPUTE_IN_FP32:
+                sgn_real = sgn_real.to(tl.float32)
+                sgn_imag = sgn_imag.to(tl.float32)
+        # Negating the unit leaves its square unchanged.
+        if CONJ_UNIT:
+            sgn_imag = -sgn_imag
         sgn_squared_real = sgn_real * sgn_real - sgn_imag * sgn_imag
         sgn_squared_imag = 2.0 * sgn_real * sgn_imag
         product_real = sgn_squared_real * grad_real + sgn_squared_imag * grad_imag
         product_imag = sgn_squared_imag * grad_real - sgn_squared_real * grad_imag
         out_real = tl.where(is_zero, 0.0, (grad_real - product_real) / safe_denominator)
         out_imag = tl.where(is_zero, 0.0, (grad_imag - product_imag) / safe_denominator)
-        tl.store(out_ptr + base, out_real, mask=mask)
-        tl.store(out_ptr + base + 1, out_imag, mask=mask)
+        if PACKED:
+            packed = tl.reshape(tl.join(out_real, out_imag), (BLOCK * 2,))
+            tl.store(out_ptr + base, packed, valid)
+        else:
+            tl.store(out_ptr + base, out_real, mask=mask)
+            tl.store(out_ptr + base + 1, out_imag, mask=mask)
     else:
         tl.store(out_ptr + offsets, 0.0, mask=mask)
 
@@ -166,6 +291,14 @@ def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
 
     n_elements = x.numel()
     if n_elements == 0:
+        return out
+
+    if x.device.type == "npu":
+        # Use the same bounded grid for functional and out variants. Write
+        # directly so a fresh autograd result keeps its initial version.
+        from flag_gems.runtime.backend._ascend.ops.sgn_out import _write_sign
+
+        _write_sign(x, out, resize_alias=False)
         return out
 
     x_contig = x.contiguous()
@@ -217,7 +350,17 @@ def sgn_backward(
     if n_elements == 0:
         return out
 
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    ascend = x.device.type == "npu"
+
+    def grid(meta):
+        tiles = triton.cdiv(n_elements, meta["BLOCK_SIZE"])
+        if ascend:
+            props = torch_device_fn.get_device_properties(x.device)
+            tiles = min(
+                tiles, get_codegen_config().max_grid_size[0], props.vector_core_num
+            )
+        return (tiles,)
+
     with torch_device_fn.device(x.device):
         if x.is_complex():
             real_dtype = {
@@ -225,9 +368,22 @@ def sgn_backward(
                 torch.complex64: torch.float32,
                 torch.complex128: torch.float64,
             }[x.dtype]
-            x_ri = x.contiguous().view(real_dtype).view(-1)
-            grad_ri = grad_output.contiguous().view(real_dtype).view(-1)
-            result_ri = result.contiguous().view(real_dtype).view(-1)
+            recompute_unit = x.dtype == torch.complex32 and (
+                ascend or runtime_device.vendor_name == "nvidia"
+            )
+
+            def components(tensor):
+                if ascend:
+                    if tensor.is_conj():
+                        tensor = tensor.conj()
+                    if tensor.is_neg():
+                        tensor = torch._neg_view(tensor)
+                    return torch.view_as_real(tensor).contiguous().view(-1)
+                return tensor.contiguous().view(real_dtype).view(-1)
+
+            x_ri = components(x)
+            grad_ri = components(grad_output)
+            result_ri = None if recompute_unit else components(result)
             out_ri = out.view(real_dtype).view(-1)
             sgn_backward_kernel[grid](
                 x_ri,
@@ -235,8 +391,14 @@ def sgn_backward(
                 result_ri,
                 out_ri,
                 n_elements,
-                BLOCK_SIZE=1024,
+                # Interleaved complex loads and norm temporaries must fit Ascend UB.
+                BLOCK_SIZE=256 if ascend else 1024,
+                GRID_STRIDE=ascend,
                 IS_COMPLEX=True,
+                RECOMPUTE_UNIT=recompute_unit,
+                CONJ_UNIT=ascend and (x if recompute_unit else result).is_conj(),
+                NEG_GRAD=ascend and grad_output.is_neg(),
+                CONJ_GRAD=ascend and grad_output.is_conj(),
                 COMPUTE_IN_FP32=x.dtype in (torch.complex32, torch.complex64),
             )
         else:
@@ -247,6 +409,7 @@ def sgn_backward(
                 out,
                 n_elements,
                 BLOCK_SIZE=1024,
+                GRID_STRIDE=ascend,
                 IS_COMPLEX=False,
                 COMPUTE_IN_FP32=False,
             )
@@ -274,6 +437,41 @@ def sgn(x: torch.Tensor):
     return _sgn_impl(x, out)
 
 
+def _sgn_resize_alias(x, out):
+    """Check the original views before resize_ can change their overlap."""
+    # Even an unrelated destination may have several logical elements
+    # pointing at the same address. Resizing would erase its zero stride.
+    if has_internal_overlapping(out) == MemOverlap.Yes:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
+    if not torch._C._overlaps(x, out):
+        return False
+    if (
+        x.numel()
+        and out.numel()
+        and torch.ops.aten.is_non_overlapping_and_dense(x)
+        and torch.ops.aten.is_non_overlapping_and_dense(out)
+    ):
+        src, dst = x.data_ptr(), out.data_ptr()
+        if (
+            src < dst + out.nbytes
+            and dst < src + x.nbytes
+            and (src != dst or x.shape != out.shape or x.stride() != out.stride())
+        ):
+            raise RuntimeError(
+                "unsupported operation: some elements of the input tensor and the "
+                "written-to tensor refer to a single memory location. Please clone() "
+                "the tensor before performing the operation."
+            )
+    # An empty or disjoint out can grow into the input after resize_.
+    return x.shape != out.shape
+
+
 def sgn_out(x: torch.Tensor, *, out: torch.Tensor):
     logger.debug("GEMS SGN_OUT")
+    if x.device == out.device and x.dtype == out.dtype and _sgn_resize_alias(x, out):
+        x = x.clone(memory_format=torch.contiguous_format)
     return _sgn_impl(x, out)

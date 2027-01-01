@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 import torch
 
 from flag_gems.runtime import device
@@ -113,10 +114,18 @@ def test_heuristics_for_num_warps():
         assert shape_utils.heuristics_for_num_warps(1024) == 1
         assert shape_utils.heuristics_for_num_warps(2048) == 1
         assert shape_utils.heuristics_for_num_warps(4096) == 1
-    elif device.vendor_name == "enflame":
+    elif device.vendor_name == "metax":
+        assert shape_utils.heuristics_for_num_warps(1024) == 4
+        assert shape_utils.heuristics_for_num_warps(1025) == 8
+        assert shape_utils.heuristics_for_num_warps(2048) == 8
+        assert shape_utils.heuristics_for_num_warps(4096) == 8
+    elif device.vendor_name in ("enflame", "mthreads"):
         assert shape_utils.heuristics_for_num_warps(1024) == 4
         assert shape_utils.heuristics_for_num_warps(2048) == 4
         assert shape_utils.heuristics_for_num_warps(4096) == 4
+        if device.vendor_name == "mthreads":
+            assert shape_utils.heuristics_for_num_warps(255) == 1
+            assert shape_utils.heuristics_for_num_warps(256) == 4
     elif device.vendor_name == "sunrise":
         assert shape_utils.heuristics_for_num_warps(1024) == 8
         assert shape_utils.heuristics_for_num_warps(2048) == 16
@@ -168,9 +177,30 @@ def test_compute_stride_matches_torch_view():
             stride = shape_utils.computeStride(oldshape, oldstride, newshape)
             probe = torch.empty_strided(oldshape, oldstride)
             try:
-                expected = probe.view(newshape).stride()
+                viewed = probe.view(newshape)
+                # Some runtimes retry view() on a contiguous copy. Only an
+                # alias of the original nonempty tensor is a valid view here.
+                expected = (
+                    viewed.stride() if viewed.data_ptr() == probe.data_ptr() else None
+                )
             except RuntimeError:
                 expected = None
             assert (stride is None) == (expected is None), (oldshape, newshape)
             if stride is not None:
                 assert stride == expected
+
+
+@pytest.mark.parametrize(
+    "s1,s2",
+    [
+        ((3,), (4,)),
+        ((2, 3), (4, 3)),
+        ((2, 1, 5), (3, 4, 5)),
+    ],
+)
+def test_broadcast_unbroadcastable_raises_runtime_and_value_error(s1, s2):
+    with pytest.raises(RuntimeError) as exc_info:
+        shape_utils.broadcast(s1, s2)
+    assert isinstance(exc_info.value, ValueError)
+    with pytest.raises(RuntimeError):
+        shape_utils.broadcast_shapes([s1, s2])

@@ -252,9 +252,14 @@ def _validate(input, thread_masks):
 
 def _sparse_semi_structured_apply(input, thread_masks):
 
-    logger.debug("GEMS_ENFLAME SPARSE_SEMI_STRUCTURED_APPLY")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_SEMI_STRUCTURED_APPLY")
     _validate(input, thread_masks)
     M, K = input.size()
+    if input.device != thread_masks.device:
+        raise RuntimeError("Expected input and mask on the same device")
+    available = thread_masks.untyped_storage().nbytes() - thread_masks.storage_offset()
+    if available < M * K // 8:
+        raise RuntimeError("Not enough packed mask bytes")
 
     out0 = torch.empty((M, K // 2), dtype=input.dtype, device=input.device)
     out1 = torch.empty((K, M // 2), dtype=input.dtype, device=input.device)

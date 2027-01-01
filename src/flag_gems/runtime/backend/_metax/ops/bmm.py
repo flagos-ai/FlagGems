@@ -14,6 +14,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import get_device_properties, libentry, libtuner
+from flag_gems.utils.gemm_contract import prepare_out
 from flag_gems.utils.libentry import LibTuner
 
 from .mm import mm
@@ -893,18 +894,37 @@ def _launch_bmm_mma(a, b, out, *, wide):
 
 
 def bmm(a, b, *, out=None):
-    logger.debug("GEMS METAX BMM")
-    assert a.shape[0] == b.shape[0], "Batch dim mismatch"
-    assert a.shape[2] == b.shape[1], "K dim mismatch"
-    shape = (a.shape[0], a.shape[1], b.shape[2])
-    if out is None:
-        out = torch.empty(shape, device=a.device, dtype=a.dtype)
-    elif out.numel() == 0:
-        out.resize_(shape)
-    else:
-        assert out.shape == shape, "Incompatible output shape"
+    logger.debug("GEMS_METAX BMM")
+    if a.ndim != 3 or b.ndim != 3:
+        raise RuntimeError("expected two 3-D tensors")
     batch, m, k = a.shape
-    n = b.shape[2]
+    batch_b, k_b, n = b.shape
+    if batch != batch_b or k != k_b:
+        raise RuntimeError("incompatible matrix dimensions")
+    dtype, device = a.dtype, a.device
+    if dtype != b.dtype or device != b.device:
+        raise RuntimeError("matrix inputs must have the same dtype and device")
+
+    shape = (batch, m, n)
+    if out is None:
+        out = torch.empty(shape, device=device, dtype=dtype)
+    elif out.dtype != dtype or out.device != device:
+        raise RuntimeError("out must have the input dtype and device")
+    elif out.shape != shape:
+        if out.numel():
+            from flag_gems.ops.copy import copy_
+
+            # Resizing a nonempty destination can change an operand's shape.
+            tmp = torch.empty(shape, device=device, dtype=dtype)
+            _launch_bmm(a, b, tmp, batch, m, n, k)
+            return copy_(out.resize_(shape), tmp)
+        out.resize_(shape)
+    elif not out.is_contiguous():
+        prepare_out(out, shape, dtype, device)
+    return _launch_bmm(a, b, out, batch, m, n, k)
+
+
+def _launch_bmm(a, b, out, batch, m, n, k):
     if not batch or not m or not n:
         return out
     a_strides, b_strides = a.stride(), b.stride()
@@ -985,4 +1005,5 @@ def bmm(a, b, *, out=None):
 
 
 def bmm_out(a, b, out):
+    logger.debug("GEMS_METAX BMM_OUT")
     return bmm(a, b, out=out)

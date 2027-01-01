@@ -89,6 +89,7 @@ class _GeometricInplace(torch.autograd.Function):
 
 
 def geometric_(self, p=0.5, *, generator=None):
+    logger.debug("GEMS GEOMETRIC_")
     if torch.is_grad_enabled() and self.requires_grad:
         return _GeometricInplace.apply(self, p, generator)
     result = _geometric_impl(self, p, generator=generator)

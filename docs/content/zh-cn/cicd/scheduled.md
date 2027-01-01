@@ -26,22 +26,63 @@ weight: 20
 
 ## `daily.yaml` — NVIDIA 与 Ascend 平台全量回归测试
 
-**触发条件：** cron 表达式 `3 16 * * *`（每天北京时间 00:03）；此外支持手动
-触发（`workflow_dispatch`）。
+**触发条件：** `workflow_dispatch`。当前文件没有声明原生 `schedule`
+触发器；周期运行需要由外部调度器发起。
 
 运行完整的算子测试套件（而非仅测试变更的算子）：
 
 - `cpp-op` —— 完整的 C++ 扩展测试套件。
-- `triton-test` —— 以 `CHANGED_FILES=__ALL__` 运行 `tools/test-op.sh`，覆盖全部
-  `tests/test*.py` 测试用例。它以 8 个矩阵分片，通过共享的 `triton-test.yaml`
+- `triton-test` —— 以 `CHANGED_FILES=__ALL__` 运行 `tools/test-op.sh`，从
+  `tests/` 发现测试文件，排除 `tests/deprecated/` 并应用下文的黑名单。
+  它以 8 个矩阵分片，通过共享的 `triton-test.yaml`
   工作流运行在 `nvidia-a100-0` runner 上（一个配有一张 **NVIDIA A100-40G** GPU 的
-  Pod，运行镜像 `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3`，由
+  Pod，运行镜像 `nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3`，由
   `.github/backends.json` 中的 `nvidia-a100` 条目配置），使用官方 upstream
   **Triton** 编译器而非 FlagTree，用于检验官方 Triton 与 Ampere 架构下的基线兼容性。每个分片收集覆盖率数据，并作为
   `op-ut-coverage-shard<N>` 构件（artifact）上传。
-- `ascend-op` —— 在 `cann9` runner 上以 4 个分片运行同一套完整测试，通过
-  `backend-test.yaml` 使用 `ascend-cann900` 后端。
-- `examples` —— 对所有示例/模型测试运行 `tools/test-examples.sh`。
+- `ascend-op` —— 将 `[{"backend":"ascend-cann900","total_shards":8}]`
+  提交给 `backend-test-matrix.yaml`，以 `test_mode: full`、
+  `quick_tests: true`、`coverage: true` 运行同一套完整测试的 8 个分片。
+  调度层从 `.github/backends.json` 解析 `cann9` runner 和 GPU 检查脚本；
+  每个分片只调用单 job 的 `backend-test.yaml`，不会创建无关厂商的跳过作业。
+  构件仍命名为 `op-ut-coverage-ascend-cann900-shard<N>`。
+  详见[共享后端测试](backend-testing.md)。
+- `examples` —— 在 `nvidia-a100-0` runner 上、与 `triton-test` 相同的容器镜像内，对所有示例/模型测试运行 `tools/test-examples.sh`。
+
+### 全量测试黑名单
+
+`tools/test-op.sh` 只在全量模式（`CHANGED_FILES=__ALL__`）下加载以下黑名单，
+不影响 PR 的增量测试：
+
+| 作业 | 黑名单文件 | 加载条件（除全量模式外） |
+| --- | --- | --- |
+| `triton-test` | [`tools/daily-triton-test-blacklist.txt`](https://github.com/flagos-ai/FlagGems/blob/master/tools/daily-triton-test-blacklist.txt) | `DAILY_TRITON_TEST=1` |
+| `ascend-op` | [`tools/ascend-daily-op-blacklist.txt`](https://github.com/flagos-ai/FlagGems/blob/master/tools/ascend-daily-op-blacklist.txt) | `BACKEND` 包含 `ascend` |
+
+每行写一个不含空白字符的选择器，可在末尾用 `#` 注明 CI run ID 和失败原因；
+空行和注释行会被忽略。`tests/test_example.py` 会在分片前排除整个文件，
+`tests/test_example.py::test_example[case0]` 则作为 pytest `--deselect` 的节点 ID 前缀，
+只排除匹配的用例。优先修复原因明确的回归；暂时无法修复时，只隔离已确认失败的最小范围，
+并用 `pytest --collect-only` 核对用例选择。不要把 runner、网络或依赖安装故障加入黑名单；
+根因修复并复测通过后，移除相应条目。
+
+### 使用 `flaggems-daily-fix` 排查失败
+
+在包含 [`flaggems-daily-fix`](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-daily-fix/SKILL.md)
+的 FlagGems 检出目录中启动 Codex CLI，并确认 `gh` 有权读取 GitHub Actions 日志。
+在 Codex 提示中指定 `$flaggems-daily-fix`、daily run 的 URL 或 ID，以及要排查的作业。例如：
+
+```text
+$flaggems-daily-fix 检查 daily run <run-id> 的 triton-test，用本地空闲 GPU 复测。
+$flaggems-daily-fix 检查 daily run <run-id> 的 ascend-op，用本地空闲 NPU 复测。
+```
+
+skill 会用 `gh` 检查所选作业的失败分片，区分测试回归和环境故障，尝试修复简单问题，
+并将已确认但暂时无法修复的用例加入对应黑名单。`triton-test` 复测通过
+`nvidia-smi` 确认可用的空闲 GPU，并用 `CUDA_VISIBLE_DEVICES` 隔离单卡；
+`ascend-op` 复测需要已配置的 Ascend 环境和非交互式 `sudo` 权限，
+用 `sudo -n -- npu-smi info` 检查空闲 NPU，并在测试进程中设置 `ASCEND_RT_VISIBLE_DEVICES`。
+如果缺少设备、运行环境或权限，只报告已经确认的结果和未能复测的原因。
 
 ## `coverage.yaml` — 将覆盖率发布到文档站点
 
@@ -156,11 +197,19 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
-## 由评论触发的 PR 命令
+## `pr-patrol.yaml` —— PR 分流与无活动生命周期
 
-`command.yaml`（`/test <算子名>:<runner>`）和 `fix-sort.yaml`（`/fix-sort`）
-是通过在 PR 下评论启动的，而非 `workflow_dispatch` 或定时触发，因此它们与各自
-配合的检查一并记录在[拉取请求检查](pull-request.md)中。
+`pr-patrol.yaml` 每天 **北京时间 20:13 / UTC 12:13** 定时运行，也支持手动运行。
+该工作流负责对 PR 进行分类、批准待审批的 CI 运行、更新分流看板并执行无活动生命周期管理。
+等待评审或可合并的 PR 在 60 天无人工活动后标记为 `status/stale`；六类待处理问题 PR
+在首次扫描发送提醒后，若 30 天内无人工活动也会标记为 `status/stale`。标记为 stale
+后再过 30 天仍无人工活动，PR 将被自动关闭。具体类别、重置规则及只读预览见 [PR 巡检](pr-patrol.md)。
+
+## 评论触发的 PR 命令
+
+- `command.yaml`（`/test <算子名>:<runner>`）和 `fix-sort.yaml`（`/fix-sort`）
+  是通过在 PR 下评论启动的，而非 `workflow_dispatch` 或定时触发，因此它们与各自
+  配合的检查一并记录在[拉取请求检查](pull-request.md)中。
 
 ## 飞书与监控集成
 

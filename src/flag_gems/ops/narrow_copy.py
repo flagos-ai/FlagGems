@@ -170,6 +170,7 @@ def narrow_copy_kernel(
 
 
 def narrow_copy(inp, dim, start, length):
+    logger.debug("GEMS NARROW_COPY")
     if torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad:
         return NarrowCopyFunction.apply(inp, dim, start, length)
     return _narrow_copy_forward(inp, dim, start, length)

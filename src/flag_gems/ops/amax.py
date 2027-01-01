@@ -74,8 +74,13 @@ def amax_backward_kernel(
             reduced, REDUCE_SHAPES, REDUCE_INPUT_STRIDES
         )
         value = tl.load(inp + input_offset, mask=mask)
-        count += tl.sum((value == maximum).to(tl.int32), axis=0)
-        nan_count += tl.sum((value != value).to(tl.int32), axis=0)
+        # Mask the comparisons: lanes outside the valid range hold undefined
+        # values, and a masked lane whose garbage happens to equal the row
+        # maximum inflates the tie count, scaling the gradient down.
+        is_maximum = (value == maximum).to(tl.int32)
+        is_nan = (value != value).to(tl.int32)
+        count += tl.sum(tl.where(mask, is_maximum, 0), axis=0)
+        nan_count += tl.sum(tl.where(mask, is_nan, 0), axis=0)
 
     grad = tl.load(grad_output + grad_offset, mask=row_mask).to(tl.float32)
     count = tl.where(nan_count > 0, 0, count)

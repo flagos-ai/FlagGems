@@ -598,7 +598,7 @@ def batch_norm(
     momentum=0.1,
     eps=1e-05,
 ):
-    logger.debug("GEMS_ENFLAME BATCHNORM_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 BATCH_NORM")
 
     input_3d = make_3d_for_bn(input)
 
@@ -674,10 +674,14 @@ def batch_norm_backward(
     train=False,
     eps=1e-05,
     output_mask=None,
+    weight_dtype=None,
+    bias_dtype=None,
 ):
-    logger.debug("GEMS_ENFLAME BATCHNORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 BATCHNORM_BACKWARD")
     if output_mask is None:
         output_mask = (True, True, True)
+    gw_dtype = weight_dtype if weight_dtype is not None else input.dtype
+    gb_dtype = bias_dtype if bias_dtype is not None else input.dtype
     input_3d = make_3d_for_bn(input)
     output_grad_3d = make_3d_for_bn(grad_out)
 
@@ -694,12 +698,12 @@ def batch_norm_backward(
         return (
             None if input_grad is None else input_grad.view_as(input),
             (
-                torch.zeros((feat_dim,), dtype=input.dtype, device=input.device)
+                torch.zeros((feat_dim,), dtype=gw_dtype, device=input.device)
                 if output_mask[1]
                 else None
             ),
             (
-                torch.zeros((feat_dim,), dtype=input.dtype, device=input.device)
+                torch.zeros((feat_dim,), dtype=gb_dtype, device=input.device)
                 if output_mask[2]
                 else None
             ),
@@ -732,6 +736,8 @@ def batch_norm_backward(
             saved_inv_std,
             output_mask,
             eps,
+            weight_dtype=gw_dtype,
+            bias_dtype=gb_dtype,
         )
 
     input_grad = (
@@ -740,12 +746,12 @@ def batch_norm_backward(
         else None
     )
     weight_grad = (
-        torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        torch.empty((feat_dim,), dtype=gw_dtype, device=input.device)
         if output_mask[1]
         else None
     )
     bias_grad = (
-        torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        torch.empty((feat_dim,), dtype=gb_dtype, device=input.device)
         if output_mask[2]
         else None
     )
@@ -933,6 +939,8 @@ def _batch_norm_backward_eval(
     saved_inv_std,
     output_mask,
     eps,
+    weight_dtype=None,
+    bias_dtype=None,
 ):
     """Triton backward of the inference-mode (train=False) batch normalization.
 
@@ -941,10 +949,12 @@ def _batch_norm_backward_eval(
     deviation) instead of a variance. All gradients are accumulated in float32,
     so wide inputs do not need a float64 partial buffer.
     """
-    logger.debug("GEMS_ENFLAME BATCHNORM_BACKWARD_EVAL")
+    logger.debug("GEMS_ENFLAME_GCU400 BATCHNORM_BACKWARD_EVAL")
 
     n_batch, n_chan, spatial = input_3d.shape
     dt = input.dtype
+    gw_dtype = weight_dtype if weight_dtype is not None else dt
+    gb_dtype = bias_dtype if bias_dtype is not None else dt
     device = input.device
     has_w = weight is not None
     need_gi = bool(output_mask[0])
@@ -959,12 +969,16 @@ def _batch_norm_backward_eval(
     if n_batch == 0 or spatial == 0:
         return (
             None if grad_input is None else grad_input.view_as(input),
-            torch.zeros((n_chan,), dtype=dt, device=device) if need_gw else None,
-            torch.zeros((n_chan,), dtype=dt, device=device) if need_gb else None,
+            torch.zeros((n_chan,), dtype=gw_dtype, device=device) if need_gw else None,
+            torch.zeros((n_chan,), dtype=gb_dtype, device=device) if need_gb else None,
         )
 
-    grad_weight = torch.empty((n_chan,), dtype=dt, device=device) if need_gw else None
-    grad_bias = torch.empty((n_chan,), dtype=dt, device=device) if need_gb else None
+    grad_weight = (
+        torch.empty((n_chan,), dtype=gw_dtype, device=device) if need_gw else None
+    )
+    grad_bias = (
+        torch.empty((n_chan,), dtype=gb_dtype, device=device) if need_gb else None
+    )
 
     # The kernel always loads a mean/var pair; fall back to the input storage
     # when the caller passes no running statistics (the values are then never

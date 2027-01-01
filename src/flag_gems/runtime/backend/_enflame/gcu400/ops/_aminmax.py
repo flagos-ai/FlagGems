@@ -288,10 +288,12 @@ def _gcu400_aminmax_run(inp, out0=None, out1=None):
                     f"{output.device} instead"
                 )
         # ATen resizes a shape-mismatched output in place to a scalar and preserves object aliasing.
-        if out0.shape != torch.Size([]):
-            out0.resize_(())
-        if out1.shape != torch.Size([]):
-            out1.resize_(())
+        for output in (out0, out1):
+            if output.shape != torch.Size([]):
+                output.resize_(())
+            else:
+                # ATen bumps the output version on every write even when no resize is needed.
+                torch.autograd.graph.increment_version(output)
         min_out, max_out = out0, out1
 
     acc_dtype = _acc_dtype_for(dtype)
@@ -351,7 +353,7 @@ def _aminmax(inp):
     GCU does not support fp64: torch_gcu replaces fp64 aten with float, but fp64 NaN detection
     in the generated Triton kernel cannot be legalized. Reduce over an fp32 view, then restore the input dtype.
     """
-    logger.debug("GEMS_ENFLAME _AMINMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 _AMINMAX")
     if inp.dtype == torch.float64:
         min_out, max_out = _gcu400_aminmax_run(inp.to(torch.float32))
         return min_out.to(torch.float64), max_out.to(torch.float64)
@@ -361,7 +363,7 @@ def _aminmax(inp):
 
 
 def _aminmax_out(inp, *, out0, out1):
-    logger.debug("GEMS_ENFLAME _AMINMAX_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _AMINMAX_OUT")
     if inp.dtype == torch.float64:
         min_out, max_out = _aminmax(inp)
         out0.resize_(())

@@ -17,7 +17,11 @@ import math
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
+
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 # _neg_view_copy materializes a fresh copy (negated values) of the input, so
 # each case needs input + output (2x one tensor's memory per case). The default
@@ -72,9 +76,15 @@ def test_neg_view_copy():
 
 @pytest.mark.neg_view_copy_out
 def test_neg_view_copy_out():
+    # On Kunlunxin the native _neg_view_copy(.out) materialises the input
+    # without negating it, so its latency measures a plain copy, not the
+    # negation workload. Use the native elementwise negation into ``out`` as
+    # the semantically equivalent baseline on that backend only; every other
+    # platform keeps the framework op under test.
     bench = NegViewCopyOutBenchmark(
         op_name="neg_view_copy_out",
-        torch_op=torch.ops.aten._neg_view_copy.out,
+        torch_op=torch.neg if IS_KUNLUNXIN else torch.ops.aten._neg_view_copy.out,
+        gems_op=flag_gems._neg_view_copy if IS_KUNLUNXIN else None,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()

@@ -317,7 +317,10 @@ def test_slice_copy_complex(dtype):
             "enflame (torch_gcu): aten::eq has no complex kernel, so the "
             "complex64 equality checks cannot run"
         )
-    inp = _make_input((4, 6, 5), dtype)
+    # Complex payloads are built on CPU and transferred: some accelerators
+    # cannot cast complex64 to complex32 on device even though they store the
+    # dtype (see _slice_input).
+    inp = _slice_input((4, 6, 5), dtype)
 
     cases = [
         (0, 1, 4, 1),  # step1 path, inner > 1
@@ -326,10 +329,18 @@ def test_slice_copy_complex(dtype):
         (2, 1, None, 1),
     ]
     for dim, start, end, step in cases:
-        ref_out = _aten_slice_copy(inp, dim, start, end, step)
+        try:
+            ref_out = _aten_slice_copy(inp, dim, start, end, step)
+        except RuntimeError:
+            # Some accelerators cannot run the native slice_copy for complex32
+            # (Ascend: aclnnInplaceCopy rejects DT_COMPLEX32). The copy is a
+            # pure data move, so take the same aten oracle on CPU instead.
+            ref_out = _aten_slice_copy(inp.cpu(), dim, start, end, step).to(inp.device)
         res_out = flag_gems.slice_copy(inp, dim, start, end, step)
         assert res_out.dtype == dtype
-        assert bool((res_out == ref_out).all())
+        # Some accelerators have no complex equality kernel on device (Ascend
+        # aclnnEqTensor rejects complex32); compare the copied values on the host.
+        assert bool((res_out.cpu() == ref_out.cpu()).all())
 
 
 @pytest.mark.slice_copy
@@ -708,6 +719,54 @@ def test_slice_copy_out_non_contiguous_input():
     utils.gems_assert_equal(out, ref_out)
 
 
+@pytest.mark.slice_copy_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="kunlunxin-only slice_copy_out fast path regression",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_slice_copy_out_neg_view(dtype):
+    # A contiguous negative-view out has valid strides, so the flat-word fast
+    # path used to store to the raw storage and invert the logical sign. Stage
+    # through a temporary and copy back through the native copy; 2048 elements
+    # with step 2 exercises the inner==1 i32/packed kernels.
+    n = 2048
+    inp = _make_input((n,), dtype)
+    ref_out = _aten_slice_copy(utils.to_reference(inp), 0, 0, n, 2)
+    base = torch.zeros(tuple(ref_out.shape), dtype=dtype, device=inp.device)
+    out = torch.ops.aten._neg_view(base)
+    assert out.is_neg()
+
+    res = flag_gems.slice_copy_out(inp, 0, 0, n, 2, out=out)
+    assert res is out
+    assert out.is_neg()
+    utils.gems_assert_equal(out, ref_out)
+
+
+@pytest.mark.slice_copy_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="kunlunxin-only slice_copy_out fast path regression",
+)
+@pytest.mark.skipif(
+    not utils.complex_is_supported, reason="Complex tensors are not supported"
+)
+def test_slice_copy_out_conj_view():
+    # Complex tensors are copied through view_as_real, whose doubled inner size
+    # routes a step-2 leading-dim slice through the flat row kernel. The
+    # conjugated out view must receive logical values via staged copy-back.
+    inp = _make_input((8, 512), torch.complex64)
+    ref_out = _aten_slice_copy(utils.to_reference(inp), 0, 0, 8, 2)
+    base = torch.zeros(tuple(ref_out.shape), dtype=torch.complex64, device=inp.device)
+    out = base.conj()
+    assert out.is_conj()
+
+    res = flag_gems.slice_copy_out(inp, 0, 0, 8, 2, out=out)
+    assert res is out
+    assert out.is_conj()
+    utils.gems_assert_equal(out, ref_out)
+
+
 @pytest.mark.slice_copy
 @pytest.mark.skipif(cfg.QUICK_MODE, reason="allocates ~2 GiB")
 @pytest.mark.skipif(
@@ -740,7 +799,8 @@ def test_slice_copy_int64_index():
         assert res_out.numel() == n
         # every element copied: the tail sums to 36, the rest are ones
         expected = (n - 8) + 36
-        assert res_out.to(torch.int64).sum().item() == expected
+        # Accumulate directly in int64 without materializing a ~16 GiB cast.
+        assert res_out.sum(dtype=torch.int64).item() == expected
     finally:
         del inp
         torch.cuda.empty_cache() if flag_gems.device != "cpu" else None

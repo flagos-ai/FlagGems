@@ -187,7 +187,7 @@ class FracFunction(torch.autograd.Function):
 
 
 def frac(A):
-    logger.debug("GEMS_ENFLAME FRAC")
+    logger.debug("GEMS_ENFLAME_GCU400 FRAC")
     if torch.is_grad_enabled() and A.requires_grad:
         return FracFunction.apply(A)
     if not _flat_ok(A):
@@ -202,7 +202,7 @@ def frac(A):
 
 
 def frac_(A):
-    logger.debug("GEMS_ENFLAME FRAC_")
+    logger.debug("GEMS_ENFLAME_GCU400 FRAC_")
     if not _flat_ok(A):
         from flag_gems.ops.frac_ import frac_ as _generic_frac_
 

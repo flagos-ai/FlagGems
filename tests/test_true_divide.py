@@ -35,6 +35,77 @@ def test_true_divide(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.div_tensor
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_true_divide_small_int(shape, dtype):
+    # ATen true_divide promotes integer inputs to float32 (INT_TO_FLOAT);
+    # divisors stay non-zero so the quotient is finite.
+    inp1 = torch.randint(-128, 128, shape, dtype=torch.int32, device=flag_gems.device)
+    inp2 = torch.randint(1, 9, shape, dtype=torch.int32, device=flag_gems.device)
+    inp1 = inp1.to(dtype)
+    inp2 = inp2.to(dtype)
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.true_divide(ref_inp1, ref_inp2)
+    res_out = flag_gems.true_divide(inp1, inp2)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.div_tensor
+@pytest.mark.parametrize("reverse", [False, True])
+def test_true_divide_broadcast_singleton_axis(reverse):
+    # Keep distinct values behind the view so a nonzero broadcast stride
+    # gives a deterministic mismatch without reading past the allocation.
+    values = torch.arange(1, 17, dtype=torch.float32, device=flag_gems.device).view(
+        2, 8
+    )
+    column = values[:, :1]
+    lhs, rhs = (column, values) if reverse else (values, column)
+    ref = torch.true_divide(
+        utils.to_reference(lhs, False), utils.to_reference(rhs, False)
+    )
+    result = flag_gems.true_divide(lhs, rhs)
+    utils.gems_assert_close(result, ref, values.dtype)
+
+
+@pytest.mark.div_tensor_
+def test_true_divide_inplace_router_normalization():
+    weights = torch.arange(1, 17, dtype=torch.float32, device=flag_gems.device).view(
+        2, 8
+    )
+    ref = utils.to_reference(weights.clone(), False)
+    ref = ref / ref.sum(dim=-1, keepdim=True)
+    sums = weights.flatten().clone()
+    denominator = sums[:2].view(2, 1)
+    denominator.copy_(weights.sum(dim=-1, keepdim=True))
+    result = flag_gems.true_divide_(weights, denominator)
+    assert result is weights
+    utils.gems_assert_close(result, ref, weights.dtype)
+
+
+@pytest.mark.div_tensor_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "spacemit",
+    reason="SpacemiT true_divide_ does not support tensor broadcasting yet",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_true_divide_inplace_singleton_tensor(dtype):
+    logits = torch.randn((1, 152064), dtype=dtype, device=flag_gems.device)
+    temperature = torch.tensor([[0.6]], dtype=torch.float32, device=flag_gems.device)
+    ref_logits = utils.to_reference(logits.clone(), False)
+    ref_temperature = utils.to_reference(temperature, False)
+
+    ref_logits.true_divide_(ref_temperature)
+    res_out = flag_gems.true_divide_(logits, temperature)
+
+    assert res_out is logits
+    utils.gems_assert_close(logits, ref_logits, dtype, equal_nan=True)
+
+
 @pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)

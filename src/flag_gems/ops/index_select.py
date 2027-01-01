@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -52,6 +54,33 @@ def index_select_kernel(
     tl.store(out + out_off, selected, mask=final_mask)
 
 
+@triton.jit
+def _select_dense(
+    inp,
+    index,
+    out,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    INNER: tl.constexpr,
+    COUNT,
+    INDEX_STRIDE: tl.constexpr,
+    LARGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if LARGE:
+        pid = pid.to(tl.int64)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    slot = pos // INNER
+    row = tl.load(index + (slot % K) * INDEX_STRIDE, pos < COUNT, 0)
+    valid = (row >= 0) & (row < N)
+    if not LARGE:
+        row = row.to(tl.int32)
+    source = (slot // K * N + row) * INNER + pos % INNER
+    value = tl.load(inp + source, (pos < COUNT) & valid, 0)
+    tl.store(out + pos, value, pos < COUNT)
+
+
 def index_select(inp, dim, index):
     logger.debug("GEMS INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
@@ -60,13 +89,47 @@ def index_select(inp, dim, index):
     if index.ndim == 0:
         index = index.unsqueeze(0)
     dim = dim % inp.ndim
-    # The kernel reads the index tensor with flat offsets, so a strided view
-    # (e.g. a sliced index) has to be materialised first; otherwise it selects
-    # the wrong rows instead of following index.stride(0).
-    index = index.contiguous()
     inp_shape = list(inp.shape)
     index_len = index.numel()
 
+    if index_len == 0 or (inp.numel() == 0 and inp_shape[dim] > 0):
+        out_shape = list(inp_shape)
+        out_shape[dim] = index_len
+        return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+
+    if (
+        runtime.device.vendor_name == "nvidia"
+        and inp.is_contiguous()
+        and not (inp.is_conj() or inp.is_neg())
+        and not index.is_neg()
+        and inp_shape[dim] > 0
+        and index.dtype in (torch.int32, torch.int64)
+        and inp.dtype not in (torch.complex64, torch.complex128)
+    ):
+        out_shape = inp_shape.copy()
+        out_shape[dim] = index_len
+        out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+        inner = math.prod(inp_shape[dim + 1 :])
+        count = out.numel()
+        block = 256 if count < 65536 else 1024
+        with torch_device_fn.device(inp.device):
+            _select_dense[(triton.cdiv(count, block),)](
+                inp,
+                index,
+                out,
+                inp_shape[dim],
+                index_len,
+                inner,
+                count,
+                index.stride(0),
+                max(inp.numel(), count, index_len * index.stride(0)) >= 2**31,
+                block,
+                num_warps=4,
+            )
+        return out
+
+    # The fallback kernel uses flat offsets for the index.
+    index = index.contiguous()
     # with dim_compress
     inp = dim_compress(inp, dim)
     N = inp_shape[dim]

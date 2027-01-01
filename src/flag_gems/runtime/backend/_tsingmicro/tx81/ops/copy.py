@@ -251,7 +251,7 @@ def _expand_like(src: torch.Tensor, target_shape: torch.Size) -> torch.Tensor:
 def copy(
     template: torch.Tensor, src: torch.Tensor, *, non_blocking: Optional[bool] = False
 ):
-    logger.debug("GEMS_TSINGMICRO COPY (functional)")
+    logger.debug("GEMS_TSINGMICRO_TX81 COPY (functional)")
     out = torch.empty_strided(
         template.size(), template.stride(), dtype=template.dtype, device=template.device
     )
@@ -346,7 +346,7 @@ def _cudagraph_copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool):
 
 
 def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
-    logger.debug("GEMS_TSINGMICRO COPY_")
+    logger.debug("GEMS_TSINGMICRO_TX81 COPY_")
     if _FORCE_CUDAGRAPH:
         return _cudagraph_copy_(dst, src, non_blocking)
     if isinstance(src, (int, float, bool)):
@@ -359,6 +359,15 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         raise RuntimeError("ZeroTensors are immutable. Call clone() before copy_.")
     if src._is_zerotensor():
         return dst.zero_()
+
+    # An expanded destination maps several elements onto one memory location,
+    # so a copy would race and the result would be undefined. ATen rejects this;
+    # its device build here does not, so enforce it explicitly.
+    if dst.numel() > 1 and any(stride == 0 for stride in dst.stride()):
+        raise RuntimeError(
+            "copy_ into an expanded tensor with more than one element referring "
+            "to a single memory location is not supported"
+        )
 
     if torch._C._is_alias_of(dst, src):
         # Align with PyTorch: if metadata fully matches, this is a no-op.
@@ -453,18 +462,3 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         if precision_token is not None:
             restore_precision_mode(precision_token)
     return dst
-
-
-def contiguous_on_device(t: torch.Tensor) -> torch.Tensor:
-    """``t.contiguous()`` that always routes through the FlagGems copy kernel.
-
-    The native TXDA backend mishandles some permuted int64 copies (e.g. a 2-D
-    transpose of int64 data), so op implementations must not rely on aten
-    ``contiguous()``/``copy_`` when the FlagGems dispatcher may be inactive
-    (direct ``flag_gems.<op>`` function calls).
-    """
-    if t.is_contiguous():
-        return t
-    out = torch.empty(t.shape, dtype=t.dtype, device=t.device)
-    copy_(out, t, False)
-    return out

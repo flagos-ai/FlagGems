@@ -47,6 +47,8 @@ from flag_gems.utils.libentry import (
 )
 
 libentry_mod = importlib.import_module("flag_gems.utils.libentry")
+
+
 cost_model_mod = importlib.import_module("flag_gems.flagtune.inference.cost_model")
 flagtune_runtime_mod = importlib.import_module("flag_gems.runtime.flagtune")
 _REAL_ENSURE_PROPOSER = cost_model_mod.ensure_proposer
@@ -76,15 +78,157 @@ def isolate_cost_model_state(monkeypatch):
     )
 
 
-def test_libentry_uses_platform_appropriate_lock():
+def test_entry_explicit_constexpr_value_is_in_do_not_specialize_key():
+    # Triton still specializes explicit constexpr objects on a parameter with
+    # do_not_specialize. Different values must not hit LibEntry's old binary.
+    entry = SimpleNamespace(divisibility=16)
+
+    def key(value):
+        return libentry_mod.LibEntry.key(entry, [], [value], [])
+
+    assert key(tl.constexpr(16)) != key(tl.constexpr(32))
+    assert key(tl.constexpr(32)) == key(tl.constexpr(32))
+    assert key(tl.constexpr(True)) != key(tl.constexpr(1))
+    assert key(16) == key(32)
+    assert key(tl.constexpr(16)) != key(16)
+
+
+def test_entry_explicit_constexpr_dispatch_separates_constants(monkeypatch):
+    @triton.jit(do_not_specialize=["scale"])
+    def kernel(output, scale):
+        pass
+
+    entry = libentry_mod.LibEntry(kernel)
+    monkeypatch.setattr(libentry_mod.torch_device_fn, "current_device", lambda: "cpu")
+    compiled = []
+
+    class Compiled:
+        def __getitem__(self, grid):
+            return lambda *args: None
+
+    def compile_kernel(*args, **kwargs):
+        result = Compiled()
+        compiled.append(result)
+        return result
+
+    monkeypatch.setattr(kernel, "run", compile_kernel)
+    first, _ = entry.run(7, tl.constexpr(16), grid=(1,))
+    second, _ = entry.run(7, tl.constexpr(32), grid=(1,))
+    again, _ = entry.run(7, tl.constexpr(16), grid=(1,))
+    assert first is again and first is not second
+    assert len(compiled) == len(entry._cpu_cache) == 2
+
+
+def test_libentry_uses_process_local_lock():
     if flag_gems.vendor_name == "ascend":
         assert softmax_kernel_inner.lock is libentry_mod._ASCEND_FIRST_RUN_LOCK
-        return
-    if sys.platform == "darwin":
-        expected_lock_type = type(threading.Lock())
     else:
-        expected_lock_type = type(multiprocessing.Lock())
-    assert type(softmax_kernel_inner.lock) is expected_lock_type
+        assert type(softmax_kernel_inner.lock) is type(threading.Lock())
+
+
+def test_libentry_replaces_inherited_lock(monkeypatch):
+    monkeypatch.setattr(libentry_mod, "_new_entry_lock", threading.Lock)
+    entry = libentry()(softmax_kernel_inner.jit_function)
+    inherited_lock = entry.lock
+    inherited_lock.acquire()
+    entry._lock_pid = -1
+    entry._cpu_cache["old-process"] = object()
+    entry._ensure_process_lock()
+    assert entry.lock is not inherited_lock
+    assert entry.lock.acquire(blocking=False)
+    entry.lock.release()
+    inherited_lock.release()
+    assert not entry._cpu_cache
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(), reason="requires fork"
+)
+@pytest.mark.parametrize("vendor", ["nvidia", "ascend"])
+def test_libentry_fork_child_first_calls_share_one_lock(monkeypatch, vendor):
+    monkeypatch.setattr(libentry_mod.device, "vendor_name", vendor)
+    # Exercise the real run/initialization path without touching a device runtime.
+    entry = object.__new__(libentry_mod.LibEntry)
+    entry.lock = libentry_mod._new_entry_lock()
+    entry._lock_pid = os.getpid()
+    entry._cache_binding = True
+    entry._flagtune_state = object()
+    clears = []
+
+    class CountingCache(dict):
+        def clear(self):
+            clears.append(id(self))
+            # Let the other first caller reach the initialization guard.
+            time.sleep(0.01)
+            super().clear()
+
+    entry.kernel_cache = (CountingCache(old=1),)
+    entry._cpu_cache = CountingCache(old=1)
+    entry._launch_plans = CountingCache(old=1)
+    entry._run_cached = lambda args, kwargs: id(entry.lock)
+    inherited_lock = entry.lock
+    inherited_lock.acquire()
+    ctx = multiprocessing.get_context("fork")
+    receiver, sender = ctx.Pipe(duplex=False)
+
+    def child():
+        barrier = threading.Barrier(2)
+        results = []
+
+        def first_call():
+            barrier.wait(timeout=5)
+            results.append(entry.run(grid=(1,)))
+
+        workers = [threading.Thread(target=first_call) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5)
+        sender.send(
+            (
+                results,
+                clears,
+                entry.lock is not inherited_lock
+                and (
+                    vendor != "ascend"
+                    or entry.lock is libentry_mod._ASCEND_FIRST_RUN_LOCK
+                ),
+                entry._lock_pid == os.getpid(),
+                entry._flagtune_state is None,
+                all(
+                    not cache
+                    for cache in (
+                        *entry.kernel_cache,
+                        entry._cpu_cache,
+                        entry._launch_plans,
+                    )
+                ),
+            )
+        )
+        sender.close()
+
+    process = ctx.Process(target=child)
+    try:
+        # The child must also replace an inherited initialization gate.
+        with libentry_mod._PROCESS_INIT_LOCK:
+            process.start()
+        sender.close()
+        assert receiver.poll(15), "child initialization did not complete"
+        results, clears, fresh_lock, fresh_pid, reset_tune, empty_caches = (
+            receiver.recv()
+        )
+        process.join(timeout=5)
+        assert process.exitcode == 0
+        assert len(results) == 2 and results[0] == results[1]
+        assert len(clears) == 3 and len(set(clears)) == 3
+        assert fresh_lock and fresh_pid and reset_tune and empty_caches
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+        receiver.close()
+        sender.close()
+        inherited_lock.release()
 
 
 # not_raises is copied from https://gist.github.com/oisinmulvihill/45c14271fad7794a4a52516ecb784e69
@@ -694,7 +838,6 @@ def softmax_kernel_inner(
             offset += TILE_N
 
 
-@pytest.mark.skipif(flag_gems.vendor_name == "kunlunxin", reason="Issue #2825")
 def test_decorator_cascade():
     # to test inner decorator can use arguments supplied by outer decorator
     # and grid function can use arguments supplied by all the decorator
@@ -703,14 +846,12 @@ def test_decorator_cascade():
         _ = softmax_inner_decorator_cascade(x, dim=2)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name == "kunlunxin", reason="Issue #2825")
 def test_pass_kernel_arg_via_kw():
     x = torch.randn((128, 128, 128), device=flag_gems.device)
     with not_raises(KeyError):
         _ = softmax_inner_pass_kernel_arg_via_kw(x, dim=2)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name == "kunlunxin", reason="Issue #2825")
 def test_kernel_arg_apply_default():
     x = torch.randn((128, 128, 128), device=flag_gems.device)
     with not_raises(KeyError):
@@ -744,7 +885,6 @@ def run_two_threads():
         fs[i].join()
 
 
-@pytest.mark.skipif(flag_gems.vendor_name == "kunlunxin", reason="Issue #2825")
 def test_threadsafety():
     for i in range(100):
         with not_raises(Exception):
@@ -771,6 +911,8 @@ class ResolvedDescriptor:
 def descriptor_module(monkeypatch):
     module = SimpleNamespace(TensorDescriptor=ResolvedDescriptor)
     monkeypatch.setitem(sys.modules, "triton.tools.tensor_descriptor", module)
+    # `_descriptor_cache_key` memoizes the resolved descriptor type; drop the
+    # memoized value so the patched module is actually used (test isolation).
     monkeypatch.setattr(libentry_mod, "_TENSOR_DESCRIPTOR_TYPE", None)
     return module
 
@@ -789,6 +931,7 @@ def test_descriptor_cache_key_uses_resolved_type(descriptor_module):
 
 
 def test_descriptor_cache_key_without_descriptor_module(monkeypatch):
+    monkeypatch.setattr(libentry_mod, "_TENSOR_DESCRIPTOR_TYPE", None)
     monkeypatch.setitem(sys.modules, "triton.tools.tensor_descriptor", None)
     monkeypatch.setattr(libentry_mod, "_TENSOR_DESCRIPTOR_TYPE", None)
     value = object()
@@ -1839,6 +1982,88 @@ def test_strict_prune_rejects_illegal_launches(monkeypatch, mode):
     assert kernel.nargs is None
 
 
+class BackendCompilerError(libentry_mod._TritonError):
+    """A backend compiler's own failure type, outside RuntimeError.
+
+    FlagTree ascend raises MLIRCompilationError this way for bishengir's
+    "cc overflow", after auto-multi-buffer and code motion have both been
+    retried off.
+    """
+
+
+requires_triton_error = pytest.mark.skipif(
+    libentry_mod._TritonError is RuntimeError,
+    reason="this Triton layout exposes no triton.errors.TritonError",
+)
+
+
+@requires_triton_error
+def test_bench_treats_backend_compile_error_as_non_candidate(monkeypatch):
+    """A config the backend compiler rejects must not abort tuning.
+
+    Issue #11814: addmm's 256x256x256 candidate overflows the 910C AI-core UB
+    on a column-major weight, and the resulting TritonError escaped `bench()`,
+    killing vLLM's whole engine during warmup.
+    """
+    rejected = triton.Config({"BLOCK": 32})
+    legal = triton.Config({"BLOCK": 16})
+    kernel = _single_run_tuner(monkeypatch, [rejected, legal])
+    launches = []
+
+    def measure(*args, config, **kwargs):
+        if config.kwargs == rejected.kwargs:
+            raise BackendCompilerError("cc overflow, requires 2097152 bits")
+        return [float(config.kwargs["BLOCK"])] * 3
+
+    def launch(*args, **kwargs):
+        launches.append(kwargs["BLOCK"])
+        return kwargs["BLOCK"]
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+    monkeypatch.setattr(kernel.fn, "run", launch)
+
+    assert kernel.run(16) == 16
+    assert launches == [16]
+    assert kernel.nargs is None
+
+
+def test_bench_still_raises_backend_compile_error_when_strict(monkeypatch):
+    """Strict benchmarking reports the compile failure instead of hiding it.
+
+    The cost model turns strictness on while it measures, so a compile error
+    must stay visible there rather than silently collapse to inf.
+    """
+    rejected = triton.Config({"BLOCK": 32})
+    legal = triton.Config({"BLOCK": 16})
+    kernel = _single_run_tuner(monkeypatch, [rejected, legal])
+    kernel._flagtune_strict_benchmark = True
+
+    def measure(*args, config, **kwargs):
+        raise BackendCompilerError("cc overflow, requires 2097152 bits")
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+
+    with pytest.raises(BackendCompilerError, match="cc overflow"):
+        kernel.run(16)
+
+
+def _single_run_tuner(monkeypatch, configs):
+    """A libtuner whose caches are in-memory so one run exercises bench()."""
+
+    # The tuner binds its ConfigCache at construction time, so swap the module
+    # cache first: a kernel defined earlier in the session with the same source
+    # and configs would otherwise hand this tuner a warm best-config entry and
+    # skip bench() altogether.
+    monkeypatch.setattr(libentry_mod, "libcache", defaultdict(dict))
+
+    @libtuner(configs, key=["M"])
+    @triton.jit
+    def kernel(M, BLOCK: tl.constexpr):
+        pass
+
+    return kernel
+
+
 @pytest.fixture
 def strict_cost_model_tuner(monkeypatch):
     monkeypatch.delenv("USE_FLAGTUNE", raising=False)
@@ -2330,6 +2555,37 @@ def test_cost_model_protocol_stays_explicit():
     )
 
 
+def test_replay_refinement_remeasures_close_configs_without_reusing_screen():
+    screen = object()
+    long_replay = object()
+    tuner = SimpleNamespace(
+        do_bench=screen,
+        _replay_final=SimpleNamespace(benchmark=long_replay),
+        seen_tuned_metas={"screened": (1.0, 1.0, 1.0)},
+    )
+    screened_metas = tuner.seen_tuned_metas
+    timings = {
+        "first": (1.0, 1.0, 1.0),
+        "close": (1.02, 1.02, 1.02),
+        "slow": (1.04, 1.04, 1.04),
+    }
+    calls = []
+
+    def bench(*args, config, **kwargs):
+        assert tuner.do_bench is long_replay
+        assert "screened" not in tuner.seen_tuned_metas
+        calls.append(config)
+        latency = 1.1 if config == "first" else 1.0
+        return (latency, latency, latency)
+
+    tuner._bench = bench
+    assert LibTuner._refine_replay(tuner, "first", timings, (), {}) == "close"
+    assert calls == ["first", "close"]
+    assert tuner.do_bench is screen
+    assert tuner.seen_tuned_metas is screened_metas
+    assert timings["close"] == (1.02, 1.02, 1.02)
+
+
 def test_replay_fallback_reuses_event_config_cache_namespace(monkeypatch):
     """Use the historical event cache when replay resolution falls back to event."""
 
@@ -2778,10 +3034,6 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "mthreads",
-    reason="Issue #2826: Cannot re-initialize MUSA in forked subprocess",
-)
-@pytest.mark.skipif(
     flag_gems.vendor_name == "metax",
     reason="Issue #2827: It's not stable in full test though it's passed by single test",
 )
@@ -2909,3 +3161,42 @@ def test_libcache_concurrent_write_on_signal():
                 cache_path.unlink()
             except sqlite3.Error:
                 pass
+
+
+@pytest.mark.parametrize("phase", ["launch", "pre_hook", "policy"])
+def test_tuner_releases_input_after_failure(monkeypatch, phase):
+    """Failed compile/tuning/launch calls cannot retain caller-owned storage."""
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected tuner failure")
+
+    config = triton.Config(
+        {"BLOCK": 16}, pre_hook=fail if phase == "pre_hook" else None
+    )
+
+    class FakeFn:
+        @staticmethod
+        def run(*args, **kwargs):
+            return fail()
+
+    class FakeTuner:
+        arg_names = ["x"]
+        configs = [config]
+        fn = FakeFn()
+        best_config = None
+
+    if phase == "policy":
+        monkeypatch.setattr(
+            libentry_mod, "_supports_flagtune_cost_model", lambda _: True
+        )
+        monkeypatch.setattr(cost_model_mod, "_COST_MODEL_DISABLED_OPS", {"failure"})
+        monkeypatch.setattr(cost_model_mod, "failure_key", fail)
+    tuner = FakeTuner()
+    tensor = torch.ones(16)
+    reference = weakref.ref(tensor)
+    with pytest.raises(RuntimeError, match="injected tuner failure"):
+        LibTuner.run(tuner, tensor)
+    assert tuner.nargs is None
+    del tensor
+    gc.collect()
+    assert reference() is None
