@@ -49,6 +49,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 logger = logging.getLogger(__name__)
 
 # Full-tile size (elements), identical for every dtype so all specializations
@@ -142,6 +144,9 @@ def less_equal_scalar_(A, B):
     if n == 0:
         return A
     a = A.view(-1)  # zero-copy flat view: writes land in A's own storage
+    # ATen converts an integral scalar to the tensor dtype before comparing,
+    # wrapping out-of-range values (uint8 <= -3 compares against 253).
+    B = wrap_scalar_to_dtype(B, A.dtype)
     cap = _BLOCK_F32 if A.dtype == torch.float32 else _BLOCK_F16
     pow2 = 1 << (n.bit_length() - 1)  # largest power of two <= n
     block = cap if cap < pow2 else pow2

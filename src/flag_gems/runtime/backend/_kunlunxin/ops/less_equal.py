@@ -12,6 +12,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.ops.less_equal_ import less_equal_ as _generic_less_equal_
 from flag_gems.runtime import device
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -364,6 +365,10 @@ def less_equal_func_scalar(x, y):
 
 def less_equal_scalar(A, B):
     logger.debug("GEMS_KUNLUNXIN LESS_EQUAL_SCALAR")
+    # A Python scalar is a wrapped number: convert it to the tensor dtype
+    # before comparing (ATen semantics, e.g. a uint8 tensor against -3
+    # compares against 253). The generic entry point already does this.
+    B = wrap_scalar_to_dtype(B, A.dtype)
     # Fast paths below (same two-stage recipe as the closed le_scalar family:
     # saturating fp32 store + vendor fp32->bool conversion, no i1 ever
     # materialized). Generic path otherwise, unchanged behavior.
