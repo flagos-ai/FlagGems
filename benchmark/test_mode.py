@@ -36,6 +36,22 @@ MODE_DTYPES = [
     for dtype in consts.INT_DTYPES + consts.FLOAT_DTYPES
 ]
 
+MODE_BACKWARD_DTYPES = [
+    pytest.param(
+        dtype,
+        marks=pytest.mark.skipif(
+            flag_gems.vendor_name == "mthreads"
+            and dtype in (torch.float16, torch.bfloat16),
+            reason=(
+                "MThreads native torch.mode raises 'MUSA error: misaligned address' "
+                "during repeated benchmarking for FP16/BF16; skip these dtypes "
+                "pending a native backend fix."
+            ),
+        ),
+    )
+    for dtype in consts.FLOAT_DTYPES
+]
+
 
 class ModeBenchmark(base.GenericBenchmark2DOnly):
     def set_dtypes(self, user_desired_dtypes):
@@ -105,7 +121,6 @@ def _mode_backward_gems(inp, dim=-1):
 
 
 @pytest.mark.mode_backward
-@pytest.mark.mode
 @pytest.mark.skip_native(
     vendors=["enflame"],
     reason=(
@@ -113,7 +128,7 @@ def _mode_backward_gems(inp, dim=-1):
         "(topsatenMode requires int32 indices), so there is no native baseline"
     ),
 )
-@pytest.mark.parametrize("dtype", consts.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", MODE_BACKWARD_DTYPES)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
