@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-__iand__.Tensor for Ascend: route to the tuned in-place AND kernel.
+"""Ascend ``__iand__`` overrides for the tensor and scalar overloads.
 
 ``__iand__.Tensor`` and ``bitwise_and_.Tensor`` are the same ATen operation's
 two overloads.  The generic ``__iand__`` module imports
@@ -23,10 +22,6 @@ and never reaches ``_ascend.ops.bitwise_and_tensor_`` (0.18-0.76x of ATen in the
 baseline).  Same-shape contiguous pairs dispatch to the Ascend kernel; every
 other layout keeps the generic pointwise fallback, whose broadcast support is
 broader than the Ascend strided kernel's.
-"""
-
-"""
-__iand___scalar for Ascend: keep the Ascend bitwise_and_scalar_ kernel.
 
 The generic ``__iand__`` module imports ``bitwise_and_scalar_`` from
 ``flag_gems.ops.bitwise_and`` at import time, so on Ascend the scalar branch of
@@ -60,6 +55,7 @@ def __iand___tensor(self, other):
     ):
         return bitwise_and_tensor_(self, other)
     return _generic_bitwise_and_(self, other)
+
 
 def __iand___scalar(self, other):
     logger.debug("GEMS_ASCEND __IAND___SCALAR")
