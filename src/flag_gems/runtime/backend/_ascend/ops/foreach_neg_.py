@@ -438,6 +438,12 @@ def foreach_neg_(self):
                 groups[dtype] = bucket = []
             bucket.append((t, n))
         else:
+            if torch._debug_has_internal_overlap(t) == 1:
+                raise RuntimeError(
+                    "unsupported operation: more than one element of the "
+                    "written-to tensor refers to a single memory location. "
+                    "Please clone() the tensor before performing the operation."
+                )
             views.append(t)
     for t in views:
         _neg_view(t)

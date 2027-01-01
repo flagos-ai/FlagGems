@@ -196,8 +196,8 @@ def is_flat_addressable(t: torch.Tensor) -> bool:
     This is ``is_non_overlapping_and_dense``: the storage span equals ``numel``,
     which is precisely what flat indexing assumes.  A transposed but dense
     tensor qualifies -- its elements are visited in memory order, and the
-    output allocated by ``empty_like`` carries the same stride, so the flat
-    mapping stays element-wise correct.
+    output must carry the same stride so the flat mapping stays element-wise
+    correct.
 
     Computed here instead of calling ``torch.ops.aten`` to avoid a dispatcher
     round trip on the hot path; verified to agree with the ATen predicate on
@@ -223,6 +223,23 @@ def is_flat_addressable(t: torch.Tensor) -> bool:
     return True
 
 
+def _empty_unary_out(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Allocate a foreach-unary output covering ``t``'s dense storage slots.
+
+    ``torch.empty_like`` reproduces a dense non-contiguous tensor's stride on
+    CUDA/CPU, but Ascend's ``torch_npu`` returns a base-format (contiguous)
+    tensor instead.  The flat kernel walks ``t``'s storage order, so a
+    contiguous result would place the values in the wrong logical positions
+    for transposed/permuted inputs.  Request the strides explicitly for those
+    dense views; contiguous and staged inputs keep the cheaper ``empty_like``.
+    """
+    if t.is_contiguous():
+        if dtype == t.dtype:
+            return torch.empty_like(t)
+        return torch.empty_like(t, dtype=dtype)
+    return torch.empty_strided(t.shape, t.stride(), dtype=dtype, device=t.device)
+
+
 def has_internal_overlap(t: torch.Tensor) -> bool:
     """True when several logical elements provably alias one memory location.
 
@@ -246,7 +263,10 @@ def group_by_device_dtype(
 
 
 def _pick_block(
-    numels: Sequence[int], max_programs: int = 1 << 18, start: int = 1024
+    numels: Sequence[int],
+    max_programs: int = 1 << 18,
+    start: int = 1024,
+    ascend_tile: bool = False,
 ) -> int:
     """Block size balancing per-program work against the 2D grid size.
 
@@ -270,6 +290,15 @@ def _pick_block(
     """
     nt = len(numels)
     max_numel = max(numels)
+    if ascend_tile and _runtime_device.vendor_name == "ascend":
+        # Ascend pays a noticeable per-program cost, so use the largest tile
+        # that compiles for the generic unary bodies (8192 lanes) instead of
+        # the smallest one that keeps the grid under max_programs.  Small
+        # tensors keep the 1024 floor to avoid wasting lanes.
+        block = 1024
+        while block < 8192 and block < max_numel:
+            block *= 2
+        return block
     for block in (1024, 2048, 4096, 8192, 16384):
         if block < start:
             continue
@@ -279,6 +308,11 @@ def _pick_block(
 
 
 _PACK_DTYPES = frozenset((torch.float16, torch.bfloat16))
+
+# The four-wide packed unary kernel is much slower than the element kernel on
+# Ascend (it splits/repacks 16-bit words with shifts and expands each fn call
+# four times per lane), so keep the element-indexed body there.
+_UNARY_PACK_OK = _runtime_device.vendor_name != "ascend"
 
 # A packed word is split by bitcasting a 16-bit value, which the XPU lowering
 # cannot carry for bf16 (``TritonXPUDtypeConvert`` fails with "Cannot bitcast
@@ -465,31 +499,46 @@ def foreach_unary_kernel(
 
     idx = offset + tl.arange(0, BLOCK)
     if (in_v & 15) == 0 and (out_v & 15) == 0:
-        in_ptr = tl.multiple_of(in_v.to(tl.pointer_type(IN_DT)), 16)
-        out_ptr = tl.multiple_of(out_v.to(tl.pointer_type(OUT_DT)), 16)
+        in_ptr = tl.multiple_of(_unary_storage_pointer(in_v, IN_DT), 16)
+        out_ptr = tl.multiple_of(_unary_storage_pointer(out_v, OUT_DT), 16)
         if offset + BLOCK <= n_elements:
             x = tl.load(in_ptr + idx)
-            tl.store(out_ptr + idx, fn(x.to(OUT_DT)).to(OUT_DT))
+            if _ASCEND_BOOL_BYTE_STORAGE and IN_DT == tl.int1:
+                x = x.to(tl.int1)
+            y = fn(x.to(OUT_DT)).to(OUT_DT)
+            if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+                y = y.to(tl.uint8)
+            tl.store(out_ptr + idx, y)
         else:
             # Last chunk of a tensor: keep the masked path.  Programs past a
             # shorter tensor's count land here too and touch nothing.
             mask = idx < n_elements
             x = tl.load(in_ptr + idx, mask=mask, other=0)
-            tl.store(out_ptr + idx, fn(x.to(OUT_DT)).to(OUT_DT), mask=mask)
+            if _ASCEND_BOOL_BYTE_STORAGE and IN_DT == tl.int1:
+                x = x.to(tl.int1)
+            y = fn(x.to(OUT_DT)).to(OUT_DT)
+            if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+                y = y.to(tl.uint8)
+            tl.store(out_ptr + idx, y, mask=mask)
     else:
         # Sliced or otherwise unaligned tensor: no vector access is available,
         # so run exactly the loop this kernel has always run.
-        in_ptr = in_v.to(tl.pointer_type(IN_DT))
-        out_ptr = out_v.to(tl.pointer_type(OUT_DT))
+        in_ptr = _unary_storage_pointer(in_v, IN_DT)
+        out_ptr = _unary_storage_pointer(out_v, OUT_DT)
         mask = idx < n_elements
         x = tl.load(in_ptr + idx, mask=mask, other=0)
+        if _ASCEND_BOOL_BYTE_STORAGE and IN_DT == tl.int1:
+            x = x.to(tl.int1)
         # The value is promoted to the output dtype *before* the math runs,
         # which is what ``pointwise_dynamic`` does for its scalar functions.
         # Those functions commonly end in ``.to(x.dtype)``, so handing them an
         # unpromoted integer would truncate the result: ``log1p`` on int64
         # measured 0.693 of error until the promotion was moved ahead of the
         # call.
-        tl.store(out_ptr + idx, fn(x.to(OUT_DT)).to(OUT_DT), mask=mask)
+        y = fn(x.to(OUT_DT)).to(OUT_DT)
+        if _ASCEND_BOOL_BYTE_STORAGE and OUT_DT == tl.int1:
+            y = y.to(tl.uint8)
+        tl.store(out_ptr + idx, y, mask=mask)
 
 
 @triton.jit
@@ -686,6 +735,16 @@ _ASCEND_BOOL_BYTE_STORAGE = tl.constexpr(_runtime_device.vendor_name == "ascend"
 
 @triton.jit
 def _binary_storage_pointer(raw, DT: tl.constexpr):
+    if _ASCEND_BOOL_BYTE_STORAGE and DT == tl.int1:
+        return raw.to(tl.pointer_type(tl.uint8))
+    else:
+        return raw.to(tl.pointer_type(DT))
+
+
+@triton.jit
+def _unary_storage_pointer(raw, DT: tl.constexpr):
+    # Same bool-byte escape as ``_binary_storage_pointer``: a ``ptr<i1>``
+    # produced by ``int_to_ptr`` crashes Ascend's TritonToLinalg pass.
     if _ASCEND_BOOL_BYTE_STORAGE and DT == tl.int1:
         return raw.to(tl.pointer_type(tl.uint8))
     else:
@@ -1795,7 +1854,7 @@ def _launch_group(
     max_numel = max(numels)
     if max_numel == 0:
         return
-    block = _pick_block(numels)
+    block = _pick_block(numels, ascend_tile=True)
 
     nt = len(srcs)
     # One flat Python list -> one tensor -> one H2D transfer.  Building this as
@@ -1823,6 +1882,12 @@ def _launch_group(
     # plain ints give the same ceiling division.
     grid = (nt, -(-max_numel // block))
     if is_complex:
+        # Ascend's unified buffer cannot hold the register pressure of complex
+        # transcendentals (e.g. acos, exp) at BLOCK=1024: BiShengIR reports UB
+        # overflow during ConvertLinalgIRToBinary.  Capping at 256 fits within
+        # the 1572864-bit on-chip limit measured on the CI runner.
+        if _runtime_device.vendor_name == "ascend":
+            block = min(block, 256)
         real_dtype = _COMPLEX_TO_REAL[in_dtype]
         acc = tl.float32 if real_dtype is not torch.float64 else tl.float64
         kernel = (
@@ -1836,7 +1901,7 @@ def _launch_group(
     else:
         kernel = (
             foreach_unary_kernel_p4
-            if _pack_ok((in_dtype, dsts[0].dtype), max_numel, values)
+            if _UNARY_PACK_OK and _pack_ok((in_dtype, dsts[0].dtype), max_numel, values)
             else foreach_unary_kernel
         )
         _launch_executor_kernel(
@@ -1968,21 +2033,23 @@ def foreach_unary(
         # False just falls through to the full predicate, so the boolean is
         # unchanged.  ``_IS_CONTIGUOUS`` is the module-level unbound descriptor
         # defined with the grouping helpers below.
-        if uniform and (
-            all(map(_IS_CONTIGUOUS, tensors)) or all(map(is_flat_addressable, tensors))
-        ):
+        all_contiguous = uniform and all(map(_IS_CONTIGUOUS, tensors))
+        if uniform and (all_contiguous or all(map(is_flat_addressable, tensors))):
             if inplace:
                 # Flat implies non-overlapping and dense, so the overlap probe
                 # cannot change the answer and no staging copy is needed.
                 _launch_group(tensors, tensors, kernel_fn, dtype, device, False)
                 return tensors
-            if out_dtype == dtype:
-                # One-argument form: it skips the keyword's dispatch work and
-                # allocates the identical tensor whenever the output dtype is
-                # the input's, which is the float case.
-                dsts = list(map(torch.empty_like, tensors))
+            if all_contiguous:
+                if out_dtype == dtype:
+                    # One-argument form: it skips the keyword's dispatch work
+                    # and allocates the identical tensor whenever the output
+                    # dtype is the input's, which is the float case.
+                    dsts = list(map(torch.empty_like, tensors))
+                else:
+                    dsts = [torch.empty_like(t, dtype=out_dtype) for t in tensors]
             else:
-                dsts = [torch.empty_like(t, dtype=out_dtype) for t in tensors]
+                dsts = [_empty_unary_out(t, out_dtype) for t in tensors]
             _launch_group(tensors, dsts, kernel_fn, dtype, device, False)
             return dsts
 
@@ -2027,20 +2094,14 @@ def foreach_unary(
             src = t if flat else t.contiguous()
             if src is not t:
                 _STATS.staged_inputs += 1
-            # empty_like reproduces PyTorch's foreach output stride policy: it
-            # keeps a dense tensor's stride (so transposed inputs give
-            # transposed outputs) and normalizes everything else to contiguous.
+            # The output keeps a dense tensor's stride (transposed inputs give
+            # transposed outputs) so the flat kernel's storage-order store maps
+            # back to the right logical positions on every backend.
             # One allocation per tensor, not one packed buffer plus unbind, is
             # also what keeps aliasing observable-equivalent to ATen: no two
             # outputs of a call share a storage (checked on two 4x4,
             # mixed-shape, transposed, zero-dim and one-element lists).
-            if out_dtype == src.dtype:
-                # The one-argument form is measurably cheaper (it skips the
-                # keyword's dispatch work) and allocates the identical tensor
-                # when the output dtype is the input's -- the float case.
-                dst = torch.empty_like(src)
-            else:
-                dst = torch.empty_like(src, dtype=out_dtype)
+            dst = _empty_unary_out(src, out_dtype)
             results.append(dst)
             dsts.append(dst)
         srcs.append(src)
@@ -2122,16 +2183,9 @@ def _foreach_unary_grouped(
             src = t if flat else t.contiguous()
             if src is not t:
                 _STATS.staged_inputs += 1
-            # empty_like reproduces PyTorch's foreach output stride policy: it
-            # keeps a dense tensor's stride (so transposed inputs give
-            # transposed outputs) and normalizes everything else to contiguous.
-            if out_dtype == src.dtype:
-                # The one-argument form is measurably cheaper (it skips the
-                # keyword's dispatch work) and allocates the identical tensor
-                # when the output dtype is the input's -- the float case.
-                dst = torch.empty_like(src)
-            else:
-                dst = torch.empty_like(src, dtype=out_dtype)
+            # Keep a dense tensor's stride (transposed inputs give transposed
+            # outputs) so flat storage-order stores stay element-wise correct.
+            dst = _empty_unary_out(src, out_dtype)
             results[i] = dst
 
         bucket = buckets.get(key)

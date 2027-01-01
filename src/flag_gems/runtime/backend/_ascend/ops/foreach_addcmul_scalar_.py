@@ -386,20 +386,26 @@ def _direct_launch(jit_fn, tag, vals, tensors, ptrs, nl, exact, grid):
         except Exception:
             return False
         _LAUNCH_CACHE[key] = ck
-    stream = _driver.active.get_current_stream(dev)
-    md = ck.launch_metadata(grid, stream, *vals)
-    ck.foreach_addcmul_scalar_(
-        grid[0],
-        1,
-        1,
-        stream,
-        ck.function,
-        ck.packed_metadata,
-        md,
-        _knobs.runtime.launch_enter_hook,
-        _knobs.runtime.launch_exit_hook,
-        *vals,
-    )
+    try:
+        stream = _driver.active.get_current_stream(dev)
+        md = ck.launch_metadata(grid, stream, *vals)
+        ck.run(
+            grid[0],
+            1,
+            1,
+            stream,
+            ck.function,
+            ck.packed_metadata,
+            md,
+            _knobs.runtime.launch_enter_hook,
+            _knobs.runtime.launch_exit_hook,
+            *vals,
+        )
+    except Exception:
+        # The compiled-kernel launcher is an optimisation only; forget the
+        # cached handle and let the caller fall back to the JIT launch.
+        _LAUNCH_CACHE.pop(key, None)
+        return False
     return True
 
 

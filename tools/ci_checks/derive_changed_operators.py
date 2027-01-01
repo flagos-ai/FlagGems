@@ -60,6 +60,11 @@ TEST_FILE_RE = re.compile(r"^tests/test_(.+)\.py$")
 OPS_HELPER_OWNERS = {
     "src/flag_gems/ops/row_topk.py": "topk",
     "src/flag_gems/ops/selection_radix.py": "topk",
+    # Pure-math helper: Triton JIT complex functions used by the foreach unary
+    # executor.  It has no operator id of its own; attribute to foreach_abs so
+    # a change triggers the full unary accuracy suite (which covers all complex
+    # paths via test_accuracy_foreach_unary_complex).
+    "src/flag_gems/ops/_foreach_complex_math.py": "foreach_abs",
 }
 # Shared utility modules (e.g. src/flag_gems/utils/foreach.py). They have no
 # operator id of their own; they are attributed to the ops modules that import

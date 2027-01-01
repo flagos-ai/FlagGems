@@ -155,6 +155,7 @@ def _contig_tile(
     EVEN: tl.constexpr,
     IS_F64: tl.constexpr,
     IS_INT: tl.constexpr,
+    IS_BOOL: tl.constexpr,
     NATIVE: tl.constexpr,
 ):
     offs = (t - lo) * BLOCK + tl.arange(0, BLOCK)
@@ -163,7 +164,11 @@ def _contig_tile(
     else:
         mask = offs < n
         x = tl.load(ptr + offs, mask=mask, other=0)
-    if IS_INT:
+    if IS_BOOL:
+        # ATen defines bool + bool as logical or, and the bool storage byte
+        # must be canonical 0/1 (an arithmetic add would store 2 for True+True).
+        y = ((x != 0) | (s != 0)).to(ptr.dtype.element_ty)
+    elif IS_INT:
         y = x + s
     elif IS_F64:
         y = x + s.to(tl.float64)
@@ -200,6 +205,7 @@ def _fused_contig_add(
     EVEN: tl.constexpr,
     IS_F64: tl.constexpr,
     IS_INT: tl.constexpr,
+    IS_BOOL: tl.constexpr,
     NATIVE: tl.constexpr,
 ):
     ptrs = (p0, p1, p2, p3)
@@ -223,6 +229,7 @@ def _fused_contig_add(
                     EVEN=EVEN,
                     IS_F64=IS_F64,
                     IS_INT=IS_INT,
+                    IS_BOOL=IS_BOOL,
                     NATIVE=NATIVE,
                 )
 
@@ -252,6 +259,7 @@ def _strided_add_kernel(
     RANK: tl.constexpr,
     IS_F64: tl.constexpr,
     IS_INT: tl.constexpr,
+    IS_BOOL: tl.constexpr,
     NATIVE: tl.constexpr,
 ):
     shapes = (sh0, sh1, sh2, sh3, sh4, sh5, sh6, sh7)
@@ -270,7 +278,9 @@ def _strided_add_kernel(
             rem = rem // sz
             off += i.to(tl.int64) * st
         x = tl.load(x_ptr + off, mask=mask, other=0)
-        if IS_INT:
+        if IS_BOOL:
+            y = ((x != 0) | (s != 0)).to(x_ptr.dtype.element_ty)
+        elif IS_INT:
             y = x + s
         elif IS_F64:
             y = x + s.to(tl.float64)
@@ -333,6 +343,7 @@ def _launch_group(items, native):
     dt = first.dtype
     is_int = not dt.is_floating_point
     is_f64 = dt == torch.float64
+    is_bool = dt is torch.bool
     BLOCK = _block_for(dt, max(t.numel() for t, _ in items))
     ends = []
     cum = 0
@@ -368,10 +379,16 @@ def _launch_group(items, native):
         ends[3],
     )
     constexprs = dict(
-        G=g, BLOCK=BLOCK, EVEN=even, IS_F64=is_f64, IS_INT=is_int, NATIVE=native
+        G=g,
+        BLOCK=BLOCK,
+        EVEN=even,
+        IS_F64=is_f64,
+        IS_INT=is_int,
+        IS_BOOL=is_bool,
+        NATIVE=native,
     )
     key = _spec_key(
-        (g, BLOCK, even, is_f64, is_int, native),
+        (g, BLOCK, even, is_f64, is_int, is_bool, native),
         ptrs,
         (ns[0], ns[1], ns[2], ns[3], ends[0], ends[1], ends[2], ends[3]),
         scals,
@@ -385,6 +402,7 @@ def _launch_strided(t, s, native):
     dt = t.dtype
     is_int = not dt.is_floating_point
     is_f64 = dt == torch.float64
+    is_bool = dt is torch.bool
     BLOCK = _block_for(dt, n)
     pairs = sorted(
         ((abs(st), sz, st) for sz, st in zip(t.shape, t.stride()) if sz > 1),
@@ -423,6 +441,7 @@ def _launch_strided(t, s, native):
         RANK=rank,
         IS_F64=is_f64,
         IS_INT=is_int,
+        IS_BOOL=is_bool,
         NATIVE=native,
     )
 

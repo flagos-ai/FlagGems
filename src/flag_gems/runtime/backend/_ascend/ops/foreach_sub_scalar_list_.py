@@ -484,7 +484,7 @@ def foreach_sub_scalar_list_(self, scalars):
                         s1v = conv(per[1])
                         s2v = conv(per[2])
                         s3v = conv(per[3])
-                    _sub_quad.foreach_sub_scalar_list_(
+                    _sub_quad[(nb, 4)](
                         t0,
                         t1,
                         t2,
@@ -493,11 +493,9 @@ def foreach_sub_scalar_list_(self, scalars):
                         s1v,
                         s2v,
                         s3v,
-                        is_half,
-                        _TL_DTYPE[dt],
-                        block,
-                        grid=(nb, 4),
-                        warmup=False,
+                        HALF=is_half,
+                        OUT_DTYPE=_TL_DTYPE[dt],
+                        BLOCK=block,
                     )
                     return None
 

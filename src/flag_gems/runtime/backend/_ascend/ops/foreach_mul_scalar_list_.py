@@ -57,7 +57,9 @@ _BLOCK_STRIDED = 4096
 
 
 @triton.jit
-def _mul_contig_kernel(x_ptr, n, s, BLOCK: tl.constexpr, I64: tl.constexpr):
+def _mul_contig_kernel(
+    x_ptr, n, s, BLOCK: tl.constexpr, I64: tl.constexpr, IS_BOOL: tl.constexpr
+):
     pid = tl.program_id(0)
     if I64:
         offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
@@ -65,7 +67,11 @@ def _mul_contig_kernel(x_ptr, n, s, BLOCK: tl.constexpr, I64: tl.constexpr):
         offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     x = tl.load(x_ptr + offs, mask=mask)
-    tl.store(x_ptr + offs, x * s.to(x.dtype), mask=mask)
+    if IS_BOOL:
+        y = tl.where(s != 0, x, 0)
+    else:
+        y = (x * s).to(x.dtype)
+    tl.store(x_ptr + offs, y, mask=mask)
 
 
 @triton.jit
@@ -77,6 +83,7 @@ def _mul_fused2_kernel(
     n,
     BLOCK: tl.constexpr,
     I64: tl.constexpr,
+    IS_BOOL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if I64:
@@ -85,9 +92,17 @@ def _mul_fused2_kernel(
         offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     x = tl.load(x0 + offs, mask=mask)
-    tl.store(x0 + offs, x * s0.to(x.dtype), mask=mask)
+    if IS_BOOL:
+        y0 = tl.where(s0 != 0, x, 0)
+    else:
+        y0 = (x * s0).to(x.dtype)
+    tl.store(x0 + offs, y0, mask=mask)
     x = tl.load(x1 + offs, mask=mask)
-    tl.store(x1 + offs, x * s1.to(x.dtype), mask=mask)
+    if IS_BOOL:
+        y1 = tl.where(s1 != 0, x, 0)
+    else:
+        y1 = (x * s1).to(x.dtype)
+    tl.store(x1 + offs, y1, mask=mask)
 
 
 @triton.jit
@@ -103,6 +118,7 @@ def _mul_fused4_kernel(
     n,
     BLOCK: tl.constexpr,
     I64: tl.constexpr,
+    IS_BOOL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if I64:
@@ -113,13 +129,29 @@ def _mul_fused4_kernel(
     # One program covers the same offset range in every slot of the group, so
     # the offset vector and the tail mask are computed once for K tensors.
     x = tl.load(x0 + offs, mask=mask)
-    tl.store(x0 + offs, x * s0.to(x.dtype), mask=mask)
+    if IS_BOOL:
+        y0 = tl.where(s0 != 0, x, 0)
+    else:
+        y0 = (x * s0).to(x.dtype)
+    tl.store(x0 + offs, y0, mask=mask)
     x = tl.load(x1 + offs, mask=mask)
-    tl.store(x1 + offs, x * s1.to(x.dtype), mask=mask)
+    if IS_BOOL:
+        y1 = tl.where(s1 != 0, x, 0)
+    else:
+        y1 = (x * s1).to(x.dtype)
+    tl.store(x1 + offs, y1, mask=mask)
     x = tl.load(x2 + offs, mask=mask)
-    tl.store(x2 + offs, x * s2.to(x.dtype), mask=mask)
+    if IS_BOOL:
+        y2 = tl.where(s2 != 0, x, 0)
+    else:
+        y2 = (x * s2).to(x.dtype)
+    tl.store(x2 + offs, y2, mask=mask)
     x = tl.load(x3 + offs, mask=mask)
-    tl.store(x3 + offs, x * s3.to(x.dtype), mask=mask)
+    if IS_BOOL:
+        y3 = tl.where(s3 != 0, x, 0)
+    else:
+        y3 = (x * s3).to(x.dtype)
+    tl.store(x3 + offs, y3, mask=mask)
 
 
 @triton.jit
@@ -145,6 +177,7 @@ def _mul_strided_kernel(
     st7,
     NDIM: tl.constexpr,
     BLOCK: tl.constexpr,
+    IS_BOOL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
@@ -176,7 +209,11 @@ def _mul_strided_kernel(
     if NDIM >= 1:
         off = off + (rem % sh0) * st0
     x = tl.load(x_ptr + off, mask=mask)
-    tl.store(x_ptr + off, x * s, mask=mask)
+    if IS_BOOL:
+        y = tl.where(s != 0, x, 0)
+    else:
+        y = x * s
+    tl.store(x_ptr + off, y, mask=mask)
 
 
 def _block_for_es(es):
@@ -211,7 +248,9 @@ def _canonical_dims(t):
 
 def _launch_contig(t, n, sv, block):
     grid = ((n + block - 1) // block,)
-    _mul_contig_kernel[grid](t, n, sv, BLOCK=block, I64=n >= 2**31)
+    _mul_contig_kernel[grid](
+        t, n, sv, BLOCK=block, I64=n >= 2**31, IS_BOOL=t.dtype is torch.bool
+    )
 
 
 def _launch_strided(t, n, sv):
@@ -250,6 +289,7 @@ def _launch_strided(t, n, sv):
         pad_st[7],
         NDIM=len(shape),
         BLOCK=block,
+        IS_BOOL=t.dtype is torch.bool,
     )
 
 
@@ -277,6 +317,7 @@ def _launch_fused4(m0, m1, m2, m3, n, block):
         n,
         BLOCK=block,
         I64=n >= 2**31,
+        IS_BOOL=m0[0].dtype is torch.bool,
     )
 
 
@@ -290,6 +331,7 @@ def _launch_fused2(m0, m1, n, block):
         n,
         BLOCK=block,
         I64=n >= 2**31,
+        IS_BOOL=m0[0].dtype is torch.bool,
     )
 
 

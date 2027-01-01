@@ -344,3 +344,8 @@ def foreach_pow_scalar_(self, exponent):
         else:
             _flat_launch(t, n, exp, mode, upcast)
     return None
+
+
+# ``_FULL_CONFIG`` binds the generic wrapper object, so the registrar resolves an
+# override by that wrapper's own name (``GeneralOpRegistrar._resolve_live_override``).
+_foreach_pow__Scalar = foreach_pow_scalar_

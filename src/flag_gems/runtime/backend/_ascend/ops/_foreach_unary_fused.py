@@ -208,6 +208,12 @@ _TILE_CAP = {
     (OP_RECIP, 2): 16384,
     (OP_RECIP, 4): 16384,
     (OP_COSH, 4): 16384,
+    # ``tan`` widens to fp32 and calls libdevice ``tan``, which keeps enough
+    # live temporaries that a 16-bit 8192-lane tile overflows the 192 KiB
+    # unified buffer in the 16-slot launch (1.63 MiB required vs 1.5 MiB
+    # available); 4096 is the largest tile that compiles for both widths.
+    (OP_TAN, 2): 4096,
+    (OP_TAN, 4): 4096,
 }
 
 # Tile ceiling that also depends on the storage dtype, for the cases where two

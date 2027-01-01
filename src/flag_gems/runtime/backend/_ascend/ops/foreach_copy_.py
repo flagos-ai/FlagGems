@@ -72,7 +72,7 @@ def _direct_launch(cache, key, compiled, grid, vals):
         meta = None
         if compiled.launch_metadata is not None:
             meta = compiled.launch_metadata(grid, stream, *vals)
-        compiled.foreach_copy_(
+        compiled.run(
             grid[0],
             grid[1] if len(grid) > 1 else 1,
             1,

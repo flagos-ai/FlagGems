@@ -392,7 +392,7 @@ def _launch_flat_group(dtype, n, group):
                 _FAST_CACHE.pop(key, None)
         ck = _log2_flat1[(nc,)](t, n, tile, even)
         try:
-            _FAST_CACHE[key] = (ck.foreach_log2_, ck.function, ck.packed_metadata)
+            _FAST_CACHE[key] = (ck.run, ck.function, ck.packed_metadata)
         except Exception:
             pass
         return
@@ -437,7 +437,7 @@ def _launch_flat_group(dtype, n, group):
                 _FAST_CACHE.pop(key, None)
         ck = _log2_flat_fused[(nt, nc)](*args, n, nt, tile, even)
         try:
-            _FAST_CACHE[key] = (ck.foreach_log2_, ck.function, ck.packed_metadata)
+            _FAST_CACHE[key] = (ck.run, ck.function, ck.packed_metadata)
         except Exception:
             pass
 

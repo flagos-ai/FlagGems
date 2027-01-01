@@ -235,10 +235,11 @@ def test_foreach_norm_backward_empty(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_norm_backward_mixed_dtypes(dtype):
     """A list mixing the parametrised dtype with fp32 keeps both exact."""
-    if flag_gems.vendor_name == "enflame" and dtype == torch.float32:
+    if not utils.fp64_is_supported and dtype == torch.float32:
         pytest.skip(
-            "enflame GCU has no native FP64 arithmetic; the float32 entry pairs "
-            "with a torch.float64 tensor whose reduction cannot run on this backend"
+            "this backend has no native FP64 arithmetic; the float32 entry "
+            "pairs with a torch.float64 tensor whose reduction cannot run on "
+            "this backend"
         )
     other = torch.float32 if dtype != torch.float32 else torch.float64
     xs = [

@@ -40,6 +40,7 @@ except ImportError:  # older triton / flagtree builds without knobs
     knobs = None
 
 from flag_gems.ops.zero import _launch_zero_kernel
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils.foreach import (
@@ -75,6 +76,19 @@ _SM_COUNTS: Dict[Any, int] = {}
 # 16384 is the largest rung, and it is capped at the tensor size so a short
 # tensor does not pay for lanes that only exit on the mask.
 _MAX_SINGLE_LAUNCH_BLOCK = 16384
+
+# Ascend's unified buffer cannot hold the 16384-lane accumulator of the max /
+# norm stage-one kernels: BiShengIR reports "ub overflow, requires 2130176
+# bits while 1572864 bits available", so the single-launch path (which picks
+# block = next_power_of_2(numel) capped at 16384) failed to compile for
+# numel >= 16384.  8192 is the largest rung measured to fit there.
+_MAX_SINGLE_LAUNCH_BLOCK_ASCEND = 8192
+
+_SINGLE_LAUNCH_BLOCK = (
+    _MAX_SINGLE_LAUNCH_BLOCK
+    if _runtime_device.vendor_name != "ascend"
+    else _MAX_SINGLE_LAUNCH_BLOCK_ASCEND
+)
 
 # Largest per-tensor element count for which ``_foreach_max`` uses a single
 # launch (``G == 1``, stage one writes the final result itself) instead of the
@@ -306,7 +320,7 @@ def _foreach_max(self: Sequence[torch.Tensor]) -> List[torch.Tensor]:
             # the result buffer (same dtype), and no second launch is needed.
             g = 1
             block = min(
-                _MAX_SINGLE_LAUNCH_BLOCK,
+                _SINGLE_LAUNCH_BLOCK,
                 max(1024, triton.next_power_of_2(max_numel)),
             )
             out = torch.empty(nt, dtype=dtype, device=device)
@@ -483,7 +497,11 @@ def _norm_stage2_kernel(
 # median; 131072: 45.4 / 22.9).  The block is capped at the tensor size so a
 # short tensor does not pay for lanes that only exit on the mask, which is why
 # the 1024 and 4096 rungs stay at 6.3 / 7.1us.
-_NORM_SINGLE_LAUNCH_BLOCK = 16384
+_NORM_SINGLE_LAUNCH_BLOCK = (
+    _MAX_SINGLE_LAUNCH_BLOCK
+    if _runtime_device.vendor_name != "ascend"
+    else _MAX_SINGLE_LAUNCH_BLOCK_ASCEND
+)
 
 # Below this many elements one chunk covers a whole tensor, so stage one can
 # finish the reduction itself and the second launch is pure overhead.  The

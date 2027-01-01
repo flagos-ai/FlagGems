@@ -315,15 +315,21 @@ from .foreach_mul_tensor import foreach_mul_tensor
 from .foreach_mul_tensor_ import foreach_mul_tensor_
 from .foreach_neg import _foreach_neg, foreach_neg  # noqa: F401
 from .foreach_neg_ import _foreach_neg_, foreach_neg_  # noqa: F401
-from .foreach_pow_list import foreach_pow_list
-from .foreach_pow_list_ import foreach_pow_list_
-from .foreach_pow_scalar import (
+from .foreach_pow_list import _foreach_pow_List, foreach_pow_list  # noqa: F401
+from .foreach_pow_list_ import _foreach_pow__List, foreach_pow_list_  # noqa: F401
+from .foreach_pow_scalar import (  # noqa: F401
+    _foreach_pow_Scalar,
+    _foreach_pow_ScalarAndTensor,
+    _foreach_pow_ScalarList,
     foreach_pow_scalar,
     foreach_pow_scalar_and_tensor,
     foreach_pow_scalar_list,
 )
-from .foreach_pow_scalar_ import foreach_pow_scalar_
-from .foreach_pow_scalar_list_ import foreach_pow_scalar_list_
+from .foreach_pow_scalar_ import _foreach_pow__Scalar, foreach_pow_scalar_  # noqa: F401
+from .foreach_pow_scalar_list_ import (  # noqa: F401
+    _foreach_pow__ScalarList,
+    foreach_pow_scalar_list_,
+)
 from .foreach_reciprocal_ import foreach_reciprocal_
 from .foreach_round import _foreach_round, foreach_round  # noqa: F401
 from .foreach_round_ import _foreach_round_, foreach_round_  # noqa: F401
