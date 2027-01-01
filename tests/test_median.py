@@ -1810,6 +1810,27 @@ def _assert_backward_close(res_grad, ref_grad, dtype, *, equal_nan=False):
 
 
 @pytest.mark.median_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin median autograd empty-input regression",
+)
+def test_median_backward_empty_no_dim():
+    inp, ref_inp = _backward_input((0,), torch.float32)
+    out_grad = torch.randn((), dtype=torch.float32, device=flag_gems.device)
+    ref_out_grad = utils.to_reference(out_grad.clone(), True)
+
+    res_out = gems_median(inp)
+    ref_out = torch.median(ref_inp)
+    assert torch.isnan(res_out).item()
+    assert torch.isnan(ref_out).item()
+
+    (res_in_grad,) = torch.autograd.grad(res_out, (inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(ref_out, (ref_inp,), ref_out_grad)
+
+    _assert_backward_close(res_in_grad, ref_in_grad, torch.float32)
+
+
+@pytest.mark.median_backward
 @pytest.mark.parametrize("shape", BACKWARD_NO_DIM_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_median_backward_no_dim(shape, dtype):
@@ -2133,3 +2154,43 @@ def test_median_backward_dim_non_contiguous(dtype, keepdim):
     expected = torch.zeros_like(res_in_grad).scatter(0, gather_indices, grad_shape)
     torch.testing.assert_close(res_in_grad, expected)
     assert res_in_grad.shape == res_inp.shape
+
+
+@pytest.mark.median_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="KLX multi-program backward"
+)
+@pytest.mark.parametrize(
+    "shape,dim", [((8192,), None), ((4, 2048), None), ((2048, 8), 1), ((2, 4, 512), 1)]
+)
+def test_klx_median_large_backward(shape, dim):
+    src = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    if dim is None:
+        src = src % 7
+        if len(shape) == 2:
+            src[0, ::2] = float("nan")
+
+    def run(dev, gems, higher):
+        x = src.to(dev).requires_grad_()
+        if dim is None:
+            y = gems_median(x) if gems else x.median()
+        else:
+            y = (
+                gems_median_dim(x, dim=dim, keepdim=False)
+                if gems
+                else x.median(dim=dim)
+            )[0]
+        g = (
+            torch.arange(y.numel() * 2, dtype=x.dtype)
+            .reshape((*y.shape, 2))
+            .to(dev)[..., 1]
+            .requires_grad_()
+        )
+        dx = torch.autograd.grad(y, x, g, create_graph=higher)[0]
+        if not higher:
+            return (dx,)
+        return dx, torch.autograd.grad(dx, g, torch.ones_like(dx))[0]
+
+    for higher in (False, True):
+        for a, b in zip(run(flag_gems.device, True, higher), run("cpu", False, higher)):
+            utils.gems_assert_close(a, b, src.dtype)
