@@ -1,4 +1,6 @@
 import logging
+import threading
+from collections import OrderedDict
 
 import torch
 import triton
@@ -11,6 +13,104 @@ from flag_gems.utils.limits import get_dtype_min
 from ..utils.tle_copy import tle_copy, tle_dma_available
 
 logger = logging.getLogger(__name__)
+
+# Reusable de-interleave / intermediate workspaces for the k3s2 fast path.
+# The workspace tensors never escape the op (only ``output``/``indices`` do)
+# and are fully overwritten by a call, so they can be cached per
+# (device, dtype, shape, stream); this removes ~20us of host allocation/view
+# overhead on small shapes.  Bounded by total bytes to keep memory in check.
+_WS_CACHE: "OrderedDict" = OrderedDict()
+_WS_LOCK = threading.Lock()
+_WS_MAX_BYTES = 64 << 20
+
+
+def _k3s2_even_workspace(input, in_n, in_c, in_h, in_w, out_h, out_w):
+    """Return cached workspace for the even-H k3s2 path (caller holds lock)."""
+    key = None
+    try:
+        stream = torch_device_fn.current_stream(input.device).cuda_stream
+        key = (input.device.index, input.dtype, in_n, in_c, in_h, in_w, stream)
+        ent = _WS_CACHE.get(key)
+        if ent is not None:
+            _WS_CACHE.move_to_end(key)
+            return ent[1]
+    except Exception:
+        key = None
+
+    total = in_n * in_c * out_h * out_w
+    nc = in_n * in_c
+    m = nc * out_h
+    wp = 2 * out_w
+    block = 4096 if total <= 2097152 else 8192
+    grid = (triton.cdiv(total, block),)
+    guard = 2  # one pair-word guard before each parity stream
+    per = m * wp + guard
+    storage = torch.empty(2 * per, device=input.device, dtype=input.dtype)
+    dst = storage.as_strided((m, 2, in_w), (wp, per, 1), guard)
+    xe = storage[guard : guard + m * wp]
+    xo = storage[guard + per : guard + per + m * wp]
+    if input.dtype == torch.float32:
+        he_pack = torch.empty(total, device=input.device, dtype=torch.int64)
+        ho_pack = torch.empty(total + out_w, device=input.device, dtype=torch.int64)[
+            out_w:
+        ]
+    else:
+        he_pack = torch.empty(total, device=input.device, dtype=torch.int32)
+        ho_pack = torch.empty(total + out_w, device=input.device, dtype=torch.int32)[
+            out_w:
+        ]
+    payload = (dst, xe, xo, he_pack, ho_pack, block, grid)
+    if key is not None:
+        nbytes = (
+            storage.numel() * storage.element_size()
+            + he_pack.numel() * he_pack.element_size()
+            + (total + out_w) * ho_pack.element_size()
+        )
+        _WS_CACHE[key] = (nbytes, payload)
+        _WS_CACHE.move_to_end(key)
+        held = sum(v[0] for v in _WS_CACHE.values())
+        while len(_WS_CACHE) > 1 and held > _WS_MAX_BYTES:
+            _, (nb, _) = _WS_CACHE.popitem(last=False)
+            held -= nb
+    return payload
+
+
+# ATen max_pool2d keeps the first equal numeric maximum but the last NaN seen
+# in row-major window order (``val > mx || isnan(val)``).  Comparisons must be
+# integer-based on XPU3: float comparisons flush fp32 subnormals, which breaks
+# argmax (see experience pattern-xpu3-fp32-compare-flushes-subnormals).
+# A signed-magnitude rank encodes numeric order exactly, keeps +0/-0 equal
+# (so the first zero wins) and places every NaN above +inf.  Adding the tap
+# index to the NaN rank makes "last NaN wins" a plain integer maximum.
+# NaN ranks live in [0x7FFFFFF0, 0x7FFFFFF2]; valid numeric ranks are in
+# [-0x7FFFFFFF, 0x7F800000] (fp32) / [-0x7FFF, 0x7C00] (16-bit).
+
+
+@triton.jit
+def _pool2d_rank(
+    bits,
+    MAG_MASK: tl.constexpr,
+    NEG_BIT: tl.constexpr,
+    INF_MAG: tl.constexpr,
+    TAP: tl.constexpr,
+):
+    mag = (bits & MAG_MASK).to(tl.int32)
+    rank = tl.where((bits & NEG_BIT) != 0, -mag, mag)
+    return tl.where(mag > INF_MAG, 0x7FFFFFF0 + TAP, rank)
+
+
+@triton.jit
+def _pool2d_rank16(bits, IS_BF16: tl.constexpr, TAP: tl.constexpr):
+    if IS_BF16:
+        inf_mag: tl.constexpr = 0x7F80
+    else:
+        inf_mag: tl.constexpr = 0x7C00
+    return _pool2d_rank(bits, 0x7FFF, 0x8000, inf_mag, TAP)
+
+
+@triton.jit
+def _pool2d_rank32(bits, TAP: tl.constexpr):
+    return _pool2d_rank(bits, 0x7FFFFFFF, 0x80000000, 0x7F800000, TAP)
 
 
 def max_pool2d_output_size(
@@ -141,7 +241,10 @@ def max_pool2d_forward_flat_kernel(
     ow = rem % out_w
     nc_safe = tl.where(output_mask, nc_idx, 0)
 
-    max_val = tl.full((BLOCK,), float("-inf"), tl.float32)
+    dtype = input_ptr.type.element_ty
+    ELEM16: tl.constexpr = dtype == tl.float16 or dtype == tl.bfloat16
+    max_val = tl.full((BLOCK,), float("-inf"), dtype=dtype)
+    max_rank = tl.full((BLOCK,), -2147483648, tl.int32)
     max_idx = tl.full((BLOCK,), -1, tl.int64)
     for kh in tl.static_range(kernel_h):
         for kw in tl.static_range(kernel_w):
@@ -152,33 +255,20 @@ def max_pool2d_forward_flat_kernel(
             iw_safe = tl.where(valid, iw, 0)
             input_offset = nc_safe * (in_h * in_w) + ih_safe * in_w + iw_safe
             value = tl.load(input_ptr + input_offset)
-            value = tl.where(valid, value.to(tl.float32), float("-inf"))
-            is_new_max = valid & (value > max_val)
-            max_val = tl.where(is_new_max, value, max_val)
-            max_idx = tl.where(is_new_max, ih_safe * in_w + iw_safe, max_idx)
+            if ELEM16:
+                bits = value.to(tl.float32).to(tl.uint32, bitcast=True)
+            else:
+                bits = value.to(tl.uint32, bitcast=True)
+            rank = _pool2d_rank32(bits, 0)
+            # Last NaN wins (equal NaN ranks always update); ties keep the
+            # first tap because numeric ranks only update on strict `>`.
+            is_new = valid & ((rank > max_rank) | (rank == 0x7FFFFFF0))
+            max_val = tl.where(is_new, value, max_val)
+            max_rank = tl.where(is_new, rank, max_rank)
+            max_idx = tl.where(is_new, (ih_safe * in_w + iw_safe).to(tl.int64), max_idx)
 
     tl.store(output_ptr + offsets, max_val, mask=output_mask)
     tl.store(indices_ptr + offsets, max_idx, mask=output_mask)
-
-
-@triton.jit
-def _extract32_wide(raw, sub):
-    return (((raw >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)).to(
-        tl.float32, bitcast=True
-    )
-
-
-@triton.jit
-def _extract16_wide(raw, sub, IS_BF16: tl.constexpr):
-    # ``raw`` holds two packed 16-bit elements.  bf16 is just the high half of
-    # the fp32 bit pattern, so it is rebuilt entirely in the integer domain
-    # (no bf16 arithmetic/loads, which are the known miscompile hazards on
-    # this backend); fp16 needs a 16-bit bitcast.
-    bits = ((raw >> (16 * sub)) & 0xFFFF).to(tl.uint32)
-    if IS_BF16:
-        return (bits << 16).to(tl.float32, bitcast=True)
-    else:
-        return bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
 
 
 @libentry()
@@ -216,10 +306,16 @@ def max_pool2d_forward_wide_kernel(
     nc_safe = tl.where(output_mask, nc_idx, 0)
     if ELEM16:
         ptr = input_ptr.to(tl.pointer_type(tl.int32))
+        if IS_BF16:
+            neg_bits: tl.constexpr = 0xFF80
+        else:
+            neg_bits: tl.constexpr = 0xFC00
     else:
         ptr = input_ptr.to(tl.pointer_type(tl.int64))
+        neg_bits: tl.constexpr = 0xFF800000
 
-    max_val = tl.full((BLOCK,), float("-inf"), tl.float32)
+    max_bits = tl.full((BLOCK,), neg_bits, tl.uint32)
+    max_rank = tl.full((BLOCK,), -2147483648, tl.int32)
     max_idx = tl.full((BLOCK,), -1, tl.int64)
     ow_base = ow * stride_w - padding_w
 
@@ -237,58 +333,94 @@ def max_pool2d_forward_wide_kernel(
                     pass
                 else:
                     if ELEM16:
-                        v = _extract16_wide(raw, (s + MIS) % 2, IS_BF16)
+                        bits = ((raw >> (16 * ((s + MIS) % 2))) & 0xFFFF).to(tl.uint32)
+                        rank = _pool2d_rank16(bits, IS_BF16, 0)
                     else:
-                        v = _extract32_wide(raw, (s + MIS) % 2)
+                        bits = ((raw >> (32 * ((s + MIS) % 2))) & 0xFFFFFFFF).to(
+                            tl.uint32
+                        )
+                        rank = _pool2d_rank32(bits, 0)
                     e = ow_base + s
                     valid = output_mask & h_ok & (e >= 0) & (e < in_w)
-                    is_new = valid & (v > max_val)
-                    max_val = tl.where(is_new, v, max_val)
-                    max_idx = tl.where(is_new, ih_safe * in_w + e, max_idx)
+                    is_new = valid & ((rank > max_rank) | (rank == 0x7FFFFFF0))
+                    max_bits = tl.where(is_new, bits, max_bits)
+                    max_rank = tl.where(is_new, rank, max_rank)
+                    max_idx = tl.where(is_new, ih_safe.to(tl.int64) * in_w + e, max_idx)
 
-    tl.store(output_ptr + offsets, max_val, mask=output_mask)
+    if ELEM16:
+        out16 = output_ptr.to(tl.pointer_type(tl.uint16))
+        tl.store(out16 + offsets, max_bits.to(tl.uint16), mask=output_mask)
+    else:
+        tl.store(
+            output_ptr + offsets,
+            max_bits.to(tl.float32, bitcast=True),
+            mask=output_mask,
+        )
     tl.store(indices_ptr + offsets, max_idx, mask=output_mask)
 
 
 @triton.jit
-def _pool2d_key_pair16(w):
-    """Order-preserving keys for both 16-bit elements of a pair-word.
+def _pool2d_hpick16(
+    prev_word,
+    cur_word,
+    column,
+    has_left,
+    OUT_W: tl.constexpr,
+    ODD_W: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Pick the horizontal winner of one row in a pair-word stream (16-bit).
 
-    Each lane applies ``bits ^ (0x8000 + neg * 0x7FFF)`` independently, but
-    the sign test and mask are formed for both halves at once with 32-bit
-    bit ops (no cross-lane carry: the per-half mask maxes at 0xFFFF).  Positive
-    patterns map above 0x8000 in bit order, negative patterns below it in
-    inverted bit order, matching float ordering without any fp conversion.
+    Returns ``(winning_bits << 16) | s`` where ``s`` is the relative column
+    code (0=left, 1=mid, 2=right).  Numeric ties keep the earliest tap; NaN
+    ranks carry the tap index so the last NaN wins.
     """
-    s = w & 0x80008000
-    t = s >> 15
-    return w ^ (0x80008000 + t * 0x7FFF)
+    left = (prev_word >> 16) & 0xFFFF
+    mid = cur_word & 0xFFFF
+    right = (cur_word >> 16) & 0xFFFF
+    rl = _pool2d_rank16(left, IS_BF16, 0)
+    rm = _pool2d_rank16(mid, IS_BF16, 1)
+    rr = _pool2d_rank16(right, IS_BF16, 2)
+    rl = tl.where(has_left, rl, -2147483648)
+    if ODD_W:
+        rr = tl.where(column < OUT_W - 1, rr, -2147483648)
+    best = tl.maximum(tl.maximum(rl, rm), rr)
+    take_l = rl == best
+    take_m = rm == best
+    bits = tl.where(take_l, left, tl.where(take_m, mid, right))
+    rel = tl.where(take_l, -1, tl.where(take_m, 0, 1))
+    return (bits.to(tl.uint32) << 16) | (rel + 1).to(tl.uint32)
 
 
 @triton.jit
-def _pool2d_raw16(key):
-    """Inverse of the 16-bit key mapping."""
-    return tl.where(key >= 0x8000, key & 0x7FFF, key ^ 0xFFFF)
+def _pool2d_hpick32(
+    prev_word,
+    cur_word,
+    column,
+    has_left,
+    OUT_W: tl.constexpr,
+    ODD_W: tl.constexpr,
+):
+    """Pick the horizontal winner of one row in a pair-word stream (fp32).
 
-
-@triton.jit
-def _pool2d_pick3(fl, fm, fr, has_left):
-    """First-max over left/mid/right taps with strict `>` (earliest tap wins).
-
-    Seeding with the left tap when valid removes the left update chain and
-    keeps the pad column out of the comparison; ``rel`` is the -1/0/+1 column
-    offset relative to the window center.  ``fr`` must already be masked to
-    -inf when the right tap is outside the padded window.
+    Returns ``(winning_bits << 32) | input_column``.
     """
-    v = tl.where(has_left, fl, fm)
-    rel = tl.where(has_left, -1, 0)
-    take_m = fm > v
-    v = tl.where(take_m, fm, v)
-    rel = tl.where(take_m, 0, rel)
-    take_r = fr > v
-    v = tl.where(take_r, fr, v)
-    rel = tl.where(take_r, 1, rel)
-    return v, rel
+    left = (prev_word >> 32).to(tl.uint32)
+    mid = (cur_word & 0xFFFFFFFF).to(tl.uint32)
+    right = (cur_word >> 32).to(tl.uint32)
+    rl = _pool2d_rank32(left, 0)
+    rm = _pool2d_rank32(mid, 1)
+    rr = _pool2d_rank32(right, 2)
+    rl = tl.where(has_left, rl, -2147483648)
+    if ODD_W:
+        rr = tl.where(column < OUT_W - 1, rr, -2147483648)
+    best = tl.maximum(tl.maximum(rl, rm), rr)
+    take_l = rl == best
+    take_m = rm == best
+    bits = tl.where(take_l, left, tl.where(take_m, mid, right))
+    rel = tl.where(take_l, -1, tl.where(take_m, 0, 1))
+    col = (column * 2 + rel).to(tl.uint32).to(tl.uint64)
+    return (bits.to(tl.uint64) << 32) | col
 
 
 @libentry()
@@ -301,18 +433,10 @@ def max_pool2d_k3s2_h16_kernel(
     total,
     OUT_W: tl.constexpr,
     ODD_W: tl.constexpr,
+    IS_BF16: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Horizontal 3-tap pass for 16-bit dtypes using packed integer keys.
-
-    Each tap is mapped to a monotonic 16-bit key.  The 3 horizontal
-    candidates are packed as ``(key << 2) | code`` where earlier taps carry a
-    larger code (left=2, mid=1, right=0), so a plain unsigned ``tl.maximum``
-    tree yields the winner and its relative column offset at once.  The
-    intermediate word is ``(key << 16) | code``; the vertical pass reserves
-    bits 15:14 for its top/mid/bottom priority and decodes the raw value bits
-    only once at the final store.
-    """
+    """Horizontal 3-tap pass for 16-bit dtypes (integer rank select)."""
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < total
     column = offsets % OUT_W
@@ -325,35 +449,8 @@ def max_pool2d_k3s2_h16_kernel(
     prev_o = tl.load(xo + offsets - 1, mask=mask)
     cur_o = tl.load(xo + offsets, mask=mask)
 
-    # even input row (2*oh)
-    kpe = _pool2d_key_pair16(prev_e)
-    kce = _pool2d_key_pair16(cur_e)
-    kl_e = kpe >> 16
-    km_e = kce & 0xFFFF
-    kr_e = kce >> 16
-    ce_l = tl.where(has_left, (kl_e << 2) | 2, 0)
-    ce_m = (km_e << 2) | 1
-    if ODD_W:
-        ce_r = tl.where(column < OUT_W - 1, kr_e << 2, 0)
-    else:
-        ce_r = kr_e << 2
-    be = tl.maximum(tl.maximum(ce_l, ce_m), ce_r)
-    pe = ((be >> 2) << 16) | (be & 3)
-
-    # odd input row (2*oh + 1)
-    kpo = _pool2d_key_pair16(prev_o)
-    kco = _pool2d_key_pair16(cur_o)
-    kl_o = kpo >> 16
-    km_o = kco & 0xFFFF
-    kr_o = kco >> 16
-    co_l = tl.where(has_left, (kl_o << 2) | 2, 0)
-    co_m = (km_o << 2) | 1
-    if ODD_W:
-        co_r = tl.where(column < OUT_W - 1, kr_o << 2, 0)
-    else:
-        co_r = kr_o << 2
-    bo = tl.maximum(tl.maximum(co_l, co_m), co_r)
-    po = ((bo >> 2) << 16) | (bo & 3)
+    pe = _pool2d_hpick16(prev_e, cur_e, column, has_left, OUT_W, ODD_W, IS_BF16)
+    po = _pool2d_hpick16(prev_o, cur_o, column, has_left, OUT_W, ODD_W, IS_BF16)
 
     hep = he_pack_ptr.to(tl.pointer_type(tl.uint32))
     hop = ho_pack_ptr.to(tl.pointer_type(tl.uint32))
@@ -374,14 +471,16 @@ def max_pool2d_k3s2_v16_kernel(
     OUT_HW: tl.constexpr,
     OUT_H: tl.constexpr,
     ODD_H: tl.constexpr,
+    IS_BF16: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Vertical 3-tap pass for 16-bit packed intermediates.
 
-    Loads three packed words, injects row priority into bits 15:14
-    (top=2, mid=1, bottom=0), and reduces with two unsigned maxima.  The top
-    padding row before ``ho_pack_ptr`` keeps ``offsets - OUT_W`` in bounds;
-    invalid taps are zeroed before the priority OR.
+    Intermediate words are ``(value_bits << 16) | s`` (s = horizontal column
+    code).  The vertical winner is chosen with integer ranks: numeric ties
+    keep the earliest row, NaN ranks carry the row index so the bottom-most
+    NaN wins.  The top padding row before ``ho_pack_ptr`` keeps
+    ``offsets - OUT_W`` in bounds; invalid taps are masked by rank.
     """
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < total
@@ -394,27 +493,31 @@ def max_pool2d_k3s2_v16_kernel(
     mid = tl.load(he + offsets, mask=mask)
     bot = tl.load(ho + offsets, mask=mask)
 
-    tp = tl.where(has_top, top | (2 << 14), 0)
-    mp = mid | (1 << 14)
+    tbits = top >> 16
+    mbits = mid >> 16
+    bbits = bot >> 16
+    rtop = tl.where(has_top, _pool2d_rank16(tbits, IS_BF16, 0), -2147483648)
+    rmid = _pool2d_rank16(mbits, IS_BF16, 1)
+    rbot = _pool2d_rank16(bbits, IS_BF16, 2)
     if ODD_H:
-        bp = tl.where(oh < OUT_H - 1, bot, 0)
-    else:
-        bp = bot
-    best = tl.maximum(tl.maximum(tp, mp), bp)
-
-    key = best >> 16
-    pr = (best >> 14) & 3
-    code = best & 3
-    raw = _pool2d_raw16(key)
+        rbot = tl.where(oh < OUT_H - 1, rbot, -2147483648)
+    best = tl.maximum(tl.maximum(rtop, rmid), rbot)
+    take_t = rtop == best
+    take_m = rmid == best
+    win = tl.where(take_t, top, tl.where(take_m, mid, bot))
+    rrel = tl.where(take_t, -1, tl.where(take_m, 0, 1))
 
     out16 = output_ptr.to(tl.pointer_type(tl.uint16))
-    tl.store(out16 + offsets, raw.to(tl.uint16), mask=mask)
+    tl.store(out16 + offsets, (win >> 16).to(tl.uint16), mask=mask)
 
-    code_i = code.to(tl.int32)
-    pr_i = pr.to(tl.int32)
-    iw = column * 2 + 1 - code_i
-    ih = oh * 2 + 1 - pr_i
-    tl.store(indices_ptr + offsets, ih * IN_W + iw, mask=mask)
+    code = (win & 3).to(tl.int32)
+    iw = column * 2 + (code - 1)
+    ih = oh * 2 + rrel
+    tl.store(
+        indices_ptr + offsets,
+        (ih.to(tl.int64) * IN_W + iw),
+        mask=mask,
+    )
 
 
 @libentry()
@@ -429,7 +532,7 @@ def max_pool2d_k3s2_h_kernel(
     ODD_W: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Horizontal 3-tap pair-view pass for fp32 (float compare/select).
+    """Horizontal 3-tap pair-view pass for fp32 (integer rank select).
 
     Each horizontal winner is packed into one uint64 word as
     ``(value_bits << 32) | input_column`` so the vertical pass reads half as
@@ -441,36 +544,16 @@ def max_pool2d_k3s2_h_kernel(
     has_left = column > 0
     xe = xe_ptr.to(tl.pointer_type(tl.uint64))
     xo = xo_ptr.to(tl.pointer_type(tl.uint64))
-    he_pack = he_pack_ptr.to(tl.pointer_type(tl.uint64))
-    ho_pack = ho_pack_ptr.to(tl.pointer_type(tl.uint64))
 
     prev_e = tl.load(xe + offsets - 1, mask=mask)
     cur_e = tl.load(xe + offsets, mask=mask)
     prev_o = tl.load(xo + offsets - 1, mask=mask)
     cur_o = tl.load(xo + offsets, mask=mask)
 
-    le_f = (prev_e >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    me_f = (cur_e & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
-    re_f = (cur_e >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    lo_f = (prev_o >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    mo_f = (cur_o & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
-    ro_f = (cur_o >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    if ODD_W:
-        has_right = column < OUT_W - 1
-        re_f = tl.where(has_right, re_f, float("-inf"))
-        ro_f = tl.where(has_right, ro_f, float("-inf"))
-
-    best_e, rel_e = _pool2d_pick3(le_f, me_f, re_f, has_left)
-    col_e = column * 2 + rel_e
-    best_o, rel_o = _pool2d_pick3(lo_f, mo_f, ro_f, has_left)
-    col_o = column * 2 + rel_o
-
-    pe = (best_e.to(tl.uint32, bitcast=True).to(tl.uint64) << 32) | col_e.to(
-        tl.uint32
-    ).to(tl.uint64)
-    po = (best_o.to(tl.uint32, bitcast=True).to(tl.uint64) << 32) | col_o.to(
-        tl.uint32
-    ).to(tl.uint64)
+    pe = _pool2d_hpick32(prev_e, cur_e, column, has_left, OUT_W, ODD_W)
+    po = _pool2d_hpick32(prev_o, cur_o, column, has_left, OUT_W, ODD_W)
+    he_pack = he_pack_ptr.to(tl.pointer_type(tl.uint64))
+    ho_pack = ho_pack_ptr.to(tl.pointer_type(tl.uint64))
     tl.store(he_pack + offsets, pe, mask=mask)
     tl.store(ho_pack + offsets, po, mask=mask)
 
@@ -494,8 +577,8 @@ def max_pool2d_k3s2_v_kernel(
 
     ``ho_pack_ptr`` carries one extra leading output row so the top-tap load
     ``offsets - OUT_W`` is in bounds for every lane; the padding row is
-    ignored via ``oh > 0`` in the selection.  For odd input heights the
-    bottom tap of the last output row is masked to -inf.
+    ignored via ``oh > 0`` in the rank selection.  For odd input heights the
+    bottom tap of the last output row is masked out by rank.
     """
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < total
@@ -506,31 +589,30 @@ def max_pool2d_k3s2_v_kernel(
     w_top = tl.load(ho_pack + offsets - OUT_W, mask=mask)
     w_mid = tl.load(he_pack + offsets, mask=mask)
     w_bot = tl.load(ho_pack + offsets, mask=mask)
-    f_top = (w_top >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    f_mid = (w_mid >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    f_bot = (w_bot >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
+
+    tbits = (w_top >> 32).to(tl.uint32)
+    mbits = (w_mid >> 32).to(tl.uint32)
+    bbits = (w_bot >> 32).to(tl.uint32)
+    rtop = tl.where(has_top, _pool2d_rank32(tbits, 0), -2147483648)
+    rmid = _pool2d_rank32(mbits, 1)
+    rbot = _pool2d_rank32(bbits, 2)
     if ODD_H:
-        f_bot = tl.where(oh < OUT_H - 1, f_bot, float("-inf"))
+        rbot = tl.where(oh < OUT_H - 1, rbot, -2147483648)
+    best = tl.maximum(tl.maximum(rtop, rmid), rbot)
+    take_t = rtop == best
+    take_m = rmid == best
+    win = tl.where(take_t, w_top, tl.where(take_m, w_mid, w_bot))
+    rrel = tl.where(take_t, -1, tl.where(take_m, 0, 1))
 
-    # Scan order top -> mid -> bottom; strict `>` keeps the earliest row on
-    # ties.  Seeding with top when possible removes one update chain.
-    v = tl.where(has_top, f_top, f_mid)
-    rel = tl.where(has_top, 0, 1)
-    w = tl.where(has_top, w_top, w_mid)
-    take_mid = f_mid > v
-    v = tl.where(take_mid, f_mid, v)
-    rel = tl.where(take_mid, 1, rel)
-    w = tl.where(take_mid, w_mid, w)
-    take_bot = f_bot > v
-    v = tl.where(take_bot, f_bot, v)
-    rel = tl.where(take_bot, 2, rel)
-    w = tl.where(take_bot, w_bot, w)
-    oh2 = oh * 2
-    iw = (w & 0xFFFFFFFF).to(tl.int32)
-    best_idx = (oh2 + rel - 1) * IN_W + iw
-
-    tl.store(output_ptr + offsets, v, mask=mask)
-    tl.store(indices_ptr + offsets, best_idx, mask=mask)
+    out_bits = (win >> 32).to(tl.uint32)
+    iw = (win & 0xFFFFFFFF).to(tl.int32)
+    ih = oh * 2 + rrel
+    tl.store(output_ptr + offsets, out_bits.to(tl.float32, bitcast=True), mask=mask)
+    tl.store(
+        indices_ptr + offsets,
+        ih.to(tl.int64) * IN_W + iw,
+        mask=mask,
+    )
 
 
 @libentry()
@@ -541,13 +623,14 @@ def max_pool2d_oddh_h16_kernel(
     total,
     OUT_W: tl.constexpr,
     ODD_W: tl.constexpr,
+    IS_BF16: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Horizontal pass over all input rows for odd input heights (16-bit).
 
     ``x_ptr`` is a row-padded pair-word stream (``out_w`` words per input
     row), so the lane offset is already the flattened word address and the
-    same packed-key selection as the even-height path applies.
+    same rank selection as the even-height path applies.
     """
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < total
@@ -557,20 +640,8 @@ def max_pool2d_oddh_h16_kernel(
     pack = pack_ptr.to(tl.pointer_type(tl.uint32))
     prev = tl.load(x + offsets - 1, mask=mask)
     cur = tl.load(x + offsets, mask=mask)
-
-    kp = _pool2d_key_pair16(prev)
-    kc = _pool2d_key_pair16(cur)
-    kl = kp >> 16
-    km = kc & 0xFFFF
-    kr = kc >> 16
-    cl = tl.where(has_left, (kl << 2) | 2, 0)
-    cm = (km << 2) | 1
-    if ODD_W:
-        cr = tl.where(column < OUT_W - 1, kr << 2, 0)
-    else:
-        cr = kr << 2
-    best = tl.maximum(tl.maximum(cl, cm), cr)
-    tl.store(pack + offsets, ((best >> 2) << 16) | (best & 3), mask=mask)
+    pw = _pool2d_hpick16(prev, cur, column, has_left, OUT_W, ODD_W, IS_BF16)
+    tl.store(pack + offsets, pw, mask=mask)
 
 
 @libentry()
@@ -585,9 +656,15 @@ def max_pool2d_oddh_v16_kernel(
     OUT_W: tl.constexpr,
     OUT_HW: tl.constexpr,
     OUT_H: tl.constexpr,
+    IS_BF16: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Vertical pass for odd input heights over the flat row intermediates."""
+    """Vertical pass for odd input heights over the flat row intermediates.
+
+    ``pack_ptr`` points into a buffer padded by one output row on both sides
+    so the unconditional ``mid_addr -/+ OUT_W`` taps stay in bounds; the
+    out-of-window taps are rejected by rank instead of by address selects.
+    """
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < total
     oh = (offsets % OUT_HW) // OUT_W
@@ -596,28 +673,26 @@ def max_pool2d_oddh_v16_kernel(
     mid_addr = (nc * IN_H + oh * 2) * OUT_W + column
     has_top = oh > 0
     has_bot = oh < OUT_H - 1
-    safe_top = tl.where(has_top, mid_addr - OUT_W, mid_addr)
-    safe_bot = tl.where(has_bot, mid_addr + OUT_W, mid_addr)
     p = pack_ptr.to(tl.pointer_type(tl.uint32))
-    top = tl.load(p + safe_top, mask=mask)
+    top = tl.load(p + mid_addr - OUT_W, mask=mask)
     mid = tl.load(p + mid_addr, mask=mask)
-    bot = tl.load(p + safe_bot, mask=mask)
-    tp = tl.where(has_top, top | (2 << 14), 0)
-    mp = mid | (1 << 14)
-    bp = tl.where(has_bot, bot, 0)
-    best = tl.maximum(tl.maximum(tp, mp), bp)
+    bot = tl.load(p + mid_addr + OUT_W, mask=mask)
 
-    key = best >> 16
-    pr = (best >> 14) & 3
-    code = best & 3
-    raw = _pool2d_raw16(key)
+    rtop = tl.where(has_top, _pool2d_rank16(top >> 16, IS_BF16, 0), -2147483648)
+    rmid = _pool2d_rank16(mid >> 16, IS_BF16, 1)
+    rbot = tl.where(has_bot, _pool2d_rank16(bot >> 16, IS_BF16, 2), -2147483648)
+    best = tl.maximum(tl.maximum(rtop, rmid), rbot)
+    take_t = rtop == best
+    take_m = rmid == best
+    win = tl.where(take_t, top, tl.where(take_m, mid, bot))
+    rrel = tl.where(take_t, -1, tl.where(take_m, 0, 1))
+
     out16 = output_ptr.to(tl.pointer_type(tl.uint16))
-    tl.store(out16 + offsets, raw.to(tl.uint16), mask=mask)
-    code_i = code.to(tl.int32)
-    pr_i = pr.to(tl.int32)
-    iw = column * 2 + 1 - code_i
-    ih = oh * 2 + 1 - pr_i
-    tl.store(indices_ptr + offsets, ih * IN_W + iw, mask=mask)
+    tl.store(out16 + offsets, (win >> 16).to(tl.uint16), mask=mask)
+    code = (win & 3).to(tl.int32)
+    iw = column * 2 + (code - 1)
+    ih = oh * 2 + rrel
+    tl.store(indices_ptr + offsets, ih.to(tl.int64) * IN_W + iw, mask=mask)
 
 
 @libentry()
@@ -642,16 +717,7 @@ def max_pool2d_oddh_h_kernel(
     pack = pack_ptr.to(tl.pointer_type(tl.uint64))
     prev = tl.load(x + offsets - 1, mask=mask)
     cur = tl.load(x + offsets, mask=mask)
-    le = (prev >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    me = (cur & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
-    re = (cur >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    if ODD_W:
-        re = tl.where(column < OUT_W - 1, re, float("-inf"))
-    best, rel = _pool2d_pick3(le, me, re, has_left)
-    col = column * 2 + rel
-    pw = (best.to(tl.uint32, bitcast=True).to(tl.uint64) << 32) | col.to(tl.uint32).to(
-        tl.uint64
-    )
+    pw = _pool2d_hpick32(prev, cur, column, has_left, OUT_W, ODD_W)
     tl.store(pack + offsets, pw, mask=mask)
 
 
@@ -669,7 +735,11 @@ def max_pool2d_oddh_v_kernel(
     OUT_H: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Vertical pass for odd input heights over flat packed horizontal winners."""
+    """Vertical pass for odd input heights over flat packed horizontal winners.
+
+    ``h_pack_ptr`` points into a buffer padded by one output row on both
+    sides so the unconditional ``mid_addr -/+ OUT_W`` taps stay in bounds.
+    """
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < total
     oh = (offsets % OUT_HW) // OUT_W
@@ -678,33 +748,27 @@ def max_pool2d_oddh_v_kernel(
     mid_addr = (nc * IN_H + oh * 2) * OUT_W + column
     has_top = oh > 0
     has_bot = oh < OUT_H - 1
-    safe_top = tl.where(has_top, mid_addr - OUT_W, mid_addr)
-    safe_bot = tl.where(has_bot, mid_addr + OUT_W, mid_addr)
     p = h_pack_ptr.to(tl.pointer_type(tl.uint64))
-    w_top = tl.load(p + safe_top, mask=mask)
+    w_top = tl.load(p + mid_addr - OUT_W, mask=mask)
     w_mid = tl.load(p + mid_addr, mask=mask)
-    w_bot = tl.load(p + safe_bot, mask=mask)
-    top_v = (w_top >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    mid_v = (w_mid >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    bot_v = (w_bot >> 32).to(tl.uint32).to(tl.float32, bitcast=True)
-    top_v = tl.where(has_top, top_v, float("-inf"))
-    bot_v = tl.where(has_bot, bot_v, float("-inf"))
+    w_bot = tl.load(p + mid_addr + OUT_W, mask=mask)
+    tbits = (w_top >> 32).to(tl.uint32)
+    mbits = (w_mid >> 32).to(tl.uint32)
+    bbits = (w_bot >> 32).to(tl.uint32)
+    rtop = tl.where(has_top, _pool2d_rank32(tbits, 0), -2147483648)
+    rmid = _pool2d_rank32(mbits, 1)
+    rbot = tl.where(has_bot, _pool2d_rank32(bbits, 2), -2147483648)
+    best = tl.maximum(tl.maximum(rtop, rmid), rbot)
+    take_t = rtop == best
+    take_m = rmid == best
+    win = tl.where(take_t, w_top, tl.where(take_m, w_mid, w_bot))
+    rrel = tl.where(take_t, -1, tl.where(take_m, 0, 1))
 
-    v = tl.where(has_top, top_v, mid_v)
-    rel = tl.where(has_top, 0, 1)
-    w = tl.where(has_top, w_top, w_mid)
-    take_mid = mid_v > v
-    v = tl.where(take_mid, mid_v, v)
-    rel = tl.where(take_mid, 1, rel)
-    w = tl.where(take_mid, w_mid, w)
-    take_bot = bot_v > v
-    v = tl.where(take_bot, bot_v, v)
-    rel = tl.where(take_bot, 2, rel)
-    w = tl.where(take_bot, w_bot, w)
-    iw = (w & 0xFFFFFFFF).to(tl.int32)
-    best_idx = (oh * 2 + rel - 1) * IN_W + iw
-    tl.store(output_ptr + offsets, v, mask=mask)
-    tl.store(indices_ptr + offsets, best_idx, mask=mask)
+    out_bits = (win >> 32).to(tl.uint32)
+    iw = (win & 0xFFFFFFFF).to(tl.int32)
+    ih = oh * 2 + rrel
+    tl.store(output_ptr + offsets, out_bits.to(tl.float32, bitcast=True), mask=mask)
+    tl.store(indices_ptr + offsets, ih.to(tl.int64) * IN_W + iw, mask=mask)
 
 
 @libentry()
@@ -1132,8 +1196,15 @@ def _max_pool2d_k3s2_fast_forward(
                     return False
             h_total = rows * out_w
             h_grid = (triton.cdiv(h_total, block),)
+            is_bf16 = input.dtype == torch.bfloat16
+            # One leading + one trailing output row of padding so the
+            # vertical kernel can address ``mid_addr -/+ OUT_W`` without a
+            # per-lane select (the pads are rejected by rank).
             if input.dtype == torch.float32:
-                h_pack = torch.empty(h_total, device=input.device, dtype=torch.int64)
+                h_pack_full = torch.empty(
+                    h_total + 2 * out_w, device=input.device, dtype=torch.int64
+                )
+                h_pack = h_pack_full[out_w : out_w + h_total]
                 max_pool2d_oddh_h_kernel[h_grid](
                     storage[guard_f:],
                     h_pack,
@@ -1157,13 +1228,17 @@ def _max_pool2d_k3s2_fast_forward(
                     **flags,
                 )
             else:
-                h_pack = torch.empty(h_total, device=input.device, dtype=torch.int32)
+                h_pack_full = torch.empty(
+                    h_total + 2 * out_w, device=input.device, dtype=torch.int32
+                )
+                h_pack = h_pack_full[out_w : out_w + h_total]
                 max_pool2d_oddh_h16_kernel[h_grid](
                     storage[guard_f:],
                     h_pack,
                     h_total,
                     out_w,
                     odd_w,
+                    is_bf16,
                     block,
                     **flags,
                 )
@@ -1177,87 +1252,82 @@ def _max_pool2d_k3s2_fast_forward(
                     out_w,
                     out_h * out_w,
                     out_h,
+                    is_bf16,
                     block,
                     **flags,
                 )
             return True
-        m = nc * out_h
+
     # One pair-word of leading guard before each parity stream so the affine
     # `word - 1` load in the horizontal kernel is always in bounds; the
     # invalid lane at column 0 is rejected by rank selection.
-    guard = 2
-    per = m * wp + guard
-    storage = torch.empty(2 * per, device=input.device, dtype=input.dtype)
-    with torch_device_fn.device(input.device):
-        dst = storage.as_strided((m, 2, in_w), (wp, per, 1), guard)
-        if not tle_copy(input.view(m, 2, in_w), dst):
-            return False
-    xe = storage[guard : guard + m * wp]
-    xo = storage[guard + per : guard + per + m * wp]
-    with torch_device_fn.device(input.device):
-        if input.dtype == torch.float32:
-            # Leading output row on the odd-row intermediates makes the
-            # vertical top-tap load `offset - out_w` in bounds (ignored via
-            # `oh > 0`).  Values and columns are packed into one int64 word.
-            he_pack = torch.empty(total, device=input.device, dtype=torch.int64)
-            ho_pack = torch.empty(
-                total + out_w, device=input.device, dtype=torch.int64
-            )[out_w:]
-            max_pool2d_k3s2_h_kernel[grid](
-                xe,
-                xo,
-                he_pack,
-                ho_pack,
-                total,
-                out_w,
-                odd_w,
-                block,
-                **flags,
-            )
-            max_pool2d_k3s2_v_kernel[grid](
-                he_pack,
-                ho_pack,
-                output,
-                indices,
-                total,
-                in_w,
-                out_w,
-                out_h * out_w,
-                out_h,
-                odd_h,
-                block,
-                **flags,
-            )
-        else:
-            he_pack = torch.empty(total, device=input.device, dtype=torch.int32)
-            ho_pack = torch.empty(
-                total + out_w, device=input.device, dtype=torch.int32
-            )[out_w:]
-            max_pool2d_k3s2_h16_kernel[grid](
-                xe,
-                xo,
-                he_pack,
-                ho_pack,
-                total,
-                out_w,
-                odd_w,
-                block,
-                **flags,
-            )
-            max_pool2d_k3s2_v16_kernel[grid](
-                he_pack,
-                ho_pack,
-                output,
-                indices,
-                total,
-                in_w,
-                out_w,
-                out_h * out_w,
-                out_h,
-                odd_h,
-                block,
-                **flags,
-            )
+    with _WS_LOCK:
+        dst, xe, xo, he_pack, ho_pack, block, grid = _k3s2_even_workspace(
+            input, in_n, in_c, in_h, in_w, out_h, out_w
+        )
+        is_bf16 = input.dtype == torch.bfloat16
+        with torch_device_fn.device(input.device):
+            m = nc * out_h
+            if not tle_copy(input.view(m, 2, in_w), dst):
+                return False
+            if input.dtype == torch.float32:
+                # Leading output row on the odd-row intermediates makes the
+                # vertical top-tap load `offset - out_w` in bounds (ignored
+                # via `oh > 0`).  Values and columns are packed into one
+                # int64 word.
+                max_pool2d_k3s2_h_kernel[grid](
+                    xe,
+                    xo,
+                    he_pack,
+                    ho_pack,
+                    total,
+                    out_w,
+                    odd_w,
+                    block,
+                    **flags,
+                )
+                max_pool2d_k3s2_v_kernel[grid](
+                    he_pack,
+                    ho_pack,
+                    output,
+                    indices,
+                    total,
+                    in_w,
+                    out_w,
+                    out_h * out_w,
+                    out_h,
+                    odd_h,
+                    block,
+                    **flags,
+                )
+            else:
+                max_pool2d_k3s2_h16_kernel[grid](
+                    xe,
+                    xo,
+                    he_pack,
+                    ho_pack,
+                    total,
+                    out_w,
+                    odd_w,
+                    is_bf16,
+                    block,
+                    **flags,
+                )
+                max_pool2d_k3s2_v16_kernel[grid](
+                    he_pack,
+                    ho_pack,
+                    output,
+                    indices,
+                    total,
+                    in_w,
+                    out_w,
+                    out_h * out_w,
+                    out_h,
+                    odd_h,
+                    is_bf16,
+                    block,
+                    **flags,
+                )
     return True
 
 
@@ -1296,7 +1366,7 @@ def max_pool2d_with_indices(
         (in_n, in_c, out_h, out_w), device=input.device, dtype=input.dtype
     )
     indices = torch.empty(
-        (in_n, in_c, out_h, out_w), device=input.device, dtype=torch.int32
+        (in_n, in_c, out_h, out_w), device=input.device, dtype=torch.int64
     )
 
     if output.numel() == 0:
