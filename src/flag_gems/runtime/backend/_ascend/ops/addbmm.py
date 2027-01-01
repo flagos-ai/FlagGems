@@ -43,8 +43,8 @@ Structure
 * Argument validation mirrors ``aten::addbmm`` (3-D batches, broadcastable
   ``self``) and raises ``RuntimeError`` on incompatible shapes.
 * When any input requires grad the same forward runs inside an autograd Function
-  whose backward is again device kernels: two batched GEMMs for the operand
-  grads and one scale/broadcast-reduce kernel for beta*grad_self.
+  whose backward fuses the operand and full-size bias gradients. Broadcast
+  bias gradients require a separate reduction.
 """
 
 import logging
@@ -54,6 +54,16 @@ import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.ops.to import to_copy
+from flag_gems.runtime import torch_device_fn
+
+from .addbmm_backward import (
+    _addbmm_backward_impl,
+    _backward_launcher,
+    _fp32_setup,
+    _get_addbmm_node,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -271,72 +281,8 @@ def _addbmm_reg_kernel(
 
 
 # --------------------------------------------------------------------------- #
-# Backward kernels (device only, correctness path)
+# Broadcast self-gradient reduction kernel (when self.shape != (n, m))
 # --------------------------------------------------------------------------- #
-@triton.jit
-def _bmm_grad_kernel(
-    x_ptr,
-    y_ptr,
-    o_ptr,
-    mn,
-    nn,
-    kk,
-    nb,
-    sX_b,
-    sX_r,
-    sX_c,
-    sY_b,
-    sY_r,
-    sY_c,
-    scale,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    """out[b] = scale * (X[b] @ Y[b]); arbitrary strides, clamped access."""
-    pid = tl.program_id(0)
-    nprog = tl.num_programs(0)
-
-    tiles_n = (nn + BN - 1) // BN
-    per_b = ((mn + BM - 1) // BM) * tiles_n
-    ntiles = per_b * nb
-    per = (ntiles + nprog - 1) // nprog
-    t_begin = pid * per
-    t_end = tl.minimum(t_begin + per, ntiles)
-
-    for t in range(t_begin, t_end):
-        b = t // per_b
-        r = t - b * per_b
-        tm = r // tiles_n
-        tn = r - tm * tiles_n
-        r0 = tm * BM
-        c0 = tn * BN
-
-        rows = r0 + tl.arange(0, BM)
-        cols = c0 + tl.arange(0, BN)
-        m_r = rows < mn
-        m_c = cols < nn
-        r_s = tl.minimum(rows, mn - 1)
-        c_s = tl.minimum(cols, nn - 1)
-
-        acc = tl.zeros((BM, BN), tl.float32)
-        for k0 in range(0, kk, BK):
-            ks = k0 + tl.arange(0, BK)
-            m_k = ks < kk
-            k_s = tl.minimum(ks, kk - 1)
-            xv = tl.load(x_ptr + b * sX_b + r_s[:, None] * sX_r + k_s[None, :] * sX_c)
-            xv = tl.where(m_r[:, None] & m_k[None, :], xv, 0.0)
-            yv = tl.load(y_ptr + b * sY_b + k_s[:, None] * sY_r + c_s[None, :] * sY_c)
-            yv = tl.where(m_k[:, None] & m_c[None, :], yv, 0.0)
-            acc = tl.dot(xv, yv, acc, out_dtype=tl.float32)
-
-        tl.store(
-            o_ptr + b * (mn * nn) + r_s[:, None] * nn + c_s[None, :],
-            (acc * scale).to(o_ptr.dtype.element_ty),
-            mask=m_r[:, None] & m_c[None, :],
-        )
-
-
 @triton.jit
 def _grad_self_kernel(
     g_ptr,
@@ -349,11 +295,10 @@ def _grad_self_kernel(
     beta,
     BM: tl.constexpr,
     BN: tl.constexpr,
-    RED_R: tl.constexpr,
     RED_C: tl.constexpr,
     RED_ALL: tl.constexpr,
 ):
-    """grad_self = beta * sum over the broadcast axes of grad_out."""
+    """Scale before reducing broadcast axes to avoid intermediate overflow."""
     pid = tl.program_id(0)
     if RED_ALL:
         total = 0.0
@@ -366,9 +311,11 @@ def _grad_self_kernel(
                 m_c = cs < m
                 c_s = tl.minimum(cs, m - 1)
                 tv = tl.load(g_ptr + r_s[:, None] * sG_r + c_s[None, :] * sG_c)
-                tv = tl.where(m_r[:, None] & m_c[None, :], tv, 0.0)
+                tv = tl.where(
+                    m_r[:, None] & m_c[None, :], tv.to(tl.float32) * beta, 0.0
+                )
                 total += tl.sum(tl.sum(tv, 1), 0)
-        tl.store(o_ptr, total * beta)
+        tl.store(o_ptr, total)
     elif RED_C:
         rows = pid * BM + tl.arange(0, BM)
         m_r = rows < n
@@ -379,10 +326,10 @@ def _grad_self_kernel(
             m_c = cs < m
             c_s = tl.minimum(cs, m - 1)
             tv = tl.load(g_ptr + r_s[:, None] * sG_r + c_s[None, :] * sG_c)
-            tv = tl.where(m_r[:, None] & m_c[None, :], tv, 0.0)
+            tv = tl.where(m_r[:, None] & m_c[None, :], tv.to(tl.float32) * beta, 0.0)
             accv += tl.sum(tv, 1)
-        tl.store(o_ptr + r_s * sO_r, accv * beta, mask=m_r)
-    elif RED_R:
+        tl.store(o_ptr + r_s * sO_r, accv, mask=m_r)
+    else:
         cols = pid * BN + tl.arange(0, BN)
         m_c = cols < m
         c_s = tl.minimum(cols, m - 1)
@@ -392,26 +339,9 @@ def _grad_self_kernel(
             m_r = rs < n
             r_s = tl.minimum(rs, n - 1)
             tv = tl.load(g_ptr + r_s[:, None] * sG_r + c_s[None, :] * sG_c)
-            tv = tl.where(m_r[:, None] & m_c[None, :], tv, 0.0)
+            tv = tl.where(m_r[:, None] & m_c[None, :], tv.to(tl.float32) * beta, 0.0)
             accv += tl.sum(tv, 0)
-        tl.store(o_ptr + c_s * sO_r, accv * beta, mask=m_c)
-    else:
-        tiles_n = (m + BN - 1) // BN
-        tm = pid // tiles_n
-        tn = pid - tm * tiles_n
-        rows = tm * BM + tl.arange(0, BM)
-        cols = tn * BN + tl.arange(0, BN)
-        m_r = rows < n
-        m_c = cols < m
-        r_s = tl.minimum(rows, n - 1)
-        c_s = tl.minimum(cols, m - 1)
-        tv = tl.load(g_ptr + r_s[:, None] * sG_r + c_s[None, :] * sG_c)
-        tv = tl.where(m_r[:, None] & m_c[None, :], tv, 0.0)
-        tl.store(
-            o_ptr + r_s[:, None] * sO_r + c_s[None, :],
-            (tv * beta).to(o_ptr.dtype.element_ty),
-            mask=m_r[:, None] & m_c[None, :],
-        )
+        tl.store(o_ptr + c_s * sO_r, accv, mask=m_c)
 
 
 # --------------------------------------------------------------------------- #
@@ -497,7 +427,7 @@ def _self_geometry(s, n, m):
     if s.dim() == 1:
         if s.shape[0] == m:
             return 0, s.stride(0)
-        return s.stride(0), 0
+        return 0, 0
     s_r = 0 if s.shape[0] == 1 else s.stride(0)
     s_c = 0 if s.shape[1] == 1 else s.stride(1)
     return s_r, s_c
@@ -517,6 +447,10 @@ def _forward(self_t, b1, b2, beta_f, alpha_f, out):
     if dev_index is None:
         dev_index = torch.npu.current_device()
     ncores = _num_aicore(dev_index)
+    if b1.dtype == torch.float32 and nk and nb:
+        setup = _fp32_setup(dev_index)
+        if setup is not None:
+            setup()
 
     sA_r = int(b1.stride(-2))
     sA_c = int(b1.stride(-1))
@@ -615,170 +549,100 @@ def _forward(self_t, b1, b2, beta_f, alpha_f, out):
 
 
 def _grad_self(grad, self_t, beta_f):
-    n = int(grad.shape[-2])
-    m = int(grad.shape[-1])
-    dev_index = grad.device.index
-    if dev_index is None:
-        dev_index = torch.npu.current_device()
-    ncores = _num_aicore(dev_index)
-    sG_r = int(grad.stride(-2))
-    sG_c = int(grad.stride(-1))
+    n, m = grad.shape
+    if grad.numel() == 0:
+        return torch.zeros(self_t.shape, dtype=grad.dtype, device=grad.device)
+
     bm = min(128, _prev_pow2(n))
     bn = min(128, _prev_pow2(m))
-
-    while self_t.dim() > 2 and self_t.shape[0] == 1:
-        self_t = self_t[0]
-
-    if self_t.numel() == 1:
-        out = torch.empty(1, dtype=grad.dtype, device=grad.device)
-        _grad_self_kernel[(1,)](
-            grad,
-            out,
-            n,
-            m,
-            sG_r,
-            sG_c,
-            1,
-            beta_f,
-            bm,
-            bn,
-            False,
-            False,
-            True,
-        )
-        return out.view(self_t.shape)
-
-    if self_t.dim() == 1:
-        if self_t.shape[0] == n:
-            out = torch.empty(n, dtype=grad.dtype, device=grad.device)
-            grid = (min((n + bm - 1) // bm, ncores),)
-            _grad_self_kernel[grid](
-                grad,
-                out,
-                n,
-                m,
-                sG_r,
-                sG_c,
-                1,
-                beta_f,
-                bm,
-                bn,
-                False,
-                True,
-                False,
-            )
-            return out.view(self_t.shape)
-        out = torch.empty(m, dtype=grad.dtype, device=grad.device)
-        grid = (min((m + bn - 1) // bn, ncores),)
-        _grad_self_kernel[grid](
-            grad,
-            out,
-            n,
-            m,
-            sG_r,
-            sG_c,
-            1,
-            beta_f,
-            bm,
-            bn,
-            True,
-            False,
-            False,
-        )
-        return out.view(self_t.shape)
-
-    red_r = int(self_t.shape[0]) == 1
-    red_c = int(self_t.shape[1]) == 1
+    # A vector always broadcasts along rows, including when n == m.
+    red_all = self_t.numel() == 1
+    red_r = not red_all and (self_t.dim() == 1 or self_t.shape[-2] == 1)
+    red_c = not red_all and self_t.shape[-1] == 1
+    # Each program writes a distinct tile. Do not cap the grid at core count.
+    rows = 1 if red_all or red_r else triton.cdiv(n, bm)
+    cols = 1 if red_all or red_c else triton.cdiv(m, bn)
     out = torch.empty(self_t.shape, dtype=grad.dtype, device=grad.device)
-    if red_c and not red_r:
-        grid = (min((n + bm - 1) // bm, ncores),)
-        _grad_self_kernel[grid](
-            grad,
-            out.view(-1),
-            n,
-            m,
-            sG_r,
-            sG_c,
-            1,
-            beta_f,
-            bm,
-            bn,
-            False,
-            True,
-            False,
-        )
-    elif red_r and not red_c:
-        grid = (min((m + bn - 1) // bn, ncores),)
-        _grad_self_kernel[grid](
-            grad,
-            out.view(-1),
-            n,
-            m,
-            sG_r,
-            sG_c,
-            1,
-            beta_f,
-            bm,
-            bn,
-            True,
-            False,
-            False,
-        )
-    else:
-        grid = (min(((n + bm - 1) // bm) * ((m + bn - 1) // bn), ncores),)
-        _grad_self_kernel[grid](
-            grad,
-            out.view(-1),
-            n,
-            m,
-            sG_r,
-            sG_c,
-            m,
-            beta_f,
-            bm,
-            bn,
-            False,
-            False,
-            False,
-        )
-    return out
-
-
-def _bmm_grad(
-    x, y, mn, nn, kk, nb, sX_b, sX_r, sX_c, sY_b, sY_r, sY_c, scale, dtype, device
-):
-    out = torch.empty((nb, mn, nn), dtype=dtype, device=device)
-    if out.numel() == 0:
-        return out
-    ncores = _num_aicore(
-        device.index if device.index is not None else torch.npu.current_device()
-    )
-    esize = out.element_size()
-    bm = min(128, _prev_pow2(mn))
-    bn = min(128, _prev_pow2(nn))
-    bk = 32 if esize > 2 else 128
-    ntiles = nb * ((mn + bm - 1) // bm) * ((nn + bn - 1) // bn)
-    grid = (min(ntiles, ncores),)
-    _bmm_grad_kernel[grid](
-        x,
-        y,
+    _grad_self_kernel[(rows * cols,)](
+        grad,
         out,
-        mn,
-        nn,
-        kk,
-        nb,
-        sX_b,
-        sX_r,
-        sX_c,
-        sY_b,
-        sY_r,
-        sY_c,
-        scale,
+        n,
+        m,
+        grad.stride(0),
+        grad.stride(1),
+        1 if red_r or red_c else m,
+        beta_f,
         bm,
         bn,
-        bk,
+        red_c,
+        red_all,
     )
     return out
+
+
+def _dense_plan(bias, x, y):
+    batch, m, k = x.shape
+    n = y.shape[-1]
+    if not (
+        bias is not None
+        and bias.shape == (m, n)
+        and x.numel()
+        and y.numel()
+        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and x.dtype == y.dtype == bias.dtype
+        and x.device == y.device == bias.device
+        and x.is_contiguous()
+        and (y.is_contiguous() or y.stride(1) == 1)
+        and min(y.stride()) > 0
+    ):
+        return None
+    return (
+        x.get_device(),
+        x.dtype,
+        batch,
+        m,
+        n,
+        k,
+        (n, 1),
+        (m * k, k, 1),
+        y.stride(),
+        False,
+        y.stride(2) != 1,
+        True,
+        (True, True, True),
+    )
+
+
+def _dense_backward(plan, beta, alpha):
+    launch = None
+    config = None
+
+    def run(g=None, x=None, y=None, gb=None, gx=None, gy=None):
+        nonlocal launch, config
+        if g is not None and gb is None:
+            return _addbmm_backward_impl(
+                g, x, y, beta=beta, alpha=alpha, needs_input_grad=(True, True, True)
+            )
+        if launch is None:
+            launch = _backward_launcher(*plan)
+        if g is not None:
+            return launch(g, x, y, gb, gx, gy, alpha, beta)
+
+        # The engine asks for the launch configuration on the first backward.
+        # Keep checking for instrumentation on subsequent retained-graph calls.
+        logger.debug("GEMS_ASCEND ADDBMM_BACKWARD")
+        if not hasattr(launch, "native") or not launch.can_launch_native():
+            return None
+        if config is None:
+            entry = launch.native()
+            if entry is None:
+                return None
+            config = (*entry, alpha, beta)
+        if launch.setup is not None:
+            launch.setup()
+        return config
+
+    return run
 
 
 class AddbmmFunction(torch.autograd.Function):
@@ -792,7 +656,11 @@ class AddbmmFunction(torch.autograd.Function):
             if self_t is not None:
                 dtype = torch.promote_types(dtype, self_t.dtype)
         out = torch.empty((n, m), dtype=dtype, device=b1.device)
-        _forward(self_t, b1, b2, beta, alpha, out)
+        if out.numel():
+            _forward(self_t, b1, b2, beta, alpha, out)
+        ctx.plan = (
+            _dense_plan(self_t, b1, b2) if all(ctx.needs_input_grad[:3]) else None
+        )
         ctx.save_for_backward(self_t, b1, b2)
         ctx.beta = beta
         ctx.alpha = alpha
@@ -800,56 +668,59 @@ class AddbmmFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
+        logger.debug("GEMS_ASCEND ADDBMM_BACKWARD")
         self_t, b1, b2 = ctx.saved_tensors
+        plan = ctx.plan
+        if (
+            plan is not None
+            and grad_out.is_contiguous()
+            and b1.is_contiguous()
+            and b2.stride() == plan[8]
+            and torch_device_fn.current_device()
+            == plan[0]
+            == b1.get_device()
+            == b2.get_device()
+            == grad_out.get_device()
+            and b1.dtype == b2.dtype == grad_out.dtype == plan[1]
+            and (grad_out.data_ptr() | b1.data_ptr() | b2.data_ptr()) % 32 == 0
+        ):
+            launch = _backward_launcher(*plan)
+            gb = torch.empty_like(grad_out)
+            gx = torch.empty_like(b1)
+            gy = (
+                torch.empty_like(b2)
+                if b2.is_contiguous()
+                else torch.empty_like(b2, memory_format=torch.contiguous_format)
+            )
+            launch(grad_out, b1, b2, gb, gx, gy, ctx.alpha, ctx.beta)
+            return gb, gx, gy, None, None
         beta = ctx.beta
         alpha = ctx.alpha
         need_self, need_b1, need_b2 = ctx.needs_input_grad[0:3]
         n = int(b1.shape[-2])
-        nk = int(b1.shape[-1])
         m = int(b2.shape[-1])
-        nb = int(b1.shape[0])
 
-        g_self = g1 = g2 = None
-        if need_self and self_t is not None:
+        fused_self = (
+            need_self and self_t is not None and tuple(self_t.shape[-2:]) == (n, m)
+        )
+        g_self, g1, g2 = _addbmm_backward_impl(
+            grad_out,
+            b1,
+            b2,
+            beta=beta,
+            alpha=alpha,
+            needs_input_grad=(fused_self, need_b1, need_b2),
+        )
+        if fused_self and self_t.ndim > 2:
+            g_self = g_self.view(self_t.shape)
+        if need_self and self_t is not None and not fused_self:
             g_self = _grad_self(grad_out, self_t, beta)
-        if need_b1:
-            # grad_batch1[b] = alpha * grad_out @ batch2[b]^T
-            g1 = _bmm_grad(
-                grad_out,
-                b2,
-                n,
-                nk,
-                m,
-                nb,
-                0,
-                int(grad_out.stride(0)),
-                int(grad_out.stride(1)),
-                int(b2.stride(0)),
-                int(b2.stride(-1)),
-                int(b2.stride(-2)),
-                alpha,
-                b1.dtype,
-                b1.device,
-            )
-        if need_b2:
-            # grad_batch2[b] = alpha * batch1[b]^T @ grad_out
-            g2 = _bmm_grad(
-                b1,
-                grad_out,
-                nk,
-                m,
-                n,
-                nb,
-                int(b1.stride(0)),
-                int(b1.stride(-1)),
-                int(b1.stride(-2)),
-                0,
-                int(grad_out.stride(0)),
-                int(grad_out.stride(1)),
-                alpha,
-                b2.dtype,
-                b2.device,
-            )
+        if g_self is not None and self_t is not None and g_self.dtype != self_t.dtype:
+            g_self = to_copy(g_self, dtype=self_t.dtype)
+        if g1 is not None and g1.dtype != b1.dtype:
+            g1 = to_copy(g1, dtype=b1.dtype)
+        if g2 is not None and g2.dtype != b2.dtype:
+            g2 = to_copy(g2, dtype=b2.dtype)
         return g_self, g1, g2, None, None
 
 
@@ -881,6 +752,25 @@ def addbmm(self, batch1, batch2, beta=1, alpha=1):
         or b2.requires_grad
     )
     if needs_grad:
+        if (
+            self_t is not None
+            and self_t.requires_grad
+            and b1.requires_grad
+            and b2.requires_grad
+            and b1.device.type == "npu"
+            and not torch.compiler.is_compiling()
+            and not torch.jit.is_tracing()
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            plan = _dense_plan(self_t, b1, b2)
+            if plan is not None:
+                attach = _get_addbmm_node()
+                if attach is not None:
+                    with torch.no_grad():
+                        out = torch.empty((n, m), dtype=dtype, device=b1.device)
+                        _forward(self_t, b1, b2, beta_f, alpha_f, out)
+                    attach(out, self_t, b1, b2, _dense_backward(plan, beta_f, alpha_f))
+                    return out
         return AddbmmFunction.apply(self_t, b1, b2, beta_f, alpha_f)
 
     out = torch.empty((n, m), dtype=dtype, device=b1.device)

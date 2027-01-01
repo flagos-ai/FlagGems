@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 
 import pytest
@@ -128,7 +129,7 @@ def test_addbmm_backward(B, M, N, K, alpha, beta, dtype):
 
 @pytest.mark.addbmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_addbmm_backward_registered_dispatch(dtype):
+def test_addbmm_backward_registered_dispatch(dtype, caplog):
     B, M, N, K = 2, 8, 12, 16
     bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device, requires_grad=True)
     batch1 = torch.randn(
@@ -152,8 +153,11 @@ def test_addbmm_backward_registered_dispatch(dtype):
     try:
         flag_gems.only_enable(lib=lib, include=["addbmm"])
         res_out = torch.addbmm(bias, batch1, batch2, beta=0.75, alpha=-0.5)
-        assert "AddbmmFunction" in type(res_out.grad_fn).__name__
-        res_grads = torch.autograd.grad(res_out, (bias, batch1, batch2), grad)
+        assert "AddbmmFunction" in res_out.grad_fn.name()
+        with caplog.at_level(logging.DEBUG):
+            res_grads = torch.autograd.grad(res_out, (bias, batch1, batch2), grad)
+        if flag_gems.vendor_name == "ascend":
+            assert "GEMS_ASCEND ADDBMM_BACKWARD" in caplog.messages
     finally:
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
@@ -272,3 +276,326 @@ def test_addbmm_backward_fused_kernel_count():
     backward = [(name, count) for name, count in launches if "addbmm_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend DMA layouts")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "b,m,n,k,layout",
+    [
+        (2, 1, 64, 4096, "dense"),
+        (2, 1, 64, 4096, "transpose"),
+        (2, 1, 64, 199, "transpose"),
+        (4, 32, 256, 2048, "dense"),
+        (8, 65, 127, 1025, "dense"),
+        (2, 1, 64, 199, "dense"),
+        (2, 1, 137, 17, "slice"),
+        (2, 32, 64, 129, "slice"),
+        (2, 32, 64, 199, "dense"),
+        (2, 32, 64, 256, "slice"),
+        (2, 32, 64, 256, "offset"),
+        (2, 32, 64, 256, "step"),
+        (2, 32, 64, 256, "expand"),
+        (2, 129, 131, 33, "transpose"),
+        (2, 9, 1, 1, "singleton"),
+        (2, 1, 64, 128, "offset"),
+    ],
+)
+def test_addbmm_backward_layout(b, m, n, k, layout, dtype):
+    def make(*shape):
+        return torch.randn(shape, device=flag_gems.device, dtype=dtype)
+
+    grad = make(m, n)
+    batch1 = make(b, m, k)
+    batch2 = make(b, k, n)
+    if layout == "slice":
+        grad = make(m, n + 1)[:, :n]
+        batch1 = make(b, m, k + 1)[:, :, :k]
+        batch2 = make(b, k, n + 1)[:, :, :n]
+    elif layout == "offset":
+        batch2 = make(b * k * n + 1)[1:].view(b, k, n)
+    elif layout == "step":
+        grad = make(m, n * 2)[:, ::2]
+    elif layout == "expand":
+        grad = make(1, n).expand(m, n)
+        batch1 = make(1, m, k).expand(b, m, k)
+    elif layout == "singleton":
+        grad = grad.as_strided((m, 1), (1, 0))
+        batch1 = batch1.as_strided((b, m, 1), (m, 1, 0))
+        batch2 = batch2.as_strided((b, 1, 1), (1, 0, 0))
+    elif layout == "transpose":
+        batch2 = make(b, n, k).transpose(1, 2)
+
+    inputs = (make(m, n), batch1, batch2)
+    ref = [utils.to_reference(x, upcast=True).requires_grad_() for x in inputs]
+    expected = torch.autograd.grad(
+        torch.addbmm(*ref, beta=0.75, alpha=-0.5),
+        ref,
+        utils.to_reference(grad, upcast=True),
+    )
+    actual = flag_gems.addbmm_backward(grad, batch1, batch2, beta=0.75, alpha=-0.5)
+    utils.gems_assert_close(actual[0], expected[0], dtype)
+    for i, size in ((1, n), (2, m)):
+        utils.gems_assert_close(
+            actual[i],
+            expected[i],
+            dtype,
+            reduce_dim=size,
+            atol=_addbmm_backward_atol(dtype),
+        )
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend empty reductions")
+@pytest.mark.parametrize(
+    "b,m,n,k", [(2, 0, 7, 11), (2, 5, 0, 11), (0, 5, 7, 11), (2, 5, 7, 0)]
+)
+def test_addbmm_backward_empty(b, m, n, k):
+    grad = torch.ones((m, n), device=flag_gems.device)
+    x = torch.empty((b, m, k), device=flag_gems.device)
+    y = torch.empty((b, k, n), device=flag_gems.device)
+    expected = (grad, torch.zeros_like(x), torch.zeros_like(y))
+    for mask in [(True, True, True), (False, True, False), (False, False, False)]:
+        actual = flag_gems.addbmm_backward(grad, x, y, needs_input_grad=mask)
+        for need, got, ref in zip(mask, actual, expected):
+            if need:
+                utils.gems_assert_equal(got, utils.to_reference(ref))
+            else:
+                assert got is None
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend broadcast bias reduction"
+)
+@pytest.mark.parametrize(
+    "m,n,bias_shape",
+    [(8, 8, (8,)), (5, 7, (5, 1)), (5, 7, ()), (0, 7, (7,)), (3, 4097, (1, 4097))],
+)
+def test_addbmm_backward_broadcast_bias(m, n, bias_shape):
+    bias = torch.randn(bias_shape, device=flag_gems.device, requires_grad=True)
+    x = torch.randn((2, m, 16), device=flag_gems.device)
+    y = torch.randn((2, 16, n), device=flag_gems.device)
+    grad = torch.randn((m, n), device=flag_gems.device)
+    out = flag_gems.addbmm(bias, x, y, beta=-0.5)
+    actual = torch.autograd.grad(out, bias, grad)[0]
+    expected = utils.to_reference(grad, upcast=True).sum_to_size(bias_shape) * -0.5
+    utils.gems_assert_close(
+        actual, expected, bias.dtype, reduce_dim=max(m * n // bias.numel(), 1)
+    )
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend bias reduction")
+@pytest.mark.parametrize("shape", [(), (2,), (2, 1)])
+def test_addbmm_backward_scale_before_bias_reduction(shape):
+    # Two unscaled values exceed FP32 range, but the bias gradient is finite.
+    device = flag_gems.device
+    bias = torch.zeros(shape, device=device, requires_grad=True)
+    x = torch.ones((1, 2, 16), device=device)
+    y = torch.ones((1, 16, 2), device=device)
+    grad = torch.full((2, 2), 2.0**127, device=device)
+    out = flag_gems.addbmm(bias, x, y, beta=0.25)
+    (actual,) = torch.autograd.grad(out, bias, grad)
+    expected = (grad.cpu() * 0.25).sum_to_size(shape)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dtype promotion")
+def test_addbmm_backward_promoted_gradients():
+    bias = torch.randn((4, 8), device=flag_gems.device, requires_grad=True)
+    x = torch.randn(
+        (2, 4, 16), device=flag_gems.device, dtype=torch.float16, requires_grad=True
+    )
+    y = torch.randn(
+        (2, 16, 8), device=flag_gems.device, dtype=torch.float16, requires_grad=True
+    )
+    grad = torch.randn_like(bias)
+    out = flag_gems.addbmm(bias, x, y)
+    actual = torch.autograd.grad(out, (bias, x, y), grad)
+    ref = [
+        utils.to_reference(t.detach(), upcast=True).requires_grad_()
+        for t in (bias, x, y)
+    ]
+    expected = torch.autograd.grad(
+        torch.addbmm(*ref), ref, utils.to_reference(grad, upcast=True)
+    )
+    for a, g, t, dim in zip(actual, expected, (bias, x, y), (1, 8, 4)):
+        utils.gems_assert_close(a, g, t.dtype, reduce_dim=dim)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend M=1 vector kernel"
+)
+@pytest.mark.parametrize(
+    "n,k,transpose", [(2, 1, False), (64, 65, False), (129, 65, True)]
+)
+@pytest.mark.parametrize("alpha", [0.3, 2.0])
+def test_addbmm_backward_scale_after_product(n, k, transpose, alpha):
+    # K=65 covers a full vector tile and a tail. N=129 splits the cancelling
+    # terms across two reductions in the transposed path.
+    grad = torch.zeros((1, n), dtype=torch.float32)
+    y = torch.zeros((1, k, n), dtype=torch.float32)
+    if alpha == 0.3:
+        grad[0, 0], grad[0, -1] = 7.0, -5.0
+        y[:, :, 0], y[:, :, -1] = 5 * 2**20, 7 * 2**20
+    else:
+        # alpha * grad overflows, but both final gradients are finite.
+        grad[0, 0] = float(2**127)
+        y[:, :, 0] = 0.25
+    x = torch.full((1, 1, k), 0.25, dtype=torch.float32)
+    expected_x = (grad.double() @ y.double().transpose(1, 2)) * alpha
+    expected_y = (x.double().transpose(1, 2) @ grad.double()) * alpha
+    grad, x, y = (t.to(flag_gems.device) for t in (grad, x, y))
+    if transpose:
+        y = y.transpose(1, 2).contiguous().transpose(1, 2)
+    _, dx, dy = flag_gems.addbmm_backward(grad, x, y, alpha=alpha)
+    torch.testing.assert_close(dx.cpu(), expected_x.float(), rtol=0, atol=0)
+    torch.testing.assert_close(dy.cpu(), expected_y.float(), rtol=1e-6, atol=0)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend peak allocation")
+@pytest.mark.parametrize(
+    "target,promote", [(0, False), (0, True), (1, False), (2, False)]
+)
+def test_addbmm_backward_unused_expanded_input(target, promote):
+    b, m, n, k = 16, 32, 32, 1024
+    device = flag_gems.device
+    dtype = torch.float16
+    bias = torch.ones((m, n), device=device, dtype=torch.float32 if promote else dtype)
+    # Only expand operands whose values are not needed by the requested gradient.
+    x = torch.ones((b if target == 2 else 1, m, k), device=device, dtype=dtype)
+    y = torch.ones((b if target == 1 else 1, k, n), device=device, dtype=dtype)
+    args = (bias, x.expand(b, m, k), y.expand(b, k, n))
+    arg = args[target].requires_grad_()
+    out = flag_gems.addbmm(*args, beta=0.75, alpha=-0.5)
+    grad = torch.ones_like(out)
+
+    # Warm up before measuring only temporary allocations in backward.
+    torch.autograd.grad(out, arg, grad, retain_graph=True)
+    torch.npu.synchronize()
+    torch.npu.reset_peak_memory_stats()
+    (actual,) = torch.autograd.grad(out, arg, grad)
+    torch.npu.synchronize()
+    temporary = torch.npu.max_memory_allocated() - torch.npu.memory_allocated()
+    assert temporary < b * m * k * x.element_size()
+    expected = (0.75, -0.5 * n, -0.5 * m)[target]
+    actual = actual.cpu()
+    torch.testing.assert_close(actual, torch.full_like(actual, expected))
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend saved tensors")
+def test_addbmm_backward_saved_layout_and_version():
+    def unpack(t):
+        return t.mT.contiguous().mT
+
+    inputs = [
+        torch.ones(size, device=flag_gems.device, requires_grad=True)
+        for size in ((8, 16), (2, 8, 32), (2, 32, 16))
+    ]
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), unpack):
+        out = flag_gems.addbmm(*inputs, alpha=-0.5, beta=0.75)
+    grad = torch.ones_like(out)
+    for retain in (True, False):
+        grads = torch.autograd.grad(out, inputs, grad, retain_graph=retain)
+        for g, value in zip(grads, (0.75, -8.0, -4.0)):
+            actual = g.cpu()
+            torch.testing.assert_close(actual, torch.full_like(actual, value))
+
+    out = flag_gems.addbmm(*inputs)
+    with torch.no_grad():
+        inputs[1].add_(1)
+    with pytest.raises(RuntimeError, match="inplace"):
+        torch.autograd.grad(out, inputs, grad)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend cached launch")
+@pytest.mark.parametrize("m", [1, 32])
+@pytest.mark.parametrize("autograd", [False, True])
+def test_addbmm_backward_cached_scalars_and_stream(m, autograd, caplog):
+    device = flag_gems.device
+    grad = torch.ones((m, 64), device=device)
+    x = torch.ones((2, m, 128), device=device)
+    y = torch.ones((2, 128, 64), device=device)
+    if autograd:
+        args = (
+            torch.zeros_like(grad, requires_grad=True),
+            x.requires_grad_(),
+            y.requires_grad_(),
+        )
+        out = flag_gems.addbmm(*args, alpha=-0.25, beta=0.75)
+        torch.autograd.grad(out, args, grad, retain_graph=True)
+        # Warming a second graph must not replace the first graph's scalars.
+        torch.autograd.grad(flag_gems.addbmm(*args), args, grad)
+    else:
+        flag_gems.addbmm_backward(grad, x, y)
+    stream = torch.npu.Stream(device=grad.device)
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream), caplog.at_level(logging.DEBUG):
+        if autograd:
+            result = torch.autograd.grad(out, args, grad * 2)
+        else:
+            result = flag_gems.addbmm_backward(grad * 2, x, y, alpha=-0.25, beta=0.75)
+        copies = [t.clone() for t in result]
+    stream.synchronize()
+    assert "GEMS_ASCEND ADDBMM_BACKWARD" in caplog.messages
+    for actual, value in zip(copies, (1.5, -32.0, -0.5 * m)):
+        actual = actual.cpu()
+        torch.testing.assert_close(actual, torch.full_like(actual, value))
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend Cube precision")
+@pytest.mark.parametrize("m,n", [(4, 8), (32, 64), (129, 131)])
+def test_addbmm_backward_fp32_cancellation(m, n):
+    # Rounding dot inputs to a 10-bit mantissa would erase this residual.
+    grad = torch.zeros((m, n))
+    grad[:2, :2] = torch.tensor([[1 + 2**-13, -1.0], [-1.0, 1.0]])
+    x = torch.full((2, m, 128), 128.0, device=flag_gems.device)
+    y = torch.full((2, 128, n), 128.0, device=flag_gems.device)
+    _, gx, gy = flag_gems.addbmm_backward(grad.to(flag_gems.device), x, y)
+    want_x = (grad.sum(1) * 128)[None, :, None].expand(x.shape)
+    want_y = (grad.sum(0) * 128)[None, None, :].expand(y.shape)
+    torch.testing.assert_close(gx.cpu(), want_x, rtol=0, atol=0)
+    torch.testing.assert_close(gy.cpu(), want_y, rtol=0, atol=0)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend Cube precision")
+def test_addbmm_backward_after_hf32_conv():
+    import torch_npu
+
+    # A native convolution can leave the 910B Cube in HF32 mode. Check both
+    # entry points and a second backward on a retained graph.
+    device = flag_gems.device
+    volume = torch.randn(2, 8, 12, 24, 24, device=device)
+    weight = torch.randn(32, 8, 3, 3, 3, device=device)
+    grad = torch.zeros(32, 64)
+    grad[:2, :2] = torch.tensor([[1 + 2**-13, -1.0], [-1.0, 1.0]])
+    expected = (
+        grad,
+        (grad.sum(1) * 128)[None, :, None].expand(2, 32, 128),
+        (grad.sum(0) * 128)[None, None, :].expand(2, 128, 64),
+    )
+    bias, x, y = [
+        torch.full(t.shape, 128.0, device=device, requires_grad=True) for t in expected
+    ]
+    out = flag_gems.addbmm(bias, x, y)
+    g = grad.to(device)
+    for step in range(3):
+        with torch_npu.npu.aclnn.flags(allow_hf32=True):
+            torch.nn.functional.conv3d(volume, weight)
+            if step == 0:
+                result = flag_gems.addbmm_backward(g, x, y)
+            else:
+                result = torch.autograd.grad(
+                    out, (bias, x, y), g, retain_graph=step == 1
+                )
+        for actual, reference in zip(result, expected):
+            torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
