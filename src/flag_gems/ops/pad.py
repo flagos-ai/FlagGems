@@ -261,6 +261,7 @@ def generate_destination_passing_padding_wrapper(
                         code.writeline("IS_CIRCULAR, ")
                         code.writeline("BLOCK_SIZE, ")
                         code.writeline("tile_start, ")
+                        code.writeline("out0.numel() > 2147483647, ")
                 code.writeline(")")
 
         code.writeline("return out0")
@@ -279,7 +280,7 @@ def generate_pad_kernel(
 
     # the decorators
     code.writeline("@libentry()")
-    non_specialize_arg_names = ["value", "tile_start"]
+    non_specialize_arg_names = ["value", "in_elem_cnt", "out_elem_cnt", "tile_start"]
     code.writeline(f"@triton.jit(do_not_specialize={non_specialize_arg_names})")
 
     # signature
@@ -313,8 +314,8 @@ def generate_pad_kernel(
             for i in range(rank):
                 code.writeline(f"dim{i}_has_pad: tl.constexpr, ")
 
-            code.writeline("in_elem_cnt: tl.constexpr, ")
-            code.writeline("out_elem_cnt: tl.constexpr, ")
+            code.writeline("in_elem_cnt: int, ")
+            code.writeline("out_elem_cnt: int, ")
             code.writeline("value, # padding value")
             code.writeline("IS_CONSTANT: tl.constexpr, ")
             code.writeline("IS_REFLECT: tl.constexpr, ")
@@ -322,6 +323,7 @@ def generate_pad_kernel(
             code.writeline("IS_CIRCULAR: tl.constexpr, ")
             code.writeline("BLOCK_SIZE: tl.constexpr, ")
             code.writeline("tile_start: int, ")
+            code.writeline("USE_INT64_INDEX: tl.constexpr, ")
 
     code.writeline("):")
 
@@ -332,7 +334,7 @@ def generate_pad_kernel(
                 "value = tl.cast(value, tl.int64).to(tl.float64, bitcast=True)"
             )
         code.writeline("pid = ext.program_id(0)")
-        code.writeline("if out_elem_cnt > 2147483647:")
+        code.writeline("if USE_INT64_INDEX:")
         with code.indent():
             code.writeline("pid = pid.to(tl.int64)")
         code.writeline("block_offset = (pid + tile_start) * BLOCK_SIZE")
