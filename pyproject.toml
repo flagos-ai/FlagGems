@@ -287,6 +287,17 @@ tsingmicro-tsm563 = [
     "flagcx==0.14.1+tsm5.6.3",
     "flagtree==0.7.0+tsingmicro3.6",
 ]
+
+tsingmicro-tsm260610 = [
+    "numpy==1.26.4",
+    "torch==2.13.0+cpu",
+    "torchvision==0.28.0+cpu",
+    "torchaudio==2.11.0+cpu",
+    "torch_txda==0.1.0+20261109.4367a021",
+    "txops==0.1.0+20261109.e94d9509",
+    "flagcx==0.14.1+tsm5.6.3",
+    "flagtree==0.7.0+tsingmicro3.6",
+]
 # --- END auto-generated from backends.yaml ---
 
 # Test packages group for flagos-ai/flagos-optest

@@ -28,9 +28,6 @@ from . import conftest as cfg
 @pytest.mark.parametrize("equal_nan", [False, True])
 @pytest.mark.parametrize("gen_nan", [0, 1, 2, 3, 4])
 def test_isclose(shape, dtype, zero_tol, equal_nan, gen_nan):
-    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.int32:
-        pytest.skip("Issue #2822: Skiping bool isclose test on tsingmicro platform")
-
     # [gen_nan] 1: nan, 2: inf, 3: -inf, 4: inf vs -inf
     rtol = (
         torch.rand(1, dtype=torch.float32, device=flag_gems.device).item() * 0.0001

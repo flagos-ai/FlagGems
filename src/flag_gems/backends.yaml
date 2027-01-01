@@ -430,3 +430,27 @@ backends:
       - torch_txda==0.1.0+20261109.4367a021
       - txops==0.1.0+20261109.e94d9509
       - flagcx==0.14.1+tsm5.6.3
+
+  tsingmicro-tsm260610:
+    python: "3.12"
+    triton: triton==3.7.1
+    flagtree: flagtree==0.7.0+tsingmicro3.6
+    env:
+      KUIPER_PATH: /usr/local/kuiper
+      TX8_DEPS_ROOT: /opt/tx8_deps
+      LLVM_SYSPATH: /opt/llvm
+      PATH: /usr/local/kuiper/bin:${PATH}
+      LLVM_BINARY_DIR: ${LLVM_SYSPATH}/bin
+      PYTHONPATH: ${LLVM_SYSPATH}/python_packages/mlir_core
+      LD_LIBRARY_PATH: /usr/local/kuiper/lib:/usr/local/kuiper/tsm8-profiler/lib:${TX8_DEPS_ROOT}/lib:${LD_LIBRARY_PATH}
+      USE_TORCH_XLA: "0"
+      TORCH_COMPILE_DISABLE: "1"
+
+    deps:
+      - numpy==1.26.4
+      - torch==2.13.0+cpu
+      - torchvision==0.28.0+cpu
+      - torchaudio==2.11.0+cpu
+      - torch_txda==0.1.0+20261109.4367a021
+      - txops==0.1.0+20261109.e94d9509
+      - flagcx==0.14.1+tsm5.6.3
