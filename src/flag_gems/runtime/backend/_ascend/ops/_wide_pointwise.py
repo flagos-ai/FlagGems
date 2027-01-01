@@ -49,7 +49,9 @@ WIDE_TILE = 4096
 # ``flag_gems.ops.<module>`` -> the kernel attributes that get the wider tile.
 _WIDE_POINTWISE_OPS = {
     # comparisons (dp: fp16/bf16/fp32/fp64/int8/uint8/int16/int32/int64/bool)
-    "eq": ("eq_func", "eq_func_scalar"),
+    # ``eq`` stays at the 512-element Ascend default: with runtime rank>1
+    # strides its broadcast form overflows the 192 KiB unified buffer at a
+    # wider tile.
     "ge": ("ge_func", "ge_func_scalar"),
     "gt": ("gt_func", "gt_func_scalar"),
     "ne": ("ne_func", "ne_func_scalar"),
