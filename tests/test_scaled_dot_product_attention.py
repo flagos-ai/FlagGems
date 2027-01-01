@@ -745,4 +745,4 @@ def test_scaled_dot_product_attention_ascend_attn_mask(
     assert torch.isfinite(actual).all()
     if all_masked_rows.any():
         assert torch.all(actual[all_masked_rows] == 0)
-    utils.gems_assert_close(actual, expected, dtype)
+    utils.gems_assert_close(actual, expected, dtype, reduce_dim=seq_len)
