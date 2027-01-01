@@ -1550,6 +1550,7 @@ _FULL_CONFIG = (
                 in (
                     "hopper.ops.cauchy",
                     "flag_gems.runtime.backend._nvidia.hopper.ops.cauchy",
+                    "flag_gems.runtime.backend._thead.ops.cauchy",
                 )
             )
             else ()
