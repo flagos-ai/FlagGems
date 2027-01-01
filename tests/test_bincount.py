@@ -33,9 +33,6 @@ def _reference_weighted_bincount(inp, weights):
     return torch.bincount(ref_inp, weights=ref_weights)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "cambricon", reason="Issue #5253: Not supported"
-)
 @pytest.mark.bincount
 @pytest.mark.parametrize("size", BINCOUNT_SIZES)
 @pytest.mark.parametrize("max_val", BINCOUNT_MAXVALS)
@@ -50,9 +47,6 @@ def test_accuracy_bincount(size, max_val):
     utils.gems_assert_equal(res_out, ref_out)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "cambricon", reason="Issue #5253: Not supported"
-)
 @pytest.mark.bincount
 @pytest.mark.parametrize("size", BINCOUNT_SIZES)
 @pytest.mark.parametrize("max_val", BINCOUNT_MAXVALS)
@@ -77,9 +71,6 @@ def test_accuracy_bincount_with_weights(size, max_val, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "cambricon", reason="Issue #5253: Not supported"
-)
 @pytest.mark.bincount
 @pytest.mark.parametrize("size", BINCOUNT_SIZES)
 @pytest.mark.parametrize("max_val", BINCOUNT_MAXVALS)
@@ -107,9 +98,6 @@ def test_accuracy_bincount_empty():
     utils.gems_assert_equal(res_out, ref_out)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "cambricon", reason="Issue #5253: Not supported"
-)
 @pytest.mark.bincount
 def test_accuracy_bincount_single():
     """Test bincount with single element."""
@@ -122,9 +110,6 @@ def test_accuracy_bincount_single():
     utils.gems_assert_equal(res_out, ref_out)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "cambricon", reason="Issue #5253: Not supported"
-)
 @pytest.mark.bincount
 def test_accuracy_bincount_all_zeros():
     """Test bincount with all zeros."""
