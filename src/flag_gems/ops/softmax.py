@@ -178,6 +178,158 @@ def softmax_kernel_inner(
             tl.store(output_ptr + n_offsets, o)
 
 
+_SOFTMAX_SHORT_MAX_N = 512
+_SOFTMAX_SHORT_MIN_M = 1024
+_SOFTMAX_SPLIT_MIN_N = 32768
+_SOFTMAX_SPLIT_BLOCK = 4096
+_SOFTMAX_SPLIT_APPLY_BLOCK = 2048
+
+
+def _softmax_short_tile_m(tile_n):
+    return max(1, 2048 // tile_n)
+
+
+@libentry()
+@triton.jit
+def _softmax_inner_short_rows_kernel(
+    output_ptr,
+    input_ptr,
+    M,
+    N,
+    BLOCK_M: tl.constexpr,
+    TILE_N: tl.constexpr,
+):
+    pid_m = ext.program_id(0).to(tl.int64)
+    m_offsets = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    n_offsets = tl.arange(0, TILE_N)
+    offsets = m_offsets[:, None] * N + n_offsets[None, :]
+    mask = (m_offsets[:, None] < M) & (n_offsets[None, :] < N)
+    inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
+    m = tl.max(inp, axis=1)
+    e = tl.exp(inp - m[:, None])
+    z = tl.sum(e, axis=1)
+    out = (e / z[:, None]).to(output_ptr.dtype.element_ty)
+    tl.store(output_ptr + offsets, out, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _softmax_split_reduce_kernel(
+    input_ptr,
+    partial_m_ptr,
+    partial_z_ptr,
+    N,
+    chunk_size,
+    num_splits,
+    BLOCK_N: tl.constexpr,
+):
+    pid_m = ext.program_id(1).to(tl.int64)
+    pid_s = ext.program_id(0).to(tl.int64)
+    start = pid_s * chunk_size
+    end = tl.minimum(start + chunk_size, N)
+    base = pid_m * N
+
+    m_acc = tl.full((), float("-inf"), dtype=tl.float32)
+    z_acc = tl.full((), 0.0, dtype=tl.float32)
+    offs = tl.arange(0, BLOCK_N)
+    n_elems = (end - start).to(tl.int32)
+    for off in range(0, n_elems, BLOCK_N):
+        cols = start + off + offs.to(tl.int64)
+        mask = cols < end
+        inp = tl.load(input_ptr + base + cols, mask=mask, other=-float("inf")).to(
+            tl.float32
+        )
+        m_tile = tl.max(inp, axis=0)
+        tile_all_neg_inf = m_tile == float("-inf")
+        e_tile = tl.where(tile_all_neg_inf, 0.0, tl.exp(inp - m_tile))
+        z_tile = tl.sum(e_tile, axis=0)
+
+        m_new = tl.maximum(m_acc, m_tile)
+        scale_acc = tl.where(m_acc == float("-inf"), 0.0, tl.exp(m_acc - m_new))
+        scale_tile = tl.where(tile_all_neg_inf, 0.0, tl.exp(m_tile - m_new))
+        z_acc = z_acc * scale_acc + z_tile * scale_tile
+        m_acc = m_new
+
+    out_off = pid_m * num_splits + pid_s
+    tl.store(partial_m_ptr + out_off, m_acc)
+    tl.store(partial_z_ptr + out_off, z_acc)
+
+
+@libentry()
+@triton.jit
+def _softmax_split_apply_kernel(
+    input_ptr,
+    partial_m_ptr,
+    partial_z_ptr,
+    output_ptr,
+    N,
+    num_splits,
+    PADDED_SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid_m = ext.program_id(1).to(tl.int64)
+    pid_b = ext.program_id(0).to(tl.int64)
+    splits = tl.arange(0, PADDED_SPLITS)
+    smask = splits < num_splits
+    pm = tl.load(
+        partial_m_ptr + pid_m * num_splits + splits,
+        mask=smask,
+        other=-float("inf"),
+    )
+    pz = tl.load(
+        partial_z_ptr + pid_m * num_splits + splits,
+        mask=smask,
+        other=0.0,
+    )
+    m_global = tl.max(pm, axis=0)
+    scale_s = tl.where(pm == float("-inf"), 0.0, tl.exp(pm - m_global))
+    z_global = tl.sum(pz * scale_s, axis=0)
+
+    base = pid_m * N
+    cols = pid_b * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < N
+    inp = tl.load(input_ptr + base + cols, mask=mask, other=-float("inf")).to(
+        tl.float32
+    )
+    out = (tl.exp(inp - m_global) / z_global).to(output_ptr.dtype.element_ty)
+    tl.store(output_ptr + base + cols, out, mask=mask)
+
+
+def _softmax_forward_split(inp, out, M, N, num_sms):
+    target_splits = max(2, triton.cdiv(2 * num_sms, M))
+    max_splits = max(1, triton.cdiv(N, 2048))
+    num_splits = min(256, target_splits, max_splits)
+    chunk_size = triton.cdiv(N, num_splits)
+    num_splits = triton.cdiv(N, chunk_size)
+    block_n = min(_SOFTMAX_SPLIT_BLOCK, triton.next_power_of_2(chunk_size))
+    block_n = max(1024, block_n)
+
+    partial_m = torch.empty((M, num_splits), dtype=torch.float32, device=inp.device)
+    partial_z = torch.empty((M, num_splits), dtype=torch.float32, device=inp.device)
+    _softmax_split_reduce_kernel[(num_splits, M)](
+        inp,
+        partial_m,
+        partial_z,
+        N,
+        chunk_size,
+        num_splits,
+        BLOCK_N=block_n,
+        num_warps=_softmax_backward_num_warps(block_n),
+    )
+    _softmax_split_apply_kernel[(triton.cdiv(N, _SOFTMAX_SPLIT_APPLY_BLOCK), M)](
+        inp,
+        partial_m,
+        partial_z,
+        out,
+        N,
+        num_splits,
+        PADDED_SPLITS=triton.next_power_of_2(num_splits),
+        BLOCK=_SOFTMAX_SPLIT_APPLY_BLOCK,
+        num_warps=_softmax_backward_num_warps(_SOFTMAX_SPLIT_APPLY_BLOCK),
+    )
+    return out
+
+
 # ------------------------  backward -------------------------------
 @libentry()
 @triton.autotune(
@@ -333,6 +485,33 @@ def softmax_out(self, dim, half_to_float=False, *, out):
                 N,
                 K,
             )
+        elif (
+            self.is_cuda
+            and out.is_contiguous()
+            and N <= _SOFTMAX_SHORT_MAX_N
+            and M >= _SOFTMAX_SHORT_MIN_M
+        ):
+            tile_n = max(16, triton.next_power_of_2(N))
+            block_m = _softmax_short_tile_m(tile_n)
+            grid = (triton.cdiv(M, block_m), 1, 1)
+            _softmax_inner_short_rows_kernel[grid](
+                out,
+                self,
+                M,
+                N,
+                BLOCK_M=block_m,
+                TILE_N=tile_n,
+                num_warps=4,
+            )
+        elif (
+            self.is_cuda
+            and out.is_contiguous()
+            and N >= _SOFTMAX_SPLIT_MIN_N
+            and M <= _softmax_backward_num_sms(self.get_device()) // 2
+        ):
+            _softmax_forward_split(
+                self, out, M, N, _softmax_backward_num_sms(self.get_device())
+            )
         else:
             grid = (M, 1, 1)
             softmax_kernel_inner[grid](
@@ -409,6 +588,33 @@ def _softmax_backward_num_warps(block):
     if block <= 2048:
         return 4
     return 8
+
+
+@libentry()
+@triton.jit
+def _softmax_backward_short_rows_kernel(
+    out_ptr,
+    out_grad_ptr,
+    in_grad_ptr,
+    M,
+    N,
+    BLOCK_M: tl.constexpr,
+    TILE_N: tl.constexpr,
+):
+    pid_m = ext.program_id(0).to(tl.int64)
+    m_offsets = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    n_offsets = tl.arange(0, TILE_N)
+    offsets = m_offsets[:, None] * N + n_offsets[None, :]
+    mask = (m_offsets[:, None] < M) & (n_offsets[None, :] < N)
+    out_tile = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.sum(out_tile * out_grad_tile, axis=1)
+    result = out_tile * (out_grad_tile - scale[:, None])
+    tl.store(
+        in_grad_ptr + offsets,
+        result.to(in_grad_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @libentry()
@@ -667,6 +873,20 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     ):
         num_sms = _softmax_backward_num_sms(grad_input.get_device())
         with _softmax_backward_device_ctx(grad_input.get_device()):
+            if N <= _SOFTMAX_SHORT_MAX_N and M >= _SOFTMAX_SHORT_MIN_M:
+                tile_n = max(16, triton.next_power_of_2(N))
+                block_m = _softmax_short_tile_m(tile_n)
+                _softmax_backward_short_rows_kernel[(triton.cdiv(M, block_m),)](
+                    output,
+                    grad_output,
+                    grad_input,
+                    M,
+                    N,
+                    BLOCK_M=block_m,
+                    TILE_N=tile_n,
+                    num_warps=4,
+                )
+                return grad_input
             if N <= _SOFTMAX_BACKWARD_ROW_BLOCK:
                 block = max(16, triton.next_power_of_2(N))
                 softmax_backward_row_kernel[(M,)](
