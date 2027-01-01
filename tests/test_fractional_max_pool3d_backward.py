@@ -49,15 +49,20 @@ def test_accuracy_fractional_max_pool3d_backward(
     N, C = shape[0], shape[1]
     # random_samples must match input dtype for torch.nn.functional
     random_samples = torch.rand(N, C, 3, dtype=dtype, device=flag_gems.device)
-    ref_random_samples = random_samples.to(device=ref_inp.device, dtype=ref_inp.dtype)
+    # Ascend selects pooling windows at the input precision. Match the native
+    # forward oracle before widening the backward accumulation.
+    index_input = (
+        ref_inp.to(inp.dtype) if flag_gems.vendor_name == "ascend" else ref_inp
+    )
+    ref_random_samples = random_samples.to(index_input)
 
-    # Forward pass to get indices. The reference runs torch native on CPU (fp64).
+    # Run the native forward to obtain independent reference indices.
     # The flag_gems side uses the flag_gems forward (which is verified to match
     # torch fp64 exactly for every dtype) so the backward receives the indices
     # the actual flag_gems forward produces.  Using torch.nn.functional here
     # would hit the torch native XPU forward, which is wrong for bf16.
     ref_out, ref_indices = torch.nn.functional.fractional_max_pool3d(
-        ref_inp,
+        index_input,
         kernel_size=kernel_size,
         output_size=output_size,
         return_indices=True,
