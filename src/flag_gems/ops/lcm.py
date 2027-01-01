@@ -62,7 +62,13 @@ def lcm_kernel_i32(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     ax = _abs_u32(x.to(tl.int32))
     ay = _abs_u32(y.to(tl.int32))
     gcd_val = _binary_gcd(ax, ay, mask, MAX_ITERS=62)
-    result = (ax // tl.where(gcd_val == 0, 1, gcd_val)) * ay
+    product = (ax // tl.where(gcd_val == 0, 1, gcd_val)) * ay
+    # The product wraps modulo 2**32 when the lcm exceeds the dtype range;
+    # ATen takes the magnitude of the wrapped pattern (lcm(2**30+1, 3) is
+    # 1073741821, not -1073741821), so re-apply abs on the signed view after
+    # the wrap.  INT_MIN stays INT_MIN, matching ATen's overflow behaviour.
+    signed = product.to(tl.int32)
+    result = tl.where(signed < 0, -signed, signed)
     tl.store(out_ptr + offsets, result.to(out_ptr.type.element_ty), mask=mask)
 
 
@@ -80,7 +86,11 @@ def lcm_kernel_i64(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     ax = _abs_u64(x.to(tl.int64))
     ay = _abs_u64(y.to(tl.int64))
     gcd_val = _binary_gcd(ax, ay, mask, MAX_ITERS=126)
-    result = (ax // tl.where(gcd_val == 0, 1, gcd_val)) * ay
+    product = (ax // tl.where(gcd_val == 0, 1, gcd_val)) * ay
+    # Same final-abs as the i32 kernel: a wrapped product must come back with
+    # the magnitude ATen reports (lcm(2**62, 3) is 2**62, not -2**62).
+    signed = product.to(tl.int64)
+    result = tl.where(signed < 0, -signed, signed)
     tl.store(out_ptr + offsets, result.to(out_ptr.type.element_ty), mask=mask)
 
 

@@ -37,12 +37,15 @@ def less_equal_func(x, y):
         result = x.to(tl.float64) <= y.to(tl.float64)
     elif x.dtype.is_floating() or y.dtype.is_floating():
         result = x.to(tl.float32) <= y.to(tl.float32)
-    elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
-        # Unsigned values above 2**63 flip sign when reinterpreted as int64,
-        # so an int64 compare orders them backwards; uint64 keeps the
-        # magnitude intact. Same for every unsigned width.
+    elif x.dtype.is_int_unsigned() and y.dtype.is_int_unsigned():
+        # Both-unsigned compares stay unsigned: reinterpreting an unsigned
+        # value above 2**63 as int64 flips its sign and orders it backwards;
+        # uint64 keeps the magnitude intact.
         result = x.to(tl.uint64) <= y.to(tl.uint64)
     else:
+        # ATen promotes mixed signed/unsigned pairs (e.g. int8 + uint8) to a
+        # signed type wide enough for both ranges, so zero-extending the
+        # unsigned side into the int64 compare reproduces its ordering.
         result = x.to(tl.int64) <= y.to(tl.int64)
     # tl.where keeps the 0/1 result in float32 so a bfloat16 destination does
     # not fold it into an int1 -> bfloat16 cast (invalid llvm.uitofp on MACA).

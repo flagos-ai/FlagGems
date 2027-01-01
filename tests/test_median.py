@@ -2133,3 +2133,16 @@ def test_median_backward_dim_non_contiguous(dtype, keepdim):
     expected = torch.zeros_like(res_in_grad).scatter(0, gather_indices, grad_shape)
     torch.testing.assert_close(res_in_grad, expected)
     assert res_in_grad.shape == res_inp.shape
+
+
+@pytest.mark.median
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_median_fp8_rejected(dtype):
+    # Native median has no fp8 CUDA kernel and the Triton sort kernels do not
+    # accept fp8 either; the op must reject it instead of failing inside the
+    # compiler. ATen raises NotImplementedError for the same payload.
+    inp = torch.randn(16, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    with pytest.raises(NotImplementedError):
+        flag_gems.median(inp)
+    with pytest.raises(NotImplementedError):
+        torch.median(inp)
