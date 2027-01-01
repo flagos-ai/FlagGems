@@ -125,17 +125,24 @@ def max_pool3d_forward_kernel(
     dtype = input_ptr.type.element_ty
     min_val = get_dtype_min(dtype)
     max_val_acc = tl.full((BLOCK_H, BLOCK_W), min_val, dtype=dtype)
-    max_idx_acc = tl.full((BLOCK_H, BLOCK_W), -1, dtype=tl.int64)
+    # ATen starts at the first nonnegative tap in each spatial dimension.
+    d_start = d_out * stride_d - padding_d
+    h_start = h_out_offsets[:, None] * stride_h - padding_h
+    w_start = w_out_offsets[None, :] * stride_w - padding_w
+    first_d = d_start + tl.cdiv(tl.maximum(-d_start, 0), dilation_d) * dilation_d
+    first_h = h_start + tl.cdiv(tl.maximum(-h_start, 0), dilation_h) * dilation_h
+    first_w = w_start + tl.cdiv(tl.maximum(-w_start, 0), dilation_w) * dilation_w
+    max_idx_acc = (first_d.to(tl.int64) * in_h + first_h) * in_w + first_w
 
     input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
 
     for kd in tl.static_range(0, kernel_d):
-        d_in = d_out * stride_d - padding_d + kd * dilation_d
+        d_in = d_start + kd * dilation_d
         d_valid = (d_in >= 0) & (d_in < in_d)
         for kh in tl.static_range(0, kernel_h):
             for kw in tl.static_range(0, kernel_w):
-                h_in = h_out_offsets[:, None] * stride_h - padding_h + kh * dilation_h
-                w_in = w_out_offsets[None, :] * stride_w - padding_w + kw * dilation_w
+                h_in = h_start + kh * dilation_h
+                w_in = w_start + kw * dilation_w
                 in_mask = (
                     d_valid & (h_in >= 0) & (h_in < in_h) & (w_in >= 0) & (w_in < in_w)
                 )
@@ -148,9 +155,12 @@ def max_pool3d_forward_kernel(
                 # Flat index in (D, H, W) space
                 current_idx = d_in * in_h * in_w + h_in * in_w + w_in
 
-                is_new_max = current_val > max_val_acc
+                # Keep the first equal maximum, but select the last NaN.
+                is_new_max = in_mask & (
+                    (current_val > max_val_acc) | (current_val != current_val)
+                )
                 max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
-                max_idx_acc = tl.where(is_new_max & in_mask, current_idx, max_idx_acc)
+                max_idx_acc = tl.where(is_new_max, current_idx, max_idx_acc)
 
     out_spatial = out_h * out_w
     out_base_offset = pid_nc * out_d * out_spatial + d_out * out_spatial

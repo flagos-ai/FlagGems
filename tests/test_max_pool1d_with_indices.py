@@ -62,6 +62,25 @@ def test_max_pool1d_with_indices(
     utils.gems_assert_equal(res_indices, ref_indices)
 
 
+@pytest.mark.max_pool1d_with_indices
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "values, stride, padding, dilation",
+    [
+        ([-torch.inf, -torch.inf, torch.nan, 5, torch.nan, torch.nan, 7, 7], 2, 0, 1),
+        ([-torch.inf] * 7, 1, 1, 3),
+        ([-torch.inf], 1, 1, 2),  # No in-bounds sample in the dilated window.
+    ],
+)
+def test_max_pool1d_with_indices_nonfinite(dtype, values, stride, padding, dilation):
+    inp = torch.tensor(values, dtype=dtype).reshape(1, 1, -1)
+    args = (2, stride, padding, dilation)
+    ref_out, ref_indices = torch.nn.functional.max_pool1d_with_indices(inp, *args)
+    out, indices = flag_gems.max_pool1d_with_indices(inp.to(flag_gems.device), *args)
+    utils.gems_assert_equal(out, ref_out, equal_nan=True)
+    utils.gems_assert_equal(indices, ref_indices)
+
+
 # CPU references are intentional: some vendor native kernels have different NaN
 # or padding behavior. Include both the packed and general-load paths.
 MAXPOOL1D_EDGE_CONFIGS = [
