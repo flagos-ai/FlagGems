@@ -129,3 +129,59 @@ def test_attention_mask_broadcast_gqa(dtype):
         q, k, v, attn_mask=bias, enable_gqa=True
     )
     torch.testing.assert_close(actual.float(), expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.scaled_dot_product_attention
+@pytest.mark.scaled_dot_product_attention_forward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "batch,q_heads,kv_heads,kv_len,head_dim,non_contig",
+    [
+        (1, 32, 8, 4096, 128, False),
+        (1, 32, 4, 1027, 128, False),
+        (4, 16, 4, 512, 96, True),
+        (64, 32, 8, 1024, 128, False),
+        (2, 16, 2, 256, 64, False),
+    ],
+)
+def test_sdpa_gqa_decode_forward(
+    dtype, batch, q_heads, kv_heads, kv_len, head_dim, non_contig
+):
+    torch.manual_seed(0)
+    if non_contig:
+        q = torch.randn(
+            batch, 1, q_heads, head_dim, dtype=dtype, device=flag_gems.device
+        ).transpose(1, 2)
+        k = torch.randn(
+            batch, kv_len, kv_heads, head_dim, dtype=dtype, device=flag_gems.device
+        ).transpose(1, 2)
+        v = torch.randn(
+            batch, kv_len, kv_heads, head_dim, dtype=dtype, device=flag_gems.device
+        ).transpose(1, 2)
+    else:
+        q = torch.randn(
+            batch, q_heads, 1, head_dim, dtype=dtype, device=flag_gems.device
+        )
+        k = torch.randn(
+            batch, kv_heads, kv_len, head_dim, dtype=dtype, device=flag_gems.device
+        )
+        v = torch.randn(
+            batch, kv_heads, kv_len, head_dim, dtype=dtype, device=flag_gems.device
+        )
+    with sdpa_kernel(SDPBackend.MATH):
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q.float(), k.float(), v.float(), enable_gqa=True
+        )
+    actual, lse_log2 = flag_gems.scaled_dot_product_attention_forward(
+        q, k, v, enable_gqa=True
+    )
+    atol, rtol = (0.02, 0.02) if dtype == torch.bfloat16 else (0.005, 0.005)
+    torch.testing.assert_close(actual.float(), expected, atol=atol, rtol=rtol)
+
+    # Verify base-2 logsumexp matches reference for autograd backward compatibility.
+    k_rep = k.float().repeat_interleave(q_heads // kv_heads, dim=1)
+    scores = torch.matmul(q.float(), k_rep.transpose(-1, -2)) * (head_dim**-0.5)
+    ref_lse_log2 = torch.logsumexp(scores, dim=-1) / torch.log(
+        torch.tensor(2.0, device=q.device)
+    )
+    torch.testing.assert_close(lse_log2, ref_lse_log2, atol=0.005, rtol=0.005)
