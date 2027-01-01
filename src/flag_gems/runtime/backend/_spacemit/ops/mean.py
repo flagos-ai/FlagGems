@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.mean import _mean_dtype
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
@@ -86,24 +88,25 @@ def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 def mean(inp, *, dtype=None):
     logger.debug("GEMS_SPACEMIT MEAN")
+    dtype = _mean_dtype(inp, dtype)
     M = inp.numel()
-    if dtype is None:
-        dtype = inp.dtype
+    if M == 0:
+        return torch.full((), float("nan"), dtype=dtype, device=inp.device)
 
-    # Use gems' standard two-stage design: many programs * BLOCK_SIZE each
-    # Gems baseline strategy: block_size = sqrt(M), mid_size programs
-    import math
+    # Dense permutations can be reduced in storage order. Stepped slices
+    # and expanded views need a copy before the unit-stride load.
+    if not inp.is_contiguous() and not torch.ops.aten.is_non_overlapping_and_dense(inp):
+        inp = inp.contiguous()
 
-    block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
+    # Shorter horizontal reductions can read stale lanes on spine-triton.
+    block_size = max(32, triton.next_power_of_2(math.ceil(math.sqrt(M))))
     mid_size = triton.cdiv(M, block_size)
     # this stack's runtime silently drops programs beyond a 512-program grid
     # (uninitialised mid -> NaN); re-block so kernel_1 never exceeds 512
     if mid_size > 512:
         mid_size = 512
         block_size = triton.next_power_of_2(triton.cdiv(M, mid_size))
-    # horizontal reduce over fewer than 32 lanes returns garbage (leftover
-    # scalable register lanes); the masked mid load pads with identity
-    block_mid = max(triton.next_power_of_2(mid_size), 32)
+    block_mid = max(32, triton.next_power_of_2(mid_size))
 
     mid = torch.empty((mid_size,), dtype=torch.float32, device=inp.device)
     out = torch.empty([], dtype=dtype, device=inp.device)
@@ -221,38 +224,52 @@ if HAS_SMT_RVISA:
         out.copy_(scratch.reshape(out.shape))
 
 
-def mean_dim(x, dim, keepdim=False, *, dtype=None):
+def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_SPACEMIT MEAN_DIM")
 
-    if dtype is None:
-        dtype = x.dtype
     if dim is None:
+        dim = ()
+    elif isinstance(dim, int):
+        dim = (dim,)
+
+    # Scalars accept 0 and -1, but keep their scalar shape even with keepdim.
+    ndim = max(x.ndim, 1)
+    dims = set()
+    for axis in dim:
+        if isinstance(axis, bool) or not isinstance(axis, int):
+            raise TypeError("mean(): dim must be an int or a sequence of ints")
+        if not -ndim <= axis < ndim:
+            raise IndexError(
+                "Dimension out of range (expected to be in range of "
+                f"[-{ndim}, {ndim - 1}], but got {axis})"
+            )
+        axis %= ndim
+        if axis in dims:
+            raise RuntimeError(f"dim {axis} appears multiple times in the list of dims")
+        dims.add(axis)
+
+    if not dims or x.ndim == 0:
         out = mean(x, dtype=dtype)
-        if not keepdim:
-            out = out.reshape([1] * x.ndim)
+        return out.reshape([1] * x.ndim) if keepdim else out
+
+    dtype = _mean_dtype(x, dtype)
+    N = math.prod(x.shape[d] for d in dims)
+    out_shape = [
+        1 if i in dims else size
+        for i, size in enumerate(x.shape)
+        if keepdim or i not in dims
+    ]
+    if N == 0:
+        return torch.full(out_shape, float("nan"), dtype=dtype, device=x.device)
+    out = torch.empty(out_shape, dtype=dtype, device=x.device)
+    M = out.numel()
+    if M == 0:
         return out
 
-    shape = list(x.shape)
-    dim = [d % x.ndim for d in dim]
-    if not (
-        x.is_contiguous() and sorted(dim) == list(range(x.ndim - len(dim), x.ndim))
-    ):
-        x = dim_compress(x, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = x.numel() // N
-    out_shape = (
-        shape if keepdim else [size for i, size in enumerate(shape) if i not in dim]
-    )
-    out = torch.empty(out_shape, dtype=dtype, device=x.device)
-    if (
-        smt_rvisa_enabled()
-        and x.dtype in (torch.float16, torch.float32)
-        and M > 0
-        and N > 0
-    ):
+    # The axes are unique, so their minimum identifies a contiguous suffix.
+    if not x.is_contiguous() or min(dims) != x.ndim - len(dims):
+        x = dim_compress(x, dims)
+    if smt_rvisa_enabled() and x.dtype in (torch.float16, torch.float32):
         _mean_dim_rvisa(x, out, M, N)
     else:
         grid = (min(M, 512),)
