@@ -296,6 +296,44 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
     if dtype not in [torch.float16, torch.float32, torch.bfloat16]:
         raise NotImplementedError(f"vector_norm not implemented for {dtype}")
 
+    # Full-tensor L2: reuse the persistent vector-core reduction (native_norm)
+    # instead of the generic two-stage kernel, whose per-chunk program count
+    # makes it ~8x slower on large tensors. The input is passed in its own
+    # dtype (native_norm accumulates in fp32), avoiding a full fp32 copy.
+    if ord == 2 and x.numel() > 0 and ((not dim) or len(dim) == x.ndim):
+        from .native_norm import native_norm
+
+        out = native_norm(x, 2)
+        dim = list(range(x.ndim))
+        if keepdim:
+            out = out.reshape([1] * x.ndim)
+        if dtype != x.dtype:
+            out = out.to(dtype)
+        return out
+
+    if ord == 2 and x.numel() > 0 and dim is not None:
+        # Row-wise L2: reduce the compressed last dims with the tuned Ascend
+        # tile (fp32 accumulation, input read in its own dtype). The generic
+        # path below casts fp16 to fp32 and uses a small fixed autotune tile.
+        dims = [d % x.ndim for d in dim]
+        xc = dim_compress(x, dims)
+        shape = list(x.shape)
+        N = 1
+        for i in dims:
+            N *= shape[i]
+            shape[i] = 1
+        M = xc.numel() // N
+        out = torch.empty(M, dtype=dtype, device=x.device)
+        if M > 0 and N > 0:
+            from .norm_scalaropt_dim import _lastdim_norm
+
+            with torch_device_fn.device(x.device):
+                _lastdim_norm(xc.reshape(M, N), N, out, 2.0, 0.0, 2)
+        out = out.reshape(shape)
+        if not keepdim:
+            out = out.squeeze(dim=dims)
+        return out
+
     compute_dtype = dtype
     if dtype == torch.float16:
         compute_dtype = torch.float32

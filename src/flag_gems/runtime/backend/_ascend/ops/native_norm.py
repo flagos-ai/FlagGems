@@ -126,7 +126,6 @@ def native_norm(self, p=2):
     xf = x.view(-1)
     is_p2 = float(p) == 2.0
 
-    BLOCK = 8192
     try:
         props = torch.npu.get_device_properties(torch.npu.current_device())
         cap = (
@@ -137,8 +136,19 @@ def native_norm(self, p=2):
     except Exception:
         cap = 64
 
+    # One 16K tile per vector core for medium/large L2 reductions; tiny tensors
+    # use a 4K tile so the single program does not pay a long serial loop. The
+    # general-p kernel keeps an 8K tile: its log/exp temporaries overflow the
+    # UB at 16K.
+    if is_p2:
+        BLOCK = 16384 if numel >= 65536 else 4096
+    else:
+        BLOCK = 8192 if numel >= 65536 else 4096
     nblocks = (numel + BLOCK - 1) // BLOCK
-    G = min(nblocks, cap)
+    # On gigascale reductions (>256M elements) a wider grid (8 programs per
+    # vector core) hides the long serial loop and matches the native kernel.
+    max_g = cap * 8 if numel >= (1 << 28) else cap
+    G = min(nblocks, max_g)
     G = max(G, 1)
 
     inv_p = 1.0 / float(p)
