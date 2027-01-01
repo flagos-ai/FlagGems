@@ -50,3 +50,31 @@ def test_add_rms_norm(shape, dtype):
     )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.add_rms_norm
+@pytest.mark.parametrize("width", [257, 4097])
+@pytest.mark.parametrize("nonzero_residual", [False, True])
+def test_add_rms_norm_large_finite(width, nonzero_residual):
+    device = flag_gems.device
+    x = torch.randn(5, width, device=device, dtype=torch.float32).clamp_(-2, 2)
+    x[0] *= 1e20
+    x[1] *= 1e38
+    x[2].zero_()
+    x[3, 0] = torch.inf
+    x[4, 0] = torch.nan
+    residual = torch.zeros_like(x)
+    if nonzero_residual:
+        residual[:2] = -0.25 * x[:2]
+    weight = torch.linspace(0.5, 1.5, width, device=device)
+    eps = 0.5
+    summed = x.cpu() + residual.cpu()
+    z = summed.double()
+    ref = (
+        z * torch.rsqrt(z.square().mean(-1, keepdim=True) + eps) * weight.cpu().double()
+    )
+
+    out = flag_gems.add_rms_norm(x, residual, (width,), weight, eps)
+    torch.testing.assert_close(
+        out.cpu().double(), ref, rtol=2e-6, atol=2e-6, equal_nan=True
+    )

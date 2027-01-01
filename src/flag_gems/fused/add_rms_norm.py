@@ -27,6 +27,9 @@ from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
+# This exact power of two leaves room for the squared sum of any FP32 row.
+_OVERFLOW_SCALE = tl.constexpr(2.0**-96)
+
 
 @triton.jit
 def prev_multiple_of(a, b):
@@ -71,6 +74,10 @@ def add_rms_norm_kernel(
     x = x1 + x2
 
     var = tl.sum(x * x, axis=0) / N
+    if tl.constexpr(cdtype == tl.float32) and var == float("inf"):
+        x = x * _OVERFLOW_SCALE
+        var = tl.sum(x * x, axis=0) / N
+        eps = (eps * _OVERFLOW_SCALE) * _OVERFLOW_SCALE
     rrms = 1 / tl.sqrt(var + eps)
 
     w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
@@ -124,6 +131,19 @@ def add_rms_norm_loop_kernel(
     acc += x * x
 
     var = tl.sum(acc) / N
+    scale = 1.0
+    if tl.constexpr(cdtype == tl.float32) and var == float("inf"):
+        scale = _OVERFLOW_SCALE
+        scaled_acc = tl.zeros((TILE_N,), dtype=tl.float32)
+        for step in range(num_steps):
+            offsets = step * TILE_N + tl.arange(0, TILE_N)
+            mask = offsets < N
+            x1 = tl.load(in_ptr1 + pid * N + offsets, mask, other=0.0).to(cdtype)
+            x2 = tl.load(in_ptr2 + pid * N + offsets, mask, other=0.0).to(cdtype)
+            x = (x1 + x2) * scale
+            scaled_acc += x * x
+        var = tl.sum(scaled_acc) / N
+        eps = (eps * scale) * scale
     rrms = 1 / tl.sqrt(var + eps)
 
     # Pass 2: normalize in reverse order (better L2 cache reuse)
@@ -147,7 +167,7 @@ def add_rms_norm_loop_kernel(
         ).to(cdtype)
         x = x1 + x2
         w = tl.load(w_ptr + n_offsets, mask=mask, other=0.0)
-        y = (x * rrms * w).to(cdtype)
+        y = ((x * scale) * rrms * w).to(cdtype)
         tl.store(out_ptr + pid * N + n_offsets, y, mask=mask)
 
     for start_n in range(TILE_N, N, TILE_N):
@@ -162,7 +182,7 @@ def add_rms_norm_loop_kernel(
         ).to(cdtype)
         x = x1 + x2
         w = tl.load(w_ptr + n_offsets)
-        y = (x * rrms * w).to(cdtype)
+        y = ((x * scale) * rrms * w).to(cdtype)
         tl.store(out_ptr + pid * N + n_offsets, y)
 
 
