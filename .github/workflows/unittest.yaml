@@ -46,6 +46,7 @@ jobs:
       pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
       labels: ${{ fromJSON(steps.get-labels.outputs.result) }}
       requires_triton_tests: ${{ steps.test-requirements.outputs.required }}
+      docs_changed: ${{ steps.changed-files.outputs.docs_changed }}
     steps:
       - id: changed-files
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
@@ -69,6 +70,7 @@ jobs:
               files = (data.files || []).map(f => f.filename);
             }
             core.setOutput('all_changed_files', files.join(' '));
+            core.setOutput('docs_changed', String(files.some(f => f.startsWith('docs/'))));
       - id: test-requirements
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         env:
@@ -139,8 +141,8 @@ jobs:
 
   build-doc:
     needs: preprocess
-    if: (contains(needs.preprocess.outputs.labels, 'documentation') &&
-      github.event.pull_request.merged == true)
+    if: needs.preprocess.outputs.docs_changed == 'true' &&
+      (github.event_name == 'push' || github.event.pull_request.merged == true)
     uses: ./.github/workflows/sync-docs.yaml
 
   ascend-selection:
