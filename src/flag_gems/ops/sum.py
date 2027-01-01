@@ -267,6 +267,7 @@ def sum_dim_kernel_non_inner(
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
+    USE_INT64: tl.constexpr = False,
 ):
     if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
         input_ptr.dtype.element_ty == tl.bfloat16
@@ -277,8 +278,13 @@ def sum_dim_kernel_non_inner(
 
     pid_m = ext.program_id(0)
     pid_k = ext.program_id(1)
+    if USE_INT64:
+        pid_m = pid_m.to(tl.int64)
+        pid_k = pid_k.to(tl.int64)
 
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
+    if USE_INT64:
+        k_offsets = k_offsets.to(tl.int64)
 
     if ONE_TILE_PER_CTA:
         # A singleton column can make the bool layout replicate the entire
@@ -289,6 +295,8 @@ def sum_dim_kernel_non_inner(
             k_offsets = pid_k
         else:
             n_offsets = tl.arange(0, TILE_N)[:, None]
+        if USE_INT64:
+            n_offsets = n_offsets.to(tl.int64)
         inp_offset = pid_m * N * K + n_offsets * K + k_offsets
         mask = (n_offsets < N) & (k_offsets < K)
         input_ptrs = input_ptr + inp_offset
@@ -303,6 +311,8 @@ def sum_dim_kernel_non_inner(
         # specialization does not improve performance inn this example, as tested
         for start_n in range(0, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)[:, None]
+            if USE_INT64:
+                n_offsets = n_offsets.to(tl.int64)
             inp_offsets = pid_m * N * K + n_offsets * K + k_offsets
             mask = (n_offsets < N) & (k_offsets < K)
             inp = tl.load(input_ptr + inp_offsets, mask=mask, other=0).to(cdtype)
@@ -456,7 +466,14 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                     sum_dim_kernel_inner[(M,)](work, inp, M, N)
                 else:
                     grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]))
-                    sum_dim_kernel_non_inner[grid](work, inp, M, N, K)
+                    sum_dim_kernel_non_inner[grid](
+                        work,
+                        inp,
+                        M,
+                        N,
+                        K,
+                        USE_INT64=M * N * K >= (1 << 31),
+                    )
             else:
                 inp = compress_dims(inp, dims)
                 M = work.numel()
