@@ -381,7 +381,14 @@ def test_scalar_forward_preserves_upstream_nan_semantics(dtype, exponent):
         [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0], dtype=dtype, device=flag_gems.device
     )
     actual = flag_gems.ops.pow_tensor_scalar(x, exponent)
-    expected = torch.pow(utils.to_reference(x, True), exponent)
+    # Use the same CPU fp64 oracle as the forward pow tests on Ascend:
+    # native NPU pow is evaluated in fp32 even when upcasting is requested.
+    ref_x = (
+        x.cpu().double()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(x, True)
+    )
+    expected = torch.pow(ref_x, exponent)
     utils.gems_assert_close(actual, expected, dtype, equal_nan=True)
 
 
