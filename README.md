@@ -1,6 +1,6 @@
 [<img width="100%" alt="github+banner-20260130" src="https://raw.githubusercontent.com/flagos-ai/FlagGems/master/.github/assets/banner-20260130.png" />](https://flagos.io/)
 
-[中文版](./README_cn.md) | English
+[中文版](https://github.com/flagos-ai/FlagGems/blob/master/README_cn.md) | English
 
 <div align="right">
   <a href="https://www.linkedin.com/company/flagos-community" target="_blank">
