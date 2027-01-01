@@ -43,17 +43,9 @@ def test_pad(shape, dtype, pad_mode, contiguous):
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.bfloat16:
         pytest.skip("Issue #3794: not working")
 
-    if flag_gems.vendor_name == "kunlunxin":
-        torch.manual_seed(0)
-        torch.cuda.manual_seed_all(0)
-
     x = torch.randn(size=shape, dtype=dtype, device=flag_gems.device)
     if not contiguous:
-        # BUG #2835
-        if flag_gems.vendor_name == "kunlunxin":
-            x = x.cpu()[::2, ::2].to(flag_gems.device)
-        else:
-            x = x[::2, ::2]
+        x = x[::2, ::2]
 
     ref_x = to_reference(x)
     if ref_x.dtype == torch.float16:
