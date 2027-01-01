@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.argsort import argsort
 from flag_gems.ops.clone import _allocate_preserve_format
 from flag_gems.ops.cumsum import cumsum
 from flag_gems.runtime import torch_device_fn
@@ -32,6 +33,137 @@ from flag_gems.utils.indexing_kernels import (
 from flag_gems.utils.memory_overlap import assert_no_overlap
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _offset(position, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
+    offset = tl.full(position.shape, 0, tl.int64)
+    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+        offset += (position % SHAPE[axis]) * STRIDES[axis]
+        position //= SHAPE[axis]
+    return offset
+
+
+@triton.jit
+def _index_put_keys(
+    Indices,
+    Keys,
+    Invalid,
+    COUNT,
+    INDEX_SHAPE: tl.constexpr,
+    INDEX_STRIDES: tl.constexpr,
+    OUT_SHAPE: tl.constexpr,
+    OUT_STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    for tile in range(tl.program_id(0), tl.cdiv(COUNT, BLOCK), tl.num_programs(0)):
+        position = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        key = tl.full((BLOCK,), 0, tl.int64)
+        valid = position < COUNT
+        for axis in tl.static_range(len(OUT_SHAPE)):
+            cursor = position
+            offset = tl.full((BLOCK,), 0, tl.int64)
+            for dim in tl.static_range(len(INDEX_SHAPE) - 1, -1, -1):
+                offset += (cursor % INDEX_SHAPE[dim]) * INDEX_STRIDES[axis][dim]
+                cursor //= INDEX_SHAPE[dim]
+            index = tl.load(Indices[axis] + offset, position < COUNT, 0).to(tl.int64)
+            index = tl.where(index < 0, index + OUT_SHAPE[axis], index)
+            valid &= (index >= 0) & (index < OUT_SHAPE[axis])
+            key += index * OUT_STRIDES[axis]
+        if tl.sum(((position < COUNT) & ~valid).to(tl.int32), 0) != 0:
+            tl.atomic_xchg(Invalid, 1)
+        tl.store(Keys + position, key, position < COUNT)
+
+
+@triton.jit
+def _index_put_ordered_kernel(
+    Out,
+    Values,
+    Keys,
+    Order,
+    COUNT,
+    SLICE_SIZE,
+    SLICE_TILES,
+    INDEX_SHAPE: tl.constexpr,
+    SLICE_SHAPE: tl.constexpr,
+    OUT_STRIDES: tl.constexpr,
+    VALUE_INDEX_STRIDES: tl.constexpr,
+    VALUE_SLICE_STRIDES: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    for tile in range(
+        tl.program_id(0).to(tl.int64),
+        COUNT.to(tl.int64) * SLICE_TILES,
+        tl.num_programs(0),
+    ):
+        start = tile // SLICE_TILES
+        position = tl.load(Order + start).to(tl.int64)
+        key = tl.load(Keys + position)
+        previous_position = tl.load(Order + start - 1, start > 0, 0).to(tl.int64)
+        previous = tl.load(Keys + previous_position, start > 0, -1)
+        if (key >= 0) & (key != previous):
+            col = (tile % SLICE_TILES) * BLOCK + tl.arange(0, BLOCK)
+            dest = key + _offset(col, SLICE_SHAPE, OUT_STRIDES)
+            value_col = _offset(col, SLICE_SHAPE, VALUE_SLICE_STRIDES)
+            valid = col < SLICE_SIZE
+            acc = tl.load(Out + dest, valid, 0).to(ACC_DTYPE)
+            row = start
+            row_key = key
+            while (row < COUNT) & (row_key == key):
+                value_row = _offset(position, INDEX_SHAPE, VALUE_INDEX_STRIDES)
+                acc += tl.load(Values + value_row + value_col, valid, 0).to(ACC_DTYPE)
+                row += 1
+                position = tl.load(Order + row, row < COUNT, 0).to(tl.int64)
+                row_key = tl.load(Keys + position, row < COUNT, -1)
+            tl.store(Out + dest, acc, valid)
+
+
+def _index_put_ordered(inp, indices, values):
+    indexed_dims = len(indices)
+    index_shape = tuple(indices[0].shape)
+    slice_shape = tuple(inp.shape[indexed_dims:])
+    count = indices[0].numel()
+    slice_size = values.numel() // count
+    keys = torch.empty(count, dtype=torch.int64, device=inp.device)
+    block = min(128, triton.next_power_of_2(slice_size))
+    slice_tiles = triton.cdiv(slice_size, block)
+    with torch_device_fn.device(inp.device):
+        invalid = torch.zeros((), device=inp.device, dtype=torch.int32)
+        _index_put_keys[(min(triton.cdiv(count, 256), 65535),)](
+            tuple(indices),
+            keys,
+            invalid,
+            count,
+            index_shape,
+            tuple(index.stride() for index in indices),
+            tuple(inp.shape[:indexed_dims]),
+            inp.stride()[:indexed_dims],
+            256,
+        )
+        # Validate before any write, even with device assertions disabled.
+        if invalid.item():
+            raise IndexError("index out of bounds")
+        # The merge argsort orders equal keys by their original positions.
+        order = argsort(keys)
+        _index_put_ordered_kernel[(min(count * slice_tiles, 65535),)](
+            inp,
+            values,
+            keys,
+            order,
+            count,
+            slice_size,
+            slice_tiles,
+            index_shape,
+            slice_shape,
+            inp.stride()[indexed_dims:],
+            values.stride()[: len(index_shape)],
+            values.stride()[len(index_shape) :],
+            tl.float64 if inp.dtype == torch.float64 else tl.float32,
+            block,
+            num_warps=1,
+        )
+    return inp
 
 
 def get_max_rank_shape(indices):
@@ -643,6 +775,20 @@ def _index_put_prepared(inp, view, axes, tensors, values, accumulate):
         return inp
     # Wider atomic workspaces cover storage dtypes without portable atomics.
     dtype = view.dtype
+    if (
+        accumulate
+        and runtime.device.vendor_name == "hygon"
+        and axes == tuple(range(len(axes)))
+        and (
+            dtype in (torch.float16, torch.bfloat16)
+            or (
+                dtype in (torch.float32, torch.float64)
+                and torch.are_deterministic_algorithms_enabled()  # allow-torch-compute: reads a runtime flag
+            )
+        )
+    ):
+        _index_put_ordered(view, tensors, values)
+        return inp
     workspace_dtype = None
     if accumulate and dtype in (torch.float16, torch.bfloat16):
         workspace_dtype = torch.float32
