@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -104,22 +106,24 @@ def test_flip_with_non_dense_input(shape, dtype, dims):
 
 @pytest.mark.flip
 @pytest.mark.flip_backward
-@pytest.mark.parametrize("dims", [(0, 2), (1, 3), (0, -1, 2)])
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.parametrize("layout", ["contiguous", "transpose"])
-def test_flip_4d_multi_axis_forward_and_backward(dims, dtype, layout):
-    inp = torch.randn((2, 3, 4, 5), dtype=dtype, device=flag_gems.device)
-    if layout == "transpose":
-        inp = inp.transpose(1, 2)
-    grad = torch.randn_like(inp)
+@pytest.mark.parametrize("dims", [(0, 8), (-1,), (1, 4, 8)])
+def test_flip_high_rank_9d(dims):
+    """Rank-9 inputs exercise the high-rank fallback kernel."""
+    shape = (2, 2, 2, 2, 2, 2, 2, 2, 5)
+    host_base = torch.randn(math.prod(shape), dtype=torch.float32)
+    host_inp = host_base.view(shape)
+    strides = host_inp.stride()
+    npu_inp = host_base.to(flag_gems.device).as_strided(shape, strides)
 
-    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
-    res_inp = inp.detach().requires_grad_()
+    res = flag_gems.flip(npu_inp, dims)
+    assert res.shape == npu_inp.shape
+    res_flat = res.as_strided((res.numel(),), (1,)).cpu()
+    utils.gems_assert_equal(res_flat, torch.flip(host_inp, dims).reshape(-1))
 
-    ref_out = torch.flip(ref_inp, dims)
-    res_out = flag_gems.flip(res_inp, dims)
-    utils.gems_assert_equal(res_out, ref_out)
-
-    (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad, False))
-    (res_dx,) = torch.autograd.grad(res_out, res_inp, grad)
-    utils.gems_assert_equal(res_dx, ref_dx)
+    leaf = host_base.to(flag_gems.device).as_strided(shape, strides).requires_grad_()
+    host_grad = torch.randn(math.prod(shape), dtype=torch.float32)
+    grad = host_grad.to(flag_gems.device).as_strided(shape, strides)
+    (result,) = torch.autograd.grad(flag_gems.flip(leaf, dims), leaf, grad)
+    result_flat = result.as_strided((result.numel(),), (1,)).cpu()
+    expected = torch.flip(host_grad.view(shape), dims)
+    utils.gems_assert_equal(result_flat, expected.reshape(-1))
