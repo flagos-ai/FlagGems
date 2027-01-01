@@ -59,6 +59,66 @@ _BLOCK_R = 128
 _BLOCK_C64_M = vendor_value(64, ascend=32)
 _BLOCK_C64_N = vendor_value(64, ascend=32)
 _BLOCK_BWD_C64 = vendor_value(128, ascend=16)
+_IS_ASCEND = vendor_value(False, ascend=True)
+_ASCEND_MUL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+@triton.jit
+def _ger_tile_ascend_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Ascend 2-D tile kernel with the output row stride as a constexpr.
+
+    Making N constexpr is what lets the Ascend backend fold the row offset
+    and emit wide vector stores; with N as a runtime scalar the same tile was
+    ~2x slower.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_mask = rows < M
+    col_mask = cols < N
+    av = tl.load(a_ptr + rows, mask=row_mask, other=0.0)
+    bv = tl.load(b_ptr + cols, mask=col_mask, other=0.0)
+    prod = av[:, None] * bv[None, :]
+    tl.store(
+        o_ptr + rows[:, None] * N + cols[None, :],
+        prod,
+        mask=row_mask[:, None] & col_mask[None, :],
+    )
+
+
+@triton.jit
+def _ger_1d_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    n,
+    sa,
+    sb,
+    N_IS_1: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Outer product with one operand of length 1 (flat 1-D output)."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    if N_IS_1:
+        av = tl.load(a_ptr + offs * sa, mask=mask, other=0.0)
+        bv = tl.load(b_ptr)
+        prod = av * bv
+    else:
+        bv = tl.load(b_ptr + offs * sb, mask=mask, other=0.0)
+        av = tl.load(a_ptr)
+        prod = av * bv
+    tl.store(o_ptr + offs, prod, mask=mask)
 
 
 @triton.jit
@@ -309,6 +369,37 @@ def _forward_config(itemsize, M, N):
 def _launch(a, b, out):
     M = a.shape[0]
     N = b.shape[0]
+    if _IS_ASCEND and out.is_contiguous() and a.dtype in _ASCEND_MUL_DTYPES:
+        if M == 0 or N == 0:
+            return out
+        if M == 1 or N == 1:
+            n = max(M, N)
+            block = min(triton.next_power_of_2(n), 1024)
+            _ger_1d_kernel[(triton.cdiv(n, block),)](
+                a,
+                b,
+                out,
+                n,
+                a.stride(0),
+                b.stride(0),
+                N_IS_1=(N == 1),
+                BLOCK=block,
+            )
+            return out
+        if a.stride(0) == 1 and b.stride(0) == 1:
+            block_m = 128
+            block_n = 128
+            grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+            _ger_tile_ascend_kernel[grid](
+                a,
+                b,
+                out,
+                M,
+                N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+            )
+            return out
     if out.is_complex():
         cm = _BLOCK_C64_M
         cn = _BLOCK_C64_N
