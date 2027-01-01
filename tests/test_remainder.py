@@ -19,14 +19,21 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend remainder tests are tracked in the Ascend daily blacklist",
-)
-
 
 def replace_zeros(inp):
     return torch.where(inp == 0, 1, inp)
+
+
+def _reference(inp, upcast=False):
+    ref = utils.to_reference(inp, upcast)
+    if (
+        flag_gems.vendor_name == "ascend"
+        and isinstance(ref, torch.Tensor)
+        and ref.dtype == torch.int16
+    ):
+        # torch_npu's aclnnRemainder rejects int16; keep the reference on CPU.
+        ref = ref.cpu()
+    return ref
 
 
 @pytest.mark.remainder
@@ -52,8 +59,8 @@ def test_remainder(shape, dtype):
     inp1 = replace_zeros(inp1)
     inp2 = replace_zeros(inp2)
 
-    ref_inp1 = utils.to_reference(inp1, False)
-    ref_inp2 = utils.to_reference(inp2, False)
+    ref_inp1 = _reference(inp1, False)
+    ref_inp2 = _reference(inp2, False)
 
     ref_out = ref_inp1 % ref_inp2
     res_out = flag_gems.remainder(inp1, inp2)
@@ -84,8 +91,8 @@ def test_remainder_(shape, dtype):
     ).to(flag_gems.device)
     inp1 = replace_zeros(inp1.clone())
     inp2 = replace_zeros(inp2)
-    ref_inp1 = utils.to_reference(inp1.clone(), False)
-    ref_inp2 = utils.to_reference(inp2, False)
+    ref_inp1 = _reference(inp1.clone(), False)
+    ref_inp2 = _reference(inp2, False)
 
     ref_out = ref_inp1.remainder_(ref_inp2)
 
@@ -93,7 +100,7 @@ def test_remainder_(shape, dtype):
 
     utils.gems_assert_equal(res_out, ref_out)
 
-    ref_inp1 = utils.to_reference(inp1.clone(), False)
+    ref_inp1 = _reference(inp1.clone(), False)
     for d in inp2.flatten()[:2]:
         d = d.item()
         ref_out = ref_inp1.remainder_(d)
@@ -111,7 +118,7 @@ def test_remainder_scalar(shape, dtype, scalar):
         torch.iinfo(dtype).min, torch.iinfo(dtype).max, shape, dtype=dtype, device="cpu"
     ).to(flag_gems.device)
 
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _reference(inp, False)
     ref_out = torch.remainder(ref_inp, scalar)
 
     res_out = flag_gems.remainder(inp, scalar)
@@ -141,7 +148,7 @@ def test_remainder_scalar_(shape, dtype):
     if scalar == 0:
         scalar = 1
 
-    ref_inp = utils.to_reference(inp.clone(), False)
+    ref_inp = _reference(inp.clone(), False)
     ref_out = ref_inp.remainder_(scalar)
 
     res_out = flag_gems.remainder_(inp, scalar)
@@ -163,10 +170,12 @@ def test_remainder_scalar_tensor(shape, dtype):
 
     inp = replace_zeros(inp)
 
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _reference(inp, False)
 
     scalar = 7
-    ref_out = torch.remainder(torch.tensor(scalar, dtype=dtype), ref_inp)
+    ref_out = torch.remainder(
+        torch.tensor(scalar, dtype=dtype, device=ref_inp.device), ref_inp
+    )
     res_out = flag_gems.remainder(scalar, inp)
 
     utils.gems_assert_equal(res_out, ref_out)

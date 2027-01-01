@@ -266,7 +266,6 @@ tests/test_quantized_max_pool1d.py  # test_quantized_max_pool1d fails on NPU
 tests/test_quantized_max_pool2d.py  # test_quantized_max_pool2d fails on NPU
 tests/test_quantized_max_pool3d.py  # test_quantized_max_pool3d fails on NPU
 tests/test_randperm.py  # test_randperm fails on NPU
-tests/test_remainder.py  # test_remainder fails on NPU
 tests/test_renorm.py  # test_renorm_ fails on NPU
 tests/test_renorm_.py  # test_renorm_ fails on NPU
 tests/test_replication_pad2d.py  # test_replication_pad2d fails on NPU

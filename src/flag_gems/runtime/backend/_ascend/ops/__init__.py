@@ -573,6 +573,7 @@ from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F4
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .relu6 import relu6
 from .relu6_ import relu6_
+from .remainder import remainder, remainder_, remainder_backward
 from .renorm import renorm
 from .renorm_ import renorm_
 from .repeat_interleave import repeat_interleave_self_int
@@ -1310,6 +1311,9 @@ __all__ = [
     "reflection_pad3d_out",
     "relu6",
     "relu6_",
+    "remainder",
+    "remainder_",
+    "remainder_backward",
     "renorm",
     "renorm_",
     "repeat_interleave_self_int",
