@@ -270,3 +270,56 @@ def test__stack_zero_sized(shape, dim):
 
     assert res_out.shape == ref_out.shape
     assert res_out.numel() == 0
+
+
+@pytest.mark.stack
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX transposed stack")
+@pytest.mark.parametrize(
+    "count, rows, cols, dim",
+    [
+        (1, 1500, 1280, 0),
+        (2, 1280, 1500, -3),
+        (3, 33, 65, 0),
+        (4, 64, 32, -3),
+        (5, 513, 769, 0),
+    ],
+)
+def test_metax_transposed_stack(count, rows, cols, dim, caplog):
+    base = torch.randn(
+        count, cols + 2, rows, device=flag_gems.device, dtype=torch.float16
+    )
+    before = utils.to_reference(base).clone()
+    matrices = tuple(x[1:-1].t() for x in base)
+    expected = torch.stack([x[1:-1].t() for x in before], dim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.stack)):
+        actual = flag_gems.stack(matrices, dim)
+    assert "GEMS_METAX STACK tiled transpose" in caplog.messages
+    assert actual.is_contiguous() and actual.dtype == torch.float16
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(base, before)
+
+
+@pytest.mark.stack
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX transposed stack")
+@pytest.mark.parametrize("case", ["layout", "dim", "dtype", "grad", "small"])
+def test_metax_transposed_stack_fallback(case, caplog):
+    dtype = torch.float32 if case == "dtype" else torch.float16
+    dim = 1 if case == "dim" else 0
+    rows = 31 if case == "small" else 33
+    a, b = [
+        torch.randn(65, rows, device=flag_gems.device, dtype=dtype).t()
+        for _ in range(2)
+    ]
+    if case == "layout":
+        b = b.contiguous()
+    if case == "grad":
+        a.requires_grad_()
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.stack)):
+        actual = flag_gems.stack([a, b], dim)
+    assert "GEMS_METAX STACK tiled transpose" not in caplog.messages
+    ref_a, ref_b = utils.to_reference(a.detach()), utils.to_reference(b)
+    expected = torch.stack([ref_a, ref_b], dim)
+    utils.gems_assert_equal(actual.detach(), expected)
+    if case == "grad":
+        grad = torch.autograd.grad(actual, a, torch.ones_like(actual))[0]
+        utils.gems_assert_equal(grad, torch.ones_like(ref_a))
