@@ -148,6 +148,7 @@ from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
+from .constant_pad_nd_backward import constant_pad_nd_backward
 from .conv2d import conv2d
 from .conv_depthwise3d import conv_depthwise3d
 from .conv_tbc import conv_tbc, conv_tbc_out
@@ -857,6 +858,7 @@ __all__ = [
     "column_stack_out",
     "concat",
     "concatenate",
+    "constant_pad_nd_backward",
     "conv2d",
     "conv_depthwise3d",
     "conv_tbc",
