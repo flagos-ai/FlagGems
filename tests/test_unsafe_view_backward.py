@@ -357,3 +357,19 @@ def test_noncontiguous_negative_gradient():
         # GCU assert_close compares physical storage and ignores the lazy neg flag.
         want = want.cpu()
     utils.gems_assert_equal(got, utils.to_reference(want))
+
+
+@pytest.mark.unsafe_view
+def test_legacy_unsafe_view_independent_version():
+    x = torch.arange(12.0, device=flag_gems.device, requires_grad=True)
+    assert callable(flag_gems.ops._unsafe_view)
+    y = flag_gems.ops._unsafe_view(x, (2, 6))
+    assert y.data_ptr() == x.data_ptr()
+    assert y.grad_fn is not None
+    x_version, y_version = x._version, y._version
+    y.add_(1)
+    assert x._version == x_version
+    assert y._version == y_version + 1
+    utils.gems_assert_equal(y.reshape(-1), x.detach().cpu())
+    y.sum().backward()
+    utils.gems_assert_equal(x.grad, torch.ones(12))

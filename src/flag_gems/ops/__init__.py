@@ -2101,6 +2101,9 @@ fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
 sparse_mask_projection = _sparse_mask_projection
 
+# Legacy Torch-FL boxing calls the ATen spelling on the ops namespace.
+_unsafe_view = unsafe_view
+
 __all__ = [
     "__iand___scalar",
     "__iand___tensor",
