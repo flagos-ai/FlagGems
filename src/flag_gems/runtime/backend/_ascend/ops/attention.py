@@ -57,6 +57,7 @@ def _attn_fwd_inner(
     HAS_ATTN_MASK: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
     HEAD_DIM_ACTUAL: tl.constexpr,
+    IS_BOOL_MASK: tl.constexpr = False,
 ):
     # Align both causal regions to the same KV tile boundary. When N > M,
     # starting the masked region at the Q tile would overlap the last full
@@ -105,35 +106,52 @@ def _attn_fwd_inner(
         # qk = qk.to(tl.float32)
 
         if HAS_ATTN_MASK:
-            attn_mask = tl.load(
-                mask_block_ptr,
-                mask=q_load_mask[:, None] & kv_load_mask[None, :],
-                other=0.0,
-            )
+            if IS_BOOL_MASK:
+                attn_mask = tl.load(
+                    mask_block_ptr,
+                    mask=q_load_mask[:, None] & kv_load_mask[None, :],
+                    other=False,
+                )
+            else:
+                attn_mask = tl.load(
+                    mask_block_ptr,
+                    mask=q_load_mask[:, None] & kv_load_mask[None, :],
+                    other=0.0,
+                )
 
         if STAGE == 2:
             mask = offs_m[:, None] >= (start_n + offs_n[None, :])
 
             if HAS_ATTN_MASK:
-                qk = qk * qk_scale + attn_mask
-                qk *= LOG2E
-                qk = qk + tl.where(mask, 0, -1.0e6)
+                if IS_BOOL_MASK:
+                    qk = qk * qk_scale * LOG2E
+                    qk = tl.where(mask & attn_mask, qk, -float("inf"))
+                else:
+                    qk = qk * qk_scale + attn_mask
+                    qk *= LOG2E
+                    qk = tl.where(mask, qk, -float("inf"))
             else:
-                qk = qk * qk_scale * LOG2E + tl.where(mask, 0, -1.0e6)
+                qk = qk * qk_scale * LOG2E
+                qk = tl.where(mask, qk, -float("inf"))
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk -= m_ij[:, None]
+            safe_m_ij = tl.where(m_ij != -float("inf"), m_ij, 0.0)
+            qk -= safe_m_ij[:, None]
         else:
             qk *= qk_scale * LOG2E
             if HAS_ATTN_MASK:
-                qk = qk + attn_mask
+                if IS_BOOL_MASK:
+                    qk = tl.where(attn_mask, qk, -float("inf"))
+                else:
+                    qk = qk + attn_mask * LOG2E
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
+            safe_m_ij = tl.where(m_ij != -float("inf"), m_ij, 0.0)
+            qk = qk - safe_m_ij[:, None]
 
         p = tl.math.exp2(qk)
         l_ij = tl.sum(p, 1)
         # -- update m_i and l_i
-        alpha = tl.math.exp2(m_i - m_ij)
+        alpha = tl.math.exp2(m_i - safe_m_ij)
         l_i = l_i * alpha + l_ij
         # -- update output accumulator --
         acc = acc * alpha[:, None]
@@ -205,6 +223,7 @@ def _attn_fwd(
     STAGE: tl.constexpr,
     HAS_ATTN_MASK: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
+    IS_BOOL_MASK: tl.constexpr = False,
 ):
     tl.static_assert(BLOCK_N <= HEAD_DIM)
     start_m = tl.program_id(0)
@@ -311,6 +330,7 @@ def _attn_fwd(
             HAS_ATTN_MASK,
             PRE_LOAD_V,
             HEAD_DIM_ACTUAL,
+            IS_BOOL_MASK,
         )
     # stage 2: on-band
     if STAGE & 2:
@@ -341,10 +361,12 @@ def _attn_fwd(
             HAS_ATTN_MASK,
             PRE_LOAD_V,
             HEAD_DIM_ACTUAL,
+            IS_BOOL_MASK,
         )
     # epilogue
-    m_i += tl.math.log2(l_i)
-    acc = acc / l_i[:, None]
+    safe_l_i = tl.where(l_i > 0.0, l_i, 1.0)
+    m_i = tl.where(l_i > 0.0, m_i + tl.math.log2(safe_l_i), -float("inf"))
+    acc = acc / safe_l_i[:, None]
     m_ptrs = M + off_hz * Q_CTX + offs_m
     tl.store(m_ptrs, m_i, mask=q_load_mask)
     tl.store(
@@ -735,6 +757,7 @@ def _attn_fwd_d256_inner(
     fp8_v: tl.constexpr,
     HAS_ATTN_MASK: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
+    IS_BOOL_MASK: tl.constexpr = False,
 ):
     # Align both causal regions to the same KV tile boundary. When N > M,
     # starting the masked region at the Q tile would overlap the last full
@@ -772,11 +795,18 @@ def _attn_fwd_d256_inner(
         # qk = qk.to(tl.float32)
 
         if HAS_ATTN_MASK:
-            attn_mask = tl.load(
-                mask_block_ptr,
-                mask=q_load_mask[:, None] & kv_load_mask[None, :],
-                other=0.0,
-            )
+            if IS_BOOL_MASK:
+                attn_mask = tl.load(
+                    mask_block_ptr,
+                    mask=q_load_mask[:, None] & kv_load_mask[None, :],
+                    other=False,
+                )
+            else:
+                attn_mask = tl.load(
+                    mask_block_ptr,
+                    mask=q_load_mask[:, None] & kv_load_mask[None, :],
+                    other=0.0,
+                )
 
         if STAGE == 2:
             mask = offs_m[:, None].to(tl.float32) >= (start_n + offs_n[None, :]).to(
@@ -784,20 +814,30 @@ def _attn_fwd_d256_inner(
             )
 
             if HAS_ATTN_MASK:
-                qk = qk * qk_scale + attn_mask
-                qk *= LOG2E
-                qk = qk + tl.where(mask, 0, -1.0e6)
+                if IS_BOOL_MASK:
+                    qk = qk * qk_scale * LOG2E
+                    qk = tl.where(mask & attn_mask, qk, -float("inf"))
+                else:
+                    qk = qk * qk_scale + attn_mask
+                    qk *= LOG2E
+                    qk = tl.where(mask, qk, -float("inf"))
             else:
-                qk = qk * qk_scale * LOG2E + tl.where(mask, 0, -1.0e6)
+                qk = qk * qk_scale * LOG2E
+                qk = tl.where(mask, qk, -float("inf"))
 
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk -= m_ij[:, None]
+            safe_m_ij = tl.where(m_ij != -float("inf"), m_ij, 0.0)
+            qk -= safe_m_ij[:, None]
         else:
             qk *= qk_scale * LOG2E
             if HAS_ATTN_MASK:
-                qk = qk + attn_mask
+                if IS_BOOL_MASK:
+                    qk = tl.where(attn_mask, qk, -float("inf"))
+                else:
+                    qk = qk + attn_mask * LOG2E
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
+            safe_m_ij = tl.where(m_ij != -float("inf"), m_ij, 0.0)
+            qk = qk - safe_m_ij[:, None]
 
         p = tl.math.exp2(qk)
         # Preserve FP32 probabilities for the online normalization sum.
@@ -812,7 +852,7 @@ def _attn_fwd_d256_inner(
         # Start PV before the independent vector updates to the softmax state.
         pv = tl.dot(p, value, allow_tf32=False)
         l_ij = tl.sum(p_full, 1)
-        alpha = tl.math.exp2(m_i - m_ij)
+        alpha = tl.math.exp2(m_i - safe_m_ij)
         l_i = l_i * alpha + l_ij
         acc = acc * alpha[:, None] + pv
         # update m_i and l_i
@@ -869,6 +909,7 @@ def _attn_fwd_d256(
     STAGE: tl.constexpr,
     HAS_ATTN_MASK: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
+    IS_BOOL_MASK: tl.constexpr = False,
 ):
     tl.static_assert(BLOCK_N <= HEAD_DIM)
     start_m = tl.program_id(0)
@@ -971,6 +1012,7 @@ def _attn_fwd_d256(
             V.dtype.element_ty == tl.float8e5,
             HAS_ATTN_MASK,
             PRE_LOAD_V,
+            IS_BOOL_MASK,
         )
     # stage 2: on-band
     if STAGE & 2:
@@ -999,10 +1041,12 @@ def _attn_fwd_d256(
             V.dtype.element_ty == tl.float8e5,
             HAS_ATTN_MASK,
             PRE_LOAD_V,
+            IS_BOOL_MASK,
         )
     # epilogue
-    m_i += tl.math.log2(l_i)
-    acc = acc / l_i[:, None]
+    safe_l_i = tl.where(l_i > 0.0, l_i, 1.0)
+    m_i = tl.where(l_i > 0.0, m_i + tl.math.log2(safe_l_i), -float("inf"))
+    acc = acc / safe_l_i[:, None]
     m_ptrs = M + off_hz * Q_CTX + offs_m
     tl.store(m_ptrs, m_i, mask=q_load_mask)
     tl.store(O_block_ptr, acc.to(Out.type.element_ty), mask=q_load_mask[:, None])
@@ -1441,14 +1485,22 @@ def _aligned_d256_forward(
 
     if attn_mask is not None:
         HAS_ATTN_MASK = True
-        if attn_mask.dtype == torch.bool:
-            attn_mask = attn_mask.to(query.dtype) * -1.0e6
-        stride_attn_mask_batch = attn_mask.stride(0)
-        stride_attn_mask_head = attn_mask.stride(1)
-        stride_attn_mask_q_seqlen = attn_mask.stride(2)
-        stride_attn_mask_kv_seqlen = attn_mask.stride(3)
+        IS_BOOL_MASK = attn_mask.dtype == torch.bool
+        # The kernel indexes [B, H_q, S_q, S_k], so singleton and omitted
+        # mask dimensions must have zero stride after broadcasting.
+        (
+            stride_attn_mask_batch,
+            stride_attn_mask_head,
+            stride_attn_mask_q_seqlen,
+            stride_attn_mask_kv_seqlen,
+        ) = broadcasted_stride(
+            attn_mask.shape,
+            attn_mask.stride(),
+            (query.shape[0], q_head_num, query.shape[2], key.shape[2]),
+        )
     else:
         HAS_ATTN_MASK = False
+        IS_BOOL_MASK = False
         stride_attn_mask_batch = 1
         stride_attn_mask_head = 1
         stride_attn_mask_q_seqlen = 1
@@ -1498,6 +1550,7 @@ def _aligned_d256_forward(
             HEAD_DIM_K,  #
             STAGE=stage,  #
             HAS_ATTN_MASK=HAS_ATTN_MASK,  #
+            IS_BOOL_MASK=IS_BOOL_MASK,  #
             # Removing tail-fill buffers in the guarded aligned path makes
             # this larger tile fit UB without any accumulator downcast.
             BLOCK_M=64,
@@ -1845,8 +1898,7 @@ def scaled_dot_product_attention_forward(
 
     if attn_mask is not None:
         HAS_ATTN_MASK = True
-        if attn_mask.dtype == torch.bool:
-            attn_mask = attn_mask.to(query.dtype) * -1.0e6
+        IS_BOOL_MASK = attn_mask.dtype == torch.bool
         # The kernel indexes [B, H_q, S_q, S_k], so singleton and omitted
         # mask dimensions must have zero stride after broadcasting.
         (
@@ -1861,6 +1913,7 @@ def scaled_dot_product_attention_forward(
         )
     else:
         HAS_ATTN_MASK = False
+        IS_BOOL_MASK = False
         stride_attn_mask_batch = 1
         stride_attn_mask_head = 1
         stride_attn_mask_q_seqlen = 1
@@ -1911,6 +1964,7 @@ def scaled_dot_product_attention_forward(
             HEAD_DIM_ACTUAL=HEAD_DIM_ACTUAL,
             STAGE=stage,  #
             HAS_ATTN_MASK=HAS_ATTN_MASK,  #
+            IS_BOOL_MASK=IS_BOOL_MASK,  #
             # D=256 benefits from longer KV tiles with row-major K loads.
             # Keep M=32: M=64 overflows UB even without multibuffering.
             BLOCK_M=32,
