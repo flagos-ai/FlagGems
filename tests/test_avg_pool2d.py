@@ -39,6 +39,10 @@ AVGPOOL2D_CONFIGS = [
     ((2, 4, 15, 15), 3, 2, 1, True, True, None),
     # ceil_mode windows that extend past in_size + padding
     ((2, 2, 5, 5), 2, 2, 0, True, True, None),
+    # Truncate a padded corner, one axis of a rectangular window, or an oversized kernel.
+    ((2, 4, 4, 4), 3, 2, 1, True, True, None),
+    ((2, 3, 5, 7), (3, 4), (2, 3), (1, 1), True, True, None),
+    ((1, 2, 1, 2), (4, 3), (2, 2), (1, 1), True, True, None),
     # Test divisor_override
     ((1, 1, 7, 7), 2, 1, 0, False, True, 1),
     # Larger case from a typical CNN
