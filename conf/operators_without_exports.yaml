@@ -131,7 +131,6 @@
 - multiply_scalar
 - nan_to_num_backward
 - nansum_backward
-- native_batch_norm_backward
 - native_batch_norm_legit
 - native_batch_norm_legit_no_stats
 - native_batch_norm_legit_no_stats_out
