@@ -93,3 +93,29 @@ def test_logit_out_non_contiguous_out(dtype):
 
     assert res_out.data_ptr() == out.data_ptr()
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.logit
+@pytest.mark.parametrize("eps", [0.0, 0.1, 0.25, 0.5])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_logit_nan_with_eps(eps, dtype):
+    inp = torch.tensor(
+        [float("nan"), 0.3, 0.7, float("nan")], device=flag_gems.device, dtype=dtype
+    )
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.logit(ref_inp, eps=eps)
+    res_out = flag_gems.logit(inp, eps=eps)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.logit_
+@pytest.mark.parametrize("eps", [0.0, 0.1, 0.25, 0.5])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_logit__nan_with_eps(eps, dtype):
+    inp = torch.tensor(
+        [float("nan"), 0.3, 0.7, float("nan")], device=flag_gems.device, dtype=dtype
+    )
+    ref_inp = utils.to_reference(inp.clone(), True)
+    ref_out = ref_inp.logit_(eps=eps)
+    res_out = flag_gems.logit_(inp, eps=eps)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)

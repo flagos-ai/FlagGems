@@ -44,21 +44,21 @@ def logit_kernel(
     if COMPUTE_FP32:
         xc = x.to(tl.float32)
         if has_eps:
-            xc = tl.maximum(xc, eps)
-            xc = tl.minimum(xc, 1.0 - eps)
+            xc = tl.maximum(xc, eps, propagate_nan=tl.PropagateNan.ALL)
+            xc = tl.minimum(xc, 1.0 - eps, propagate_nan=tl.PropagateNan.ALL)
         y = tl.log(xc / (1.0 - xc))
         out = y.to(x.dtype)
     elif COMPUTE_FP64:
         xc = x
         if has_eps:
-            xc = tl.maximum(xc, eps)
-            xc = tl.minimum(xc, 1.0 - eps)
+            xc = tl.maximum(xc, eps, propagate_nan=tl.PropagateNan.ALL)
+            xc = tl.minimum(xc, 1.0 - eps, propagate_nan=tl.PropagateNan.ALL)
         out = tl.log(xc / (1.0 - xc))
     else:
         xc = x
         if has_eps:
-            xc = tl.maximum(xc, eps)
-            xc = tl.minimum(xc, 1.0 - eps)
+            xc = tl.maximum(xc, eps, propagate_nan=tl.PropagateNan.ALL)
+            xc = tl.minimum(xc, 1.0 - eps, propagate_nan=tl.PropagateNan.ALL)
         out = tl.log(xc / (1.0 - xc))
 
     tl.store(x_ptr + offsets, out, mask=mask)
