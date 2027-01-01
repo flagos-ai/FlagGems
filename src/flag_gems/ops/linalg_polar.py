@@ -280,18 +280,26 @@ def _linalg_polar_impl(A, out_U=None, out_H=None, return_factors=False):
             else torch.empty(H_shape, dtype=A.dtype, device=A.device)
         )
         batch = math.prod(A.shape[:-2]) if A.ndim > 2 else 1
+        Up_flat = Up.contiguous().reshape(batch, m, n)
+        S_flat = S.contiguous().reshape(batch, n)
+        V_flat = V.contiguous().reshape(batch, n, n)
+        U_flat = U.reshape(batch, m, n)
+        H_flat = H.reshape(batch, n, n)
+        block_m = max(16, triton.next_power_of_2(m))
         with torch_device_fn.device(A.device):
-            _polar_postprocess_kernel[(batch,)](
-                Up.contiguous(),
-                S.contiguous(),
-                V.contiguous(),
-                U,
-                H,
-                m,
-                n,
-                BLOCK_M=max(16, triton.next_power_of_2(m)),
-                BLOCK_N=16,
-            )
+            for start in range(0, batch, _MAX_BATCH_GRID):
+                end = min(start + _MAX_BATCH_GRID, batch)
+                _polar_postprocess_kernel[(end - start,)](
+                    Up_flat[start:end],
+                    S_flat[start:end],
+                    V_flat[start:end],
+                    U_flat[start:end],
+                    H_flat[start:end],
+                    m,
+                    n,
+                    BLOCK_M=block_m,
+                    BLOCK_N=16,
+                )
         if out_U is not None and not direct_out:
             _copy_kernel(U, out0=out_U)
             _copy_kernel(H, out0=out_H)
@@ -342,25 +350,40 @@ def linalg_polar_backward(A, U, S, V, grad_U, grad_H):
     return _linalg_polar_backward_composed(A, U, S, V, grad_U, grad_H)
 
 
+# Keep batch launches well below Ascend's 65,535 grid limit (and 32,768 mix-mode limit).
+_MAX_BATCH_GRID = 16384
+
+
 def _linalg_polar_backward_fused(A, U, S, V, grad_U, grad_H):
     m = A.shape[-2]
     n = A.shape[-1]
     batch = math.prod(A.shape[:-2]) if A.ndim > 2 else 1
     out = torch.empty_like(A, memory_format=torch.contiguous_format)
+    A_flat = A.contiguous().reshape(batch, m, n)
+    U_flat = U.contiguous().reshape(batch, m, n)
+    grad_U_flat = grad_U.contiguous().reshape(batch, m, n)
+    grad_H_flat = grad_H.contiguous().reshape(batch, n, n)
+    V_flat = V.contiguous().reshape(batch, n, n)
+    S_flat = S.contiguous().reshape(batch, n)
+    out_flat = out.reshape(batch, m, n)
+    block_m = max(16, triton.next_power_of_2(m))
+    block_n = max(16, triton.next_power_of_2(n))
     with torch_device_fn.device(A.device):
-        _polar_backward_kernel[(batch,)](
-            A.contiguous(),
-            U.contiguous(),
-            grad_U.contiguous(),
-            grad_H.contiguous(),
-            V.contiguous(),
-            S.contiguous(),
-            out,
-            m,
-            n,
-            BLOCK_M=max(16, triton.next_power_of_2(m)),
-            BLOCK_N=max(16, triton.next_power_of_2(n)),
-        )
+        for start in range(0, batch, _MAX_BATCH_GRID):
+            end = min(start + _MAX_BATCH_GRID, batch)
+            _polar_backward_kernel[(end - start,)](
+                A_flat[start:end],
+                U_flat[start:end],
+                grad_U_flat[start:end],
+                grad_H_flat[start:end],
+                V_flat[start:end],
+                S_flat[start:end],
+                out_flat[start:end],
+                m,
+                n,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+            )
     return out
 
 
