@@ -1894,6 +1894,9 @@ def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
     )
 
 
+triangular_solve.attaches_autograd = True
+
+
 def triangular_solve_out(
     B, A, upper=True, transpose=False, unitriangular=False, *, X, M
 ):
