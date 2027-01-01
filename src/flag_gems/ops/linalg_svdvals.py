@@ -18,6 +18,11 @@ import logging
 
 import torch
 
+from flag_gems.ops._linalg_svd import (
+    _linalg_svd,
+    _native_linalg_svd,
+    _require_native_kernel,
+)
 from flag_gems.ops.svd import svd
 
 logger = logging.getLogger(__name__)
@@ -26,31 +31,32 @@ logger = logging.getLogger(__name__)
 def linalg_svdvals(A: torch.Tensor, driver: str = None) -> torch.Tensor:
     """Computes the singular values of a matrix.
 
-    Uses the Triton-based SVD implementation to extract singular values only.
+    Uses the Triton-based SVD implementation to extract singular values only,
+    where its kernels reach; the other inputs go to the native kernel.
 
     Args:
         A: Input tensor of shape (*, m, n) where * is zero or more batch dimensions.
-        driver: Optional cuSOLVER method (forwarded to torch fallback only; the
-            Triton SVD kernel does not use cuSOLVER driver selection).
+        driver: Optional cuSOLVER method (forwarded to the native kernel only; the
+            Triton SVD kernels do not use cuSOLVER driver selection).
 
     Returns:
         Singular values in descending order, shape (*, min(m, n)).
     """
     logger.debug("GEMS LINALG_SVDVALS")
-    # Only float32 is supported for SVD on CUDA
-    assert A.dtype == torch.float32, f"Expected float32, got {A.dtype}"
+    if torch.is_grad_enabled() and A.requires_grad:
+        # The gradient of the singular values needs the singular vectors.
+        return _linalg_svd(A, full_matrices=False, compute_uv=True, driver=driver)[1]
+    if A.dtype != torch.float32:
+        _require_native_kernel(A)
+        return _native_linalg_svd(A, False, False, driver)[1]
     if not A.is_contiguous():
         A = A.contiguous()
-
     try:
-        # Use Triton-based SVD to compute singular values only.
         # compute_uv=False avoids unnecessary U/V matrix computation
         # and uses the dedicated singular-values-only kernels
         # (_small_jacobi_svals, _rank2_svals, _blocked_jacobi_pair_svals).
         result = svd(A, some=True, compute_uv=False)
         return result.S
     except NotImplementedError:
-        # Fall back to native torch. Use getattr to bypass flag_gems dispatch
-        # (which would re-intercept torch.linalg.svdvals → recursion).
-        _default_fn = getattr(getattr(torch.ops, "aten"), "linalg_svdvals").default
-        return _default_fn(A, driver=driver)
+        _require_native_kernel(A)
+        return _native_linalg_svd(A, False, False, driver)[1]

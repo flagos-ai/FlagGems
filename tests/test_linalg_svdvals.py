@@ -171,3 +171,114 @@ def test_linalg_svdvals_non_contiguous(M, N, dtype):
     utils.gems_assert_close(
         _for_comparison(res_out, ref_out, A), ref_out, dtype, atol=SVD_ATOL
     )
+
+
+# ---------------------------------------------------------------------------
+# Where the Triton SVD kernels do not reach -- every dtype but float32, and
+# the float32 shapes outside their coverage -- the singular values come from
+# the native kernel, as does the gradient. These inputs raised before.
+# ---------------------------------------------------------------------------
+
+NATIVE_SVDVALS_DTYPES = [
+    pytest.param(torch.float32, id="float32"),
+    pytest.param(torch.float64, marks=utils._SKIP_FP64, id="float64"),
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX, id="complex64"),
+    pytest.param(
+        torch.complex128,
+        marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64],
+        id="complex128",
+    ),
+]
+
+
+# A backend that replaces ``linalg_svdvals`` with an implementation of its own keeps
+# that implementation: these tests are about the generic entry.
+_generic_entry = pytest.mark.skipif(
+    "runtime.backend" in flag_gems.linalg_svdvals.__module__,
+    reason="this backend replaces linalg_svdvals with its own implementation",
+)
+
+
+def _matrix(shape, dtype):
+    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if not dtype.is_complex:
+        return real.to(dtype)
+    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return torch.complex(real, imag).to(dtype)
+
+
+# Beyond the k <= 512 bound of every singular-values-only kernel.
+BEYOND_TRITON = (2048, 1024)
+
+
+@_generic_entry
+@pytest.mark.linalg_svdvals
+@pytest.mark.parametrize("dtype", NATIVE_SVDVALS_DTYPES)
+@pytest.mark.parametrize("M, N", [(6, 6), (100, 100)])
+def test_linalg_svdvals_other_dtype_or_shape(M, N, dtype):
+    torch.manual_seed(20261227)
+    A = _matrix((M, N), dtype)
+    ref_A = _reference_input(A, True)
+    ref_out = _reference_svdvals(ref_A)
+    res_out = flag_gems.linalg_svdvals(A)
+
+    assert res_out.device == A.device
+    assert res_out.dtype == torch.empty((), dtype=A.dtype).real.dtype
+    utils.gems_assert_close(
+        res_out, ref_out, res_out.dtype, atol=_native_tolerance(dtype)
+    )
+
+
+@_generic_entry
+@pytest.mark.linalg_svdvals
+def test_linalg_svdvals_beyond_triton():
+    torch.manual_seed(20261227)
+    A = _matrix(BEYOND_TRITON, torch.float32)
+    # ATen on the same device: a CPU reference of this shape costs minutes
+    # under ``--ref cpu``, which the CI runs.
+    ref_out = utils.to_reference(torch.linalg.svdvals(A))
+    res_out = flag_gems.linalg_svdvals(A)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32, atol=SVD_ATOL)
+
+
+def _native_tolerance(dtype):
+    # The native singular values meet LAPACK in the last digits; a float32 or
+    # complex64 factorization differs from the double reference in its own last
+    # digits, and the small float32 matrices may come from the Triton kernels.
+    if dtype in (torch.float64, torch.complex128):
+        return 1e-10
+    return SVD_ATOL
+
+
+@_generic_entry
+@pytest.mark.linalg_svdvals
+@pytest.mark.parametrize("dtype", NATIVE_SVDVALS_DTYPES)
+def test_linalg_svdvals_gradient(dtype):
+    """The gradient of the singular values through FlagGems, against the one of ATen on the reference."""
+    torch.manual_seed(20261228)
+    A = _matrix((8, 6), dtype)
+    # One weight per singular value, drawn on the host: the reference and
+    # FlagGems may sit on other devices, whose generators give other numbers
+    # for one seed.
+    weight = torch.rand((6,), generator=torch.Generator().manual_seed(20261229)) + 0.5
+
+    def gradient(matrix, call):
+        s = call(matrix)
+        assert s.grad_fn is not None, "the singular values carry no gradient"
+        (grad,) = torch.autograd.grad((s * weight.to(s.device)).sum(), matrix)
+        return grad.detach()
+
+    ref_grad = gradient(
+        _reference_input(A, True).requires_grad_(True), torch.linalg.svdvals
+    )
+    res_grad = gradient(
+        A.detach().clone().requires_grad_(True), flag_gems.linalg_svdvals
+    )
+    got = utils.to_reference(res_grad, True).double()
+    expected = ref_grad.double()
+    relative = float((got - expected).norm() / expected.norm())
+    bound = 1e-9 if dtype in (torch.float64, torch.complex128) else 1e-3
+    assert (
+        relative < bound
+    ), f"relative error of the gradient {relative:.3e} exceeds {bound:.0e}"
