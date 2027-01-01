@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import os
 
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -194,6 +196,44 @@ def test_addbmm_backward_single_input(required_input, dtype):
         reduce_dim=reduce_dim,
         atol=_addbmm_backward_atol(dtype),
     )
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.skipif(
+    flag_gems.addbmm.__module__ != "flag_gems.ops.addbmm",
+    reason="requires the generic addbmm",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addbmm_backward_tunes_each_gradient(monkeypatch, dtype):
+    # The bias gradient is a copy and the two batch gradients are products. A config
+    # tuned for one of them can need more shared memory than the device has for
+    # another, so none of the three may take the config tuned for another one.
+    op_globals = flag_gems.addbmm.__globals__
+    tuner = op_globals["addbmm_backward_kernel"]
+    while not isinstance(tuner, triton.runtime.Autotuner):
+        tuner = tuner.fn
+    if len(tuner.configs) < 2:
+        pytest.skip("the tuner has a single candidate on this device")
+    # Bypass LibEntry's dispatch cache and keep both tuning caches apart from the
+    # stored tuning results of the user.
+    libentry_module = importlib.import_module("flag_gems.utils.libentry")
+    monkeypatch.setitem(op_globals, "addbmm_backward_kernel", tuner)
+    monkeypatch.setattr(tuner, "cache", {})
+    monkeypatch.setattr(libentry_module.libcache, "get_benchmark", lambda *args: {})
+
+    B, M, N, K = 2, 7, 11, 13
+    for required_input in range(3):
+        inputs = [
+            torch.randn((M, N), dtype=dtype, device=flag_gems.device),
+            torch.randn((B, M, K), dtype=dtype, device=flag_gems.device),
+            torch.randn((B, K, N), dtype=dtype, device=flag_gems.device),
+        ]
+        inputs[required_input].requires_grad_()
+        grad = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+        res_out = flag_gems.addbmm(*inputs, beta=0.75, alpha=-0.5)
+        torch.autograd.grad(res_out, inputs[required_input], grad)
+
+    assert len(tuner.cache) == 3
 
 
 @pytest.mark.addbmm_backward
