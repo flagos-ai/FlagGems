@@ -305,86 +305,207 @@ def _nuc_cond_kernel(
     tl.store(out_ptr + batch_id * stride_ob, sum_a * sum_inv)
 
 
+@triton.jit
+def _svd_cond_kernel(
+    A_ptr,
+    B_ptr,
+    out_ptr,
+    R,
+    C,
+    stride_ab,
+    stride_ar,
+    stride_ac,
+    stride_bb,
+    stride_br,
+    stride_bc,
+    stride_ob,
+    BLOCK_R: tl.constexpr,
+    MAX_SWEEPS: tl.constexpr,
+    TOL: tl.constexpr,
+    P_MODE: tl.constexpr,
+):
+    """Condition number from a scaled one-sided Jacobi SVD.
+
+    One-sided Jacobi orthogonalizes the columns directly, so each singular
+    value keeps float32 relative accuracy instead of the condition number
+    being squared through a Gram matrix. Scaling by the largest magnitude
+    entry first keeps the column products inside the float32 range.
+    """
+    batch_id = tl.program_id(0)
+    A_b = A_ptr + batch_id * stride_ab
+    B_b = B_ptr + batch_id * stride_bb
+    lane = tl.arange(0, BLOCK_R)
+
+    max_abs = 0.0
+    for r0 in range(0, R, BLOCK_R):
+        rows = r0 + lane
+        row_mask = rows < R
+        for c in range(0, C):
+            vals = tl.load(
+                A_b + rows * stride_ar + c * stride_ac, mask=row_mask, other=0.0
+            )
+            max_abs = tl.maximum(max_abs, tl.max(tl.abs(vals)))
+
+    scale = tl.where((max_abs > 0.0) & (max_abs < float("inf")), max_abs, 1.0)
+    for r0 in range(0, R, BLOCK_R):
+        rows = r0 + lane
+        row_mask = rows < R
+        for c in range(0, C):
+            vals = tl.load(
+                A_b + rows * stride_ar + c * stride_ac, mask=row_mask, other=0.0
+            )
+            tl.store(
+                B_b + rows * stride_br + c * stride_bc,
+                vals / scale,
+                mask=row_mask,
+            )
+
+    for _ in range(MAX_SWEEPS):
+        for p in range(0, C - 1):
+            for q in range(p + 1, C):
+                max_p = 0.0
+                max_q = 0.0
+                for r0 in range(0, R, BLOCK_R):
+                    rows = r0 + lane
+                    row_mask = rows < R
+                    vp = tl.load(
+                        B_b + rows * stride_br + p * stride_bc,
+                        mask=row_mask,
+                        other=0.0,
+                    )
+                    vq = tl.load(
+                        B_b + rows * stride_br + q * stride_bc,
+                        mask=row_mask,
+                        other=0.0,
+                    )
+                    max_p = tl.maximum(max_p, tl.max(tl.abs(vp)))
+                    max_q = tl.maximum(max_q, tl.max(tl.abs(vq)))
+                if max_p > 0.0:
+                    if max_q > 0.0:
+                        alpha = 0.0
+                        beta = 0.0
+                        gamma = 0.0
+                        for r0 in range(0, R, BLOCK_R):
+                            rows = r0 + lane
+                            row_mask = rows < R
+                            vp = tl.load(
+                                B_b + rows * stride_br + p * stride_bc,
+                                mask=row_mask,
+                                other=0.0,
+                            )
+                            vq = tl.load(
+                                B_b + rows * stride_br + q * stride_bc,
+                                mask=row_mask,
+                                other=0.0,
+                            )
+                            up = vp / max_p
+                            uq = vq / max_q
+                            alpha += tl.sum(up * up, axis=0)
+                            beta += tl.sum(uq * uq, axis=0)
+                            gamma += tl.sum(up * uq, axis=0)
+                        if tl.abs(gamma) > TOL * tl.sqrt(alpha * beta):
+                            ratio = max_q / max_p
+                            zeta = (beta * ratio - alpha / ratio) / (2.0 * gamma)
+                            t = tl.where(
+                                zeta >= 0.0,
+                                1.0 / (zeta + tl.sqrt(1.0 + zeta * zeta)),
+                                -1.0 / (-zeta + tl.sqrt(1.0 + zeta * zeta)),
+                            )
+                            c = 1.0 / tl.sqrt(1.0 + t * t)
+                            s = t * c
+                            for r0 in range(0, R, BLOCK_R):
+                                rows = r0 + lane
+                                row_mask = rows < R
+                                vp = tl.load(
+                                    B_b + rows * stride_br + p * stride_bc,
+                                    mask=row_mask,
+                                    other=0.0,
+                                )
+                                vq = tl.load(
+                                    B_b + rows * stride_br + q * stride_bc,
+                                    mask=row_mask,
+                                    other=0.0,
+                                )
+                                tl.store(
+                                    B_b + rows * stride_br + p * stride_bc,
+                                    c * vp - s * vq,
+                                    mask=row_mask,
+                                )
+                                tl.store(
+                                    B_b + rows * stride_br + q * stride_bc,
+                                    s * vp + c * vq,
+                                    mask=row_mask,
+                                )
+
+    sigma_max = 0.0
+    sigma_min = float("inf")
+    for c in range(0, C):
+        max_c = 0.0
+        for r0 in range(0, R, BLOCK_R):
+            rows = r0 + lane
+            row_mask = rows < R
+            vals = tl.load(
+                B_b + rows * stride_br + c * stride_bc,
+                mask=row_mask,
+                other=0.0,
+            )
+            max_c = tl.maximum(max_c, tl.max(tl.abs(vals)))
+        scaled_sq = 0.0
+        if max_c > 0.0:
+            for r0 in range(0, R, BLOCK_R):
+                rows = r0 + lane
+                row_mask = rows < R
+                vals = tl.load(
+                    B_b + rows * stride_br + c * stride_bc,
+                    mask=row_mask,
+                    other=0.0,
+                )
+                unit = vals / max_c
+                scaled_sq += tl.sum(unit * unit, axis=0)
+        sigma = max_c * tl.sqrt(scaled_sq)
+        sigma_max = tl.maximum(sigma_max, sigma)
+        sigma_min = tl.minimum(sigma_min, sigma)
+
+    if P_MODE == 0:
+        cond = sigma_max / sigma_min
+    else:
+        cond = sigma_min / sigma_max
+    tl.store(out_ptr + batch_id * stride_ob, cond)
+
+
 def _compute_svd_cond(A, batch_size, m, n, p_mode):
-    """Compute condition number via SVD (Jacobi eigenvalue decomposition).
-    p_mode: 0=p2, 1=p-2, 2=nuc
+    """Compute condition number via one-sided Jacobi SVD on a scaled matrix.
+    p_mode: 0=p2, 1=p-2
     """
     device = A.device
-
-    # Compute Gram matrix G = A^T A (shape: batch x n x n)
-    # or if m < n, use A A^T (shape: batch x m x m)
+    A_flat = A.reshape(batch_size, m, n).contiguous()
     if m >= n:
-        gram_n = n
-        # G = A^T A
-        G = torch.zeros(batch_size, n, n, dtype=torch.float32, device=device)
-        A_flat = A.reshape(batch_size, m, n).contiguous()
-        BLOCK_M = triton.next_power_of_2(m)
-        _gram_matrix_kernel[(batch_size,)](
-            A_flat,
-            G,
-            m,
-            n,
-            A_flat.stride(0),
-            A_flat.stride(1),
-            A_flat.stride(2),
-            G.stride(0),
-            G.stride(1),
-            G.stride(2),
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=n,
-        )
+        work = A_flat
+        rows, cols = m, n
     else:
-        gram_n = m
-        # G = A A^T
-        # Transpose: treat as (batch, n, m) with transposed strides
-        G = torch.zeros(batch_size, m, m, dtype=torch.float32, device=device)
-        A_flat = A.reshape(batch_size, m, n).contiguous()
-        # For A A^T, we compute (A)(A^T) = sum over k of A[i,k]*A[j,k]
-        # This is equivalent to computing gram of A treated row-wise
-        # A A^T = gram of A^T viewed as (batch, n, m)
-        AT = A_flat.transpose(1, 2).contiguous()
-        BLOCK_M = triton.next_power_of_2(n)
-        _gram_matrix_kernel[(batch_size,)](
-            AT,
-            G,
-            n,
-            m,
-            AT.stride(0),
-            AT.stride(1),
-            AT.stride(2),
-            G.stride(0),
-            G.stride(1),
-            G.stride(2),
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=m,
-        )
+        work = A_flat.transpose(1, 2).contiguous()
+        rows, cols = n, m
 
-    # Jacobi eigenvalue decomposition
-    # More iterations needed for convergence on larger/ill-conditioned matrices
-    eigvals = torch.zeros(batch_size, gram_n, dtype=torch.float32, device=device)
-    max_iter = max(100, gram_n * 15)
-    _jacobi_eigenvalues_kernel[(batch_size,)](
-        G,
-        eigvals,
-        G.stride(0),
-        G.stride(1),
-        G.stride(2),
-        eigvals.stride(0),
-        eigvals.stride(1),
-        N=gram_n,
-        MAX_ITER=max_iter,
-    )
-
-    # Compute condition number from eigenvalues
+    scaled = torch.empty_like(work)
     out = torch.zeros(batch_size, dtype=torch.float32, device=device)
-    _cond_from_eigvals_kernel[(batch_size,)](
-        eigvals,
+    block_r = min(triton.next_power_of_2(rows), 128)
+    _svd_cond_kernel[(batch_size,)](
+        work,
+        scaled,
         out,
-        eigvals.stride(0),
-        eigvals.stride(1),
+        rows,
+        cols,
+        work.stride(0),
+        work.stride(1),
+        work.stride(2),
+        scaled.stride(0),
+        scaled.stride(1),
+        scaled.stride(2),
         out.stride(0),
-        N=gram_n,
-        p_mode=p_mode,
+        BLOCK_R=block_r,
+        MAX_SWEEPS=20,
+        TOL=1e-7,
+        P_MODE=p_mode,
     )
     return out
 
