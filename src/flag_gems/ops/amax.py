@@ -256,7 +256,118 @@ def amax_kernel(
     tl.store(out, all, row_mask)
 
 
+@libentry()
+@triton.heuristics(runtime.get_heuristic_config("softmax_non_inner"))
+@triton.jit
+def amax_dim_kernel_non_inner(
+    output_ptr,
+    input_ptr,
+    M,
+    N,
+    K,
+    TILE_N: tl.constexpr,
+    TILE_K: tl.constexpr,
+    ONE_TILE_PER_CTA: tl.constexpr,
+):
+    dtype = input_ptr.dtype.element_ty
+    cdtype = tl.float32 if dtype is tl.bfloat16 or dtype is tl.float16 else dtype
+    min_value = get_dtype_min(dtype)
+
+    pid_m = ext.program_id(0)
+    pid_k = ext.program_id(1)
+    k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
+
+    if ONE_TILE_PER_CTA:
+        n_offsets = tl.arange(0, TILE_N)[:, None]
+        inp_offset = pid_m * N * K + n_offsets * K + k_offsets
+        mask = (n_offsets < N) & (k_offsets < K)
+        inp = tl.load(input_ptr + inp_offset, mask=mask, other=min_value).to(cdtype)
+        out = tl.max(inp, axis=0, keep_dims=True)
+        out_offset = pid_m * K + k_offsets
+        tl.store(output_ptr + out_offset, out, mask=k_offsets < K)
+    else:
+        acc = tl.full([TILE_N, TILE_K], value=min_value, dtype=cdtype)
+        for start_n in range(0, N, TILE_N):
+            n_offsets = start_n + tl.arange(0, TILE_N)[:, None]
+            inp_offsets = pid_m * N * K + n_offsets * K + k_offsets
+            mask = (n_offsets < N) & (k_offsets < K)
+            inp = tl.load(input_ptr + inp_offsets, mask=mask, other=min_value).to(
+                cdtype
+            )
+            acc = tl.maximum(acc, inp)
+        out = tl.max(acc, axis=0, keep_dims=True)
+        out_offset = pid_m * K + k_offsets
+        tl.store(output_ptr + out_offset, out, mask=k_offsets < K)
+
+
+@libentry()
+@triton.heuristics(runtime.get_heuristic_config("softmax_inner"))
+@triton.jit
+def amax_dim_kernel_inner(
+    output_ptr,
+    input_ptr,
+    M,
+    N,
+    TILE_N: tl.constexpr,
+    ONE_TILE_PER_CTA: tl.constexpr,
+):
+    dtype = input_ptr.dtype.element_ty
+    cdtype = tl.float32 if dtype is tl.bfloat16 or dtype is tl.float16 else dtype
+    min_value = get_dtype_min(dtype)
+
+    pid_m = ext.program_id(0)
+    if ONE_TILE_PER_CTA:
+        n_offsets = tl.arange(0, TILE_N)
+        inp_offset = pid_m * N + n_offsets
+        mask = n_offsets < N
+        inp = tl.load(input_ptr + inp_offset, mask=mask, other=min_value).to(cdtype)
+        out = tl.max(inp, axis=0)
+        tl.store(output_ptr + pid_m, out)
+    else:
+        acc = tl.full([TILE_N], value=min_value, dtype=cdtype)
+        for start_n in range(0, N, TILE_N):
+            n_offsets = start_n + tl.arange(0, TILE_N)
+            inp_offsets = pid_m * N + n_offsets
+            mask = n_offsets < N
+            inp = tl.load(input_ptr + inp_offsets, mask=mask, other=min_value).to(
+                cdtype
+            )
+            acc = tl.maximum(acc, inp)
+        out = tl.max(acc, axis=0)
+        tl.store(output_ptr + pid_m, out)
+
+
+def _use_single_dim_kernel(shape, dim):
+    # Larger inputs could overflow int32 offsets or the launch grid.
+    if runtime.device.vendor_name != "nvidia" or not 0 < math.prod(shape) <= 2**28:
+        return False
+    # The dim_compress kernel batches rows, which wins for many short rows.
+    return math.prod(shape[dim + 1 :]) > 1 or math.prod(shape[:dim]) <= 4096
+
+
+def _amax_single_dim(inp, dim, keepdim):
+    # Reduce over N of an (M, N, K) view without the dim_compress copy.
+    shape = list(inp.shape)
+    N = shape[dim]
+    M = math.prod(shape[:dim])
+    K = math.prod(shape[dim + 1 :])
+    shape[dim] = 1
+    out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    inp = inp.contiguous()
+    with torch_device_fn.device(inp.device):
+        if K == 1:
+            amax_dim_kernel_inner[(M, 1, 1)](out, inp, M, N)
+        else:
+            grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
+            amax_dim_kernel_non_inner[grid](out, inp, M, N, K)
+    return out if keepdim else out.squeeze(dim)
+
+
 def _amax_impl(inp, dim=None, keepdim=False):
+    if inp.ndim == 0 and dim is not None:
+        if any(d not in (0, -1) for d in dim):
+            raise IndexError("Dimension out of range for a 0-D tensor")
+        dim = None
     if dim is None or len(dim) == 0:
         M = inp.numel()
         block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
@@ -290,6 +401,8 @@ def _amax_impl(inp, dim=None, keepdim=False):
 
         shape = list(inp.shape)
         dim = [d % inp.ndim for d in dim]
+        if len(dim) == 1 and _use_single_dim_kernel(shape, dim[0]):
+            return _amax_single_dim(inp, dim[0], keepdim)
         inp = dim_compress(inp, dim)
         N = 1
         for i in dim:

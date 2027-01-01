@@ -243,3 +243,34 @@ def test_amax_backward_contiguous_permutation():
     dx = torch.autograd.grad(got, x, torch.ones_like(got))[0]
     dx_ref = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
     utils.gems_assert_equal(dx, dx_ref)
+
+
+@pytest.mark.amax
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        ((4, 8, 4096), 1),  # non-inner, several K tiles
+        ((4, 4096, 8), 1),  # non-inner, several N tiles
+        ((4096, 4096), 0),  # non-inner, several N and K tiles
+        ((4096, 8), 1),  # inner, one tile per row, many rows
+        ((3, 40000), 1),  # inner, several N tiles
+    ],
+)
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_amax_dim_multi_tile(shape, dim, keepdim):
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.amax(ref_inp, dim=dim, keepdim=keepdim)
+    res_out = flag_gems.amax(inp, dim=dim, keepdim=keepdim)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.amax
+@pytest.mark.parametrize("dim", [0, -1])
+def test_amax_scalar_dim(dim):
+    inp = torch.tensor(-2.5, device=flag_gems.device)
+    utils.gems_assert_equal(
+        flag_gems.amax(inp, dim=dim), torch.amax(utils.to_reference(inp), dim=dim)
+    )
