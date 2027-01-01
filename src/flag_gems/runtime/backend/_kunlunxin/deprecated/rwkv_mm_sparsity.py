@@ -16,64 +16,76 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 
 @triton.jit
 def rwkv_mm_sparsity_kernel(
-    k_ptr,
-    v_ptr,
-    output_ptr,
-    v_cols: tl.constexpr,
-    k_size: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
+    K,
+    V,
+    Out,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    USE_DOT: tl.constexpr,
 ):
-    """
-    完全使用 2D 张量实现矩阵-向量乘法: output[1, N] = k[1, K] @ V[K, N]
-    所有中间变量保持 2D 形状，无需 tl.sum 挤压维度。
-    """
-    pid_n = tl.program_id(axis=0)
-
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    mask_n = offs_n < v_cols
-    accumulator = tl.zeros((1, BLOCK_SIZE_N), dtype=tl.float32)
-
-    for k_block_idx in range(0, tl.cdiv(k_size, BLOCK_SIZE_K)):
-        offs_k = k_block_idx * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
-        mask_k = offs_k < k_size
-        k_ptrs = k_ptr + offs_k
-        k_block_1d = tl.load(k_ptrs, mask=mask_k, other=0.0).to(tl.float32)
-        k_block = k_block_1d[None, :]
-        v_ptrs = v_ptr + (offs_k[:, None] * v_cols) + offs_n[None, :]
-        v_mask = mask_k[:, None] & mask_n[None, :]
-        v_block = tl.load(v_ptrs, mask=v_mask, other=0.0).to(tl.float32)
-
-        # k_block: (1, BLOCK_SIZE_K), v_block: (BLOCK_SIZE_K, BLOCK_SIZE_N) -> accumulator: (1, BLOCK_SIZE_N)
-        accumulator += tl.dot(k_block, v_block, allow_tf32=False)
-
-    output_ptrs = output_ptr + offs_n
-    output_1d = tl.view(accumulator, (BLOCK_SIZE_N,))
-    tl.store(output_ptrs, output_1d, mask=mask_n)
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    rows = tl.arange(0, BLOCK_K)[:, None]
+    vp = V + rows * N + cols[None, :]
+    if USE_DOT:
+        acc = tl.zeros((1, BLOCK_N), dtype=tl.float32)
+    else:
+        kp = K + rows
+        acc = tl.zeros((BLOCK_K, BLOCK_N), dtype=tl.float32)
+    for i in range(0, tl.cdiv(M, BLOCK_K)):
+        if M % BLOCK_K == 0 and N % BLOCK_N == 0:
+            b = tl.load(vp).to(tl.float32)
+        else:
+            valid = (i * BLOCK_K + rows < M) & (cols[None, :] < N)
+            b = tl.load(vp, mask=valid, other=0.0).to(tl.float32)
+        if USE_DOT:
+            a = tl.load(K + i * BLOCK_K + tl.arange(0, BLOCK_K)).to(tl.float32)
+            acc += tl.dot(a[None, :], b, allow_tf32=False)
+        else:
+            # Long FP32 dots on P800 introduce a bias for nonnegative k.
+            # Sum interleaved products independently before reducing the tile.
+            a = tl.load(kp).to(tl.float32)
+            acc += a * b
+            kp += BLOCK_K
+        vp += BLOCK_K * N
+    if USE_DOT:
+        result = tl.reshape(acc, (BLOCK_N,))
+    else:
+        result = tl.sum(acc, axis=0)
+    if N % BLOCK_N == 0:
+        tl.store(Out + cols, result)
+    else:
+        tl.store(Out + cols, result, mask=cols < N)
 
 
 def rwkv_mm_sparsity(k: torch.Tensor, v: torch.Tensor):
     assert k.dim() == 1 and v.dim() == 2
     assert k.size(0) == v.size(0)
+    m, n = v.shape
+    if not m:
+        return torch.zeros(n, device=k.device, dtype=k.dtype)
+    output = torch.empty(n, device=k.device, dtype=k.dtype)
+    if not n:
+        return output
 
-    v_cols = v.size(1)
-    output = torch.empty(v_cols, device=k.device, dtype=k.dtype)
-
-    blk_size = triton.next_power_of_2(256)
-    k_size = triton.next_power_of_2(k.size(0))
-    block_size = triton.next_power_of_2(128) if 128 < k_size else k_size
-    grid = (triton.cdiv(v_cols, block_size),)
-
-    rwkv_mm_sparsity_kernel[grid](
-        k,
-        v,
-        output,
-        v_cols,
-        k_size,
-        blk_size,
-        block_size,
-    )
+    block_k = 128
+    use_dot = k.dtype == v.dtype and k.dtype in (torch.float16, torch.bfloat16)
+    block_n = 256 if use_dot else 512
+    with torch_device_fn.device(k.device):
+        if m % block_k:
+            # Pad only the vector. The matrix load masks the final partial tile.
+            padded = torch.zeros(
+                triton.cdiv(m, block_k) * block_k, device=k.device, dtype=k.dtype
+            )
+            padded[:m].copy_(k)
+            k = padded
+        rwkv_mm_sparsity_kernel[(triton.cdiv(n, block_n),)](
+            k.contiguous(), v.contiguous(), output, m, n, block_k, block_n, use_dot
+        )
     return output
