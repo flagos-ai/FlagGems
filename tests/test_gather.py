@@ -183,3 +183,82 @@ def test_gather_backward(inp_shape, dim, dtype, duplicate_indices):
     res_out = flag_gems.gather_backward(grad, inp, dim, index, False)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.gather
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend 3D device-side strided gather tests",
+)
+@pytest.mark.parametrize("dim", [0, 1, 2, -1])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.int64]
+)
+def test_gather_ascend_3d_strided_without_cpu_base_offset(dim, dtype, monkeypatch):
+    import importlib.util
+    import pathlib
+    import sys
+
+    ascend_gather = sys.modules.get("_ascend_gather_ut")
+    if ascend_gather is None:
+        gather_path = (
+            pathlib.Path(flag_gems.__file__).resolve().parent
+            / "runtime"
+            / "backend"
+            / "_ascend"
+            / "ops"
+            / "gather.py"
+        )
+        spec = importlib.util.spec_from_file_location("_ascend_gather_ut", gather_path)
+        ascend_gather = importlib.util.module_from_spec(spec)
+        sys.modules["_ascend_gather_ut"] = ascend_gather
+        spec.loader.exec_module(ascend_gather)
+
+    def _forbid_cpu_offset(*args, **kwargs):
+        raise AssertionError(
+            "3D gather fast path must not invoke CPU compute_base_offset"
+        )
+
+    monkeypatch.setattr(ascend_gather, "compute_base_offset", _forbid_cpu_offset)
+
+    if dtype == torch.int64:
+        base = torch.randint(
+            -100, 100, (5, 7, 11), dtype=dtype, device=flag_gems.device
+        )
+    else:
+        base = torch.randn((5, 7, 11), dtype=dtype, device=flag_gems.device)
+    # Non-contiguous input via transpose + slice
+    inp = base.transpose(0, 2)[::2, :, :]  # (6, 7, 5)
+    norm_dim = dim % 3
+    idx_shape = [inp.shape[0], inp.shape[1], inp.shape[2]]
+    idx_shape[norm_dim] = 1
+    idx_base = torch.randint(
+        0,
+        inp.shape[norm_dim],
+        tuple(idx_shape),
+        dtype=torch.int64,
+        device=flag_gems.device,
+    )
+    # Expanded zero-stride index along gather axis
+    exp_shape = list(idx_shape)
+    exp_shape[norm_dim] = 3
+    index = idx_base.expand(*exp_shape)
+
+    # Non-contiguous output buffer
+    out_backing = torch.empty(
+        (exp_shape[0], exp_shape[1], exp_shape[2] * 2),
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    out = out_backing[:, :, ::2]
+
+    res = ascend_gather.gather(inp, dim, index, out=out)
+    ref = torch.gather(utils.to_reference(inp), dim, utils.to_reference(index))
+    utils.gems_assert_close(res, ref, dtype)
+
+    # Empty 3D gather must return cleanly without launching a zero grid
+    empty_idx = torch.empty(
+        (0, inp.shape[1], inp.shape[2]), dtype=torch.int64, device=flag_gems.device
+    )
+    empty_res = ascend_gather.gather(inp, dim, empty_idx)
+    assert empty_res.shape == empty_idx.shape
