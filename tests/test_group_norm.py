@@ -217,3 +217,128 @@ def test_group_norm_backward(N, C, H, W, num_groups, dtype, wb_none):
             res_weight_grad, ref_weight_grad, dtype, reduce_dim=N * HxW
         )
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype, reduce_dim=N * HxW)
+
+
+@pytest.mark.group_norm
+@pytest.mark.parametrize(
+    "N, C, H, W, num_groups",
+    [
+        (1, 6, 2, 2, 2),
+        (2, 12, 4, 4, 4),
+        (2, 15, 3, 5, 3),
+        (2, 24, 4, 4, 4),
+        (2, 21, 2, 7, 3),
+    ],
+)
+@pytest.mark.parametrize("wb_none", [False, True])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_group_norm_non_pow2_group_size_multi_group(
+    N, C, H, W, num_groups, dtype, wb_none
+):
+    torch.manual_seed(0)
+    group_size = C // num_groups
+    res_inp = torch.randn(size=(N, C, H, W), dtype=dtype, device=flag_gems.device)
+    # Give adjacent groups distinct offsets so any cross-group read or write race is unmistakable.
+    for g in range(num_groups):
+        res_inp[:, g * group_size : (g + 1) * group_size] += (g + 1) * 10.0
+
+    if wb_none:
+        res_weight = None
+        res_bias = None
+    else:
+        res_weight = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+        res_bias = torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+    eps = 1e-5
+
+    ref_inp = utils.to_reference(res_inp, True)
+    ref_weight = utils.to_reference(res_weight, True)
+    ref_bias = utils.to_reference(res_bias, True)
+
+    ref_out, ref_mean, ref_rstd = torch.ops.aten.native_group_norm(
+        ref_inp, ref_weight, ref_bias, N, C, H * W, num_groups, eps
+    )
+    res_out, res_mean, res_rstd = flag_gems.group_norm(
+        res_inp, res_weight, res_bias, N, C, H * W, num_groups, eps
+    )
+
+    reduce_dim = group_size * H * W
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=reduce_dim)
+    utils.gems_assert_close(res_mean, ref_mean, dtype, reduce_dim=reduce_dim)
+    utils.gems_assert_close(res_rstd, ref_rstd, dtype, reduce_dim=reduce_dim)
+
+
+@pytest.mark.group_norm_backward
+@pytest.mark.parametrize(
+    "N, C, H, W, num_groups",
+    [
+        (1, 6, 2, 2, 2),
+        (2, 12, 4, 4, 4),
+        (2, 15, 10, 15, 3),
+    ],
+)
+@pytest.mark.parametrize("wb_none", [False, True])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_group_norm_backward_kernel_non_pow2_group_size_multi_group(
+    N, C, H, W, num_groups, dtype, wb_none
+):
+    import triton
+
+    from flag_gems.ops.groupnorm import (  # noqa: flag_gems_dispatch
+        group_norm_backward_kernel,
+    )
+
+    torch.manual_seed(0)
+    group_size = C // num_groups
+    HxW = H * W
+    res_inp = torch.randn(size=(N, C, H, W), dtype=dtype, device=flag_gems.device)
+    for g in range(num_groups):
+        res_inp[:, g * group_size : (g + 1) * group_size] += (g + 1) * 10.0
+    res_grad = torch.randn_like(res_inp)
+    res_weight = (
+        None
+        if wb_none
+        else torch.randn(size=(C,), dtype=dtype, device=flag_gems.device)
+    )
+
+    ref_inp = utils.to_reference(res_inp, True)
+    ref_grad = utils.to_reference(res_grad, True)
+    ref_weight = utils.to_reference(res_weight, True)
+
+    _, computed_mean, computed_rstd = torch.ops.aten.native_group_norm(
+        ref_inp, ref_weight, None, N, C, HxW, num_groups, 1e-5
+    )
+    res_mean = computed_mean.to(device=flag_gems.device, dtype=dtype).contiguous()
+    res_rstd = computed_rstd.to(device=flag_gems.device, dtype=dtype).contiguous()
+    ref_mean = utils.to_reference(res_mean, True)
+    ref_rstd = utils.to_reference(res_rstd, True)
+    ref_in_grad, _, _ = torch.ops.aten.native_group_norm_backward(
+        ref_grad,
+        ref_inp,
+        ref_mean,
+        ref_rstd,
+        ref_weight,
+        N,
+        C,
+        HxW,
+        num_groups,
+        [True, False, False],
+    )
+
+    res_in_grad = torch.empty_like(res_inp)
+    group_norm_backward_kernel[(N * num_groups,)](
+        res_grad.contiguous(),
+        res_inp.contiguous(),
+        None if res_weight is None else res_weight.contiguous(),
+        res_mean,
+        res_rstd,
+        num_groups,
+        group_size,
+        res_in_grad,
+        C,
+        HxW,
+        BLOCK_GROUP_SIZE=triton.next_power_of_2(group_size),
+        BLOCK_HW_SIZE=128,
+    )
+    utils.gems_assert_close(
+        res_in_grad, ref_in_grad, dtype, reduce_dim=group_size * HxW
+    )
