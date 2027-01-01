@@ -25,6 +25,7 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 device = device.name
+_MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
 
 
 @triton.autotune(
@@ -55,25 +56,31 @@ def upsample_nearest2d_kernel(
     SAME_H: tl.constexpr,
     SAME_W: tl.constexpr,
 ):
-    pid = ext.program_id(axis=0)
-    idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    ow = idx % OW
-    oh = idx // OW % OH
-    c = idx // OW // OH % C
-    n = idx // OW // OH // C % N
-    if SAME_H:
-        ih = oh
-    else:
-        # tl.floor() cannot be found in 2.3.1, using int trunc
-        ih = tl.minimum((oh * reciprocal_scale_h).to(tl.int32), IH - 1)
-    if SAME_W:
-        iw = ow
-    else:
-        iw = tl.minimum((ow * reciprocal_scale_w).to(tl.int32), IW - 1)
-    offset_o = ((n * C + c) * OH + oh) * OW + ow
-    offset_i = ((n * C + c) * IH + ih) * IW + iw
-    data = tl.load(ptr_i + offset_i)
-    tl.store(ptr_o + offset_o, data)
+    pid = ext.program_id(axis=0).to(tl.int64)
+    step = tl.num_programs(axis=0).to(tl.int64) * BLOCK_SIZE
+    total = tl.full((), N, tl.int64) * C * OH * OW
+    block_start = pid * BLOCK_SIZE
+    while block_start < total:
+        idx = block_start + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        mask = idx < total
+        ow = idx % OW
+        oh = idx // OW % OH
+        c = idx // OW // OH % C
+        n = idx // OW // OH // C % N
+        if SAME_H:
+            ih = oh
+        else:
+            # tl.floor() cannot be found in 2.3.1, using int trunc
+            ih = tl.minimum((oh * reciprocal_scale_h).to(tl.int64), IH - 1)
+        if SAME_W:
+            iw = ow
+        else:
+            iw = tl.minimum((ow * reciprocal_scale_w).to(tl.int64), IW - 1)
+        offset_o = ((n * C + c) * OH + oh) * OW + ow
+        offset_i = ((n * C + c) * IH + ih) * IW + iw
+        data = tl.load(ptr_i + offset_i, mask=mask)
+        tl.store(ptr_o + offset_o, data, mask=mask)
+        block_start += step
 
 
 def upsample_nearest2d(
@@ -99,7 +106,12 @@ def upsample_nearest2d(
     # allocate output
     output = torch.empty((N, C, OH, OW), device=input.device, dtype=input.dtype)
     total_threads = N * C * OH * OW
-    grid = lambda META: (triton.cdiv(total_threads, META["BLOCK_SIZE"]),)
+    if total_threads == 0:
+        return output
+
+    def grid(META):
+        return (min(triton.cdiv(total_threads, META["BLOCK_SIZE"]), _MAX_GRID_X),)
+
     with torch_device_fn.device(input.device):
         upsample_nearest2d_kernel[grid](
             output, input, N, C, OH, OW, IH, IW, reciprocal_scale_h, reciprocal_scale_w

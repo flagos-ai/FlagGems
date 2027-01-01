@@ -47,26 +47,23 @@ def upsample_nearest2d_kernel(
     SAME_W: tl.constexpr,
     USE_INT32_IDX: tl.constexpr,
 ):
-    if USE_INT32_IDX:
-        pid = tl.program_id(axis=0)
-    else:
-        pid = tl.program_id(axis=0).to(tl.int64)
-    nc_stride = tl.num_programs(axis=1)
+    IDX: tl.constexpr = tl.int32 if USE_INT32_IDX else tl.int64
+    pid = tl.program_id(axis=0).to(IDX)
+    nc_stride = tl.num_programs(axis=1).to(IDX)
     NC = N * C
-    nc_iter = tl.program_id(axis=1)
-    pid = tl.program_id(axis=0)
-    idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    nc_iter = tl.program_id(axis=1).to(IDX)
+    idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(IDX)
     ow = idx % OW
     oh = idx // OW % OH
     if SAME_H:
         ih = oh
     else:
         # tl.floor() cannot be found in 2.3.1, using int trunc
-        ih = tl.minimum((oh * reciprocal_scale_h).to(tl.int32), IH - 1)
+        ih = tl.minimum((oh * reciprocal_scale_h).to(IDX), IH - 1)
     if SAME_W:
         iw = ow
     else:
-        iw = tl.minimum((ow * reciprocal_scale_w).to(tl.int32), IW - 1)
+        iw = tl.minimum((ow * reciprocal_scale_w).to(IDX), IW - 1)
 
     offset_o = (nc_iter * OH + oh) * OW + ow
     offset_i = (nc_iter * IH + ih) * IW + iw

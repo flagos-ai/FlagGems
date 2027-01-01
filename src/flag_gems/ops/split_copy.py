@@ -51,10 +51,9 @@ def _split_copy_contig_kernel(
     exactly for every ``dim`` position, so one 1D launch copies the whole
     chunk without per-chunk host round trips.
     """
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
-    offsets = offsets.to(tl.int64)
 
     src_offsets = (
         (offsets // chunk_numel) * src_period + src_begin + offsets % chunk_numel
@@ -97,10 +96,9 @@ def _split_copy_strided_kernel(
     stride (the chunked one included), and the wrapper folds the storage
     offset plus ``chunk_start * stride(dim)`` into ``src_base``.
     """
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < n_elements
-    offsets = offsets.to(tl.int64)
 
     src_strides = [s0, s1, s2, s3, s4, s5, s6, s7]
     chunk_dims = [d0, d1, d2, d3, d4, d5, d6, d7]

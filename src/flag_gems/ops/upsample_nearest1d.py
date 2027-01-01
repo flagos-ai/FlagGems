@@ -43,21 +43,18 @@ def upsample_nearest1d_kernel(
     SAME_L: tl.constexpr,
     USE_INT32_IDX: tl.constexpr,
 ):
-    if USE_INT32_IDX:
-        pid = tl.program_id(axis=0)
-    else:
-        pid = tl.program_id(axis=0).to(tl.int64)
-    nc_stride = tl.num_programs(axis=1)
+    IDX: tl.constexpr = tl.int32 if USE_INT32_IDX else tl.int64
+    pid = tl.program_id(axis=0).to(IDX)
+    nc_stride = tl.num_programs(axis=1).to(IDX)
     NC = N * C
-    nc_iter = tl.program_id(axis=1)
-    pid = tl.program_id(axis=0)
-    idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    nc_iter = tl.program_id(axis=1).to(IDX)
+    idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(IDX)
     ol = idx % OL
     if SAME_L:
         il = ol
     else:
         il = tl.minimum(
-            tl.math.floor(ol.to(tl.float32) * reciprocal_scale_l).to(tl.int32), IL - 1
+            tl.math.floor(ol.to(tl.float32) * reciprocal_scale_l).to(IDX), IL - 1
         )
 
     offset_o = nc_iter * OL + ol

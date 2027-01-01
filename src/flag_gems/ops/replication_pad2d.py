@@ -39,12 +39,9 @@ def replication_pad2d_kernel(
     TOTAL_ELEMS,  # total number of output elements
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < TOTAL_ELEMS
-
-    # Cast to int64 for safe indexing
-    offs64 = offs.to(tl.int64)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offs64 = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    mask = offs64 < TOTAL_ELEMS
 
     OW_i64 = tl.full([1], OW, dtype=tl.int64)
     OH_i64 = tl.full([1], OH, dtype=tl.int64)

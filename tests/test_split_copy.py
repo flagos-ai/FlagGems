@@ -226,7 +226,7 @@ def test_accuracy_split_copy_error_paths():
 
     # rank > _MAX_RANK (8) reaches the guard only on the non-contiguous path,
     # so the negative case must be a non-contiguous high-rank input.
-    rank9 = torch.randn(*([2] * 9), device=flag_gems.device)
+    rank9 = torch.randn(*([2] * 9)).to(flag_gems.device)
     noncontig9 = rank9.transpose(0, 1)
     assert not noncontig9.is_contiguous()
     with pytest.raises(RuntimeError, match="at most 8 dimensions"):
