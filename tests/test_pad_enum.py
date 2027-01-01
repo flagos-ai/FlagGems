@@ -94,3 +94,42 @@ def test__pad_enum_circular(shape_pad, dtype):
     res_out = flag_gems.ops._pad_enum(inp, pad, 2, None)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.pad_enum
+@pytest.mark.parametrize(
+    "shape_pad",
+    # A negative pad crops the dimension first; the wrap runs inside the kept
+    # interval, which is at least as long as the pad on either side.
+    [
+        ((8, 50), [-2, 4]),
+        ((8, 50), [4, -1]),
+        pytest.param(
+            ((2, 8, 50), [-2, 4, -1, 3]),
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name == "ascend",
+                reason="the generic _pad_enum kernel, which the Ascend backend uses "
+                "for a negative pad, does not compile for a 3D input on CANN 9.1",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test__pad_enum_circular_negative_pad(shape_pad, dtype):
+    shape, pad = shape_pad
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.ops.aten._pad_enum(ref_inp, pad, 2, None)
+    res_out = flag_gems.ops._pad_enum(inp, pad, 2, None)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.pad_enum
+@pytest.mark.parametrize("shape, pad", [((2, 3, 8), [8, -1]), ((2, 3, 8), [-1, 8])])
+def test__pad_enum_circular_wrap_more_than_once(shape, pad):
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+
+    with pytest.raises(AssertionError, match="wrapping around more than once"):
+        flag_gems.ops._pad_enum(inp, pad, 2, None)
