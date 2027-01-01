@@ -151,7 +151,9 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
 
     # Direct GEMS call: the dispatcher lifts an int dim to IntList.
     dims = dim if isinstance(dim, (list, tuple)) or dim is None else [dim]
-    res_out = flag_gems.var(inp, dim=dims, correction=correction, keepdim=keepdim)
+    res_out = flag_gems.var_correction(
+        inp, dim=dims, correction=correction, keepdim=keepdim
+    )
 
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
