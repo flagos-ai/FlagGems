@@ -1,4 +1,4 @@
-name: Verify January 2 CTC and weight norm regressions
+name: Verify January 2 weight norm device and UB controls
 on: workflow_dispatch
 permissions:
   contents: read
@@ -29,12 +29,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: f623ebd018da9b94ecfd56daad9cc5472764b8b4
+          ref: 627738a073dbd16e3ba862ec7fd95a791f6e482d
         continue-on-error: true
         timeout-minutes: 20
       - uses: flagos-ai/FlagOps/actions/checkout-retry@main
         with:
-          ref: f623ebd018da9b94ecfd56daad9cc5472764b8b4
+          ref: 627738a073dbd16e3ba862ec7fd95a791f6e482d
 
       - shell: bash
         run: tools/gpu_check_nvidia.sh
@@ -44,11 +44,28 @@ jobs:
         # Keep the image's torch/triton; the base and [test] extras do not pin them.
         run: pip install -e ".[test]"
 
-      - name: Check CTC empty-target and neighboring cases
+      - name: Check CPU-reference mode on A100
+        run: python -m pytest -v tests/test__weight_norm.py --ref cpu --quick
+  combined:
+    runs-on: cann9
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash --login -e -o pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3dc4e17f10bea15f492c09c5694f95815899e5d7
+      - uses: flagos-ai/FlagOps/actions/setup-project@main
+        with:
+          backend: ascend-cann900
+          vllm-version: '0.21.0'
+          gpu-check-script: tools/gpu_check_ascend.sh
+      - name: Verify singleton and all reduction shapes with both patches
         run: |
-          python -c 'import torch; print(torch.__version__, torch.backends.cudnn.version())'
-          python -m pytest -v tests/test_cudnn_ctc_loss.py::test_cudnn_ctc_loss_empty_target
-          python -m pytest -q tests/test_cudnn_ctc_loss.py
+          source .venv/bin/activate
+          git rev-parse HEAD
+          python -m pytest -v tests/test__weight_norm.py
   ascend:
     runs-on: cann9
     timeout-minutes: 90
@@ -58,17 +75,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 24a53b63a691c8de536ae673200c651eab45f60d
+          ref: 627738a073dbd16e3ba862ec7fd95a791f6e482d
       - uses: flagos-ai/FlagOps/actions/setup-project@main
         with:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Check BF16 singleton backward and related parameters
+      - name: Recheck original BF16 case and deterministic singular case
         run: |
           source .venv/bin/activate
           python -m pytest -v 'tests/test__weight_norm.py::test_underscore_weight_norm[dtype2--1-shape0]' tests/test__weight_norm.py::test_underscore_weight_norm_singleton_backward
-          python -m pytest -q tests/test__weight_norm.py
   baseline:
     runs-on: cann9
     timeout-minutes: 90
@@ -84,20 +100,16 @@ jobs:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
-      - name: Measure the unpatched singleton backward against its exact derivative
+      - name: Measure exact regression inputs and capture large-shape compiler failures on master
         run: |
           source .venv/bin/activate
           python - <<'PYTEST'
           import torch, flag_gems
-          print(torch.__version__, flag_gems._weight_norm.__module__)
-          v = (torch.arange(1, 129, dtype=torch.float32) * 0.000013).reshape(1, -1).to(flag_gems.device, torch.bfloat16).requires_grad_()
+          v = torch.tensor([[0.00013, -0.00023, 0.0]], device=flag_gems.device, dtype=torch.bfloat16, requires_grad=True)
           g = torch.full_like(v, 3.5, requires_grad=True)
-          dw = torch.full_like(v, 1.75)
-          y = flag_gems._weight_norm(v, g, 1)
-          dv = torch.autograd.grad(y, v, dw)[0]
-          print("nonzero gradients / count / maximum:", dv.count_nonzero().item(), dv.numel(), dv.abs().max().item())
-          for x in [0.00013, -0.00023]:
-              v = torch.tensor([[x]], device=flag_gems.device, dtype=torch.bfloat16, requires_grad=True)
-              y = flag_gems._weight_norm(v, torch.full_like(v, 3.5), 1)
-              print("diagnostic input and unpatched dV", v.item(), torch.autograd.grad(y,v,torch.full_like(v,1.75))[0].item())
+          grad = torch.full_like(v, 1.75)
+          dv, dg = torch.autograd.grad(flag_gems._weight_norm(v,g,1), (v,g), grad)
+          print("Regression parameter v, dV, dG:", v.tolist(), dv.tolist(), dg.tolist())
+          assert dv[:, :2].count_nonzero().item() != 0
           PYTEST
+          python -m pytest -v tests/test__weight_norm.py -k shape1
