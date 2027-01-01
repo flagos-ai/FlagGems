@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
@@ -359,7 +360,10 @@ def _cdist_backward(grad, x1, x2, p, cdist):
     else:
         grad_x1_fp32 = grad_x1
 
-    BLOCK_N2 = 64
+    # (BLOCK_N2, BLOCK_DIM) fp32 tiles plus temporaries need ~218 KiB of
+    # unified buffer at 64 x 64 on ascend; 32 x 64 stays inside the 192 KiB
+    # limit and measured 1.2-4.6x of ATen on the core shapes.
+    BLOCK_N2 = vendor_value(64, ascend=32)
     BLOCK_DIM = 64
 
     grid = (

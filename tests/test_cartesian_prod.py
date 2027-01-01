@@ -21,6 +21,17 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+def _to_reference(inp, upcast=False):
+    """Keep Ascend's reference on CPU (cartesian_prod rejects rank > 8)."""
+    if flag_gems.vendor_name == "ascend":
+        ref = inp.detach().cpu()
+        if inp.requires_grad:
+            ref.requires_grad_(True)
+        return ref
+    return utils.to_reference(inp, upcast)
+
+
 # Lengths of the 1-D input vectors. Covers the single-tensor pass-through, the
 # zero-length cases (which make the output empty) and up to four tensors.
 CARTESIAN_PROD_SIZES = [
@@ -48,7 +59,7 @@ CARTESIAN_PROD_BACKWARD_SIZES = [(8,), (3, 5), (2, 4, 3), (16, 16), (2,) * 9]
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cartesian_prod(sizes, dtype):
     inputs = [torch.randn((s,), dtype=dtype, device=flag_gems.device) for s in sizes]
-    ref_inputs = [utils.to_reference(inp) for inp in inputs]
+    ref_inputs = [_to_reference(inp) for inp in inputs]
 
     ref_out = torch.cartesian_prod(*ref_inputs)
     res_out = flag_gems.cartesian_prod(*inputs)
@@ -63,7 +74,7 @@ def test_cartesian_prod_int_bool(sizes, dtype):
     inputs = [
         torch.randint(0, 2, (s,), dtype=dtype, device=flag_gems.device) for s in sizes
     ]
-    ref_inputs = [utils.to_reference(inp) for inp in inputs]
+    ref_inputs = [_to_reference(inp) for inp in inputs]
 
     ref_out = torch.cartesian_prod(*ref_inputs)
     res_out = flag_gems.cartesian_prod(*inputs)
@@ -75,7 +86,7 @@ def test_cartesian_prod_int_bool(sizes, dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cartesian_prod_sequence_form(dtype):
     inputs = [torch.randn((s,), dtype=dtype, device=flag_gems.device) for s in (3, 5)]
-    ref_inputs = [utils.to_reference(inp) for inp in inputs]
+    ref_inputs = [_to_reference(inp) for inp in inputs]
 
     ref_out = torch.cartesian_prod(*ref_inputs)
     # aten::cartesian_prod takes a TensorList, so the list form must work too.
@@ -92,7 +103,7 @@ def test_cartesian_prod_non_contiguous(dtype):
     base = [torch.randn((2 * s,), dtype=dtype, device=flag_gems.device) for s in (3, 5)]
     inputs = [b[::2] for b in base]
     assert not any(inp.is_contiguous() for inp in inputs)
-    ref_inputs = [utils.to_reference(inp) for inp in inputs]
+    ref_inputs = [_to_reference(inp) for inp in inputs]
 
     ref_out = torch.cartesian_prod(*ref_inputs)
     res_out = flag_gems.cartesian_prod(*inputs)
@@ -108,7 +119,7 @@ def test_cartesian_prod_row_order(dtype):
     a = torch.tensor([0, 1], dtype=dtype, device=flag_gems.device)
     b = torch.tensor([10, 20, 30], dtype=dtype, device=flag_gems.device)
 
-    ref_out = torch.cartesian_prod(utils.to_reference(a), utils.to_reference(b))
+    ref_out = torch.cartesian_prod(_to_reference(a), _to_reference(b))
     res_out = flag_gems.cartesian_prod(a, b)
 
     utils.gems_assert_equal(res_out, ref_out)
@@ -122,13 +133,13 @@ def test_cartesian_prod_backward(sizes, dtype):
         torch.randn((s,), dtype=dtype, device=flag_gems.device, requires_grad=True)
         for s in sizes
     ]
-    ref_inputs = [utils.to_reference(inp) for inp in inputs]
+    ref_inputs = [_to_reference(inp) for inp in inputs]
 
     ref_out = torch.cartesian_prod(*ref_inputs)
     res_out = flag_gems.cartesian_prod(*inputs)
 
     out_grad = torch.randn_like(res_out)
-    ref_out_grad = utils.to_reference(out_grad)
+    ref_out_grad = _to_reference(out_grad)
 
     ref_in_grads = torch.autograd.grad(ref_out, ref_inputs, ref_out_grad)
     res_in_grads = torch.autograd.grad(res_out, inputs, out_grad)
@@ -147,7 +158,7 @@ def test_cartesian_prod_nan_inf(dtype):
     inputs[0][0] = float("nan")
     inputs[0][1] = float("inf")
     inputs[1][0] = float("-inf")
-    ref_inputs = [utils.to_reference(inp) for inp in inputs]
+    ref_inputs = [_to_reference(inp) for inp in inputs]
 
     ref_out = torch.cartesian_prod(*ref_inputs)
     res_out = flag_gems.cartesian_prod(*inputs)
@@ -216,7 +227,7 @@ def test_cartesian_prod_backward_mixed_requires_grad(sizes, needs):
     ]
     ref_inp = []
     for item, need in zip(inp, needs):
-        ref = utils.to_reference(item.detach(), False)
+        ref = _to_reference(item.detach(), False)
         if need:
             ref.requires_grad_()
         ref_inp.append(ref)

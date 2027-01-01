@@ -84,28 +84,39 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
+_IS_ASCEND = vendor_value(False, ascend=True)
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 _REDUCE_BLOCK = 2048
 _FINISH_BLOCK = 256
-_BLOCK_T = 256
-_BLOCK_C = 64
+# _row_loss_kernel holds a BLOCK_J x BLOCK_C hinge tile plus a BLOCK_T target
+# scan in the unified buffer; on ascend 64-wide class tiles with BLOCK_T=256
+# need ~406 KiB against the 192 KiB limit (BiShengIR: "ub overflow, requires
+# 3330048 bits"), so both are quartered there.
+_BLOCK_T = vendor_value(256, ascend=128)
+_BLOCK_C = vendor_value(64, ascend=32)
 _BLOCK_J = 16
 # Class counts up to this size are handled by one program per row (a single
 # launch, no partial buffer) for reduction 0, which saves the partial buffer and
 # the second launch whenever the row still fits a single tile.
-_R0_SINGLE_TILE_MAX = 4096
 # The outer-product path materialises a BLOCK_J x BLOCK_C tile, so the
 # single-tile BLOCK_C is capped to keep that tile inside the register budget:
-# 16 x 4096 fp64 would be 512KB per program and spills. Rows wider than the cap
-# fall back to the split grid, which tiles the class axis at _BLOCK_C instead.
-_R0_SINGLE_TILE_BLOCK_CAP = 2048
+# 16 x 4096 fp64 would be 512KB per program and spills.  On ascend a 1024-wide
+# class tile needs ~406 KiB of unified buffer (BiShengIR: "ub overflow,
+# requires 3330048 bits"), so the cap is 256 there and wider rows fall back to
+# the split grid.
+_R0_SINGLE_TILE_MAX = vendor_value(4096, ascend=256)
+_R0_SINGLE_TILE_BLOCK_CAP = vendor_value(2048, ascend=256)
 _R0_SINGLE_TILE_BLOCK_CAP_FP64 = 1024
-_GRAD_BLOCK_D = 32
-_GRAD_BLOCK_K = 64
+# The backward outer product holds two BLOCK_D x BLOCK_K boolean masks plus
+# fp32 reduction tiles live; on Ascend the 32x64 tile needs 2220032 bits
+# against the 192 KiB UB, so use 16x32 there.
+_GRAD_BLOCK_D = vendor_value(32, ascend=16)
+_GRAD_BLOCK_K = vendor_value(64, ascend=32)
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +156,7 @@ def _row_loss_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BLOCK_J: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     """Partial (or final) ``sum_{j in A} sum_{d in NT} relu(1 - x[t[j]] + x[d])``.
 
@@ -183,11 +195,21 @@ def _row_loss_kernel(
             id0 = _safe_class_index(raw0, C)
             in_range0 = (raw0 >= 0) & (raw0 < C)
             xj = tl.load(x_ptr + bx + id0 * scs)
-            # Hinge in the input element type, exactly as the native CUDA kernel.
-            marg = (1.0 - xj) + xd
+            # Hinge in the input element type, exactly as the native CUDA kernel;
+            # Ascend's native kernel evaluates it in fp32.
+            if ASCEND:
+                marg = (1.0 - xj.to(tl.float32)) + xd.to(tl.float32)
+            else:
+                marg = (1.0 - xj) + xd
             # The non-target set excludes the raw id, so an out-of-range id
             # leaves the whole tile inactive exactly as it does below.
-            keep = cm & in_range0 & (offs != raw0) & (marg > 0.0)
+            if ASCEND:
+                # The NPU native kernel propagates NaN hinge margins instead of
+                # dropping them with a signed comparison.
+                pos = (marg > 0.0) | (marg != marg)
+            else:
+                pos = marg > 0.0
+            keep = cm & in_range0 & (offs != raw0) & pos
             if ACC64:
                 tot += tl.sum(tl.where(keep, marg, 0.0), axis=0)
             else:
@@ -218,17 +240,29 @@ def _row_loss_kernel(
                     # Hinge in the input element type, exactly as the native CUDA
                     # kernel: rounding the margin back to the element type before
                     # the accumulation reproduces its saturating fp16 rows.
-                    marg = (1.0 - xj)[:, None] + xd[None, :]
+                    # Ascend's native kernel evaluates the margin in fp32.
+                    if ASCEND:
+                        marg = (1.0 - xj.to(tl.float32))[:, None] + xd.to(tl.float32)[
+                            None, :
+                        ]
+                    else:
+                        marg = (1.0 - xj)[:, None] + xd[None, :]
                     keep = jm[:, None] & nt[None, :]
+                    if ASCEND:
+                        # The NPU native kernel propagates NaN hinge margins
+                        # instead of dropping them with a signed comparison.
+                        pos = (marg > 0.0) | (marg != marg)
+                    else:
+                        pos = marg > 0.0
                     if ACC64:
                         tot += tl.sum(
-                            tl.sum(tl.where(keep & (marg > 0.0), marg, 0.0), axis=1),
+                            tl.sum(tl.where(keep & pos, marg, 0.0), axis=1),
                             axis=0,
                         )
                     else:
                         tot += tl.sum(
                             tl.sum(
-                                tl.where(keep & (marg > 0.0), marg.to(tl.float32), 0.0),
+                                tl.where(keep & pos, marg.to(tl.float32), 0.0),
                                 axis=1,
                             ),
                             axis=0,
@@ -446,6 +480,30 @@ def _row_losses(self, target, dest):
     n_ct = -(-n_classes // _BLOCK_C)
     with torch_device_fn.device(self.device):
         if n_ct == 1:
+            if _IS_ASCEND and rows > 65535:
+                chunk = 65535
+                for r0 in range(0, rows, chunk):
+                    r1 = min(r0 + chunk, rows)
+                    _row_loss_kernel[(r1 - r0, 1)](
+                        self[r0:r1],
+                        target[r0:r1],
+                        dest[r0:r1],
+                        r1 - r0,
+                        n_classes,
+                        1,
+                        1,
+                        srs,
+                        scs,
+                        trs,
+                        tcs,
+                        ACC64=acc64,
+                        FINAL=True,
+                        BLOCK_T=_BLOCK_T,
+                        BLOCK_C=_BLOCK_C,
+                        BLOCK_J=_BLOCK_J,
+                        ASCEND=_IS_ASCEND,
+                    )
+                return
             _row_loss_kernel[(rows, 1)](
                 self,
                 target,
@@ -463,9 +521,45 @@ def _row_losses(self, target, dest):
                 BLOCK_T=_BLOCK_T,
                 BLOCK_C=_BLOCK_C,
                 BLOCK_J=_BLOCK_J,
+                ASCEND=_IS_ASCEND,
             )
             return
         part = torch.empty((rows, n_ct), dtype=acc_dtype, device=self.device)
+        if _IS_ASCEND and rows * n_ct > 65535:
+            # Ascend launches a 2D grid as one flattened coreDim, whose maximum
+            # is 65535.  Rows are independent, so launch in row chunks; both
+            # the loss kernel and the finish kernel are chunked.
+            chunk = max(1, 65535 // n_ct)
+            for r0 in range(0, rows, chunk):
+                r1 = min(r0 + chunk, rows)
+                _row_loss_kernel[(r1 - r0, n_ct)](
+                    self[r0:r1],
+                    target[r0:r1],
+                    part[r0:r1],
+                    r1 - r0,
+                    n_classes,
+                    n_ct,
+                    n_ct,
+                    srs,
+                    scs,
+                    trs,
+                    tcs,
+                    ACC64=acc64,
+                    FINAL=False,
+                    BLOCK_T=_BLOCK_T,
+                    BLOCK_C=_BLOCK_C,
+                    BLOCK_J=_BLOCK_J,
+                    ASCEND=_IS_ASCEND,
+                )
+                _finish_kernel[(r1 - r0,)](
+                    part[r0:r1],
+                    dest[r0:r1],
+                    n_classes,
+                    n_ct,
+                    ACC64=acc64,
+                    BLOCK=_FINISH_BLOCK,
+                )
+            return
         _row_loss_kernel[(rows, n_ct)](
             self,
             target,
@@ -483,6 +577,7 @@ def _row_losses(self, target, dest):
             BLOCK_T=_BLOCK_T,
             BLOCK_C=_BLOCK_C,
             BLOCK_J=_BLOCK_J,
+            ASCEND=_IS_ASCEND,
         )
         _finish_kernel[(rows,)](
             part,
@@ -512,6 +607,30 @@ def _launch_forward(self, target, reduction, dest):
     single_tile_max = min(_R0_SINGLE_TILE_MAX, block_cap)
     if reduction == 0 and not (self.dim() <= 1) and n_classes <= single_tile_max:
         with torch_device_fn.device(self.device):
+            if _IS_ASCEND and rows > 65535:
+                chunk = 65535
+                for r0 in range(0, rows, chunk):
+                    r1 = min(r0 + chunk, rows)
+                    _row_loss_kernel[(r1 - r0, 1)](
+                        self[r0:r1],
+                        target[r0:r1],
+                        dest[r0:r1],
+                        r1 - r0,
+                        n_classes,
+                        1,
+                        1,
+                        srs,
+                        scs,
+                        trs,
+                        tcs,
+                        ACC64=acc64,
+                        FINAL=True,
+                        BLOCK_T=_BLOCK_T,
+                        BLOCK_C=triton.next_power_of_2(n_classes),
+                        BLOCK_J=_BLOCK_J,
+                        ASCEND=_IS_ASCEND,
+                    )
+                return
             _row_loss_kernel[(rows, 1)](
                 self,
                 target,
@@ -529,6 +648,7 @@ def _launch_forward(self, target, reduction, dest):
                 BLOCK_T=_BLOCK_T,
                 BLOCK_C=triton.next_power_of_2(n_classes),
                 BLOCK_J=_BLOCK_J,
+                ASCEND=_IS_ASCEND,
             )
         return
     if reduction == 0 and not (self.dim() <= 1):

@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -229,6 +230,14 @@ def _weight_int4pack_mm_with_scales_and_zeros(
     # Two int4 values share a byte, so BLOCK_K has to be even; 64 also keeps a
     # whole number of native mma K steps for both fp16 and bf16.
     BLOCK_K = 64
+    # On ascend the dequantization keeps ~10 fp32 tiles live; the (32, 64, 64)
+    # tile needs ~3x the 192 KiB unified buffer (BiShengIR: "ub overflow,
+    # requires 3168000..4747264 bits"), (32, 32, 32) still needs 1974272 bits
+    # for 16-bit inputs and miscomputes for fp32, and (16, 32, 32) is exact.
+    if runtime_device.vendor_name == "ascend":
+        BLOCK_M = 16
+        BLOCK_N = 16
+        BLOCK_K = 32
     grid = lambda META: (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
 
     with torch_device_fn.device(A.device):

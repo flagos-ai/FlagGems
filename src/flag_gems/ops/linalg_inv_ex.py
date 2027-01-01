@@ -46,6 +46,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
 
 LinalgInvExResult = namedtuple("LinalgInvExResult", ["inverse", "info"])
@@ -195,6 +197,33 @@ def _batch_levels(batch_shape, batch_strides):
     return dims[0], sts[0], dims[1], sts[1], dims[2], sts[2], dims[3], sts[3]
 
 
+# Gauss-Jordan keeps the augmented (n, 2n) matrix in one unified buffer, so
+# n = 128 needs ~710 KiB against the 192 KiB limit on Ascend (BiShengIR:
+# "ub overflow, requires 5820416 bits") and n = 64 still needs ~264 KiB
+# ("requires 2107392 bits").  For these orders invert column by column through
+# the batched LU solver, which works on n-wide tiles.
+_IS_ASCEND = runtime_device.vendor_name == "ascend"
+_INV_SOLVE_MIN_BLOCK = 64
+
+
+def _inv_ex_via_solve(A, out, info, n, nn, B, *, check_errors=False):
+    import flag_gems
+    from flag_gems.runtime import torch_device_fn
+
+    eye = flag_gems.eye(n, dtype=A.dtype, device=A.device).expand(B, n, n)
+    a2 = A.reshape(B, n, n)
+    with torch_device_fn.device(A.device):
+        inv, inf = flag_gems.linalg_solve_ex(a2, eye, left=True, check_errors=False)
+    out.copy_(inv.reshape(A.shape))
+    info.copy_(inf.reshape(info.shape))
+    if check_errors and flag_gems.any(info != 0):
+        raise torch.linalg.LinAlgError(  # allow-torch-compute: error class only
+            "torch.linalg.inv_ex: The diagonal element of the LU "
+            "decomposition is zero."
+        )
+    return LinalgInvExResult(out, info)
+
+
 def _linalg_inv_ex_forward(A, *, check_errors=False):
     """Compute the inverse of a square matrix.
 
@@ -221,6 +250,9 @@ def _linalg_inv_ex_forward(A, *, check_errors=False):
     B = A.numel() // nn
     if B == 0:
         return LinalgInvExResult(out, info)
+
+    if _IS_ASCEND and _block(n) >= _INV_SOLVE_MIN_BLOCK:
+        return _inv_ex_via_solve(A, out, info, n, nn, B, check_errors=check_errors)
 
     if A.is_contiguous():
         a_row = n
@@ -347,6 +379,16 @@ def _inv_ex_backward_kernel(
     )
 
 
+def _inv_ex_backward_via_matmul(inv, grad, out, n):
+    """``-inv^T @ grad @ inv^T`` for orders whose register tile exceeds UB."""
+    import flag_gems
+
+    invt = inv.transpose(-1, -2)
+    res = -flag_gems.matmul(flag_gems.matmul(invt, grad), invt)
+    out.copy_(res.to(out.dtype))
+    return out
+
+
 def linalg_inv_ex_backward(grad_output, result):
     """Gradient of ``linalg_inv_ex`` with respect to its matrix input.
 
@@ -380,6 +422,11 @@ def linalg_inv_ex_backward(grad_output, result):
     out = torch.empty_like(iw)
 
     is64 = bool(inv.dtype == torch.float64)
+    if _IS_ASCEND and triton.next_power_of_2(n) > 64:
+        # The (BLOCK_N, BLOCK_N) fp32 tiles of this kernel need ~3.7 Mbit of
+        # unified buffer at BLOCK_N=128 (BiShengIR: "ub overflow, requires
+        # 3674112 bits"); the batched matmul path keeps n-sized tiles.
+        return _inv_ex_backward_via_matmul(iw, gw, out, n)
     use_dot = n <= _DOT_MAX_N
     block_n = _BW_BLOCK.get(n)
     if block_n is None:

@@ -64,8 +64,6 @@
 - exponential_backward_
 - fake_quantize_learnable_per_channel_affine
 - fake_quantize_learnable_per_channel_affine_backward
-- fake_quantize_learnable_per_tensor_affine_backward
-- fake_quantize_per_tensor_affine_cachemask_tensor_qparams
 - fill_backward
 - fill_backward_
 - fill_mem_eff_dropout_mask_
@@ -114,7 +112,6 @@
 - lshift_scalar_out
 - lshift_tensor
 - lshift_tensor_out
-- lu_with_info
 - make_dual_copy_out
 - make_per_channel_quantized_tensor
 - make_per_tensor_quantized_tensor
@@ -148,7 +145,6 @@
 - norm_backward
 - normal_backward
 - normal_backward_
-- ormqr_backward
 - pack_padded_sequence
 - pad_circular
 - pad_enum
@@ -208,16 +204,12 @@
 - sparse_mm_reduce_impl
 - sparse_mm_reduce_impl_backward
 - sparse_sampled_addmm_backward
-- sparse_semi_structured_addmm
 - sparse_semi_structured_apply_dense
 - sparse_semi_structured_linear
-- sparse_semi_structured_mm
 - sparse_semi_structured_tile
 - sparse_softmax_backward
-- sparse_softmax_backward_data
 - sparse_sparse_matmul
 - sparse_sum
-- sparse_sum_backward
 - special_xlog1py_backward
 - special_zeta_backward
 - stack_backward
@@ -257,6 +249,5 @@
 - validate_sparse_compressed_tensor_args
 - validate_sparse_coo_tensor_args
 - validate_sparse_csc_tensor_args
-- weight_int4pack_mm_with_scales_and_zeros
 - wrapped_linear_prepack
 - wrapped_quantized_linear_prepacked

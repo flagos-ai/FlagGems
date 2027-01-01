@@ -40,6 +40,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +53,15 @@ logger = logging.getLogger(__name__)
 # them (int32 65536 even regresses 1%), so only 1-byte operands get the wider
 # tile.
 _BLOCK = 16384
-_BLOCK_BYTE = 65536
-if device.vendor_name == "metax":
-    # mxcc hangs compiling the 65536-lane byte kernel at one warp; the 16384
-    # tile compiles and keeps the same grid-stride decomposition.
-    _BLOCK_BYTE = 16384
+# * metax: mxcc hangs compiling the 65536-lane byte kernel at one warp; the
+#   16384 tile compiles and keeps the same grid-stride decomposition.
+# * ascend: the 65536-lane byte kernel needs several times the 192 KiB unified
+#   buffer (BiShengIR: "ub overflow, requires 3670016 bits"); 16384 fits.
+_BLOCK_BYTE = vendor_value(65536, metax=16384, ascend=16384)
+# Ascend's word-packed bool path (see _or_flat_word_kernel) reads four bytes
+# per lane, so its tile is capped at 4096 words (16K bytes).
+_IS_ASCEND = device.vendor_name == "ascend"
+_BLOCK_WORD = 4096
 _NUM_WARPS = 1
 # The strided/broadcast kernels keep several 8-dimensional int32 index
 # vectors live. At BLOCK=16384 with one warp MACA asks for 7-8 KB/thread of
@@ -66,7 +71,34 @@ _NUM_WARPS = 1
 # 2.93 ms at 8192, int32 1.56 ms vs 5.23 ms at 16384).
 _STRIDED_BLOCK = 4096 if device.vendor_name == "metax" else None
 _MAX_DIMS = 8
-_MAX_GRID = 48
+# Persistent-program cap.  Enflame measures best at 48; on ascend one full wave
+# of the 40 vector cores reaches ~1.0x of ATen (measured 10 us at 40 programs
+# vs 42 us at 1024 for 16.8M bool elements), while a tile-per-program grid
+# (thousands of programs) regresses to ~0.03x there.
+_MAX_GRID = vendor_value(48, ascend=40)
+
+
+@triton.jit
+def _or_flat_word_kernel(a_ptr, b_ptr, o_ptr, nwords, nprog, BLOCK: tl.constexpr):
+    """Bitwise OR four bool bytes per int32 lane.
+
+    Triton lowers a bool tensor to one byte per element; the Ascend vector
+    pipe is then limited by the byte-wide loads (25 us of a 16.8M-element
+    OR vs 17.6 us for ATen, which widens to 32-bit words).  Viewing the
+    contiguous operands as int32 is exact for element-wise OR: a bool byte is
+    0 or 1, so the byte-wise OR never carries into its neighbours.
+    """
+    pid = tl.program_id(0)
+    ar = tl.arange(0, BLOCK)
+    step = nprog * BLOCK
+    off = pid * BLOCK
+    while off < nwords:
+        offs = off + ar
+        mask = offs < nwords
+        a = tl.load(a_ptr + offs, mask=mask)
+        b = tl.load(b_ptr + offs, mask=mask)
+        tl.store(o_ptr + offs, a | b, mask=mask)
+        off += step
 
 
 @triton.jit
@@ -337,6 +369,19 @@ def _tensor_tensor(a, b):
                 a.shape, dtype=_promoted(a.dtype, b.dtype), device=a.device
             )
             n = out.numel()
+            if _IS_ASCEND and out.dtype == torch.bool and n % 4 == 0 and n >= 4:
+                # Word-packed bool path: see _or_flat_word_kernel.
+                nw = n // 4
+                words = nw
+                av = a.reshape(-1).view(torch.int32)
+                bv = b.reshape(-1).view(torch.int32)
+                ov = out.reshape(-1).view(torch.int32)
+                blkw = min(_BLOCK_WORD, triton.next_power_of_2(words))
+                gw = _grid(words, blkw)
+                _or_flat_word_kernel[(gw,)](
+                    av, bv, ov, words, gw, BLOCK=blkw, num_warps=_NUM_WARPS
+                )
+                return out
             blk = _block_for(out.dtype, n)
             g = _grid(n, blk)
             _or_flat_kernel[(g,)](a, b, out, n, g, BLOCK=blk, num_warps=_NUM_WARPS)

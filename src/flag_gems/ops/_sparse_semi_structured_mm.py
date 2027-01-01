@@ -30,7 +30,10 @@ logger = logging.getLogger(__name__)
 # Simple fixed configs for sparse semi-structured mm. The kernel materializes
 # (BM, BK, BN) intermediates per K block; the 32x32x32 tile exceeds MetaX
 # C550's 4 KB/thread private-memory cap, so MetaX uses a 16x16x16 tile.
-if runtime.device.vendor_name == "metax":
+if runtime.device.vendor_name in ("metax", "ascend"):
+    # 32x32x32 overflows the 192 KiB unified buffer on Ascend (BiShengIR:
+    # "ub overflow, requires 2710 kbit"); the 16x16x16 tile fits there and is
+    # what MetaX already uses.
     SPARSE_MM_CONFIGS = [
         triton.Config(
             {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 16},

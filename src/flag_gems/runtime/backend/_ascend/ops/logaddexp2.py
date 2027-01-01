@@ -82,7 +82,10 @@ def logaddexp2(self, other):
     if numel == 0:
         return out
 
-    BLOCK = 6144
+    # 6144 lanes of the fp32 broadcast kernel need ~288 KiB of unified buffer
+    # (BiShengIR: "ub overflow, requires 2359296 bits while 1572864 bits
+    # available"); 2048 fits.
+    BLOCK = 2048
     grid = (triton.cdiv(numel, BLOCK),)
 
     same = (

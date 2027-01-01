@@ -29,13 +29,19 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vendor_utils import vendor_value
+
 logger = logging.getLogger(__name__)
 
 _MAX_TENSORS = 8
-_BLOCK_ROWS = 1024
+# A BLOCK_ROWS x BLOCK_N accumulation tile is held in fp32 on this kernel;
+# on ascend 1024-row tiles exceed the 192 KiB unified buffer for the shapes
+# exercised (BiShengIR: "ub overflow, requires 1633-2202 kbit"), and 256 rows
+# fits both the fwd and generic paths.
+_BLOCK_ROWS = vendor_value(1024, ascend=256)
 _BLOCK_ROWS_BWD = 256
-_BLOCK_ROWS_WIDE = 256
-_NUM_WARPS = 8
+_BLOCK_ROWS_WIDE = vendor_value(256, ascend=128)
+_NUM_WARPS = vendor_value(8, ascend=4)
 _INT32_SAFE = 1 << 30
 
 # Element type of the generic >8-input kernels. data_ptr arguments need an
