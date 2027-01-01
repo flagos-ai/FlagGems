@@ -110,3 +110,13 @@ def test_multiply_scalar_low_precision(shape, dtype):
     res_out = flag_gems.multiply(inp1, 2)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.multiply
+@pytest.mark.multiply_scalar
+@pytest.mark.parametrize("scalar", [2, 0.5])
+def test_multiply_scalar_dtype_and_values(scalar):
+    data = torch.tensor([128, 200, 255], dtype=torch.uint8)
+    expected = torch.multiply(data, scalar)
+    actual = flag_gems.multiply(data.to(flag_gems.device), scalar)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
