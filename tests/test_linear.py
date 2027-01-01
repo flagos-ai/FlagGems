@@ -578,3 +578,37 @@ def test_linear_vendor_host_validation(kind, message):
         bias = bias.cpu()
     with pytest.raises(RuntimeError, match=message):
         flag_gems.linear(inp, weight, bias)
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar",
+    reason="Iluvatar FlagTree small-tile multi-stage synchronization workaround",
+)
+def test_iluvatar_linear_autotune_configs_single_stage():
+    from flag_gems import runtime
+
+    configs = runtime.get_tuned_config("linear")
+    assert configs
+    assert all(config.num_stages == 1 for config in configs)
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar",
+    reason="Iluvatar FlagTree small-tile multi-stage synchronization workaround",
+)
+def test_iluvatar_linear_small_m_repeated_deterministic():
+    # Captured lm_head shape from the live-vLLM report (#6054).
+    torch.manual_seed(0)
+    m, n, k = 3, 9680, 6144
+    inp = torch.randn((m, k), dtype=torch.bfloat16, device=flag_gems.device)
+    weight = torch.randn((n, k), dtype=torch.bfloat16, device=flag_gems.device)
+    ref_out = torch.nn.functional.linear(
+        utils.to_reference(inp, True), utils.to_reference(weight, True)
+    )
+    first = flag_gems.linear(inp, weight)
+    for _ in range(10):
+        out = flag_gems.linear(inp, weight)
+        assert torch.equal(out, first), "linear output varied between launches"
+    utils.gems_assert_close(first, ref_out, torch.bfloat16, reduce_dim=k)

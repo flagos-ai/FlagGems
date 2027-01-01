@@ -52,6 +52,10 @@ attention_bwd:
   stages:
     - 1
     - 2
+# FlagTree's iluvatar backend can miscompile small-tile multi-stage kernels:
+# a shared-memory synchronization bug makes outputs vary between launches
+# (FlagTree#1714, FlagGems#6057/#9750). AABS can shrink TILE_M to a small
+# value at runtime, so keep every candidate single-stage.
 bmm:
   - META:
       TILE_M: 128
@@ -59,14 +63,14 @@ bmm:
       TILE_K: 32
       GROUP_M: 1
     num_warps: 8
-    num_stages: 2
+    num_stages: 1
   - META:
       TILE_M: 32
       TILE_N: 32
       TILE_K: 32
       GROUP_M: 1
     num_warps: 2
-    num_stages: 2
+    num_stages: 1
   - META:
       TILE_M: 128
       TILE_N: 128
@@ -80,7 +84,7 @@ bmm:
       TILE_K: 32
       GROUP_M: 1
     num_warps: 4
-    num_stages: 2
+    num_stages: 1
   - META:
       TILE_M: 64
       TILE_N: 64
@@ -108,7 +112,7 @@ bmm:
       TILE_K: 32
       GROUP_M: 1
     num_warps: 16
-    num_stages: 2
+    num_stages: 1
   - META:
       TILE_M: 256
       TILE_N: 256
@@ -122,14 +126,14 @@ bmm:
       TILE_K: 64
       GROUP_M: 1
     num_warps: 4
-    num_stages: 2
+    num_stages: 1
   - META:
       TILE_M: 128
       TILE_N: 256
       TILE_K: 64
       GROUP_M: 2
     num_warps: 16
-    num_stages: 2
+    num_stages: 1
   - META:
       TILE_M: 256
       TILE_N: 256
@@ -202,60 +206,64 @@ mm:
   stages:
   - 1
   - 2
+# FlagTree's iluvatar backend can miscompile small-tile multi-stage kernels:
+# a shared-memory synchronization bug makes outputs vary between launches
+# (FlagTree#1714, FlagGems#6054/#9750). AABS can shrink BLOCK_M to a small
+# value at runtime, so keep every candidate single-stage.
 linear:
 - META:
     BLOCK_M: 256
     BLOCK_N: 256
     BLOCK_K: 64
-  num_stages: 2
+  num_stages: 1
   num_warps: 16
 - META:
     BLOCK_M: 256
     BLOCK_N: 128
     BLOCK_K: 64
-  num_stages: 2
+  num_stages: 1
   num_warps: 16
 - META:
     BLOCK_M: 128
     BLOCK_N: 256
     BLOCK_K: 64
-  num_stages: 2
+  num_stages: 1
   num_warps: 16
 - META:
     BLOCK_M: 256
     BLOCK_N: 256
     BLOCK_K: 32
-  num_stages: 2
+  num_stages: 1
   num_warps: 16
 - META:
     BLOCK_M: 128
     BLOCK_N: 128
     BLOCK_K: 64
-  num_stages: 2
+  num_stages: 1
   num_warps: 8
 - META:
     BLOCK_M: 128
     BLOCK_N: 128
     BLOCK_K: 32
-  num_stages: 2
+  num_stages: 1
   num_warps: 8
 - META:
     BLOCK_M: 128
     BLOCK_N: 64
     BLOCK_K: 32
-  num_stages: 2
+  num_stages: 1
   num_warps: 8
 - META:
     BLOCK_M: 64
     BLOCK_N: 128
     BLOCK_K: 32
-  num_stages: 2
+  num_stages: 1
   num_warps: 8
 - META:
     BLOCK_M: 64
     BLOCK_N: 64
     BLOCK_K: 32
-  num_stages: 2
+  num_stages: 1
   num_warps: 8
 - META:
     BLOCK_M: 64
@@ -285,19 +293,19 @@ linear:
     BLOCK_M: 256
     BLOCK_N: 64
     BLOCK_K: 32
-  num_stages: 2
+  num_stages: 1
   num_warps: 16
 - META:
     BLOCK_M: 64
     BLOCK_N: 256
     BLOCK_K: 32
-  num_stages: 2
+  num_stages: 1
   num_warps: 8
 - META:
     BLOCK_M: 128
     BLOCK_N: 256
     BLOCK_K: 128
-  num_stages: 2
+  num_stages: 1
   num_warps: 16
 softmax_non_inner:
 - META:
