@@ -4,10 +4,13 @@ import math
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
+from triton.runtime import driver
 
 from flag_gems.ops.as_strided_copy import _launch_as_strided_copy
 from flag_gems.ops.copy import copy_ as _gems_copy_
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_promotion
 
@@ -104,6 +107,232 @@ def _pick_block(n_elements):
     if n_elements <= 65_536:
         return MIN_BLOCK, 4, True
     return _MASKED_FALLBACK_BLOCK, 4, True
+
+
+@triton.jit
+def _accurate_log_f32_bits(b):
+    # Accurate natural log for a positive normal fp32 bit pattern, using only
+    # vectorizable int->float conversions and arithmetic (no bitcast of a
+    # computed float, which scalarizes on XPU).  Range reduction folds the top
+    # mantissa bit so the polynomial is evaluated on f = m - 1 in [-0.25, 0.5).
+    # Returns (hi, lo) with hi + lo carrying the exact rounding residual of the
+    # final exponent + mantissa-log addition; the caller keeps the two parts
+    # through the multiply so boundary products near FLT_MAX round like the
+    # fp64 reference instead of rounding the log to fp32 first.
+    F = b & 0x7FFFFF
+    f0 = (F - 0x400000).to(tl.float32) * 1.1920928955078125e-07 + 0.5
+    bit = (F & 0x400000) - 0x400000
+    bigf = 1.0 + bit.to(tl.float32) * 2.384185791015625e-07
+    f = f0 + bigf * (-0.5 * f0 - 0.5)
+    s = (b & 0x7F800000) - 0x3F800000
+    sf = s.to(tl.float32)
+    ef = sf * 8.262958288192749e-08 + bigf * 0.6931471805599453
+    t = f * 2.6666666666666665 + -0.3333333333333333
+    p = 2.121902070939541e-05
+    p = p * t + -6.951150862732902e-05
+    p = p * t + 0.000188840800547041
+    p = p * t + -0.0006636564906794761
+    p = p * t + 0.0024209700532841437
+    p = p * t + -0.009039877259189304
+    p = p * t + 0.035933929883225336
+    p = p * t + -0.1601259652753508
+    p = p * t + 0.9422643184661865
+    logm = f * p
+    hi = ef + logm
+    bb = hi - ef
+    lo = (ef - (hi - bb)) + (logm - bb)
+    return hi, lo
+
+
+@triton.jit
+def _xlogy_f32_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if MASKED:
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+        b = tl.load(
+            y_ptr.to(tl.pointer_type(tl.int32)) + offs,
+            mask=mask,
+            other=0x3F800000,
+        )
+    else:
+        x = tl.load(x_ptr + offs).to(tl.float32)
+        y = tl.load(y_ptr + offs).to(tl.float32)
+        b = tl.load(y_ptr.to(tl.pointer_type(tl.int32)) + offs)
+    ly_hi, ly_lo = _accurate_log_f32_bits(b)
+    xh = x * 0.5
+    prod = tl.where(
+        (x - x) == 0.0,
+        ((xh * ly_hi) + (xh * ly_lo)) * 2.0,
+        x * ly_hi,
+    )
+    # ATen xlogy precedence: NaN(other) -> NaN; x == 0 -> 0; else x * log(y).
+    # y >= 0 is false for both negative and NaN inputs.  For x == 0 the branch
+    # value is 0 for every non-NaN y (including +-inf) and NaN for a NaN y.
+    x_inf = x * float("inf")
+    res = tl.where(y >= 0.0, prod, float("nan"))
+    res = tl.where(y == 0.0, -x_inf, res)
+    res = tl.where(y == float("inf"), x_inf, res)
+    z = 0.0 * tl.minimum(tl.abs(y), 1.0)
+    res = tl.where(x == 0.0, z, res)
+    if MASKED:
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit(
+    do_not_specialize=["n_elements"],
+    do_not_specialize_on_alignment=["x_ptr", "y_ptr", "out_ptr"],
+)
+def _xlogy_f32_small_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if MASKED:
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+        b = tl.load(
+            y_ptr.to(tl.pointer_type(tl.int32)) + offs,
+            mask=mask,
+            other=0x3F800000,
+        )
+    else:
+        x = tl.load(x_ptr + offs).to(tl.float32)
+        y = tl.load(y_ptr + offs).to(tl.float32)
+        b = tl.load(y_ptr.to(tl.pointer_type(tl.int32)) + offs)
+    ly_hi, ly_lo = _accurate_log_f32_bits(b)
+    xh = x * 0.5
+    prod = tl.where(
+        (x - x) == 0.0,
+        ((xh * ly_hi) + (xh * ly_lo)) * 2.0,
+        x * ly_hi,
+    )
+    x_inf = x * float("inf")
+    res = tl.where(y >= 0.0, prod, float("nan"))
+    res = tl.where(y == 0.0, -x_inf, res)
+    res = tl.where(y == float("inf"), x_inf, res)
+    z = 0.0 * tl.minimum(tl.abs(y), 1.0)
+    res = tl.where(x == 0.0, z, res)
+    if MASKED:
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit(
+    do_not_specialize=["n_elements"],
+    do_not_specialize_on_alignment=["x_ptr", "y_ptr", "out_ptr"],
+)
+def _xlogy_small_exact_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if MASKED:
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+        prod = x * tl.log(y)
+        res = tl.where(x == 0.0, 0.0, prod)
+        res = tl.where(y != y, prod, res)
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        x = tl.load(x_ptr + offs).to(tl.float32)
+        y = tl.load(y_ptr + offs).to(tl.float32)
+        prod = x * tl.log(y)
+        res = tl.where(x == 0.0, 0.0, prod)
+        res = tl.where(y != y, prod, res)
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _xlogy_hwlog_kernel(
+    x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr, MASKED: tl.constexpr
+):
+    pid = ext.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if MASKED:
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+        res = x * tl.log(y)
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        x = tl.load(x_ptr + offs).to(tl.float32)
+        y = tl.load(y_ptr + offs).to(tl.float32)
+        res = x * tl.log(y)
+        tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _xlogy_special_fix_kernel(
+    x_ptr,
+    y_ptr,
+    in_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if MASKED:
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+        y = tl.load(y_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+        r = tl.load(in_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        z = 0.0 * tl.minimum(tl.abs(y), 1.0)
+        r = tl.where(x == 0.0, z, r)
+        tl.store(out_ptr + offs, r.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        x = tl.load(x_ptr + offs).to(tl.float32)
+        y = tl.load(y_ptr + offs).to(tl.float32)
+        r = tl.load(in_ptr + offs).to(tl.float32)
+        # x == 0 yields 0 for every non-NaN y, and NaN for a NaN y (min keeps
+        # NaN and maps +-inf to the finite clamp 1.0, so 0 * value is 0 / NaN).
+        z = 0.0 * tl.minimum(tl.abs(y), 1.0)
+        r = tl.where(x == 0.0, z, r)
+        tl.store(out_ptr + offs, r.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _xlogy_special_fix_f16_kernel(x_ptr, y_ptr, in_ptr, out_ptr, BLOCK: tl.constexpr):
+    pid = ext.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    r = tl.load(in_ptr + offs)
+    zero = tl.zeros_like(y)
+    one = (zero + 1.0).to(y.dtype)
+    # In fp16, compute the branch in fp16 (vectorized) but restore NaN from y
+    # through a float compare, because fp16 NaN compares do not lower here.
+    z = zero * tl.minimum(tl.abs(y), one)
+    yf = y.to(tl.float32)
+    z = tl.where(yf != yf, y, z)
+    r = tl.where(x == 0, z, r)
+    tl.store(out_ptr + offs, r)
 
 
 @triton.jit
@@ -355,6 +584,218 @@ def _exact_tensor_scalar(n_elements, y_val):
 
 def _exact_scalar_tensor(n_elements, x_val):
     return n_elements < _GATE or x_val == 0.0
+
+
+_FAST_TILE = 65536
+_HW16_MIN_NUMEL = 65536
+
+_FLAT_LAUNCHERS = None
+
+
+def _flat_launchers():
+    global _FLAT_LAUNCHERS
+    if _FLAT_LAUNCHERS is None:
+        _FLAT_LAUNCHERS = getattr(driver.active, "flat_launchers", None)
+        if _FLAT_LAUNCHERS is None:
+            _FLAT_LAUNCHERS = False
+    return _FLAT_LAUNCHERS or None
+
+
+def _launch_f32_small(x, y, out, n):
+    if n <= 4096:
+        block, warps = 1024, 4
+    elif n <= 65536:
+        block, warps = 4096, 8
+    else:
+        block, warps = 8192, 8
+    masked = n % block != 0
+    grid = (triton.cdiv(n, block),) if masked else (n // block,)
+    launchers = _flat_launchers()
+    if launchers is not None and x.device.index == torch_device_fn.current_device():
+        key = (n, x.dtype, out.dtype, block, warps, masked)
+        launch, stream = launchers.acquire(_xlogy_f32_small_kernel, key)
+        if launch is None:
+            kernel = _xlogy_f32_small_kernel[grid](
+                x,
+                y,
+                out,
+                n,
+                BLOCK=block,
+                MASKED=masked,
+                num_warps=warps,
+                unroll_num=8,
+                buffer_size_limit=BUFFER_SIZE_LIMIT,
+                isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+            )
+            launchers.bind(_xlogy_f32_small_kernel, key, kernel, grid)
+        else:
+            launch(stream, x, y, out, n)
+        return
+    _xlogy_f32_small_kernel[grid](
+        x,
+        y,
+        out,
+        n,
+        BLOCK=block,
+        MASKED=masked,
+        num_warps=warps,
+        unroll_num=8,
+        buffer_size_limit=BUFFER_SIZE_LIMIT,
+        isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+    )
+
+
+def _launch_f32_fast(x, y, out):
+    n = x.numel()
+    if n == 0:
+        return
+    if n >= (1 << 20) and n % 32768 == 0:
+        block, warps, masked = 32768, 8, False
+    elif n < 65536:
+        _launch_f32_small(x, y, out, n)
+        return
+    elif n % 8192 == 0:
+        block, warps, masked = 8192, 8, False
+    else:
+        block = 4096
+        warps = 8
+        masked = n % block != 0
+    grid = (n // block,) if not masked else (triton.cdiv(n, block),)
+    kw = dict(
+        BLOCK=block,
+        MASKED=masked,
+        num_warps=warps,
+        unroll_num=UNROLL_NUM,
+        buffer_size_limit=BUFFER_SIZE_LIMIT,
+        isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+    )
+    if block >= 32768:
+        kw["vrf_budget"] = 48
+        kw["unroll_num"] = 8
+    _xlogy_f32_kernel[grid](x, y, out, n, **kw)
+
+
+def _hw16_fast_ok(x, y, out):
+    return (
+        x.dtype == y.dtype
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and out.dtype == x.dtype
+        and x.is_contiguous()
+        and y.is_contiguous()
+        and out.is_contiguous()
+        and x.shape == y.shape
+        and out.shape == x.shape
+        and x.numel() >= _HW16_MIN_NUMEL
+    )
+
+
+def _hw16_launch_args(n):
+    masked = n % _FAST_TILE != 0
+    grid = (triton.cdiv(n, _FAST_TILE),) if masked else (n // _FAST_TILE,)
+    kw = dict(
+        BLOCK=_FAST_TILE,
+        MASKED=masked,
+        num_warps=16,
+        unroll_num=UNROLL_NUM,
+        buffer_size_limit=BUFFER_SIZE_LIMIT,
+        isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+        vrf_budget=48,
+    )
+    return grid, kw
+
+
+def _hw16_fix_args(n):
+    if not n % 131072:
+        return (n // 131072,), dict(
+            BLOCK=131072,
+            MASKED=False,
+            num_warps=8,
+            unroll_num=UNROLL_NUM,
+            buffer_size_limit=BUFFER_SIZE_LIMIT,
+            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+            vrf_budget=48,
+        )
+    masked = n % _FAST_TILE != 0
+    grid = (triton.cdiv(n, _FAST_TILE),) if masked else (n // _FAST_TILE,)
+    return grid, dict(
+        BLOCK=_FAST_TILE,
+        MASKED=masked,
+        num_warps=16,
+        unroll_num=UNROLL_NUM,
+        buffer_size_limit=BUFFER_SIZE_LIMIT,
+        isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+        vrf_budget=48,
+    )
+
+
+def _launch_hw16_fix(x, y, inp, out, n, bgrid, bkw):
+    if x.dtype == torch.float16 and not bkw["MASKED"]:
+        fkw = {k: v for k, v in bkw.items() if k not in ("MASKED",)}
+        _xlogy_special_fix_f16_kernel[bgrid](x, y, inp, out, **fkw)
+    else:
+        _xlogy_special_fix_kernel[bgrid](x, y, inp, out, n, **bkw)
+
+
+def _launch_hw16_fast_out(x, y, out):
+    n = x.numel()
+    grid, kw = _hw16_launch_args(n)
+    bgrid, bkw = _hw16_fix_args(n)
+    with bf16_fast_store(out.dtype):
+        _xlogy_hwlog_kernel[grid](x, y, out, n, **kw)
+        _launch_hw16_fix(x, y, out, out, n, bgrid, bkw)
+
+
+def _launch_hw16_fast_inplace(x, y, out):
+    n = x.numel()
+    grid, kw = _hw16_launch_args(n)
+    tmp = torch.empty_like(out)
+    bgrid, bkw = _hw16_fix_args(n)
+    with bf16_fast_store(out.dtype):
+        _xlogy_hwlog_kernel[grid](x, y, tmp, n, **kw)
+        _launch_hw16_fix(x, y, tmp, out, n, bgrid, bkw)
+
+
+def _launch_hw16_small(x, y, out):
+    n = x.numel()
+    if n == 0:
+        return
+    block, warps = 1024, 4
+    masked = n % block != 0
+    grid = (triton.cdiv(n, block),) if masked else (n // block,)
+    launchers = _flat_launchers()
+    with bf16_fast_store(out.dtype):
+        if launchers is not None and x.device.index == torch_device_fn.current_device():
+            key = (n, x.dtype, out.dtype, block, warps, masked)
+            launch, stream = launchers.acquire(_xlogy_small_exact_kernel, key)
+            if launch is None:
+                kernel = _xlogy_small_exact_kernel[grid](
+                    x,
+                    y,
+                    out,
+                    n,
+                    BLOCK=block,
+                    MASKED=masked,
+                    num_warps=warps,
+                    unroll_num=4,
+                    buffer_size_limit=BUFFER_SIZE_LIMIT,
+                    isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+                )
+                launchers.bind(_xlogy_small_exact_kernel, key, kernel, grid)
+            else:
+                launch(stream, x, y, out, n)
+            return
+        _xlogy_small_exact_kernel[grid](
+            x,
+            y,
+            out,
+            n,
+            BLOCK=block,
+            MASKED=masked,
+            num_warps=warps,
+            unroll_num=4,
+            buffer_size_limit=BUFFER_SIZE_LIMIT,
+            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+        )
 
 
 def _launch(x, y, out):
@@ -644,6 +1085,25 @@ def _launch_broadcast(x, y, out=None):
 
 def xlogy(self, other):
     logger.debug("GEMS_KUNLUNXIN XLOGY")
+    dtype = self.dtype
+    if (
+        isinstance(other, torch.Tensor)
+        and dtype == other.dtype
+        and dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and self.shape == other.shape
+        and self.is_contiguous()
+        and other.is_contiguous()
+    ):
+        out = torch.empty_like(self)
+        if dtype == torch.float32:
+            _launch_f32_fast(self, other, out)
+            return out
+        n = self.numel()
+        if n >= _HW16_MIN_NUMEL:
+            _launch_hw16_fast_out(self, other, out)
+        else:
+            _launch_hw16_small(self, other, out)
+        return out
     x = self.contiguous()
     y = other.contiguous()
     if x.shape != y.shape:
@@ -657,17 +1117,48 @@ def xlogy(self, other):
 
 def xlogy_out(self, other, out):
     logger.debug("GEMS_KUNLUNXIN XLOGY_OUT")
-    x = self.contiguous()
-    y = other.contiguous()
+    x = self if self.is_contiguous() else self.contiguous()
+    y = other if other.is_contiguous() else other.contiguous()
     if not _flat_kernels_usable(x, y, out):
         # handles broadcasting, strided ``out`` and raises on a bad out shape
         return _launch_broadcast(x, y, out)
+    if out.dtype == x.dtype == y.dtype:
+        if x.dtype == torch.float32:
+            _launch_f32_fast(x, y, out)
+            return out
+        if _hw16_fast_ok(x, y, out):
+            aliases = out.data_ptr() in (x.data_ptr(), y.data_ptr())
+            if aliases:
+                tmp = torch.empty_like(out)
+                _launch_hw16_fast_out(x, y, tmp)
+                _write_back(out, tmp)
+            else:
+                _launch_hw16_fast_out(x, y, out)
+            return out
     _launch(x, y, out)
     return out
 
 
 def xlogy_(self, other):
     logger.debug("GEMS_KUNLUNXIN XLOGY_")
+    dtype = self.dtype
+    if (
+        isinstance(other, torch.Tensor)
+        and dtype == other.dtype
+        and dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and self.shape == other.shape
+        and self.is_contiguous()
+        and other.is_contiguous()
+    ):
+        if dtype == torch.float32:
+            _launch_f32_fast(self, other, self)
+            return self
+        n = self.numel()
+        if n >= _HW16_MIN_NUMEL:
+            _launch_hw16_fast_inplace(self, other, self)
+        else:
+            _launch_hw16_small(self, other, self)
+        return self
     x = self.contiguous()
     y = other.contiguous()
     if x.shape != y.shape:
@@ -689,7 +1180,11 @@ def xlogy_tensor_scalar(self, other):
     x = self if self.is_contiguous() else self.contiguous()
     if isinstance(other, torch.Tensor):
         other = other.item()
-    return _xlogy_ts_run(x, other)
+    if x.is_floating_point():
+        result_dtype = x.dtype
+    else:
+        _, result_dtype = type_promotion(x, other, type_promotion=_PROMOTION)
+    return _xlogy_ts_run(x, other, result_dtype)
 
 
 def xlogy_tensor_scalar_out(self, other, out):
@@ -756,14 +1251,17 @@ def _xlogy_ts_masked(
     x_ptr,
     o_ptr,
     n_elements,
-    y_val,
+    log_y,
     BLOCK: tl.constexpr,
+    ZERO_SEL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    r = tl.where(x == 0.0, 0.0, x * tl.log(y_val))
+    xf = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    r = xf * log_y
+    if ZERO_SEL:
+        r = tl.where(xf == 0.0, 0.0, r)
     tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -771,32 +1269,17 @@ def _xlogy_ts_masked(
 def _xlogy_ts_even(
     x_ptr,
     o_ptr,
-    y_val,
+    log_y,
     BLOCK: tl.constexpr,
     ZERO_SEL: tl.constexpr,
-    NATIVE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(x_ptr + offs)
-    lb = tl.log(y_val)
-    # ZERO_SEL can be dropped exactly when lb is finite: then x * lb already
-    # yields a (possibly signed) zero for x == 0, which is what the reference
-    # zero branch returns, and the multiply is bit-identical for x != 0.
-    # NATIVE keeps the multiply in the input dtype (only bfloat16, whose rtol of
-    # 0.016 leaves ~3.3x headroom over the double-rounding bound), which removes
-    # the two per-element widen/narrow conversions; every other dtype widens to
-    # float32 and rounds once at the store.
-    if NATIVE:
-        lbn = lb.to(o_ptr.dtype.element_ty)
-        r = x * lbn
-    else:
-        xf = x.to(tl.float32)
-        if ZERO_SEL:
-            r = tl.where(xf == 0.0, 0.0, xf * lb).to(o_ptr.dtype.element_ty)
-        else:
-            r = (xf * lb).to(o_ptr.dtype.element_ty)
-    tl.store(o_ptr + offs, r)
+    xf = tl.load(x_ptr + offs).to(tl.float32)
+    r = xf * log_y
+    if ZERO_SEL:
+        r = tl.where(xf == 0.0, 0.0, r)
+    tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty))
 
 
 # Fat-program geometry for the large, evenly divisible shapes.  The two dtype
@@ -823,47 +1306,65 @@ _XLOGY_TS_SMALL_BYTES = 2048
 _XLOGY_TS_INF = float("inf")
 
 
-def _xlogy_ts_run(x, other):
-    out = torch.empty_like(x)
+def _xlogy_ts_log_scalar(y):
+    if math.isnan(y) or y < 0.0:
+        return float("nan")
+    if y == 0.0:
+        return float("-inf")
+    return math.log(y)
+
+
+def _xlogy_ts_run(x, other, result_dtype=None):
+    if result_dtype is None:
+        result_dtype = x.dtype
+    out = torch.empty_like(x, dtype=result_dtype)
     n = x.numel()
     if n == 0:
         return out
     y = float(other)
-    esize = x.element_size()
-    if n >= 65536:
+    log_y = _xlogy_ts_log_scalar(y)
+    # NaN scalar precedence: NaN other yields NaN even when x == 0.  For a
+    # finite positive scalar, x * log(y) already produces a zero at x == 0.
+    zero_sel = not (0.0 < y < _XLOGY_TS_INF) and not math.isnan(y)
+    is_fp = x.dtype in (torch.float16, torch.float32, torch.bfloat16)
+    if is_fp and n >= 65536:
+        esize = out.element_size()
         if esize == 4:
             block = _XLOGY_TS_PROGRAM_BYTES // esize
         else:
             block = _XLOGY_TS_PROGRAM_BYTES_16 // esize
         if n % block == 0:
-            fin = 0.0 < y < _XLOGY_TS_INF
-            _xlogy_ts_even[(n // block,)](
+            with bf16_fast_store(result_dtype):
+                _xlogy_ts_even[(n // block,)](
+                    x,
+                    out,
+                    log_y,
+                    BLOCK=block,
+                    ZERO_SEL=zero_sel,
+                    num_warps=_XLOGY_TS_BIG_WARPS,
+                    unroll_num=_XLOGY_TS_UNROLL_NUM,
+                    buffer_size_limit=_XLOGY_TS_BUFFER_SIZE_LIMIT,
+                )
+            return out
+    if is_fp:
+        esize = out.element_size()
+        small = _XLOGY_TS_SMALL_BYTES // esize
+    else:
+        small = 1024
+    with bf16_fast_store(result_dtype):
+        if n % small == 0:
+            _xlogy_ts_even[(n // small,)](
                 x,
                 out,
-                y,
-                BLOCK=block,
-                ZERO_SEL=not fin,
-                NATIVE=fin and esize == 2 and x.dtype == torch.bfloat16,
-                num_warps=_XLOGY_TS_BIG_WARPS,
+                log_y,
+                BLOCK=small,
+                ZERO_SEL=zero_sel,
+                num_warps=4,
                 unroll_num=_XLOGY_TS_UNROLL_NUM,
                 buffer_size_limit=_XLOGY_TS_BUFFER_SIZE_LIMIT,
             )
-            return out
-    small = _XLOGY_TS_SMALL_BYTES // esize
-    if n % small == 0:
-        _xlogy_ts_even[(n // small,)](
-            x,
-            out,
-            y,
-            BLOCK=small,
-            ZERO_SEL=not (0.0 < y < _XLOGY_TS_INF),
-            NATIVE=False,
-            num_warps=4,
-            unroll_num=_XLOGY_TS_UNROLL_NUM,
-            buffer_size_limit=_XLOGY_TS_BUFFER_SIZE_LIMIT,
-        )
-    else:
-        _xlogy_ts_masked[((n + small - 1) // small,)](
-            x, out, n, y, BLOCK=small, num_warps=4
-        )
+        else:
+            _xlogy_ts_masked[((n + small - 1) // small,)](
+                x, out, n, log_y, BLOCK=small, ZERO_SEL=zero_sel, num_warps=4
+            )
     return out

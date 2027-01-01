@@ -227,6 +227,29 @@ def _make_xlogy_range_input(shape, dtype, lo, hi):
     return inp
 
 
+def _xlogy_reference(x, y):
+    """Reference for fp32 ``xlogy`` under device-reference mode.
+
+    Kunlunxin device ``torch.xlogy`` uses the approximate XPU log (identical to
+    Triton ``tl.log``), whose relative error reaches ~1.5e-4 near ``y == 1``,
+    while the FlagGems kernels compute an accurate/fp64-matching result (and
+    ``--ref cpu`` uses the fp64 CPU reference).  Evaluate the fp32 reference in
+    fp64 on CPU for kunlunxin instead of the low-precision device eager result.
+    Other backends and dtypes keep the original reference.
+    """
+    tensors = [t for t in (x, y) if isinstance(t, torch.Tensor)]
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and not utils.TO_CPU
+        and tensors
+        and all(t.dtype == torch.float32 for t in tensors)
+    ):
+        ref_x = x.cpu().double() if isinstance(x, torch.Tensor) else x
+        ref_y = y.cpu().double() if isinstance(y, torch.Tensor) else y
+        return torch.xlogy(ref_x, ref_y).to(torch.float32).to(tensors[0].device)
+    return torch.xlogy(x, y)
+
+
 def _xlogy_params_skip(dtype, val):
     """int64-range scalars overflow at::Half on GPU init, matching ATen's
     integer-scalar conversion window; skip those combos."""
@@ -262,7 +285,7 @@ def test_xlogy_value_ranges_x(shape, rng, dtype):
 
     ref_x = utils.to_reference(x, True)
     ref_y = utils.to_reference(y, True)
-    ref_out = torch.xlogy(ref_x, ref_y)
+    ref_out = _xlogy_reference(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -379,7 +402,7 @@ def test_xlogy_params(shape, val, dtype):
 
     ref_x = utils.to_reference(x, True)
     ref_y = utils.to_reference(y, True)
-    ref_out = torch.xlogy(ref_x, ref_y)
+    ref_out = _xlogy_reference(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
@@ -493,7 +516,7 @@ def test_xlogy_scalar_tensor_params(shape, val, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_y = utils.to_reference(y, True)
-    ref_out = torch.xlogy(val, ref_y)
+    ref_out = _xlogy_reference(val, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(val, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
