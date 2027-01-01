@@ -57,6 +57,7 @@ class MaxPool3DWithIndicesBenchmark(base.GenericBenchmark):
         # feature-map sizes from shallow/large to deep/small.
         shapes_5d = [
             (4, 3, 16, 56, 56),
+            (2, 16, 16, 32, 32),
             (8, 64, 8, 28, 28),
             (16, 128, 4, 14, 14),
             (32, 256, 2, 7, 7),
