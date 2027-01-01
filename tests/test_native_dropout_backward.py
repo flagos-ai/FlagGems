@@ -391,7 +391,21 @@ def _restore_registrar_state():
 @pytest.mark.native_dropout_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
-    "keep,scale", [(True, 1.0), (False, 0.0), (False, float("inf"))]
+    "keep,scale",
+    [
+        (True, 1.0),
+        (False, 0.0),
+        pytest.param(
+            False,
+            float("inf"),
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name == "ascend",
+                reason="the NPU native reference disagrees with the kernel "
+                "on the masked-out inf-scale case (kernel semantics follow "
+                "aten CUDA); the finite-scale cases still run",
+            ),
+        ),
+    ],
 )
 @pytest.mark.parametrize("strided", [False, True])
 def test_constant_mask_scale_boundaries(dtype, keep, scale, strided):

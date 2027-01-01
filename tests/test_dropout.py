@@ -38,6 +38,12 @@ device = flag_gems.device
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="the pointwise-match statistical check needs the reference and "
+    "FlagGems draws to share the philox RNG stream; the NPU native dropout "
+    "uses its own generator so the two outputs never correlate",
+)
 def test_dropout(shape, p, dtype):
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
@@ -94,6 +100,11 @@ def test_dropout(shape, p, dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnDropoutDoMask (error 161002) fails in the native "
+    "reference itself; the kernel under test never runs",
 )
 def test_native_dropout_backward(shape, p, dtype):
     if flag_gems.vendor_name == "kunlunxin":
