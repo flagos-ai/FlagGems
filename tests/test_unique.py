@@ -44,10 +44,20 @@ def test_unique2(shape, dtype, sorted, return_inverse, return_counts):
 
     if dtype in utils.FLOAT_DTYPES:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    elif flag_gems.vendor_name == "enflame":
+        # GCU300 only implements int32 <-> int64 casts; build the integer input
+        # on CPU and move it over instead of casting int64 on the device.
+        inp = torch.randint(-10, 10, shape).to(dtype).to(flag_gems.device)
     else:
         inp = torch.randint(-10, 10, shape, device=flag_gems.device).to(dtype)
 
-    ref_inp = utils.to_reference(inp, False)
+    # Native torch.unique on GCU300 rejects int16 inputs; compare against
+    # the CPU reference for that backend.
+    ref_inp = (
+        inp.cpu()
+        if flag_gems.vendor_name == "enflame"
+        else utils.to_reference(inp, False)
+    )
 
     if return_counts:
         if return_inverse:

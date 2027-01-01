@@ -830,3 +830,8 @@ def _unique2(
     if counts is None:
         counts = torch.empty(0, dtype=torch.int64, device=in0.device)
     return data_out, inverse_indices, counts
+
+
+# `unique2` is the operator id in conf/operators.yaml; expose it as a public
+# alias of the ATen `_unique2` implementation.
+unique2 = _unique2
