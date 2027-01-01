@@ -154,18 +154,24 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
     inp = self.contiguous()
     K = inp.numel() // M // N
 
+    kernel_out = out
+    if not out.is_contiguous():
+        kernel_out = torch.empty_like(out, memory_format=torch.contiguous_format)
+
     grid = lambda meta: (
         triton.cdiv(M, meta["BLOCK_M"]),
         K,
     )
     with torch_device_fn.device(inp.device):
         log_softmax_kernel[grid](
-            out,
+            kernel_out,
             inp,
             M,
             N,
             K,
         )
+    if kernel_out is not out:
+        out.copy_(kernel_out)
     return out
 
 
@@ -179,8 +185,11 @@ def log_softmax_backward(grad_output, output, dim, input_dtype):
     for i in range(dim):
         M *= output.shape[i]
 
+    output = output.contiguous()
     grad_output = grad_output.contiguous()
-    in_grad = torch.empty_like(output, dtype=input_dtype)
+    in_grad = torch.empty_like(
+        output, dtype=input_dtype, memory_format=torch.contiguous_format
+    )
     K = output.numel() // M // N
 
     grid = lambda meta: (

@@ -199,11 +199,15 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
         )
     K = inp.numel() // M // N
 
+    kernel_out = out
+    if not out.is_contiguous():
+        kernel_out = torch.empty_like(out, memory_format=torch.contiguous_format)
+
     with torch_device_fn.device(inp.device):
         if K > 1:
             grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
             log_softmax_kernel_non_inner[grid](
-                out,
+                kernel_out,
                 inp,
                 M,
                 N,
@@ -215,13 +219,15 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
                 K,
             )
             log_softmax_kernel[grid](
-                out,
+                kernel_out,
                 inp,
                 M,
                 N,
                 K,
                 num_warps=8,
             )
+    if kernel_out is not out:
+        out.copy_(kernel_out)
     return out
 
 
@@ -245,6 +251,7 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
         M *= output.shape[i]
 
     grad_output = grad_output.contiguous()
+    output = output.contiguous()
     if tuple(out.shape) != tuple(output.shape):
         out.resize_(output.shape)
     if out.dtype != input_dtype:
@@ -262,16 +269,22 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
         or output.dtype == torch.float64
         or grad_output.dtype == torch.float64
     )
+    kernel_out = out
+    if not out.is_contiguous():
+        kernel_out = torch.empty_like(out, memory_format=torch.contiguous_format)
+
     with torch_device_fn.device(out.device):
         log_softmax_backward_kernel[grid](
             output,
             grad_output,
-            out,
+            kernel_out,
             M,
             N,
             K,
             USE_FP64=use_fp64,
         )
+    if kernel_out is not out:
+        out.copy_(kernel_out)
     return out
 
 
@@ -285,7 +298,9 @@ def log_softmax_backward(grad_output, output, dim, input_dtype):
         and grad_output.dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         return log_softmax_backward_optimized(grad_output, output, dim, input_dtype)
-    in_grad = torch.empty_like(output, dtype=input_dtype)
+    in_grad = torch.empty_like(
+        output, dtype=input_dtype, memory_format=torch.contiguous_format
+    )
     return log_softmax_backward_out(grad_output, output, dim, input_dtype, out=in_grad)
 
 
