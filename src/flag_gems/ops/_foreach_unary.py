@@ -372,7 +372,8 @@ def _approx_lgamma_func(x):
 # ``round`` and ``sign`` are implemented in FlagGems as hand-written kernels
 # rather than ``pointwise_dynamic``, so there is no scalar function to borrow.
 # ``rsqrt`` does have one, but its ``1.0 / tl.sqrt(x)`` form keeps a
-# full-precision divide where ``tl.rsqrt`` is available.
+# full-precision divide where ``tl.rsqrt`` is available.  ``reciprocal`` also
+# takes the dtype it computes in, so it is called through ``_reciprocal_func``.
 #
 # ``tan`` keeps the borrowed scalar function.  A ``sin/cos`` quotient was tried
 # and rejected: on this device it takes 1.25x to 1.94x the kernel time of the
@@ -399,6 +400,18 @@ def _round_func(x):
         return tl_extra_shim.rint(x.to(tl.float32)).to(x.dtype)
     else:
         return x
+
+
+_reciprocal_scalar = _scalar_fn(reciprocal_func)
+
+
+@triton.jit
+def _reciprocal_func(x):
+    # The executor calls ``fn`` with one value, already cast to the output
+    # dtype; the pointwise function also takes the dtype it divides in, which
+    # the standalone operator keeps at float32 below float64.
+    compute: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    return _reciprocal_scalar(x, compute)
 
 
 @triton.jit
@@ -663,7 +676,7 @@ UNARY_OPS: Dict[str, UnaryOp] = {
         UnaryOp("neg", _scalar_fn(neg_func), same_dtype, NO_BOOL, c_neg),
         UnaryOp(
             "reciprocal",
-            _scalar_fn(reciprocal_func),
+            _reciprocal_func,
             int_to_float,
             NO_COMPLEX32,
             c_reciprocal,
