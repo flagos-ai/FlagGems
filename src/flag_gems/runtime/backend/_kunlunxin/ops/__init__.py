@@ -76,7 +76,6 @@ from ._foreach_binary_scalar import (  # noqa: F401
     _foreach_add__Scalar,
     _foreach_add__ScalarList,
     _foreach_clamp_max__Scalar,
-    _foreach_clamp_max__ScalarList,
     _foreach_clamp_max_Scalar,
     _foreach_clamp_max_ScalarList,
     _foreach_clamp_min__Scalar,
@@ -671,6 +670,7 @@ from .fmin import fmin, fmin_out
 from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from .foreach_acos import _foreach_acos, _foreach_acos_  # noqa: F401
 from .foreach_clamp_max_list_ import _foreach_clamp_max__List  # noqa: F401
+from .foreach_clamp_max_scalar_list_ import _foreach_clamp_max__ScalarList  # noqa: F401
 from .foreach_div import (  # noqa: F401
     _foreach_div__List,
     _foreach_div__Tensor,
