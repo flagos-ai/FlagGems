@@ -139,17 +139,17 @@ def logsumexp_kernel_inner(
         mask = n_offsets < N
         inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
         m = tl.max(inp, axis=0)
-        # Handle case where all inputs are -inf
-        safe_m = tl.where(m == float("-inf"), 0.0, m)
-        e = tl.exp(inp - safe_m)
-        z = tl.sum(e, axis=0)
+        # A finite shift keeps positive infinity and NaN in the sum.
+        safe_m = tl.where(tl.abs(m) == float("inf"), 0.0, m)
+        z = tl.sum(tl.exp(inp - safe_m), axis=0)
         out = safe_m + tl.log(z)
-        # If all inputs were -inf, result should be -inf
-        out = tl.where(m == float("-inf"), m, out)
         output_ptrs = output_ptr + pid_m
         tl.store(output_ptrs, out)
     else:
-        m = tl.full([TILE_N], value=float("-inf"), dtype=tl.float32)
+        # Keep the running maximum finite so inf - inf cannot occur.
+        # Only the shift is bounded. The sum still sees the original input.
+        limit: tl.constexpr = 3.4028234663852886e38
+        m = tl.full([TILE_N], value=-limit, dtype=tl.float32)
         z = tl.full([TILE_N], value=0.0, dtype=tl.float32)
         input_ptr += pid_m * N
 
@@ -159,18 +159,31 @@ def logsumexp_kernel_inner(
             inp = tl.load(input_ptr + n_offsets, mask=mask, other=-float("inf")).to(
                 tl.float32
             )
-            m_new = tl.maximum(m, inp)
-            all_neg_inf = m_new == float("-inf")
-            z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
+            m_new = tl.minimum(tl.maximum(m, inp), limit)
+            z = z * tl.exp(m - m_new) + tl.exp(inp - m_new)
             m = m_new
 
-        m_reduced = tl.max(m, axis=0)
-        z = tl.sum(z * tl.exp(m - m_reduced), axis=0)
-        m = m_reduced
-        # Handle case where all inputs were -inf
-        out = tl.where(m == float("-inf"), m, m + tl.log(z))
+        peak = tl.max(m, axis=0)
+        z = tl.sum(z * tl.exp(m - peak), axis=0)
+        out = peak + tl.log(z)
         output_ptrs = output_ptr + pid_m
         tl.store(output_ptrs, out)
+
+
+@libentry()
+@triton.jit
+def _logsumexp_partial(X, Y, N, PARTS: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    part = tl.program_id(0)
+    col = part * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(X + row.to(tl.int64) * N + col, col < N, -float("inf")).to(
+        tl.float32
+    )
+    peak = tl.max(values, 0)
+    # Avoid inf - inf. An all-negative-infinity tile contributes zero mass.
+    shift = tl.where(tl.abs(peak) == float("inf"), 0.0, peak)
+    total = tl.sum(tl.exp(values - shift), 0)
+    tl.store(Y + row * PARTS + part, shift + tl.log(total))
 
 
 def logsumexp(inp, dim, keepdim=False):
@@ -236,6 +249,19 @@ def logsumexp(inp, dim, keepdim=False):
                 M,
                 N,
                 K,
+            )
+        elif (
+            runtime.device.vendor_name == "nvidia"
+            and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and 0 < M <= 128
+            and 65536 <= N <= 2**24
+        ):
+            tile = 2048
+            parts = triton.cdiv(N, tile)
+            partial = torch.empty((M, parts), dtype=torch.float32, device=inp.device)
+            _logsumexp_partial[(parts, M)](inp, partial, N, parts, tile)
+            _logsumexp_partial[(1, M)](
+                partial, out, parts, 1, triton.next_power_of_2(parts)
             )
         else:
             grid = (M, 1, 1)

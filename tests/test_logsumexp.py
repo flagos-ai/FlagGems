@@ -306,3 +306,21 @@ def test_logsumexp_backward_high_rank_and_duplicate_dims():
         torch.autograd.grad(result, x, grad)[0],
         torch.autograd.grad(ref, x, grad)[0],
     )
+
+
+@pytest.mark.logsumexp
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("keepdim", [True, False])
+@pytest.mark.parametrize("width", [127, 65535, 65537])
+def test_logsumexp_nonfinite_rows(dtype, keepdim, width):
+    x = torch.randn((7, width), device=flag_gems.device, dtype=dtype)
+    x[0].fill_(-float("inf"))
+    x[1, -1] = float("inf")
+    x[2, 0] = float("nan")
+    x[3, :-1] = -float("inf")
+    x[4, -1] = 1000
+    x[5, 0] = float("inf")
+    x[5, -1] = float("nan")
+    result = flag_gems.logsumexp(x, dim=-1, keepdim=keepdim)
+    ref = torch.logsumexp(x.cpu().float(), -1, keepdim=keepdim)
+    torch.testing.assert_close(result.cpu(), ref.to(dtype), equal_nan=True)
