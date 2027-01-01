@@ -105,10 +105,6 @@ from flag_gems.ops._fake_quantize_learnable_per_tensor_affine_backward import (
 from flag_gems.ops._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
 )
-
-fake_quantize_per_tensor_affine_cachemask_tensor_qparams = (
-    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams
-)
 from flag_gems.ops._fft_c2r import _fft_c2r
 from flag_gems.ops._fft_r2c import _fft_r2c
 from flag_gems.ops._fill_mem_eff_dropout_mask_ import _fill_mem_eff_dropout_mask_
@@ -2121,6 +2117,10 @@ fused_adamw_ = _fused_adamw_
 fused_adamw__tensor_lr = _fused_adamw__tensor_lr
 fused_sgd_ = _fused_sgd_
 sparse_mask_projection = _sparse_mask_projection
+
+fake_quantize_per_tensor_affine_cachemask_tensor_qparams = (
+    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams
+)
 
 __all__ = [
     "__iand___scalar",
