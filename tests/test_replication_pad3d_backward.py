@@ -38,9 +38,16 @@ def test_replication_pad3d_backward(shape, padding, dtype):
         shape[-1] + pad_left + pad_right,
     )
     grad_output = torch.randn(output_shape, device=flag_gems.device, dtype=dtype)
+    ref_grad = utils.to_reference(grad_output, True)
+    ref_inp = utils.to_reference(inp, True)
+    if flag_gems.vendor_name == "ascend" and any(p < 0 for p in padding):
+        # torch_npu's native kernel faults on negative padding (cropping);
+        # compare against the CPU reference instead.
+        ref_grad = ref_grad.cpu()
+        ref_inp = ref_inp.cpu()
     expected = torch.ops.aten.replication_pad3d_backward(
-        utils.to_reference(grad_output, True),
-        utils.to_reference(inp, True),
+        ref_grad,
+        ref_inp,
         padding,
     )
 
