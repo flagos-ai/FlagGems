@@ -213,6 +213,7 @@ from .embedding_bag_backward import _embedding_bag_backward
 from .embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
 )
+from .embedding_renorm_ import embedding_renorm_
 from .embedding_spmdm import embedding_spmdm
 from .eq_ import eq_
 from .eq_scalar_ import eq_scalar_
@@ -935,6 +936,7 @@ __all__ = [
     "dot",
     "dropout_",
     "embedding",
+    "embedding_renorm_",
     "embedding_spmdm",
     "eq_",
     "eq_scalar_",
