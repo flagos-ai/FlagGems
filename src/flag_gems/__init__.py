@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# flake8: noqa: F821 (exports are populated dynamically from module __all__)
 # ruff: noqa: F405
+import importlib as _importlib
 import warnings
 
 import torch
@@ -23,12 +25,24 @@ from flag_gems import ops as _ops
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
 from flag_gems.config import aten_patch_list, resolve_user_setting
-from flag_gems.deprecated import *  # noqa: F403
-from flag_gems.experimental_ops import *  # noqa: F403
-from flag_gems.fused import *  # noqa: F403
+
+# Re-export every module's declared public API (the previous `from ... import *`
+# behaviour) without star imports, so the exported namespace stays driven by each
+# module's `__all__` and no per-operator list has to be maintained by hand.
+
+for _mod_name in (
+    "flag_gems.deprecated",
+    "flag_gems.experimental_ops",
+    "flag_gems.fused",
+    "flag_gems.modules",
+    "flag_gems.ops",
+    "flag_gems.patches",
+):
+    _mod = _importlib.import_module(_mod_name)
+    for _sym in getattr(_mod, "__all__", []):
+        globals()[_sym] = getattr(_mod, _sym)
+
 from flag_gems.logging_utils import setup_flaggems_logging, teardown_flaggems_logging
-from flag_gems.modules import *  # noqa: F403
-from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
 from flag_gems.ops.conv_depthwise3d import conv_depthwise3d as _generic_conv_depthwise3d
@@ -37,8 +51,6 @@ from flag_gems.ops.sgn import _sgn_view_keys
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
-from flag_gems.patches import *  # noqa: F403
-from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
 from flag_gems.runtime.functionalization import foreach_copy_functionalize
