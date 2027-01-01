@@ -14,6 +14,8 @@
 
 import logging
 import math
+import os
+import warnings
 from functools import lru_cache
 from numbers import Number
 from pathlib import Path
@@ -28,7 +30,9 @@ from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.libentry import LibTuner
-from flag_gems.utils.shape_utils import volume
+from flag_gems.utils.shape_utils import broadcast_shapes, volume
+
+from .. import native_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -1440,8 +1444,177 @@ def mul_complex_broadcast_func(a, b, out=None):
     )
 
 
+@libentry()
+@triton.jit
+def _mul_widen_kernel(
+    a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr, FULL: tl.constexpr
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = None if FULL else offsets < n
+    a = tl.load(a_ptr + offsets, mask)
+    b = tl.load(b_ptr + offsets, mask)
+    # Round the product to the input dtype before widening to float32.
+    product = (a * b).to(a.dtype)
+    if a.dtype == tl.bfloat16:
+        # Preserve the BF16 rounding boundary across Ascend cast folding.
+        bits = product.to(tl.uint16, bitcast=True).to(tl.uint32)
+        value = (bits << 16).to(tl.float32, bitcast=True)
+    else:
+        value = product.to(tl.float32)
+    tl.store(out_ptr + offsets, value, mask)
+
+
+_MUL_WIDEN_BLOCK = 8192
+_widen_launchers = {}
+_triton_runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+_raw_stream = native_runtime.get_raw_stream_no_wait()
+
+
+class _MulPointer(int):
+    """Ascend accepts device addresses but its profiler also queries size()."""
+
+    def __new__(cls, addr, tensor):
+        ptr = int.__new__(cls, addr)
+        ptr.size = tensor.size
+        return ptr
+
+
+def _mul_widen(a, b, out, n):
+    block = _MUL_WIDEN_BLOCK if n >= _MUL_WIDEN_BLOCK else 1 << (n - 1).bit_length()
+    grid = (n + block - 1) // block
+    device = a.get_device()
+    if device != torch_device_fn.current_device():
+        with torch_device_fn.device(device):
+            _mul_widen_kernel[(grid,)](
+                a, b, out, n, block, n % block == 0, num_stages=1
+            )
+        return out
+
+    # Cache only aligned full tiles. The grid is dynamic and all arguments
+    # have a fixed specialization on this path.
+    ap, bp, op = a.data_ptr(), b.data_ptr(), out.data_ptr()
+    full = n % block == 0
+    aligned = (ap | bp | op) % 16 == 0
+    key = (os.getpid(), device, a.dtype, block)
+    runtime = _triton_runtime
+    cacheable = (
+        full
+        and aligned
+        and n >= 16
+        and _raw_stream is not None
+        and runtime is not None
+        and not getattr(runtime.launch_enter_hook, "calls", runtime.launch_enter_hook)
+        and not getattr(runtime.launch_exit_hook, "calls", runtime.launch_exit_hook)
+        and not runtime.debug
+    )
+    entry = _widen_launchers.get(key) if cacheable else None
+    if entry is not None:
+        launch, function, packed = entry
+        launch(
+            grid,
+            1,
+            1,
+            _raw_stream(device),
+            function,
+            packed,
+            None,
+            None,
+            None,
+            _MulPointer(ap, a),
+            _MulPointer(bp, b),
+            _MulPointer(op, out),
+            n,
+            block,
+            full,
+        )
+        return out
+    compiled, _ = _mul_widen_kernel[(grid,)](a, b, out, n, block, full, num_stages=1)
+    if not cacheable:
+        return out
+    runner = compiled.run
+    if (
+        hasattr(runner, "launch")
+        and not getattr(runner, "compile_only", False)
+        and not getattr(runner, "enable_msprof_register_tensor", False)
+        and not getattr(compiled.metadata, "debug_enabled", False)
+        and not getattr(compiled.metadata, "debug", False)
+    ):
+        _widen_launchers[key] = (
+            runner.launch,
+            compiled.function,
+            compiled.packed_metadata,
+        )
+    return out
+
+
 def mul(A, B, *, out=None):
     logger.debug("GEMS_ASCEND MUL")
+    if (
+        out is not None
+        and out.dtype == torch.float32
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and A.dtype == B.dtype
+        and A.dtype in (torch.float16, torch.bfloat16)
+        and A.device.type == _DEVICE_NAME
+        and A.device == B.device == out.device
+        and A.shape == B.shape == out.shape
+        and A.is_contiguous()
+        and B.is_contiguous()
+        and out.is_contiguous()
+        and 0 < (n := A.numel()) <= _MUL_MAX_GRID * _MUL_WIDEN_BLOCK
+        and not torch._C._is_alias_of(out, A)
+        and not torch._C._is_alias_of(out, B)
+    ):
+        return _mul_widen(A, B, out, n)
+    if out is not None and _select_device(A, B).type == _DEVICE_NAME:
+        dtype = _result_dtype(A, B)
+        if out.dtype != dtype:
+            # can_cast examines dtype categories without launching tensor compute.
+            cast_ok = torch.can_cast(dtype, out.dtype)  # allow-torch-compute
+            if not cast_ok:
+                raise RuntimeError(
+                    f"result type {dtype} cannot be cast to output dtype {out.dtype}"
+                )
+            shapes = [
+                tuple(x.shape) if isinstance(x, torch.Tensor) else () for x in (A, B)
+            ]
+            try:
+                out_shape = broadcast_shapes(shapes)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+            if out.device != _select_device(A, B):
+                raise RuntimeError("output must be on the same device as inputs")
+            if tuple(out.shape) != out_shape:
+                if out is A or out is B:
+                    raise RuntimeError("cannot resize an input used as the output")
+                if out.numel():
+                    warnings.warn(
+                        f"An output with one or more elements was resized from "
+                        f"{list(out.shape)} to {list(out_shape)}. This behavior is "
+                        "deprecated. Use an empty output instead.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                out.resize_(out_shape)
+            if out.numel() == 0:
+                return out
+            # Keep input-dtype rounding/overflow before converting to out.dtype.
+            # Casting the inputs to out.dtype would change the multiplication.
+            result = mul(A, B)
+            from flag_gems import copy_
+
+            if out.is_complex():
+                # Real storage views avoid the native complex-copy fallback.
+                out_view = torch.view_as_real(out)  # allow-torch-compute
+                if result.is_complex():
+                    src_view = torch.view_as_real(result)  # allow-torch-compute
+                    copy_(out_view, src_view)
+                else:
+                    copy_(out_view[..., 0], result)
+                    copy_(out_view[..., 1], torch.zeros_like(result))
+                return out
+            return copy_(out, result)
     if isinstance(A, torch.Tensor) or isinstance(B, torch.Tensor):
         if (
             (isinstance(A, torch.Tensor) and A.is_complex())
