@@ -128,7 +128,7 @@ def cat_copy_func_kernel_4(
     total_elements_d,
     BLOCK_X: tl.constexpr,
 ):
-    pid_x = tl.program_id(0)
+    pid_x = tl.program_id(0).to(tl.int64)
     pid_y = tl.program_id(1)
 
     if pid_y == 0:
@@ -152,11 +152,13 @@ def cat_copy_func_kernel_4(
         dim_offset = tl.cast(dim_offset_d, tl.int64)
         total_elements = tl.cast(total_elements_d, tl.int64)
 
+    dim_size_out = tl.cast(dim_size_out, tl.int64)
+    dim_prod_post = tl.cast(dim_prod_post, tl.int64)
+
     block_start = pid_x.to(tl.int64) * BLOCK_X
     offsets = tl.arange(0, BLOCK_X).to(tl.int64)
-    mask = block_start + offsets < total_elements
-
     idx = block_start + offsets
+    mask = idx < total_elements
 
     pre_idx = idx // (dim_size_in * dim_prod_post)
     dim_idx = (idx // dim_prod_post) % dim_size_in
@@ -229,14 +231,36 @@ def _cat_run_kernel(
         or not out.is_contiguous()
         or any(not t.is_contiguous() or t.dtype != out.dtype for t in A)
     ):
+        if out.device.type == "npu":
+            from flag_gems.runtime.backend._ascend.ops.copy import _gather_copy
+            from flag_gems.runtime.backend._ascend.ops.copy import copy_ as npu_copy_
+
+            copy_fn = npu_copy_
+        else:
+            _gather_copy = None
+            copy_fn = copy_
         offset = 0
         for tensor in A:
             dest = out.narrow(dim, offset, tensor.shape[dim])
             if out.device.type == "npu" and tensor.dtype != out.dtype:
                 # Keep promotion out of the Ascend pointwise copy kernel.
                 dest.copy_(tensor.to(dtype=out.dtype))
+            elif (
+                _gather_copy is not None
+                and tensor.numel() > 0
+                and tensor.ndim > 0
+                and not tensor.is_contiguous()
+                and dest.is_contiguous()
+                and tensor.shape == dest.shape
+                and not tensor.is_complex()
+                and not tensor.is_neg()
+                and not tensor.is_conj()
+                and not dest.is_neg()
+                and not dest.is_conj()
+            ):
+                _gather_copy(dest, tensor)
             else:
-                copy_(dest, tensor)
+                copy_fn(dest, tensor)
             offset += tensor.shape[dim]
         return
     BLOCK = 1024
