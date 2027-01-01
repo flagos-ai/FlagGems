@@ -230,6 +230,7 @@ from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nuclear_norm import nuclear_norm
+from .one_hot import one_hot
 from .ones import ones
 from .ones_like import ones_like
 from .ormqr import ormqr
@@ -550,6 +551,7 @@ __all__ = [
     "nonzero",
     "nonzero_numpy",
     "nuclear_norm",
+    "one_hot",
     "ones",
     "ones_like",
     "ormqr",
