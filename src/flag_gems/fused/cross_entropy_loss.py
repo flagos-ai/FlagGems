@@ -27,6 +27,15 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _online_softmax(prev_max, prev_sum, x):
+    new_max = tl.maximum(prev_max, x)
+    # An empty lane must contribute zero, even before its first finite logit.
+    shift = tl.where(new_max == -float("inf"), 0.0, new_max)
+    new_sum = prev_sum * tl.exp(prev_max - shift) + tl.exp(x - shift)
+    return new_max, new_sum
+
+
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("cross_entropy_loss"),
@@ -53,9 +62,10 @@ def celoss_indices_kernel(
     tgt_mask = offset_d < D
     tgt = tl.load(tgt_ptrs, mask=tgt_mask, other=0)
 
-    ignore_mask = not (tgt == ignore_index) and tgt_mask
+    ignore_mask = tgt_mask & (tgt != ignore_index) & (tgt >= 0) & (tgt < C)
+    tgt = tl.where(ignore_mask, tgt, 0)
 
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
+    tmp_max = tl.full([BLOCK_C, BLOCK_D], -float("inf"), tl.float32)
     tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
 
     for off in range(0, C, BLOCK_C):
@@ -63,18 +73,15 @@ def celoss_indices_kernel(
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
         inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
         inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
+        tmp_max, tmp_sum = _online_softmax(tmp_max, tmp_sum, inp)
     final_max = tl.max(tmp_max, axis=0)
     tmp_sum = tmp_sum * tl.exp(tmp_max - final_max[None, :])
     final_sum = tl.log(tl.sum(tmp_sum, axis=0))
 
     inp_tgt_ptrs = inp_ptr + pid_n * C * D + tgt * D + offset_d
-    inp_tgt = tl.load(inp_tgt_ptrs, mask=tgt_mask, other=-float("inf")).to(tl.float32)
+    inp_tgt = tl.load(inp_tgt_ptrs, mask=ignore_mask, other=0.0).to(tl.float32)
 
-    out = final_sum + final_max - inp_tgt
+    out = (final_max - inp_tgt) + final_sum
     w_tgt_ptrs = w_tgt_ptr + pid_n * D + offset_d
 
     if w_ptr is None:
@@ -83,7 +90,7 @@ def celoss_indices_kernel(
         w_tgt = tl.load(w_ptr + tgt, mask=ignore_mask, other=0).to(tl.float32)
 
     tl.store(w_tgt_ptrs, w_tgt, mask=tgt_mask)
-    out *= w_tgt
+    out = tl.where(ignore_mask, out * w_tgt, 0.0)
     out_ptrs = out_ptr + pid_n * D + offset_d
     tl.store(out_ptrs, out, mask=tgt_mask)
 
@@ -109,7 +116,7 @@ def celoss_probability_kernel(
     pid_n = ext.program_id(1)
     offset_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
 
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
+    tmp_max = tl.full([BLOCK_C, BLOCK_D], -float("inf"), tl.float32)
     tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
 
     for off in range(0, C, BLOCK_C):
@@ -117,10 +124,7 @@ def celoss_probability_kernel(
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
         inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
         inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
+        tmp_max, tmp_sum = _online_softmax(tmp_max, tmp_sum, inp)
     final_max = tl.max(tmp_max, axis=0)[None, :]
     tmp_sum = tmp_sum * tl.exp(tmp_max - final_max)
     final_sum = tl.log(tl.sum(tmp_sum, axis=0))[None, :]
@@ -134,7 +138,7 @@ def celoss_probability_kernel(
         inp = tl.load(inp_ptrs, mask, other=0).to(tl.float32)
         tgt = tl.load(tgt_ptrs, mask, other=0).to(tl.float32)
         tgt = tgt * (1.0 - label_smoothing) + label_smoothing / C
-        log = final_sum + final_max - inp
+        log = (final_max - inp) + final_sum
         w_mask = offset_c < C
         if w_ptr is None:
             w = w_mask
@@ -174,7 +178,8 @@ def celoss_indices_smooth_kernel(
     tgt_mask = offset_d < D
     tgt = tl.load(tgt_ptrs, mask=tgt_mask, other=0)
 
-    ignore_mask = not (tgt == ignore_index) and tgt_mask
+    ignore_mask = tgt_mask & (tgt != ignore_index) & (tgt >= 0) & (tgt < C)
+    tgt = tl.where(ignore_mask, tgt, 0)
 
     if w_ptr is None:
         w_tgt = ignore_mask
@@ -183,7 +188,7 @@ def celoss_indices_smooth_kernel(
     w_tgt_ptrs = w_tgt_ptr + pid_n * D + offset_d
     tl.store(w_tgt_ptrs, w_tgt, mask=tgt_mask)
 
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
+    tmp_max = tl.full([BLOCK_C, BLOCK_D], -float("inf"), tl.float32)
     tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
 
     for off in range(0, C, BLOCK_C):
@@ -191,14 +196,10 @@ def celoss_indices_smooth_kernel(
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
         mask = offset_c[:, None] < C and offset_d[None, :] < D
         inp = tl.load(inp_ptrs, mask, other=-float("inf")).to(tl.float32)
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
+        tmp_max, tmp_sum = _online_softmax(tmp_max, tmp_sum, inp)
     final_max = tl.max(tmp_max, axis=0)[None, :]
     tmp_sum = tmp_sum * tl.exp(tmp_max - final_max)
     final_sum = tl.log(tl.sum(tmp_sum, axis=0))[None, :]
-    final_sum_max = final_sum + final_max
 
     _sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
     for off in range(0, C, BLOCK_C):
@@ -219,7 +220,7 @@ def celoss_indices_smooth_kernel(
             label_smoothing / C,
         ).to(tl.float32)
 
-        log = final_sum_max - inp
+        log = (final_max - inp) + final_sum
         _sum += log * smooth * w[:, None]
 
     out = tl.sum(_sum, axis=0)
@@ -257,15 +258,18 @@ def celoss_indices_bwd(
     out_grad_ptrs = out_grad_ptr + pid_n * D + offset_d
     out_grad = tl.load(out_grad_ptrs, mask=tgt_mask, other=0).to(tl.float32)[None, :]
 
+    valid = tgt_mask & (tgt != ignore_index) & (tgt >= 0) & (tgt < C)
     if w_ptr is None:
-        w_tgt = tgt_mask
+        w_tgt = valid
     else:
-        w_ptrs = w_ptr + tgt
-        w_tgt = tl.load(w_ptrs, mask=tgt_mask, other=0).to(tl.float32)[None, :]
+        w_ptrs = w_ptr + tl.where(valid, tgt, 0)
+        w_tgt = tl.load(w_ptrs, mask=valid, other=0).to(tl.float32)[None, :]
 
-    ignore_mask = (tgt != ignore_index)[None, :]
+    # Mask the upstream gradient before the softmax derivative. Undefined
+    # probabilities still propagate NaN for an ignored, non-finite row.
+    scale = tl.where(valid[None, :], out_grad * mean_num, 0.0)
 
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
+    tmp_max = tl.full([BLOCK_C, BLOCK_D], -float("inf"), tl.float32)
     tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
 
     for off in range(0, C, BLOCK_C):
@@ -273,10 +277,7 @@ def celoss_indices_bwd(
         inp_ptrs = inp_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
         inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
         inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
+        tmp_max, tmp_sum = _online_softmax(tmp_max, tmp_sum, inp)
     final_max = tl.max(tmp_max, axis=0)[None, :]
     tmp_sum = tmp_sum * tl.exp(tmp_max - final_max)
     final_sum = tl.sum(tmp_sum, axis=0)[None, :]
@@ -287,16 +288,11 @@ def celoss_indices_bwd(
         inp_mask = offset_c[:, None] < C and offset_d[None, :] < D
         inp = tl.load(inp_ptrs, inp_mask, other=-float("inf")).to(tl.float32)
         minus_one = offset_c[:, None] == tgt[None, :]
-        inp_grad = (
-            (tl.exp(inp - final_max) / final_sum - minus_one)
-            * w_tgt
-            * out_grad
-            * mean_num
-        )
+        inp_grad = (tl.exp(inp - final_max) / final_sum - minus_one) * w_tgt * scale
         inp_grad_ptrs = (
             inp_grad_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
         )
-        tl.store(inp_grad_ptrs, inp_grad, mask=inp_mask and ignore_mask)
+        tl.store(inp_grad_ptrs, inp_grad, mask=inp_mask)
 
 
 @libentry()
@@ -327,7 +323,7 @@ def celoss_probability_bwd(
         None, :
     ]
 
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
+    tmp_max = tl.full([BLOCK_C, BLOCK_D], -float("inf"), tl.float32)
     tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
     w_tgt_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
 
@@ -350,10 +346,7 @@ def celoss_probability_bwd(
 
         w_tgt_sum += tgt * w[:, None]
 
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
+        tmp_max, tmp_sum = _online_softmax(tmp_max, tmp_sum, inp)
     final_max = tl.max(tmp_max, axis=0)[None, :]
     tmp_sum = tmp_sum * tl.exp(tmp_max - final_max)
     final_sum = tl.sum(tmp_sum, axis=0)[None, :]
@@ -414,9 +407,9 @@ def celoss_indices_smooth_bwd(
     out_grad_ptrs = out_grad_ptr + pid_n * D + offset_d
     out_grad = tl.load(out_grad_ptrs, mask=tgt_mask, other=0).to(tl.float32)[None, :]
 
-    ignore_mask = (tgt != ignore_index)[None, :]
+    scale = tl.where((tgt != ignore_index)[None, :], out_grad * mean_num, 0.0)
 
-    tmp_max = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
+    tmp_max = tl.full([BLOCK_C, BLOCK_D], -float("inf"), tl.float32)
     tmp_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
     w_sum = tl.zeros([BLOCK_C, BLOCK_D], dtype=tl.float32)
 
@@ -442,10 +435,7 @@ def celoss_indices_smooth_bwd(
 
         w_sum += smooth * w[:, None]
 
-        cur_max = tl.maximum(tmp_max, inp)
-        cur_exp = tl.exp(inp - cur_max)
-        tmp_sum = tmp_sum * tl.exp(tmp_max - cur_max) + cur_exp
-        tmp_max = cur_max
+        tmp_max, tmp_sum = _online_softmax(tmp_max, tmp_sum, inp)
     final_max = tl.max(tmp_max, axis=0)[None, :]
     tmp_sum = tmp_sum * tl.exp(tmp_max - final_max)
     final_sum = tl.sum(tmp_sum, axis=0)[None, :]
@@ -471,11 +461,11 @@ def celoss_indices_smooth_bwd(
         )
 
         grad = w_sum / final_sum * tl.exp(inp - final_max) - smooth * w[:, None]
-        inp_grad = grad * out_grad * mean_num
+        inp_grad = grad * scale
         inp_grad_ptrs = (
             inp_grad_ptr + pid_n * C * D + offset_c[:, None] * D + offset_d[None, :]
         )
-        tl.store(inp_grad_ptrs, inp_grad, mask=inp_mask and ignore_mask)
+        tl.store(inp_grad_ptrs, inp_grad, mask=inp_mask)
 
 
 @libentry()
@@ -530,15 +520,19 @@ def sum_and_scale(
 class CrossEntropyLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, target, weight, reduction, ignore_index, label_smoothing):
-        logger.debug("GEMS CrossEntropyLoss")
-
         shape = list(inp.shape)
         dim = inp.ndim
         N = 1 if dim == 1 else shape[0]
         C = shape[0] if dim == 1 else shape[1]
-        D = inp.numel() // N // C
         axis = 0 if dim == 1 else 1
         del shape[axis]
+        ctx.N = N
+        if N == 0:
+            ctx.save_for_backward(inp)
+            if reduction == 0:
+                return inp.new_empty(shape)
+            return inp.new_full((), float("nan") if reduction == 1 else 0.0)
+        D = inp.numel() // N // C
 
         inp = inp.contiguous()
         tgt = target.contiguous()
@@ -604,7 +598,6 @@ class CrossEntropyLoss(torch.autograd.Function):
 
         if inp.requires_grad:
             ctx.save_for_backward(inp, tgt, weight)
-            ctx.N = N
             ctx.C = C
             ctx.D = D
             ctx.ignore_index = ignore_index
@@ -620,17 +613,21 @@ class CrossEntropyLoss(torch.autograd.Function):
     def backward(ctx, out_grad):
         logger.debug("GEMS CrossEntropyLoss VJP")
 
+        if ctx.N == 0:
+            return torch.empty_like(ctx.saved_tensors[0]), None, None, None, None, None
         inp, tgt, weight = ctx.saved_tensors
         N = ctx.N
         C = ctx.C
         D = ctx.D
         ignore_index = ctx.ignore_index
         label_smoothing = ctx.label_smoothing
-        mean_num = (
-            1 / ctx.mean_num.item()
+        denom = (
+            ctx.mean_num.item()
             if isinstance(ctx.mean_num, torch.Tensor)
-            else 1 / ctx.mean_num
+            else ctx.mean_num
         )
+        # An all-ignored mean has zero weight. Its masked gradients stay zero.
+        mean_num = 1 / denom if denom else float("inf")
         shape = ctx.shape
 
         out_grad = out_grad.broadcast_to(shape).contiguous()
@@ -664,6 +661,7 @@ class CrossEntropyLoss(torch.autograd.Function):
 def cross_entropy_loss(
     inp, target, weight=None, reduction="mean", ignore_index=-100, label_smoothing=0.0
 ):
+    logger.debug("GEMS CROSS_ENTROPY_LOSS")
     return CrossEntropyLoss.apply(
         inp,
         target,

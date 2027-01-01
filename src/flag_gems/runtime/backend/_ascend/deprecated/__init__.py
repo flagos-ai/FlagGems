@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .cross_entropy_loss import cross_entropy_loss
+from flag_gems.fused.cross_entropy_loss import cross_entropy_loss
+
 from .flash_mla import flash_mla
 from .fused_add_rms_norm import fused_add_rms_norm
 from .fused_moe import (  # noqa: F401

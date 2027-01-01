@@ -127,3 +127,61 @@ def test_cross_entropy_loss_probabilities(shape, dtype, reduction, label_smoothi
     (res_in_grad,) = torch.autograd.grad(res_out, inp, out_grad)
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cross_entropy_loss
+@pytest.mark.parametrize("offset", [-1000.0, 1e8])
+@pytest.mark.parametrize("target_type", ["indices", "smoothed", "probabilities"])
+def test_cross_entropy_shifted_logits(offset, target_type, caplog):
+    x = torch.full((2, 17), offset, device=flag_gems.device, requires_grad=True)
+    target = torch.tensor([0, 1], device=x.device)
+    if target_type == "probabilities":
+        target = torch.nn.functional.one_hot(target, 17).float()
+    smoothing = 0.1 if target_type == "smoothed" else 0.0
+    op = flag_gems.cross_entropy_loss
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        result = op(x, target, label_smoothing=smoothing)
+    assert f"{utils.gems_log_prefix(op)} CROSS_ENTROPY_LOSS" in caplog.text
+    ref = utils.to_reference(x).detach().requires_grad_()
+    expected = torch.nn.functional.cross_entropy(
+        ref, utils.to_reference(target), label_smoothing=smoothing
+    )
+    utils.gems_assert_close(result, expected, x.dtype)
+    result.backward()
+    expected.backward()
+    utils.gems_assert_close(x.grad, ref.grad, x.dtype)
+
+
+@pytest.mark.cross_entropy_loss
+def test_cross_entropy_ignored_infinite_logit(caplog):
+    x = torch.zeros((2, 17), device=flag_gems.device)
+    x[0, 1] = -torch.inf
+    target = torch.tensor([1, 2], device=x.device)
+    op = flag_gems.cross_entropy_loss
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        result = op(x, target, ignore_index=1, reduction="none")
+    assert f"{utils.gems_log_prefix(op)} CROSS_ENTROPY_LOSS" in caplog.text
+    expected = torch.nn.functional.cross_entropy(
+        utils.to_reference(x),
+        utils.to_reference(target),
+        ignore_index=1,
+        reduction="none",
+    )
+    utils.gems_assert_close(result, expected, x.dtype)
+
+
+@pytest.mark.cross_entropy_loss
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_cross_entropy_empty_batch(reduction, caplog):
+    x = torch.empty((0, 17), device=flag_gems.device, requires_grad=True)
+    target = torch.empty(0, dtype=torch.long, device=x.device)
+    op = flag_gems.cross_entropy_loss
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        result = op(x, target, reduction=reduction)
+    assert f"{utils.gems_log_prefix(op)} CROSS_ENTROPY_LOSS" in caplog.text
+    expected = torch.nn.functional.cross_entropy(
+        utils.to_reference(x), utils.to_reference(target), reduction=reduction
+    )
+    utils.gems_assert_equal(result, expected, equal_nan=True)
+    result.sum().backward()
+    assert x.grad.shape == x.shape
