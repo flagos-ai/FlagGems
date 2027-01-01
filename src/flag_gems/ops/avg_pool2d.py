@@ -19,8 +19,14 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
+
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count); the kernels grid-stride over (nc, hw) tiles so large shapes
+# stay under the coreDim limit.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
 
 
 def pool2d_output_size(
@@ -73,6 +79,7 @@ def avg_pool2d_forward_kernel(
     in_w,
     out_h,
     out_w,
+    num_nc,
     # Pooling parameters
     kernel_h: tl.constexpr,
     kernel_w: tl.constexpr,
@@ -89,60 +96,62 @@ def avg_pool2d_forward_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_W: tl.constexpr,
 ):
-    pid_nc = tl.program_id(0)
-    pid_hw = tl.program_id(1)
     num_w_blocks = tl.cdiv(out_w, BLOCK_W)
-    h_block_idx = pid_hw // num_w_blocks
-    w_block_idx = pid_hw % num_w_blocks
-    n_idx = pid_nc // in_c
-    c_idx = pid_nc % in_c
+    num_h_blocks = tl.cdiv(out_h, BLOCK_H)
+    num_hw_blocks = num_h_blocks * num_w_blocks
+    total_blocks = num_nc * num_hw_blocks
+    for block in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+        pid_nc = block // num_hw_blocks
+        pid_hw = block % num_hw_blocks
+        h_block_idx = pid_hw // num_w_blocks
+        w_block_idx = pid_hw % num_w_blocks
+        n_idx = pid_nc // in_c
+        c_idx = pid_nc % in_c
 
-    h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
+        h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
+        w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
 
-    sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
-    count_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.int32)
+        sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+        count_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.int32)
 
-    input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
+        input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
 
-    for kh in range(0, kernel_h):
-        for kw in range(0, kernel_w):
-            h_in = h_out_offsets[:, None] * stride_h - padding_h + kh * dilation_h
-            w_in = w_out_offsets[None, :] * stride_w - padding_w + kw * dilation_w
-            in_mask = (h_in >= 0) & (h_in < in_h) & (w_in >= 0) & (w_in < in_w)
+        for kh in range(0, kernel_h):
+            for kw in range(0, kernel_w):
+                h_in = h_out_offsets[:, None] * stride_h - padding_h + kh * dilation_h
+                w_in = w_out_offsets[None, :] * stride_w - padding_w + kw * dilation_w
+                in_mask = (h_in >= 0) & (h_in < in_h) & (w_in >= 0) & (w_in < in_w)
 
-            input_offset = h_in * in_stride_h + w_in * in_stride_w
-            current_val = tl.load(
-                input_base_ptr + input_offset, mask=in_mask, other=0.0
-            )
+                input_offset = h_in * in_stride_h + w_in * in_stride_w
+                current_val = tl.load(
+                    input_base_ptr + input_offset, mask=in_mask, other=0.0
+                )
 
-            sum_acc += tl.where(in_mask, current_val, 0.0)
-            count_acc += in_mask.to(tl.int32)
+                sum_acc += tl.where(in_mask, current_val, 0.0)
+                count_acc += in_mask.to(tl.int32)
 
-    if divisor_override != 0:
-        divisor = tl.full((BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32)
-    elif COUNT_INCLUDE_PAD:
-        h_start = h_out_offsets[:, None] * stride_h - padding_h
-        w_start = w_out_offsets[None, :] * stride_w - padding_w
-        h_end = tl.minimum(h_start + kernel_h, in_h + padding_h)
-        w_end = tl.minimum(w_start + kernel_w, in_w + padding_w)
-        divisor = ((h_end - h_start) * (w_end - w_start)).to(tl.float32)
-    else:
-        divisor = count_acc.to(tl.float32)
+        if divisor_override != 0:
+            divisor = tl.full((BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32)
+        elif COUNT_INCLUDE_PAD:
+            h_start = h_out_offsets[:, None] * stride_h - padding_h
+            w_start = w_out_offsets[None, :] * stride_w - padding_w
+            h_end = tl.minimum(h_start + kernel_h, in_h + padding_h)
+            w_end = tl.minimum(w_start + kernel_w, in_w + padding_w)
+            divisor = ((h_end - h_start) * (w_end - w_start)).to(tl.float32)
+        else:
+            divisor = count_acc.to(tl.float32)
 
-    output_vals = tl.where(divisor != 0, sum_acc / divisor, 0.0)
+        output_vals = tl.where(divisor != 0, sum_acc / divisor, 0.0)
 
-    out_base_ptr = output_ptr + pid_nc * out_h * out_w
-    out_h_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    out_w_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
-    output_block_ptr = (
-        out_base_ptr + out_h_offsets[:, None] * out_w + out_w_offsets[None, :]
-    )
+        out_base_ptr = output_ptr + pid_nc * out_h * out_w
+        output_block_ptr = (
+            out_base_ptr + h_out_offsets[:, None] * out_w + w_out_offsets[None, :]
+        )
 
-    out_mask = (out_h_offsets[:, None] < out_h) & (out_w_offsets[None, :] < out_w)
-    tl.store(
-        output_block_ptr, output_vals.to(output_ptr.type.element_ty), mask=out_mask
-    )
+        out_mask = (h_out_offsets[:, None] < out_h) & (w_out_offsets[None, :] < out_w)
+        tl.store(
+            output_block_ptr, output_vals.to(output_ptr.type.element_ty), mask=out_mask
+        )
 
 
 @libentry()
@@ -167,6 +176,7 @@ def avg_pool2d_backward_kernel(
     in_w,
     out_h,
     out_w,
+    num_nc,
     # Strides
     in_stride_n,
     in_stride_c,
@@ -192,87 +202,92 @@ def avg_pool2d_backward_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_W: tl.constexpr,
 ):
-    pid_nc = tl.program_id(0)
-    pid_hw = tl.program_id(1)
-
     num_w_blocks = tl.cdiv(in_w, BLOCK_W)
+    num_h_blocks = tl.cdiv(in_h, BLOCK_H)
+    num_hw_blocks = num_h_blocks * num_w_blocks
+    total_blocks = num_nc * num_hw_blocks
+    for block in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+        pid_nc = block // num_hw_blocks
+        pid_hw = block % num_hw_blocks
 
-    h_block_idx = pid_hw // num_w_blocks
-    w_block_idx = pid_hw % num_w_blocks
-    n_idx = pid_nc // in_c
-    c_idx = pid_nc % in_c
+        h_block_idx = pid_hw // num_w_blocks
+        w_block_idx = pid_hw % num_w_blocks
+        n_idx = pid_nc // in_c
+        c_idx = pid_nc % in_c
 
-    grad_input_block_ptr = grad_input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
-    grad_output_base_ptr = grad_output_ptr + n_idx * out_stride_n + c_idx * out_stride_c
+        grad_input_block_ptr = (
+            grad_input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
+        )
+        grad_output_base_ptr = (
+            grad_output_ptr + n_idx * out_stride_n + c_idx * out_stride_c
+        )
 
-    h_in_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    w_in_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
+        h_in_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
+        w_in_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
 
-    grad_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+        grad_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
 
-    for kh_loop in range(kernel_h):
-        for kw_loop in range(kernel_w):
-            h_out_num = h_in_offsets[:, None] + padding_h - kh_loop * dilation_h
-            w_out_num = w_in_offsets[None, :] + padding_w - kw_loop * dilation_w
+        for kh_loop in range(kernel_h):
+            for kw_loop in range(kernel_w):
+                h_out_num = h_in_offsets[:, None] + padding_h - kh_loop * dilation_h
+                w_out_num = w_in_offsets[None, :] + padding_w - kw_loop * dilation_w
 
-            h_valid_map = (h_out_num >= 0) & ((h_out_num % stride_h) == 0)
-            w_valid_map = (w_out_num >= 0) & ((w_out_num % stride_w) == 0)
+                h_valid_map = (h_out_num >= 0) & ((h_out_num % stride_h) == 0)
+                w_valid_map = (w_out_num >= 0) & ((w_out_num % stride_w) == 0)
 
-            h_out = h_out_num // stride_h
-            w_out = w_out_num // stride_w
+                h_out = h_out_num // stride_h
+                w_out = w_out_num // stride_w
 
-            h_out_mask = h_valid_map & (h_out < out_h)
-            w_out_mask = w_valid_map & (w_out < out_w)
-            out_mask = h_out_mask & w_out_mask
+                h_out_mask = h_valid_map & (h_out < out_h)
+                w_out_mask = w_valid_map & (w_out < out_w)
+                out_mask = h_out_mask & w_out_mask
 
-            if divisor_override != 0:
-                divisor = tl.full(
-                    (BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32
+                if divisor_override != 0:
+                    divisor = tl.full(
+                        (BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32
+                    )
+                elif COUNT_INCLUDE_PAD:
+                    h_start = h_out * stride_h - padding_h
+                    w_start = w_out * stride_w - padding_w
+                    h_end = tl.minimum(h_start + kernel_h, in_h + padding_h)
+                    w_end = tl.minimum(w_start + kernel_w, in_w + padding_w)
+                    divisor = ((h_end - h_start) * (w_end - w_start)).to(tl.float32)
+                else:
+                    h_start = h_out * stride_h - padding_h
+                    w_start = w_out * stride_w - padding_w
+                    count = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.int32)
+                    for kh_count in range(0, kernel_h):
+                        for kw_count in range(0, kernel_w):
+                            h_in_for_count = h_start + kh_count * dilation_h
+                            w_in_for_count = w_start + kw_count * dilation_w
+                            is_valid = (
+                                (h_in_for_count >= 0)
+                                & (h_in_for_count < in_h)
+                                & (w_in_for_count >= 0)
+                                & (w_in_for_count < in_w)
+                            )
+                            count += is_valid.to(tl.int32)
+                    divisor = count.to(tl.float32)
+
+                divisor = tl.where(divisor == 0, 1.0, divisor)
+
+                grad_out_ptr = (
+                    grad_output_base_ptr + h_out * out_stride_h + w_out * out_stride_w
                 )
-            elif COUNT_INCLUDE_PAD:
-                h_start = h_out * stride_h - padding_h
-                w_start = w_out * stride_w - padding_w
-                h_end = tl.minimum(h_start + kernel_h, in_h + padding_h)
-                w_end = tl.minimum(w_start + kernel_w, in_w + padding_w)
-                divisor = ((h_end - h_start) * (w_end - w_start)).to(tl.float32)
-            else:
-                h_start = h_out * stride_h - padding_h
-                w_start = w_out * stride_w - padding_w
-                count = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.int32)
-                for kh_count in range(0, kernel_h):
-                    for kw_count in range(0, kernel_w):
-                        h_in_for_count = h_start + kh_count * dilation_h
-                        w_in_for_count = w_start + kw_count * dilation_w
-                        is_valid = (
-                            (h_in_for_count >= 0)
-                            & (h_in_for_count < in_h)
-                            & (w_in_for_count >= 0)
-                            & (w_in_for_count < in_w)
-                        )
-                        count += is_valid.to(tl.int32)
-                divisor = count.to(tl.float32)
+                grad_out_val = tl.load(grad_out_ptr, mask=out_mask, other=0.0)
+                grad_acc += tl.where(out_mask, grad_out_val / divisor, 0.0)
 
-            divisor = tl.where(divisor == 0, 1.0, divisor)
-
-            grad_out_ptr = (
-                grad_output_base_ptr + h_out * out_stride_h + w_out * out_stride_w
-            )
-            grad_out_val = tl.load(grad_out_ptr, mask=out_mask, other=0.0)
-            grad_acc += tl.where(out_mask, grad_out_val / divisor, 0.0)
-            # grad_to_add = grad_out_val.to(tl.float32) / divisor.to(tl.float32)
-            # grad_acc += tl.where(out_mask, grad_to_add, 0.0)
-
-    grad_input_store_ptr = (
-        grad_input_block_ptr
-        + h_in_offsets[:, None] * in_stride_h
-        + w_in_offsets[None, :] * in_stride_w
-    )
-    in_write_mask = (h_in_offsets[:, None] < in_h) & (w_in_offsets[None, :] < in_w)
-    tl.store(
-        grad_input_store_ptr,
-        grad_acc.to(grad_input_ptr.type.element_ty),
-        mask=in_write_mask,
-    )
+        grad_input_store_ptr = (
+            grad_input_block_ptr
+            + h_in_offsets[:, None] * in_stride_h
+            + w_in_offsets[None, :] * in_stride_w
+        )
+        in_write_mask = (h_in_offsets[:, None] < in_h) & (w_in_offsets[None, :] < in_w)
+        tl.store(
+            grad_input_store_ptr,
+            grad_acc.to(grad_input_ptr.type.element_ty),
+            mask=in_write_mask,
+        )
 
 
 def _parse_pool_params(kernel_size, stride, padding):
@@ -343,8 +358,13 @@ def avg_pool2d(
         return output
 
     grid = lambda meta: (
-        in_n * in_c,
-        triton.cdiv(out_h, meta["BLOCK_H"]) * triton.cdiv(out_w, meta["BLOCK_W"]),
+        min(
+            in_n
+            * in_c
+            * triton.cdiv(out_h, meta["BLOCK_H"])
+            * triton.cdiv(out_w, meta["BLOCK_W"]),
+            _MAX_GRID,
+        ),
     )
 
     avg_pool2d_forward_kernel[grid](
@@ -359,6 +379,7 @@ def avg_pool2d(
         in_w,
         out_h,
         out_w,
+        in_n * in_c,
         kernel_h,
         kernel_w,
         stride_h,
@@ -405,8 +426,13 @@ def avg_pool2d_backward(
         return grad_input.to(grad_output.dtype)
 
     grid = lambda meta: (
-        in_n * in_c,
-        triton.cdiv(in_h, meta["BLOCK_H"]) * triton.cdiv(in_w, meta["BLOCK_W"]),
+        min(
+            in_n
+            * in_c
+            * triton.cdiv(in_h, meta["BLOCK_H"])
+            * triton.cdiv(in_w, meta["BLOCK_W"]),
+            _MAX_GRID,
+        ),
     )
 
     avg_pool2d_backward_kernel[grid](
@@ -417,6 +443,7 @@ def avg_pool2d_backward(
         in_w,
         out_h,
         out_w,
+        in_n * in_c,
         grad_input.stride(0),
         grad_input.stride(1),
         grad_input.stride(2),

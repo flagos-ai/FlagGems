@@ -17,9 +17,14 @@ import logging
 
 import torch
 
-from flag_gems.ops.adaptive_avg_pool2d import adaptive_avg_pool2d
-
 logger = logging.getLogger(__name__)
+
+
+def _vendor_adaptive_avg_pool2d(*args, **kwargs):
+    """Resolve ``adaptive_avg_pool2d`` through the vendor-aware namespace."""
+    import flag_gems
+
+    return flag_gems.adaptive_avg_pool2d(*args, **kwargs)
 
 
 def adaptive_avg_pool1d(input: torch.Tensor, output_size):
@@ -41,7 +46,7 @@ def adaptive_avg_pool1d(input: torch.Tensor, output_size):
         output_size_2d = (1, output_size[0])
 
     # Call adaptive_avg_pool2d
-    output_4d = adaptive_avg_pool2d(input_4d, output_size_2d)
+    output_4d = _vendor_adaptive_avg_pool2d(input_4d, output_size_2d)
 
     # Reshape back: (N, C, 1, L_out) -> (N, C, L_out)
     return output_4d.squeeze(2)
