@@ -980,6 +980,7 @@ from flag_gems.ops.flash_attention_backward import (
     scaled_dot_product_efficient_attention_backward,
     scaled_dot_product_flash_attention_backward,
 )
+from flag_gems.ops.flash_attn_varlen import flash_attn_varlen_fun
 from flag_gems.ops.flatten_dense_tensors import flatten_dense_tensors
 from flag_gems.ops.flip import flip
 from flag_gems.ops.fliplr import fliplr
@@ -2970,6 +2971,7 @@ __all__ = [
     "fix_",
     "flash_attention_backward",
     "flash_attention_forward",
+    "flash_attn_varlen_fun",
     "flash_attn_varlen_func",
     "flash_attn_varlen_opt_func",
     "flatten_dense_tensors",
