@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -143,6 +145,53 @@ def _chunk_cat_kernel_nd(
     tl.store(output_ptr + out_idx, data, mask=mask)
 
 
+@libentry()
+@triton.jit
+def _chunk_cat_kernel_multi(
+    input_ptr,
+    output_ptr,
+    input_width,
+    chunk_width,
+    num_chunks,
+    tiles_per_chunk,
+    width_offset,
+    output_width,
+    CONJUGATE: tl.constexpr,
+    NEGATE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Copies one input tensor, one tile of a chunk row per program. In every chunk
+    the data follows that of the previous tensors along the last dimension. The
+    widths count real values: a complex tensor is passed as the interleaved real
+    and imaginary parts of its storage."""
+    pid = tl.program_id(0)
+    tile = pid % tiles_per_chunk
+    row = pid // tiles_per_chunk  # leading index * num_chunks + chunk index
+    before_idx = row // num_chunks
+    chunk_idx = row % num_chunks
+
+    after_idx = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = after_idx < chunk_width
+
+    # The last chunk is zero padded when the dimension is not a multiple of num_chunks.
+    chunk_start = chunk_idx * chunk_width
+    valid = mask & (after_idx < input_width - chunk_start)
+
+    # int64 bases: the output of several tensors can exceed the int32 range while
+    # every width still fits in it.
+    input_base = input_ptr + before_idx.to(tl.int64) * input_width + chunk_start
+    output_base = output_ptr + row.to(tl.int64) * output_width + width_offset
+
+    data = tl.load(input_base + after_idx, mask=valid, other=0.0)
+    # The storage of a view that carries a lazy conjugate or negative bit holds the
+    # values without the bit.
+    if CONJUGATE:
+        data = tl.where(valid & (after_idx % 2 == 1), -data, data)
+    if NEGATE:
+        data = tl.where(valid, -data, data)
+    tl.store(output_base + after_idx, data, mask=mask)
+
+
 def _chunk_cat_triton_1d(
     tensor: torch.Tensor, dim: int, num_chunks: int
 ) -> torch.Tensor:
@@ -236,11 +285,8 @@ def _chunk_cat_triton_nd(
     for i in range(dim + 1, tensor.ndim):
         stride_after *= tensor.shape[i]
 
-    output_shape = (
-        list(tensor.shape[:dim])
-        + [num_chunks, chunk_size]
-        + list(tensor.shape[dim + 1 :])
-    )
+    # ATen folds the dimensions after `dim` into the last output dimension.
+    output_shape = list(tensor.shape[:dim]) + [num_chunks, chunk_size * stride_after]
     output = torch.empty(output_shape, dtype=tensor.dtype, device=tensor.device)
 
     BLOCK = 1024
@@ -266,16 +312,8 @@ def _chunk_cat_triton(tensor: torch.Tensor, dim: int, num_chunks: int) -> torch.
     """Main Triton implementation for single tensor."""
     dim = dim % tensor.ndim
 
-    if tensor.numel() == 0:
-        # Return empty tensor with correct output shape
-        dim_size = tensor.shape[dim]
-        chunk_size = (dim_size + num_chunks - 1) // num_chunks if dim_size > 0 else 0
-        output_shape = (
-            list(tensor.shape[:dim])
-            + [num_chunks, chunk_size]
-            + list(tensor.shape[dim + 1 :])
-        )
-        return torch.empty(output_shape, dtype=tensor.dtype, device=tensor.device)
+    # The kernels index the input linearly.
+    tensor = contiguous(tensor)
 
     if tensor.ndim == 1:
         return _chunk_cat_triton_1d(tensor, dim, num_chunks)
@@ -283,6 +321,14 @@ def _chunk_cat_triton(tensor: torch.Tensor, dim: int, num_chunks: int) -> torch.
         return _chunk_cat_triton_2d(tensor, dim, num_chunks)
     else:
         return _chunk_cat_triton_nd(tensor, dim, num_chunks)
+
+
+def _chunk_width(tensor: torch.Tensor, dim: int, num_chunks: int) -> int:
+    """Elements of one chunk: its size along `dim` times the elements after `dim`."""
+    width = (tensor.shape[dim] + num_chunks - 1) // num_chunks
+    for size in tensor.shape[dim + 1 :]:
+        width *= size
+    return width
 
 
 def _chunk_cat_impl(
@@ -295,112 +341,119 @@ def _chunk_cat_impl(
     if num_chunks <= 0:
         raise ValueError(f"_chunk_cat(): num_chunks must be positive, got {num_chunks}")
 
-    ndim = tensors[0].ndim
+    first = tensors[0]
+    ndim = first.dim()
     if ndim == 0:
         raise ValueError("_chunk_cat(): expected tensors with at least 1 dimension")
     if dim < -ndim or dim >= ndim:
         raise IndexError(
             f"_chunk_cat(): dim {dim} out of range for tensor with {ndim} dimensions"
         )
-
-    if len(tensors) == 1:
-        return _chunk_cat_triton(tensors[0], dim, num_chunks)
-
-    # Multiple tensors case
-    # NOTE: The multi-tensor path uses PyTorch ops (chunk, cat, stack) rather than a
-    # custom Triton kernel. A fused Triton kernel for multi-tensor _chunk_cat is left
-    # as a future optimization.
     dim = dim % ndim
-    dim_size = tensors[0].shape[dim]
-    chunk_size = (dim_size + num_chunks - 1) // num_chunks
-    device = tensors[0].device
-    dtype = tensors[0].dtype
-    num_tensors = len(tensors)
 
-    # For multiple tensors, we:
-    # 1. Chunk each tensor into num_chunks pieces (padding as needed)
-    # 2. Concatenate corresponding chunks from each tensor
-
-    # First chunk each tensor
-    all_chunked = []
+    # ATen rejects these inputs.
     for tensor in tensors:
-        chunks = torch.chunk(tensor, num_chunks, dim=dim)
+        if tensor.numel() == 0:
+            raise ValueError("_chunk_cat(): expected non-empty tensors")
+        if tensor.dtype != first.dtype or tensor.device != first.device:
+            raise ValueError(
+                "_chunk_cat(): expected tensors with the same dtype and device"
+            )
+        if tensor.dim() <= dim:
+            raise IndexError(
+                f"_chunk_cat(): dim {dim} out of range for tensor with {tensor.dim()} dimensions"
+            )
+        if tuple(tensor.shape[:dim]) != tuple(first.shape[:dim]):
+            raise ValueError(
+                "_chunk_cat(): expected the same sizes of the dimensions before dim"
+            )
+    # A zero tensor has no storage to read. ATen fills its values in.
+    tensors = [
+        (
+            torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+            if tensor._is_zerotensor()
+            else tensor
+        )
+        for tensor in tensors
+    ]
+    first = tensors[0]
 
-        # Pad each chunk to chunk_size
-        padded_chunks = []
-        for chunk in chunks:
-            pad_shape = list(chunk.shape)
-            pad_shape[dim] = chunk_size - chunk.shape[dim]
-            if pad_shape[dim] > 0:
-                padding_tensor = torch.zeros(pad_shape, dtype=dtype, device=device)
-                chunk = torch.cat([chunk, padding_tensor], dim=dim)
-            padded_chunks.append(chunk)
+    # ATen splits every tensor into num_chunks chunks, folds the dimensions after `dim`
+    # into the last one and places the chunks of the tensors side by side along it.
+    with torch_device_fn.device(first.device):
+        # The flat kernels read the storage of the contiguous input: complex values and
+        # the lazy conjugate or negative bit of a view need the generic kernel.
+        if len(tensors) == 1 and not (
+            first.is_complex() or first.is_conj() or first.is_neg()
+        ):
+            return _chunk_cat_triton(first, dim, num_chunks)
+        return _chunk_cat_generic(tensors, dim, num_chunks)
 
-        # Stack to get [num_chunks, ...] shape
-        chunked = torch.stack(padded_chunks, dim=dim)
-        all_chunked.append(chunked)
 
-    # Now interleave: for each chunk index, concatenate tensors' chunks
-    # Result shape: [..., num_chunks, chunk_size * num_tensors, ...] (for dim > 0)
-    # For dim=0: [num_chunks, chunk_size * num_tensors * remaining]
+def _chunk_cat_generic(
+    tensors: List[torch.Tensor], dim: int, num_chunks: int
+) -> torch.Tensor:
+    """One launch per tensor, whatever its values or storage layout."""
+    first = tensors[0]
+    stride_before = 1
+    for size in first.shape[:dim]:
+        stride_before *= size
+    # A complex tensor is copied as the interleaved pairs of its real and imaginary parts.
+    parts = 2 if first.is_complex() else 1
+    widths = [parts * _chunk_width(tensor, dim, num_chunks) for tensor in tensors]
+    output_width = sum(widths)
 
-    if dim == 0:
-        # For dim=0: output shape is [num_chunks, chunk_size * num_tensors * remaining]
-        if ndim == 1:
-            remaining = 1
-        else:
-            remaining = 1
-            for i in range(1, ndim):
-                remaining *= tensors[0].shape[i]
-        output_shape = [num_chunks, chunk_size * num_tensors * remaining]
+    output_shape = list(first.shape[:dim]) + [num_chunks, output_width // parts]
+    output = torch.empty(output_shape, dtype=first.dtype, device=first.device)
+    output_buffer = torch.view_as_real(output.reshape(-1)) if parts == 2 else output
 
-        # Build output
-        output = torch.zeros(output_shape, dtype=dtype, device=device)
-
-        for chunk_idx in range(num_chunks):
-            for tensor_idx, chunk_data in enumerate(
-                [all_chunked[t][chunk_idx] for t in range(num_tensors)]
-            ):
-                # chunk_data has shape [chunk_size, ...] (remaining dims)
-                src_flat = chunk_data.flatten()
-                dst_start = chunk_idx * (
-                    chunk_size * num_tensors * remaining
-                ) + tensor_idx * (chunk_size * remaining)
-                dst_flat = output.view(-1)
-                dst_flat[dst_start : dst_start + len(src_flat)] = src_flat
-    else:
-        # For dim > 0: output shape inserts num_chunks at position dim, chunk_size * num_tensors at dim+1
-        output_shape = list(tensors[0].shape)
-        # Replace dimension dim with num_chunks, insert chunk_size * num_tensors at dim+1
-        new_shape = []
-        for i in range(ndim):
-            if i < dim:
-                new_shape.append(tensors[0].shape[i])
-            elif i == dim:
-                new_shape.append(num_chunks)
-            elif i == dim + 1:
-                new_shape.append(chunk_size * num_tensors)
-            else:
-                new_shape.append(tensors[0].shape[i])
-        output_shape = new_shape
-
-        output = torch.zeros(output_shape, dtype=dtype, device=device)
-
-        # Build output by iterating over chunks
-        for chunk_idx in range(num_chunks):
-            for tensor_idx in range(num_tensors):
-                chunk_data = all_chunked[tensor_idx][chunk_idx]
-
-                # Create index for output
-                output_idx = [slice(None)] * ndim
-                output_idx[dim] = chunk_idx
-                output_idx[dim + 1] = slice(
-                    tensor_idx * chunk_size, (tensor_idx + 1) * chunk_size
-                )
-
-                output[tuple(output_idx)] = chunk_data
+    width_offset = 0
+    for tensor, width in zip(tensors, widths):
+        tensor = contiguous(tensor)
+        # Triton reads the storage of a view as it is.
+        conjugate, negate = tensor.is_conj(), tensor.is_neg()
+        if parts == 2:
+            # view_as_real refuses a view that carries the conjugate bit: drop the
+            # bit from another alias and let the kernel negate the imaginary parts.
+            view = tensor.conj() if conjugate else tensor
+            tensor = torch.view_as_real(view.reshape(-1))
+        block = min(1024, triton.next_power_of_2(width))
+        tiles = triton.cdiv(width, block)
+        grid = (stride_before * num_chunks * tiles,)
+        _chunk_cat_kernel_multi[grid](
+            tensor,
+            output_buffer,
+            tensor.numel() // stride_before,
+            width,
+            num_chunks,
+            tiles,
+            width_offset,
+            output_width,
+            CONJUGATE=conjugate,
+            NEGATE=negate,
+            BLOCK_SIZE=block,
+        )
+        width_offset += width
 
     return output
+
+
+_INT32_MAX = 2**31 - 1
+
+
+def _storage_copy_suffices(tensors: List[torch.Tensor], num_chunks: int) -> bool:
+    """Whether copying the storage as it is, on the current device and with
+    32-bit offsets, gives the values of ATen. The vendor copies ask this
+    before they launch their own kernels."""
+    first = tensors[0]
+    return (
+        not any(
+            tensor.is_complex() or tensor.is_conj() or tensor.is_neg()
+            for tensor in tensors
+        )
+        and first.device.index == torch_device_fn.current_device()
+        and num_chunks * sum(tensor.numel() for tensor in tensors) <= _INT32_MAX
+    )
 
 
 def chunk_cat(tensors: List[torch.Tensor], dim: int, num_chunks: int) -> torch.Tensor:
