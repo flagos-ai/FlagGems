@@ -23034,6 +23034,7 @@ ops:
   labels:
   - aten
   - KernelGen
+  - NoCPU
   kind:
   - BLAS
   stages:
