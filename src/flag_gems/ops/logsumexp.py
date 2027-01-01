@@ -279,7 +279,9 @@ def logsumexp_backward_kernel_inner(
     grad_out = tl.load(grad_out_ptr + pid_m)
     row = pid_m.to(tl.int64) * N
     inp = tl.load(input_ptr + row + offsets, mask=mask, other=0.0)
-    grad_in = grad_out * tl.exp((inp - out).to(tl.float32)).to(grad_out.dtype)
+    grad_in = (grad_out.to(tl.float32) * tl.exp((inp - out).to(tl.float32))).to(
+        grad_out.dtype
+    )
     tl.store(grad_in_ptr + row + offsets, grad_in, mask=mask)
 
 
@@ -302,7 +304,9 @@ def logsumexp_backward_kernel_inner_wide(
     grad_out = tl.load(grad_out_ptr + pid_m)
     row = pid_m.to(tl.int64) * N
     inp = tl.load(input_ptr + row + offsets, mask=mask, other=0.0)
-    grad_in = grad_out * tl.exp((inp - out).to(tl.float32)).to(grad_out.dtype)
+    grad_in = (grad_out.to(tl.float32) * tl.exp((inp - out).to(tl.float32))).to(
+        grad_out.dtype
+    )
     tl.store(grad_in_ptr + row + offsets, grad_in, mask=mask)
 
 
@@ -335,9 +339,9 @@ def logsumexp_backward_kernel_non_inner(
     mask = (n_offsets[:, None] < N) & k_mask[None, :]
     offsets = pid_m.to(tl.int64) * N * K + n_offsets[:, None] * K + k_offsets[None, :]
     inp = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-    grad_in = grad_out[None, :] * tl.exp((inp - out[None, :]).to(tl.float32)).to(
-        grad_out.dtype
-    )
+    grad_in = (
+        grad_out[None, :].to(tl.float32) * tl.exp((inp - out[None, :]).to(tl.float32))
+    ).to(grad_out.dtype)
     tl.store(grad_in_ptr + offsets, grad_in, mask=mask)
 
 
@@ -373,9 +377,10 @@ def logsumexp_backward_kernel_strided_loop(
         mask = (n_offsets[:, None] < N) & k_mask[None, :]
         offsets = row_base + n_offsets[:, None] * K + k_offsets[None, :]
         inp = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-        grad_in = grad_out[None, :] * tl.exp((inp - out[None, :]).to(tl.float32)).to(
-            grad_out.dtype
-        )
+        grad_in = (
+            grad_out[None, :].to(tl.float32)
+            * tl.exp((inp - out[None, :]).to(tl.float32))
+        ).to(grad_out.dtype)
         tl.store(grad_in_ptr + offsets, grad_in, mask=mask)
 
 
@@ -413,7 +418,9 @@ def logsumexp_backward_kernel_multi_axis(
     grad_out = tl.load(grad_out_ptr + out_offset, mask=mask, other=0.0)
     out = tl.load(out_ptr + out_offset, mask=mask, other=0.0)
     inp = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-    grad_in = grad_out * tl.exp((inp - out).to(tl.float32)).to(grad_out.dtype)
+    grad_in = (grad_out.to(tl.float32) * tl.exp((inp - out).to(tl.float32))).to(
+        grad_out.dtype
+    )
     tl.store(grad_in_ptr + offsets, grad_in, mask=mask)
 
 
