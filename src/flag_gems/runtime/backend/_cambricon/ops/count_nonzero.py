@@ -116,8 +116,15 @@ def count_nonzero(x, dim=None):
         x = x.to_dense()
 
     if dim is not None:
-        assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
-        dim = dim % x.ndim
+        rank = max(x.ndim, 1)
+        assert -rank <= dim < rank, "Invalid dim"
+        if x.ndim == 0:
+            return count_nonzero(x)
+        dim %= rank
+        if x.numel() == 0:
+            reduced = list(x.shape)
+            del reduced[dim]
+            return torch.zeros(reduced, dtype=torch.int64, device=x.device)
         shape = x.shape
         BLOCK_SIZE = 2048
         numel = x.numel()
@@ -150,6 +157,8 @@ def count_nonzero(x, dim=None):
         x = x.contiguous().flatten()
         numel = x.numel()
 
+        if not numel:
+            return torch.zeros((), dtype=torch.int64, device=x.device)
         out = torch.zeros(1, dtype=torch.int32, device=x.device)
 
         BLOCK_SIZE = 1024 * 8

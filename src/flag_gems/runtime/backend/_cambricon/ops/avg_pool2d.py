@@ -94,6 +94,7 @@ def avg_pool2d_forward_kernel(
     dilation_w: tl.constexpr,
     # AvgPool specific parameters
     COUNT_INCLUDE_PAD: tl.constexpr,
+    CEIL_MODE: tl.constexpr,
     divisor_override,
     # Tiling meta-parameters
     BLOCK_H: tl.constexpr,
@@ -142,10 +143,19 @@ def avg_pool2d_forward_kernel(
                 divisor = tl.full(
                     (BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32
                 )
-            elif COUNT_INCLUDE_PAD:
+            elif COUNT_INCLUDE_PAD and not CEIL_MODE:
                 divisor = tl.full(
                     (BLOCK_H, BLOCK_W), kernel_h * kernel_w, dtype=tl.float32
                 )
+            elif COUNT_INCLUDE_PAD:
+                # Ceil-mode tails beyond the explicit padding are not part of the window.
+                valid_h = tl.minimum(
+                    kernel_h, in_h + 2 * padding_h - h_out_offsets[:, None] * stride_h
+                )
+                valid_w = tl.minimum(
+                    kernel_w, in_w + 2 * padding_w - w_out_offsets[None, :] * stride_w
+                )
+                divisor = (valid_h * valid_w).to(tl.float32)
             else:
                 divisor = count_acc.to(tl.float32)
 
@@ -213,6 +223,7 @@ def avg_pool2d_backward_kernel(
     dilation_w: tl.constexpr,
     # AvgPool specific parameters
     COUNT_INCLUDE_PAD: tl.constexpr,
+    CEIL_MODE: tl.constexpr,
     divisor_override,
     # Tiling meta-parameters
     BLOCK_H: tl.constexpr,
@@ -262,10 +273,19 @@ def avg_pool2d_backward_kernel(
                         divisor = tl.full(
                             (BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32
                         )
-                    elif COUNT_INCLUDE_PAD:
+                    elif COUNT_INCLUDE_PAD and not CEIL_MODE:
                         divisor = tl.full(
                             (BLOCK_H, BLOCK_W), kernel_h * kernel_w, dtype=tl.float32
                         )
+                    elif COUNT_INCLUDE_PAD:
+                        # Ceil-mode tails beyond the explicit padding are not part of the window.
+                        valid_h = tl.minimum(
+                            kernel_h, in_h + 2 * padding_h - h_out * stride_h
+                        )
+                        valid_w = tl.minimum(
+                            kernel_w, in_w + 2 * padding_w - w_out * stride_w
+                        )
+                        divisor = (valid_h * valid_w).to(tl.float32)
                     else:
                         h_start = h_out * stride_h - padding_h
                         w_start = w_out * stride_w - padding_w
@@ -410,6 +430,7 @@ def avg_pool2d(
         dilation_h,
         dilation_w,
         COUNT_INCLUDE_PAD=count_include_pad,
+        CEIL_MODE=ceil_mode,
         divisor_override=divisor_override if divisor_override is not None else 0.0,
     )
 
@@ -478,6 +499,7 @@ def avg_pool2d_backward(
         dilation_h,
         dilation_w,
         COUNT_INCLUDE_PAD=count_include_pad,
+        CEIL_MODE=ceil_mode,
         divisor_override=divisor_override if divisor_override is not None else 0.0,
     )
 

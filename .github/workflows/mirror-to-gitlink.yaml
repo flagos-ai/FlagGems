@@ -26,6 +26,6 @@ permissions:
 jobs:
   mirror:
     if: github.repository == 'flagos-ai/FlagGems'
-    uses: flagos-ai/build-infra/.github/workflows/mirror-to-gitlink.yaml@main
+    uses: flagos-ai/build-infra/.github/workflows/mirror-to-gitlink.yaml@82646106a1448ae4b50e2218728ccb28b0c5f231 # main
     secrets:
       GITLINK_SSH_KEY: ${{ secrets.GITLINK_SSH_KEY }}
