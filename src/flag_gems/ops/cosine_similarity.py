@@ -51,6 +51,20 @@ def cosine_similarity_kernel(
         + tl.arange(0, BLOCK_M).to(tl.int64)[:, None]
     )
     row_mask = pid < N
+    max1 = tl.zeros([BLOCK_M], dtype=acc_dtype)
+    max2 = tl.zeros([BLOCK_M], dtype=acc_dtype)
+    for start in range(0, D, BLOCK_D):
+        cols = start + tl.arange(0, BLOCK_D)[None, :]
+        col_mask = cols < D
+        mask = row_mask & col_mask
+        a = tl.load(x1_ptr + pid * D + cols, mask=mask, other=0.0).to(acc_dtype)
+        b = tl.load(x2_ptr + pid * D + cols, mask=mask, other=0.0).to(acc_dtype)
+        max1 = tl.maximum(max1, tl.max(tl.where(mask, tl.abs(a), 0.0), axis=1))
+        max2 = tl.maximum(max2, tl.max(tl.where(mask, tl.abs(b), 0.0), axis=1))
+
+    scale1 = tl.where(max1 > 0.0, max1, 1.0)
+    scale2 = tl.where(max2 > 0.0, max2, 1.0)
+
     dot = tl.zeros([BLOCK_M], dtype=acc_dtype)
     norm1 = tl.zeros([BLOCK_M], dtype=acc_dtype)
     norm2 = tl.zeros([BLOCK_M], dtype=acc_dtype)
@@ -58,15 +72,21 @@ def cosine_similarity_kernel(
         cols = tl.arange(0, BLOCK_D).to(tl.int64)[None, :] + start
         col_mask = cols < D
         mask = row_mask & col_mask
-        a = tl.load(x1_ptr + pid * D + cols, mask=mask, other=0.0).to(acc_dtype)
-        b = tl.load(x2_ptr + pid * D + cols, mask=mask, other=0.0).to(acc_dtype)
+        a = (
+            tl.load(x1_ptr + pid * D + cols, mask=mask, other=0.0).to(acc_dtype)
+            / scale1[:, None]
+        )
+        b = (
+            tl.load(x2_ptr + pid * D + cols, mask=mask, other=0.0).to(acc_dtype)
+            / scale2[:, None]
+        )
         dot += tl.sum(tl.where(mask, a * b, 0.0), axis=1)
         norm1 += tl.sum(tl.where(mask, a * a, 0.0), axis=1)
         norm2 += tl.sum(tl.where(mask, b * b, 0.0), axis=1)
     # torch clamps each L2 norm independently by eps before dividing:
     # cos = dot / (max(||x1||, eps) * max(||x2||, eps)).
-    denom1 = tl.maximum(tl.sqrt(norm1), eps)
-    denom2 = tl.maximum(tl.sqrt(norm2), eps)
+    denom1 = tl.maximum(tl.sqrt(norm1), eps / scale1)
+    denom2 = tl.maximum(tl.sqrt(norm2), eps / scale2)
     out = dot / (denom1 * denom2)
     tl.store(out_ptr + pid, out[:, None].to(out_ptr.type.element_ty), row_mask)
 
