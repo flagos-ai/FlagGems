@@ -39,6 +39,23 @@ SHAPES = [
     (8, 32, 56, 56),
 ]
 
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+def _klx_grid_sampler_2d_backward_ref(input, grid, grad_output):
+    """Device baseline for kunlunxin where aten::cudnn_grid_sampler_backward
+    has no kernel.
+
+    cuDNN exposes only one configuration (bilinear, zero padding,
+    align_corners=True), which is exactly aten::grid_sampler_2d_backward with
+    those fixed options -- the same reference the accuracy test uses.  The op
+    is a native XPU kernel (not a FlagGems implementation), so it is a fair
+    device baseline.
+    """
+    return torch.ops.aten.grid_sampler_2d_backward(
+        grad_output, input, grid, 0, 0, True, [True, True]
+    )
+
 
 class GridSamplerBackwardBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
@@ -88,7 +105,11 @@ class GridSamplerBackwardBenchmark(base.Benchmark):
 def test_cudnn_grid_sampler_backward():
     bench = GridSamplerBackwardBenchmark(
         op_name="cudnn_grid_sampler_backward",
-        torch_op=torch.ops.aten.cudnn_grid_sampler_backward,
+        torch_op=(
+            _klx_grid_sampler_2d_backward_ref
+            if _IS_KUNLUNXIN
+            else torch.ops.aten.cudnn_grid_sampler_backward
+        ),
         dtypes=GRID_SAMPLER_BACKWARD_DTYPES,
     )
     bench.set_gems(flag_gems.cudnn_grid_sampler_backward)
@@ -123,7 +144,11 @@ def test_cudnn_grid_sampler_backward_out():
 
     bench = GridSamplerBackwardBenchmark(
         op_name="cudnn_grid_sampler_backward_out",
-        torch_op=_bind_outs(torch.ops.aten.cudnn_grid_sampler_backward.out),
+        torch_op=(
+            _klx_grid_sampler_2d_backward_ref
+            if _IS_KUNLUNXIN
+            else _bind_outs(torch.ops.aten.cudnn_grid_sampler_backward.out)
+        ),
         dtypes=GRID_SAMPLER_BACKWARD_DTYPES,
     )
     bench.set_gems(_bind_outs(flag_gems.cudnn_grid_sampler_backward_out))
