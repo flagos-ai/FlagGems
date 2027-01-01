@@ -24,8 +24,20 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.libentry import LibTuner
 
 logger = logging.getLogger(__name__)
+
+
+class _AddmmTuner(LibTuner.get("default")):
+    def _bench(self, a, b, bias, out, *args, config, **meta):
+        # addmm_ and addmm(out=bias) read the previous result as the next
+        # trial's bias. Only the selected launch may update the caller's buffer.
+        if bias.data_ptr() == out.data_ptr():
+            out = torch.empty_strided(
+                out.shape, out.stride(), dtype=out.dtype, device=out.device
+            )
+        return super()._bench(a, b, bias, out, *args, config=config, **meta)
 
 
 @triton.jit
@@ -43,6 +55,7 @@ def _accumulate_dot(
 
 @libentry()
 @libtuner(
+    policy=_AddmmTuner,
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K", "stride_am", "stride_bk"],
     strategy=["align32", "align32", "align32", "align32", "align32"],
