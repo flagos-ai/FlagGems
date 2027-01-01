@@ -74,3 +74,117 @@ def test_linalg_solve_batched(batch_shape, n, k, dtype):
     res_out = torch.linalg.solve(A, B)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# ``torch.linalg.solve`` also takes a vector B and a complex system.
+LINALG_SOLVE_OTHER_FORM_DTYPES = [
+    pytest.param(torch.float32, id="float32"),
+    pytest.param(torch.float64, marks=utils._SKIP_FP64, id="float64"),
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX, id="complex64"),
+]
+
+# A backend that replaces ``linalg_solve`` with an implementation of its own keeps
+# that implementation: these tests are about the generic entry.
+_generic_entry = pytest.mark.skipif(
+    "runtime.backend" in flag_gems.linalg_solve.__module__,
+    reason="this backend replaces linalg_solve with its own implementation",
+)
+
+
+def _random(shape, dtype):
+    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if not dtype.is_complex:
+        return real.to(dtype)
+    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return torch.complex(real, imag).to(dtype)
+
+
+def _system(shape_a, shape_b, dtype):
+    """A well-conditioned A of the given shape, and a right-hand side B."""
+    a = _random(shape_a, dtype)
+    n = shape_a[-1]
+    eye = torch.eye(n, dtype=dtype, device=flag_gems.device)
+    return a @ a.mH + n * eye, _random(shape_b, dtype)
+
+
+@_generic_entry
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("dtype", LINALG_SOLVE_OTHER_FORM_DTYPES)
+@pytest.mark.parametrize(
+    "shape_a, shape_b", [((8, 8), (8,)), ((3, 8, 8), (3, 8)), ((3, 8, 8), (8,))]
+)
+def test_linalg_solve_vector(shape_a, shape_b, dtype):
+    torch.manual_seed(20261229)
+    A, B = _system(shape_a, shape_b, dtype)
+    ref_out = torch.linalg.solve(
+        utils.to_reference(A, True), utils.to_reference(B, True)
+    )
+    res_out = flag_gems.linalg_solve(A, B)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@_generic_entry
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("dtype", LINALG_SOLVE_OTHER_FORM_DTYPES)
+@pytest.mark.parametrize("shape_a, shape_b", [((8, 8), (3, 8)), ((3, 8, 8), (3, 3, 8))])
+def test_linalg_solve_left_false(shape_a, shape_b, dtype):
+    torch.manual_seed(20261230)
+    A, B = _system(shape_a, shape_b, dtype)
+    ref_out = torch.linalg.solve(
+        utils.to_reference(A, True), utils.to_reference(B, True), left=False
+    )
+    res_out = flag_gems.linalg_solve(A, B, left=False)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.linalg_solve
+def test_linalg_solve_other_form_with_gradient_keeps_raising():
+    # The solution of the kernel carries no gradient, so a call that needs one
+    # is refused as before instead of losing its gradient on the way.
+    A, vector = _system((8, 8), (8,), torch.float32)
+    A, vector = A.requires_grad_(), vector.requires_grad_()
+    with pytest.raises(ValueError, match="at least 2D"):
+        flag_gems.linalg_solve(A, vector)
+    with pytest.raises(NotImplementedError, match="not yet supported"):
+        flag_gems.linalg_solve(
+            A, torch.randn(3, 8, device=flag_gems.device), left=False
+        )
+
+
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("form", ["vector", "left_false"])
+def test_linalg_solve_singular_raises(form):
+    """A singular system raises on the newly routed forms, as torch.linalg.solve does.
+
+    The matrix form keeps the kernel of this entry and with it the behaviour of
+    `master` for a singular matrix.
+    """
+    n = 6
+    A = _system((n, n), (n,), torch.float32)[0]
+    singular = A.clone()
+    singular[-1] = 0.0
+    vector = torch.randn((n,), device=flag_gems.device)
+    wide = torch.randn((5, n), device=flag_gems.device)
+    call = {
+        "vector": lambda: flag_gems.linalg_solve(singular, vector),
+        "left_false": lambda: flag_gems.linalg_solve(singular, wide, left=False),
+    }[form]
+    with pytest.raises(torch.linalg.LinAlgError):
+        call()
+
+
+@pytest.mark.linalg_solve
+def test_linalg_solve_empty_broadcast_batch():
+    """A zero-sized broadcast batch answers an empty result, on either side."""
+    A = _system((4, 4), (4,), torch.float32)[0]
+    left_B = torch.randn((0, 4, 3), device=flag_gems.device)
+    right_B = torch.randn((0, 3, 4), device=flag_gems.device)
+
+    res = flag_gems.linalg_solve(A, left_B)
+    assert res.shape == (0, 4, 3)
+    res = flag_gems.linalg_solve(A, right_B, left=False)
+    assert res.shape == (0, 3, 4)
