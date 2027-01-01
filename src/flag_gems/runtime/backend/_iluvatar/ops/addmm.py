@@ -49,7 +49,7 @@ def _accumulate_dot(
     prune_configs_by={
         "early_config_prune": early_config_prune,
         "perf_model": estimate_matmul_time,
-        "top_k": 15,
+        "top_k": 64,
     },
     warmup=5,
     rep=10,
@@ -126,20 +126,20 @@ def addmm_kernel(
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
 
-    # Wrapping the row/column offsets keeps every K-loop load in range without
-    # an M/N mask; the store mask discards the duplicated tail lanes.
+    # Mask out-of-range rows/columns instead of wrapping with modulo and
+    # telling the compiler that wrapped offsets are contiguous/multiples.
+    # Those hints are false when a tile crosses M or N (for example M=1,
+    # N=4) and can make a wider top_k shortlist select a miscompiled config.
+    mask_m = offs_m < M
+    mask_n = offs_n < N
     if UPGRADE_A_OFFS:
-        ram = (tl.max_contiguous(tl.multiple_of(offs_m % M, BLOCK_M), BLOCK_M)).to(
-            tl.int64
-        )
+        ram = offs_m.to(tl.int64)
     else:
-        ram = tl.max_contiguous(tl.multiple_of(offs_m % M, BLOCK_M), BLOCK_M)
+        ram = offs_m
     if UPGRADE_B_OFFS:
-        rbn = (tl.max_contiguous(tl.multiple_of(offs_n % N, BLOCK_N), BLOCK_N)).to(
-            tl.int64
-        )
+        rbn = offs_n.to(tl.int64)
     else:
-        rbn = tl.max_contiguous(tl.multiple_of(offs_n % N, BLOCK_N), BLOCK_N)
+        rbn = offs_n
 
     a_ptrs = A + ram[:, None] * stride_am + offs_k[None, :] * stride_ak
     b_ptrs = B + offs_k[:, None] * stride_bk + rbn[None, :] * stride_bn
@@ -151,8 +151,8 @@ def addmm_kernel(
     if HAS_K:
         if EVEN_K:
             for k in range(0, tl.cdiv(K, BLOCK_K)):
-                a = tl.load(a_ptrs)
-                b = tl.load(b_ptrs)
+                a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+                b = tl.load(b_ptrs, mask=mask_n[None, :], other=0.0)
                 accumulator = _accumulate_dot(
                     accumulator,
                     a,
@@ -164,8 +164,8 @@ def addmm_kernel(
         else:
             loop_num = tl.cdiv(K, BLOCK_K) - 1
             for k in range(0, loop_num):
-                a = tl.load(a_ptrs)
-                b = tl.load(b_ptrs)
+                a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+                b = tl.load(b_ptrs, mask=mask_n[None, :], other=0.0)
                 accumulator = _accumulate_dot(
                     accumulator,
                     a,
@@ -176,8 +176,16 @@ def addmm_kernel(
                 b_ptrs += BLOCK_K * stride_bk
 
             k_remaining = K - loop_num * BLOCK_K
-            a = tl.load(a_ptrs, mask=offs_k[None, :] < k_remaining, other=0.0)
-            b = tl.load(b_ptrs, mask=offs_k[:, None] < k_remaining, other=0.0)
+            a = tl.load(
+                a_ptrs,
+                mask=mask_m[:, None] & (offs_k[None, :] < k_remaining),
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptrs,
+                mask=mask_n[None, :] & (offs_k[:, None] < k_remaining),
+                other=0.0,
+            )
             accumulator = _accumulate_dot(
                 accumulator,
                 a,
@@ -225,8 +233,16 @@ def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
     # Preserve row- and column-contiguous matrices; materialize general views.
     if mat1.stride(0) > 1 and mat1.stride(1) > 1:
         mat1 = mat1.contiguous()
-    if mat2.stride(0) > 1 and mat2.stride(1) > 1:
-        mat2 = mat2.contiguous()
+    # The tuned row-major-B path can miscompute when B's row stride is not
+    # vector-aligned or N is narrower than the smallest BLOCK_N. Materialize
+    # those layouts as column-major, matching the transposed-B cases that pass.
+    # Keep large aligned row-major B (including N=K=4096) on the fast path.
+    if (
+        mat2.stride(1) == 1
+        and mat2.stride(0) > 1
+        and (N < 32 or mat2.stride(0) % 16 != 0)
+    ):
+        mat2 = mat2.t().contiguous().t()
     if out is None:
         out = torch.empty((M, N), device=mat1.device, dtype=mat1.dtype)
     else:
