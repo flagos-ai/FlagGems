@@ -343,3 +343,17 @@ def test_std_backward_real_degenerate_dof(dim, count, extra_correction):
             expected, reference, torch.full_like(expected, value), retain_graph=True
         )
         utils.gems_assert_equal(grad.cpu(), want, equal_nan=True)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "shape",
+    [(2048, 32), (4096, 64), (2048, 129), (1024, 512), (4, 65536), (16, 40000)],
+)
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
+@pytest.mark.parametrize("correction", [0, 1])
+def test_std_short_batch_and_wide_split(shape, dtype, correction):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.std(utils.to_reference(inp, True), dim=-1, correction=correction)
+    res_out = flag_gems.std(inp, dim=-1, correction=correction)
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[-1])
