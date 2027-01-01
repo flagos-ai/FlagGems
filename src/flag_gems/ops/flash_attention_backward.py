@@ -298,7 +298,10 @@ def _flash_attn_bwd_dq_fused(
                 mask=mask_m[:, None] & mask_n[None, :],
                 other=0.0,
             )
-            s = s + bias_block.to(tl.float32)
+            if bias_block.dtype == tl.int1:
+                s = tl.where(bias_block, s, -float("inf"))
+            else:
+                s = s + bias_block.to(tl.float32)
 
         dist = offs_m[:, None] - offs_n_c[None, :]
         mask_s = mask_m[:, None] & mask_n[None, :]
@@ -557,7 +560,10 @@ def _flash_attn_bwd_dkv(
                 mask=mask_m[:, None] & mask_n[None, :],
                 other=0.0,
             )
-            s = s + bias_block.to(tl.float32)
+            if bias_block.dtype == tl.int1:
+                s = tl.where(bias_block, s, -float("inf"))
+            else:
+                s = s + bias_block.to(tl.float32)
 
         dist = offs_m_c[:, None] - offs_n[None, :]
         mask_s = mask_m[:, None] & mask_n[None, :]
@@ -1193,7 +1199,7 @@ def flash_attn_backward(
     Out = Out.contiguous()
     dOut = dOut.contiguous()
     L = L.contiguous()
-    if has_bias:
+    if has_bias and (is_varlen or do_bias_grad):
         attn_bias = attn_bias.contiguous()
 
     bias_ptr = attn_bias if has_bias else Q
@@ -2633,6 +2639,9 @@ def scaled_dot_product_efficient_attention_backward(
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
     bias_req_grad = need_dbias and (attn_bias is not None)
+    if attn_bias is not None:
+        bias_shape = attn_bias.shape
+        attn_bias = attn_bias.expand(*query.shape[:3], key.shape[2])
 
     dQ_bshd, dK_bshd, dV_bshd, dBias = flash_attn_backward(
         grad_out_bshd,
@@ -2669,4 +2678,8 @@ def scaled_dot_product_efficient_attention_backward(
     if not need_dbias:
         dBias = None
 
+    if dBias is not None and dBias.shape != bias_shape:
+        from flag_gems.ops.sum_to_size import sum_to_size
+
+        dBias = sum_to_size(dBias, bias_shape)
     return dQ_bhsd, dK_bhsd, dV_bhsd, dBias
