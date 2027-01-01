@@ -567,6 +567,9 @@ def batch_norm_forward_kernel(
 
         running_mean = tl.load(running_mean_pointer)
         running_var = tl.load(running_var_pointer)
+        # Ensure all warps finish reading the old running statistics before
+        # the predicated scalar stores overwrite the same addresses.
+        tl.debug_barrier()
 
         n = batch_dim * spatial_dim
         tl.store(running_mean_pointer, (1 - momentum) * running_mean + momentum * mean)
