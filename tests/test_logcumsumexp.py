@@ -563,3 +563,25 @@ def test_kunlun_logcumsumexp_out_alias_and_invalid_dim(shape, dim):
     with pytest.raises(IndexError):
         flag_gems.logcumsumexp_out(x, bad, out=out)
     utils.gems_assert_equal(out.cpu(), torch.full((3,), -17.0))
+
+
+@pytest.mark.logcumsumexp
+@pytest.mark.parametrize(
+    "shape,dim",
+    [((2,), 0), ((2, 2), 0), ((2, 2), 1)],
+)
+def test_logcumsumexp_large_later_value_keeps_early_prefix(shape, dim):
+    """A huge later value must not erase finite earlier prefixes (Issue #9408)."""
+    if shape == (2,):
+        values = [0.0, 1000.0]
+    elif dim == 0:
+        values = [[0.0, 0.0], [1000.0, 1000.0]]
+    else:
+        values = [[0.0, 1000.0], [0.0, 1000.0]]
+    x = torch.tensor(values, dtype=torch.float32, device=flag_gems.device)
+    if tuple(x.shape) != shape:
+        x = x.reshape(shape)
+    expected = torch.logcumsumexp(x.cpu(), dim)
+    actual = flag_gems.logcumsumexp(x, dim)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
