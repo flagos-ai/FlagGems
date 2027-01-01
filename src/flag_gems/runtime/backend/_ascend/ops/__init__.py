@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .. import native_runtime
+from .__iand__ import __iand___scalar
 from .__ilshift__ import __ilshift__
 from ._adaptive_avg_pool3d_backward import (
     _adaptive_avg_pool3d_backward,
@@ -720,6 +721,7 @@ from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
 __all__ = [
+    "__iand___scalar",
     "__ilshift__",
     "_adaptive_avg_pool3d",
     "_adaptive_avg_pool3d_backward",
