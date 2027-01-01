@@ -18,15 +18,9 @@ import torch
 import flag_gems.testing as fg_testing
 from flag_gems import combine_topk_swa_indices
 
-try:
-    from vllm.v1.attention.ops.deepseek_v4_ops import (
-        combine_topk_swa_indices as vllm_combine_topk_swa_indices,
-    )
+from .deepseek_v4_ref import get_vllm_reference
 
-    _HAS_VLLM_COMBINE_TOPK_SWA_INDICES = True
-except Exception:
-    vllm_combine_topk_swa_indices = None
-    _HAS_VLLM_COMBINE_TOPK_SWA_INDICES = False
+vllm_combine_topk_swa_indices = get_vllm_reference("combine_topk_swa_indices")
 
 
 @pytest.mark.parametrize(
@@ -134,8 +128,8 @@ def test_combine_topk_swa_indices_accuracy(
 
 @pytest.mark.combine_topk_swa_indices
 @pytest.mark.skipif(
-    (not torch.cuda.is_available()) or (not _HAS_VLLM_COMBINE_TOPK_SWA_INDICES),
-    reason="requires cuda and vllm deepseek_v4_ops.combine_topk_swa_indices",
+    (not torch.cuda.is_available()) or (vllm_combine_topk_swa_indices is None),
+    reason="requires cuda and a vLLM combine_topk_swa_indices reference",
 )
 def test_combine_topk_swa_indices_vllm_accuracy():
     device = "cuda"

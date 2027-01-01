@@ -20,17 +20,16 @@ import yaml
 
 from flag_gems import compute_global_topk_indices_and_lens
 
-try:
-    from vllm.v1.attention.ops.deepseek_v4_ops import (
-        compute_global_topk_indices_and_lens as vllm_compute_global_topk_indices_and_lens,
-    )
-
-    _HAS_VLLM_COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS = True
-except Exception:
-    vllm_compute_global_topk_indices_and_lens = None
-    _HAS_VLLM_COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS = False
-
 from .. import base
+
+if __package__ == "flaggems_benchmark.deprecated":
+    from flaggems_tests.deprecated.deepseek_v4_ref import get_vllm_reference
+else:
+    from tests.deprecated.deepseek_v4_ref import get_vllm_reference
+
+vllm_compute_global_topk_indices_and_lens = get_vllm_reference(
+    "compute_global_topk_indices_and_lens"
+)
 
 
 class ComputeGlobalTopkIndicesAndLensBenchmark(base.Benchmark):
@@ -136,8 +135,8 @@ class ComputeGlobalTopkIndicesAndLensBenchmark(base.Benchmark):
 
 @pytest.mark.skipif(
     (not torch.cuda.is_available())
-    or (not _HAS_VLLM_COMPUTE_GLOBAL_TOPK_INDICES_AND_LENS),
-    reason="requires cuda and vllm deepseek_v4_ops.compute_global_topk_indices_and_lens",
+    or (vllm_compute_global_topk_indices_and_lens is None),
+    reason="requires cuda and a vLLM compute_global_topk_indices_and_lens reference",
 )
 @pytest.mark.compute_global_topk_indices_and_lens
 def test_compute_global_topk_indices_and_lens_benchmark():

@@ -17,17 +17,14 @@ import torch
 
 from flag_gems import fused_q_kv_rmsnorm
 
-try:
-    from vllm.v1.attention.ops.deepseek_v4_ops import (
-        fused_q_kv_rmsnorm as vllm_fused_q_kv_rmsnorm,
-    )
-
-    _HAS_VLLM_FUSED_Q_KV_RMSNORM = True
-except Exception:
-    vllm_fused_q_kv_rmsnorm = None
-    _HAS_VLLM_FUSED_Q_KV_RMSNORM = False
-
 from .. import base
+
+if __package__ == "flaggems_benchmark.deprecated":
+    from flaggems_tests.deprecated.deepseek_v4_ref import get_vllm_reference
+else:
+    from tests.deprecated.deepseek_v4_ref import get_vllm_reference
+
+vllm_fused_q_kv_rmsnorm = get_vllm_reference("fused_q_kv_rmsnorm")
 
 
 class FusedQKVRMSNormBenchmark(base.Benchmark):
@@ -61,8 +58,8 @@ class FusedQKVRMSNormBenchmark(base.Benchmark):
 
 
 @pytest.mark.skipif(
-    (not torch.cuda.is_available()) or (not _HAS_VLLM_FUSED_Q_KV_RMSNORM),
-    reason="requires cuda and vllm deepseek_v4_ops.fused_q_kv_rmsnorm",
+    (not torch.cuda.is_available()) or (vllm_fused_q_kv_rmsnorm is None),
+    reason="requires cuda and a vLLM fused_q_kv_rmsnorm reference",
 )
 def test_fused_q_kv_rmsnorm_benchmark():
     FusedQKVRMSNormBenchmark().run()
