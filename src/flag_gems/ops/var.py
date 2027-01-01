@@ -18,23 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
-
-@triton.jit
-def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    count = count_x + count_y
-    _count = tl.maximum(count, 1)
-    mc_x = mean_x * count_x
-    mc_y = mean_y * count_y
-    mean = (mc_x + mc_y) / _count
-    M = M_x + mc_x * mean_x + M_y + mc_y * mean_y - count * mean * mean
-    return mean, count, M
+_MAX_GRID_X = 65535
 
 
 @libentry()
@@ -47,30 +37,29 @@ def var_welford_kernel(
     correction,
     BLOCK_N: tl.constexpr,
 ):
-    # One row per program to avoid autotune correctness issues on some backends.
-    pid = ext.program_id(0)
-    X = X + pid * N
-    Var = Var + pid
+    # Grid-stride over rows so launch grid.x stays within backend limits (e.g.
+    # Ascend coreDim <= 65535); when M <= _MAX_GRID_X each program handles 1 row.
+    for row in range(ext.program_id(0), M, tl.num_programs(0)):
+        row_x = X + row * N
 
-    # Two-pass approach using tl.sum to avoid tl.reduce correctss issues.
-    _sum = tl.zeros([BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)
-        mask = cols < N
-        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += x
-    mean = tl.sum(_sum) / N
+        # Two-pass approach using tl.sum to avoid tl.reduce correctness issues.
+        _sum = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            x = tl.load(row_x + cols, mask, other=0.0).to(tl.float32)
+            _sum += x
+        mean = tl.sum(_sum) / N
 
-    _acc = tl.zeros([BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)
-        mask = cols < N
-        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        diff = tl.where(mask, x - mean, 0.0)
-        _acc += diff * diff
-    var = tl.sum(_acc) / (N - correction)
-    # Write var
-    tl.store(Var, var)
+        _acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            x = tl.load(row_x + cols, mask, other=0.0).to(tl.float32)
+            diff = tl.where(mask, x - mean, 0.0)
+            _acc += diff * diff
+        var = tl.sum(_acc) / tl.maximum(N - correction, 0.0)
+        tl.store(Var + row, var)
 
 
 @libentry()
@@ -97,7 +86,8 @@ def var_kernel_1(
 
     count = tl.sum(mask.to(tl.float32))
     average = tl.sum(x) / count
-    acc = tl.sum(x * x) - count * average * average
+    diff = tl.where(mask, x - average, 0.0)
+    acc = tl.sum(diff * diff)
 
     tl.store(Average, average)
     tl.store(Acc, acc)
@@ -105,7 +95,6 @@ def var_kernel_1(
 
 
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("var_mean"))
 @triton.jit(do_not_specialize=["correction"])
 def var_kernel_2(
     Acc,
@@ -117,18 +106,34 @@ def var_kernel_2(
     BLOCK_NUM,
     BLOCK_N: tl.constexpr,
 ):
-    offset = tl.arange(0, BLOCK_N)
-    mask = offset < BLOCK_NUM
-    Acc = Acc + offset
-    Average = Average + offset
-    Count = Count + offset
-    acc = tl.load(Acc, mask, other=0.0).to(tl.float32)
-    average = tl.load(Average, mask, other=0.0).to(tl.float32)
-    count = tl.load(Count, mask, other=0.0).to(tl.float32)
+    # Pivot on the first block's mean so equal partial means merge to an exact
+    # zero M2 instead of a rounding-error residue.
+    ref = tl.load(Average, mask=BLOCK_NUM > 0, other=0.0).to(tl.float32)
 
-    mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_func)
+    # Stream in fixed-size chunks with single-source tl.sum reductions (avoids
+    # multi-source tl.reduce and keeps UB usage bounded on Ascend).
+    total_count = tl.zeros((), dtype=tl.float32)
+    mean_diff = tl.zeros((), dtype=tl.float32)
+    for start in range(0, BLOCK_NUM, BLOCK_N):
+        offset = start + tl.arange(0, BLOCK_N)
+        mask = offset < BLOCK_NUM
+        average = tl.load(Average + offset, mask=mask, other=0.0).to(tl.float32)
+        count = tl.load(Count + offset, mask=mask, other=0.0).to(tl.float32)
+        total_count += tl.sum(count, axis=0)
+        mean_diff += tl.sum((average - ref) * count, axis=0)
+    mean = ref + mean_diff / tl.maximum(total_count, 1.0)
 
-    var = nvar / (N - correction)
+    nvar = tl.zeros((), dtype=tl.float32)
+    for start in range(0, BLOCK_NUM, BLOCK_N):
+        offset = start + tl.arange(0, BLOCK_N)
+        mask = offset < BLOCK_NUM
+        acc = tl.load(Acc + offset, mask=mask, other=0.0).to(tl.float32)
+        average = tl.load(Average + offset, mask=mask, other=0.0).to(tl.float32)
+        count = tl.load(Count + offset, mask=mask, other=0.0).to(tl.float32)
+        delta = tl.where(count > 0, average - mean, 0.0)
+        nvar += tl.sum(acc + count * delta * delta, axis=0)
+
+    var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Var, var)
 
 
@@ -136,6 +141,8 @@ def var(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR")
     if correction is None:
         correction = 1.0
+    else:
+        correction = float(correction)
 
     if dim is None or len(dim) == x.ndim:
         dim = list(range(x.ndim))
@@ -150,7 +157,9 @@ def var(x, dim=None, *, correction=None, keepdim=False):
 
         with torch_device_fn.device(x.device):
             var_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
-            var_kernel_2[(1,)](acc, average, count, var, N, correction, BLOCK_NUM)
+            var_kernel_2[(1,)](
+                acc, average, count, var, N, correction, BLOCK_NUM, BLOCK_N=BLOCK_N
+            )
     else:
         shape = list(x.shape)
         dim = [d % x.ndim for d in dim]
@@ -163,7 +172,7 @@ def var(x, dim=None, *, correction=None, keepdim=False):
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
 
         BLOCK_N = 1024
-        grid = (M,)
+        grid = (min(M, _MAX_GRID_X),)
         with torch_device_fn.device(x.device):
             var_welford_kernel[grid](x, var, M, N, correction, BLOCK_N=BLOCK_N)
 
