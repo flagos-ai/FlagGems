@@ -21,8 +21,11 @@ import triton.language as tl
 
 from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.torch_autograd_rules import fmin_fmax_tie_rule
 
 logger = logging.getLogger(__name__)
+
+TIE_RULE = fmin_fmax_tie_rule()
 
 
 @triton.jit
@@ -97,18 +100,41 @@ def _prepare_inputs(a, b, out=None):
 
 @triton.jit
 def fmax_backward_kernel(
-    x_ptr, y_ptr, grad_ptr, dx_ptr, dy_ptr, n_elements, BLOCK_SIZE: tl.constexpr
+    x_ptr,
+    y_ptr,
+    grad_ptr,
+    dx_ptr,
+    dy_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    RULE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask, other=0)
     y = tl.load(y_ptr + offsets, mask=mask, other=0)
     grad = tl.load(grad_ptr + offsets, mask=mask, other=0)
-    # ATen assigns ties (including two NaNs) to self and ignores a single NaN.
+    # PyTorch gives the gradient to the larger value, else to the input that is
+    # not NaN; two NaNs go to self.
     choose_self = (x >= y) | (y != y)
     choose_self = choose_self & (x == x) | ((x != x) & (y != y))
-    tl.store(dx_ptr + offsets, tl.where(choose_self, grad, 0), mask=mask)
-    tl.store(dy_ptr + offsets, tl.where(choose_self, 0, grad), mask=mask)
+    if RULE == 0:
+        tl.store(dx_ptr + offsets, tl.where(choose_self, grad, 0), mask=mask)
+        tl.store(dy_ptr + offsets, tl.where(choose_self, 0, grad), mask=mask)
+    else:
+        if RULE == 1:
+            # 2.14 compares plainly, so a NaN input takes the gradient on both
+            # sides.
+            to_x = (x >= y) | (x != x) | (y != y)
+            to_y = (x <= y) | (x != x) | (y != y)
+        else:
+            to_x = choose_self
+            to_y = ((x < y) | (x != x)) & (y == y)
+        # Since 2.14 two equal values share it.
+        tie = x == y
+        shared = tl.where(tie, grad * 0.5, grad)
+        tl.store(dx_ptr + offsets, tl.where(to_x | tie, shared, 0), mask=mask)
+        tl.store(dy_ptr + offsets, tl.where(to_y | tie, shared, 0), mask=mask)
 
 
 def _sum_to_shape(grad, shape):
@@ -129,6 +155,39 @@ def _sum_to_shape(grad, shape):
     return grad.reshape(shape)
 
 
+def _fmax_backward(grad_output, x, y):
+    """The gradient at ``x`` and ``y``, broadcast and contiguous, in their shape."""
+    grad = grad_output.contiguous()
+    dx = torch.empty_like(x)
+    dy = torch.empty_like(y)
+    n_elements = x.numel()
+    if n_elements:
+        with torch_device_fn.device(x.device):
+            fmax_backward_kernel[(triton.cdiv(n_elements, 1024),)](
+                x, y, grad, dx, dy, n_elements, BLOCK_SIZE=1024, RULE=TIE_RULE
+            )
+    return dx, dy
+
+
+def fmax_backward(grad_output, a, b):
+    """Return the gradients of ``fmax`` with respect to ``a`` and ``b``.
+
+    ``grad_output`` has the broadcast shape of the two inputs. Like the
+    forward, this takes a number or a list in place of a tensor.
+    """
+    logger.debug("GEMS FMAX_BACKWARD")
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        x, y, _, _ = _prepare_inputs(a, b)
+    else:
+        # Neither operand names a device: the gradient does.
+        x, y, _, _ = _prepare_inputs(a, b, out=grad_output)
+    dx, dy = _fmax_backward(grad_output, x, y)
+    return (
+        _sum_to_shape(dx, _to_tensor(a).shape),
+        _sum_to_shape(dy, _to_tensor(b).shape),
+    )
+
+
 class FmaxFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, a, b):
@@ -141,15 +200,7 @@ class FmaxFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         x, y = ctx.saved_tensors
-        grad = grad_output.contiguous()
-        dx = torch.empty_like(x)
-        dy = torch.empty_like(y)
-        n_elements = x.numel()
-        if n_elements:
-            with torch_device_fn.device(x.device):
-                fmax_backward_kernel[(triton.cdiv(n_elements, 1024),)](
-                    x, y, grad, dx, dy, n_elements, BLOCK_SIZE=1024
-                )
+        dx, dy = _fmax_backward(grad_output, x, y)
         return _sum_to_shape(dx, ctx.a_shape), _sum_to_shape(dy, ctx.b_shape)
 
 

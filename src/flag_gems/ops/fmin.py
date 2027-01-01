@@ -22,8 +22,11 @@ import triton.language as tl
 from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.torch_autograd_rules import fmin_fmax_tie_rule
 
 logger = logging.getLogger(__name__)
+
+TIE_RULE = fmin_fmax_tie_rule()
 
 
 @triton.jit
@@ -73,15 +76,29 @@ def _prepare_inputs(a, b, out=None):
 
 
 @pointwise_dynamic(
+    is_tensor=[True, True, True, False],
+    dtypes=[None, None, None, tl.constexpr],
     promotion_methods=[(0, 1, 2, "DEFAULT"), (0, 1, 2, "DEFAULT")],
     num_outputs=2,
 )
 @triton.jit
-def _fmin_backward_kernel(grad, a, b):
-    # Installed PyTorch assigns equal values (and two NaNs) entirely to self;
-    # some newer PyTorch versions split ties, so this matches the target version.
-    take_a = (a <= b) | (b != b)
-    return tl.where(take_a, grad, 0), tl.where(take_a, 0, grad)
+def _fmin_backward_kernel(grad, a, b, RULE: tl.constexpr):
+    # PyTorch gives the gradient to the smaller value, else to the input that
+    # is not NaN; two NaNs go to self.
+    select = (a <= b) | (b != b)
+    if RULE == 0:
+        return tl.where(select, grad, 0), tl.where(select, 0, grad)
+    if RULE == 1:
+        # 2.14 compares plainly, so a NaN input takes the gradient on both sides.
+        to_a = select | (a != a)
+        to_b = (a >= b) | (a != a) | (b != b)
+    else:
+        to_a = select
+        to_b = ((a > b) | (a != a)) & (b == b)
+    # Since 2.14 two equal values share it.
+    tie = a == b
+    shared = tl.where(tie, grad * 0.5, grad)
+    return tl.where(to_a | tie, shared, 0), tl.where(to_b | tie, shared, 0)
 
 
 def fmin_backward(grad_output, a, b):
@@ -89,7 +106,7 @@ def fmin_backward(grad_output, a, b):
     # Empty broadcast outputs contribute zero to nonempty broadcast inputs.
     if grad_output.numel() == 0:
         return torch.zeros_like(a), torch.zeros_like(b)
-    grad_a, grad_b = _fmin_backward_kernel(grad_output, a, b)
+    grad_a, grad_b = _fmin_backward_kernel(grad_output, a, b, TIE_RULE)
     if grad_a.shape != a.shape:
         grad_a = sum_to_size(grad_a, a.shape)
     if grad_b.shape != b.shape:

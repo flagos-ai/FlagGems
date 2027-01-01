@@ -8168,7 +8168,7 @@ ops:
   stages:
   - alpha: '5.4'
 - id: fmax_backward
-  description: Backward of fmax through autograd, including NaN and tie handling.
+  description: Backward of fmax for both inputs, including NaN and tie handling, through autograd or a direct call.
   for:
   - fmax
   labels:
