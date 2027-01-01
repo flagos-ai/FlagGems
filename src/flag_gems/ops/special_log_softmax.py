@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
@@ -45,8 +46,8 @@ def small_n_log_softmax_kernel(
     col_offsets = tl.arange(0, BLOCK_N)
     row_offsets = tl.arange(0, BLOCK_M)
     mask = col_offsets < N
-    num_tiles = tl.cdiv(M, BLOCK_M)
-    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+    num_tiles = tl.cdiv(tl.cast(M, tl.int64), BLOCK_M)
+    for tile in range(tle.program_id(0), num_tiles, tle.num_programs(0)):
         rows = tile * BLOCK_M + row_offsets
         row_mask = rows < M
         offsets = rows[:, None] * N + col_offsets[None, :]
@@ -78,10 +79,10 @@ def large_n_log_softmax_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """Kernel for large N (N > 1024): online single-pass max/sum + store."""
-    num_m_blocks = tl.cdiv(M, BLOCK_M)
+    """Kernel for large N or non-inner dimensions: online single-pass max/sum + store."""
+    num_m_blocks = tl.cdiv(tl.cast(M, tl.int64), BLOCK_M)
     total_blocks = num_m_blocks * K
-    for block in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+    for block in range(tle.program_id(0), total_blocks, tle.num_programs(0)):
         pid_m = block // K
         pid_k = block % K
         m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -92,8 +93,8 @@ def large_n_log_softmax_kernel(
         row_max = tl.full((BLOCK_M,), value=float("-inf"), dtype=tl.float32)
         row_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
         for start_n in range(0, N, BLOCK_N):
-            n_offset = start_n + tl.arange(0, BLOCK_N)
-            offset = rows * (N * K) + n_offset[None, :] * K + pid_k
+            n_offset = (start_n + tl.arange(0, BLOCK_N)).to(tl.int64)
+            offset = rows * N * K + n_offset[None, :] * K + pid_k
             mask = rmask & (n_offset[None, :] < N)
             inp = tl.load(input_ptr + offset, mask=mask, other=float("-inf")).to(
                 tl.float32
@@ -111,8 +112,8 @@ def large_n_log_softmax_kernel(
 
         # Second pass: compute and store output
         for start_n in range(0, N, BLOCK_N):
-            n_offset = start_n + tl.arange(0, BLOCK_N)
-            offset = rows * (N * K) + n_offset[None, :] * K + pid_k
+            n_offset = (start_n + tl.arange(0, BLOCK_N)).to(tl.int64)
+            offset = rows * N * K + n_offset[None, :] * K + pid_k
             mask = rmask & (n_offset[None, :] < N)
             inp = tl.load(input_ptr + offset, mask=mask, other=float("-inf")).to(
                 tl.float32
@@ -123,11 +124,13 @@ def large_n_log_softmax_kernel(
 def special_log_softmax(self, dim, dtype=None):
     logger.debug("GEMS SPECIAL_LOG_SOFTMAX")
 
-    assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
-    dim = dim % self.ndim
+    # A scalar behaves like one row of length one for dim=0 or -1.
+    ndim = max(self.ndim, 1)
+    assert -ndim <= dim < ndim, "Invalid dim"
+    dim %= ndim
 
     M = 1
-    N = self.shape[dim]
+    N = self.shape[dim] if self.ndim else 1
     for i in range(dim):
         M *= self.shape[i]
 
@@ -137,11 +140,12 @@ def special_log_softmax(self, dim, dtype=None):
     if dtype is not None and dtype != inp.dtype:
         inp = inp.to(dtype)
 
-    dtype = inp.dtype
-    out = torch.empty_like(inp, dtype=dtype)
+    out = torch.empty_like(inp)
+    if inp.numel() == 0:
+        return out
+
     K = inp.numel() // M // N
 
-    # Dual-path: small N uses single-warp kernel, large N uses two-pass kernel
     with torch_device_fn.device(inp.device):
         if N <= 1024 and K == 1:
             # Small N, contiguous rows: coalesce several rows per program when
