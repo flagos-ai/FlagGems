@@ -97,31 +97,32 @@ def max_kernel(
 ):
     # set offset
     pid_m = ext.program_id(0)
-    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    num_m_progs = tl.num_programs(0)
 
     dtype = inp.type.element_ty
     acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
     min_value = get_dtype_min(dtype)
-    result_value = tl.full([BLOCK_M], value=min_value, dtype=acc_type)
-    result_index = tl.zeros([BLOCK_M], dtype=tl.int64)
-    for i in range(0, N, BLOCK_N):
-        n_offset = i + tl.arange(0, BLOCK_N)
-        offset = m_offset[:, None] * N + n_offset[None, :]
-        # set mask
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
-        inp_ptrs = inp + offset
-        inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-        max_value, max_index = tl.max(inp_vals, axis=1, return_indices=True)
-        update_mask = max_value > result_value
-        result_value = tl.where(update_mask, max_value, result_value)
-        result_index = tl.where(update_mask, i + max_index, result_index)
-    mask1 = m_offset < M
-    offset_index = m_offset
-    out_value_ptrs = out_value + offset_index
-    out_index_ptrs = out_index + offset_index
-
-    tl.store(out_value_ptrs, result_value, mask=mask1)
-    tl.store(out_index_ptrs, result_index, mask=mask1)
+    m_start = pid_m * BLOCK_M
+    while m_start < M:
+        m_offset = m_start + tl.arange(0, BLOCK_M)
+        result_value = tl.full([BLOCK_M], value=min_value, dtype=acc_type)
+        result_index = tl.zeros([BLOCK_M], dtype=tl.int64)
+        for i in range(0, N, BLOCK_N):
+            n_offset = i + tl.arange(0, BLOCK_N)
+            offset = m_offset[:, None] * N + n_offset[None, :]
+            mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+            inp_ptrs = inp + offset
+            inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
+            max_value, max_index = tl.max(inp_vals, axis=1, return_indices=True)
+            update_mask = max_value > result_value
+            result_value = tl.where(update_mask, max_value, result_value)
+            result_index = tl.where(update_mask, i + max_index, result_index)
+        mask1 = m_offset < M
+        out_value_ptrs = out_value + m_offset
+        out_index_ptrs = out_index + m_offset
+        tl.store(out_value_ptrs, result_value, mask=mask1)
+        tl.store(out_index_ptrs, result_index, mask=mask1)
+        m_start += num_m_progs * BLOCK_M
 
 
 def max(inp):
@@ -360,7 +361,12 @@ def max_dim(inp, dim=None, keepdim=False):
         out_value = torch.squeeze(out_value, dim)
         out_index = torch.squeeze(out_index, dim)
 
-    grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
+    def grid(meta):
+        axis0 = triton.cdiv(M, meta["BLOCK_M"])
+        if runtime.device.vendor_name == "ascend":
+            axis0 = builtins.min(axis0, 65535)
+        return (axis0,)
+
     with torch_device_fn.device(inp.device):
         max_kernel[grid](inp, out_value, out_index, M, N)
     Max_out = namedtuple("max", ["values", "indices"])

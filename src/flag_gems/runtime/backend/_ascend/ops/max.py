@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import builtins
 import logging
 import math
 from collections import namedtuple
@@ -85,38 +86,47 @@ def max_kernel(
 ):
     # set offset
     pid_m = ext.program_id(0)
+    num_m_progs = tl.num_programs(0)
     pid_k = ext.program_id(1)
-    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
     dtype = inp.type.element_ty
     acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
     min_value = get_dtype_min(dtype)
-    result_value = tl.full([BLOCK_M], value=min_value, dtype=acc_type)
-    result_index = tl.zeros([BLOCK_M], dtype=tl.int64)
-    for i in range(0, N, BLOCK_N):
-        n_offset = i + tl.arange(0, BLOCK_N)
-        offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        # set mask
-        mask = m_offset[:, None] < M and n_offset[None, :] < N
-        inp_ptrs = inp + offset
-        inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-        if dtype is tl.int64:
-            inp_vals = tl.where(mask, inp_vals, min_value)
-        max_value, max_index = tl.max(inp_vals, axis=1, return_indices=True)
-        update_mask = max_value > result_value
-        result_value = tl.where(update_mask, max_value, result_value)
-        result_index = tl.where(update_mask, i + max_index, result_index)
-    mask1 = m_offset < M
-    offset_index = m_offset * K + pid_k
-    out_value_ptrs = out_value + offset_index
-    out_index_ptrs = out_index + offset_index
 
-    tl.store(out_value_ptrs, result_value, mask=mask1)
-    tl.store(out_index_ptrs, result_index, mask=mask1)
+    # Grid-stride over row blocks so a capped grid (Ascend coreDim limit) still
+    # covers every M row.
+    m_start = pid_m * BLOCK_M
+    while m_start < M:
+        m_offset = m_start + tl.arange(0, BLOCK_M)
+        result_value = tl.full([BLOCK_M], value=min_value, dtype=acc_type)
+        result_index = tl.zeros([BLOCK_M], dtype=tl.int64)
+        for i in range(0, N, BLOCK_N):
+            n_offset = i + tl.arange(0, BLOCK_N)
+            offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
+            mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+            inp_ptrs = inp + offset
+            inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
+            if dtype is tl.int64:
+                inp_vals = tl.where(mask, inp_vals, min_value)
+            max_value, max_index = tl.max(inp_vals, axis=1, return_indices=True)
+            update_mask = max_value > result_value
+            result_value = tl.where(update_mask, max_value, result_value)
+            result_index = tl.where(update_mask, i + max_index, result_index)
+        mask1 = m_offset < M
+        offset_index = m_offset * K + pid_k
+        out_value_ptrs = out_value + offset_index
+        out_index_ptrs = out_index + offset_index
+        tl.store(out_value_ptrs, result_value, mask=mask1)
+        tl.store(out_index_ptrs, result_index, mask=mask1)
+        m_start += num_m_progs * BLOCK_M
 
 
 def max(inp):
     logger.debug("GEMS_ASCEND MAX")
+    if torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad:
+        from flag_gems.ops.max import max as generic_max
+
+        return generic_max(inp)
     inp = inp.contiguous()
     M = inp.numel()
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
@@ -135,6 +145,10 @@ def max(inp):
 
 def max_dim(inp, dim=None, keepdim=False):
     logger.debug("GEMS_ASCEND MAX")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        from flag_gems.ops.max import max_dim as generic_max_dim
+
+        return generic_max_dim(inp, dim, keepdim)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = inp.shape
     dim = dim % inp.ndim
@@ -153,11 +167,15 @@ def max_dim(inp, dim=None, keepdim=False):
         out_value = torch.squeeze(out_value, dim)
         out_index = torch.squeeze(out_index, dim)
 
+    if K > 65535:
+        from flag_gems.ops.max import max_dim as generic_max_dim
+
+        return generic_max_dim(inp, dim, keepdim)
+
     def grid(meta):
         axis0 = triton.cdiv(M, meta["BLOCK_M"])
         axis1 = K
-        while axis0 * axis1 >= 65536:
-            axis0 = axis0 // 2
+        axis0 = builtins.min(axis0, builtins.max(1, 65535 // axis1))
         return (
             axis0,
             axis1,
