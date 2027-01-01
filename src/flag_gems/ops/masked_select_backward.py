@@ -22,11 +22,21 @@ import triton.language as tl
 from flag_gems.ops.contiguous import contiguous
 from flag_gems.ops.copy import copy_
 from flag_gems.ops.neg import neg
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
 logger = logging.getLogger(__name__)
+
+# Ascend's 192 KiB unified buffer caps the single-pass tile: 16384 lanes
+# overflows ("ub overflow, requires 3014656 bits"), and the larger single-pass
+# tiles are also ~4x slower than a 1024-wide one there.  The scan path uses a
+# narrower block and, below 32K elements, a 512-wide tile with more programs.
+_IS_ASCEND = runtime_device.vendor_name == "ascend"
+_SINGLE_PASS_MAX = 1024 if _IS_ASCEND else 32768
+_SCAN_BLOCK_MAX = 2048 if _IS_ASCEND else 4096
+_SCAN_BLOCK_MIN = 128
 
 
 @libentry()
@@ -46,7 +56,10 @@ def _masked_select_backward_single_pass_kernel(
     grad_offsets = tl.cumsum(selected.to(tl.int32), axis=0) - 1
     tl.store(total_count_ptr, tl.sum(selected.to(tl.int32), axis=0))
     source_valid = valid & selected & (grad_offsets < grad_numel)
-    values = tl.load(grad_ptr + grad_offsets, mask=source_valid, other=0)
+    # Clamp the gather offset: Ascend rejects (or miscompiles) negative base
+    # offsets even when masked.
+    safe_offsets = tl.maximum(grad_offsets, 0)
+    values = tl.load(grad_ptr + safe_offsets, mask=source_valid, other=0)
     tl.store(out_ptr + offsets, tl.where(selected, values, 0), mask=valid)
 
 
@@ -77,22 +90,28 @@ def _masked_select_backward_redundant_prefix_kernel(
         prefix_offsets += BLOCK_SIZE
 
     offsets = start_block * BLOCK_SIZE + lane
-    for _ in range(start_block, last_block_id):
+    # A while loop rather than range(): the dynamic-trip-count range over
+    # dynamic offsets trips the Ascend TritonToLinalg pipeline.
+    block = start_block
+    while block < last_block_id:
         selected = tl.load(mask_ptr + offsets).to(tl.int1)
         selected_int = selected.to(tl.int32)
         grad_offsets = grad_advance + tl.cumsum(selected_int, axis=0) - 1
         source_valid = selected & (grad_offsets < grad_numel)
-        values = tl.load(grad_ptr + grad_offsets, mask=source_valid, other=0)
+        safe_offsets = tl.maximum(grad_offsets, 0)
+        values = tl.load(grad_ptr + safe_offsets, mask=source_valid, other=0)
         tl.store(out_ptr + offsets, tl.where(selected, values, 0))
         grad_advance += tl.sum(selected_int, axis=0)
         offsets += BLOCK_SIZE
+        block += 1
 
     valid = offsets < n_elements
     selected = tl.load(mask_ptr + offsets, mask=valid, other=0).to(tl.int1)
     selected_int = selected.to(tl.int32)
     grad_offsets = grad_advance + tl.cumsum(selected_int, axis=0) - 1
     source_valid = valid & selected & (grad_offsets < grad_numel)
-    values = tl.load(grad_ptr + grad_offsets, mask=source_valid, other=0)
+    safe_offsets = tl.maximum(grad_offsets, 0)
+    values = tl.load(grad_ptr + safe_offsets, mask=source_valid, other=0)
     tl.store(out_ptr + offsets, tl.where(selected, values, 0), mask=valid)
     if last_block_id == num_blocks - 1:
         tl.store(total_count_ptr, grad_advance + tl.sum(selected_int, axis=0))
@@ -165,7 +184,8 @@ def _masked_select_backward_scatter_kernel(
         selected_int = selected.to(tl.int32)
         grad_offsets = grad_advance + tl.cumsum(selected_int, axis=0) - 1
         source_valid = selected & (grad_offsets < grad_numel)
-        values = tl.load(grad_ptr + grad_offsets, mask=source_valid, other=0)
+        safe_offsets = tl.maximum(grad_offsets, 0)
+        values = tl.load(grad_ptr + safe_offsets, mask=source_valid, other=0)
         tl.store(out_ptr + offsets, tl.where(selected, values, 0))
         grad_advance += tl.sum(selected_int, axis=0)
         offsets += BLOCK_SIZE
@@ -175,7 +195,8 @@ def _masked_select_backward_scatter_kernel(
     selected_int = selected.to(tl.int32)
     grad_offsets = grad_advance + tl.cumsum(selected_int, axis=0) - 1
     source_valid = valid & selected & (grad_offsets < grad_numel)
-    values = tl.load(grad_ptr + grad_offsets, mask=source_valid, other=0)
+    safe_offsets = tl.maximum(grad_offsets, 0)
+    values = tl.load(grad_ptr + safe_offsets, mask=source_valid, other=0)
     tl.store(
         out_ptr + offsets,
         tl.where(selected, values, 0),
@@ -189,8 +210,15 @@ def _masked_select_backward_real(grad, mask, out, validate=True):
         return out
 
     grad = contiguous(grad)
+    if grad.numel() == 0:
+        # An all-False mask selects nothing: every output is zero.  On Ascend
+        # the gather from an empty grad tensor faults the vector core even
+        # though the mask is fully masked off, so handle it explicitly.
+        if validate and mask.any().item():
+            raise RuntimeError("Number of elements of source < number of ones in mask")
+        return out.zero_()
     total_count = torch.empty((), dtype=torch.int64, device=out.device)
-    if n_elements <= 32768:
+    if n_elements <= _SINGLE_PASS_MAX:
         block_size = triton.next_power_of_2(n_elements)
         num_warps = 4 if block_size < 2048 else min(16, block_size // 256)
         with torch_device_fn.device(out.device):
@@ -208,7 +236,15 @@ def _masked_select_backward_real(grad, mask, out, validate=True):
             raise RuntimeError("Number of elements of source < number of ones in mask")
         return out
 
-    block_size = bracket_next_power_of_2(n_elements, 128, 4096)
+    if _IS_ASCEND:
+        # Small/medium Ascend tensors are fastest with a narrower tile (more
+        # programs, less per-program serial work); 512 wins below 32K.
+        cap = 512 if n_elements < 32768 else _SCAN_BLOCK_MAX
+        block_size = bracket_next_power_of_2(n_elements, _SCAN_BLOCK_MIN, cap)
+    else:
+        block_size = bracket_next_power_of_2(
+            n_elements, _SCAN_BLOCK_MIN, _SCAN_BLOCK_MAX
+        )
     num_warps = min(16, block_size // 32)
     sm_count = torch_device_fn.get_device_properties(mask.device).multi_processor_count
     num_blocks = triton.cdiv(n_elements, block_size)

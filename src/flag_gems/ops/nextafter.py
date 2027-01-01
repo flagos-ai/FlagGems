@@ -26,93 +26,68 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def nextafter_func(input, other):
-    # IEEE 754 nextafter: returns the next representable float after input towards other
-    # For float16/bfloat16: use bit manipulation on the uint16 representation to
-    # compute the next value in the native precision.  Computing in float32 then
-    # casting back would silently skip intermediate fp16/bf16 values because the
-    # float32 next value may round to the same lower-precision value (e.g.
-    # nextafter(1., 2.) in fp16 is 1.0009765625, but the fp32 next value
-    # 1.00000012 rounds back to 1.0 in fp16).
-    # For float32: use libdevice's nextafter (which also handles NaN / Inf / same).
+    # IEEE 754 nextafter implemented directly on the integer representation for
+    # float16/bfloat16/float32.  Computing in float32 and casting back would
+    # silently skip intermediate fp16/bf16 values (e.g. nextafter(1., 2.) in
+    # fp16 is 1.0009765625, while the fp32 next value 1.00000012 rounds back to
+    # 1.0).  The bit-manipulation path also avoids libdevice nextafter, whose
+    # ±0 / NaN behavior differs from ATen on some backends (e.g. Ascend).
+    # float64 keeps the libdevice path.
     dtype = input.dtype
-    if tl.constexpr(dtype == tl.float16) or tl.constexpr(dtype == tl.bfloat16):
-        # NaN check: all exponent bits set and mantissa non-zero
-        if tl.constexpr(dtype == tl.float16):
-            exp_mask: tl.constexpr = 0x7C00  # 5 exponent bits
-            frac_mask: tl.constexpr = 0x03FF  # 10 mantissa bits
-        else:  # bf16
-            exp_mask: tl.constexpr = 0x7F80  # 8 exponent bits
-            frac_mask: tl.constexpr = 0x007F  # 7 mantissa bits
-
-        x_int = input.to(tl.uint16, bitcast=True)
-        y_int = other.to(tl.uint16, bitcast=True)
-
-        # NaN: all exponent bits set and mantissa non-zero
-        x_is_nan = ((x_int & exp_mask) == exp_mask) & ((x_int & frac_mask) != 0)
-        y_is_nan = ((y_int & exp_mask) == exp_mask) & ((y_int & frac_mask) != 0)
-        is_nan = x_is_nan | y_is_nan
-
-        # Same value: return input (matches IEEE 754)
-        is_equal = input == other
-
-        sign_bit = 0x8000
-        is_positive = (x_int & sign_bit) == 0
-        is_going_up = input < other
-
-        # --- uint16 constants via bitwise ops (arithmetic on uint16 + Python int
-        #     would promote to int32, breaking the final bitcast) ---
-        uint_zero = x_int & 0  # uint16(0)
-        uint_one = uint_zero | 1  # uint16(1)
-        uint_neg_one = ~uint_zero  # uint16(0xFFFF) = -1 in uint16 arithmetic
-        cross_const = uint_zero | 0x8001  # uint16(0x8001)
-
-        # Manipulate the unsigned integer representation.
-        # IEEE 754 sign-magnitude means that for positive numbers a larger
-        # uint corresponds to a larger float value, while for negative numbers
-        # a larger uint corresponds to a more-negative (smaller) float value.
-        #
-        # Normal increment:
-        #   positive going up:     x_int + 1
-        #   positive going down:   x_int - 1  (= x_int + 0xFFFF in uint16)
-        #   negative going up:     x_int - 1  (less negative)
-        #   negative going down:   x_int + 1  (more negative)
-        normal_inc = tl.where(
-            is_positive,
-            tl.where(is_going_up, uint_one, uint_neg_one),
-            tl.where(is_going_up, uint_neg_one, uint_one),
-        )
-
-        # Zero-crossing needs special handling:
-        #   +0 going down: 0x0000 should become 0x8001 (largest negative subnormal)
-        #   -0 going up:   0x8000 should become 0x0001 (smallest positive subnormal)
-        # In both cases x_int + 0x8001 gives the correct result in uint16:
-        #   0x0000 + 0x8001 = 0x8001  (target)
-        #   0x8000 + 0x8001 = 0x0001  (wraps around in uint16)
-        pos_zero_down = is_positive & ~is_going_up & (x_int == 0)
-        neg_zero_up = ~is_positive & is_going_up & (x_int == 0x8000)
-        is_zero_cross = pos_zero_down | neg_zero_up
-
-        # IEEE 754: nextafter(NaN, any) = NaN and nextafter(any, NaN) = NaN.
-        # Return a canonical quiet NaN bit pattern when either operand is NaN;
-        # this must take precedence over both is_equal and the increments.
-        # Fold the NaN bit pattern to a compile-time constant so OR-ing it with
-        # the uint16 tensor does not promote to int32 (see cross_const above).
-        nan_const: tl.constexpr = exp_mask | 0x0001  # smallest quiet NaN
-        nan_bits = uint_zero | nan_const
-        result_int = tl.where(
-            is_nan,
-            nan_bits,
-            tl.where(
-                is_equal,
-                x_int,  # same value: return input as-is
-                tl.where(is_zero_cross, x_int + cross_const, x_int + normal_inc),
-            ),
-        )
-
-        return result_int.to(input.dtype, bitcast=True)
-    else:
-        # float32
+    if tl.constexpr(dtype == tl.float64):
         return tl_extra_shim.nextafter(input, other)
+    elif tl.constexpr(dtype == tl.float16):
+        x_int = input.to(tl.uint16, bitcast=True).to(tl.uint32)
+        y_int = other.to(tl.uint16, bitcast=True).to(tl.uint32)
+        total_bits: tl.constexpr = 16
+        sign_bit: tl.constexpr = 0x8000
+        nan_bits: tl.constexpr = 0x7E00  # canonical quiet NaN
+    elif tl.constexpr(dtype == tl.bfloat16):
+        x_int = input.to(tl.uint16, bitcast=True).to(tl.uint32)
+        y_int = other.to(tl.uint16, bitcast=True).to(tl.uint32)
+        total_bits: tl.constexpr = 16
+        sign_bit: tl.constexpr = 0x8000
+        nan_bits: tl.constexpr = 0x7FC0  # canonical quiet NaN
+    else:  # float32
+        x_int = input.to(tl.uint32, bitcast=True)
+        y_int = other.to(tl.uint32, bitcast=True)
+        total_bits: tl.constexpr = 32
+        sign_bit: tl.constexpr = 0x80000000
+        nan_bits: tl.constexpr = 0x7FC00000  # canonical quiet NaN
+
+    # Fold every constant through the tensor so it shares the uint32 type
+    # instead of being promoted to a wider signed int by the compiler.
+    zero = x_int & 0
+    one = zero | 1
+    sign = zero | sign_bit
+    ones = zero | (0xFFFF if total_bits == 16 else 0xFFFFFFFF)
+    nan_value = zero | nan_bits
+
+    is_nan = (input != input) | (other != other)
+    is_equal = input == other
+    is_zero = input == 0.0
+    is_going_up = other > input
+    is_positive = input > 0.0
+
+    # IEEE 754 sign-magnitude ordering: for positive values a larger bit
+    # pattern is a larger number, for negative values the opposite.  Adding 1
+    # or all_ones (-1) to the unsigned representation moves one ULP upstream
+    # or downstream; the wrap past ±0 is fixed up below.
+    bits_increasing = is_going_up == is_positive
+    stepped = tl.where(bits_increasing, x_int + one, x_int + ones)
+
+    # Crossing zero: +0 toward a negative value is the smallest negative
+    # subnormal, -0 toward a positive value the smallest positive subnormal.
+    zero_bits = tl.where(other < 0.0, one | sign, one)
+
+    result = tl.where(is_equal, y_int, tl.where(is_zero, zero_bits, stepped))
+    result = result & ones
+    result = tl.where(is_nan, nan_value, result)
+
+    if tl.constexpr(total_bits == 16):
+        return result.to(tl.uint16).to(dtype, bitcast=True)
+    else:
+        return result.to(dtype, bitcast=True)
 
 
 def nextafter(input, other, *, out=None):

@@ -33,12 +33,12 @@ EXTENDED_DTYPES = [
     torch.int32,
     pytest.param(
         torch.float64,
-        # torch_xmlir silently downcasts float64 to float32 on Kunlunxin, so
-        # the fp64 path cannot be constructed there (same guard as test_inner).
+        # The fp64 path needs an fp64 datapath: torch_xmlir silently downcasts
+        # float64 to float32 on Kunlunxin, Enflame downcasts too, and Ascend has
+        # no fp64 support at all (so the kernel does not compile there).
         marks=pytest.mark.skipif(
-            flag_gems.vendor_name in ("kunlunxin", "enflame")
-            and not utils.fp64_is_supported,
-            reason="float64 is downcast to float32 on this device",
+            not utils.fp64_is_supported,
+            reason="float64 is not supported on this device",
         ),
     ),
 ]
@@ -150,6 +150,8 @@ def test_accuracy_masked_select_backward_broadcast(case):
 def test_accuracy_masked_select_backward_preserves_layout(layout):
     if layout == "transpose":
         inp = torch.randn((11, 7), device=flag_gems.device).T
+    elif flag_gems.vendor_name == "ascend":
+        pytest.skip("channels_last memory format is not supported on NPU")
     else:
         inp = torch.randn((2, 3, 5, 7), device=flag_gems.device).contiguous(
             memory_format=torch.channels_last

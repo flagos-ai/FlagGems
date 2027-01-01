@@ -31,6 +31,7 @@ _BOOL_AS_UINT8 = runtime.device.vendor_name == "amd"
 # 16x64 and miscompiles stride-0/duplicate-address layouts (expanded and
 # overlapping as_strided views); the 1-D logical-order kernel avoids both.
 _STRIDED_INPLACE_FLAT = runtime.device.vendor_name == "ascend"
+_IS_ASCEND = tl.constexpr(runtime.device.vendor_name == "ascend")
 
 
 @triton.jit
@@ -82,9 +83,10 @@ def _tril_rows_kernel(
     N: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    batch_base=0,
 ):
     pid_m = tl.program_id(0)
-    pid_b = tl.program_id(1)
+    pid_b = tl.program_id(1) + batch_base
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     row_mask = offs_m < M
@@ -555,19 +557,24 @@ def _launch_rows(
         return out
 
     batch = total // (M * N)
-    grid = (triton.cdiv(M, block_m), batch)
+    grid_m = triton.cdiv(M, block_m)
+    # Ascend caps the product of the grid dimensions (coreDim) at 65535.
+    batch_step = max(1, 65535 // grid_m) if _IS_ASCEND else batch
     with torch_device_fn.device(input.device):
-        _tril_rows_kernel[grid](
-            input,
-            out,
-            int(diagonal),
-            M,
-            N,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+        for b0 in range(0, batch, batch_step):
+            b1 = min(batch, b0 + batch_step)
+            _tril_rows_kernel[(grid_m, b1 - b0)](
+                input,
+                out,
+                int(diagonal),
+                M,
+                N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=num_warps,
+                num_stages=num_stages,
+                batch_base=b0,
+            )
     return out
 
 
@@ -776,6 +783,11 @@ def _launch_tril_strided_out(
     batch_strides.extend([0] * (6 - len(batch_strides)))
     stride_m, stride_n = out.stride()[-2:]
 
+    if _IS_ASCEND:
+        # 32x64 (or larger) overflows Ascend's 192 KiB unified buffer with the
+        # strided address math live ("ub overflow, requires 1862144 bits").
+        block_m = min(block_m, 16)
+        block_n = min(block_n, 32)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n), batch)
     with torch_device_fn.device(input.device):
         _tril_strided_out_tile_kernel[grid](

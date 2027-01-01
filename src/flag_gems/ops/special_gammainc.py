@@ -20,8 +20,14 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
+
+# BiShengIR rejects the long series/CF loops when a pointwise_dynamic operand
+# carries a stride-0 broadcast view ("hivm.hir.vadd op operands' shape are
+# inconsistent"), so broadcast operands are materialized on Ascend.
+_BROADCAST_NEEDS_MATERIALIZE = vendor_value(False, ascend=True)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], num_inputs=2)
@@ -100,6 +106,12 @@ def special_gammainc_func(a, x):
 
 def special_gammainc(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
     logger.debug("GEMS SPECIAL_GAMMAINC")
+    if _BROADCAST_NEEDS_MATERIALIZE:
+        shape = torch.broadcast_shapes(a.shape, x.shape)
+        if a.shape != shape:
+            a = a.expand(shape).contiguous()
+        if x.shape != shape:
+            x = x.expand(shape).contiguous()
     if out is None:
         return special_gammainc_func(a, x)
     special_gammainc_func(a, x, out0=out)

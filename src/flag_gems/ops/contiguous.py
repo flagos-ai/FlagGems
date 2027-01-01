@@ -16,9 +16,20 @@ import logging
 
 import torch
 
-from flag_gems.ops.copy import copy_
-
 logger = logging.getLogger(__name__)
+
+
+def _vendor_copy_(dst, src):
+    """Resolve ``copy_`` through the vendor-aware ``flag_gems`` namespace.
+
+    ``flag_gems.ops.copy`` is the generic implementation; on backends that
+    override ``copy_`` (e.g. Ascend), the override is bound onto
+    ``flag_gems.copy_`` at package import.  Calling the generic module directly
+    bypasses that override (and mishandles e.g. strided 1-byte sources there).
+    """
+    import flag_gems
+
+    return flag_gems.copy_(dst, src)
 
 
 def contiguous(inp, memory_format=torch.contiguous_format):
@@ -27,4 +38,4 @@ def contiguous(inp, memory_format=torch.contiguous_format):
     if inp.is_contiguous(memory_format=memory_format):
         return inp
     out = torch.empty_like(inp, memory_format=memory_format)
-    return copy_(out, inp)
+    return _vendor_copy_(out, inp)

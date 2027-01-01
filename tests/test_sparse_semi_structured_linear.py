@@ -142,6 +142,16 @@ def _pytorch_ref(input, weight, choice, bias=None, activation=None, out_dtype=No
     applies), so it must be validated against a clean reference.
     """
     acc_dtype = torch.float64 if utils.fp64_is_supported else torch.float32
+    if flag_gems.vendor_name == "ascend" and acc_dtype == torch.float32:
+        # Ascend has no fp64, and the device fp32 matmul (aclnn) runs with HF32
+        # enabled, deviating ~5e-4 from the true fp32 result while the gemm
+        # kernel is exact fp32; run the reference on the CPU in fp64 instead.
+        acc_dtype = torch.float64
+        input = input.cpu()
+        weight = weight.cpu()
+        choice = choice.cpu()
+        if bias is not None:
+            bias = bias.cpu()
     N, K = weight.shape
     K4 = K // 4
     wr = weight.view(N, K4, 4)

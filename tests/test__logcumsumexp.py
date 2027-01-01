@@ -419,6 +419,10 @@ def test__logcumsumexp_out_resizes(dtype):
     inp = torch.randn(3, 4, dtype=dtype, device=flag_gems.device)
     out = torch.empty(17, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native _logcumsumexp.out falls back to CPU and rejects
+        # resizing a non-empty NPU buffer; compute the reference on CPU.
+        ref_inp = ref_inp.cpu()
 
     ref_out_buf = torch.empty(17, dtype=ref_inp.dtype, device=ref_inp.device)
     ref_out = torch.ops.aten._logcumsumexp.out(ref_inp, 1, out=ref_out_buf)
@@ -463,11 +467,12 @@ def test__logcumsumexp_out_rejects_mismatched_dtype():
     # The reference must stay on the input's device: ATen's CUDA kernel rejects
     # a mismatched dtype, while the CPU kernel silently accepts it (measured),
     # so normalizing the reference to CPU would assert the wrong contract.
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "ascend"):
         # enflame: torch_gcu's topsaten `_logcumsumexp` entry silently accepts a
         # float64 `out` (the Double kernel is replaced by a Float one instead of
         # raising), so the ATen leg cannot assert the CUDA contract here. The
         # FlagGems contract is still asserted; other vendors keep both checks.
+        # ascend: torch_npu's kernel also accepts the mismatched dtype silently.
         with pytest.raises(RuntimeError):
             flag_gems._logcumsumexp_out(inp, 1, out=out)
         return
