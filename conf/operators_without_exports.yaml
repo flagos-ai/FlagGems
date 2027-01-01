@@ -162,7 +162,6 @@
 - poisson_backward
 - polygamma_backward
 - polygamma_backward_
-- pow_backward
 - prod_backward
 - prod_dim_int
 - quantized_gru

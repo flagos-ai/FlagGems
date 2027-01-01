@@ -1555,6 +1555,7 @@ from flag_gems.ops.poisson_nll_loss import poisson_nll_loss
 from flag_gems.ops.polar import polar, polar_backward
 from flag_gems.ops.polygamma import polygamma, polygamma_, polygamma_out
 from flag_gems.ops.pow import (
+    pow_backward,
     pow_scalar,
     pow_tensor_scalar,
     pow_tensor_scalar_,
@@ -3579,6 +3580,7 @@ __all__ = [
     "polygamma",
     "polygamma_",
     "polygamma_out",
+    "pow_backward",
     "pow_scalar",
     "pow_tensor_scalar",
     "pow_tensor_scalar_",
