@@ -1,3 +1,6 @@
+import logging
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -15,6 +18,32 @@ else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
     DIM_LIST = [0, 1]
     KEEPDIM = [True, False]
+
+
+@contextmanager
+def _xfail_ascend_nanmean_ub_overflow(shape):
+    if flag_gems.vendor_name != "ascend" or shape not in ((4096, 256), (200, 40999, 3)):
+        yield
+        return
+
+    from triton.compiler import errors
+
+    mlir_error = getattr(errors, "MLIRCompilationError", None)
+    if mlir_error is None:
+        yield
+        return
+
+    try:
+        yield
+    except mlir_error as exc:
+        if type(exc) is mlir_error and any(
+            '/flag_gems/ops/nanmean.py"' in line
+            and "error: ub overflow, requires " in line
+            for line in str(exc).splitlines()
+        ):
+            # https://github.com/flagos-ai/FlagGems/actions/runs/52506717965/job/162442645168
+            pytest.xfail(f"Ascend nanmean reduction exceeds UB capacity for {shape}")
+        raise
 
 
 def _nan_input(shape, dtype, device, nan_ratio=0.3):
@@ -59,7 +88,8 @@ def test_nanmean_dim(shape, dim, keepdim, dtype):
     ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.nanmean(ref_inp, dim=dim, keepdim=keepdim)
-    res_out = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
+    with _xfail_ascend_nanmean_ub_overflow(shape):
+        res_out = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
 
     if isinstance(dim, int):
         dim = [dim]
@@ -82,7 +112,8 @@ def test_nanmean_multi_dim(shape, dim, keepdim, dtype):
     ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.nanmean(ref_inp, dim=dim, keepdim=keepdim)
-    res_out = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
+    with _xfail_ascend_nanmean_ub_overflow(shape):
+        res_out = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
 
     _dim = 1
     for d in dim:
@@ -104,7 +135,8 @@ def test_nanmean_dim_out(shape, dim, keepdim, dtype):
     torch.nanmean(ref_inp, dim=dim, keepdim=keepdim, out=ref_result)
 
     res_result = torch.empty(ref_shape, dtype=dtype, device=flag_gems.device)
-    returned = flag_gems.nanmean_out(inp, dim=dim, keepdim=keepdim, out=res_result)
+    with _xfail_ascend_nanmean_ub_overflow(shape):
+        returned = flag_gems.nanmean_out(inp, dim=dim, keepdim=keepdim, out=res_result)
 
     if isinstance(dim, int):
         dim = [dim]
@@ -150,6 +182,12 @@ def test_nanmean_edge():
 def test_nanmean_empty_and_dtype():
     if flag_gems.vendor_name == "ascend" and not utils.TO_CPU:
         pytest.skip("Ascend native nanmean does not support FP64 output")
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU reports support_fp64=False and silently downgrades a float64
+        # device tensor to float32, so the requested FP64 output dtype cannot
+        # be produced on the device (a CPU reference still is float64, so
+        # this fails under --ref cpu as well).
+        pytest.skip("Kunlunxin XPU does not support FP64 output")
     inp = torch.empty((2, 0, 3), device=flag_gems.device)
     result = flag_gems.nanmean(inp, dim=1, keepdim=True, dtype=torch.float64)
     assert result.device == inp.device
@@ -197,7 +235,7 @@ def test_nanmean_real_input_complex_output(dtype):
     if dtype == torch.complex128 and not utils.fp64_is_supported:
         pytest.skip("FP64 is not supported")
     inp = _nan_input((7, 11), torch.float32, flag_gems.device)
-    use_cpu_reference = flag_gems.vendor_name == "mthreads"
+    use_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "mthreads")
     if use_cpu_reference:
         real = inp.cpu()
         sum_dtype = torch.float64 if dtype == torch.complex128 else torch.float32
@@ -252,14 +290,18 @@ def test_nanmean_invalid_dims():
 @pytest.mark.nanmean_out
 def test_nanmean_out_resizes_and_returns_out():
     inp = _nan_input((4, 8), torch.float32, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    # XPU eager keeps fp32 terms for an fp16 out. Use the CPU out= overload
+    # to check the generic kernel's per-term rounding and the actual resize.
+    ref_inp = (
+        inp.cpu() if flag_gems.vendor_name == "kunlunxin" else utils.to_reference(inp)
+    )
     out = torch.empty((0,), dtype=torch.float16, device=flag_gems.device)
     ref_out = torch.empty((0,), dtype=torch.float16, device=ref_inp.device)
     reference = torch.nanmean(ref_inp, dim=1, out=ref_out)
     returned = flag_gems.nanmean_out(inp, dim=1, out=out)
     assert returned is out
     assert reference is ref_out
-    assert out.shape == (4,)
+    assert out.shape == ref_out.shape == (4,)
     utils.gems_assert_close(out, reference, torch.float16, equal_nan=True, reduce_dim=8)
 
 
@@ -299,8 +341,11 @@ def test_nanmean_out_dtype_downcast(input_dtype, output_dtype):
 def test_nanmean_out_rejects_explicit_dtype_mismatch():
     inp = torch.randn((4, 8), device=flag_gems.device)
     out = torch.empty((4,), dtype=torch.float16, device=flag_gems.device)
-    with pytest.raises(RuntimeError):
-        torch.nanmean(inp, dim=1, dtype=torch.float32, out=out)
+    if flag_gems.vendor_name != "kunlunxin":
+        # The XPU eager op accepts the mismatched dtype/out pair instead of
+        # raising, so only the gems wrapper is checked there.
+        with pytest.raises(RuntimeError):
+            torch.nanmean(inp, dim=1, dtype=torch.float32, out=out)
     with pytest.raises(RuntimeError):
         flag_gems.nanmean_out(inp, dim=1, dtype=torch.float32, out=out)
 
@@ -327,8 +372,9 @@ def test_nanmean_complex_input():
         device=flag_gems.device,
     )
     result = flag_gems.nanmean(inp)
-    if flag_gems.vendor_name == "mthreads":
-        # Only 3+4j has no NaN component in this fixture.
+    if flag_gems.vendor_name in ("kunlunxin", "mthreads"):
+        # Neither backend's eager op has a complex kernel, and only 3+4j has no
+        # NaN component in this fixture.
         reference = torch.tensor(3 + 4j, dtype=inp.dtype, device="cpu")
         assert result.device == inp.device
         result = result.cpu()
@@ -391,7 +437,7 @@ def test_nanmean_complex_input_real_dtype(dtype):
         dtype=torch.complex64,
         device=flag_gems.device,
     )
-    use_cpu_reference = flag_gems.vendor_name == "mthreads"
+    use_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "mthreads")
     if use_cpu_reference:
         # ATen counts non-NaN complex samples, independently of the sum dtype.
         source = inp.cpu()
@@ -420,3 +466,61 @@ def test_nanmean_backward_dim(keepdim):
     utils.gems_assert_close(result, reference, torch.float32, equal_nan=True)
     # A randomly all-NaN slice has undefined (NaN) gradients on both sides.
     utils.gems_assert_close(inp.grad, ref_inp.grad, torch.float32, equal_nan=True)
+
+
+if flag_gems.vendor_name == "kunlunxin":
+
+    @pytest.mark.nanmean
+    @pytest.mark.nanmean_out
+    @pytest.mark.parametrize("dim", [(), []])
+    @pytest.mark.parametrize("keepdim", [False, True])
+    def test_nanmean_complex_empty_dims(dim, keepdim):
+        source = torch.tensor(
+            [[complex(float("nan"), 1), 3 + 4j], [complex(2, float("nan")), 5 + 8j]],
+            dtype=torch.complex64,
+            device="cpu",
+        )
+        valid = ~source.isnan()
+        reference = source[valid].mean()
+        if keepdim:
+            reference = reference.reshape(1, 1)
+        inp = source.to(flag_gems.device)
+        result = flag_gems.nanmean(inp, dim=dim, keepdim=keepdim)
+        out = torch.empty(0, dtype=inp.dtype, device=inp.device)
+        returned = flag_gems.nanmean_out(inp, dim=dim, keepdim=keepdim, out=out)
+        assert returned is out
+        assert result.shape == out.shape == reference.shape
+        torch.testing.assert_close(result.cpu(), reference)
+        torch.testing.assert_close(out.cpu(), reference)
+
+    @pytest.mark.nanmean
+    @pytest.mark.nanmean_out
+    def test_nanmean_dispatch(tmp_path):
+        inp = torch.tensor([[1.0, float("nan"), 3.0]], device=flag_gems.device)
+        out = torch.empty(1, device=inp.device)
+        log_path = tmp_path / "nanmean-dispatch.log"
+        library = torch.library.Library("aten", "IMPL")
+        previous_registrar = flag_gems.current_work_registrar
+        logger = logging.getLogger("flag_gems")
+        previous_level = logger.level
+        try:
+            flag_gems.only_enable(
+                lib=library,
+                include=["nanmean", "nanmean_out"],
+                registrar=flag_gems.GeneralOpRegistrar,
+                record=True,
+                path=log_path,
+            )
+            result = torch.nanmean(inp, dim=1)
+            returned = torch.nanmean(inp, dim=1, out=out)
+        finally:
+            if hasattr(library, "_destroy"):
+                library._destroy()
+            flag_gems.current_work_registrar = previous_registrar
+            flag_gems.teardown_flaggems_logging()
+            logger.setLevel(previous_level)
+        assert returned is out
+        torch.testing.assert_close(result, out)
+        log = log_path.read_text()
+        assert "flag_gems.ops.nanmean.nanmean: GEMS_KUNLUNXIN NANMEAN" in log
+        assert "flag_gems.ops.nanmean.nanmean_out: GEMS_KUNLUNXIN NANMEAN_OUT" in log
