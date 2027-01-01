@@ -12,12 +12,39 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 55f25cd45631c2d29bba328cfc348dfbd9f6f945
+          ref: d5b9cc44d0d59849a7a058bedc3b3308c802efea
       - uses: flagos-ai/FlagOps/actions/setup-project@main
         with:
           backend: ascend-cann900
           vllm-version: '0.21.0'
           gpu-check-script: tools/gpu_check_ascend.sh
+      - name: Check device and meta output allocation
+        run: |
+          source .venv/bin/activate
+          python - <<'PROBE'
+          import torch, importlib, flag_gems
+          m=importlib.import_module('flag_gems.runtime.backend._ascend.ops.pow')
+          g=importlib.import_module('flag_gems.ops.pow')
+          with flag_gems.use_gems(include=['pow_scalar','pow_tensor_scalar','pow_tensor_tensor']):
+              x=torch.arange(1,36,device=flag_gems.device,dtype=torch.float32).view(7,5).t()
+              def desc(name,t):
+                  print('STRIDES',name,t.shape,t.stride(),t.is_contiguous(),t.device,flush=True)
+              desc('input',x)
+              desc('meta from npu',torch.empty_like(x,device='meta'))
+              proto=torch.empty_strided(x.shape,x.stride(),device='meta')
+              desc('prototype',proto)
+              desc('meta from prototype',torch.empty_like(proto))
+              out=torch.empty_strided(x.shape,x.stride(),dtype=x.dtype,device=x.device)
+              desc('explicit out before',out)
+              result=m.pow_func_tensor_scalar(x,2.,out0=out)
+              desc('explicit out after',out)
+              desc('explicit result',result)
+              print('EXPLICIT',result.data_ptr()==out.data_ptr(),torch.equal(out.cpu(),x.cpu()**2),flush=True)
+              desc('new helper',m._pow_with_layout(m.pow_func_tensor_scalar,x,2.))
+              desc('vendor',m.pow_tensor_scalar(x,2.))
+              desc('shared',g.pow_tensor_scalar(x,2.))
+              desc('aten',torch.pow(x,2.))
+          PROBE
       - name: Original pow dispatch, compilation, logging and layout parameters
         run: |
           source .venv/bin/activate
