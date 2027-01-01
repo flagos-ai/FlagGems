@@ -164,3 +164,10 @@ def test_comparison_rejects_wrong_device(compare, dtype):
 def test_comparison_allows_host_only_contracts(compare, dtype):
     cpu_values = torch.tensor([0.0, 1.0]).to(dtype)
     compare(cpu_values, cpu_values.clone())
+
+
+@pytest.mark.parametrize("value,other", [(True, False), (3, 4)])
+def test_assert_equal_python_scalars(value, other):
+    flag_gems.testing.assert_equal(value, value)
+    with pytest.raises(AssertionError):
+        flag_gems.testing.assert_equal(value, other)
