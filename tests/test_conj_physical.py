@@ -345,11 +345,12 @@ def test__conj_physical_conj_bit_input(dtype):
     assert (res_out.device, res_out.dtype, tuple(res_out.shape)) == expected
     assert not res_out.is_conj(), "conjugate bit leaked into the result"
 
-    ref_out = torch.ops.aten._conj_physical(utils.to_reference(inp))
+    ref_base = utils.to_reference(base)
+    ref_out = torch.ops.aten._conj_physical(ref_base.conj())
     _assert_private_conj_equal(torch.view_as_real(res_out), torch.view_as_real(ref_out))
     # conj(conj(base)) == base, so the result is the original tensor's values.
     _assert_private_conj_equal(
-        torch.view_as_real(res_out), torch.view_as_real(utils.to_reference(base))
+        torch.view_as_real(res_out), torch.view_as_real(ref_base)
     )
 
 
@@ -413,12 +414,18 @@ def test__conj_physical_matches_backward_formula(dtype):
     )
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
 @pytest.mark.parametrize("layout", ["contiguous", "transposed", "channels_last"])
 @pytest.mark.parametrize("dtype", _UNDERSCORE_DTYPES)
 def test__conj_physical_out_layout_parity(layout, dtype):
     """``out=`` accepts a real or non-complex input and any strided target."""
-    inp = _layout_case(layout, _LAYOUT_SHAPES[layout], dtype, flag_gems.device)
+    inp = _layout_case(
+        layout,
+        _LAYOUT_SHAPES[layout],
+        dtype,
+        flag_gems.device,
+        portable_input=flag_gems.vendor_name == "ascend",
+    )
 
     aten_out = torch.empty_like(inp)
     torch.ops.aten._conj_physical.out(inp, out=aten_out)
@@ -432,17 +439,20 @@ def test__conj_physical_out_layout_parity(layout, dtype):
     ref_inp = utils.to_reference(inp)
     ref_out = torch.empty_like(ref_inp)
     torch.ops.aten._conj_physical.out(ref_inp, out=ref_out)
-    utils.gems_assert_equal(res_out, ref_out)
+    _assert_private_conj_equal(res_out, ref_out)
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
 @pytest.mark.parametrize(
     "dtype",
     ([torch.complex64] if utils.complex_is_supported else []) + [torch.float32],
 )
 def test__conj_physical_out_non_contiguous(dtype):
     """A strided (non-contiguous) ``out`` is written through, not re-laid-out."""
-    inp = torch.randn((3, 4), dtype=dtype, device=flag_gems.device)
+    if flag_gems.vendor_name == "ascend" and dtype.is_complex:
+        inp = torch.randn((3, 4), dtype=dtype, device="cpu").to(flag_gems.device)
+    else:
+        inp = torch.randn((3, 4), dtype=dtype, device=flag_gems.device)
 
     def strided_out():
         # Every other element of a 2x-sized buffer: stride (8, 2), non-dense.
@@ -459,14 +469,50 @@ def test__conj_physical_out_non_contiguous(dtype):
     ref_inp = utils.to_reference(inp)
     ref_out = torch.empty_like(ref_inp)
     torch.ops.aten._conj_physical.out(ref_inp, out=ref_out)
-    utils.gems_assert_equal(res_out, ref_out)
+    _assert_private_conj_equal(res_out, ref_out)
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
+@pytest.mark.parametrize("dtype", _SUPPORTED_CONJ_COMPLEX_DTYPES)
+def test__conj_physical_out_conj_bit_strided(dtype):
+    """``_conj_physical_out(base.conj(), out=dst)`` preserves strided complex ``dst``."""
+    if flag_gems.vendor_name == "ascend":
+        base = torch.randn((3, 4), dtype=dtype, device="cpu").to(flag_gems.device)
+    else:
+        base = torch.randn((3, 4), dtype=dtype, device=flag_gems.device)
+    inp = base.conj()
+    assert inp.is_conj()
+
+    def _strided_complex_dst(device):
+        return torch.empty(24, dtype=dtype, device=device)[::2].reshape(3, 4)
+
+    res_out = _strided_complex_dst(flag_gems.device)
+    assert not res_out.is_contiguous()
+    stride_before = res_out.stride()
+
+    returned = flag_gems.ops._conj_physical_out(inp, out=res_out)
+    assert returned is res_out, "out= must return the out tensor itself"
+    assert not res_out.is_conj(), "conjugate bit leaked into out="
+    assert res_out.stride() == stride_before, "out= re-laid-out its target"
+
+    ref_base = utils.to_reference(base)
+    ref_out = _strided_complex_dst(ref_base.device)
+    ref_ret = torch.ops.aten._conj_physical.out(ref_base.conj(), out=ref_out)
+    assert ref_ret is ref_out
+    assert res_out.stride() == ref_out.stride()
+    _assert_private_conj_equal(torch.view_as_real(res_out), torch.view_as_real(ref_out))
+    _assert_private_conj_equal(
+        torch.view_as_real(res_out), torch.view_as_real(ref_base)
+    )
+
+
+@pytest.mark.conj_physical_out
 @pytest.mark.parametrize("dtype", _UNDERSCORE_DTYPES)
 def test__conj_physical_out_resizes(dtype):
     """A mismatched ``out`` is resized, matching ATen."""
-    if dtype.is_complex or dtype.is_floating_point:
+    if flag_gems.vendor_name == "ascend" and dtype.is_complex:
+        inp = torch.randn((3, 4), dtype=dtype, device="cpu").to(flag_gems.device)
+    elif dtype.is_complex or dtype.is_floating_point:
         inp = torch.randn((3, 4), dtype=dtype, device=flag_gems.device)
     else:
         inp = torch.randint(-9, 9, (3, 4), dtype=dtype, device=flag_gems.device)
@@ -484,10 +530,10 @@ def test__conj_physical_out_resizes(dtype):
 
         ref_out = torch.empty(out_shape, dtype=ref_inp.dtype, device=ref_inp.device)
         torch.ops.aten._conj_physical.out(ref_inp, out=ref_out)
-        utils.gems_assert_equal(res_out, ref_out)
+        _assert_private_conj_equal(res_out, ref_out)
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
 @pytest.mark.skipif(
     not utils.complex_is_supported, reason="device does not support complex dtypes"
 )

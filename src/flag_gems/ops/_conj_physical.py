@@ -23,22 +23,27 @@ from flag_gems.ops.copy import copy_
 logger = logging.getLogger(__name__)
 
 
-def _resolved(input: torch.Tensor) -> torch.Tensor:
-    """Return a tensor whose stored values equal ``input``'s logical values.
+def _copy_into(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Copy ``src`` into ``dst`` via Triton ``copy_``, preserving complex bits.
 
-    A tensor carrying the conjugate bit stores ``conj(logical)``, and
-    ``_conj_physical`` conjugates the *logical* value, so the bit has to be
-    materialized before the kernel reads raw storage. FlagGems' own ``copy_``
-    already resolves the bit while copying, so this needs no native
-    ``resolve_conj``.
+    Complex tensors are copied through ``torch.view_as_real`` (and ``int64``
+    for ``float64`` components) so they stay on the Triton path instead of
+    falling back to ``aten::_copy_from`` (unsupported on Ascend) or hitting
+    64-bit float vector-broadcast limits. Non-contiguous sources are
+    materialized first so ``copy_`` avoids strided pointwise loads on gappy
+    views (e.g. ``base[:, ::2]``).
     """
-    if not input.is_conj():
-        return input
-
-    resolved = torch.empty_like(input)
-    if resolved.numel() != 0:
-        copy_(resolved, input)
-    return resolved
+    if dst.numel() == 0:
+        return
+    if dst.is_complex():
+        dst = torch.view_as_real(dst)
+        src = torch.view_as_real(src)
+        if dst.dtype == torch.float64:
+            dst = dst.view(torch.int64)
+            src = src.view(torch.int64)
+    if not src.is_contiguous():
+        src = src.contiguous()
+    copy_(dst, src)
 
 
 def _materialize(input: torch.Tensor) -> torch.Tensor:
@@ -52,14 +57,17 @@ def _materialize(input: torch.Tensor) -> torch.Tensor:
     expanded views) come back contiguous.
     """
     out = torch.empty_like(input)
-    if out.numel() != 0:
-        copy_(out, input)
+    _copy_into(out, input)
     return out
 
 
 def _conj_physical(input: torch.Tensor) -> torch.Tensor:
     logger.debug("GEMS _CONJ_PHYSICAL")
-    input = _resolved(input)
+    if input.is_conj():
+        # A conj-bit tensor already stores conj(logical(input)); toggling the
+        # bit off gives a plain view of the desired result without resolving
+        # and conjugating twice (and avoids aten::_copy_from on conj-bit views).
+        return _materialize(input.conj())
 
     if not input.is_complex():
         # Unlike the public `conj_physical`, which may return `input` itself,
@@ -81,8 +89,7 @@ def _conj_physical(input: torch.Tensor) -> torch.Tensor:
         # the FlagGems copy.
         tmp = torch.empty_like(src)
         launch_conj_physical(src, tmp)
-        if tmp.numel() != 0:
-            copy_(output, tmp)
+        _copy_into(output, tmp)
 
     return output
 
@@ -95,11 +102,12 @@ def _conj_physical_out(input: torch.Tensor, *, out: torch.Tensor) -> torch.Tenso
     if tuple(out.shape) != tuple(input.shape):
         out.resize_(input.shape)
 
-    input = _resolved(input)
+    if input.is_conj():
+        _copy_into(out, input.conj())
+        return out
 
     if not input.is_complex():
-        if out.numel() != 0:
-            copy_(out, input)
+        _copy_into(out, input)
         return out
 
     src = input if input.is_contiguous() else input.contiguous()
@@ -111,8 +119,7 @@ def _conj_physical_out(input: torch.Tensor, *, out: torch.Tensor) -> torch.Tenso
         # through them), which the flat kernel cannot address directly.
         tmp = torch.empty_like(src)
         launch_conj_physical(src, tmp)
-        if tmp.numel() != 0:
-            copy_(out, tmp)
+        _copy_into(out, tmp)
 
     return out
 
