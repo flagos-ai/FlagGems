@@ -415,3 +415,65 @@ def test_masked_scatter_musa_short_source_preserves_destination(n):
         with pytest.raises(RuntimeError, match="source has too few elements"):
             inp.masked_scatter_(mask, source)
     utils.gems_assert_equal(inp.cpu(), host)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize(
+    "inp_shape, mask_shape, density, tight",
+    [
+        ((64, 256), (64, 1), 0.5, False),
+        ((64, 256), (64, 1), 0.5, True),
+        ((128, 129), (128, 1), 0.3, True),
+        ((2, 32, 512), (2, 32, 1), 0.5, False),
+        ((2, 32, 512), (32, 1), 0.5, True),
+        ((4, 8, 16, 16), (4, 8, 1, 1), 0.5, False),
+        ((32, 2048), (32, 1), 0.0, True),
+        ((32, 2048), (32, 1), 1.0, True),
+        ((1, 2048), (1, 1), 1.0, True),
+        ((20000, 32), (20000, 1), 0.4, False),
+        ((20000, 32), (20000, 1), 0.4, True),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_masked_scatter_trailing_broadcast_rows(
+    inp_shape, mask_shape, density, tight, dtype
+):
+    gen = torch.Generator().manual_seed(42)
+    ref_inp = torch.randn(inp_shape, dtype=dtype, generator=gen)
+    if density == 0.0:
+        ref_mask = torch.zeros(mask_shape, dtype=torch.bool)
+    elif density == 1.0:
+        ref_mask = torch.ones(mask_shape, dtype=torch.bool)
+    else:
+        ref_mask = torch.rand(mask_shape, generator=gen) < density
+    broadcast_mask = ref_mask.expand(inp_shape)
+    true_elems = int(broadcast_mask.sum().item())
+    src_elems = true_elems if tight else ref_inp.numel()
+    ref_src = torch.randn((src_elems,), dtype=dtype, generator=gen)
+
+    expected = torch.masked_scatter(ref_inp, ref_mask, ref_src)
+    inp = ref_inp.to(flag_gems.device)
+    mask = ref_mask.to(flag_gems.device)
+    src = ref_src.to(flag_gems.device)
+
+    out = flag_gems.masked_scatter(inp, mask, src)
+    utils.gems_assert_equal(out.cpu(), expected)
+    utils.gems_assert_equal(inp.cpu(), ref_inp)
+
+    assert flag_gems.masked_scatter_(inp, mask, src) is inp
+    utils.gems_assert_equal(inp.cpu(), expected)
+
+
+@pytest.mark.masked_scatter
+def test_masked_scatter_trailing_broadcast_input_broadcast():
+    ref_inp = torch.randn((1, 128), dtype=torch.bfloat16)
+    ref_mask = torch.tensor([[True], [False], [True], [True]], dtype=torch.bool)
+    ref_src = torch.randn((3 * 128 + 7,), dtype=torch.bfloat16)
+    expected = torch.masked_scatter(ref_inp, ref_mask, ref_src)
+    actual = flag_gems.masked_scatter(
+        ref_inp.to(flag_gems.device),
+        ref_mask.to(flag_gems.device),
+        ref_src.to(flag_gems.device),
+    )
+    utils.gems_assert_equal(actual.cpu(), expected)

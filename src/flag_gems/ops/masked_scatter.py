@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 from contextlib import nullcontext
 
 import torch
@@ -205,6 +206,171 @@ def _masked_scatter_dense(inp, out, mask, source):
     return out
 
 
+@libentry(cache_binding=_NVIDIA)
+@triton.jit(do_not_specialize=["runs"])
+def _row_mask_prefix(flags_ptr, prefix_ptr, runs, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK).to(tl.int64)
+    selected = tl.load(flags_ptr + i, mask=i < runs, other=0) != 0
+    prefix = tl.cumsum(selected.to(prefix_ptr.dtype.element_ty), axis=0)
+    tl.store(prefix_ptr + i, prefix, mask=i < runs)
+
+
+@libentry(cache_binding=_NVIDIA)
+@triton.jit(debug=False, do_not_specialize=["runs"])
+def _row_masked_scatter_kernel(
+    inp_ptr,
+    out_ptr,
+    prefix_ptr,
+    src_ptr,
+    runs,
+    run_len,
+    INPLACE: tl.constexpr,
+    BLOCK_COL: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cur = tl.load(prefix_ptr + row).to(tl.int64)
+    prev = tl.load(prefix_ptr + row - 1, mask=row > 0, other=0).to(tl.int64)
+    take = cur > prev
+    if INPLACE and not take:
+        return
+    col_tiles = tl.cdiv(run_len, BLOCK_COL)
+    grid_y = tl.num_programs(1)
+    tile = tl.program_id(1).to(tl.int64)
+    out_row = out_ptr + row * run_len
+    if take:
+        src_row = src_ptr + prev * run_len
+        while tile < col_tiles:
+            c_off = tile * BLOCK_COL + tl.arange(0, BLOCK_COL).to(tl.int64)
+            c_mask = c_off < run_len
+            vals = tl.load(src_row + c_off, mask=c_mask, eviction_policy="evict_first")
+            tl.store(out_row + c_off, vals, mask=c_mask, eviction_policy="evict_first")
+            tile += grid_y
+    else:
+        inp_row = inp_ptr + row * run_len
+        while tile < col_tiles:
+            c_off = tile * BLOCK_COL + tl.arange(0, BLOCK_COL).to(tl.int64)
+            c_mask = c_off < run_len
+            vals = tl.load(inp_row + c_off, mask=c_mask, eviction_policy="evict_first")
+            tl.store(out_row + c_off, vals, mask=c_mask, eviction_policy="evict_first")
+            tile += grid_y
+
+
+@libentry(cache_binding=_NVIDIA)
+@triton.jit(debug=True, do_not_specialize=["runs", "source_n"])
+def _row_masked_scatter_checked_kernel(
+    inp_ptr,
+    out_ptr,
+    prefix_ptr,
+    src_ptr,
+    runs,
+    run_len,
+    source_n,
+    INPLACE: tl.constexpr,
+    BLOCK_COL: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    total = tl.load(prefix_ptr + runs - 1).to(tl.int64)
+    enough = total * run_len <= source_n
+    tl.device_assert(enough, "masked_scatter source has too few elements")
+    cur = tl.load(prefix_ptr + row).to(tl.int64)
+    prev = tl.load(prefix_ptr + row - 1, mask=row > 0, other=0).to(tl.int64)
+    take = cur > prev
+    if INPLACE and (not take or not enough):
+        return
+    col_tiles = tl.cdiv(run_len, BLOCK_COL)
+    grid_y = tl.num_programs(1)
+    tile = tl.program_id(1).to(tl.int64)
+    out_row = out_ptr + row * run_len
+    if take:
+        src_row = src_ptr + prev * run_len
+        while tile < col_tiles:
+            c_off = tile * BLOCK_COL + tl.arange(0, BLOCK_COL).to(tl.int64)
+            src_off = prev * run_len + c_off
+            valid = (c_off < run_len) & enough
+            vals = tl.load(
+                src_row + c_off,
+                mask=valid & (src_off < source_n),
+                other=0,
+                eviction_policy="evict_first",
+            )
+            tl.store(out_row + c_off, vals, mask=valid, eviction_policy="evict_first")
+            tile += grid_y
+    else:
+        inp_row = inp_ptr + row * run_len
+        while tile < col_tiles:
+            c_off = tile * BLOCK_COL + tl.arange(0, BLOCK_COL).to(tl.int64)
+            valid = (c_off < run_len) & enough
+            vals = tl.load(
+                inp_row + c_off, mask=valid, other=0, eviction_policy="evict_first"
+            )
+            tl.store(out_row + c_off, vals, mask=valid, eviction_policy="evict_first")
+            tile += grid_y
+
+
+def _trailing_broadcast_runs(shape, mask_shape):
+    aligned = (1,) * (len(shape) - len(mask_shape)) + tuple(mask_shape)
+    lead = max((i + 1 for i, extent in enumerate(aligned) if extent != 1), default=0)
+    return lead, math.prod(shape[lead:])
+
+
+def _masked_scatter_rows(inp, out, mask, source, shape, lead, run_len, inplace):
+    runs = math.prod(shape[:lead])
+    aligned = (1,) * (len(shape) - mask.dim()) + tuple(mask.shape)
+    if aligned[:lead] == shape[:lead] and mask.is_contiguous():
+        flags = mask.reshape(runs)
+    else:
+        flags = mask.reshape(aligned)[
+            (slice(None),) * lead + (0,) * (len(shape) - lead)
+        ]
+        flags = contiguous_cast(flags.expand(shape[:lead]).reshape(runs))
+    source = contiguous_cast(source)
+    prefix_dtype = torch.int32 if runs < 2**31 else torch.int64
+    block_col = min(1024, max(16, triton.next_power_of_2(run_len)))
+    num_warps = 2 if block_col <= 128 else 4
+    grid = (runs, min(triton.cdiv(run_len, block_col), 65535))
+    with torch_device_fn.device(out.device):
+        if runs <= 16384:
+            prefix = torch.empty(runs, dtype=prefix_dtype, device=out.device)
+            block_scan = max(16, triton.next_power_of_2(runs))
+            _row_mask_prefix[(1,)](
+                flags,
+                prefix,
+                runs,
+                BLOCK=block_scan,
+                num_warps=8 if block_scan > 2048 else 4,
+            )
+        else:
+            from flag_gems.ops.cumsum import cumsum
+
+            prefix = cumsum(flags.to(prefix_dtype), dim=0, dtype=prefix_dtype)
+        if source.numel() >= out.numel():
+            _row_masked_scatter_kernel[grid](
+                inp,
+                out,
+                prefix,
+                source,
+                runs,
+                run_len,
+                INPLACE=inplace,
+                BLOCK_COL=block_col,
+                num_warps=num_warps,
+            )
+        else:
+            _row_masked_scatter_checked_kernel[grid](
+                inp,
+                out,
+                prefix,
+                source,
+                runs,
+                run_len,
+                source.numel(),
+                INPLACE=inplace,
+                BLOCK_COL=block_col,
+                num_warps=num_warps,
+            )
+    return out
+
+
 def _validate(inp, mask, source):
     if mask.dtype != torch.bool:
         raise RuntimeError("masked_scatter mask must have bool dtype")
@@ -224,6 +390,16 @@ def _run(out, mask, source, try_eager):
     n = out.numel()
     if n == 0:
         return out
+    if (
+        not _HOST_SOURCE_CHECK
+        and (try_eager is None or _NVIDIA)
+        and not out.is_complex()
+    ):
+        lead, run_len = _trailing_broadcast_runs(out.shape, mask.shape)
+        if run_len >= 16:
+            return _masked_scatter_rows(
+                out, out, mask, source, out.shape, lead, run_len, inplace=True
+            )
     if mask.shape != out.shape:
         mask = mask.expand(out.shape)
     mask = contiguous_cast(mask)
@@ -278,6 +454,22 @@ def _masked_scatter_impl(inp, mask, source, try_eager):
     if source.is_neg():
         source = resolve_neg(source)
     out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    if (
+        out.numel() > 0
+        and not _HOST_SOURCE_CHECK
+        and (try_eager is None or _NVIDIA)
+        and not inp.is_complex()
+    ):
+        lead, run_len = _trailing_broadcast_runs(shape, mask.shape)
+        if run_len >= 16:
+            if inp.shape == shape and inp.is_contiguous():
+                return _masked_scatter_rows(
+                    inp, out, mask, source, shape, lead, run_len, inplace=False
+                )
+            copy_to(out, inp.expand(shape))
+            return _masked_scatter_rows(
+                out, out, mask, source, shape, lead, run_len, inplace=True
+            )
     # By shape alone this source can cover an all-true mask. Fuse the copy
     # into the out-of-place write. Keep broadcasts and tight sources checked.
     if (
