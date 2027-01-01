@@ -183,6 +183,41 @@ def neg_func(x):
     return _negative_value(x)
 
 
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_NEG_CODEGEN_CONFIG)
+@triton.jit
+def _copy_func(x):
+    return x
+
+
+def _physical_view(tensor):
+    """``tensor`` free of its lazy bits, and the bits it carried.
+
+    ``conj``, ``resolve_conj`` and ``resolve_neg`` are registered operators: called
+    here they would run FlagGems again. The storage is reached through a new view
+    that carries no bit instead.
+    """
+    conjugate, negative = tensor.is_conj(), tensor.is_neg()
+    if conjugate or negative:
+        tensor = tensor.as_strided(
+            tensor.shape, tensor.stride(), tensor.storage_offset()
+        )
+        torch._C._set_conj(tensor, False)
+        torch._C._set_neg(tensor, False)
+    return tensor, conjugate, negative
+
+
+def _neg_impl(A):
+    """``-A`` in a tensor of its own, for a real tensor.
+
+    A view with a lazy negative bit stands for its storage negated: negating it
+    again gives the stored values. The kernel reads the storage, so it copies them
+    through a view without the bit.
+    """
+    if not A.is_neg():
+        return neg_func(A)
+    return _copy_func(_physical_view(A)[0])
+
+
 try:
     from torch._subclasses.functional_tensor import FunctionalTensor
 except ImportError:
@@ -202,7 +237,7 @@ def _needs_graph_op(inp):
 @torch.library.custom_op("flag_gems::_neg_graph_v1", mutates_args=())
 def _neg_graph(inp: torch.Tensor) -> torch.Tensor:
     # Opaque to tracing: only real tensors reach the original Triton wrapper.
-    return neg_func(inp)
+    return _neg_impl(inp)
 
 
 @_neg_graph.register_fake
@@ -280,7 +315,7 @@ def neg(A):
     logger.debug("GEMS NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
-    return neg_func(A)
+    return _neg_impl(A)
 
 
 def neg_(A):
@@ -312,11 +347,17 @@ class NegFunction(torch.autograd.Function):
             ctx.backward_plan = None
             return _neg_graph(A)
         ctx.backward_plan = _make_negative_backward(A)
-        return neg_func(A)
+        return _neg_impl(A)
 
     @staticmethod
     def backward(ctx, grad_output):
-        if _needs_graph_op(grad_output) or ctx.backward_plan is None:
+        # The plan negates the storage of the gradient: one that is a negative view
+        # takes the path that negates it for the values it stands for.
+        if (
+            _needs_graph_op(grad_output)
+            or ctx.backward_plan is None
+            or grad_output.is_neg()
+        ):
             return _neg_graph(grad_output)
         if torch.is_grad_enabled() and grad_output.requires_grad:
             return NegFunction.apply(grad_output)
