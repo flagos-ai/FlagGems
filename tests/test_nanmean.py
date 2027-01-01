@@ -420,3 +420,17 @@ def test_nanmean_backward_dim(keepdim):
     utils.gems_assert_close(result, reference, torch.float32, equal_nan=True)
     # A randomly all-NaN slice has undefined (NaN) gradients on both sides.
     utils.gems_assert_close(inp.grad, ref_inp.grad, torch.float32, equal_nan=True)
+
+
+@pytest.mark.nanmean
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_nanmean_wide_rows(dtype, keepdim):
+    x = torch.randn((5, 65537), device=flag_gems.device, dtype=dtype)
+    x[0, :] = float("nan")
+    x[1, :-1] = float("nan")
+    x[2, ::3] = float("nan")
+    x[3, -1] = float("nan")
+    result = flag_gems.nanmean(x, dim=-1, keepdim=keepdim)
+    ref = torch.nanmean(x.cpu().float(), dim=-1, keepdim=keepdim)
+    torch.testing.assert_close(result.cpu(), ref.to(dtype), equal_nan=True)

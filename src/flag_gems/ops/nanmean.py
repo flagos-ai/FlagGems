@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.copy import copy_
 from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
@@ -301,6 +302,31 @@ def _squeeze_dims(result, dims):
     return result
 
 
+@libentry()
+@triton.jit
+def _nanmean_partial(X, Sums, Counts, N, PARTS: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(1)
+    part = tl.program_id(0)
+    col = part * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(X + row.to(tl.int64) * N + col, col < N, 0.0).to(tl.float32)
+    valid = (col < N) & (values == values)
+    dst = row * PARTS + part
+    tl.store(Sums + dst, tl.sum(tl.where(valid, values, 0.0), 0))
+    tl.store(Counts + dst, tl.sum(valid.to(tl.int32), 0))
+
+
+@libentry()
+@triton.jit
+def _nanmean_combine(Sums, Counts, Out, PARTS: tl.constexpr, WIDTH: tl.constexpr):
+    row = tl.program_id(0)
+    idx = tl.arange(0, WIDTH)
+    off = row * PARTS + idx
+    total = tl.sum(tl.load(Sums + off, idx < PARTS, 0.0), 0)
+    count = tl.sum(tl.load(Counts + off, idx < PARTS, 0), 0)
+    # An all-NaN row has zero total and zero count.
+    tl.store(Out + row, total / count)
+
+
 def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS NANMEAN_DIM")
     if dtype is None:
@@ -357,6 +383,21 @@ def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None):
             block_k = _dim_block_k(M, K)
             grid = (M, triton.cdiv(K, block_k))
             nanmean_dim_non_inner_kernel[grid](inp, out, M, N, K, BLOCK_K=block_k)
+        elif (
+            runtime.device.vendor_name == "nvidia"
+            and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and dtype == inp.dtype
+            and 0 < M <= 128
+            and 32768 <= N <= 2**24
+        ):
+            tile = 2048
+            parts = triton.cdiv(N, tile)
+            sums = torch.empty((M, parts), dtype=torch.float32, device=inp.device)
+            counts = torch.empty((M, parts), dtype=torch.int32, device=inp.device)
+            _nanmean_partial[(parts, M)](inp, sums, counts, N, parts, tile)
+            _nanmean_combine[(M,)](
+                sums, counts, out, parts, triton.next_power_of_2(parts)
+            )
         else:
             block_m = min(8, triton.next_power_of_2(M))
             block_n = max(1, min(1024, triton.next_power_of_2(N)))
