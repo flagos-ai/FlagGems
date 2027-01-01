@@ -353,6 +353,8 @@ from .foreach_tanh_ import foreach_tanh_
 from .foreach_trunc_ import foreach_trunc_
 from .frac import frac
 from .frac_ import frac_
+from .fractional_max_pool2d import fractional_max_pool2d
+from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .fractional_max_pool3d import fractional_max_pool3d
 from .full import full
 from .full_like import full_like
@@ -1065,6 +1067,8 @@ __all__ = [
     "foreach_trunc_",
     "frac",
     "frac_",
+    "fractional_max_pool2d",
+    "fractional_max_pool2d_backward",
     "fractional_max_pool3d",
     "full",
     "full_like",
