@@ -52,7 +52,11 @@ def _adaptive_max_pool1d_uniform_kernel(
     R window taps with contiguous loads. Window ties follow ATen's first-max
     and last-NaN rules, matching the adaptive_max_pool2d override.
     """
-    rows = tl.arange(0, BR)
+    # Flatten the BR x BLOCK_O tile to 1-D lanes: on Ascend a 2-D offset
+    # tensor whose row index comes from program_id miscompiles the load.
+    flat = tl.arange(0, BR * BLOCK_O)
+    rows = flat // BLOCK_O
+    cols = flat % BLOCK_O
     num_o = tl.cdiv(OL, BLOCK_O)
     num_nc = tl.cdiv(NC, BR)
     total = num_nc * num_o
@@ -60,20 +64,18 @@ def _adaptive_max_pool1d_uniform_kernel(
         nc_t = t // num_o
         o_t = t % num_o
         nc = nc_t * BR + rows
-        o = o_t * BLOCK_O + tl.arange(0, BLOCK_O)
-        rm = nc < NC
-        om = o < OL
-        m = rm[:, None] & om[None, :]
-        base = nc[:, None] * IL + o[None, :] * R
+        o = o_t * BLOCK_O + cols
+        m = (nc < NC) & (o < OL)
+        base = nc * IL + o * R
         best = tl.load(inp + base, mask=m, other=float("-inf")).to(tl.float32)
-        bidx = o[None, :] * R + tl.zeros((BR, 1), tl.int32)
+        bidx = o * R
         for r in tl.static_range(1, R):
             v = tl.load(inp + base + r, mask=m, other=float("-inf")).to(tl.float32)
             nan = v != v
             new = (v > best) | nan
             best = tl.where(new, v, best)
-            bidx = tl.where(new, o[None, :] * R + r, bidx)
-        out_off = nc[:, None] * OL + o[None, :]
+            bidx = tl.where(new, o * R + r, bidx)
+        out_off = nc * OL + o
         tl.store(out + out_off, best.to(out.dtype.element_ty), mask=m)
         tl.store(ind + out_off, bidx.to(tl.int64), mask=m)
 
