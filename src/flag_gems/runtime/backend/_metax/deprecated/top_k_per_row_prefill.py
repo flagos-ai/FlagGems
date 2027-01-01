@@ -63,7 +63,7 @@ def _hist_kernel(
         other=float("-inf"),
     )
 
-    bits_u = v.to(tl.uint32, bitcast=True)
+    bits_u = v.to(tl.float32).to(tl.uint32, bitcast=True)
     sign_bit = bits_u >> 31
     xor_mask = tl.where(
         sign_bit != 0,
@@ -122,7 +122,7 @@ def _compact_kernel(
         mask=in_range,
         other=float("-inf"),
     )
-    bits_u = v.to(tl.uint32, bitcast=True)
+    bits_u = v.to(tl.float32).to(tl.uint32, bitcast=True)
     sign_bit = bits_u >> 31
     xor_mask = tl.where(
         sign_bit != 0,
@@ -154,7 +154,9 @@ def _compact_kernel(
 
 
 @triton.jit
-def _sort_cand_kernel(CAND, OUT, K_OUT, stride_cm, stride_om, CAND_PAD: tl.constexpr):
+def _sort_cand_kernel(
+    CAND, CAND_CTR, OUT, K_OUT, stride_cm, stride_om, CAND_PAD: tl.constexpr
+):
     pid = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, CAND_PAD).to(tl.int64)
     pack_i64 = tl.load(CAND + pid * stride_cm + offs)
@@ -164,6 +166,7 @@ def _sort_cand_kernel(CAND, OUT, K_OUT, stride_cm, stride_om, CAND_PAD: tl.const
     mask_low = tl.full([CAND_PAD], 0xFFFFFFFF, tl.uint64)
     low = (sorted_u & mask_low).to(tl.uint32)
     idx_i32 = low.to(tl.int32, bitcast=True)
+    idx_i32 = tl.where(offs < tl.load(CAND_CTR + pid), idx_i32, -1)
     out_mask = offs < K_OUT
     tl.store(OUT + pid * stride_om + offs, idx_i32, mask=out_mask)
 
@@ -192,6 +195,17 @@ def top_k_per_row_prefill(
     """
     M = num_rows
     N = logits.shape[1]
+    CAND_PAD = _next_pow2(max(2 * top_k, 2048))
+    # An entire row can tie in the threshold bucket. Use the multi-pass
+    # Triton selector when the compact buffer cannot hold that many entries.
+    if N > CAND_PAD:
+        from flag_gems.deprecated.top_k_per_row_prefill import (
+            top_k_per_row_prefill as generic_prefill,
+        )
+
+        return generic_prefill(
+            logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+        )
 
     if not logits.is_contiguous():
         logits = logits.contiguous()
@@ -203,8 +217,6 @@ def top_k_per_row_prefill(
     BUCKET_BITS = 12
     BUCKETS = 1 << BUCKET_BITS
     SHIFT = 32 - BUCKET_BITS
-
-    CAND_PAD = _next_pow2(max(2 * top_k, 2048))
 
     BLOCK_N = 2048
     n_blocks = (N + BLOCK_N - 1) // BLOCK_N
@@ -256,14 +268,14 @@ def top_k_per_row_prefill(
         num_stages=2,
     )
 
-    sort_warps = 16
     _sort_cand_kernel[(M,)](
         cand,
+        cand_ctr,
         indices,
         top_k,
         cand.stride(0),
         indices.stride(0),
         CAND_PAD=CAND_PAD,
-        num_warps=sort_warps,
+        num_warps=8,
         num_stages=2,
     )
