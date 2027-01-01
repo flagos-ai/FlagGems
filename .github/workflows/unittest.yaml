@@ -29,7 +29,7 @@ jobs:
           device=flag_gems.device
           def pr(tag,t,**data):
               print('LAYOUT',tag,tuple(t.shape),t.stride(),t.device,t.dtype,data,flush=True)
-          with flag_gems.use_gems(include=['pow.Scalar','pow.Tensor_Scalar','pow.Tensor_Tensor']):
+          with flag_gems.use_gems(include=['pow_scalar','pow_tensor_scalar','pow_tensor_tensor']):
               source=torch.arange(35,device=device,dtype=torch.float32).reshape(7,5)
               for tag,x in [('transpose',source.t()),('strided',torch.empty_strided((5,7),(1,5),device=device)),('view',source.as_strided((5,7),(1,5)))]:
                   e=torch.ones(7,device=device)
