@@ -139,6 +139,11 @@ def true_divide_out(A, B, out):
 
 def true_divide_(A, B):
     logger.debug("GEMS_CAMBRICON TRUE_DIVIDE_")
+    if not isinstance(B, torch.Tensor) and A.dtype in (
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    ):
+        return A.copy_(true_divide(A.float(), B))
     if isinstance(B, torch.Tensor):
         return true_div_func(A, B, True, out0=A)
     else:
