@@ -136,6 +136,23 @@ def test_heuristics_for_num_warps():
         assert shape_utils.heuristics_for_num_warps(4096) == 16
 
 
+def test_nvidia_pointwise_warps(monkeypatch):
+    from types import SimpleNamespace
+
+    from flag_gems.utils import codegen_config_utils as config
+
+    nvidia = SimpleNamespace(vendor=config.vendors.NVIDIA)
+    monkeypatch.setattr(config, "device", nvidia)
+    policy = config.get_heuristics_for_num_warps_fn()
+    for tile, expected in [(1, 1), (32, 1), (64, 2), (128, 4), (2048, 8), (4096, 16)]:
+        assert policy(tile) == expected
+        assert shape_utils.heuristics_for_num_warps(tile) == expected
+
+    # A backend without a dedicated policy keeps the previous default.
+    monkeypatch.setattr(config, "device", SimpleNamespace(vendor=object()))
+    assert shape_utils.heuristics_for_num_warps(64) == 4
+
+
 def test_compute_stride_contiguous():
     # A contiguous operand views into any compatible split.
     assert shape_utils.computeStride((2, 3, 4), (12, 4, 1), (6, 4)) == (4, 1)
