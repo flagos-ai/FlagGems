@@ -66,7 +66,7 @@ def _check_fused_add_rms_norm(shape, dtype):
 
 
 @pytest.mark.fused_add_rms_norm
-@pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
+@pytest.mark.parametrize("shape", [*utils.REDUCTION_SHAPES, (2049, 80), (8192, 128)])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fused_add_rms_norm(shape, dtype):
     _check_fused_add_rms_norm(shape, dtype)
