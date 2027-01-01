@@ -225,6 +225,14 @@ if runtime.device.vendor_name == "metax":
     # Bound the per-thread live values to the C550's 4 KiB/thread budget.
     _BLOCK_MAX = 16384
     _BLOCK_MAX_HUGE = 16384
+elif runtime.device.vendor_name == "nvidia":
+    # Avoid excessive per-thread register pressure and ptxas compile stalls on NVIDIA GPUs.
+    _BLOCK_MAX = 4096
+    _BLOCK_MAX_HUGE = 4096
+elif runtime.device.vendor_name == "ascend":
+    # Keep per-program working set within Ascend's 192 KiB Unified Buffer.
+    _BLOCK_MAX = 2048
+    _BLOCK_MAX_HUGE = 2048
 _MAXD = 8
 
 
@@ -238,14 +246,17 @@ def _pick_block(n):
         block = _BLOCK_MAX
     if (n + block - 1) // block > 256:
         block = _BLOCK_MAX_HUGE
-    while (n + block - 1) // block > _MAX_GRID_X:
-        block *= 2
+    if runtime.device.vendor_name != "ascend":
+        while (n + block - 1) // block > _MAX_GRID_X:
+            block *= 2
     return block
 
 
 def _pick_warps(block, nblocks):
     if runtime.device.vendor_name == "metax":
         return 8
+    if runtime.device.vendor_name == "nvidia":
+        return 4 if block <= 2048 else 8
     if block <= 16384:
         return 2
     if block <= 32768:
@@ -263,7 +274,7 @@ def _launch(x, out, mask, scale, zero_point, fake_quant_enabled, quant_min, quan
         return
     block = _pick_block(n)
     nblocks = (n + block - 1) // block
-    grid = (nblocks,)
+    grid = (min(nblocks, _MAX_GRID_X),)
     nw = _pick_warps(block, nblocks)
 
     if x.is_contiguous():
@@ -361,3 +372,8 @@ def _fake_quantize_per_tensor_affine_cachemask_tensor_qparams(
         self, out, mask, scale, zero_point, fake_quant_enabled, quant_min, quant_max
     )
     return out, mask
+
+
+fake_quantize_per_tensor_affine_cachemask_tensor_qparams = (
+    _fake_quantize_per_tensor_affine_cachemask_tensor_qparams
+)
