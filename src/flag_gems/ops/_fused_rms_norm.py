@@ -33,6 +33,25 @@ from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
+# This exact power of two leaves room for the squared sum of any FP32 row.
+_OVERFLOW_SCALE = tl.constexpr(2.0**-96)
+
+
+@triton.jit
+def _normalize_row(x, n, eps):
+    var = tl.sum(x * x, axis=0) / n
+    if var == float("inf"):
+        scaled = x * _OVERFLOW_SCALE
+        scaled_var = tl.sum(scaled * scaled, axis=0) / n
+        scaled_eps = (eps * _OVERFLOW_SCALE) * _OVERFLOW_SCALE
+        inv_scaled = 1 / tl.sqrt(scaled_var + scaled_eps)
+        normalized = scaled * inv_scaled
+        rrms = inv_scaled * _OVERFLOW_SCALE
+    else:
+        rrms = 1 / tl.sqrt(var + eps)
+        normalized = x * rrms
+    return normalized, rrms
+
 
 @libentry()
 @triton.jit(do_not_specialize=["eps"])
@@ -64,11 +83,10 @@ def _fused_rms_norm_kernel(
     cols = tl.arange(0, BLOCK_SIZE)
     x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
 
-    var = tl.sum(x * x, axis=0) / N
-    rrms = 1 / tl.sqrt(var + eps)
+    normalized, rrms = _normalize_row(x, N, eps)
 
     w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
-    y = (x * rrms * w).to(cdtype)
+    y = (normalized * w).to(cdtype)
     tl.store(out_ptr + cols * y_stride_c, y, mask=mask)
     tl.store(INV_RMS + pid, rrms)
 
@@ -102,10 +120,9 @@ def _fused_rms_norm_kernel_no_weight(
     cols = tl.arange(0, BLOCK_SIZE)
     x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
 
-    var = tl.sum(x * x, axis=0) / N
-    rrms = 1 / tl.sqrt(var + eps)
+    normalized, rrms = _normalize_row(x, N, eps)
 
-    y = (x * rrms).to(cdtype)
+    y = normalized.to(cdtype)
     tl.store(out_ptr + cols * y_stride_c, y, mask=mask)
     tl.store(INV_RMS + pid, rrms)
 
