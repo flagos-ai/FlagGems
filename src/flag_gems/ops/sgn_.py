@@ -90,17 +90,10 @@ class _SgnInplace(torch.autograd.Function):
         return sgn_backward(original, grad, result)
 
 
-def sgn_(*args, **kwargs):
+def sgn_(self):
     logger.debug("GEMS SGN_")
-    x = None
-    if len(args) == 1 and isinstance(args[0], torch.Tensor):
-        x = args[0]
-    elif "input" in kwargs and isinstance(kwargs["input"], torch.Tensor):
-        x = kwargs["input"]
-    elif "self" in kwargs and isinstance(kwargs["self"], torch.Tensor):
-        x = kwargs["self"]
-
-    if x is None:
+    x = self
+    if not isinstance(x, torch.Tensor):
         raise TypeError("sgn_ expects a single Tensor argument")
 
     if x.device.type == "npu":
