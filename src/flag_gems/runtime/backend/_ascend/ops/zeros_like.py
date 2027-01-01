@@ -56,5 +56,7 @@ def zeros_like(
         return out
     grid_fn = lambda meta: _zeros_grid(N, meta["BLOCK_SIZE"])
     with torch_device_fn.device(out.device):
-        zeros_kernel[grid_fn](out, N, BLOCK_SIZE=32768, BLOCK_SIZE_SUB=1024)
+        zeros_kernel[grid_fn](
+            out, N, BLOCK_SIZE=32768, BLOCK_SIZE_SUB=1024, SHAPE=(), STRIDES=()
+        )
     return out

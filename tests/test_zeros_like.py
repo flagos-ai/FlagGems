@@ -188,3 +188,45 @@ def test_zeros_like_ascend_review_options(
     assert result.device == options["device"]
     assert result.stride() == ref.stride()
     torch.testing.assert_close(result.cpu(), ref, rtol=0, atol=0)
+
+
+@pytest.mark.zeros_like
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend zero kernel")
+def test_zeros_like_compiled():
+    from torch._higher_order_ops.triton_kernel_wrap import identify_mutated_tensors
+
+    from flag_gems.runtime.backend._ascend.ops.zeros import zeros_kernel
+
+    x = torch.linspace(-1.0, 1.0, 64, device=flag_gems.device).reshape(4, 16)
+    ref = torch.zeros_like(x.cpu())
+
+    # PyTorch 2.10's Triton mutation analysis requires all 6 kernel parameters
+    # (including SHAPE and STRIDES) and must identify output_ptr as mutated.
+    mutated = identify_mutated_tensors(
+        zeros_kernel,
+        {
+            "output_ptr": x,
+            "n_elements": x.numel(),
+            "BLOCK_SIZE": 32768,
+            "BLOCK_SIZE_SUB": 1024,
+            "SHAPE": (),
+            "STRIDES": (),
+        },
+        {},
+    )
+    assert mutated == ["output_ptr"]
+
+    compiled = torch.compile(flag_gems.zeros_like, backend="aot_eager")
+    for _ in range(3):
+        scratch = x.clone()
+        del scratch
+        y = compiled(x)
+        torch.testing.assert_close(y.cpu(), ref, rtol=0, atol=0)
+        del y
+
+    yt = compiled(x.t())
+    torch.testing.assert_close(yt.cpu(), torch.zeros_like(x.t().cpu()), rtol=0, atol=0)
+
+    xe = torch.empty((0, 4), dtype=x.dtype, device=flag_gems.device)
+    ye = compiled(xe)
+    assert ye.shape == (0, 4) and ye.numel() == 0
