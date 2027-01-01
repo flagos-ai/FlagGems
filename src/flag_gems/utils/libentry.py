@@ -1396,9 +1396,9 @@ class LibTuner(triton.runtime.Autotuner):
                 config = best_config
                 if not bypass_config_cache:
                     if self._flagtune_fallback_cache is None:
+                        # Persistence is best-effort. Launch the selected config
+                        # even if the new entry cannot be read back.
                         self.cache[config_key] = best_config
-                        if not strict_prune:
-                            config = self.cache[config_key]
                     else:
                         fallback_cache, fallback_key = self._flagtune_fallback_cache
                         fallback_cache[fallback_key] = best_config

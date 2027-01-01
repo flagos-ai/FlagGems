@@ -2361,7 +2361,11 @@ def test_benchmark_success_count_tracks_finite_uncached_benchmarks(monkeypatch):
     config_cache = FakeConfigCache()
     tuner.cache = config_cache
 
-    LibTuner.run(tuner, 32)
+    # A fresh selection must launch without requiring a cache read-back.
+    _, launch = LibTuner.run(tuner, 32)
+    assert launch["BLOCK"] == 8
+    assert config_cache.getitem_count == 0
+    assert config_cache.values == {(32,): configs[0]}
     assert tuner.benchmark_success_count == 2
     assert tuner.benchmark_cache_hit_count == 0
     assert tuner.policy_call_count == 1
