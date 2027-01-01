@@ -38,3 +38,13 @@ def test_log_sigmoid(shape, dtype):
     res_out = flag_gems.log_sigmoid(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.log_sigmoid
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_log_sigmoid_positive_tail(dtype):
+    x = torch.tensor([12, 16, 17, 18, 20, 30], dtype=dtype, device=flag_gems.device)
+    expected = torch.nn.functional.logsigmoid(x.cpu().double()).to(dtype)
+    torch.testing.assert_close(
+        flag_gems.log_sigmoid(x).cpu(), expected, atol=0, rtol=1e-5
+    )
