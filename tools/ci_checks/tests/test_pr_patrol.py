@@ -1226,6 +1226,7 @@ def test_stale_replaces_other_status_and_migrates_old_activity_label(
         ("status/no-ci-results", 0),
         ("status/needs-review", 1),
         ("status/needs-rereview", 1),
+        ("status/approved-unstable", 1),
         ("status/ready-to-merge", 1),
     ],
 )
@@ -1448,6 +1449,7 @@ def test_enflame_failure_exception_matches_exact_name(patrol, name):
         ("commented", "status/needs-rereview"),
         ("unanswered", "status/changes-requested"),
         ("replied", "status/needs-rereview"),
+        ("approved-replied", "status/needs-rereview"),
         ("resolved", "status/needs-rereview"),
         ("updated", "status/needs-rereview"),
         ("reviewer-followup", "status/changes-requested"),
@@ -1490,6 +1492,10 @@ def test_review_followup_classification(patrol, case, expected):
         pr["latestReviews"] = {"nodes": [review]}
     if case not in ("initial", "commented", "formal-request", "formal-updated"):
         pr["reviewThreads"] = {"nodes": [thread]}
+    if case == "approved-replied":
+        pr.update(reviewDecision="APPROVED", mergeStateStatus="UNSTABLE")
+        review["state"] = "APPROVED"
+        case = "replied"
     if case in ("replied", "reviewer-followup", "partial-reply", "formal-replied"):
         thread["comments"]["nodes"].append(comment("author", 2))
     if case == "reviewer-followup":
@@ -1525,18 +1531,93 @@ def test_review_followup_classification(patrol, case, expected):
         )
 
 
+@pytest.mark.parametrize(
+    "fields,rule,body_ok,expected",
+    [
+        ({}, "SUCCESS", True, "status/approved-unstable"),
+        ({"mergeStateStatus": "CLEAN"}, "SUCCESS", True, "status/ready-to-merge"),
+        ({"mergeStateStatus": "BEHIND"}, "SUCCESS", True, "status/needs-rereview"),
+        ({"mergeable": "UNKNOWN"}, "SUCCESS", True, "status/needs-rereview"),
+        ({"mergeable": "CONFLICTING"}, "SUCCESS", True, "status/needs-rebase"),
+        (
+            {"reviewDecision": "REVIEW_REQUIRED"},
+            "SUCCESS",
+            True,
+            "status/needs-rereview",
+        ),
+        (
+            {"reviewThreads": {"nodes": [{"isResolved": False}]}},
+            "SUCCESS",
+            True,
+            "status/changes-requested",
+        ),
+        (
+            {"reviewThreads": {"pageInfo": {"hasNextPage": True}}},
+            "SUCCESS",
+            True,
+            "status/needs-rereview",
+        ),
+        ({}, "FAILURE", True, "status/ci-failed"),
+        ({}, "SUCCESS", False, "status/needs-info"),
+    ],
+)
+def test_approved_unstable_gates(patrol, monkeypatch, fields, rule, body_ok, expected):
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(patrol, "check_pr_body", lambda *_: (body_ok, []))
+    review = {
+        "state": "APPROVED",
+        "author": {"login": "reviewer", "__typename": "User"},
+    }
+    pr = classification_pr(
+        [{"__typename": "CheckRun", "name": "rule-check-required", "conclusion": rule}],
+        reviewDecision="APPROVED",
+        mergeStateStatus="UNSTABLE",
+        latestReviews={"nodes": [review]},
+    )
+    pr.update(fields)
+    label, reason, _ = patrol.classify_pr(
+        pr, datetime(2026, 12, 1, tzinfo=timezone.utc)
+    )
+    assert label == expected
+    if label == "status/approved-unstable":
+        card = patrol.build_comment(label, reason, "now")
+        assert "Review approved" in card
+        assert "Checks tab" in card
+        assert "reviewer follow-up" not in card
+        assert "Author response" not in card
+        assert "edit the PR description" not in card
+
+
+def test_approved_unstable_replaces_rereview(patrol, monkeypatch):
+    request = Mock(return_value={})
+    monkeypatch.setattr(patrol, "github_request", request)
+    pr = {"number": 12, "labels": {"nodes": [{"name": "status/needs-rereview"}]}}
+    label = "status/approved-unstable"
+    assert patrol.sync_pr_labels("owner", "repo", pr, label, "token", False)
+    assert request.call_args_list[0].args[3] == {"labels": [label]}
+    assert request.call_args_list[1].args[1].endswith("status%2Fneeds-rereview")
+
+
 def test_stale_and_rereview_are_visible_in_dashboard_table(patrol):
     from collections import Counter
 
     summary = patrol.build_summary_markdown(
         "owner/repo",
-        3,
+        4,
         0,
-        Counter({"status/needs-rereview": 2, "status/stale": 1}),
+        Counter(
+            {
+                "status/needs-rereview": 2,
+                "status/stale": 1,
+                "status/approved-unstable": 1,
+            }
+        ),
         [],
         "now",
     )
     assert "| `status/needs-rereview` | 2 |" in summary
+    assert "| `status/approved-unstable` | 1 |" in summary
     assert "| `status/stale` | 1 |" in summary
     assert "Stale PRs are excluded from every other status category" in summary
 
@@ -1644,6 +1725,7 @@ def lifecycle_comment(
         "status/needs-info",
         "status/needs-review",
         "status/needs-rereview",
+        "status/approved-unstable",
         "status/ready-to-merge",
         "status/no-ci-results",
         "status/first-time-contributor",

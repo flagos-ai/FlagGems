@@ -51,6 +51,7 @@ refer to the latest PR commit.
 | **`status/ready-to-merge`** | **The PR is mergeable and clean, `rule-check-required` passed, required reviews are approved, and no review threads remain unresolved.** |
 | `status/first-time-contributor` | A first-time author has no substantive CI results or no `rule-check-required` result. |
 | `status/no-ci-results` | There are no substantive CI checks; CLA, triage, and collect checks alone do not qualify. |
+| `status/approved-unstable` | Review is approved with no unresolved threads. The required rule check and PR body validation passed, but GitHub reports `MERGEABLE` and `UNSTABLE`. See the Checks tab. |
 | **`status/needs-rereview`** | **Required CI and description checks passed; prior review feedback was answered, resolved, or followed by an author commit, or a human review already exists.** |
 | **`status/needs-review`** | **Required CI and description checks passed; no prior human review is recorded.** |
 | `status/needs-info` | Required PR description sections are missing or the required check has not passed. |
@@ -91,7 +92,7 @@ Patrol classifications guide triage; maintainers still decide whether to merge.
   thread needs a reply to its latest human comment or a newer author-attributed
   head commit; answering only some threads is insufficient.
 - `status/needs-rereview`: all blocking feedback has been answered, resolved, or
-  followed by an author update; also applies when a human review already exists
+  followed by an author update; also applies when no earlier status matches and a human review exists
   with no outstanding author actions. New reviewer follow-up returns the PR to
   `status/changes-requested`.
 
@@ -119,7 +120,7 @@ Each scan first computes the PR's ordinary status, then applies this lifecycle:
 
 | Starting category | Reminder and stale transition | Automatic closure |
 |---|---|---|
-| `status/needs-review`, `status/needs-rereview`, `status/ready-to-merge` | After at least 60 days without human activity: mark `status/stale` and post a stale warning. | After 30 more days without human activity following the stale warning. |
+| `status/needs-review`, `status/needs-rereview`, `status/approved-unstable`, `status/ready-to-merge` | After at least 60 days without human activity: mark `status/stale` and post a stale warning. | After 30 more days without human activity following the stale warning. |
 | `status/draft`, `status/needs-cla`, `status/needs-rebase`, `status/changes-requested`, `status/ci-failed`, `status/ci-infra`, `status/needs-info` | Post an action reminder when first encountered. After 30 days without human activity: mark `status/stale` and post a stale warning. For `status/ci-infra` the reminder mentions the CI maintainers. | After 30 more days without human activity following the stale warning. |
 | `status/first-time-contributor`, `status/no-ci-results` | Not automatically aged or closed by this lifecycle; investigate CI execution instead. | None. |
 

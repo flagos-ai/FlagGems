@@ -46,6 +46,7 @@ GitHub 调度可能导致实际启动时间延后。实现位于 `.github/script
 | **`status/ready-to-merge`** | **PR 可合并且状态为 clean，`rule-check-required` 已通过，评审已批准且无未解决的讨论。** |
 | `status/first-time-contributor` | 首次贡献者的 PR 尚无实质性 CI 检查结果，或缺少 `rule-check-required` 结果。 |
 | `status/no-ci-results` | 尚无实质性 CI 检查（仅包含 CLA、triage 或 collect 检查不计入）。 |
+| `status/approved-unstable` | 评审已批准，所有讨论均已解决，必需规则检查和 PR 正文校验均已通过，但 GitHub 报告 `MERGEABLE` 和 `UNSTABLE`。请查看 Checks 选项卡。 |
 | **`status/needs-rereview`** | **必需 CI 和描述校验通过；作者已回应评审意见，或已有人工评审记录，等待复查。** |
 | **`status/needs-review`** | **必需 CI 和描述校验通过，尚无人工评审记录，等待首次评审。** |
 | `status/needs-info` | 缺少 PR 描述中的必填章节，或必需检查尚未通过。 |
@@ -77,7 +78,7 @@ PR 描述校验按模板生效时间兼容历史 PR：模板生效前创建的 P
 - `status/changes-requested`：仍有意见等待作者处理。每个未解决讨论都需要作者回复其最新人工评论，
   或有晚于该评论的作者署名 head 提交；仅部分讨论得到回应时仍属于此类。
 - `status/needs-rereview`：作者已回应所有待处理讨论、解决讨论或提交更新，等待评审者复查；
-  已有人工评审且没有待作者处理的问题，也归入此类。评审者再次追问后会回到
+  未命中前述状态且已有人工评审、没有待作者处理的问题，也归入此类。评审者再次追问后会回到
   `status/changes-requested`。
 
 正式的 `CHANGES_REQUESTED` 评审还要求有晚于该评审的作者回复或提交，或所有讨论均已解决。
@@ -99,7 +100,7 @@ PR 的打开状态、草稿状态和 head 提交。已执行完毕的失败测�
 
 | 原分类 | 提醒与 stale 转换 | 自动关闭 |
 |---|---|---|
-| `status/needs-review`、`status/needs-rereview`、`status/ready-to-merge` | 至少 60 天无人工活动：标记 `status/stale` 并发送 stale 提醒。 | stale 提醒后再过 30 天无人工活动。 |
+| `status/needs-review`、`status/needs-rereview`、`status/approved-unstable`、`status/ready-to-merge` | 至少 60 天无人工活动：标记 `status/stale` 并发送 stale 提醒。 | stale 提醒后再过 30 天无人工活动。 |
 | `status/draft`、`status/needs-cla`、`status/needs-rebase`、`status/changes-requested`、`status/ci-failed`、`status/ci-infra`、`status/needs-info` | 首次扫描到时发送处理提醒；提醒后 30 天无人工活动：标记 `status/stale` 并发送 stale 提醒。其中 `status/ci-infra` 的提醒会 @ CI 维护者。 | stale 提醒后再过 30 天无人工活动。 |
 | `status/first-time-contributor`、`status/no-ci-results` | 不参与此生命周期的自动 stale 和关闭；需排查 CI 执行情况。 | 不自动关闭。 |
 
