@@ -253,23 +253,11 @@ def test_cudnn_ctc_loss_padded_steps(input_lengths, target_lengths, deterministi
 @pytest.mark.cudnn_ctc_loss
 @_REQUIRES_CTC_KERNEL
 def test_cudnn_ctc_loss_empty_target():
-    """An empty label sequence matches cuDNN on the non-blank gradient.
+    """Check both samples, including every valid gradient of the empty target.
 
-    The kernel reports a zero loss for the empty label sequence and seeds the
-    gradient with `exp(log_probs)`. The loss of that entry is not compared with
-    cuDNN: native cuDNN's value for it is not stable across versions (0 on some
-    builds, a nonzero number on others), so only the alignable entry is compared.
-    One
-    column does not match: cuDNN subtracts `prod_t exp(log_probs[t, blank])`
-    from the blank entry, so its gradient is not `exp(log_probs)` there and its
-    rows do not sum to zero. That is not a usable gradient -- nothing
-    accumulates posterior mass into state 0 -- so it is pinned as a known
-    difference rather than reproduced. The gap shrinks with `input_lengths`,
-    which is why the earlier form of this test compared whole rows and only
-    passed at `input_lengths=[5, ...]`.
-
-    Only the valid time steps are compared, since cuDNN leaves the padded rows
-    uninitialized.
+    FlagGems returns zero loss and the probability seed for the empty target.
+    Native cuDNN's blank column and empty-target loss vary across builds.
+    Padded time steps have no defined native gradient.
     """
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
@@ -285,8 +273,6 @@ def test_cudnn_ctc_loss_empty_target():
     raw = torch.randn(t_steps, batch, classes, dtype=torch.float32, device=device)
     log_probs = torch.log_softmax(raw, dim=-1)
     targets = torch.tensor([3], dtype=torch.int32)
-    # Short enough that the blank-column difference is far above the tolerance,
-    # so the split assertion below is actually exercised.
     input_lengths = [2, 8]
     target_lengths = [0, 1]
 
@@ -294,15 +280,14 @@ def test_cudnn_ctc_loss_empty_target():
         log_probs, targets, input_lengths, target_lengths, 0, False, False
     )
 
-    # KL3 native CTC leaves the empty sample's gradient undefined.
-    # Check its entire seed below and the feasible sample against CPU CTC.
-    if _is_kl3():
-        valid_loss, valid_grad, _ = _reference(
-            log_probs[:, 1:].cpu(), targets, input_lengths[1:], target_lengths[1:]
-        )
-        utils.gems_assert_close(res_loss[1:], valid_loss, torch.float32)
-        utils.gems_assert_close(res_grad[:, 1:], valid_grad, torch.float32)
-    else:
+    # Isolate the alignable sample so its reference has no empty-target or
+    # padded rows. Check its entire gradient, including the blank column.
+    valid_loss, valid_grad, _ = _reference(
+        log_probs[:, 1:].cpu(), targets, input_lengths[1:], target_lengths[1:]
+    )
+    utils.gems_assert_close(res_loss[1:].cpu(), valid_loss, torch.float32)
+    utils.gems_assert_close(res_grad[:, 1:].cpu(), valid_grad, torch.float32)
+    if not _is_kl3():
         # The reference is the native op: no other test in this file leaves a global
         # registration behind (the dispatch test is scoped and tears its own down).
         ref_loss, ref_grad = torch.ops.aten._cudnn_ctc_loss(
@@ -324,17 +309,10 @@ def test_cudnn_ctc_loss_empty_target():
         seed = seed.cpu()
     utils.gems_assert_close(res_grad[:valid, 0], seed.exp(), torch.float32)
     if not _is_kl3():
-        # ...and it agrees with cuDNN on every column but the blank one.
+        # The nonblank columns of the empty sample are stable across cuDNN builds.
         utils.gems_assert_close(
             res_grad[:valid, 0, 1:], ref_grad[:valid, 0, 1:], torch.float32
         )
-        # Blank column: cuDNN's exact value here varies across versions, so only
-        # the difference from FlagGems is checked, not cuDNN's formula. This pins the
-        # split so the comparison above cannot silently start passing because the
-        # difference shrank.
-        assert (
-            res_grad[:valid, 0, 0] - ref_grad[:valid, 0, 0]
-        ).abs().max() > 1e-6, "blank column now matches cuDNN; collapse the split"
 
 
 @pytest.mark.cudnn_ctc_loss
