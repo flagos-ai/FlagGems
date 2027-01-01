@@ -175,9 +175,9 @@ def _stats_ext(
             acc_an = tl.minimum(acc_an, tl.where(m, a_an, float("inf")))
             acc_pn = tl.minimum(acc_pn, tl.where(m, a_pn, float("inf")))
         else:
-            acc_ap = tl.maximum(acc_ap, a_ap)
-            acc_an = tl.maximum(acc_an, a_an)
-            acc_pn = tl.maximum(acc_pn, a_pn)
+            acc_ap = tl.maximum(acc_ap, tl.where(m, a_ap, 0.0))
+            acc_an = tl.maximum(acc_an, tl.where(m, a_an, 0.0))
+            acc_pn = tl.maximum(acc_pn, tl.where(m, a_pn, 0.0))
     return acc_ap, acc_an, acc_pn
 
 
