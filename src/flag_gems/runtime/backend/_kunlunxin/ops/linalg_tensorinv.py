@@ -31,19 +31,17 @@ prod(shape[:ind])``), so the override dispatches on ``m``:
   term for tiny matrices.  For ``m == 4`` the full 4x4 adjugate is expanded
   (no 2x2 block dependency), so an invertible matrix with a singular leading
   2x2 block still gets a finite inverse.
-* ``_TINV_SMALL_N < m <= _TINV_GJ_MAX`` — partial-pivoted Gauss-Jordan on
-  separate 1-D row registers (``_tinv_row_kernel``).  The row-wise (1-D)
-  formulation is deliberate: the XPU core-tiling pass rejects axis = 0
-  reductions on 2-D tiles, reductions over broadcast-derived tiles, and any
-  reduction whose operand already came out of a reduction, so a 2-D register
-  tile cannot be compiled here.  Every reduction is a full reduce of a 1-D
-  vector that is an elementwise function of a global load, which this backend
-  tiles correctly.  The fully unrolled row-register form is validated up to
-  ``m = 12`` (the CI runtime miscompiles the unrolled chain already at
-  ``m = 13`` - large wrong entries, not reproducible on the newer local
-  compiler - and the earlier ``linalg_inv``-shaped form went illegal at
-  ``m = 14``), so ``m >= 13`` goes through the LU path below.
-* ``m > _TINV_GJ_MAX`` — the LU factorisation + column substitution
+* ``_TINV_SMALL_N < m <= _TINV_RT_MAX`` — partial-pivoted Gauss-Jordan on
+  separate 1-D row registers (``_tinv_row_kernel``) with a runtime pivot loop.
+  The row-wise (1-D) formulation is deliberate: the XPU core-tiling pass
+  rejects axis = 0 reductions on 2-D tiles, reductions over broadcast-derived
+  tiles, and any reduction whose operand already came out of a reduction, so a
+  2-D register tile cannot be compiled here.  Every reduction is a full reduce
+  of a 1-D vector that is an elementwise function of a global load, which this
+  backend tiles correctly.  The runtime loop keeps the emitted body O(n)
+  instead of unrolling the pivot steps, which is both smaller and avoids the
+  backend's unrolled-register miscompile on some sizes.
+* ``m > _TINV_RT_MAX`` — the LU factorisation + column substitution
   combination (``_linalg_lu_factor`` + ``_xpu_lu_solve_serial``): ``A^-1`` is
   obtained by solving ``A X = I`` column by column, so no register tile
   survives across the pivot loop (``m = 80`` in the test matrix is well
@@ -74,7 +72,7 @@ from .linalg_lu_factor import _linalg_lu_factor
 logger = logging.getLogger(__name__)
 
 _TINV_SMALL_N = 4
-_TINV_GJ_MAX = 12
+_TINV_RT_MAX = 32
 
 
 @libentry()
@@ -374,19 +372,20 @@ def _tinv_row_kernel(
     Op,
     s_ar,
     s_ac,
+    nloop,
     n: tl.constexpr,
     BN: tl.constexpr,
+    UPCAST: tl.constexpr,
 ):
-    """Partial-pivoted Gauss-Jordan on 1-D row registers (5 <= n <= _TINV_GJ_MAX).
+    """Partial-pivoted Gauss-Jordan on 1-D row registers (5 <= n <= _TINV_RT_MAX).
 
-    The working matrix and the accumulated inverse are kept as fully unrolled
-    Python tuples of n vectors of length BN; every reduction is a full
-    reduce of a 1-D vector that is an elementwise function of a global load,
-    the only shape the XPU core-tiling pass compiles here.  Loads are upcast
-    to fp32 and stores go back through the element type of Op, so the
-    arithmetic runs in fp32 even for fp16/bf16 input.  A zero pivot (exactly
-    singular input) propagates inf/nan through 1.0 / piv instead of a
-    finite wrong inverse.
+    The working matrix and the accumulated inverse are kept as Python tuples of
+    n vectors of length BN.  The pivot loop is a runtime loop, so the emitted
+    body stays O(n) instead of O(n**2) and avoids the backend's fully-unrolled
+    register miscompile on some sizes.  fp16/bf16 inputs are upcast to fp32 for
+    the arithmetic (UPCAST) and stored back through Op's element type.  A zero
+    pivot propagates inf/nan through 1.0 / piv instead of a finite wrong
+    inverse.
     """
     c = tl.arange(0, BN)
     cm = c < n
@@ -395,51 +394,50 @@ def _tinv_row_kernel(
     M = ()
     X = ()
     for i in tl.static_range(0, n):
-        M = M + (
-            tl.load(abase + i * s_ar + c * s_ac, mask=cm, other=0.0).to(tl.float32),
-        )
+        v = tl.load(abase + i * s_ar + c * s_ac, mask=cm, other=0.0)
+        if UPCAST:
+            v = v.to(tl.float32)
+        M = M + (v,)
         z = M[i] * 0.0
         X = X + (tl.where(c == i, z + 1.0, z),)
 
-    for k in tl.static_range(0, n):
+    for k in range(0, nloop):
         # column k of the working matrix, one scalar per row
         col = ()
         for i in tl.static_range(0, n):
             col = col + (tl.sum(tl.where(c == k, M[i], 0.0), axis=0),)
 
         # partial pivoting: largest magnitude among rows k..n-1, ties -> lowest
-        best = tl.abs(col[k])
-        # p carries the pivot row index as a tensor (0.0 * best gives it the
-        # tile type) so the tl.where selects below can branch on it.
-        p = float(k) + 0.0 * best
-        for i in tl.static_range(k + 1, n):
+        best = tl.abs(col[0]) * 0.0 - 1.0
+        p = k * 1.0
+        for i in tl.static_range(0, n):
             a = tl.abs(col[i])
-            gt = a > best
-            best = tl.where(gt, a, best)
-            p = tl.where(gt, float(i), p)
+            ge = i >= k
+            cand = tl.where(ge, a, -1.0)
+            gt = cand > best
+            best = tl.where(gt, cand, best)
+            p = tl.where(gt & ge, float(i), p)
 
-        # pivot row, its inverse image and the pivot value, chosen before the
-        # swap
-        pivrow = tl.where(p == 0, M[0], M[0] * 0.0)
-        pivX = tl.where(p == 0, X[0], X[0] * 0.0)
-        piv = tl.where(p == 0, col[0], col[0] * 0.0)
-        for i in tl.static_range(1, n):
+        # pivot row and its inverse image, chosen before the swap
+        pivrow = M[0] * 0.0
+        pivX = X[0] * 0.0
+        piv = col[0] * 0.0
+        for i in tl.static_range(0, n):
             pivrow = tl.where(p == i, M[i], pivrow)
             pivX = tl.where(p == i, X[i], pivX)
             piv = tl.where(p == i, col[i], piv)
 
         # swap rows k and p (a no-op when p == k)
-        rowk = M[k]
-        rowkX = X[k]
+        rowk = M[0] * 0.0
+        rowkX = X[0] * 0.0
+        for i in tl.static_range(0, n):
+            rowk = tl.where(k == i, M[i], rowk)
+            rowkX = tl.where(k == i, X[i], rowkX)
         nM = ()
         nX = ()
         for i in tl.static_range(0, n):
-            if i == k:
-                nM = nM + (tl.where(p == k, rowk, pivrow),)
-                nX = nX + (tl.where(p == k, rowkX, pivX),)
-            else:
-                nM = nM + (tl.where(p == i, rowk, M[i]),)
-                nX = nX + (tl.where(p == i, rowkX, X[i]),)
+            nM = nM + (tl.where(p == i, rowk, tl.where(k == i, pivrow, M[i])),)
+            nX = nX + (tl.where(p == i, rowkX, tl.where(k == i, pivX, X[i])),)
         M = nM
         X = nX
 
@@ -447,17 +445,15 @@ def _tinv_row_kernel(
         rinv = 1.0 / piv
         rnk = pivrow * rinv
         rnXk = pivX * rinv
+        colk = col[0] * 0.0
+        for i in tl.static_range(0, n):
+            colk = tl.where(k == i, col[i], colk)
         nM = ()
         nX = ()
         for i in tl.static_range(0, n):
-            if i == k:
-                nM = nM + (rnk,)
-                nX = nX + (rnXk,)
-            else:
-                # post-swap column-k entry of row i, from the pre-swap values
-                m = tl.where(p == i, col[k], col[i])
-                nM = nM + (M[i] - m * rnk,)
-                nX = nX + (X[i] - m * rnXk,)
+            m = tl.where(p == i, colk, col[i])
+            nM = nM + (tl.where(k == i, rnk, M[i] - m * rnk),)
+            nX = nX + (tl.where(k == i, rnXk, X[i] - m * rnXk),)
         M = nM
         X = nX
 
@@ -508,7 +504,7 @@ def linalg_tensorinv(A, ind=2, *, out=None):
         s0 = st[0]
         s1 = st[1]
 
-    if m <= _TINV_GJ_MAX:
+    if m <= _TINV_RT_MAX:
         # Single-kernel register path: closed-form for m <= 4 (no cross-lane
         # reduction), otherwise the 1-D row-register Gauss-Jordan.  When `out`
         # is contiguous and already the right shape the kernels write straight
@@ -530,7 +526,18 @@ def linalg_tensorinv(A, ind=2, *, out=None):
                 _tinv_small[(1,)](src, res_flat, s0, s1, m, bm, num_warps=1)
             else:
                 bn = 8 if m <= 8 else triton.next_power_of_2(m)
-                _tinv_row_kernel[(1,)](src, res_flat, s0, s1, m, bn, num_warps=1)
+                upcast = A.dtype in (torch.float16, torch.bfloat16)
+                _tinv_row_kernel[(1,)](
+                    src,
+                    res_flat,
+                    s0,
+                    s1,
+                    m,
+                    m,
+                    bn,
+                    UPCAST=upcast,
+                    num_warps=1,
+                )
         if out is None:
             return target
         if direct:

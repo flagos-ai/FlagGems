@@ -26,8 +26,10 @@ reduction is a fixed-cost cross-core synchronisation (~0.34us) whatever the
 register width, so the reduce-free path removes the dominant term for small n.
 
 ``_inv_kernel`` (n >= 5) keeps the working matrix and the accumulated inverse
-as separate 1-D row registers (a fully unrolled Python tuple of ``n`` vectors of
-length ``BN``) and runs a partial-pivoted Gauss-Jordan elimination.
+as separate 1-D row registers (a fully unrolled Python tuple of ``n`` vectors
+of length ``BN``) and runs a partial-pivoted Gauss-Jordan elimination with a
+runtime pivot loop, so the emitted body stays O(n) instead of O(n**2) and is
+not hit by the backend's unrolled-register miscompile.
 
 The row-wise (1-D) formulation is deliberate: the XPU backend's core-tiling pass
 rejects ``axis = 0`` reductions on 2-D tiles, reductions over broadcast-derived
@@ -42,6 +44,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +189,7 @@ def _inv_small(
         tl.store(obase + 3 * n + c, o3, mask=cm)
 
 
+@libentry()
 @triton.jit
 def _inv_kernel(
     Ap,
@@ -192,13 +197,23 @@ def _inv_kernel(
     s_ab,
     s_ar,
     s_ac,
+    nloop,
     n: tl.constexpr,
     BN: tl.constexpr,
 ):
+    """Partial-pivoted Gauss-Jordan on 1-D row registers (n >= 5).
+
+    The pivot loop is a runtime loop (``nloop`` is a runtime argument), so the
+    body is emitted once instead of unrolled ``n`` times; the fully unrolled
+    form exceeds the backend's kernel-size budget and miscompiles on some
+    sizes.  Every reduction is a full reduce of a 1-D vector, and the loop is
+    kept out of the static unroller so the register carries stay valid.
+    """
     pid = tl.program_id(0)
     c = tl.arange(0, BN)
     cm = c < n
     abase = Ap + pid * s_ab
+    obase = Op + pid * (n * n)
 
     M = ()
     X = ()
@@ -207,42 +222,43 @@ def _inv_kernel(
         z = M[i] * 0.0
         X = X + (tl.where(c == i, z + 1.0, z),)
 
-    for k in tl.static_range(0, n):
+    for k in range(0, nloop):
         # column k of the working matrix, one scalar per row
         col = ()
         for i in tl.static_range(0, n):
             col = col + (tl.sum(tl.where(c == k, M[i], 0.0), axis=0),)
 
         # partial pivoting: largest magnitude among rows k..n-1, ties -> lowest
-        best = tl.abs(col[k])
-        p = float(k) + 0.0 * best
-        for i in tl.static_range(k + 1, n):
+        best = tl.abs(col[0]) * 0.0 - 1.0
+        p = k * 1.0
+        for i in tl.static_range(0, n):
             a = tl.abs(col[i])
-            gt = a > best
-            best = tl.where(gt, a, best)
-            p = tl.where(gt, float(i), p)
+            ge = i >= k
+            cand = tl.where(ge, a, -1.0)
+            gt = cand > best
+            best = tl.where(gt, cand, best)
+            p = tl.where(gt & ge, float(i), p)
 
-        # pivot row, its inverse image and the pivot value, chosen before the swap
-        pivrow = tl.where(p == 0, M[0], M[0] * 0.0)
-        pivX = tl.where(p == 0, X[0], X[0] * 0.0)
-        piv = tl.where(p == 0, col[0], col[0] * 0.0)
-        for i in tl.static_range(1, n):
+        # pivot row and its inverse image, chosen before the swap
+        pivrow = M[0] * 0.0
+        pivX = X[0] * 0.0
+        piv = col[0] * 0.0
+        for i in tl.static_range(0, n):
             pivrow = tl.where(p == i, M[i], pivrow)
             pivX = tl.where(p == i, X[i], pivX)
             piv = tl.where(p == i, col[i], piv)
 
         # swap rows k and p (a no-op when p == k)
-        rowk = M[k]
-        rowkX = X[k]
+        rowk = M[0] * 0.0
+        rowkX = X[0] * 0.0
+        for i in tl.static_range(0, n):
+            rowk = tl.where(k == i, M[i], rowk)
+            rowkX = tl.where(k == i, X[i], rowkX)
         nM = ()
         nX = ()
         for i in tl.static_range(0, n):
-            if i == k:
-                nM = nM + (tl.where(p == k, rowk, pivrow),)
-                nX = nX + (tl.where(p == k, rowkX, pivX),)
-            else:
-                nM = nM + (tl.where(p == i, rowk, M[i]),)
-                nX = nX + (tl.where(p == i, rowkX, X[i]),)
+            nM = nM + (tl.where(p == i, rowk, tl.where(k == i, pivrow, M[i])),)
+            nX = nX + (tl.where(p == i, rowkX, tl.where(k == i, pivX, X[i])),)
         M = nM
         X = nX
 
@@ -251,22 +267,20 @@ def _inv_kernel(
         rinv = 1.0 / tl.where(piv == 0.0, piv + 1.0, piv)
         rnk = pivrow * rinv
         rnXk = pivX * rinv
+        colk = col[0] * 0.0
+        for i in tl.static_range(0, n):
+            colk = tl.where(k == i, col[i], colk)
         nM = ()
         nX = ()
         for i in tl.static_range(0, n):
-            if i == k:
-                nM = nM + (rnk,)
-                nX = nX + (rnXk,)
-            else:
-                # post-swap column-k entry of row i, from the pre-swap values
-                m = tl.where(p == i, col[k], col[i])
-                nM = nM + (M[i] - m * rnk,)
-                nX = nX + (X[i] - m * rnXk,)
+            m = tl.where(p == i, colk, col[i])
+            nM = nM + (tl.where(k == i, rnk, M[i] - m * rnk),)
+            nX = nX + (tl.where(k == i, rnXk, X[i] - m * rnXk),)
         M = nM
         X = nX
 
     for i in tl.static_range(0, n):
-        tl.store(Op + pid * (n * n) + i * n + c, X[i], mask=cm)
+        tl.store(obase + i * n + c, X[i], mask=cm)
 
 
 def _launch(A, out, bs, s_ab, s_ar, s_ac):
@@ -275,7 +289,7 @@ def _launch(A, out, bs, s_ab, s_ar, s_ac):
     if n <= _SMALL_N:
         _inv_small[(bs,)](A, out, s_ab, s_ar, s_ac, n, bn, num_warps=1)
     else:
-        _inv_kernel[(bs,)](A, out, s_ab, s_ar, s_ac, n, bn, num_warps=1)
+        _inv_kernel[(bs,)](A, out, s_ab, s_ar, s_ac, n, n, bn, num_warps=1)
 
 
 def _dispatch(A, out):
