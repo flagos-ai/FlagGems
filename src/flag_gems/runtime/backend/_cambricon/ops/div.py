@@ -354,6 +354,14 @@ def div_mode(A, B, rounding_mode=None):
 
 def div_mode_(A, B, rounding_mode=None):
     logger.debug("GEMS_CAMBRICON DIV_MODE_")
+    if rounding_mode is None and not (A.dtype.is_floating_point or A.dtype.is_complex):
+        raise RuntimeError(f"floating result cannot be cast to {A.dtype}")
+    if rounding_mode in ("trunc", "floor"):
+        dtype = torch.result_type(A, B)
+        if not torch.can_cast(dtype, A.dtype):
+            raise RuntimeError(
+                f"result type {dtype} can't be cast to the desired output type {A.dtype}"
+            )
     if rounding_mode is None:
         return true_divide_(A, B)
     elif rounding_mode == "trunc":
