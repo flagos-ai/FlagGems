@@ -674,10 +674,15 @@ class Benchmark:
     def _cache_flush_exclusions(self):
         if self.op_name == "zero_":
             return []
-        if (vendor_name == "hygon" and self.hygon_native_cache_flush) or (
-            vendor_name == "thead" and self.op_name in ("mm", "addmm")
+        if (
+            (vendor_name == "hygon" and self.hygon_native_cache_flush)
+            or (vendor_name == "thead" and self.op_name in ("mm", "addmm"))
+            or vendor_name == "iluvatar"
         ):
             # Native zero_ can redispatch to fill_ during cache flushing.
+            # Keep fill ops themselves dispatched to FlagGems when benchmarked.
+            if self.op_name.startswith("fill"):
+                return ["zero_"]
             return ["zero_", "fill_scalar_", "fill_tensor_"]
         return ["zero_"]
 

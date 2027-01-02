@@ -18,10 +18,23 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops import unique as _unique_ops
 from flag_gems.ops.sort import index_autograd
 from flag_gems.ops.topk import _get_finfo_val, _get_iinfo_val, argsort
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._iluvatar.ops import _kernel_cache
 from flag_gems.utils import libentry
+from flag_gems.utils.sort_impl import SortImplOptions, sort_stable_impl
+from flag_gems.utils.sort_utils import SortTuning
+
+ILUVATAR_SORT_TUNING = SortTuning()
+ILUVATAR_SORT_OPTIONS = SortImplOptions(log_name="ILUVATAR")
+
+# Route unique2's flat-kernel launches through the raw-launch cache.  The
+# first launch of each (kernel, signature) still goes through libentry, so
+# compilation/specialization is unchanged; repeated launches skip its
+# per-launch Python overhead (~10 us each, several per unique2 call).
+_unique_ops._launch = _kernel_cache.launch
 
 logger = logging.getLogger(__name__)
 
@@ -432,9 +445,36 @@ def _sort_forward_impl(inp, dim=-1, descending=False):
     return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
 
 
+# Thin wrapper that lets the shared ``sort_impl`` kernels reuse compiled
+# launches through ``_kernel_cache``.  ``sort_impl`` looks its kernels up as
+# module globals, so replacing them here is enough to cover every path
+# (row sort, packed merge, radix, copy/keys/gather).
+class _CachedKernel:
+    def __init__(self, entry):
+        self.entry = entry
+
+    def __getitem__(self, grid):
+        entry = self.entry
+
+        def launch(*args, **kwargs):
+            return _kernel_cache.launch(entry, grid, *args, **kwargs)
+
+        return launch
+
+
+def _install_cached_launches():
+    import flag_gems.utils.sort_impl as sort_impl
+
+    for name, value in list(vars(sort_impl).items()):
+        if name.startswith("sort_") and name.endswith("_kernel"):
+            if hasattr(value, "signature") and not isinstance(value, _CachedKernel):
+                setattr(sort_impl, name, _CachedKernel(value))
+
+
+_install_cached_launches()
+
+
 def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
-    # We only implement stable radix sort here
-    _ = stable
     sort_elem_cnt = inp.shape[dim]
     if sort_elem_cnt == 1:
         return inp, torch.zeros_like(inp, dtype=torch.int64)
@@ -446,9 +486,14 @@ def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     else:
         inp = inp.contiguous()
 
-    dtype = inp.dtype
-    num_bits_per_pass = 1 if dtype == torch.bool else 4
-    out, out_index = radix_sort(inp, num_bits_per_pass, descending)
+    out, out_index = sort_stable_impl(
+        inp,
+        stable=stable,
+        dim=-1,
+        descending=descending,
+        tuning=ILUVATAR_SORT_TUNING,
+        options=ILUVATAR_SORT_OPTIONS,
+    )
 
     if dim != inp.ndim - 1:
         out = torch.movedim(out, -1, dim)
