@@ -501,6 +501,7 @@ from .masked_fill import masked_fill, masked_fill_
 from .masked_scatter import masked_scatter, masked_scatter_
 from .masked_scatter_backward import masked_scatter_backward
 from .masked_select import masked_select
+from .matmul_backward import matmul_backward  # noqa: F401
 from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
 from .matmuladd import matmuladd
@@ -1235,6 +1236,7 @@ __all__ = [
     "masked_scatter_",
     "masked_scatter_backward",
     "masked_select",
+    "matmul_backward",
     "matmul_bias_activation",
     "matmuladd",
     "max",
