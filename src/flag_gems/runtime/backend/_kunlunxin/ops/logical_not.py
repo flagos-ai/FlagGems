@@ -14,11 +14,13 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
+from .eq import _EQ_SCALAR_MID_NUMEL, eq_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +126,16 @@ def logical_not(A):
     logger.debug("GEMS_KUNLUNXIN LOGICAL_NOT")
     if A.numel() < _MULTI_CTA_MIN_NUMEL:
         return logical_not_func(A)
+    # For large contiguous half inputs reuse the fused Triton compare-store.
+    # FP16 and BF16 share both signed-zero encodings, so eq_scalar's BF16
+    # reinterpretation is exact for zero. Keep FP32 on the integer path:
+    # the P800 FP32 compare can flush subnormal inputs to zero.
+    if (
+        _EQ_SCALAR_MID_NUMEL < A.numel() < 1 << 31
+        and A.dtype in (torch.float16, torch.bfloat16)
+        and A.is_contiguous()
+    ):
+        return eq_scalar(A, 0.0)
     return logical_not_func_multi_cta(A)
 
 
