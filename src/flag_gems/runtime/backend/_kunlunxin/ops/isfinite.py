@@ -14,10 +14,12 @@
 
 import logging
 import os
+from importlib import metadata
 
 import torch
 import triton
 import triton.language as tl
+from packaging.version import InvalidVersion, Version
 
 from flag_gems.utils import tl_extra_shim
 
@@ -31,6 +33,7 @@ try:
     _finitef = tl_extra_shim.finitef
 except Exception:
     pass
+
 
 # Flat 1-D pointwise kernel (isinf/isneginf recipe).  `|x| < +inf` lowers to a
 # plain cmpf -> extui -> store chain, which measures faster than (a) the
@@ -46,13 +49,20 @@ except Exception:
 # result, which the old flagtree triton shipped in the CI container (flagtree
 # 0.7.0+xpu3.6, an older fork pinned by the CI) rejects in the op verifier
 # ("'triton_xpu.cmpf' op result #0 ... but got 'tensor<...xui32...>'"),
-# failing every isfinite test there; the plain path is accepted by both
-# versions.  Detect it once here and set the fusion env (see isfinite below)
-# only on the local triton build that legalizes it, so the flagtree path stays
-# byte-identical to the plain compare.
-_IS_FLAGTREE = os.path.exists(
-    os.path.join(os.path.dirname(triton.__file__), "FLAGTREE_BACKEND")
-)
+# falling back to plain comparison for older or unknown FlagTree versions.
+# FlagTree 0.7.1a1+xpu3.6 supports fused compare-store on P800.
+def _supports_compare_fusion():
+    if not os.path.exists(
+        os.path.join(os.path.dirname(triton.__file__), "FLAGTREE_BACKEND")
+    ):
+        return True
+    try:
+        return Version(metadata.version("flagtree")) >= Version("0.7.1a1")
+    except (metadata.PackageNotFoundError, InvalidVersion):
+        return False
+
+
+_USE_FUSION = _supports_compare_fusion()
 _FUSION_TILE_SMALL = 1024
 _FUSION_TILE_MID = 4096
 _FUSION_TILE_LARGE = 8192
@@ -69,7 +79,9 @@ def _pick_fast_tile(numel: int, dtype: torch.dtype) -> tuple:
     if numel <= _FUSION_SMALL_NUMEL:
         return _FUSION_TILE_SMALL, 2
     if numel <= _FUSION_MID_NUMEL:
-        return _FUSION_TILE_MID, 4
+        return (
+            _FUSION_TILE_MID if dtype == torch.float32 else _FUSION_TILE_MID // 2
+        ), 4
     if numel <= _FUSION_LARGE_NUMEL:
         return _FUSION_TILE_LARGE, 8
     # Both half dtypes get the 131072-lane tile (isneginf _pick_tile style):
@@ -155,17 +167,19 @@ def isfinite(
             return torch.empty_like(A, dtype=torch.bool)
         tile, num_warps = _pick_fast_tile(numel, A.dtype)
         out = torch.empty_like(A, dtype=torch.bool)
-        # f16 keeps the compare in f16 (32-lane vvltfp16) only on the local
-        # triton build; bf16 must be widened to f32 (no bf16 ALU on XPU3) and
+        # f16 keeps the compare in f16 (32-lane vvltfp16) only with compare
+        # fusion; bf16 must be widened to f32 (no bf16 ALU on XPU3) and
         # f32 already compares in f32, so both keep the widened body.  On
-        # flagtree the NATIVE_F16 branch is constexpr-elided to the plain body.
-        native_f16 = (not _IS_FLAGTREE) and A.dtype == torch.float16
-        if not _IS_FLAGTREE:
+        # older FlagTree versions the NATIVE_F16 branch is constexpr-elided to the plain body.
+        native_f16 = (_USE_FUSION) and A.dtype == torch.float16
+        if _USE_FUSION:
             # Read at kernel JIT-compile time, so set before the launch and
             # restore afterwards; TRITONXPU_FP16_FAST must be explicitly "0"
             # (its getBoolEnv default) to survive a global "1" -- with it on,
             # the .to(f32) widening trips a TritonXPUDtypeConvert compile
             # failure (same constraint as isneginf).
+            keys = ("TRITONXPU_COMPARE_FUSION", "TRITONXPU_FP16_FAST")
+            previous = tuple(os.environ.get(key) for key in keys)
             os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
             os.environ["TRITONXPU_FP16_FAST"] = "0"
         try:
@@ -193,8 +207,11 @@ def isfinite(
                     isCloseMemoryAsync=False,
                 )
         finally:
-            if not _IS_FLAGTREE:
-                os.environ.pop("TRITONXPU_COMPARE_FUSION", None)
-                os.environ.pop("TRITONXPU_FP16_FAST", None)
+            if _USE_FUSION:
+                for key, value in zip(keys, previous):
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
         return out
     return isfinite_func(A)
