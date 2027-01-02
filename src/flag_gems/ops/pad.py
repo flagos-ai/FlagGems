@@ -14,11 +14,15 @@
 
 import importlib
 import logging
+import math
 import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -514,6 +518,31 @@ class PadFunction:
 _pad_func = PadFunction()
 
 
+@triton.jit
+def _dense_constant_pad(
+    src,
+    dst,
+    n,
+    fill,
+    SHAPE: tl.constexpr,
+    OUT: tl.constexpr,
+    LEFT: tl.constexpr,
+    STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    linear = i
+    offset = tl.zeros((BLOCK,), tl.int32)
+    valid = i < n
+    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+        coordinate = linear % OUT[d] - LEFT[d]
+        valid = valid & (coordinate >= 0) & (coordinate < SHAPE[d])
+        offset += coordinate * STRIDES[d]
+        linear = linear // OUT[d]
+    x = tl.load(src + tl.where(valid, offset, 0), valid, other=fill)
+    tl.store(dst + i, x, i < n)
+
+
 def pad(self, pad, mode="constant", value=None):
     logger.debug("GEMS PAD")
 
@@ -568,6 +597,37 @@ def pad(self, pad, mode="constant", value=None):
                 )
             self = self.narrow(axis, start, size)
             pad[2 * i : 2 * i + 2] = [max(left, 0), max(right, 0)]
+    if (
+        runtime.device.vendor_name == "iluvatar"
+        and mode == "constant"
+        and ndim <= 4
+        and self.is_contiguous()
+        and not self.is_neg()
+        and self.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and 0 < self.numel() < 2**31
+        and all(p >= 0 for p in pad)
+        and isinstance(value, (int, float))
+    ):
+        left = [0] * ndim
+        shape = list(self.shape)
+        for i in range(pad_pairs):
+            left[-1 - i] = pad[2 * i]
+            shape[-1 - i] += pad[2 * i] + pad[2 * i + 1]
+        if math.prod(shape) < 2**31:
+            out = torch.empty(shape, device=self.device, dtype=self.dtype)
+            with runtime.torch_device_fn.device(self.device):
+                _dense_constant_pad[(triton.cdiv(out.numel(), 1024),)](
+                    self,
+                    out,
+                    out.numel(),
+                    float(value),
+                    tuple(self.shape),
+                    tuple(shape),
+                    tuple(left),
+                    tuple(self.stride()),
+                    1024,
+                )
+            return out
     out = _pad_func(self, pad, mode, value)
     return out
 
