@@ -159,12 +159,10 @@ def _native_backward_fp64(grad_output, inp, out, dim):
 def test_logcumsumexp_backward(shape, dim, dtype):
     """Gradient of ``flag_gems.logcumsumexp`` against the native formula.
 
-    The reference is evaluated in float64 from the *candidate's* forward result.
-    That isolates the backward: comparing against a float64 forward instead would
-    fold the forward's dtype rounding into the gradient metric, which for bf16 is
-    an order of magnitude larger than the backward kernel's own error (the native
-    bf16 backward chain itself exceeds the repository tolerance on 4% of the
-    elements of a (64, 64) case). End-to-end float64 comparison is covered by
+    The reference is evaluated in float64 from the *candidate's* forward result
+    when the backward saves the rounded forward output, and from the float64
+    forward result for bf16 on the generic implementation (which retains fp32
+    prefixes for backward). End-to-end float64 comparison is covered by
     ``test_logcumsumexp_backward_autograd_chain``.
     """
     if flag_gems.vendor_name == "kunlunxin":
@@ -180,13 +178,56 @@ def test_logcumsumexp_backward(shape, dim, dtype):
 
     ref_inp = _cpu_fp64(inp)
     ref_out = torch.logcumsumexp(ref_inp, dim)
-    ref_grad = _native_backward_fp64(grad_out, inp, res_out, dim)
+    uses_fp32_prefix = (
+        dtype == torch.bfloat16
+        and flag_gems.logcumsumexp.__module__ == "flag_gems.ops.logcumsumexp"
+    )
+    ref_grad = _native_backward_fp64(
+        grad_out, inp, ref_out if uses_fp32_prefix else res_out, dim
+    )
 
     assert res_out.grad_fn is not None
     assert "LogcumsumexpFunction" in type(res_out.grad_fn).__name__
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
     utils.gems_assert_close(res_grad, ref_grad.to(dtype), dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.logcumsumexp_backward
+def test_logcumsumexp_backward_bf16_shared_offset():
+    """BF16 backward retains FP32 prefixes so shared offsets stay shift-invariant."""
+    if (
+        torch.bfloat16 not in utils.FLOAT_DTYPES
+        or flag_gems.logcumsumexp.__module__ != "flag_gems.ops.logcumsumexp"
+    ):
+        pytest.skip("generic bf16 FP32-prefix backward path not active")
+    inp = torch.tensor(
+        [[64.0, 64.0], [0.0, 0.0]], dtype=torch.bfloat16, device=flag_gems.device
+    )
+    grad_out = torch.tensor(
+        [[0.0, 1.0], [0.0, 1.0]], dtype=torch.bfloat16, device=flag_gems.device
+    )
+
+    res_inp = inp.detach().requires_grad_(True)
+    res_out = flag_gems.logcumsumexp(res_inp, 1)
+    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
+
+    ref_inp = _cpu_fp64(inp).requires_grad_(True)
+    ref_out = torch.logcumsumexp(ref_inp, 1)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, _cpu_fp64(grad_out))
+
+    assert res_out.dtype == torch.bfloat16
+    assert res_grad.dtype == torch.bfloat16
+    utils.gems_assert_close(res_out, ref_out, torch.bfloat16, reduce_dim=2)
+    utils.gems_assert_close(
+        res_grad, ref_grad.to(torch.bfloat16), torch.bfloat16, reduce_dim=2
+    )
+    utils.gems_assert_close(
+        res_grad.float().sum(dim=1),
+        ref_grad.float().sum(dim=1),
+        torch.float32,
+        reduce_dim=2,
+    )
 
 
 @pytest.mark.logcumsumexp_backward
@@ -224,7 +265,13 @@ def test_logcumsumexp_backward_non_contiguous(dtype):
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
 
     ref_out = torch.logcumsumexp(_cpu_fp64(inp), dim)
-    ref_grad = _native_backward_fp64(grad_out, inp, res_out, dim)
+    uses_fp32_prefix = (
+        dtype == torch.bfloat16
+        and flag_gems.logcumsumexp.__module__ == "flag_gems.ops.logcumsumexp"
+    )
+    ref_grad = _native_backward_fp64(
+        grad_out, inp, ref_out if uses_fp32_prefix else res_out, dim
+    )
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=inp.shape[dim])
     utils.gems_assert_close(
