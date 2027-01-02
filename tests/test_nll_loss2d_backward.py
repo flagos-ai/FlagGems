@@ -28,10 +28,24 @@ from . import accuracy_utils as utils
 
 
 def _reference_on_cpu(tensors):
-    """Kunlunxin's native nll_loss kernels reject zero-length inputs on device."""
-    return flag_gems.vendor_name == "kunlunxin" and any(
-        isinstance(x, torch.Tensor) and x.numel() == 0 for x in tensors
-    )
+    """Native references that the device cannot execute reliably.
+
+    Kunlunxin's native nll_loss kernels reject zero-length inputs on device.
+    Ascend's aclnnNLLLoss2dBackward derives its Cast tiling from the backing
+    storage of the 0-dim ``total_weight`` tensor, so a scalar view into a larger
+    storage (as produced when the test wraps every tensor into a strided view)
+    aborts with tiling error 561103; compare against the CPU kernel instead.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        return any(isinstance(x, torch.Tensor) and x.numel() == 0 for x in tensors)
+    if flag_gems.vendor_name == "ascend":
+        return any(
+            isinstance(x, torch.Tensor)
+            and x.ndim == 0
+            and x.untyped_storage().nbytes() > x.element_size()
+            for x in tensors
+        )
+    return False
 
 
 @dataclass
