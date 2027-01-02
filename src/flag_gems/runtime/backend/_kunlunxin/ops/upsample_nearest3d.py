@@ -110,6 +110,174 @@ def upsample_nearest3d_kernel(
         tl.store(ptr_o + idx, data)
 
 
+@triton.jit
+def upsample_nearest3d_packed_kernel(
+    ptr_o,
+    ptr_i,
+    NELEM,
+    IWC: tl.constexpr,
+    ID: tl.constexpr,
+    IH: tl.constexpr,
+    SD: tl.constexpr,
+    SH: tl.constexpr,
+    OD: tl.constexpr,
+    OH: tl.constexpr,
+    NPACK: tl.constexpr,
+    EBITS: tl.constexpr,
+    WBITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    """Duplicate lanes in the value domain, flat-tile the input.
+
+    Same idea as the upsample_nearest2d packed kernel: no irregular address is
+    formed.  SW copies of one input element are packed into a single integer
+    word, so every output row holds IWC words and each word is stored with a
+    unit-stride run.  SD*SH row copies are written as `out_row + kd*OH + kh`
+    word offsets.  The input flat word index `f` decodes (nc, d, h, w) with
+    constexpr divisors; `NELEM` is the input word count.
+    """
+    f = tl.program_id(axis=0) * BLOCK + tl.arange(0, BLOCK)
+    if NEED_MASK:
+        m = f < NELEM
+        u = tl.load(ptr_i + f, mask=m, other=0)
+    else:
+        u = tl.load(ptr_i + f)
+    if NPACK == 1:
+        w = u
+    else:
+        # The narrow load sign-extends, so mask back to the element bits
+        # before replicating them into the upper halves of the container.
+        if WBITS == 64:
+            u = u.to(tl.int64)
+        else:
+            u = u.to(tl.int32)
+        if EBITS == 8:
+            u = u & 0xFF
+        elif EBITS == 16:
+            u = u & 0xFFFF
+        else:
+            u = u & 0xFFFFFFFF
+        w = u
+        for j in tl.static_range(1, NPACK):
+            w = w | (u << (j * EBITS))
+    w_idx = f % IWC
+    row = f // IWC
+    h = row % IH
+    d = (row // IH) % ID
+    nc = row // (IH * ID)
+    out_base = ((nc * OD + d * SD) * OH + h * SH) * IWC + w_idx
+    for kd in tl.static_range(SD):
+        for kh in tl.static_range(SH):
+            if NEED_MASK:
+                tl.store(ptr_o + out_base + (kd * OH + kh) * IWC, w, mask=m)
+            else:
+                tl.store(ptr_o + out_base + (kd * OH + kh) * IWC, w)
+
+
+_INT_OF_BYTES = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+def _integer_scales_3d(OD, OH, OW, ID, IH, IW, scales_d, scales_h, scales_w):
+    """Return (SD, SH, SW) when nearest indexing is an exact integer divide."""
+    if ID <= 0 or IH <= 0 or IW <= 0 or OD <= 0 or OH <= 0 or OW <= 0:
+        return None
+    if OD % ID or OH % IH or OW % IW:
+        return None
+    SD, SH, SW = OD // ID, OH // IH, OW // IW
+    if scales_d is not None and float(scales_d) != float(SD):
+        return None
+    if scales_h is not None and float(scales_h) != float(SH):
+        return None
+    if scales_w is not None and float(scales_w) != float(SW):
+        return None
+    return SD, SH, SW
+
+
+def _packed_plan_3d(elem_bytes, SD, SH, SW, IW):
+    """Pick the integer container for the packed 3D kernel, or None."""
+    if SD < 1 or SH < 1 or SW < 1:
+        return None
+    if SW > 1:
+        wbytes = elem_bytes * SW
+        if wbytes not in (4, 8):
+            return None
+        src_dtype = _INT_OF_BYTES.get(elem_bytes)
+        dst_dtype = _INT_OF_BYTES.get(wbytes)
+        if src_dtype is None or dst_dtype is None:
+            return None
+        return (
+            src_dtype,
+            dst_dtype,
+            IW,
+            SW,
+            elem_bytes * 8,
+            wbytes * 8,
+            1,
+        )
+    # SW == 1: no horizontal duplication; widen the copy granularity so the
+    # flat input tile still moves several elements per lane.
+    for wbytes in (8, 4):
+        if wbytes < elem_bytes or wbytes % elem_bytes:
+            continue
+        group = wbytes // elem_bytes
+        if IW % group:
+            continue
+        wide = _INT_OF_BYTES.get(wbytes)
+        if wide is None:
+            continue
+        return (wide, wide, IW // group, 1, 0, wbytes * 8, group)
+    return None
+
+
+def _try_packed_3d(input, output, SD, SH, SW, ID, IH, IW, OD, OH):
+    """Run the packed kernel; return True on success, False to fall back."""
+    # Odd row widths expose the same store codegen issue documented in
+    # upsample_nearest2d._try_packed on the CI XPU stack.
+    if IW % SW:
+        return False
+    if not input.is_contiguous():
+        return False
+    if input.numel() == 0:
+        return False
+    if SD > 16 or SH > 16 or SD * SH > 32:
+        # Bounded static unroll; past a few dozen copies the IR bloat stops
+        # paying for itself.
+        return False
+    plan = _packed_plan_3d(input.element_size(), SD, SH, SW, IW)
+    if plan is None:
+        return False
+    src_dtype, dst_dtype, IWC, NPACK, EBITS, WBITS, group = plan
+    try:
+        src = input.view(src_dtype)
+        dst = output.view(dst_dtype)
+    except (RuntimeError, ValueError):
+        return False
+    nelem = input.numel() // group
+    block = min(16384, max(1024, triton.next_power_of_2(nelem)))
+    if output.numel() + block > (2**31 - 1):
+        return False
+    grid = (triton.cdiv(nelem, block),)
+    upsample_nearest3d_packed_kernel[grid](
+        dst,
+        src,
+        nelem,
+        IWC,
+        ID,
+        IH,
+        SD,
+        SH,
+        OD,
+        OH,
+        NPACK,
+        EBITS,
+        WBITS,
+        BLOCK=block,
+        NEED_MASK=(nelem % block != 0),
+    )
+    return True
+
+
 def upsample_nearest3d(
     input: torch.Tensor,
     output_size: Tuple[int, int, int],
@@ -121,6 +289,7 @@ def upsample_nearest3d(
     assert input.device.type == device
     assert input.ndim == 5, "The ndim of input must be 5"
 
+    input = input.contiguous()
     OD, OH, OW = output_size
     N, C, ID, IH, IW = input.shape
     NC = N * C
@@ -143,12 +312,19 @@ def upsample_nearest3d(
     if output.numel() == 0:
         return output
 
-    total_out = NC * OD * OH * OW
-    BLOCK_SIZE = 1024
-    need_mask = total_out % BLOCK_SIZE != 0
-    grid = (triton.cdiv(total_out, BLOCK_SIZE),)
-
+    # Exact integer upscale (the common 2x case) goes through the packed
+    # value-domain kernel; the flat gather below is the general fallback.
+    scales = _integer_scales_3d(OD, OH, OW, ID, IH, IW, scales_d, scales_h, scales_w)
     with torch_device_fn.device(input.device):
+        if scales is not None:
+            SD, SH, SW = scales
+            if _try_packed_3d(input, output, SD, SH, SW, ID, IH, IW, OD, OH):
+                return output
+
+        total_out = NC * OD * OH * OW
+        BLOCK_SIZE = 1024
+        need_mask = total_out % BLOCK_SIZE != 0
+        grid = (triton.cdiv(total_out, BLOCK_SIZE),)
         upsample_nearest3d_kernel[grid](
             output,
             input,
