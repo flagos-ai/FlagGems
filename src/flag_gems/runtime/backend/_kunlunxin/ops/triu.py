@@ -12,12 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+
+try:
+    import triton.experimental.tle as tle
+except ImportError:
+    tle = None
+
 
 logger = logging.getLogger(__name__)
 
@@ -401,10 +408,73 @@ def _band_bounds(M, N, diagonal):
     return min(M, max(0, N - diagonal))
 
 
+@triton.jit
+def _triu_zero_prefix(
+    Out,
+    batch,
+    ncols,
+    stride,
+    diag,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    DTYPE: tl.constexpr,
+):
+    # A row has the same discarded prefix in every matrix. Group batches
+    # into one strided DMA without reading any input or touching kept values.
+    row = tl.program_id(0)
+    b0 = tl.program_id(1) * ROWS
+    width = tl.minimum(row + diag, ncols)
+    if width > 0:
+        b = b0 + tl.arange(0, ROWS)
+        c = tl.arange(0, COLS)
+        dst = Out + b[:, None] * stride + row * ncols + c[None, :]
+        values = tl.zeros([ROWS, COLS], DTYPE)
+        tle.dsa.copy(values, dst, sizes=[tl.minimum(batch - b0, ROWS), width])
+
+
+def _zero_prefix_dma(A, diagonal, M, N):
+    batch = A.numel() // (M * N)
+    dtype = tl.float32 if A.element_size() == 4 else tl.float16
+    # Reinterpret BF16 without converting it. All-zero bits represent +0.
+    out = A.view(torch.float16) if A.dtype == torch.bfloat16 else A
+    cols = triton.next_power_of_2(N)
+    rows = min(32, triton.next_power_of_2(batch), 32768 // (cols * A.element_size()))
+    with torch_device_fn.device(A.device):
+        _triu_zero_prefix[(M, triton.cdiv(batch, rows))](
+            out,
+            batch,
+            N,
+            M * N,
+            diagonal,
+            rows,
+            cols,
+            dtype,
+            is_sdnn=True,
+            num_stages=2,
+        )
+
+
 def _launch_triu_inplace_contiguous(A, diagonal):
     M, N = A.shape[-2:]
     if diagonal >= N:  # zero everything
         A.zero_()
+        return
+    # For a small single matrix there is too little work per DMA row.
+    if (
+        A.numel() == M * N
+        and A.numel() <= (1 << 21)
+        and _can_use_triu_mask(A, M, N)
+    ):
+        _triu_masked(A, A, diagonal, M, N)
+        return
+    if (
+        tle is not None
+        and hasattr(tle, "dsa")
+        and 0 < A.numel() < 2**31
+        and 32 <= N <= 8192
+        and A.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        _zero_prefix_dma(A, diagonal, M, N)
         return
     # Rows [band_hi, M) are entirely below the diagonal. When that slice is
     # contiguous (2D / batch == 1) we memset it in bulk (vendor bandwidth) and
@@ -430,17 +500,84 @@ def _launch_triu_inplace_contiguous(A, diagonal):
     _launch_flat(A, A, diagonal)
 
 
+@triton.jit
+def _triu_make_mask(Mask, diag, N: tl.constexpr, BLOCK: tl.constexpr):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = idx // N
+    col = idx - row * N
+    tl.store(Mask + idx, tl.where(col >= row + diag, -1, 0))
+
+
+@lru_cache(maxsize=1)
+def _triu_mask(m, n, diagonal, dtype, device, stream):
+    # Only the triangular geometry is cached, never input-dependent data.
+    # Include the stream to keep mask construction ordered before use.
+    mask = torch.empty(m * n, dtype=dtype, device=device)
+    block = min(m * n, 16384)
+    _triu_make_mask[(m * n // block,)](mask, diagonal, n, block)
+    return mask
+
+
+@triton.jit
+def _triu_apply_mask(X, Out, Mask, stride, BLOCK: tl.constexpr):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = tl.program_id(1) * stride + idx
+    x = tl.load(X + offsets)
+    bits = tl.load(Mask + idx)
+    tl.store(Out + offsets, x & bits)
+
+
+def _can_use_triu_mask(A, M, N):
+    # Whole power-of-two matrices permit unmasked aligned accesses.
+    # Limit the cached geometry to 64 MiB, independent of batch size.
+    size = M * N
+    return (
+        0 < A.numel() < 2**31
+        and 1024 <= size <= (1 << 24)
+        and size & (size - 1) == 0
+        and N % 2 == 0
+        and A.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and A.storage_offset() % 2 == 0
+        and A.numel() // size <= 65535
+    )
+
+
+def _triu_masked(A, out, diagonal, M, N):
+    # Bitwise selection preserves NaN/inf and signed zeros in the upper
+    # triangle, and writes literal +0 in the discarded region. For 16-bit
+    # inputs each int32 holds two adjacent values and their independent masks.
+    dtype = torch.int16 if A.element_size() == 2 else torch.int32
+    stride = M * N * A.element_size() // 4
+    batch = A.numel() // (M * N)
+    block = min(stride, 65536)
+    with torch_device_fn.device(A.device):
+        stream = torch_device_fn.current_stream().cuda_stream
+        mask = _triu_mask(M, N, diagonal, dtype, A.device, stream)
+        _triu_apply_mask[(stride // block, batch)](
+            A.reshape(-1).view(torch.int32),
+            out.reshape(-1).view(torch.int32),
+            mask.view(torch.int32),
+            stride,
+            block,
+            num_warps=16,
+            buffer_size_limit=4096,
+        )
+
+
 def triu(A, diagonal=0):
     logger.debug("GEMS_KUNLUNXIN TRIU")
     _check_input(A)
     A = A.contiguous()
     out = torch.empty_like(A)
     M, N = A.shape[-2:]
-    if diagonal <= 1 - M:  # keep everything
+    if not A.numel() or diagonal <= 1 - M:  # keep everything
         out.copy_(A)
         return out
     if diagonal >= N:  # zero everything
         out.zero_()
+        return out
+    if _can_use_triu_mask(A, M, N):
+        _triu_masked(A, out, diagonal, M, N)
         return out
     # Symmetric band trick to triu_: rows [band_hi, M) are entirely below the
     # diagonal (all-zero output). When that output slice is contiguous
@@ -473,7 +610,7 @@ def triu_(A, diagonal=0):
     logger.debug("GEMS_KUNLUNXIN TRIU_")
     _check_input(A)
     M, N = A.shape[-2:]
-    if diagonal <= 1 - M:  # keep everything, nothing to zero
+    if not A.numel() or diagonal <= 1 - M:  # keep everything, nothing to zero
         return A
     if A.is_contiguous():
         _launch_triu_inplace_contiguous(A, diagonal)
