@@ -25,6 +25,16 @@ from flag_gems.utils.libentry import libentry
 logger = logging.getLogger(__name__)
 
 
+def _launch(entry, grid, *args, **kwargs):
+    """Launch a ``@libentry`` kernel, reusing a cached compiled kernel.
+
+    Backends may override this hook (e.g. the Iluvatar backend caches raw
+    ``CompiledKernel`` launches to avoid libentry's per-launch Python
+    overhead).  The default just calls the kernel entry point.
+    """
+    return entry[grid](*args, **kwargs)
+
+
 @libentry()
 @triton.jit
 def simple_unique_flat_kernel(
@@ -380,8 +390,13 @@ def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
     tile_size = min(8192, next_power_num_tasks)
     global_ctas_num = triton.cdiv(num_tasks, tile_size)
     if global_ctas_num <= 8192:
+        # Same minimum tile as the inverse path: a 32-element tile for a
+        # 262144-element row would launch 8192 CTAs single-tile wide, which is
+        # much slower than fewer, wider tiles.
+        min_tile_size = 512 if global_ctas_num > 32 else 256
         tile_size = max(
-            32, min(triton.next_power_of_2(global_ctas_num), next_power_num_tasks)
+            min_tile_size,
+            min(triton.next_power_of_2(global_ctas_num), next_power_num_tasks),
         )
         global_ctas_num = triton.cdiv(num_tasks, tile_size)
     next_power_global_ctas_num = triton.next_power_of_2(global_ctas_num)
@@ -409,7 +424,9 @@ def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
 
     # launch kernel
     with torch_device_fn.device(sorted_data.device.index):
-        local_quick_unique_flat_kernel[grid](
+        _launch(
+            local_quick_unique_flat_kernel,
+            grid,
             sorted_data,  # in
             local_unique,
             origin_idx,
@@ -421,7 +438,9 @@ def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
             return_counts=return_counts,
             num_warps=num_warps,
         )
-        global_quick_unique_flat_kernel[grid](
+        _launch(
+            global_quick_unique_flat_kernel,
+            grid,
             local_unique,
             origin_idx,
             tile_sum,  # in
@@ -444,7 +463,9 @@ def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
             )
             idx = idx[:out_size]
             counts = origin_idx[:out_size]
-            quick_output_flat_kernel[grid](
+            _launch(
+                quick_output_flat_kernel,
+                grid,
                 sorted_data,
                 idx,
                 num_tasks,  # in
@@ -684,7 +705,9 @@ def sorted_indices_unique_flat(
 
     # launch kernel
     with torch_device_fn.device(sorted_data.device.index):
-        local_ne_flat_kernel[grid](
+        _launch(
+            local_ne_flat_kernel,
+            grid,
             sorted_data,  # in
             ne_result,
             tile_sum,  # out
@@ -694,7 +717,9 @@ def sorted_indices_unique_flat(
             tile_size=tile_size,
             num_warps=num_warps,
         )
-        global_cumsum_flat_kernel[grid](
+        _launch(
+            global_cumsum_flat_kernel,
+            grid,
             ne_result,
             tile_sum,  # in
             sorted_data,
@@ -717,7 +742,9 @@ def sorted_indices_unique_flat(
         if return_counts:
             idx = idx[:out_size]
             counts = torch.empty_like(idx)
-            output_counts_flat_kernel[grid](
+            _launch(
+                output_counts_flat_kernel,
+                grid,
                 idx,
                 num_tasks,  # in
                 counts,  # out
@@ -753,7 +780,9 @@ def simple_unique_flat(
 
     # launch kernel
     with torch_device_fn.device(sorted_data.device.index):
-        simple_unique_flat_kernel[grid](
+        _launch(
+            simple_unique_flat_kernel,
+            grid,
             sorted_data,
             sorted_indices,  # in
             data_out,
@@ -772,7 +801,9 @@ def simple_unique_flat(
         idx = idx[:out_size]
         counts = torch.empty_like(idx)
         with torch_device_fn.device(sorted_data.device.index):
-            output_counts_flat_kernel[grid](
+            _launch(
+                output_counts_flat_kernel,
+                grid,
                 idx,
                 num_tasks,  # in
                 counts,  # out
