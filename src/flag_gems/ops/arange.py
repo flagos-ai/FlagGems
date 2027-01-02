@@ -89,7 +89,12 @@ def arange_func(
         step = step.to(tl.int64).to(tl.float64, bitcast=True)
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    tl.store(y_ptr + offset, start + step * offset, mask=offset < size)
+    if y_ptr.dtype.element_ty == tl.int64:
+        zero64 = tl.full([], 0, dtype=tl.int64)
+        val = (start + zero64) + (step + zero64) * offset.to(tl.int64)
+    else:
+        val = start + step * offset
+    tl.store(y_ptr + offset, val, mask=offset < size)
 
 
 def arange_start(
