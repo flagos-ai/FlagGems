@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+
 from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import checked_clamp_scalar, scalar_payload
