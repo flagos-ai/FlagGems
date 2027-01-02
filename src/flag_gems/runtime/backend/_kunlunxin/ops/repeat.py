@@ -18,11 +18,106 @@ import os
 from typing import Callable, List, Mapping
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _repeat_contiguous_tile_kernel(
+    src_ptr,
+    dst_ptr,
+    n_src,
+    REP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    # Tiling repeat of a contiguous input: the output is REP back-to-back
+    # copies of the source block, so load each tile once and store it REP times.
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    if NEED_MASK:
+        mask = offsets < n_src
+        vals = tl.load(src_ptr + offsets, mask=mask)
+        for r in tl.static_range(REP):
+            tl.store(dst_ptr + r * n_src + offsets, vals, mask=mask)
+    else:
+        vals = tl.load(src_ptr + offsets)
+        for r in tl.static_range(REP):
+            tl.store(dst_ptr + r * n_src + offsets, vals)
+
+
+def _repeat_contiguous_tile(inp: torch.Tensor, sizes):
+    """Fast path for a contiguous tensor repeated only along axis 0.
+
+    Padding the input shape with leading ones makes a single non-unit repeat at
+    axis 0 equivalent to laying REP contiguous copies of the whole input next
+    to each other. The packed int32 view moves four bytes per lane through the
+    XPU block-DMA path; anything else returns None and uses the generic kernel.
+    """
+    if not inp.is_contiguous() or inp.is_complex() or inp.layout != torch.strided:
+        return None
+    ndim = inp.dim()
+    if len(sizes) < ndim:
+        return None
+    try:
+        sizes = tuple(int(s) for s in sizes)
+    except (TypeError, ValueError):
+        return None
+    if any(s < 0 for s in sizes):
+        return None
+    padded_shape = (1,) * (len(sizes) - ndim) + tuple(inp.shape)
+    out_shape = tuple(a * b for a, b in zip(padded_shape, sizes))
+    if 0 in out_shape:
+        return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+    non_one = [i for i, s in enumerate(sizes) if s != 1]
+    if not non_one:
+        rep = 1
+    elif len(non_one) == 1 and non_one[0] == 0:
+        rep = sizes[0]
+    else:
+        return None
+    # tl.static_range(REP) unrolls the stores; cap the replica count.
+    if rep > 8:
+        return None
+    elem_size = inp.element_size()
+    if elem_size not in (1, 2, 4):
+        return None
+    pack = 4 // elem_size
+    n_elem = inp.numel()
+    if n_elem % pack != 0 or inp.data_ptr() % 4 != 0:
+        return None
+    out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+    if out.data_ptr() % 4 != 0:
+        return None
+    n_src = n_elem // pack
+    if rep * n_src + 65536 > 2**31 - 1:
+        return None
+    try:
+        src_wide = inp.reshape(-1).view(torch.int32)
+        dst_wide = out.reshape(-1).view(torch.int32)
+    except (RuntimeError, ValueError):
+        return None
+    if n_src >= 32768:
+        block, num_warps = 65536, 32
+    else:
+        block, num_warps = 1024, 8
+    with torch_device_fn.device(inp.device.index):
+        _repeat_contiguous_tile_kernel[(triton.cdiv(n_src, block),)](
+            src_wide,
+            dst_wide,
+            n_src,
+            REP=rep,
+            BLOCK=block,
+            NEED_MASK=(n_src % block != 0),
+            num_warps=num_warps,
+        )
+    return out
 
 
 # --------------------------- repeat wrapper genration -----------------------------------
@@ -467,5 +562,8 @@ def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
         return RepeatAutogradFunction.apply(inp, sizes, repeat)
     logger.debug("GEMS_KUNLUNXIN REPEAT")
 
+    out = _repeat_contiguous_tile(inp, sizes)
+    if out is not None:
+        return out
     out = _repeat_func(inp, sizes)
     return out
