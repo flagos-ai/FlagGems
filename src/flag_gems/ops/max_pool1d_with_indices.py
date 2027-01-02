@@ -21,9 +21,15 @@ import triton.language as tl
 
 from flag_gems.runtime import get_tuned_config
 from flag_gems.utils import libentry
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.limits import get_dtype_min
 
 logger = logging.getLogger(__name__)
+
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count); the kernel grid-strides over (nc, l) tiles so large shapes
+# stay under the coreDim limit.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
 
 
 def max_pool1d_output_size(
@@ -63,6 +69,7 @@ def max_pool1d_forward_kernel(
     # Input/Output shapes
     in_l,
     out_l,
+    num_nc,
     # Pooling parameters
     kernel_l: tl.constexpr,
     stride_l: tl.constexpr,
@@ -71,37 +78,42 @@ def max_pool1d_forward_kernel(
     # Meta-parameters for tiling
     BLOCK_L: tl.constexpr,
 ):
-    pid_nc = tl.program_id(0)
-    pid_l = tl.program_id(1)
-
-    l_out_offsets = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
-
+    num_l_blocks = tl.cdiv(out_l, BLOCK_L)
+    total_blocks = num_nc * num_l_blocks
     dtype = input_ptr.type.element_ty
     min_val = get_dtype_min(dtype)
-    max_val_acc = tl.full((BLOCK_L,), min_val, dtype=dtype)
-    max_idx_acc = tl.full((BLOCK_L,), -1, dtype=tl.int64)
+    for block in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+        pid_nc = block // num_l_blocks
+        pid_l = block % num_l_blocks
 
-    input_base_ptr = input_ptr + pid_nc * in_stride_nc
+        l_out_offsets = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
 
-    for kl in tl.static_range(0, kernel_l):
-        l_in = l_out_offsets * stride_l - padding_l + kl * dilation_l
-        in_mask = (l_in >= 0) & (l_in < in_l)
-        input_offset = l_in * in_stride_l
-        current_val = tl.load(
-            input_base_ptr + input_offset, mask=in_mask, other=min_val
+        max_val_acc = tl.full((BLOCK_L,), min_val, dtype=dtype)
+        max_idx_acc = tl.full((BLOCK_L,), -1, dtype=tl.int32)
+
+        input_base_ptr = input_ptr + pid_nc * in_stride_nc
+
+        for kl in tl.static_range(0, kernel_l):
+            l_in = l_out_offsets * stride_l - padding_l + kl * dilation_l
+            in_mask = (l_in >= 0) & (l_in < in_l)
+            input_offset = l_in * in_stride_l
+            current_val = tl.load(
+                input_base_ptr + input_offset, mask=in_mask, other=min_val
+            )
+            current_idx = l_in
+
+            is_new_max = current_val > max_val_acc
+            max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
+            max_idx_acc = tl.where(is_new_max & in_mask, current_idx, max_idx_acc)
+
+        out_base_ptr = output_ptr + pid_nc * out_l
+        indices_base_ptr = indices_ptr + pid_nc * out_l
+
+        out_mask = l_out_offsets < out_l
+        tl.store(out_base_ptr + l_out_offsets, max_val_acc, mask=out_mask)
+        tl.store(
+            indices_base_ptr + l_out_offsets, max_idx_acc.to(tl.int64), mask=out_mask
         )
-        current_idx = l_in
-
-        is_new_max = current_val > max_val_acc
-        max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
-        max_idx_acc = tl.where(is_new_max & in_mask, current_idx, max_idx_acc)
-
-    out_base_ptr = output_ptr + pid_nc * out_l
-    indices_base_ptr = indices_ptr + pid_nc * out_l
-
-    out_mask = l_out_offsets < out_l
-    tl.store(out_base_ptr + l_out_offsets, max_val_acc, mask=out_mask)
-    tl.store(indices_base_ptr + l_out_offsets, max_idx_acc, mask=out_mask)
 
 
 def _parse_pool_params(kernel_size, stride, padding, dilation):
@@ -164,8 +176,10 @@ def max_pool1d_with_indices(
 
     if output.numel() != 0:
         grid = lambda meta: (
-            in_n * in_c,
-            triton.cdiv(out_l, meta["BLOCK_L"]),
+            min(
+                in_n * in_c * triton.cdiv(out_l, meta["BLOCK_L"]),
+                _MAX_GRID,
+            ),
         )
 
         max_pool1d_forward_kernel[grid](
@@ -176,6 +190,7 @@ def max_pool1d_with_indices(
             input.stride(2),
             in_l,
             out_l,
+            in_n * in_c,
             kernel_l,
             stride_l,
             padding_l,

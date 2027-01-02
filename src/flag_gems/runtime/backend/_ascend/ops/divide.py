@@ -27,6 +27,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.true_divide import true_divide as _generic_true_divide
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,10 @@ _BLOCK_MAX = 2048
 _MAX_RANK = 8
 _TUNE_MIN_NUMEL = 65536
 _BLOCK_CHOICES = (1024, 2048, 4096, 8192)
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count) so large tensors never exceed the coreDim limit; the kernels
+# grid-stride over tiles to cover the rest.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
 
 
 @triton.jit
@@ -72,65 +77,67 @@ def _divide_impl(
     SCAL_B: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < numel
+    nprog = tl.num_programs(0)
+    for tile in range(pid, tl.cdiv(numel, BLOCK), nprog):
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < numel
 
-    rem = offs
-    oa = tl.zeros((BLOCK,), dtype=tl.int32)
-    ob = tl.zeros((BLOCK,), dtype=tl.int32)
+        rem = offs
+        oa = tl.zeros((BLOCK,), dtype=tl.int32)
+        ob = tl.zeros((BLOCK,), dtype=tl.int32)
 
-    if R > 1:
-        idx = rem // P0
-        rem = rem - idx * P0
-        oa += idx * A0
-        ob += idx * B0
-    if R > 2:
-        idx = rem // P1
-        rem = rem - idx * P1
-        oa += idx * A1
-        ob += idx * B1
-    if R > 3:
-        idx = rem // P2
-        rem = rem - idx * P2
-        oa += idx * A2
-        ob += idx * B2
-    if R > 4:
-        idx = rem // P3
-        rem = rem - idx * P3
-        oa += idx * A3
-        ob += idx * B3
-    if R > 5:
-        idx = rem // P4
-        rem = rem - idx * P4
-        oa += idx * A4
-        ob += idx * B4
-    if R > 6:
-        idx = rem // P5
-        rem = rem - idx * P5
-        oa += idx * A5
-        ob += idx * B5
-    if R > 7:
-        idx = rem // P6
-        rem = rem - idx * P6
-        oa += idx * A6
-        ob += idx * B6
+        if R > 1:
+            idx = rem // P0
+            rem = rem - idx * P0
+            oa += idx * A0
+            ob += idx * B0
+        if R > 2:
+            idx = rem // P1
+            rem = rem - idx * P1
+            oa += idx * A1
+            ob += idx * B1
+        if R > 3:
+            idx = rem // P2
+            rem = rem - idx * P2
+            oa += idx * A2
+            ob += idx * B2
+        if R > 4:
+            idx = rem // P3
+            rem = rem - idx * P3
+            oa += idx * A3
+            ob += idx * B3
+        if R > 5:
+            idx = rem // P4
+            rem = rem - idx * P4
+            oa += idx * A4
+            ob += idx * B4
+        if R > 6:
+            idx = rem // P5
+            rem = rem - idx * P5
+            oa += idx * A5
+            ob += idx * B5
+        if R > 7:
+            idx = rem // P6
+            rem = rem - idx * P6
+            oa += idx * A6
+            ob += idx * B6
 
-    oa += rem * alast
-    ob += rem * blast
+        oa += rem * alast
+        ob += rem * blast
 
-    if SCAL_A:
-        a = tl.load(a_ptr)
-    else:
-        a = tl.load(a_ptr + oa, mask=mask, other=0.0)
-    if SCAL_B:
-        b = tl.load(b_ptr)
-    else:
-        b = tl.load(b_ptr + ob, mask=mask, other=1.0)
-    if USE_F64:
-        r = a.to(tl.float64) / b.to(tl.float64)
-    else:
-        r = a.to(tl.float32) / b.to(tl.float32)
-    tl.store(o_ptr + offs, r, mask=mask)
+        if SCAL_A:
+            a = tl.load(a_ptr)
+        else:
+            a = tl.load(a_ptr + oa, mask=mask, other=0.0)
+        if SCAL_B:
+            b = tl.load(b_ptr)
+        else:
+            b = tl.load(b_ptr + ob, mask=mask, other=1.0)
+        if USE_F64:
+            r = a.to(tl.float64) / b.to(tl.float64)
+        else:
+            r = a.to(tl.float32) / b.to(tl.float32)
+        tl.store(o_ptr + offs, r, mask=mask)
 
 
 @triton.jit
@@ -283,25 +290,31 @@ def _divide_kernel_tuned(
 @triton.jit
 def _mul_neg_kernel(p_ptr, q_ptr, o_ptr, numel, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < numel
-    p = tl.load(p_ptr + offs, mask=mask, other=0.0)
-    q = tl.load(q_ptr + offs, mask=mask, other=0.0)
-    tl.store(o_ptr + offs, -(p.to(tl.float32) * q.to(tl.float32)), mask=mask)
+    nprog = tl.num_programs(0)
+    for tile in range(pid, tl.cdiv(numel, BLOCK), nprog):
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < numel
+        p = tl.load(p_ptr + offs, mask=mask, other=0.0)
+        q = tl.load(q_ptr + offs, mask=mask, other=0.0)
+        tl.store(o_ptr + offs, -(p.to(tl.float32) * q.to(tl.float32)), mask=mask)
 
 
 @triton.jit
 def _sum_dim_kernel(x_ptr, o_ptr, total, red, inner, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    idx = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = idx < total
-    outer = idx // inner
-    pos = idx - outer * inner
-    base = outer * (red * inner) + pos
-    acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for r in range(0, red):
-        acc += tl.load(x_ptr + base + r * inner, mask=mask, other=0.0).to(tl.float32)
-    tl.store(o_ptr + idx, acc, mask=mask)
+    nprog = tl.num_programs(0)
+    for tile in range(pid, tl.cdiv(total, BLOCK), nprog):
+        idx = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < total
+        outer = idx // inner
+        pos = idx - outer * inner
+        base = outer * (red * inner) + pos
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        for r in range(0, red):
+            acc += tl.load(x_ptr + base + r * inner, mask=mask, other=0.0).to(
+                tl.float32
+            )
+        tl.store(o_ptr + idx, acc, mask=mask)
 
 
 def _pick_block(numel):
@@ -405,7 +418,7 @@ def _launch(a, b, out):
 
     if numel >= _TUNE_MIN_NUMEL:
         size_class = _size_class(numel)
-        grid = lambda meta: (triton.cdiv(numel, meta["BLOCK"]),)
+        grid = lambda meta: (min(triton.cdiv(numel, meta["BLOCK"]), _MAX_GRID),)
         _divide_kernel_tuned[grid](
             a,
             b,
@@ -424,7 +437,7 @@ def _launch(a, b, out):
         )
     else:
         block = _pick_block(numel)
-        grid = (triton.cdiv(numel, block),)
+        grid = (min(triton.cdiv(numel, block), _MAX_GRID),)
         _divide_kernel[grid](
             a,
             b,

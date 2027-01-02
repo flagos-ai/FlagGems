@@ -23,8 +23,14 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
+
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count); the row-reduction kernels grid-stride over row blocks so large
+# shapes stay under the coreDim limit.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
 
 
 try:
@@ -37,23 +43,25 @@ except (AttributeError, ImportError):
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
 def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
+    num_blocks = tl.cdiv(M, BLOCK_M)
+    for block in range(tl.program_id(0), num_blocks, tl.num_programs(0)):
+        pid = block.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+        X_tile = X + pid * N
+        Out_tile = Out + pid
+        row_mask = pid < M
 
-    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
+        _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)[None, :]
+            col_mask = cols < N
+            mask = row_mask and col_mask
 
-        a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += a * a
-    sum = tl.sum(_sum, axis=1)
+            a = tl.load(X_tile + cols, mask, other=0.0).to(tl.float32)
+            _sum += a * a
+        total = tl.sum(_sum, axis=1)
 
-    out = tl.sqrt(sum)[:, None]
-    tl.store(Out, out, row_mask)
+        out = tl.sqrt(total)[:, None]
+        tl.store(Out_tile, out, row_mask)
 
 
 @libentry()
@@ -94,23 +102,25 @@ def l2_norm_kernel_2(
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
 def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
+    num_blocks = tl.cdiv(M, BLOCK_M)
+    for block in range(tl.program_id(0), num_blocks, tl.num_programs(0)):
+        pid = block.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+        X_tile = X + pid * N
+        Out_tile = Out + pid
+        row_mask = pid < M
 
-    _max = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
+        _max = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)[None, :]
+            col_mask = cols < N
+            mask = row_mask and col_mask
 
-        a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _max = tl.maximum(tl.abs(a), _max)
+            a = tl.load(X_tile + cols, mask, other=0.0).to(tl.float32)
+            _max = tl.maximum(tl.abs(a), _max)
 
-    max = tl.max(_max, axis=1)
-    out = max[:, None]
-    tl.store(Out, out, row_mask)
+        m = tl.max(_max, axis=1)
+        out = m[:, None]
+        tl.store(Out_tile, out, row_mask)
 
 
 @libentry()
@@ -142,23 +152,25 @@ def max_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
 def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
+    num_blocks = tl.cdiv(M, BLOCK_M)
+    for block in range(tl.program_id(0), num_blocks, tl.num_programs(0)):
+        pid = block.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+        X_tile = X + pid * N
+        Out_tile = Out + pid
+        row_mask = pid < M
 
-    _min = tl.full([BLOCK_M, BLOCK_N], value=float("inf"), dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
+        _min = tl.full([BLOCK_M, BLOCK_N], value=float("inf"), dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)[None, :]
+            col_mask = cols < N
+            mask = row_mask and col_mask
 
-        a = tl.load(X + cols, mask, other=float("inf")).to(tl.float32)
-        _min = tl.minimum(tl.abs(a), _min)
+            a = tl.load(X_tile + cols, mask, other=float("inf")).to(tl.float32)
+            _min = tl.minimum(tl.abs(a), _min)
 
-    min = tl.min(_min, axis=1)
-    out = min[:, None]
-    tl.store(Out, out, row_mask)
+        m = tl.min(_min, axis=1)
+        out = m[:, None]
+        tl.store(Out_tile, out, row_mask)
 
 
 @libentry()
@@ -190,22 +202,24 @@ def min_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
 def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
+    num_blocks = tl.cdiv(M, BLOCK_M)
+    for block in range(tl.program_id(0), num_blocks, tl.num_programs(0)):
+        pid = block * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+        X_tile = X + pid * N
+        Out_tile = Out + pid
+        row_mask = pid < M
 
-    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
+        _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)[None, :]
+            col_mask = cols < N
+            mask = row_mask and col_mask
 
-        a = tl.load(X + cols, mask, other=0).to(tl.float32)
-        _sum += tl.where(a != 0, 1, 0)
-    sum = tl.sum(_sum, axis=1)
-    out = sum[:, None]
-    tl.store(Out, out, row_mask)
+            a = tl.load(X_tile + cols, mask, other=0).to(tl.float32)
+            _sum += tl.where(a != 0, 1, 0)
+        total = tl.sum(_sum, axis=1)
+        out = total[:, None]
+        tl.store(Out_tile, out, row_mask)
 
 
 @libentry()
@@ -238,25 +252,27 @@ def l0_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit(do_not_specialize=["ord"])
 def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
-
-    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    num_blocks = tl.cdiv(M, BLOCK_M)
     ord_f = ord.to(tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask & col_mask
+    for block in range(tl.program_id(0), num_blocks, tl.num_programs(0)):
+        pid = block.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+        X_tile = X + pid * N
+        Out_tile = Out + pid
+        row_mask = pid < M
 
-        a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        # Masked lanes load as 0.0; for negative orders pow(0, ord) is +inf
-        # and would corrupt the reduction (issue #4600), so exclude them.
-        _sum += tl.where(mask, pow(tl.abs(a), ord_f), 0.0)
-    sum = tl.sum(_sum, axis=1)
-    out = pow(sum, (1 / ord).to(tl.float32))[:, None]
-    tl.store(Out, out, row_mask)
+        _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)[None, :]
+            col_mask = cols < N
+            mask = row_mask & col_mask
+
+            a = tl.load(X_tile + cols, mask, other=0.0).to(tl.float32)
+            # Masked lanes load as 0.0; for negative orders pow(0, ord) is +inf
+            # and would corrupt the reduction (issue #4600), so exclude them.
+            _sum += tl.where(mask, pow(tl.abs(a), ord_f), 0.0)
+        total = tl.sum(_sum, axis=1)
+        out = pow(total, (1 / ord).to(tl.float32))[:, None]
+        tl.store(Out_tile, out, row_mask)
 
 
 @libentry()
@@ -297,9 +313,10 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
         raise NotImplementedError(f"vector_norm not implemented for {dtype}")
 
     compute_dtype = dtype
-    if dtype == torch.float16:
+    if dtype == torch.float16 and x.dtype != torch.float32:
+        # fp16 inputs: keep x in fp16 and let the kernels cast loads to fp32,
+        # avoiding an extra full-tensor upcast pass before the reduction.
         compute_dtype = torch.float32
-        x = x.to(torch.float32)
 
     with torch_device_fn.device(x.device):
         if (not dim) or len(dim) == x.ndim:
@@ -345,7 +362,7 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                 shape[i] = 1
             M = x.numel() // N
             out = torch.empty(shape, dtype=compute_dtype, device=x.device)
-            grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
+            grid = lambda META: (min(triton.cdiv(M, META["BLOCK_M"]), _MAX_GRID),)
             if ord == 2:
                 l2_norm_kernel[grid](x, out, M, N)
             elif ord == float("inf"):

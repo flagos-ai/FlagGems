@@ -21,9 +21,15 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import libentry
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.device_info import is_amd_radeon
 
 logger = logging.getLogger(__name__)
+
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count); the kernels grid-stride over their flattened tiles so large
+# shapes stay under the coreDim limit.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
 
 # Radeon has no fp32 matrix instruction: an "ieee" fp32 dot unrolls into scalar
 # FMAs whose compile time explodes, so use bf16x6 (WMMA, fp32-level accuracy).
@@ -113,100 +119,118 @@ def conv2d_forward_kernel(
     BLOCK_CO: tl.constexpr,
     ACCUM_DTYPE: tl.constexpr,
 ):
-    pid_ni_ho_wo = tl.program_id(0)
-    pid_co = tl.program_id(1)
-    pid_group = tl.program_id(2)
-
     # caculate in_n out_height out_weight value in kernel
-    ni_ho_wo_offset = pid_ni_ho_wo * BLOCK_NI_HO_WO + tl.arange(0, BLOCK_NI_HO_WO)
-    ni_ho_offset = ni_ho_wo_offset // out_width
-    in_n_point_value = ni_ho_offset // out_height
-    output_height_point_value = ni_ho_offset % out_height
-    output_width_point_value = ni_ho_wo_offset % out_width
-
-    # Load the input and weight pointers. input and weight are of shape
-    # [in_n, groups, in_c, input_height, input_width] and [groups, out_c, in_c, weight_height, weight_width]
     out_per_group_c = out_c // groups
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    input_pointer += (
-        input_n_stride * in_n_point_value + input_c_stride * pid_group * weight_c
-    )[:, None]
-    weight_pointer += (
-        weight_n_stride * output_c_offset
-        + weight_n_stride * pid_group * out_per_group_c
-    )[None, :]
-
-    accum = tl.zeros((BLOCK_NI_HO_WO, BLOCK_CO), dtype=ACCUM_DTYPE)
-    # tl.dot requires a reduction length >= 16. FlagTree AABS may shrink
-    # BLOCK_CI to the runtime channel count; clamp the tile back up (the host
-    # also zero-pads the channel dimension, so the extra lanes read zeros).
     BLOCK_CI_PADDED: tl.constexpr = ((BLOCK_CI + 15) // 16) * 16
     BLOCK_CI_COUNT = (weight_c + BLOCK_CI_PADDED - 1) // BLOCK_CI_PADDED
-    for hwc in range(weight_height * weight_width * BLOCK_CI_COUNT):
-        c = (hwc % BLOCK_CI_COUNT) * BLOCK_CI_PADDED
-        hw = hwc // BLOCK_CI_COUNT
-        h = hw // weight_width
-        w = hw % weight_width
+    num_niho_wo = tl.cdiv(in_n * out_height * out_width, BLOCK_NI_HO_WO)
+    num_co = tl.cdiv(out_per_group_c, BLOCK_CO)
+    total_tiles = num_niho_wo * num_co * groups
+    for tile in range(tl.program_id(0), total_tiles, tl.num_programs(0)):
+        pid_group = tile % groups
+        pid_rest = tile // groups
+        pid_ni_ho_wo = pid_rest // num_co
+        pid_co = pid_rest % num_co
 
-        input_c_offset = c + tl.arange(0, BLOCK_CI_PADDED)
-        input_height_offset = (
-            h * dilation_height
-            - padding_height
-            + stride_height * output_height_point_value
-        )
-        input_width_offset = (
-            w * dilation_width - padding_width + stride_width * output_width_point_value
-        )
+        ni_ho_wo_offset = pid_ni_ho_wo * BLOCK_NI_HO_WO + tl.arange(0, BLOCK_NI_HO_WO)
+        ni_ho_offset = ni_ho_wo_offset // out_width
+        in_n_point_value = ni_ho_offset // out_height
+        output_height_point_value = ni_ho_offset % out_height
+        output_width_point_value = ni_ho_wo_offset % out_width
 
-        curr_input_pointer = (
+        # Load the input and weight pointers. input and weight are of shape
+        # [in_n, groups, in_c, input_height, input_width] and [groups, out_c, in_c, weight_height, weight_width]
+        output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
+        input_pointer_tile = (
             input_pointer
-            + (input_c_stride * input_c_offset)[None, :]
-            + (input_height_stride * input_height_offset)[:, None]
-            + (input_width_stride * input_width_offset)[:, None]
+            + (
+                input_n_stride * in_n_point_value
+                + input_c_stride * pid_group * weight_c
+            )[:, None]
         )
-        curr_weight_pointer = (
+        weight_pointer_tile = (
             weight_pointer
-            + (weight_c_stride * input_c_offset)[:, None]
-            + (weight_height_stride * h)
-            + (weight_width_stride * w)
+            + (
+                weight_n_stride * output_c_offset
+                + weight_n_stride * pid_group * out_per_group_c
+            )[None, :]
         )
 
-        input_mask = (
+        accum = tl.zeros((BLOCK_NI_HO_WO, BLOCK_CO), dtype=ACCUM_DTYPE)
+        # tl.dot requires a reduction length >= 16. FlagTree AABS may shrink
+        # BLOCK_CI to the runtime channel count; clamp the tile back up (the host
+        # also zero-pads the channel dimension, so the extra lanes read zeros).
+        for hwc in range(weight_height * weight_width * BLOCK_CI_COUNT):
+            c = (hwc % BLOCK_CI_COUNT) * BLOCK_CI_PADDED
+            hw = hwc // BLOCK_CI_COUNT
+            h = hw // weight_width
+            w = hw % weight_width
+
+            input_c_offset = c + tl.arange(0, BLOCK_CI_PADDED)
+            input_height_offset = (
+                h * dilation_height
+                - padding_height
+                + stride_height * output_height_point_value
+            )
+            input_width_offset = (
+                w * dilation_width
+                - padding_width
+                + stride_width * output_width_point_value
+            )
+
+            curr_input_pointer = (
+                input_pointer_tile
+                + (input_c_stride * input_c_offset)[None, :]
+                + (input_height_stride * input_height_offset)[:, None]
+                + (input_width_stride * input_width_offset)[:, None]
+            )
+            curr_weight_pointer = (
+                weight_pointer_tile
+                + (weight_c_stride * input_c_offset)[:, None]
+                + (weight_height_stride * h)
+                + (weight_width_stride * w)
+            )
+
+            input_mask = (
+                (in_n_point_value < in_n)[:, None]
+                & (input_c_offset < weight_c)[None, :]
+                & (0 <= input_height_offset)[:, None]
+                & (input_height_offset < input_height)[:, None]
+                & (0 <= input_width_offset)[:, None]
+                & (input_width_offset < input_width)[:, None]
+            )
+            weight_mask = (input_c_offset < weight_c)[:, None] & (
+                output_c_offset < out_per_group_c
+            )[None, :]
+
+            input_block = tl.load(curr_input_pointer, mask=input_mask)
+            weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
+
+            accum += tl.dot(input_block, weight_block, input_precision=_DOT_PRECISION)
+        bias_pointer_tile = (
+            bias_pointer
+            + (pid_group[None] * out_per_group_c)[None, :]
+            + output_c_offset[None, :]
+        )
+        mask_bias = (output_c_offset < out_per_group_c)[None, :]
+        bias = tl.load(bias_pointer_tile, mask_bias).to(ACCUM_DTYPE)
+        accum += bias
+        output_pointer_tile = output_pointer + (
+            (output_n_stride * in_n_point_value)[:, None]
+            + (output_c_stride * (pid_group * out_per_group_c + output_c_offset))[
+                None, :
+            ]
+            + (output_height_stride * output_height_point_value)[:, None]
+            + (output_width_stride * output_width_point_value)[:, None]
+        )
+        output_mask = (
             (in_n_point_value < in_n)[:, None]
-            & (input_c_offset < weight_c)[None, :]
-            & (0 <= input_height_offset)[:, None]
-            & (input_height_offset < input_height)[:, None]
-            & (0 <= input_width_offset)[:, None]
-            & (input_width_offset < input_width)[:, None]
+            & (output_c_offset < out_per_group_c)[None, :]
+            & (output_height_point_value < out_height)[:, None]
+            & (output_width_point_value < out_width)[:, None]
         )
-        weight_mask = (input_c_offset < weight_c)[:, None] & (
-            output_c_offset < out_per_group_c
-        )[None, :]
 
-        input_block = tl.load(curr_input_pointer, mask=input_mask)
-        weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
-
-        accum += tl.dot(input_block, weight_block, input_precision=_DOT_PRECISION)
-    bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
-        None, :
-    ]
-    mask_bias = (output_c_offset < out_per_group_c)[None, :]
-    bias = tl.load(bias_pointer, mask_bias).to(ACCUM_DTYPE)
-    accum += bias
-    output_pointer += (
-        (output_n_stride * in_n_point_value)[:, None]
-        + (output_c_stride * (pid_group * out_per_group_c + output_c_offset))[None, :]
-        + (output_height_stride * output_height_point_value)[:, None]
-        + (output_width_stride * output_width_point_value)[:, None]
-    )
-    output_mask = (
-        (in_n_point_value < in_n)[:, None]
-        & (output_c_offset < out_per_group_c)[None, :]
-        & (output_height_point_value < out_height)[:, None]
-        & (output_width_point_value < out_width)[:, None]
-    )
-
-    tl.store(output_pointer, accum, mask=output_mask)
+        tl.store(output_pointer_tile, accum, mask=output_mask)
 
 
 def _conv2d_backward_weight_configs():
@@ -464,12 +488,15 @@ class Conv2d(torch.autograd.Function):
         accum_dtype = tl.float64 if output_dtype == torch.float64 else tl.float32
 
         # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
-        # BLOCK_CO along the out_c,
-        # one group per cat
+        # BLOCK_CO along the out_c, one group per cat; the kernel grid-strides
+        # over the flattened tile space so the launch stays under _MAX_GRID.
         grid = lambda META: (
-            triton.cdiv(in_n * out_height * out_width, META["BLOCK_NI_HO_WO"]),
-            triton.cdiv(int(out_c // groups), META["BLOCK_CO"]),
-            groups,
+            min(
+                triton.cdiv(in_n * out_height * out_width, META["BLOCK_NI_HO_WO"])
+                * triton.cdiv(int(out_c // groups), META["BLOCK_CO"])
+                * groups,
+                _MAX_GRID,
+            ),
         )
 
         if bias is None:
@@ -591,11 +618,15 @@ class Conv2d(torch.autograd.Function):
         )
 
         grid = lambda META: (
-            triton.cdiv(
-                out_grad.shape[0] * input_height * input_width, META["BLOCK_NI_HO_WO"]
+            min(
+                triton.cdiv(
+                    out_grad.shape[0] * input_height * input_width,
+                    META["BLOCK_NI_HO_WO"],
+                )
+                * triton.cdiv(int(weight_c), META["BLOCK_CO"])
+                * groups,
+                _MAX_GRID,
             ),
-            triton.cdiv(int(weight_c), META["BLOCK_CO"]),
-            groups,
         )
         bias_zero = torch.zeros(groups * weight_c, device=device, dtype=out_grad.dtype)
 

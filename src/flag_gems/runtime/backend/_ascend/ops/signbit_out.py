@@ -47,7 +47,14 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from flag_gems.utils.codegen_config_utils import get_codegen_config
+
 logger = logging.getLogger(__name__)
+
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count); the tuned kernel grid-strides over its tiles so large inputs
+# stay under the coreDim limit.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
 
 _BLOCK_32 = 4096
 _BLOCK_16 = 8192
@@ -93,26 +100,27 @@ def _signbit_bulk(a_ptr, o_ptr, n, BLOCK: tl.constexpr, WIDTH: tl.constexpr):
 @triton.autotune(configs=_TUNE_CFGS, key=["CLS", "WIDTH"])
 @triton.jit
 def _signbit_tuned(a_ptr, o_ptr, n, CLS, BLOCK: tl.constexpr, WIDTH: tl.constexpr):
-    pid = tl.program_id(0)
-    base = tl.minimum(pid * BLOCK, n - BLOCK)
-    abp = tl.make_block_ptr(
-        base=a_ptr,
-        shape=(n,),
-        strides=(1,),
-        offsets=(base,),
-        block_shape=(BLOCK,),
-        order=(0,),
-    )
-    x_ub = tle.dsa.alloc(
-        [BLOCK], dtype=a_ptr.dtype.element_ty, mem_addr_space=tle.dsa.ascend.UB
-    )
-    tle.dsa.copy(abp, x_ub, [BLOCK])
-    x = tle.dsa.to_tensor(x_ub)
-    if WIDTH == 16:
-        r = tl.cast(x, tl.int16, bitcast=True) < 0
-    else:
-        r = tl.cast(x, tl.int32, bitcast=True) < 0
-    tl.store(o_ptr + base + tl.arange(0, BLOCK), r.to(tl.int8))
+    num_tiles = tl.cdiv(n, BLOCK)
+    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        base = tl.minimum(tile * BLOCK, n - BLOCK)
+        abp = tl.make_block_ptr(
+            base=a_ptr,
+            shape=(n,),
+            strides=(1,),
+            offsets=(base,),
+            block_shape=(BLOCK,),
+            order=(0,),
+        )
+        x_ub = tle.dsa.alloc(
+            [BLOCK], dtype=a_ptr.dtype.element_ty, mem_addr_space=tle.dsa.ascend.UB
+        )
+        tle.dsa.copy(abp, x_ub, [BLOCK])
+        x = tle.dsa.to_tensor(x_ub)
+        if WIDTH == 16:
+            r = tl.cast(x, tl.int16, bitcast=True) < 0
+        else:
+            r = tl.cast(x, tl.int32, bitcast=True) < 0
+        tl.store(o_ptr + base + tl.arange(0, BLOCK), r.to(tl.int8))
 
 
 @triton.jit
@@ -158,7 +166,7 @@ def signbit_out(A, *, out=None):
         _signbit_bulk[((n + blk - 1) // blk,)](a1, o8, n, BLOCK=blk, WIDTH=width)
     else:
         cls = 0 if n <= _MID_MAX else 1
-        _signbit_tuned[lambda m: ((n + m["BLOCK"] - 1) // m["BLOCK"],)](
+        _signbit_tuned[lambda m: (min((n + m["BLOCK"] - 1) // m["BLOCK"], _MAX_GRID),)](
             a1, o8, n, cls, WIDTH=width
         )
     return out

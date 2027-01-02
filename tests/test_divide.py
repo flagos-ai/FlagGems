@@ -20,14 +20,23 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _to_reference(inp, upcast=False):
+    ref = utils.to_reference(inp, upcast)
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native divide aborts on some scalar divisors; use the
+        # CPU reference on Ascend.
+        ref = ref.cpu()
+    return ref
+
+
 @pytest.mark.divide
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_divide(shape, dtype, caplog, request):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp1 = utils.to_reference(inp1, False)
-    ref_inp2 = utils.to_reference(inp2, False)
+    ref_inp1 = _to_reference(inp1, False)
+    ref_inp2 = _to_reference(inp2, False)
 
     ref_out = torch.ops.aten.divide.Tensor(ref_inp1, ref_inp2)
     original = [
@@ -72,8 +81,8 @@ def test_divide_low_precision(shape, dtype):
             inp1 = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
             inp2 = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
             inp2 = torch.where(inp2 == 0, 1, inp2)
-        ref_inp1 = utils.to_reference(inp1, False)
-        ref_inp2 = utils.to_reference(inp2, False)
+        ref_inp1 = _to_reference(inp1, False)
+        ref_inp2 = _to_reference(inp2, False)
 
         ref_out = torch.ops.aten.divide.Tensor(ref_inp1, ref_inp2)
         res_out = flag_gems.divide(inp1, inp2)
@@ -109,9 +118,7 @@ def test_divide_low_precision(shape, dtype):
             )
             inp2 = torch.where(inp2 == 0, 1, inp2)
 
-        ref_out = torch.div(
-            utils.to_reference(inp1.float()), utils.to_reference(inp2.float())
-        )
+        ref_out = torch.div(_to_reference(inp1.float()), _to_reference(inp2.float()))
         res_out = flag_gems.divide(inp1, inp2)
 
         assert res_out.dtype == torch.float32
@@ -163,7 +170,7 @@ def test_divide_value_ranges(shape, rng, dtype):
     inp2 = _make_divide_input(shape, dtype, lo, hi, nonzero=True)
 
     ref_out = torch.ops.aten.divide.Tensor(
-        utils.to_reference(inp1, False), utils.to_reference(inp2, False)
+        _to_reference(inp1, False), _to_reference(inp2, False)
     )
     res_out = flag_gems.divide(inp1, inp2)
 
@@ -229,9 +236,7 @@ def test_divide_low_precision_value_ranges(shape, rng, dtype):
             )
             inp2 = torch.where(inp2 == 0, torch.ones_like(inp2), inp2)
 
-    ref_out = torch.div(
-        utils.to_reference(inp1.float()), utils.to_reference(inp2.float())
-    )
+    ref_out = torch.div(_to_reference(inp1.float()), _to_reference(inp2.float()))
     res_out = flag_gems.divide(inp1, inp2)
 
     assert res_out.dtype == torch.float32
@@ -257,7 +262,7 @@ def test_divide_broadcast(shapes, dtype):
     inp2 = torch.where(inp2 == 0, torch.ones_like(inp2), inp2)
 
     ref_out = torch.ops.aten.divide.Tensor(
-        utils.to_reference(inp1, False), utils.to_reference(inp2, False)
+        _to_reference(inp1, False), _to_reference(inp2, False)
     )
     res_out = flag_gems.divide(inp1, inp2)
 
@@ -289,8 +294,8 @@ def test_divide_sentinel_divisors(shape, divisor, dtype):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     ref_out = torch.ops.aten.divide.Tensor(
-        utils.to_reference(inp1, False),
-        torch.tensor(divisor, dtype=utils.to_reference(inp1, False).dtype),
+        _to_reference(inp1, False),
+        torch.tensor(divisor, dtype=_to_reference(inp1, False).dtype),
     )
     res_out = flag_gems.divide(
         inp1, torch.tensor(divisor, dtype=dtype, device=flag_gems.device)
@@ -332,7 +337,7 @@ def test_divide_scalar_params(shape, scalar, dtype):
     # Scalar zero divisors produce inf/nan lanes that must match ATen exactly.
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    ref_out = torch.ops.aten.divide.Scalar(utils.to_reference(inp1, False), scalar)
+    ref_out = torch.ops.aten.divide.Scalar(_to_reference(inp1, False), scalar)
     res_out = flag_gems.divide(inp1, scalar)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -357,7 +362,7 @@ def test_divide_scalar_params_low_precision(shape, scalar, dtype):
             .to(dtype)
         )
 
-    ref_out = torch.div(utils.to_reference(inp1.float()), torch.tensor(float(scalar)))
+    ref_out = torch.div(_to_reference(inp1.float()), torch.tensor(float(scalar)))
     res_out = flag_gems.divide(inp1, scalar)
 
     assert res_out.dtype == torch.float32

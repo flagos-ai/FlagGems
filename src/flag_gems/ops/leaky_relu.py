@@ -20,8 +20,14 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
+
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count) so large tensors never exceed the coreDim limit; the kernels
+# grid-stride over tiles to cover the rest.
+_MAX_GRID_X = get_codegen_config().max_grid_size[0]
 
 
 def _leaky_relu_autotune_configs():
@@ -77,13 +83,15 @@ def _leaky_relu_kernel(
     negative_slope,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
+    for tile in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK_SIZE), tl.num_programs(0)
+    ):
+        offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
 
-    x = tl.load(input_ptr + offsets, mask=mask)
-    output = tl.where(x >= 0, x, x * negative_slope)
-    tl.store(output_ptr + offsets, output, mask=mask)
+        x = tl.load(input_ptr + offsets, mask=mask)
+        output = tl.where(x >= 0, x, x * negative_slope)
+        tl.store(output_ptr + offsets, output, mask=mask)
 
 
 def leaky_relu(A, negative_slope=0.01):
@@ -94,7 +102,7 @@ def leaky_relu(A, negative_slope=0.01):
     n_elements = A.numel()
     if n_elements == 0:
         return output
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), _MAX_GRID_X),)
     with torch_device_fn.device(A.device.index):
         _leaky_relu_kernel[grid](A, output, n_elements, negative_slope)
     return output
@@ -111,16 +119,18 @@ def _leaky_relu_backward_kernel(
     negative_slope,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
+    for tile in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK_SIZE), tl.num_programs(0)
+    ):
+        offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
 
-    grad_output = tl.load(grad_output_ptr + offsets, mask=mask)
-    x = tl.load(input_ptr + offsets, mask=mask)
-    # aten leaky_relu_backward uses a strict `> 0` boundary: at x == 0 the
-    # gradient is scaled by negative_slope (verified against torch.ops.aten).
-    grad_input = tl.where(x > 0, grad_output, grad_output * negative_slope)
-    tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
+        grad_output = tl.load(grad_output_ptr + offsets, mask=mask)
+        x = tl.load(input_ptr + offsets, mask=mask)
+        # aten leaky_relu_backward uses a strict `> 0` boundary: at x == 0 the
+        # gradient is scaled by negative_slope (verified against torch.ops.aten).
+        grad_input = tl.where(x > 0, grad_output, grad_output * negative_slope)
+        tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
 
 
 def leaky_relu_backward(grad_output, self, negative_slope=0.01, self_is_result=False):
@@ -133,7 +143,7 @@ def leaky_relu_backward(grad_output, self, negative_slope=0.01, self_is_result=F
     n_elements = self.numel()
     if n_elements == 0:
         return grad_input
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), _MAX_GRID_X),)
     with torch_device_fn.device(self.device.index):
         _leaky_relu_backward_kernel[grid](
             grad_output, self, grad_input, n_elements, negative_slope
@@ -169,7 +179,7 @@ def leaky_relu_(A, negative_slope=0.01):
     # later passes then read, compounding the scaling. Compute into a scratch
     # buffer first and copy back, keeping the operation in-place from the
     # caller's perspective.
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), _MAX_GRID_X),)
     with torch_device_fn.device(A.device.index):
         scratch = torch.empty_like(A)
         _leaky_relu_kernel[grid](A, scratch, n_elements, negative_slope)
@@ -186,7 +196,7 @@ def leaky_relu_out(A, negative_slope=0.01, *, out=None):
     n_elements = A.numel()
     if n_elements == 0:
         return out
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), _MAX_GRID_X),)
     with torch_device_fn.device(A.device.index):
         _leaky_relu_kernel[grid](A, out, n_elements, negative_slope)
     return out

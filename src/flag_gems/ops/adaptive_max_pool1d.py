@@ -17,10 +17,118 @@ import logging
 from typing import Tuple
 
 import torch
+import triton
+import triton.language as tl
 
-from flag_gems.ops.adaptive_max_pool2d import adaptive_max_pool2d
+from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
+
+_MAX_GRID = get_codegen_config().max_grid_size[0]
+
+# Maximum output length handled by the 2D uniform-window kernel; longer rows
+# use the generic adaptive_max_pool2d override.
+_UNIFORM_MAX_OL = 512
+
+
+@triton.jit
+def _adaptive_max_pool1d_uniform_kernel(
+    inp,
+    out,
+    ind,
+    NC,
+    IL: tl.constexpr,
+    OL: tl.constexpr,
+    R: tl.constexpr,
+    BR: tl.constexpr,
+    BLOCK_O: tl.constexpr,
+):
+    """Integer-factor adaptive max pool over (NC, OL) with window size R.
+
+    Specialized for the common ``output_size == IL // R`` case: each program
+    handles a BR x BLOCK_O tile of (plane, output position) pairs, walking the
+    R window taps with contiguous loads. Window ties follow ATen's first-max
+    and last-NaN rules, matching the adaptive_max_pool2d override.
+    """
+    # Flatten the BR x BLOCK_O tile to 1-D lanes: on Ascend a 2-D offset
+    # tensor whose row index comes from program_id miscompiles the load.
+    flat = tl.arange(0, BR * BLOCK_O)
+    rows = flat // BLOCK_O
+    cols = flat % BLOCK_O
+    num_o = tl.cdiv(OL, BLOCK_O)
+    num_nc = tl.cdiv(NC, BR)
+    total = num_nc * num_o
+    for t in range(tl.program_id(0), total, tl.num_programs(0)):
+        nc_t = t // num_o
+        o_t = t % num_o
+        nc = nc_t * BR + rows
+        o = o_t * BLOCK_O + cols
+        m = (nc < NC) & (o < OL)
+        base = nc * IL + o * R
+        best = tl.load(inp + base, mask=m, other=float("-inf")).to(tl.float32)
+        bidx = o * R
+        for r in tl.static_range(1, R):
+            v = tl.load(inp + base + r, mask=m, other=float("-inf")).to(tl.float32)
+            nan = v != v
+            new = (v > best) | nan
+            best = tl.where(new, v, best)
+            bidx = tl.where(new, o * R + r, bidx)
+        out_off = nc * OL + o
+        tl.store(out + out_off, best.to(out.dtype.element_ty), mask=m)
+        tl.store(ind + out_off, bidx.to(tl.int64), mask=m)
+
+
+@triton.jit
+def _adaptive_max_pool1d_uniform_r2_kernel(
+    inp,
+    out,
+    ind,
+    M,
+    OL: tl.constexpr,
+    B: tl.constexpr,
+):
+    """Fast integer-ratio-2 adaptive max pool over flattened (NC, OL) outputs.
+
+    When ``IL == 2 * OL`` the two taps of output ``i`` are simply input elements
+    ``2*i`` and ``2*i + 1`` in the flattened tensor, so every tile is a fully
+    contiguous load/store.  Avoids the stride-2 gather loads the generic
+    uniform kernel emits on Ascend (which are scalarized and ~100x slower).
+    Indices are row-local, matching ATen: ``(i % OL) * 2 + tap``.
+    """
+    num_tiles = tl.cdiv(M, B)
+    out_cols = tl.arange(0, B)
+    in_cols = tl.arange(0, B * 2)
+    for tile in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        out_i = tile * B + out_cols
+        in_i = tile * (B * 2) + in_cols
+        # Rows never straddle tiles because IL == 2 * OL.
+        in_mask = in_cols < (M - tile * B) * 2
+        v = tl.load(inp + in_i, mask=in_mask, other=float("-inf"))
+        a, b = tl.split(tl.reshape(v, (B, 2)))
+        nan_b = b != b
+        pick_b = (b > a) | nan_b
+        best = tl.where(pick_b, b, a)
+        # OL is a power of two on this path: use a bitmask because Ascend
+        # lowers ``% OL`` (even for constexpr OL) to a scalarized division.
+        local_idx = (out_i & (OL - 1)) * 2 + tl.where(pick_b, 1, 0)
+        out_mask = out_i < M
+        tl.store(out + out_i, best, mask=out_mask)
+        tl.store(ind + out_i, local_idx.to(tl.int64), mask=out_mask)
+
+
+def _vendor_adaptive_max_pool2d(*args, **kwargs):
+    """Resolve ``adaptive_max_pool2d`` through the vendor-aware namespace.
+
+    ``flag_gems.ops.adaptive_max_pool2d`` is the generic implementation; on
+    backends that override the 2D op (e.g. Ascend), the override is bound onto
+    ``flag_gems.adaptive_max_pool2d`` at package import.  Calling the generic
+    module directly bypasses that override and is much slower there.
+    """
+    import flag_gems
+
+    return flag_gems.adaptive_max_pool2d(*args, **kwargs)
 
 
 def adaptive_max_pool1d(
@@ -45,22 +153,77 @@ def adaptive_max_pool1d(
     # Input validation
     assert input.ndim == 3, f"adaptive_max_pool1d expects 3D input, got {input.ndim}D"
 
-    # Reshape: (N, C, L) -> (N, C, 1, L)
-    input_4d = input.unsqueeze(2)
-
     # Convert 1D output_size to 2D: output_size -> (1, output_size)
     if isinstance(output_size, int):
-        output_size_2d = (1, output_size)
+        out_l = output_size
+        output_size_2d = (1, out_l)
     elif isinstance(output_size, (list, tuple)):
-        output_size_2d = (1, output_size[0])
+        out_l = output_size[0]
+        output_size_2d = (1, out_l)
     else:
         raise TypeError(
             f"output_size must be int or list/tuple, got {type(output_size)}"
         )
 
+    # Fast uniform-window path for integer downsampling ratios on Ascend.
+    in_n, in_c, in_l = input.shape
+    if (
+        runtime.device.vendor_name == "ascend"
+        and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and out_l > 0
+        and out_l <= _UNIFORM_MAX_OL
+        and in_l % out_l == 0
+        and in_l // out_l > 1
+    ):
+        ratio = in_l // out_l
+        out = torch.empty((in_n, in_c, out_l), device=input.device, dtype=input.dtype)
+        indices = torch.empty(
+            (in_n, in_c, out_l), device=input.device, dtype=torch.int64
+        )
+        nc = in_n * in_c
+        if nc > 0:
+            if ratio == 2 and (out_l & (out_l - 1)) == 0:
+                # Contiguous flat pairing: every output i owns inputs 2i, 2i+1.
+                m = nc * out_l
+                block = min(2048, max(64, triton.next_power_of_2(min(m, 2048))))
+                grid = (min(triton.cdiv(m, block), _MAX_GRID),)
+                with torch_device_fn.device(input.device):
+                    _adaptive_max_pool1d_uniform_r2_kernel[grid](
+                        input.contiguous(),
+                        out,
+                        indices,
+                        m,
+                        OL=out_l,
+                        B=block,
+                        num_warps=4,
+                    )
+                return out, indices
+            block_o = triton.next_power_of_2(out_l)
+            block_r = max(1, min(16, 4096 // block_o))
+            grid = (
+                min(triton.cdiv(nc, block_r) * triton.cdiv(out_l, block_o), _MAX_GRID),
+            )
+            with torch_device_fn.device(input.device):
+                _adaptive_max_pool1d_uniform_kernel[grid](
+                    input.contiguous(),
+                    out,
+                    indices,
+                    nc,
+                    IL=in_l,
+                    OL=out_l,
+                    R=ratio,
+                    BR=block_r,
+                    BLOCK_O=block_o,
+                    num_warps=4,
+                )
+        return out, indices
+
+    # Reshape: (N, C, L) -> (N, C, 1, L)
+    input_4d = input.unsqueeze(2)
+
     # Call the FlagGems adaptive_max_pool2d Triton implementation, mirroring how
     # adaptive_avg_pool1d delegates to adaptive_avg_pool2d.
-    output_4d, indices_4d = adaptive_max_pool2d(input_4d, output_size_2d)
+    output_4d, indices_4d = _vendor_adaptive_max_pool2d(input_4d, output_size_2d)
 
     # Reshape back: (N, C, 1, L_out) -> (N, C, L_out)
     output = output_4d.squeeze(2)

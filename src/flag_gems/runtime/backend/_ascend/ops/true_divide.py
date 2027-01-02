@@ -34,6 +34,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,10 @@ _LARGE_HI = 1 << 25
 _FLAT_WARPS = 1
 _STRIDED_BLOCK = 1024
 _MAX_RANK = 8
+# Cap the launch grid at the backend's program budget (on Ascend the vector
+# core count) so large tensors never exceed the coreDim limit; both kernels
+# grid-stride over tiles to cover the rest.
+_MAX_GRID = get_codegen_config().max_grid_size[0]
 
 
 @triton.jit
@@ -64,38 +69,40 @@ def _div_flat_kernel(
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    if EVEN:
-        # n is an exact multiple of BLOCK: every program is fully in range, so the
-        # mask compare and the predicated vector load/store can be dropped.
-        if SX:
-            xf = xs
+    nprog = tl.num_programs(0)
+    for tile in range(pid, tl.cdiv(n, BLOCK), nprog):
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        if EVEN:
+            # n is an exact multiple of BLOCK: every program is fully in range, so the
+            # mask compare and the predicated vector load/store can be dropped.
+            if SX:
+                xf = xs
+            else:
+                xf = tl.load(x_ptr + offs)
+            if SY:
+                yf = ys
+            else:
+                yf = tl.load(y_ptr + offs)
+            if HALF:
+                r = xf / yf
+            else:
+                r = xf.to(tl.float32) / yf.to(tl.float32)
+            tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty))
         else:
-            xf = tl.load(x_ptr + offs)
-        if SY:
-            yf = ys
-        else:
-            yf = tl.load(y_ptr + offs)
-        if HALF:
-            r = xf / yf
-        else:
-            r = xf.to(tl.float32) / yf.to(tl.float32)
-        tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty))
-    else:
-        mask = offs < n
-        if SX:
-            xf = xs
-        else:
-            xf = tl.load(x_ptr + offs, mask=mask, other=0.0)
-        if SY:
-            yf = ys
-        else:
-            yf = tl.load(y_ptr + offs, mask=mask, other=0.0)
-        if HALF:
-            r = xf / yf
-        else:
-            r = xf.to(tl.float32) / yf.to(tl.float32)
-        tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
+            mask = offs < n
+            if SX:
+                xf = xs
+            else:
+                xf = tl.load(x_ptr + offs, mask=mask, other=0.0)
+            if SY:
+                yf = ys
+            else:
+                yf = tl.load(y_ptr + offs, mask=mask, other=0.0)
+            if HALF:
+                r = xf / yf
+            else:
+                r = xf.to(tl.float32) / yf.to(tl.float32)
+            tl.store(o_ptr + offs, r.to(o_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -144,68 +151,70 @@ def _div_strided_kernel(
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    idx = offs
-    xoff = tl.zeros([BLOCK], dtype=tl.int32)
-    yoff = tl.zeros([BLOCK], dtype=tl.int32)
-    ooff = tl.zeros([BLOCK], dtype=tl.int32)
-    if RANK > 7:
-        i = idx % d7
-        idx = idx // d7
-        xoff += i * x7
-        yoff += i * y7
-        ooff += i * o7
-    if RANK > 6:
-        i = idx % d6
-        idx = idx // d6
-        xoff += i * x6
-        yoff += i * y6
-        ooff += i * o6
-    if RANK > 5:
-        i = idx % d5
-        idx = idx // d5
-        xoff += i * x5
-        yoff += i * y5
-        ooff += i * o5
-    if RANK > 4:
-        i = idx % d4
-        idx = idx // d4
-        xoff += i * x4
-        yoff += i * y4
-        ooff += i * o4
-    if RANK > 3:
-        i = idx % d3
-        idx = idx // d3
-        xoff += i * x3
-        yoff += i * y3
-        ooff += i * o3
-    if RANK > 2:
-        i = idx % d2
-        idx = idx // d2
-        xoff += i * x2
-        yoff += i * y2
-        ooff += i * o2
-    if RANK > 1:
-        i = idx % d1
-        idx = idx // d1
-        xoff += i * x1
-        yoff += i * y1
-        ooff += i * o1
-    if RANK > 0:
-        i = idx % d0
-        xoff += i * x0
-        yoff += i * y0
-        ooff += i * o0
-    if SX:
-        xf = xs.to(tl.float32)
-    else:
-        xf = tl.load(x_ptr + xoff, mask=mask, other=0.0).to(tl.float32)
-    if SY:
-        yf = ys.to(tl.float32)
-    else:
-        yf = tl.load(y_ptr + yoff, mask=mask, other=0.0).to(tl.float32)
-    tl.store(o_ptr + ooff, (xf / yf).to(o_ptr.dtype.element_ty), mask=mask)
+    nprog = tl.num_programs(0)
+    for tile in range(pid, tl.cdiv(n, BLOCK), nprog):
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        idx = offs
+        xoff = tl.zeros([BLOCK], dtype=tl.int32)
+        yoff = tl.zeros([BLOCK], dtype=tl.int32)
+        ooff = tl.zeros([BLOCK], dtype=tl.int32)
+        if RANK > 7:
+            i = idx % d7
+            idx = idx // d7
+            xoff += i * x7
+            yoff += i * y7
+            ooff += i * o7
+        if RANK > 6:
+            i = idx % d6
+            idx = idx // d6
+            xoff += i * x6
+            yoff += i * y6
+            ooff += i * o6
+        if RANK > 5:
+            i = idx % d5
+            idx = idx // d5
+            xoff += i * x5
+            yoff += i * y5
+            ooff += i * o5
+        if RANK > 4:
+            i = idx % d4
+            idx = idx // d4
+            xoff += i * x4
+            yoff += i * y4
+            ooff += i * o4
+        if RANK > 3:
+            i = idx % d3
+            idx = idx // d3
+            xoff += i * x3
+            yoff += i * y3
+            ooff += i * o3
+        if RANK > 2:
+            i = idx % d2
+            idx = idx // d2
+            xoff += i * x2
+            yoff += i * y2
+            ooff += i * o2
+        if RANK > 1:
+            i = idx % d1
+            idx = idx // d1
+            xoff += i * x1
+            yoff += i * y1
+            ooff += i * o1
+        if RANK > 0:
+            i = idx % d0
+            xoff += i * x0
+            yoff += i * y0
+            ooff += i * o0
+        if SX:
+            xf = xs.to(tl.float32)
+        else:
+            xf = tl.load(x_ptr + xoff, mask=mask, other=0.0).to(tl.float32)
+        if SY:
+            yf = ys.to(tl.float32)
+        else:
+            yf = tl.load(y_ptr + yoff, mask=mask, other=0.0).to(tl.float32)
+        tl.store(o_ptr + ooff, (xf / yf).to(o_ptr.dtype.element_ty), mask=mask)
 
 
 def _out_dtype(a, b):
@@ -255,7 +264,7 @@ def _launch_strided(a, b, xval, yval, out, shape, n):
     sy = yval is not None
     xp = out if a is None else a
     yp = out if b is None else b
-    grid = ((n + _STRIDED_BLOCK - 1) // _STRIDED_BLOCK,)
+    grid = (min((n + _STRIDED_BLOCK - 1) // _STRIDED_BLOCK, _MAX_GRID),)
     _div_strided_kernel[grid](
         xp,
         yp,
@@ -303,7 +312,7 @@ def run(self, other, out=None, **kwargs):
             block = _BLOCK_LARGE if _LARGE_LO <= n <= _LARGE_HI else _FLAT_BLOCK
             warps = 2 if _LARGE_LO <= n <= _LARGE_HI else _FLAT_WARPS
             odt = out.dtype
-            grid = ((n + block - 1) // block,)
+            grid = (min((n + block - 1) // block, _MAX_GRID),)
             _div_flat_kernel[grid](
                 a,
                 b,
@@ -332,7 +341,7 @@ def run(self, other, out=None, **kwargs):
             return out
         if a.is_contiguous() and out.is_contiguous():
             block = _BLOCK_LARGE if _LARGE_LO <= n <= _LARGE_HI else _FLAT_BLOCK
-            grid = ((n + block - 1) // block,)
+            grid = (min((n + block - 1) // block, _MAX_GRID),)
             _div_flat_kernel[grid](
                 a,
                 out,
@@ -361,7 +370,7 @@ def run(self, other, out=None, **kwargs):
             return out
         if b.is_contiguous() and out.is_contiguous():
             block = _BLOCK_LARGE if _LARGE_LO <= n <= _LARGE_HI else _FLAT_BLOCK
-            grid = ((n + block - 1) // block,)
+            grid = (min((n + block - 1) // block, _MAX_GRID),)
             _div_flat_kernel[grid](
                 out,
                 b,
