@@ -671,6 +671,402 @@ def scatter_add_1(x, dim, index, src):
     return origin
 
 
+# ---------------------------------------------------------------------------
+# tle.gpu SM-accumulator fast path for 2D dim==last scatter-add.
+#
+# The generic atomic kernels lower to per-element GM software atomics (~110ns
+# per update), and a plain Triton scatter loop stalls on load->store latency.
+# Here each program keeps whole output rows in cluster shared memory, streams
+# index/src tiles with tle.gpu descriptor DMA into per-core LM staging, and
+# applies each contribution with a loada/storea CAS atomic on SM. Results are
+# written back with one descriptor DMA per tile.
+# ---------------------------------------------------------------------------
+try:
+    import triton.experimental.tle.language as _tle_lang
+    from triton.tools.tensor_descriptor import TensorDescriptor as _TensorDescriptor
+
+    _HAS_TLE_SM = True
+except Exception:  # pragma: no cover - environment without tle.gpu descriptors
+    _tle_lang = None
+    _TensorDescriptor = None
+    _HAS_TLE_SM = False
+
+
+@triton.jit
+def _kunlun_sm_bar(dummy):
+    tl.inline_asm_elementwise(
+        asm="mfence { sm }; csr_set csr3, $1; sync_group; add.s $0, $1, $1;",
+        constraints="=r,r",
+        args=[dummy],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _kunlun_sm_atomic_add_f32(ptr, valbits):
+    tl.inline_asm_elementwise(
+        asm=(
+            "1:\n\tloada.w $0, $1;\n\tadd.f.rn $0, $0, $2;\n\t"
+            "storea.w $0, $0, $1;\n\tbneq $0, zero, 1b;"
+        ),
+        constraints="=&r,r,r",
+        args=[ptr, valbits],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _kunlun_sm_atomic_add_f32_if(ptr, valbits, valid):
+    tl.inline_asm_elementwise(
+        asm=(
+            "beq $3, zero, 2f;\n\t"
+            "1:\n\tloada.w $0, $1;\n\tadd.f.rn $0, $0, $2;\n\t"
+            "storea.w $0, $0, $1;\n\tbneq $0, zero, 1b;\n\t"
+            "2:"
+        ),
+        constraints="=&r,r,r,r",
+        args=[ptr, valbits, valid],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit(do_not_specialize=["NTRIV", "NTRIV2"])
+def _kunlun_sm_scatter_f32(
+    NTRIV,
+    inp_desc,
+    out_desc,
+    idx_desc,
+    src_desc,
+    NTRIV2,
+    RP: tl.constexpr,
+    K: tl.constexpr,
+    CH: tl.constexpr,
+    NC: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_buf = _tle_lang.gpu.alloc(
+        [RP, K], tl.float32, layout=None, scope=_tle_lang.gpu.smem
+    )
+    st_i = _tle_lang.gpu.alloc(
+        [RP, CH], tl.int64, layout=None, scope=_tle_lang.gpu.lmem
+    )
+    st_s = _tle_lang.gpu.alloc(
+        [RP, CH], tl.float32, layout=None, scope=_tle_lang.gpu.lmem
+    )
+    for _z in tl.range(0, NTRIV):
+        r0i = pid * RP
+        _tle_lang.gpu.copy(inp_desc, row_buf, [RP, K], [r0i, 0])
+    _kunlun_sm_bar(tl.full((64,), 65535, tl.int32))
+    for t in tl.range(0, NC):
+        r0 = pid * RP
+        s0 = t * CH
+        _tle_lang.gpu.copy(idx_desc, st_i, [RP, CH], [r0, s0])
+        _tle_lang.gpu.copy(src_desc, st_s, [RP, CH], [r0, s0])
+        ridx = tl.broadcast_to(tl.arange(0, RP)[:, None], (RP, CH))
+        cidx = tl.broadcast_to(tl.arange(0, CH)[None, :], (RP, CH))
+        iv = tl.load(_tle_lang.gpu.local_ptr(st_i, (ridx, cidx))).to(tl.int32)
+        sv = tl.load(_tle_lang.gpu.local_ptr(st_s, (ridx, cidx)))
+        valid = (iv >= 0) & (iv < K)
+        col = tl.where(valid, iv, 0)
+        p = _tle_lang.gpu.local_ptr(row_buf, (ridx, col))
+        _kunlun_sm_atomic_add_f32_if(
+            p, sv.to(tl.int32, bitcast=True), valid.to(tl.int32)
+        )
+    _kunlun_sm_bar(tl.full((64,), 65535, tl.int32))
+    for _z in tl.range(0, NTRIV2):
+        r0o = pid * RP
+        _tle_lang.gpu.copy(row_buf, out_desc, [RP, K], [r0o, 0])
+
+
+@triton.jit(do_not_specialize=["NTRIV", "NTRIV2"])
+def _kunlun_sm_scatter_lowp(
+    NTRIV,
+    inp_desc,
+    out_desc,
+    idx_desc,
+    src_desc,
+    NTRIV2,
+    RP: tl.constexpr,
+    K: tl.constexpr,
+    CH: tl.constexpr,
+    NC: tl.constexpr,
+    CV: tl.constexpr,
+    DT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_buf = _tle_lang.gpu.alloc(
+        [RP, K], tl.float32, layout=None, scope=_tle_lang.gpu.smem
+    )
+    io_buf = _tle_lang.gpu.alloc([RP, K], DT, layout=None, scope=_tle_lang.gpu.smem)
+    st_i = _tle_lang.gpu.alloc(
+        [RP, CH], tl.int64, layout=None, scope=_tle_lang.gpu.lmem
+    )
+    st_s = _tle_lang.gpu.alloc([RP, CH], DT, layout=None, scope=_tle_lang.gpu.lmem)
+    bar = tl.full((64,), 65535, tl.int32)
+    for _z in tl.range(0, NTRIV):
+        r0i = pid * RP
+        _tle_lang.gpu.copy(inp_desc, io_buf, [RP, K], [r0i, 0])
+    _kunlun_sm_bar(bar)
+    for c0 in tl.range(0, K, CV):
+        r2 = tl.broadcast_to(tl.arange(0, RP)[:, None], (RP, CV))
+        c2 = tl.broadcast_to((c0 + tl.arange(0, CV))[None, :], (RP, CV))
+        v = tl.load(_tle_lang.gpu.local_ptr(io_buf, (r2, c2)))
+        tl.store(_tle_lang.gpu.local_ptr(row_buf, (r2, c2)), v.to(tl.float32))
+    _kunlun_sm_bar(bar)
+    for t in tl.range(0, NC):
+        r0 = pid * RP
+        s0 = t * CH
+        _tle_lang.gpu.copy(idx_desc, st_i, [RP, CH], [r0, s0])
+        _tle_lang.gpu.copy(src_desc, st_s, [RP, CH], [r0, s0])
+        ridx = tl.broadcast_to(tl.arange(0, RP)[:, None], (RP, CH))
+        cidx = tl.broadcast_to(tl.arange(0, CH)[None, :], (RP, CH))
+        iv = tl.load(_tle_lang.gpu.local_ptr(st_i, (ridx, cidx))).to(tl.int32)
+        sv = tl.load(_tle_lang.gpu.local_ptr(st_s, (ridx, cidx))).to(tl.float32)
+        valid = (iv >= 0) & (iv < K)
+        col = tl.where(valid, iv, 0)
+        p = _tle_lang.gpu.local_ptr(row_buf, (ridx, col))
+        _kunlun_sm_atomic_add_f32_if(
+            p, sv.to(tl.int32, bitcast=True), valid.to(tl.int32)
+        )
+    _kunlun_sm_bar(bar)
+    for c0 in tl.range(0, K, CV):
+        r2 = tl.broadcast_to(tl.arange(0, RP)[:, None], (RP, CV))
+        c2 = tl.broadcast_to((c0 + tl.arange(0, CV))[None, :], (RP, CV))
+        v = tl.load(_tle_lang.gpu.local_ptr(row_buf, (r2, c2)))
+        tl.store(_tle_lang.gpu.local_ptr(io_buf, (r2, c2)), v.to(DT))
+    _kunlun_sm_bar(bar)
+    for _z in tl.range(0, NTRIV2):
+        r0o = pid * RP
+        _tle_lang.gpu.copy(io_buf, out_desc, [RP, K], [r0o, 0])
+
+
+@triton.jit(do_not_specialize=["NTRIV", "NTRIV2"])
+def _kunlun_sm_scatter_half(
+    NTRIV,
+    inp_desc,
+    out_desc,
+    idx_desc,
+    src_desc,
+    NTRIV2,
+    KH: tl.constexpr,
+    CH: tl.constexpr,
+    NC: tl.constexpr,
+    SRC_DT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_buf = _tle_lang.gpu.alloc(
+        [1, KH], tl.float32, layout=None, scope=_tle_lang.gpu.smem
+    )
+    st_i = _tle_lang.gpu.alloc([1, CH], tl.int64, layout=None, scope=_tle_lang.gpu.lmem)
+    st_s = _tle_lang.gpu.alloc([1, CH], SRC_DT, layout=None, scope=_tle_lang.gpu.lmem)
+    bar = tl.full((64,), 65535, tl.int32)
+    for _z in tl.range(0, NTRIV):
+        row0 = pid // 2
+        c0 = (pid - row0 * 2) * KH
+        _tle_lang.gpu.copy(inp_desc, row_buf, [1, KH], [row0, c0])
+    _kunlun_sm_bar(bar)
+    for t in tl.range(0, NC):
+        row1 = pid // 2
+        ch0 = (pid - row1 * 2) * KH
+        s0 = t * CH
+        _tle_lang.gpu.copy(idx_desc, st_i, [1, CH], [row1, s0])
+        _tle_lang.gpu.copy(src_desc, st_s, [1, CH], [row1, s0])
+        ridx = tl.zeros([1, CH], tl.int32)
+        cidx = tl.broadcast_to(tl.arange(0, CH)[None, :], (1, CH))
+        iv = tl.load(_tle_lang.gpu.local_ptr(st_i, (ridx, cidx))).to(tl.int32)
+        sv = tl.load(_tle_lang.gpu.local_ptr(st_s, (ridx, cidx))).to(tl.float32)
+        valid = (iv >= ch0) & (iv < ch0 + KH)
+        col = tl.where(valid, iv - ch0, 0)
+        p = _tle_lang.gpu.local_ptr(row_buf, (ridx, col))
+        _kunlun_sm_atomic_add_f32_if(
+            p, sv.to(tl.int32, bitcast=True), valid.to(tl.int32)
+        )
+    _kunlun_sm_bar(bar)
+    for _z in tl.range(0, NTRIV2):
+        row2 = pid // 2
+        c2 = (pid - row2 * 2) * KH
+        _tle_lang.gpu.copy(row_buf, out_desc, [1, KH], [row2, c2])
+
+
+@triton.jit
+def _kunlun_cast_kernel(inp, out, N, BLOCK: tl.constexpr, TO_F32: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < N
+    if TO_F32:
+        v = tl.load(inp + offs, mask=m, other=0.0).to(tl.float32)
+        tl.store(out + offs, v, mask=m)
+    else:
+        v = tl.load(inp + offs, mask=m, other=0.0).to(out.dtype.element_ty)
+        tl.store(out + offs, v, mask=m)
+
+
+_SM_DESC_CACHE = {}
+
+
+def _sm_descriptor(t, block):
+    key = (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype, block)
+    desc = _SM_DESC_CACHE.get(key)
+    if desc is None:
+        if len(_SM_DESC_CACHE) > 256:
+            _SM_DESC_CACHE.clear()
+        desc = _TensorDescriptor.from_tensor(t, block_shape=list(block))
+        _SM_DESC_CACHE[key] = desc
+    return desc
+
+
+def _sm_scatter_cfg(R, K, S, dtype):
+    if K < 64 or K > 65536 or (K & (K - 1)) != 0:
+        return None
+    if K == 65536:
+        if S % 16384 != 0:
+            return None
+        return ("half", 1, 16384)
+    max_rows = 32768 // K if dtype == torch.float32 else 21845 // K
+    rp_max = min(64, max_rows, R)
+    best = None
+    rp = 1
+    while rp <= rp_max:
+        if R % rp == 0:
+            ch_cap = min(S, 16384 // rp, 2048)
+            ch = 1 << (ch_cap.bit_length() - 1) if ch_cap >= 1 else 0
+            if ch >= 1 and S % ch == 0 and rp * ch <= 16384:
+                nc = S // ch
+                work = rp * S / 64.0 * 52.0 + 400.0 * (2 + 2 * nc)
+                waves = ((R // rp) + 11) // 12
+                cost = waves * work
+                if best is None or cost < best[0]:
+                    best = (cost, rp, ch)
+        rp <<= 1
+    if best is None:
+        return None
+    return ("full", best[1], best[2])
+
+
+def _try_scatter_add_sm(x, dim, index, src, out=None):
+    """tle.gpu SM-accumulator 2D dim==last scatter-add fast path.
+
+    Returns the result tensor when handled, otherwise None so the caller keeps
+    its existing implementation. Only mutates `x` when `out is None`.
+    """
+    if not _HAS_TLE_SM:
+        return None
+    if x.ndim != 2 or dim != 1:
+        return None
+    if not (x.is_contiguous() and index.is_contiguous() and src.is_contiguous()):
+        return None
+    if x.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return None
+    if src.dtype != x.dtype or index.dtype != torch.int64:
+        return None
+    R, K = x.shape
+    R_idx, S = index.shape
+    if R_idx != R:
+        return None
+    if src.shape[0] < R or src.shape[1] < S:
+        return None
+    target = x if out is None else out
+    if target.shape != x.shape or target.dtype != x.dtype:
+        return None
+    if not target.is_contiguous():
+        return None
+    cfg = _sm_scatter_cfg(R, K, S, x.dtype)
+    if cfg is None:
+        return None
+    mode, rp, ch = cfg
+    if mode == "half":
+        kh = 32768
+        nc = S // ch
+        if x.dtype == torch.float32:
+            if target is x:
+                work = x
+                in_tensor = x
+                out_tensor = x
+            else:
+                work = None
+                in_tensor = x
+                out_tensor = target
+            in_desc = _sm_descriptor(in_tensor, (1, kh))
+            out_desc = _sm_descriptor(out_tensor, (1, kh))
+            src_dt = tl.float32
+        else:
+            work = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+            n = x.numel()
+            gridc = (triton.cdiv(n, 2048),)
+            _kunlun_cast_kernel[gridc](x, work, n, BLOCK=2048, TO_F32=True)
+            in_desc = _sm_descriptor(work, (1, kh))
+            out_desc = in_desc
+            src_dt = tl.float16 if x.dtype == torch.float16 else tl.bfloat16
+        idx_desc = _sm_descriptor(index, (1, ch))
+        src_desc = _sm_descriptor(src, (1, ch))
+        _kunlun_sm_scatter_half[(R * 2,)](
+            1,
+            in_desc,
+            out_desc,
+            idx_desc,
+            src_desc,
+            1,
+            KH=kh,
+            CH=ch,
+            NC=nc,
+            SRC_DT=src_dt,
+        )
+        if x.dtype != torch.float32:
+            n = x.numel()
+            gridc = (triton.cdiv(n, 2048),)
+            _kunlun_cast_kernel[gridc](work, target, n, BLOCK=2048, TO_F32=False)
+        return target
+
+    nc = S // ch
+    if x.dtype == torch.float32:
+        in_tensor = x
+        out_tensor = target
+        in_desc = _sm_descriptor(in_tensor, (rp, K))
+        out_desc = _sm_descriptor(out_tensor, (rp, K))
+        idx_desc = _sm_descriptor(index, (rp, ch))
+        src_desc = _sm_descriptor(src, (rp, ch))
+        _kunlun_sm_scatter_f32[(R // rp,)](
+            1,
+            in_desc,
+            out_desc,
+            idx_desc,
+            src_desc,
+            1,
+            RP=rp,
+            K=K,
+            CH=ch,
+            NC=nc,
+        )
+    else:
+        dt = tl.float16 if x.dtype == torch.float16 else tl.bfloat16
+        cv = min(K, 256 if K <= 1024 else 128)
+        in_desc = _sm_descriptor(x, (rp, K))
+        out_desc = _sm_descriptor(target, (rp, K))
+        idx_desc = _sm_descriptor(index, (rp, ch))
+        src_desc = _sm_descriptor(src, (rp, ch))
+        _kunlun_sm_scatter_lowp[(R // rp,)](
+            1,
+            in_desc,
+            out_desc,
+            idx_desc,
+            src_desc,
+            1,
+            RP=rp,
+            K=K,
+            CH=ch,
+            NC=nc,
+            CV=cv,
+            DT=dt,
+        )
+    return target
+
+
 def _try_scatter_add_2d_tle(
     x, dim, index, src, inp=None, require_full_rows=False, zinit=False
 ):
@@ -759,6 +1155,10 @@ def scatter_add_(x, dim, index, src):
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
     assert index.size(dim) <= src.size(dim), "Invalid src"
 
+    sm_out = _try_scatter_add_sm(x, dim, index, src)
+    if sm_out is not None:
+        return sm_out
+
     tle_out = _try_scatter_add_2d_tle(x, dim, index, src)
     if tle_out is not None:
         return tle_out
@@ -796,6 +1196,11 @@ def scatter_add(inp, dim, index, src):
         return common_scatter_add(inp, dim, index, src)
     dim = _validate_scatter(inp, dim, index, src, None)
     logger.debug("GEMS_KUNLUNXIN SCATTER_ADD")
+    if _HAS_TLE_SM and inp.ndim == 2 and dim % inp.ndim == 1 and inp.is_contiguous():
+        out = torch.empty_like(inp)
+        fused = _try_scatter_add_sm(inp, dim % inp.ndim, index, src, out=out)
+        if fused is not None:
+            return fused
     # Fused out-of-place fast path: allocate a FRESH out (native torch.empty_like,
     # cheap ~0.005ms) and let the on-chip payload read each base row from `inp`
     # and write the scattered result to out. This skips inp.clone(), whose
