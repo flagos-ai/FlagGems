@@ -51,6 +51,16 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._fft_r2c import (
+    _FAST_FFT_ENABLED,
+    _STOCKHAM_MAX_N,
+    _bluestein_tables,
+    _fft_stockham_tables,
+    _is_power_of_two,
+    _r2c_bluestein_kernel,
+    _r2c_stockham_fast_kernel,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -208,6 +218,77 @@ def _next_pow2(v):
     return 1 << (v - 1).bit_length()
 
 
+def _fast_rfft_available(N: int, is_f64: bool) -> bool:
+    """Whether an FFT-based path handles length-``N`` rows in the fast kernel."""
+    if not _FAST_FFT_ENABLED or is_f64 or N < 4:
+        return False
+    if _is_power_of_two(N):
+        return N <= _STOCKHAM_MAX_N
+    return triton.next_power_of_2(2 * N - 1) <= _STOCKHAM_MAX_N
+
+
+def _launch_fast_rfft(
+    src: torch.Tensor,
+    out_f: torch.Tensor,
+    N: int,
+    K: int,
+    norm: int,
+    dbl: int,
+    B: int = 1,
+    strided: bool = False,
+):
+    """Run the Stockham (pow2) or Bluestein (general N) row FFT on ``src``.
+
+    ``src`` is a contiguous tensor viewed as ``(A, N, B)``; the transform axis
+    is the middle one.  ``strided=False`` is the special case ``B == 1`` (the
+    transform axis is the trailing one) with no div/mod address arithmetic.
+    """
+    scale = 1.0 if norm == 0 else (1.0 / (N**0.5) if norm == 1 else 1.0 / N)
+    rows = src.numel() // N
+    if _is_power_of_two(N):
+        cos_t, sin_t = _fft_stockham_tables(N, False, src.device)
+        _r2c_stockham_fast_kernel[(rows,)](
+            src,
+            out_f,
+            cos_t,
+            sin_t,
+            scale,
+            dbl,
+            B,
+            N,
+            K,
+            N.bit_length() - 1,
+            strided,
+            dbl > 0,
+            scale != 1.0,
+            num_warps=1,
+        )
+    else:
+        P = triton.next_power_of_2(2 * N - 1)
+        cos_p, sin_p, wcos, wsin, b_re, b_im = _bluestein_tables(N, P, src.device)
+        _r2c_bluestein_kernel[(rows,)](
+            src,
+            out_f,
+            cos_p,
+            sin_p,
+            wcos,
+            wsin,
+            b_re,
+            b_im,
+            scale,
+            N,
+            K,
+            dbl,
+            B,
+            P,
+            P.bit_length() - 1,
+            strided,
+            dbl > 0,
+            scale != 1.0,
+            num_warps=1 if P <= 1024 else 2,
+        )
+
+
 def fft_c2r_backward(grad_output, dim, normalization):
     """Compute the input gradient of ``aten::_fft_c2r`` with Triton.
 
@@ -280,6 +361,9 @@ def fft_c2r_backward(grad_output, dim, normalization):
 
     if d == ndim - 1 and x.is_contiguous():
         R = x.numel() // N
+        if _fast_rfft_available(N, is_f64):
+            _launch_fast_rfft(x, out_f, N, K, norm, double_length + 1)
+            return torch.view_as_complex(out_f)
         if double_length > 0:
             _rfft_dbl_kernel[(R * nk,)](
                 x,
@@ -309,6 +393,19 @@ def fft_c2r_backward(grad_output, dim, normalization):
             )
         return torch.view_as_complex(out_f)
 
+    # Contiguous input with a non-trailing transform axis: view as (A, N, B)
+    # and run the strided fast kernel in place, writing directly into an output
+    # tensor of shape (A, K, B) so no transposes or copies are needed.
+    if x.is_contiguous() and _fast_rfft_available(N, is_f64):
+        A = 1
+        for s in x.shape[:d]:
+            A *= s
+        B = 1
+        for s in x.shape[d + 1 :]:
+            B *= s
+        _launch_fast_rfft(x, out_f, N, K, norm, double_length + 1, B=B, strided=True)
+        return torch.view_as_complex(out_f)
+
     # Non-trailing dim: fold the transform axis to the last position with a
     # contiguous view per batch row, run the same fused kernel, then restore
     # the original axis order with an inverse permute.
@@ -323,6 +420,10 @@ def fft_c2r_backward(grad_output, dim, normalization):
     xtd = list(xt.shape)
     xtd[-1] = K
     out_f = torch.empty(xtd + [2], dtype=fdt, device=x.device)
+    if _fast_rfft_available(N, is_f64):
+        _launch_fast_rfft(xt, out_f, N, K, norm, double_length + 1)
+        out_c = torch.view_as_complex(out_f)
+        return out_c.permute(inv_perm).contiguous()
     if double_length > 0:
         _rfft_dbl_kernel[(Rt * nk,)](
             xt,
