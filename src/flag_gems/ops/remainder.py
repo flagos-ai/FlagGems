@@ -19,10 +19,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.triton_lang_extension import fmod
 
 logger = logging.getLogger(__name__)
+_ILUVATAR = tl.constexpr(runtime.device.vendor_name == "iluvatar")
 
 
 @triton.jit
@@ -33,7 +35,13 @@ def _remainder(x, y):
         finite_x_infinite_y = (tl.abs(y) == float("inf")) & (tl.abs(x) != float("inf"))
         r = tl.where(finite_x_infinite_y, x, r)
         # fmod carries the dividend sign when its result is zero.
-        r = tl.where(r == 0, x * 0.0, r)
+        if _ILUVATAR and x.dtype == tl.float16:
+            # CoreX folds multiplication by zero to +0 in half arithmetic.
+            sign = x.to(tl.uint16, bitcast=True) & 0x8000
+            zero = sign.to(tl.uint16).to(tl.float16, bitcast=True)
+            r = tl.where(r == 0, zero, r)
+        else:
+            r = tl.where(r == 0, x * 0.0, r)
     c1 = r != 0
     c2 = (x < 0) ^ (y < 0)
     result = tl.where(c1 & c2, r + y, r)
