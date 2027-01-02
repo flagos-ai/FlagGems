@@ -115,7 +115,7 @@ def _take(old, value, valid):
 
 
 @libentry()
-@triton.jit(do_not_specialize=_RUNTIME_GEOMETRY + _RUNTIME_WINDOW)
+@triton.jit(do_not_specialize=_RUNTIME_GEOMETRY)
 def _fractional_max_pool3d_plane(
     inp,
     samples,
@@ -129,9 +129,9 @@ def _fractional_max_pool3d_plane(
     od,
     oh,
     ow,
-    kd,
-    kh,
-    kw,
+    kd: tl.constexpr,
+    kh: tl.constexpr,
+    kw: tl.constexpr,
     sn,
     sc,
     sd,
@@ -142,6 +142,7 @@ def _fractional_max_pool3d_plane(
     ra,
     IN: tl.constexpr,
     OUT: tl.constexpr,
+    INDEX_I32: tl.constexpr,
     NEG_INPUT: tl.constexpr,
     NEG_SAMPLES: tl.constexpr,
     WRITE_INDEX: tl.constexpr,
@@ -173,10 +174,15 @@ def _fractional_max_pool3d_plane(
         origin = tl.where(in_bounds, h * sh + w * sw, 0).to(tl.int32)
         span = (height - 1) * sh + (width - 1) * sw + 1
         best = tl.full((OUT,), -float("inf"), tl.float32)
-        winner = (
-            d.to(tl.int64) * (height.to(tl.int64) * width) + h.to(tl.int64) * width + w
-        )
-        for dz in range(kd):
+        if WRITE_INDEX:
+            if INDEX_I32:
+                base = (d * height + h) * width + w
+            else:
+                base = (d.to(tl.int64) * height + h.to(tl.int64)) * width + w.to(
+                    tl.int64
+                )
+            winner = base
+        for dz in tl.static_range(kd):
             plane_d = d + dz
             data = tl.load(
                 source + plane_d.to(tl.int64) * sd + ub_lanes,
@@ -184,8 +190,8 @@ def _fractional_max_pool3d_plane(
                 other=0,
             ).to(tl.float32)
             data = _logical(data, NEG_INPUT)
-            for dy in range(kh):
-                for dx in range(kw):
+            for dy in tl.static_range(kh):
+                for dx in tl.static_range(kw):
                     tap = origin + dy * sh + dx * sw
                     v = tl.gather(
                         data, tl.where(in_bounds, tap, 0).to(tl.int32), axis=0
@@ -193,10 +199,10 @@ def _fractional_max_pool3d_plane(
                     take = _take(best, v, in_bounds)
                     best = tl.where(take, v, best)
                     if WRITE_INDEX:
-                        index = (
-                            (plane_d.to(tl.int64) * height + h + dy) * width + w + dx
-                        )
-                        winner = tl.where(take, index, winner)
+                        offset_tap = (dz * height + dy) * width + dx
+                        if not INDEX_I32:
+                            offset_tap = offset_tap.to(tl.int64)
+                        winner = tl.where(take, base + offset_tap, winner)
         offset = slab.to(tl.int64) * (oh * ow) + slab_lanes
         tl.store(output + offset, best, valid)
         if WRITE_INDEX:
@@ -494,8 +500,8 @@ def _vector_cores(device):
 
 
 def _pool_grid(tiles, cores):
-    # The limit controls active programs only. Each program walks remaining tiles.
-    return (min(tiles, 16 * cores if cores else tiles, 65535),)
+    # One persistent program per vector core; each program walks the remaining tiles.
+    return (min(tiles, cores if cores else tiles, 65535),)
 
 
 def _triple(size):
@@ -611,8 +617,9 @@ def fractional_max_pool3d(
             if (
                 stride_w > 0
                 and stride_h >= span_w
-                and span_hw <= 1024
-                and output_area <= 256
+                and span_hw <= 4096
+                and output_area <= 1024
+                and kernel[0] * kernel[1] * kernel[2] <= 64
             ):
                 _fractional_max_pool3d_plane[_pool_grid(planes * od, cores)](
                     *buffers,
@@ -620,6 +627,7 @@ def fractional_max_pool3d(
                     *geometry,
                     triton.next_power_of_2(span_hw),
                     max(16, triton.next_power_of_2(output_area)),
+                    depth * height * width < (1 << 31),
                     input.is_neg(),
                     _random_samples.is_neg(),
                     return_indices,
