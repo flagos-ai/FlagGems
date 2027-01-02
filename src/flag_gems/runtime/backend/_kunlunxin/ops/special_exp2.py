@@ -231,8 +231,9 @@ _LARGE_FP32_MIN_NUMEL = 8 * 1024 * 1024
 _IS_16BIT = (torch.float16, torch.bfloat16)
 
 
-def _special_exp2_sdnn(x, numel):
-    out = torch.empty_like(x)
+def _special_exp2_sdnn(x, numel, *, out=None):
+    if out is None:
+        out = torch.empty_like(x)
     try:
         with torch_device_fn.device(x.device):
             if x.dtype == torch.float16:
