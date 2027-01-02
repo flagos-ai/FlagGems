@@ -18,6 +18,8 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -155,6 +157,13 @@ def generate_index_kernel(
             code.writeline(
                 f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
             )
+        # cur_index * input_stride exceeds int32 when the tensor's element
+        # range does (issue #4153); promote to int64 before offset math.
+        code.newline()
+        for i in range(indices_len):
+            code.writeline(f"cur_index{i} = cur_index{i}.to(tl.int64)")
+            # Apply a sign mask to avoid a mixed-width vector select on XPU.
+            code.writeline(f"cur_index{i} += (cur_index{i} >> 63) & input_shape{i}")
         code.newline()
         index_mask = [
             f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
@@ -303,6 +312,62 @@ class IndexFunction:
 
 
 _index_func = IndexFunction()
+
+
+@triton.jit
+def _index_rows(inp, idx, out, rows, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    # Each program copies a contiguous part of exactly one selected row.
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    key = tl.load(idx + row).to(tl.int64)
+    key = tl.where(key < 0, key + rows, key)
+    if (key >= 0) & (key < rows):
+        src = inp + key * WIDTH
+        dst = out + row * WIDTH
+        if WIDTH % BLOCK == 0:
+            vals = tl.load(src + col)
+            tl.store(dst + col, vals)
+        else:
+            mask = col < WIDTH
+            vals = tl.load(src + col, mask=mask, other=0)
+            tl.store(dst + col, vals, mask=mask)
+
+
+@triton.jit
+def _index_flat(inp, idx, out, rows, BLOCK: tl.constexpr):
+    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    key = tl.load(idx + pos).to(tl.int64)
+    key = tl.where(key < 0, key + rows, key)
+    valid = (key >= 0) & (key < rows)
+    val = tl.load(inp + key, mask=valid, other=0)
+    tl.store(out + pos, val)
+
+
+def _index_single_contiguous(inp, idx, out):
+    # The generated kernel handles strided inputs and very large outputs.
+    if (
+        not inp.is_contiguous()
+        or not idx.is_contiguous()
+        or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or out.numel() >= (1 << 31)
+        or idx.numel() == 0
+    ):
+        return False
+    rows = inp.shape[0]
+    width = inp.numel() // rows
+    count = idx.numel()
+    if width == 1 and count % 128 == 0:
+        block = min(count & -count, 2048)
+        _index_flat[(count // block,)](inp, idx, out, rows, BLOCK=block, num_warps=4)
+    elif width >= 256:
+        block = min(triton.next_power_of_2(width), 65536)
+        _index_rows[(count, triton.cdiv(width, block))](
+            inp, idx, out, rows, WIDTH=width, BLOCK=block, num_warps=16
+        )
+    else:
+        # Tiny row copies and short, partial gathers use the general kernel.
+        return False
+    return True
 
 
 def index(inp, indices):
@@ -465,7 +530,10 @@ def index(inp, indices):
         return inp.view(*out_shape)
 
     # Step 9: Call kernel with tensor indices
-    _index_func(inp, tensor_indices, out)
+    if len(tensor_indices) != 1 or not _index_single_contiguous(
+        inp, tensor_indices[0], out
+    ):
+        _index_func(inp, tensor_indices, out)
 
     # Step 10: Post-process if needed (for originally contiguous tensor indices starting with None)
     if need_post_process:
