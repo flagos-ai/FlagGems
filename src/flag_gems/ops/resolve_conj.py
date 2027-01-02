@@ -24,6 +24,15 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
+def _conj_interleaved(src, dst, n, BLOCK: tl.constexpr):
+    # Consecutive real/imaginary lanes share one vectorized load and store.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    bits = tl.load(src + i, i < n, 0)
+    sign = (i & 1) << 31
+    tl.store(dst + i, bits ^ sign, i < n)
+
+
+@triton.jit
 def resolve_conj_kernel_1d(
     x_real_ptr,  # Real part input pointer (float32, separate storage)
     x_img_ptr,  # Imaginary part input pointer (float32, separate storage)
@@ -180,6 +189,24 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
     # The kernel writes through an interleaved float view, which needs the last
     # axis stride to be 1, so allocate dense storage even for a strided input.
     output = torch.empty_like(x, memory_format=torch.contiguous_format)
+    if (
+        flag_gems.vendor_name == "iluvatar"
+        and is_conj
+        and x.dtype == torch.complex64
+        and not x.is_neg()
+        and x.is_contiguous()
+        and x.numel() < 2**30
+    ):
+        n = 2 * x.numel()
+        if n:
+            with flag_gems.runtime.torch_device_fn.device(x.device):
+                _conj_interleaved[(triton.cdiv(n, 1024),)](
+                    x.reshape(-1).view(torch.int32),
+                    output.reshape(-1).view(torch.int32),
+                    n,
+                    1024,
+                )
+        return output
 
     if x.dtype in (torch.complex64, torch.complex128):
         # Access real/imag parts by reinterpreting the underlying storage as
