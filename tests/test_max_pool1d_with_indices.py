@@ -38,7 +38,12 @@ def test_max_pool1d_with_indices(
     shape, kernel_size, stride, padding, dilation, ceil_mode, dtype
 ):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, upcast=True)
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native max_pool1d_with_indices returns a corrupt index
+        # tensor for these configs; use the CPU reference on Ascend.
+        ref_inp = utils.to_reference(inp.cpu(), upcast=True)
+    else:
+        ref_inp = utils.to_reference(inp, upcast=True)
 
     ref_out, ref_indices = torch.nn.functional.max_pool1d_with_indices(
         ref_inp,
