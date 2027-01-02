@@ -1309,6 +1309,7 @@ from .triu import triu, triu_
 from .triu_indices import triu_indices  # noqa: F401
 from .trunc import trunc, trunc_
 from .unbind_copy import unbind_copy  # noqa: F401
+from .unfold_backward import unfold_backward
 from .unfold_copy import unfold_copy
 from .uniform import uniform_  # noqa: F401
 from .unique import _unique2
@@ -2754,6 +2755,7 @@ __all__ = [
     "true_divide_tensor_",
     "trunc",
     "trunc_",
+    "unfold_backward",
     "unfold_copy",
     "uniform_",
     "unique_consecutive",
