@@ -108,6 +108,38 @@ def _nearest1d_bwd_scale15_kernel(
 
 
 @triton.jit
+def _nearest1d_bwd_scale15_gather_kernel(
+    g_ptr,
+    o_ptr,
+    n_triples,
+    BN: tl.constexpr,
+    EXACT: tl.constexpr,
+):
+    # Wide scale == 1.5 path. Stride-3 loads scalarize on Ascend, so load a
+    # contiguous 4*BN tile (the first 3*BN lanes are the triples for BN output
+    # pairs) and select the three phases with local register gathers.
+    pid = tl.program_id(0)
+    n_in = 3 * n_triples
+    off = pid * (3 * BN) + tl.arange(0, 4 * BN)
+    v = tl.load(g_ptr + off, mask=off < n_in, other=0.0).to(tl.float32)
+    idx = 3 * tl.arange(0, BN)
+    g0 = tl.gather(v, idx, axis=0)
+    g1 = tl.gather(v, idx + 1, axis=0)
+    g2 = tl.gather(v, idx + 2, axis=0)
+    if EXACT:
+        out = tl.join(g0, g1 + g2)
+    else:
+        out = tl.join(g0 + g1, g2)
+    out = out.reshape([2 * BN])
+    o_off = pid * (2 * BN) + tl.arange(0, 2 * BN)
+    tl.store(
+        o_ptr + o_off,
+        out.to(o_ptr.dtype.element_ty),
+        mask=o_off < 2 * n_triples,
+    )
+
+
+@triton.jit
 def _nearest1d_bwd_scale05_kernel(
     g_ptr,
     o_ptr,
@@ -167,6 +199,13 @@ def _fast_launch(grad_output, grad_input, rows, input_w, output_w, exact):
         if output_w * 2 == 3 * input_w and input_w % 2 == 0:
             # scale == 1.5 (IW even): pair-aligned affine windows
             h = input_w // 2
+            n_triples = rows * h
+            if n_triples >= (1 << 20):
+                bn = 2048
+                _nearest1d_bwd_scale15_gather_kernel[(triton.cdiv(n_triples, bn),)](
+                    grad_output, grad_input, n_triples, BN=bn, EXACT=exact
+                )
+                return grad_input
             bn = min(max(triton.next_power_of_2(h), 16), 256)
             br = max(1, min(512 // bn, rows))
             _nearest1d_bwd_scale15_kernel[(triton.cdiv(rows, br), triton.cdiv(h, bn))](
