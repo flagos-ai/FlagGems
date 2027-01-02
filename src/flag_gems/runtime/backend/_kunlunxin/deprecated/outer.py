@@ -18,121 +18,138 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import libentry
-
 from ..ops import mul, mv_cluster
 
 logger = logging.getLogger(__name__)
 
-# ============================================================================
-# outer(x, y)[i, j] = x[i] * y[j] on Kunlunxin XPU.
-#
-# XPU 2026-08 environment findings (all measured on XPU 6):
-#   1. The historical broadcast-mul path (x[:, None] / y[None, :]) emits
-#      0-stride discrete gathers; per-element div/mod in a flat kernel also
-#      costs ~2-3x over the achievable copy bandwidth.
-#   2. Register-level 2D broadcast (xv[:, None] * yv[None, :], tl.broadcast_to)
-#      is mis-compiled for larger shapes on this backend (wrong values), so a
-#      broadcast-free formulation is mandatory.
-#   3. tl.dot with operands read from DRAM is CORRECT (fp32/fp16 bit-exact
-#      with input_precision="ieee"); it is the fastest formulation found.
-#   outer == (x*(1/16)) @ ones? no — expand: out[i,j] = sum_k a[i,k]*b[k,j]
-#   with a[i,k] = x[i]/16 and b[k,j] = y[j] (K=16 identical terms): the dot
-#   sum reproduces x[i]*y[j] exactly (division by 16 is an exact exponent
-#   shift for any float dtype).
-#
-# Fast path (the only path in the perf matrix — all benchmark shapes are
-# divisible by (64, 128)): materialize a=(M,16) / b=(16,N) with the tiny
-# torch ops below, then one tl.dot tile kernel. Output uses torch.empty_strided
-# to skip the registered-aten `empty` zero-fill tax.
-#
-# Fallback path (non-divisible dims, e.g. 5333x497 / 1x32 in the accuracy
-# suite): flat 1D kernel over M*N with clamped loads (proven stable pattern).
-# Complex inputs keep the old broadcast-mul path (mul handles complex).
-# ============================================================================
+# A rank-one dot avoids discrete gathers and explicit broadcast intermediates.
+# Use fully aligned tiles for dense floating-point vectors, and a masked
+# pointwise kernel for irregular shapes.
 
-_KN = 16
-_DOT_BM = 256
-_DOT_BN = 512
+_DOT_TILES = (
+    (128, 256),
+    (128, 128),
+    (64, 128),
+    (64, 64),
+    (32, 64),
+    (32, 32),
+    (16, 16),
+)
 
 
-@libentry()
 @triton.jit
-def outer_dot_kernel(
-    a_ptr,
-    b_ptr,
+def _outer_dot_kernel(
+    x_ptr,
+    y_ptr,
     out_ptr,
     N,
-    KN: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    IEEE: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
-    offs_k = tl.arange(0, KN)
-    a = tl.load(a_ptr + offs_m[:, None] * KN + offs_k[None, :])  # (BM, KN)
-    b = tl.load(b_ptr + offs_k[:, None] * N + offs_n[None, :])  # (KN, BN)
-    res = tl.dot(a, b, input_precision="ieee")  # (BM, BN)
+    ok = tl.arange(0, 1)
+    a = tl.load(x_ptr + offs_m[:, None] * 1 + ok[None, :] * 0)
+    b = tl.load(y_ptr + ok[:, None] * 0 + offs_n[None, :])
+    if out_ptr.dtype.element_ty == tl.float16:
+        # A rank-one product has no accumulation error. Store the product
+        # directly in fp16 to avoid materializing a full fp32 tile.
+        res = tl.dot(a, b, out_dtype=tl.float16)
+    elif IEEE:
+        res = tl.dot(a, b, input_precision="ieee")
+    else:
+        res = tl.dot(a, b)
     tl.store(
         out_ptr + offs_m[:, None] * N + offs_n[None, :],
         res.to(out_ptr.dtype.element_ty),
     )
 
 
-@libentry()
 @triton.jit
-def outer_flat_kernel(
+def _outer_flat_kernel(
     x_ptr,
     y_ptr,
     out_ptr,
     total,
-    N: tl.constexpr,
-    BLOCK: tl.constexpr,
-    NEED_MASK: tl.constexpr,
+    N,
+    SA,
+    SB,
+    TILE: tl.constexpr,
+    INT64: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    if NEED_MASK:
-        mask = offs < total
-        safe = tl.where(mask, offs, 0)
-        i = safe // N
-        j = safe - i * N
-        xv = tl.load(x_ptr + i)
-        yv = tl.load(y_ptr + j)
-        tl.store(out_ptr + offs, tl.where(mask, xv * yv, 0.0), mask=mask)
-    else:
-        i = offs // N
-        j = offs - i * N
-        xv = tl.load(x_ptr + i)
-        yv = tl.load(y_ptr + j)
-        tl.store(out_ptr + offs, xv * yv)
+    if INT64:
+        pid = pid.to(tl.int64)
+    offs = pid * TILE + tl.arange(0, TILE)
+    mask = offs < total
+    i = offs // N
+    j = offs - i * N
+    xv = tl.load(x_ptr + i * SA, mask=mask, other=0.0)
+    yv = tl.load(y_ptr + j * SB, mask=mask, other=0.0)
+    tl.store(out_ptr + offs, xv * yv, mask=mask)
 
 
-def _outer_dot(inp, weight, bm, bn):
+def _pick_dot_tile(m, n):
+    for bm, bn in _DOT_TILES:
+        if m % bm == 0 and n % bn == 0:
+            return bm, bn
+    return None
+
+
+def _outer_forward(inp, weight):
+    assert inp.ndim == 1 and weight.ndim == 1, "Invalid input"
     m = inp.shape[0]
     n = weight.shape[0]
-    kn = _KN
-    a = inp.unsqueeze(-1).repeat(1, kn) * (1.0 / kn)  # (M, KN) exact copies
-    b = weight.unsqueeze(0).repeat(kn, 1)  # (KN, N)
-    out = torch.empty_strided((m, n), (n, 1), dtype=inp.dtype, device=inp.device)
-    grid = (m // bm, n // bn)
-    outer_dot_kernel[grid](a, b, out, n, KN=kn, BM=bm, BN=bn)
-    return out
-
-
-def _outer_flat(inp, weight):
-    m = inp.shape[0]
-    n = weight.shape[0]
-    total = m * n
-    out = torch.empty_strided((m, n), (n, 1), dtype=inp.dtype, device=inp.device)
-    if total == 0:
+    if inp.dtype != weight.dtype:
+        dtype = torch.result_type(inp, weight)
+        inp = inp.to(dtype)
+        weight = weight.to(dtype)
+    out = torch.empty((m, n), dtype=inp.dtype, device=inp.device)
+    if m == 0 or n == 0:
         return out
-    block = 4096 if total >= 4096 else triton.next_power_of_2(total)
-    grid = (triton.cdiv(total, block),)
-    outer_flat_kernel[grid](
-        inp, weight, out, total, N=n, BLOCK=block, NEED_MASK=total % block != 0
+    if inp.is_complex() or weight.is_complex():
+        inp1 = inp.contiguous()[:, None].contiguous()
+        weight1 = weight.contiguous()[None, :].contiguous()
+        return mul(inp1, weight1)
+    if (
+        inp.stride(0) == 1
+        and weight.stride(0) == 1
+        and inp.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and m * n < 2**31
+    ):
+        tile = _pick_dot_tile(m, n)
+        if tile is not None:
+            bm, bn = tile
+            ieee = inp.dtype == torch.float32
+            _outer_dot_kernel[(m // bm, n // bn)](
+                inp,
+                weight,
+                out,
+                n,
+                BM=bm,
+                BN=bn,
+                IEEE=ieee,
+                num_warps=4,
+                num_stages=3 if m * n > 1024 * 1024 else 2,
+            )
+            return out
+    total = m * n
+    tile = 16384 if total >= 16384 else triton.next_power_of_2(total)
+    grid = (triton.cdiv(total, tile),)
+    _outer_flat_kernel[grid](
+        inp,
+        weight,
+        out,
+        total,
+        n,
+        inp.stride(0),
+        weight.stride(0),
+        TILE=tile,
+        INT64=max(total, m * inp.stride(0), n * weight.stride(0)) >= 2**31,
+        num_warps=4,
     )
     return out
 
@@ -144,26 +161,7 @@ class Outer(torch.autograd.Function):
         assert inp.ndim == 1 and weight.ndim == 1, "Invalid input"
         inp = inp.contiguous()
         weight = weight.contiguous()
-        if inp.is_complex() or weight.is_complex():
-            inp1 = inp[:, None].contiguous()
-            weight1 = weight[None, :].contiguous()
-            out = mul(inp1, weight1)
-        elif (
-            inp.shape[0] > 0
-            and weight.shape[0] > 0
-            and inp.shape[0] % 256 == 0
-            and weight.shape[0] % 512 == 0
-        ):
-            out = _outer_dot(inp, weight, 256, 512)
-        elif (
-            inp.shape[0] > 0
-            and weight.shape[0] > 0
-            and inp.shape[0] % 64 == 0
-            and weight.shape[0] % 128 == 0
-        ):
-            out = _outer_dot(inp, weight, 64, 128)
-        else:
-            out = _outer_flat(inp, weight)
+        out = _outer_forward(inp, weight)
         ctx.save_for_backward(inp, weight)
         return out
 
@@ -181,4 +179,6 @@ class Outer(torch.autograd.Function):
 
 
 def outer(inp, weight):
-    return Outer.apply(inp, weight)
+    if torch.is_grad_enabled() and (inp.requires_grad or weight.requires_grad):
+        return Outer.apply(inp, weight)
+    return _outer_forward(inp, weight)
