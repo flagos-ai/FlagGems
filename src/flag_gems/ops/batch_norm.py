@@ -363,10 +363,23 @@ def native_batch_norm_backward(
     # The fused reduction has a positive tile even for an empty spatial axis.
     # Reusing it avoids a second compatibility reduction and a zero-size tile.
     empty_spatial = input.numel() == 0 and input.shape[0] > 0 and input.shape[1] > 0
-    if empty_spatial or (
-        input.numel()
-        and input.dtype in (torch.float16, torch.bfloat16)
-        and (input.stride(1) != 1)
+    # The fused reduction indexes the original strides directly. On CoreX
+    # the two-axis reduction can lose parameter gradients for strided FP32.
+    strided_eval = (
+        runtime.device.vendor_name == "iluvatar"
+        and not train
+        and input.dtype == torch.float32
+        and input.numel() > 0
+        and (not input.is_contiguous() or not grad_out.is_contiguous())
+    )
+    if (
+        empty_spatial
+        or strided_eval
+        or (
+            input.numel()
+            and input.dtype in (torch.float16, torch.bfloat16)
+            and (input.stride(1) != 1)
+        )
     ):
         return fused_backward(
             grad_out,
@@ -1356,6 +1369,9 @@ def batch_norm_backward(
             input.numel()
             and input.dtype not in (torch.float16, torch.bfloat16)
             and contiguous_parameters
+            # The optimized eval path uses FP64 reduction scratch. CoreX
+            # lacks FP64 arithmetic, so keep the direct FP32 reduction.
+            and runtime.device.vendor_name != "iluvatar"
         ):
             input_3d = make_3d_for_bn(input)
             output_grad_3d = make_3d_for_bn(grad_out)
