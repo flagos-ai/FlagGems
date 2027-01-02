@@ -18,8 +18,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import device
+from flag_gems.runtime import device, torch_device_fn
 
+from ..utils.codegen_config_utils import CodeGenConfig
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -40,12 +41,26 @@ def _maximum_values(X, Y):
     # (``max(1.0, NaN)`` returned 1.0), so select a NaN operand explicitly.
     # ATen's maximum propagates NaN from either side.
     if X.dtype.is_floating():
-        r = tl.where(X == X, r, X)
-        r = tl.where(Y == Y, r, Y)
+        # One NaN test covers both operands. Taking absolute values first
+        # keeps opposite infinities from generating a spurious NaN.
+        magnitude = tl.abs(X) + tl.abs(Y)
+        r = tl.where(magnitude == magnitude, r, magnitude)
     return r
 
 
-@pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, True],
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=CodeGenConfig(
+        512,
+        (65536, 65536, 65536),
+        32,
+        True,
+        prefer_1d_tile=True,
+        unroll_num=16,
+        buffer_size_limit=4096,
+    ),
+)
 @triton.jit
 def maximum_kernel(X, Y):
     return _maximum_values(X, Y)
@@ -305,11 +320,42 @@ def _match_operand(grad, operand):
     return grad
 
 
+@triton.jit
+def _maximum_dense_kernel(X, Y, Out, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    a = tl.load(X + offsets)
+    b = tl.load(Y + offsets)
+    tl.store(Out + offsets, _maximum_values(a, b))
+
+
+def _maximum_forward(X, Y):
+    # For small contiguous tensors avoid setting up a masked tile on each
+    # of the 12 clusters. Use whole tiles and leave tails to the generic path.
+    n = X.numel()
+    if (
+        0 < n <= 16384
+        and n % 2048 == 0
+        and X.dtype == Y.dtype
+        and X.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and X.shape == Y.shape
+        and X.is_contiguous()
+        and Y.is_contiguous()
+    ):
+        out = torch.empty_like(X)
+        block = 4096 if X.dtype == torch.float32 and n % 4096 == 0 else 2048
+        with torch_device_fn.device(X.device):
+            _maximum_dense_kernel[(n // block,)](
+                X, Y, out, block, num_warps=16, buffer_size_limit=2048
+            )
+        return out
+    return maximum_kernel(X, Y)
+
+
 class MaximumFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, X, Y):
         ctx.save_for_backward(X, Y)
-        return maximum_kernel(X, Y)
+        return _maximum_forward(X, Y)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -371,7 +417,7 @@ def maximum(X, Y):
             and Y.is_floating_point()
         ):
             return MaximumFunction.apply(X, Y)
-        return maximum_kernel(X, Y)
+        return _maximum_forward(X, Y)
     if _is_cpu_0d_tensor(X):
         return _maximum_with_cpu_scalar(X, Y)
     if _is_cpu_0d_tensor(Y):
