@@ -18,25 +18,19 @@
 The generic implementation chains a tuning-wrapped batched-matmul kernel
 (``matrix_power_bmm``) which on Ascend spends most of its time in kernel
 dispatch and a slow per-tile matmul (0.14-0.83x of native). This override
-reuses the tuned Ascend ``mm`` kernel for the repeated-squaring chain; for
-fp32 matrices at least 1024 wide it issues the 128x128x64 tile directly,
-which is measurably faster than the general tuner's choice for square
-operands. Negative powers (fp32) reuse the Ascend LU solver; batched inputs
-and unsupported shapes keep the generic path.
+reuses the tuned Ascend ``mm`` kernel for the repeated-squaring chain.
+Negative powers (fp32) reuse the Ascend LU solver; batched inputs and
+unsupported shapes keep the generic path.
 """
 
 import importlib
 import logging
 
 import torch
-import triton
-
-from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_LARGE_SQUARE_TILE = (128, 128, 64)
 
 
 def _asc_mm():
@@ -47,51 +41,7 @@ def _generic():
     return importlib.import_module("flag_gems.ops.matrix_power")
 
 
-def _square_tile(N, dtype):
-    """Pick a direct jit tile for large square fp32 matmuls, else None."""
-    if dtype != torch.float32 or N < 1024 or N % 128 != 0:
-        return None
-    return _LARGE_SQUARE_TILE
-
-
-def _square_mm(a, b, tile, out=None):
-    mm = _asc_mm()
-    jit = mm.mm_kernel.fn.fn.fn
-    N = a.shape[0]
-    bm, bn, bk = tile
-    if out is None:
-        out = torch.empty_like(a)
-    grid = (min(48, triton.cdiv(N, bm) * triton.cdiv(N, bn)),)
-    with torch_device_fn.device(a.device):
-        jit[grid](
-            a,
-            b,
-            out,
-            N,
-            N,
-            N,
-            a.stride(0),
-            a.stride(1),
-            b.stride(0),
-            b.stride(1),
-            out.stride(0),
-            out.stride(1),
-            dot_out_dtype=triton.language.float32,
-            BLOCK_M=bm,
-            BLOCK_N=bn,
-            BLOCK_K=bk,
-            GROUP_M=1,
-            SPLIT_K=1,
-            EVEN_K=(N % bk == 0),
-            DIVISIBLE_M=(N % bm == 0),
-            DIVISIBLE_N=(N % bn == 0),
-        )
-    return out
-
-
-def _matmul(a, b, tile, out=None):
-    if tile is not None:
-        return _square_mm(a, b, tile, out=out)
+def _matmul(a, b, out=None):
     res = _asc_mm().mm(a, b)
     if out is not None:
         out.copy_(res)
@@ -100,7 +50,6 @@ def _matmul(a, b, tile, out=None):
 
 
 def _matrix_power_impl(A, n, out):
-    logger.debug("GEMS_ASCEND MATRIX_POWER")
     if (
         A.dtype not in _SUPPORTED_DTYPES
         or A.ndim != 2
@@ -113,8 +62,6 @@ def _matrix_power_impl(A, n, out):
             out.copy_(res)
             return out
         return res
-
-    dim = A.shape[0]
 
     if n < 0:
         # A ** (-k) == inv(A) ** k. torch has no device inverse on Ascend, so
@@ -148,12 +95,11 @@ def _matrix_power_impl(A, n, out):
             return out
         return A2.clone()
 
-    tile = _square_tile(dim, A.dtype)
     if n == 2:
-        return _matmul(A2, A2, tile, out=out)
+        return _matmul(A2, A2, out=out)
     if n == 3:
-        a2 = _matmul(A2, A2, tile)
-        return _matmul(A2, a2, tile, out=out)
+        a2 = _matmul(A2, A2)
+        return _matmul(A2, a2, out=out)
 
     # Binary exponentiation (repeated squaring). Every matmul allocates its own
     # output, so operands never alias the destination. The final product is
@@ -168,11 +114,11 @@ def _matrix_power_impl(A, n, out):
             else:
                 # The final multiply (k == 1 is the top bit) may land in out.
                 if out is not None and k == 1:
-                    return _matmul(result, base, tile, out=out)
-                result = _matmul(result, base, tile)
+                    return _matmul(result, base, out=out)
+                result = _matmul(result, base)
         k >>= 1
         if k > 0:
-            base = _matmul(base, base, tile)
+            base = _matmul(base, base)
     if out is not None:
         out.copy_(result)
         return out
@@ -180,6 +126,7 @@ def _matrix_power_impl(A, n, out):
 
 
 def matrix_power(A, n):
+    logger.debug("GEMS_ASCEND MATRIX_POWER")
     return _matrix_power_impl(A, n, None)
 
 
