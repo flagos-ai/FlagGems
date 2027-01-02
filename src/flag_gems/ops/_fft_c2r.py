@@ -19,7 +19,59 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._fft_r2c import (
+    _FAST_FFT_ENABLED,
+    _STOCKHAM_MAX_N,
+    _fft_bitrev_permute,
+    _fft_stockham_stages,
+    _fft_stockham_tables,
+    _is_power_of_two,
+)
+
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _c2r_fft_pow2_kernel(
+    z_ptr,
+    out_ptr,
+    cos_ptr,
+    sin_ptr,
+    scale,
+    n_in,
+    N: tl.constexpr,
+    LOG2_N: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+):
+    """One program per row real-output C2R for power-of-two output ``N``.
+
+    A real length-``N`` output can be produced from a Hermitian-extended
+    length-``N`` spectrum whose first ``N/2 + 1`` bins are the input.  Writing
+    ``Zp`` for the input zero-padded to ``N``, the ATen (``norm=0``) result is::
+
+        x[n] = 2 * Re(FFT(conj(Zp))[n]) - Re(Zp[0]) - Re(Zp[N/2]) * (-1)^n
+
+    a single length-``N`` FFT plus an elementwise epilogue.  Inputs shorter than
+    ``N/2 + 1`` (or longer, truncated at ``N/2 + 1``) follow the same formula
+    with the missing bins taken as zero.
+    """
+    row = tl.program_id(0)
+    M: tl.constexpr = N // 2
+    kp = tl.minimum(n_in, M + 1)
+    offs = tl.arange(0, N)
+    valid = offs < kp
+    row_in = z_ptr + row * 2 * n_in
+    zr = tl.load(row_in + 2 * offs, mask=valid, other=0.0).to(tl.float32)
+    zi = tl.load(row_in + 2 * offs + 1, mask=valid, other=0.0).to(tl.float32)
+    z0 = tl.sum(tl.where(offs == 0, zr, 0.0))
+    zM = tl.sum(tl.where(offs == M, zr, 0.0))
+    re, im = _fft_stockham_stages(zr, -zi, cos_ptr, sin_ptr, N, LOG2_N)
+    re, im = _fft_bitrev_permute(re, im, N, LOG2_N)
+    sign = tl.where((offs & 1) == 0, 1.0, -1.0)
+    x = 2.0 * re - z0 - zM * sign
+    if HAS_SCALE:
+        x = x * scale
+    tl.store(out_ptr + row * N + offs, x)
 
 
 @triton.jit
@@ -151,6 +203,29 @@ def _run_c2r_lastdim(x: torch.Tensor, last_dim_size: int, scale: float) -> torch
     x_f = torch.view_as_real(x.contiguous()).contiguous()
     out = torch.empty(out_shape, dtype=out_dt, device=x.device)
     rows = x.numel() // n_in
+
+    # Register-resident Stockham path for power-of-two output lengths (fp32).
+    if (
+        _FAST_FFT_ENABLED
+        and not is_f64
+        and _is_power_of_two(last_dim_size)
+        and 4 <= last_dim_size <= _STOCKHAM_MAX_N
+    ):
+        cos_t, sin_t = _fft_stockham_tables(last_dim_size, False, x.device)
+        _c2r_fft_pow2_kernel[(rows,)](
+            x_f,
+            out,
+            cos_t,
+            sin_t,
+            scale,
+            n_in,
+            last_dim_size,
+            last_dim_size.bit_length() - 1,
+            scale != 1.0,
+            num_warps=1,
+        )
+        return out
+
     block_m = min(32, max(8, triton.next_power_of_2(last_dim_size)))
     block_k = min(64, max(16, triton.next_power_of_2(n_in)))
     nm = triton.cdiv(last_dim_size, block_m)
