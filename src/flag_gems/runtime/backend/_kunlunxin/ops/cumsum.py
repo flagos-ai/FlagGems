@@ -16,6 +16,7 @@ from flag_gems.utils.reduction_helpers import (
     reduction_dtype,
 )
 
+from ..utils.bf16_fast_store import bf16_fast_store
 from ..utils.tle_copy import tle_copy
 
 logger = logging.getLogger(__name__)
@@ -536,7 +537,8 @@ def _mm_plan(M, N, f16=False):
         return None
     waste_cap = max(M // 64, 16)
     pool = [b for b in cand if M % b <= waste_cap] or cand
-    return G, next((b for b in pool if M // b >= _MM_MIN_GRID), pool[0])
+    min_grid = 4 if N == 64 else _MM_MIN_GRID
+    return G, next((b for b in pool if M // b >= min_grid), pool[0])
 
 
 @libentry()
@@ -620,17 +622,18 @@ def _scan_rows_mm_into(inp, out, M, N, G, BM):
     n_full = (M // BM) * BM
     f16 = inp.dtype is torch.float16 and out.dtype is torch.float16
     kernel = cumsum_mm_rowblock_f16_kernel if f16 else cumsum_mm_rowblock_kernel
-    kernel[(n_full // BM,)](
-        inp,
-        out,
-        _mm_tri_u(G, inp.device, inp.dtype if f16 else torch.float32),
-        N,
-        N // G,
-        G=G,
-        BM=BM,
-        num_warps=4,
-        buffer_size_limit=2048,
-    )
+    with bf16_fast_store(out.dtype):
+        kernel[(n_full // BM,)](
+            inp,
+            out,
+            _mm_tri_u(G, inp.device, inp.dtype if f16 else torch.float32),
+            N,
+            N // G,
+            G=G,
+            BM=BM,
+            num_warps=8 if G >= 256 else 4,
+            buffer_size_limit=2048,
+        )
     if n_full == M:
         return
     rest = M - n_full
@@ -686,6 +689,1087 @@ def _scan_mid_into(inp, out, M, N, K):
         )
 
 
+# ---------------------------------------------------------------------------
+# Two-pass scan fast path for contiguous last-axis rows.
+#
+# `tl.cumsum` is lane-scalar on this backend ~ an order of magnitude slower
+# than the vendor scan, while `tl.dot` moves tiles through the DMA path.  A
+# carried dot loop (carry added back into the [BM, G] tile each iteration)
+# prevents the backend from pipelining the loop and costs ~3x; computing each
+# G-column group's local scan independently with `tl.dot`, then adding the
+# per-group exclusive prefix in a separate 1D pass, is faster for large rows.
+#
+# Integer outputs are assembled over two exact 16-bit signed planes (int32
+# input) or one exact plane (int16): a group-local cumulative sum of 128
+# signed 15/16-bit values stays exact in fp32 (< 2^24), so the `tl.dot` on
+# up-cast fp32 operands is exact.  Group sums are scanned in fp32 (float) or
+# split into two exact base-4096 planes and scanned by a small `tl.dot`
+# (integers); the final 1D pass reconstructs the exact integer result.
+# ---------------------------------------------------------------------------
+
+_FAST_G = 128
+_FAST_TRI_CACHE = {}
+
+
+@triton.jit
+def _fast_fill_tri_kernel(
+    out_ptr, width: tl.constexpr, LOWER: tl.constexpr, BLOCK: tl.constexpr
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = offs // width
+    col = offs % width
+    if LOWER:
+        vals = col <= row
+    else:
+        vals = col >= row
+    tl.store(out_ptr + offs, vals.to(tl.float32), mask=offs < width * width)
+
+
+def _fast_tri(width, dev, lower):
+    key = (width, dev, lower)
+    t = _FAST_TRI_CACHE.get(key)
+    if t is None:
+        t = torch.empty((width, width), dtype=torch.float32, device=dev)
+        _fast_fill_tri_kernel[(triton.cdiv(width * width, 256),)](
+            t, width=width, LOWER=lower, BLOCK=256, num_warps=4, buffer_size_limit=2048
+        )
+        _FAST_TRI_CACHE[key] = t
+    return t
+
+
+@triton.jit
+def _fast_dot_local_f32(
+    inp, out_local, sums_t, u_ptr, N, NG, M, G: tl.constexpr, BM: tl.constexpr
+):
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM)
+    kk = tl.arange(0, G)
+    jj = tl.arange(0, G)
+    u = tl.load(u_ptr + jj[:, None] * G + kk[None, :]).to(tl.float32)
+    for g in range(NG):
+        cols = g * G + kk
+        xf = tl.load(inp + rm[:, None] * N + cols[None, :]).to(tl.float32)
+        y = tl.dot(xf, u, input_precision="ieee")
+        tl.store(out_local + rm[:, None] * N + cols[None, :], y)
+        tl.store(sums_t + g * M + rm, tl.sum(xf, axis=1))
+
+
+@triton.jit
+def _fast_dot_local_i16(
+    inp, out_local, sums_t, u_ptr, N, NG, M, G: tl.constexpr, BM: tl.constexpr
+):
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM)
+    kk = tl.arange(0, G)
+    jj = tl.arange(0, G)
+    u = tl.load(u_ptr + jj[:, None] * G + kk[None, :]).to(tl.float32)
+    for g in range(NG):
+        cols = g * G + kk
+        xf = tl.load(inp + rm[:, None] * N + cols[None, :]).to(tl.float32)
+        y = tl.dot(xf, u, input_precision="ieee")
+        tl.store(out_local + rm[:, None] * N + cols[None, :], y)
+        tl.store(sums_t + g * M + rm, tl.sum(xf, axis=1))
+
+
+@triton.jit
+def _fast_dot_local_i32(
+    inp_hi,
+    inp_lo,
+    out_h,
+    out_l,
+    sh_t,
+    sl_t,
+    u_ptr,
+    N,
+    NG,
+    M,
+    G: tl.constexpr,
+    BM: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM)
+    kk = tl.arange(0, G)
+    jj = tl.arange(0, G)
+    u = tl.load(u_ptr + jj[:, None] * G + kk[None, :]).to(tl.float32)
+    for g in range(NG):
+        cols = g * G + kk
+        xh = tl.load(inp_hi + rm[:, None] * N + cols[None, :]).to(tl.float32)
+        xl = tl.load(inp_lo + rm[:, None] * N + cols[None, :]).to(tl.float32)
+        yh = tl.dot(xh, u, input_precision="ieee")
+        yl = tl.dot(xl, u, input_precision="ieee")
+        tl.store(out_h + rm[:, None] * N + cols[None, :], yh)
+        tl.store(out_l + rm[:, None] * N + cols[None, :], yl)
+        tl.store(sh_t + g * M + rm, tl.sum(xh, axis=1))
+        tl.store(sl_t + g * M + rm, tl.sum(xl, axis=1))
+
+
+@triton.jit
+def _fast_tr_scan_f32(sums_t, pfx_t, l_ptr, M, TILE: tl.constexpr, BM: tl.constexpr):
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM)
+    gg = tl.arange(0, TILE)
+    jj = tl.arange(0, TILE)
+    z = tl.load(sums_t + gg[:, None] * M + rm[None, :])
+    l = tl.load(l_ptr + gg[:, None] * TILE + jj[None, :])
+    y = tl.dot(l, z, input_precision="ieee")
+    tl.store(pfx_t + gg[:, None] * M + rm[None, :], y - z)
+
+
+@triton.jit
+def _fast_tr_scan_f32_pair(
+    sh_t, sl_t, ph_t, pl_t, l_ptr, M, TILE: tl.constexpr, BM: tl.constexpr
+):
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM)
+    gg = tl.arange(0, TILE)
+    jj = tl.arange(0, TILE)
+    z = tl.load(l_ptr + gg[:, None] * TILE + jj[None, :])
+    zh = tl.load(sh_t + gg[:, None] * M + rm[None, :])
+    zl = tl.load(sl_t + gg[:, None] * M + rm[None, :])
+    yh = tl.dot(z, zh, input_precision="ieee")
+    yl = tl.dot(z, zl, input_precision="ieee")
+    tl.store(ph_t + gg[:, None] * M + rm[None, :], yh - zh)
+    tl.store(pl_t + gg[:, None] * M + rm[None, :], yl - zl)
+
+
+@triton.jit
+def _fast_extract_t2row(sums_t, sums_row, M, NG: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    row = idx // NG
+    g = idx % NG
+    tl.store(sums_row + idx, tl.load(sums_t + g * M + row))
+
+
+@triton.jit
+def _fast_extract_t2row_pair(
+    sh_t, sl_t, sh_row, sl_row, M, NG: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    row = idx // NG
+    g = idx % NG
+    off = g * M + row
+    tl.store(sh_row + idx, tl.load(sh_t + off))
+    tl.store(sl_row + idx, tl.load(sl_t + off))
+
+
+@triton.jit
+def _fast_split_sums_t(
+    sums_t, hi_t, lo_t, M, NG: tl.constexpr, TILE: tl.constexpr, ROWS: tl.constexpr
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    g = tl.program_id(1)
+    off = g * M + row
+    s = tl.load(sums_t + off)
+    s = tl.where(g < NG, s, 0.0)
+    t = s * 0.000244140625
+    q = (t + 12582912.0) - 12582912.0
+    lo = s - q * 4096.0
+    tl.store(hi_t + off, q)
+    tl.store(lo_t + off, lo)
+
+
+@triton.jit
+def _fast_add_pfx_f32_row(
+    local, pfx, out, N: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    y = tl.load(local + offs)
+    p = tl.load(pfx + offs // G)
+    tl.store(out + offs, (y + p).to(out.dtype.element_ty))
+
+
+@triton.jit
+def _fast_add_pfx_f32_tr(
+    local,
+    pfx_t,
+    out,
+    N: tl.constexpr,
+    G: tl.constexpr,
+    NG: tl.constexpr,
+    M: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    y = tl.load(local + offs)
+    row = offs // N
+    g = (offs // G) % NG
+    p = tl.load(pfx_t + g * M + row)
+    tl.store(out + offs, (y + p).to(out.dtype.element_ty))
+
+
+@triton.jit
+def _fast_add_pfx_i16_row(
+    local, pfx, out, N: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    y = tl.load(local + offs).to(tl.int32)
+    p = tl.load(pfx + offs // G).to(tl.int32)
+    tl.store(out + offs, (y + p).to(tl.int64))
+
+
+@triton.jit
+def _fast_add_pfx_i16_tr(
+    local,
+    ph_t,
+    pl_t,
+    out,
+    N: tl.constexpr,
+    G: tl.constexpr,
+    NG: tl.constexpr,
+    M: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    y = tl.load(local + offs).to(tl.int32)
+    row = offs // N
+    g = (offs // G) % NG
+    idx = g * M + row
+    h = tl.load(ph_t + idx).to(tl.int32)
+    l = tl.load(pl_t + idx).to(tl.int32)
+    tl.store(out + offs, (y + l + h * 4096).to(tl.int64))
+
+
+@triton.jit
+def _fast_add_pfx_i32_row(
+    lh, ll, ph, pl, out, N: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    yh = tl.load(lh + offs).to(tl.int32)
+    yl = tl.load(ll + offs).to(tl.int32)
+    idx = offs // G
+    ch = yh + tl.load(ph + idx)
+    cl = yl + tl.load(pl + idx)
+    col = offs % N
+    term = (col + 1) * 32768
+    s = cl + term
+    carry = ((cl >= 0) & (s < 0)).to(tl.int32)
+    hi16 = ch + (s >> 16) + (carry << 16)
+    lo16 = s & 65535
+    tl.store(out + offs, (hi16.to(tl.int64) << 16) + lo16.to(tl.int64))
+
+
+@triton.jit
+def _fast_add_pfx_i32_tr(
+    lh,
+    ll,
+    phh,
+    phl,
+    plh,
+    pll,
+    out,
+    N: tl.constexpr,
+    G: tl.constexpr,
+    NG: tl.constexpr,
+    M: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    yh = tl.load(lh + offs).to(tl.int32)
+    yl = tl.load(ll + offs).to(tl.int32)
+    row = offs // N
+    g = (offs // G) % NG
+    idx = g * M + row
+    ph_h = tl.load(phh + idx).to(tl.int32)
+    ph_l = tl.load(phl + idx).to(tl.int32)
+    pl_h = tl.load(plh + idx).to(tl.int32)
+    pl_l = tl.load(pll + idx).to(tl.int32)
+    ch = yh + ph_l + ph_h * 4096
+    cl = yl + pl_l + pl_h * 4096
+    col = offs % N
+    term = (col + 1) * 32768
+    s = cl + term
+    carry = ((cl >= 0) & (s < 0)).to(tl.int32)
+    hi16 = ch + (s >> 16) + (carry << 16)
+    lo16 = s & 65535
+    tl.store(out + offs, (hi16.to(tl.int64) << 16) + lo16.to(tl.int64))
+
+
+@triton.jit
+def _fast_convert_i16(local, out, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(out + offs, tl.load(local + offs).to(tl.int32).to(tl.int64))
+
+
+@triton.jit
+def _fast_convert_i32(lh, ll, out, N: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    yh = tl.load(lh + offs).to(tl.int32)
+    yl = tl.load(ll + offs).to(tl.int32)
+    col = offs % N
+    term = (col + 1) * 32768
+    s = yl + term
+    carry = ((yl >= 0) & (s < 0)).to(tl.int32)
+    hi16 = yh + (s >> 16) + (carry << 16)
+    lo16 = s & 65535
+    tl.store(out + offs, (hi16.to(tl.int64) << 16) + lo16.to(tl.int64))
+
+
+@triton.jit
+def _fast_split_i32_kernel(inp, out_hi, out_lo, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(inp + offs)
+    hi = x >> 16
+    lo = (x & 65535) - 32768
+    tl.store(out_hi + offs, hi.to(tl.int16))
+    tl.store(out_lo + offs, lo.to(tl.int16))
+
+
+@triton.jit
+def _fast_flat_i32_i64_kernel(
+    inp, out, N: tl.constexpr, BN: tl.constexpr, TM: tl.constexpr
+):
+    pid = tl.program_id(0)
+    base = pid * BN
+    idx = tl.arange(0, BN)
+    x = tl.load(inp + base + idx).to(tl.int64)
+    r = tl.cumsum(x, axis=0)
+    for k in tl.static_range(1, TM):
+        b = tl.sum(tl.where(idx < k * N, x, 0), axis=0)
+        r = r - tl.where((idx >= k * N) & (idx < (k + 1) * N), b, 0)
+    tl.store(out + base + idx, r)
+
+
+@triton.jit
+def _fast_row_i32_i64_kernel(inp, out, N: tl.constexpr, TILE_N: tl.constexpr):
+    pid = tl.program_id(0)
+    off = pid * N
+    n = tl.arange(0, TILE_N)
+    x = tl.load(inp + off + n).to(tl.int64)
+    r = tl.cumsum(x, axis=0)
+    tl.store(out + off + n, r)
+
+
+@triton.jit
+def _fast_chunk_scan_f32(
+    sums_row, pfx_row, u_ptr, NG: tl.constexpr, C: tl.constexpr, BM: tl.constexpr
+):
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM)
+    kk = tl.arange(0, C)
+    jj = tl.arange(0, C)
+    u = tl.load(u_ptr + jj[:, None] * C + kk[None, :])
+    carry = tl.zeros([BM], dtype=tl.float32)
+    for c in range(NG // C):
+        cols = c * C + kk
+        x = tl.load(sums_row + rm[:, None] * NG + cols[None, :])
+        y = tl.dot(x, u, input_precision="ieee") + carry[:, None]
+        tl.store(pfx_row + rm[:, None] * NG + cols[None, :], y - x)
+        carry = carry + tl.sum(x, axis=1)
+
+
+@triton.jit
+def _fast_split_row_f32(inp, hi, lo, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    s = tl.load(inp + offs)
+    t = s * 0.000244140625
+    q = (t + 12582912.0) - 12582912.0
+    tl.store(hi + offs, q)
+    tl.store(lo + offs, s - q * 4096.0)
+
+
+@triton.jit
+def _fast_split_row_f32_pair(sh, sl, hh, hl, lh, ll, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    s1 = tl.load(sh + offs)
+    t1 = s1 * 0.000244140625
+    q1 = (t1 + 12582912.0) - 12582912.0
+    tl.store(hh + offs, q1)
+    tl.store(hl + offs, s1 - q1 * 4096.0)
+    s2 = tl.load(sl + offs)
+    t2 = s2 * 0.000244140625
+    q2 = (t2 + 12582912.0) - 12582912.0
+    tl.store(lh + offs, q2)
+    tl.store(ll + offs, s2 - q2 * 4096.0)
+
+
+@triton.jit
+def _fast_add_pfx_i16_tr_single(
+    local,
+    pfx_t,
+    out,
+    N: tl.constexpr,
+    G: tl.constexpr,
+    NG: tl.constexpr,
+    M: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    y = tl.load(local + offs).to(tl.int32)
+    row = offs // N
+    g = (offs // G) % NG
+    p = tl.load(pfx_t + g * M + row)
+    tl.store(out + offs, (y + p).to(tl.int64))
+
+
+@triton.jit
+def _fast_combine_pfx_tr_i32(hi_t, lo_t, pfx_t, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    h = tl.load(hi_t + offs).to(tl.int32)
+    l = tl.load(lo_t + offs).to(tl.int32)
+    tl.store(pfx_t + offs, h * 4096 + l)
+
+
+@triton.jit
+def _fast_split_sums_t_pair(
+    sh_t, sl_t, hh_t, hl_t, lh_t, ll_t, M, NG: tl.constexpr, ROWS: tl.constexpr
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    g = tl.program_id(1)
+    off = g * M + row
+    s1 = tl.load(sh_t + off)
+    s2 = tl.load(sl_t + off)
+    s1 = tl.where(g < NG, s1, 0.0)
+    s2 = tl.where(g < NG, s2, 0.0)
+    t1 = s1 * 0.000244140625
+    q1 = (t1 + 12582912.0) - 12582912.0
+    tl.store(hh_t + off, q1)
+    tl.store(hl_t + off, s1 - q1 * 4096.0)
+    t2 = s2 * 0.000244140625
+    q2 = (t2 + 12582912.0) - 12582912.0
+    tl.store(lh_t + off, q2)
+    tl.store(ll_t + off, s2 - q2 * 4096.0)
+
+
+@triton.jit
+def _fast_combine_pfx_i32(hi, lo, pfx, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    h = tl.load(hi + offs).to(tl.int32)
+    l = tl.load(lo + offs).to(tl.int32)
+    tl.store(pfx + offs, h * 4096 + l)
+
+
+@triton.jit
+def _fast_combine_pfx_i32_pair(hh, hl, lh, ll, ph, pl, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    h1 = tl.load(hh + offs).to(tl.int32)
+    l1 = tl.load(hl + offs).to(tl.int32)
+    h2 = tl.load(lh + offs).to(tl.int32)
+    l2 = tl.load(ll + offs).to(tl.int32)
+    tl.store(ph + offs, h1 * 4096 + l1)
+    tl.store(pl + offs, h2 * 4096 + l2)
+
+
+def _fast_pick_bm(M):
+    for b in (128, 64, 32, 16):
+        if M >= b and M % b == 0:
+            return b
+    return None
+
+
+def _fast_block(n, cap=8192):
+    b = cap
+    while b > 1 and n % b != 0:
+        b //= 2
+    return b
+
+
+def _fast_rows(M, cap=1024):
+    b = cap
+    while b > 1 and M % b != 0:
+        b //= 2
+    return b
+
+
+def _fast_cumsum(inp, dim, dtype, out):
+    """Two-pass exact/gemm scan fast path; returns None to keep the old path."""
+    if out is not None or inp.ndim == 0 or not inp.is_contiguous():
+        return None
+    if dim != inp.ndim - 1:
+        return None
+    src_dtype = inp.dtype
+    if src_dtype not in (
+        torch.float16,
+        torch.float32,
+        torch.bfloat16,
+        torch.int16,
+        torch.int32,
+    ):
+        return None
+    expected = src_dtype if src_dtype.is_floating_point else torch.int64
+    if dtype != expected:
+        return None
+    N = inp.shape[-1]
+    if N <= 0 or (N & (N - 1)) != 0:
+        return None
+    n = inp.numel()
+    M = n // N
+    is_float = src_dtype.is_floating_point
+
+    # Special N == 256 (single 256-column group, no prefix pass) for integers.
+    if N == 256 and not is_float:
+        BM = 32 if M >= 32 and M % 32 == 0 else _fast_pick_bm(M)
+        if BM is None:
+            return None
+        G = 256
+        NG = 1
+        BLOCK = _fast_block(n)
+        out = torch.empty(inp.shape, dtype=expected, device=inp.device)
+        u = _mm_tri_u(G, inp.device, torch.float32)
+        local = torch.empty((M, N), dtype=torch.float32, device=inp.device)
+        dummy = torch.empty((M, 1), dtype=torch.float32, device=inp.device)
+        with torch_device_fn.device(inp.device):
+            if src_dtype == torch.int16:
+                _fast_dot_local_i16[(M // BM,)](
+                    inp,
+                    local,
+                    dummy,
+                    u,
+                    N,
+                    NG,
+                    M,
+                    G=G,
+                    BM=BM,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                _fast_convert_i16[(n // BLOCK,)](
+                    local,
+                    out,
+                    BLOCK=BLOCK,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+            else:
+                xhi = torch.empty((M, N), dtype=torch.int16, device=inp.device)
+                xlo = torch.empty((M, N), dtype=torch.int16, device=inp.device)
+                SB = _fast_block(n, 16384)
+                _fast_split_i32_kernel[(n // SB,)](
+                    inp,
+                    xhi,
+                    xlo,
+                    n,
+                    BLOCK=SB,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+                lh = torch.empty((M, N), dtype=torch.float32, device=inp.device)
+                ll = torch.empty((M, N), dtype=torch.float32, device=inp.device)
+                dummy2 = torch.empty((M, 1), dtype=torch.float32, device=inp.device)
+                _fast_dot_local_i32[(M // BM,)](
+                    xhi,
+                    xlo,
+                    lh,
+                    ll,
+                    dummy,
+                    dummy2,
+                    u,
+                    N,
+                    NG,
+                    M,
+                    G=G,
+                    BM=BM,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                _fast_convert_i32[(n // BLOCK,)](
+                    lh,
+                    ll,
+                    out,
+                    N=N,
+                    BLOCK=BLOCK,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+        return out
+
+    # int32 N == 64: single flat kernel, widening in-kernel (no full copy).
+    if src_dtype == torch.int32 and N == 64 and N in _FLAT_TM:
+        tm = 4 if (M >= 4 and M % 4 == 0) else _FLAT_TM[N]
+        BN = tm * N
+        if M >= tm and M % tm == 0 and BN >= 64:
+            out = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
+            with torch_device_fn.device(inp.device):
+                _fast_flat_i32_i64_kernel[(M // tm,)](
+                    inp.reshape(-1),
+                    out.reshape(-1),
+                    N=N,
+                    BN=BN,
+                    TM=tm,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+            return out
+        return None
+
+    if N < 512 or N > 65536 or N % _FAST_G != 0:
+        return None
+    if src_dtype == torch.int32 and N == 4096:
+        out = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
+        with torch_device_fn.device(inp.device):
+            _fast_row_i32_i64_kernel[(M,)](
+                inp, out, N=N, TILE_N=N, num_warps=8, buffer_size_limit=2048
+            )
+        return out
+    NG = N // _FAST_G
+    if is_float:
+        if N < 4096 or NG < 32:
+            return None
+    BM = _fast_pick_bm(M)
+    if BM is None:
+        return None
+    G = _FAST_G
+    TILE_PAD = max(16, NG) if NG <= 32 else NG
+    small_ng = NG <= 32
+    BLOCK = _fast_block(n)
+    SBM = 128 if M % 128 == 0 else _fast_pick_bm(M)
+    if not small_ng:
+        CH = 128 if NG % 128 == 0 else 64
+        CB = 128 if M % 128 == 0 else (64 if M % 64 == 0 else _fast_pick_bm(M))
+        u_chunk = _mm_tri_u(CH, inp.device, torch.float32)
+    out = torch.empty(inp.shape, dtype=expected, device=inp.device)
+    u = _mm_tri_u(G, inp.device, torch.float32)
+    with torch_device_fn.device(inp.device):
+        if is_float:
+            local = torch.empty((M, N), dtype=torch.float32, device=inp.device)
+            sums_t = torch.empty(
+                (TILE_PAD if small_ng else NG, M),
+                dtype=torch.float32,
+                device=inp.device,
+            )
+            _fast_dot_local_f32[(M // BM,)](
+                inp,
+                local,
+                sums_t,
+                u,
+                N,
+                NG,
+                M,
+                G=G,
+                BM=BM,
+                num_warps=4,
+                buffer_size_limit=2048,
+            )
+            if small_ng:
+                pfx_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                lmat = _fast_tri(TILE_PAD, inp.device, True)
+                _fast_tr_scan_f32[(M // SBM,)](
+                    sums_t,
+                    pfx_t,
+                    lmat,
+                    M,
+                    TILE=TILE_PAD,
+                    BM=SBM,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                with bf16_fast_store(src_dtype):
+                    _fast_add_pfx_f32_tr[(n // BLOCK,)](
+                        local,
+                        pfx_t,
+                        out,
+                        N=N,
+                        G=G,
+                        NG=NG,
+                        M=M,
+                        BLOCK=BLOCK,
+                        num_warps=8,
+                        buffer_size_limit=2048,
+                    )
+            else:
+                sums_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                pfx_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                if not tle_copy(sums_t, sums_row.T):
+                    EB = _fast_block(M * NG, 8192)
+                    _fast_extract_t2row[(M * NG // EB,)](
+                        sums_t,
+                        sums_row,
+                        M,
+                        NG=NG,
+                        BLOCK=EB,
+                        num_warps=8,
+                        buffer_size_limit=2048,
+                    )
+                _fast_chunk_scan_f32[(M // CB,)](
+                    sums_row,
+                    pfx_row,
+                    u_chunk,
+                    NG=NG,
+                    C=CH,
+                    BM=CB,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                with bf16_fast_store(src_dtype):
+                    _fast_add_pfx_f32_row[(n // BLOCK,)](
+                        local,
+                        pfx_row,
+                        out,
+                        N=N,
+                        G=G,
+                        BLOCK=BLOCK,
+                        num_warps=8,
+                        buffer_size_limit=2048,
+                    )
+        elif src_dtype == torch.int16:
+            local = torch.empty((M, N), dtype=torch.float32, device=inp.device)
+            sums_t = torch.empty(
+                (TILE_PAD if small_ng else NG, M),
+                dtype=torch.float32,
+                device=inp.device,
+            )
+            _fast_dot_local_i16[(M // BM,)](
+                inp,
+                local,
+                sums_t,
+                u,
+                N,
+                NG,
+                M,
+                G=G,
+                BM=BM,
+                num_warps=4,
+                buffer_size_limit=2048,
+            )
+            if small_ng:
+                hi_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                lo_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                ph_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                pl_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                ROWS = _fast_rows(M)
+                _fast_split_sums_t[(M // ROWS, TILE_PAD)](
+                    sums_t,
+                    hi_t,
+                    lo_t,
+                    M,
+                    NG=NG,
+                    TILE=TILE_PAD,
+                    ROWS=ROWS,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+                lmat = _fast_tri(TILE_PAD, inp.device, True)
+                _fast_tr_scan_f32_pair[(M // SBM,)](
+                    hi_t,
+                    lo_t,
+                    ph_t,
+                    pl_t,
+                    lmat,
+                    M,
+                    TILE=TILE_PAD,
+                    BM=SBM,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                if M * NG >= 65536:
+                    pfx_t = torch.empty(
+                        (TILE_PAD, M), dtype=torch.int32, device=inp.device
+                    )
+                    CB2 = _fast_block(TILE_PAD * M, 4096)
+                    _fast_combine_pfx_tr_i32[(TILE_PAD * M // CB2,)](
+                        ph_t,
+                        pl_t,
+                        pfx_t,
+                        BLOCK=CB2,
+                        num_warps=8,
+                        buffer_size_limit=2048,
+                    )
+                    _fast_add_pfx_i16_tr_single[(n // BLOCK,)](
+                        local,
+                        pfx_t,
+                        out,
+                        N=N,
+                        G=G,
+                        NG=NG,
+                        M=M,
+                        BLOCK=BLOCK,
+                        num_warps=8,
+                        buffer_size_limit=2048,
+                    )
+                else:
+                    _fast_add_pfx_i16_tr[(n // BLOCK,)](
+                        local,
+                        ph_t,
+                        pl_t,
+                        out,
+                        N=N,
+                        G=G,
+                        NG=NG,
+                        M=M,
+                        BLOCK=BLOCK,
+                        num_warps=8,
+                        buffer_size_limit=2048,
+                    )
+            else:
+                sums_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                if not tle_copy(sums_t, sums_row.T):
+                    EB = _fast_block(M * NG, 8192)
+                    _fast_extract_t2row[(M * NG // EB,)](
+                        sums_t,
+                        sums_row,
+                        M,
+                        NG=NG,
+                        BLOCK=EB,
+                        num_warps=8,
+                        buffer_size_limit=2048,
+                    )
+                hi_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                lo_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                SB2 = _fast_block(M * NG, 16384)
+                _fast_split_row_f32[(M * NG // SB2,)](
+                    sums_row,
+                    hi_row,
+                    lo_row,
+                    BLOCK=SB2,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+                ph_f = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                pl_f = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                _fast_chunk_scan_f32[(M // CB,)](
+                    hi_row,
+                    ph_f,
+                    u_chunk,
+                    NG=NG,
+                    C=CH,
+                    BM=CB,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                _fast_chunk_scan_f32[(M // CB,)](
+                    lo_row,
+                    pl_f,
+                    u_chunk,
+                    NG=NG,
+                    C=CH,
+                    BM=CB,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                pfx_row = torch.empty((M, NG), dtype=torch.int32, device=inp.device)
+                _fast_combine_pfx_i32[(M * NG // SB2,)](
+                    ph_f,
+                    pl_f,
+                    pfx_row,
+                    BLOCK=SB2,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+                _fast_add_pfx_i16_row[(n // BLOCK,)](
+                    local,
+                    pfx_row,
+                    out,
+                    N=N,
+                    G=G,
+                    BLOCK=BLOCK,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+        elif src_dtype == torch.int32:
+            xhi = torch.empty((M, N), dtype=torch.int16, device=inp.device)
+            xlo = torch.empty((M, N), dtype=torch.int16, device=inp.device)
+            SB = _fast_block(n, 16384)
+            _fast_split_i32_kernel[(n // SB,)](
+                inp,
+                xhi,
+                xlo,
+                n,
+                BLOCK=SB,
+                num_warps=8,
+                buffer_size_limit=2048,
+            )
+            lh = torch.empty((M, N), dtype=torch.float32, device=inp.device)
+            ll = torch.empty((M, N), dtype=torch.float32, device=inp.device)
+            nsum = TILE_PAD if small_ng else NG
+            sh_t = torch.empty((nsum, M), dtype=torch.float32, device=inp.device)
+            sl_t = torch.empty((nsum, M), dtype=torch.float32, device=inp.device)
+            _fast_dot_local_i32[(M // BM,)](
+                xhi,
+                xlo,
+                lh,
+                ll,
+                sh_t,
+                sl_t,
+                u,
+                N,
+                NG,
+                M,
+                G=G,
+                BM=BM,
+                num_warps=4,
+                buffer_size_limit=2048,
+            )
+            if small_ng:
+                hh_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                hl_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                lh_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                ll_t = torch.empty(
+                    (TILE_PAD, M), dtype=torch.float32, device=inp.device
+                )
+                ROWS = _fast_rows(M)
+                # Split sh_t / sl_t into transposed base-4096 planes.
+                _fast_split_sums_t_pair[(M // ROWS, TILE_PAD)](
+                    sh_t,
+                    sl_t,
+                    hh_t,
+                    hl_t,
+                    lh_t,
+                    ll_t,
+                    M,
+                    NG=NG,
+                    ROWS=ROWS,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+                phh = torch.empty((TILE_PAD, M), dtype=torch.float32, device=inp.device)
+                phl = torch.empty((TILE_PAD, M), dtype=torch.float32, device=inp.device)
+                plh = torch.empty((TILE_PAD, M), dtype=torch.float32, device=inp.device)
+                pll = torch.empty((TILE_PAD, M), dtype=torch.float32, device=inp.device)
+                lmat = _fast_tri(TILE_PAD, inp.device, True)
+                _fast_tr_scan_f32_pair[(M // SBM,)](
+                    hh_t,
+                    hl_t,
+                    phh,
+                    phl,
+                    lmat,
+                    M,
+                    TILE=TILE_PAD,
+                    BM=SBM,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                _fast_tr_scan_f32_pair[(M // SBM,)](
+                    lh_t,
+                    ll_t,
+                    plh,
+                    pll,
+                    lmat,
+                    M,
+                    TILE=TILE_PAD,
+                    BM=SBM,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+                _fast_add_pfx_i32_tr[(n // BLOCK,)](
+                    lh,
+                    ll,
+                    phh,
+                    phl,
+                    plh,
+                    pll,
+                    out,
+                    N=N,
+                    G=G,
+                    NG=NG,
+                    M=M,
+                    BLOCK=BLOCK,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+            else:
+                sh_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                sl_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                okh = tle_copy(sh_t, sh_row.T)
+                okl = tle_copy(sl_t, sl_row.T)
+                if not (okh and okl):
+                    EB = _fast_block(M * NG, 8192)
+                    _fast_extract_t2row_pair[(M * NG // EB,)](
+                        sh_t,
+                        sl_t,
+                        sh_row,
+                        sl_row,
+                        M,
+                        NG=NG,
+                        BLOCK=EB,
+                        num_warps=8,
+                        buffer_size_limit=2048,
+                    )
+                hh_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                hl_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                lh_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                ll_row = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                SB2 = _fast_block(M * NG, 16384)
+                _fast_split_row_f32_pair[(M * NG // SB2,)](
+                    sh_row,
+                    sl_row,
+                    hh_row,
+                    hl_row,
+                    lh_row,
+                    ll_row,
+                    BLOCK=SB2,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+                pha = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                phb = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                pla = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                plb = torch.empty((M, NG), dtype=torch.float32, device=inp.device)
+                for src, dst in (
+                    (hh_row, pha),
+                    (hl_row, phb),
+                    (lh_row, pla),
+                    (ll_row, plb),
+                ):
+                    _fast_chunk_scan_f32[(M // CB,)](
+                        src,
+                        dst,
+                        u_chunk,
+                        NG=NG,
+                        C=CH,
+                        BM=CB,
+                        num_warps=4,
+                        buffer_size_limit=2048,
+                    )
+                ph_row = torch.empty((M, NG), dtype=torch.int32, device=inp.device)
+                pl_row = torch.empty((M, NG), dtype=torch.int32, device=inp.device)
+                _fast_combine_pfx_i32_pair[(M * NG // SB2,)](
+                    pha,
+                    phb,
+                    pla,
+                    plb,
+                    ph_row,
+                    pl_row,
+                    BLOCK=SB2,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+                _fast_add_pfx_i32_row[(n // BLOCK,)](
+                    lh,
+                    ll,
+                    ph_row,
+                    pl_row,
+                    out,
+                    N=N,
+                    G=G,
+                    BLOCK=BLOCK,
+                    num_warps=8,
+                    buffer_size_limit=2048,
+                )
+    return out
+
+
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     if not isinstance(dim, int):
         raise TypeError("scan dim must be an integer")
@@ -706,6 +1790,10 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         if out is not None:
             return copy_to(prepare_out(out, shape, dtype, inp.device), result)
         return result
+
+    fast = _fast_cumsum(inp, dims[0], dtype, out)
+    if fast is not None:
+        return fast
 
     # Narrow integers retain the tuned vendor paths: every local scan/group
     # (at most 16384 lanes) fits int32 and its cross-group sums use int64.

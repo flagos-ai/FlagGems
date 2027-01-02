@@ -25,7 +25,6 @@ vendor_info = VendorDescriptor(
 )
 
 CUSTOMIZED_UNUSED_OPS = (
-    "cumsum",
     "grid_sampler_3d_backward",
     "randperm",
     "topk",
