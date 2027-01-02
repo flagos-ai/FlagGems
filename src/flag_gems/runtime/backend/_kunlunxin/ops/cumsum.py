@@ -810,8 +810,8 @@ def _fast_tr_scan_f32(sums_t, pfx_t, l_ptr, M, TILE: tl.constexpr, BM: tl.conste
     gg = tl.arange(0, TILE)
     jj = tl.arange(0, TILE)
     z = tl.load(sums_t + gg[:, None] * M + rm[None, :])
-    l = tl.load(l_ptr + gg[:, None] * TILE + jj[None, :])
-    y = tl.dot(l, z, input_precision="ieee")
+    tri = tl.load(l_ptr + gg[:, None] * TILE + jj[None, :])
+    y = tl.dot(tri, z, input_precision="ieee")
     tl.store(pfx_t + gg[:, None] * M + rm[None, :], y - z)
 
 
@@ -931,8 +931,8 @@ def _fast_add_pfx_i16_tr(
     g = (offs // G) % NG
     idx = g * M + row
     h = tl.load(ph_t + idx).to(tl.int32)
-    l = tl.load(pl_t + idx).to(tl.int32)
-    tl.store(out + offs, (y + l + h * 4096).to(tl.int64))
+    low = tl.load(pl_t + idx).to(tl.int32)
+    tl.store(out + offs, (y + low + h * 4096).to(tl.int64))
 
 
 @triton.jit
@@ -1120,8 +1120,8 @@ def _fast_combine_pfx_tr_i32(hi_t, lo_t, pfx_t, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     h = tl.load(hi_t + offs).to(tl.int32)
-    l = tl.load(lo_t + offs).to(tl.int32)
-    tl.store(pfx_t + offs, h * 4096 + l)
+    low = tl.load(lo_t + offs).to(tl.int32)
+    tl.store(pfx_t + offs, h * 4096 + low)
 
 
 @triton.jit
@@ -1150,8 +1150,8 @@ def _fast_combine_pfx_i32(hi, lo, pfx, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     h = tl.load(hi + offs).to(tl.int32)
-    l = tl.load(lo + offs).to(tl.int32)
-    tl.store(pfx + offs, h * 4096 + l)
+    low = tl.load(lo + offs).to(tl.int32)
+    tl.store(pfx + offs, h * 4096 + low)
 
 
 @triton.jit
