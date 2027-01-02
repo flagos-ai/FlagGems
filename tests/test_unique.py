@@ -118,3 +118,28 @@ def test_unique2(shape, dtype, sorted, return_inverse, return_counts):
             assert res_out.numel() == ref_out.numel()
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.unique2
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar", reason="Iluvatar integer unique paths"
+)
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
+@pytest.mark.parametrize("length", [512, 513, 4096, 16384])
+@pytest.mark.parametrize("skewed", [False, True])
+def test_unique2_integer_inverse(dtype, length, skewed):
+    rng = torch.Generator().manual_seed(112)
+    info = torch.iinfo(dtype)
+    low, high = (-5, 6) if skewed else (info.min, info.max)
+    x = torch.randint(low, high, (length,), dtype=dtype, generator=rng)
+    x[:2] = torch.tensor([info.min, info.max], dtype=dtype)
+    x[3:8] = x[10:15]
+    if length % 32 == 0:
+        x = x.view(-1, 32)
+    expected, idx = torch.unique(x, sorted=True, return_inverse=True)
+    data, inverse, counts = flag_gems._unique2(
+        x.to(flag_gems.device), True, True, False
+    )
+    utils.gems_assert_equal(data, expected)
+    utils.gems_assert_equal(inverse, idx)
+    assert counts.shape == (0,) and counts.dtype == torch.int64
