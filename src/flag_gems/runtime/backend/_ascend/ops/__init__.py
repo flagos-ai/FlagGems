@@ -541,6 +541,7 @@ from .new_full import new_full
 from .new_ones import new_ones
 from .new_zeros import new_zeros
 from .nll_loss2d import nll_loss2d
+from .nll_loss2d_backward import nll_loss2d_backward
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nonzero_static import nonzero_static, nonzero_static_out
@@ -1283,6 +1284,7 @@ __all__ = [
     "new_ones",
     "new_zeros",
     "nll_loss2d",
+    "nll_loss2d_backward",
     "nonzero",
     "nonzero_numpy",
     "nonzero_static",
