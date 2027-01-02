@@ -93,7 +93,12 @@ def _inputs(dtype, layout):
 
 
 def _assert_exact(actual, expected):
-    actual = actual.cpu()
+    if flag_gems.vendor_name == "iluvatar" and actual.dtype == torch.float64:
+        # CoreX gathers non-dense doubles via a floating conversion. Copy
+        # the storage bits to keep the exact NaN, infinity and zero checks.
+        actual = actual.view(torch.int64).cpu().view(torch.float64)
+    else:
+        actual = actual.cpu()
     assert actual.shape == expected.shape
     assert actual.dtype == expected.dtype
     utils.gems_assert_equal(torch.isnan(actual), torch.isnan(expected))

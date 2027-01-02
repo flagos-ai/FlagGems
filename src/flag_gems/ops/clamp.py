@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
     FP8_STORAGE_DTYPES,
@@ -96,7 +97,9 @@ def clamp_bound_scalar(
 
 
 def _is_ascend_fp64(A):
-    return A.dtype == torch.float64 and A.device.type == "npu"
+    return A.dtype == torch.float64 and (
+        A.device.type == "npu" or runtime_device.vendor_name == "iluvatar"
+    )
 
 
 def _ascend_fp64_clamp_grad(grad_output, A, mini, maxi):
