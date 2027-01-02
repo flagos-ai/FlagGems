@@ -31,6 +31,8 @@ else:
 AVGPOOL2D_CONFIGS = [
     # 3x3 kernel, stride 2, padding 1
     ((4, 3, 32, 32), 3, 2, 1, False, True, None),
+    # Odd dimensions and a partial final output tile across channels.
+    ((3, 7, 7, 9), 3, 2, 1, False, True, None),
     # Test count_include_pad=False
     ((4, 3, 32, 32), 3, 2, 1, False, False, None),
     # Non-square kernel and stride

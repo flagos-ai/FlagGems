@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -305,6 +306,34 @@ def _parse_pool_params(kernel_size, stride, padding):
     return kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w
 
 
+@triton.jit
+def _avg_pool2d_flat(
+    X,
+    Y,
+    n,
+    H: tl.constexpr,
+    W: tl.constexpr,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Tile across planes so small feature maps do not launch a mostly
+    # empty program per channel. Padded lanes contribute zero to the sum.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    plane = i // (OH * OW)
+    row = i // OW % OH * 2 - 1
+    col = i % OW * 2 - 1
+    total = tl.zeros((BLOCK,), tl.float32)
+    for dh in tl.static_range(3):
+        for dw in tl.static_range(3):
+            r = row + dh
+            c = col + dw
+            valid = (i < n) & (r >= 0) & (r < H) & (c >= 0) & (c < W)
+            value = tl.load(X + (plane * H + r) * W + c, valid, 0)
+            total += value.to(tl.float32)
+    tl.store(Y + i, total / 9.0, i < n)
+
+
 def avg_pool2d(
     input: torch.Tensor,
     kernel_size,
@@ -340,6 +369,33 @@ def avg_pool2d(
     )
 
     if output.numel() == 0:
+        return output
+
+    if (
+        runtime.device.vendor_name == "iluvatar"
+        and kernel_h == kernel_w == 3
+        and stride_h == stride_w == 2
+        and padding_h == padding_w == 1
+        and not ceil_mode
+        and count_include_pad
+        and divisor_override is None
+        and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and not input.is_neg()
+        and 0 < input.numel() < 2**31
+    ):
+        block = 512
+        with runtime.torch_device_fn.device(input.device):
+            _avg_pool2d_flat[(triton.cdiv(output.numel(), block),)](
+                input,
+                output,
+                output.numel(),
+                in_h,
+                in_w,
+                out_h,
+                out_w,
+                block,
+                num_warps=4,
+            )
         return output
 
     grid = lambda meta: (
