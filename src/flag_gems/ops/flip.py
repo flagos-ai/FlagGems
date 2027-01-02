@@ -16,7 +16,9 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
@@ -47,6 +49,18 @@ def flip(A: torch.Tensor, dims) -> torch.Tensor:
     return _flip_impl(A, dims)
 
 
+@triton.jit
+def _reverse_prefix(src, dst, n, INNER: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    # Reverse the order of complete rows, keeping lanes within a row.
+    if INNER == 1:
+        j = n - 1 - i
+    else:
+        j = n - INNER - (i // INNER) * INNER + i % INNER
+    value = tl.load(src + j, i < n, 0)
+    tl.store(dst + i, value, i < n)
+
+
 def _flip_impl(A: torch.Tensor, dims) -> torch.Tensor:
     strides = list(A.stride())
     flip_dims_b = [False for _ in A.stride()]
@@ -70,6 +84,20 @@ def _flip_impl(A: torch.Tensor, dims) -> torch.Tensor:
     if n == 0 or A.numel() <= 1:
         return A.clone()
     out = torch.empty_like(A)
+    if (
+        runtime.device.vendor_name == "iluvatar"
+        and A.is_contiguous()
+        and not (A.is_neg() or A.is_conj() or A.is_complex())
+        and A.numel() < 2**31
+        and all(flip_dims_b[:n])
+        and not any(flip_dims_b[n:])
+    ):
+        # Leading contiguous dimensions collapse to one reversed axis.
+        with runtime.torch_device_fn.device(A.device):
+            _reverse_prefix[(triton.cdiv(A.numel(), 1024),)](
+                A, out, A.numel(), A.stride(n - 1), 1024
+            )
+        return out
     # a flipped view of A
     flipped_A = StridedBuffer(A, strides=strides, offset=offset)
 
