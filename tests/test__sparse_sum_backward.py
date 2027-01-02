@@ -45,14 +45,15 @@ from . import kernelgen_test_utils as tu
 
 
 def _ref(t):
-    """Reference oracle kept on CPU for Kunlunxin.
+    """Reference oracle kept on CPU for Kunlunxin and Ascend.
 
     The device-native ``aten::_sparse_sum_backward`` is unimplemented for many
-    inputs on this backend (``parallel_for failed: cudaErrorInvalidDeviceFunction``
-    for dim/summed-axis combinations), so the oracle runs on CPU there; upstream
-    keeps ``tu.to_reference`` unchanged (device reference on every other vendor).
+    inputs on Kunlunxin (``parallel_for failed: cudaErrorInvalidDeviceFunction``
+    for dim/summed-axis combinations) and is not registered on Ascend, so the
+    oracle runs on CPU there; upstream keeps ``tu.to_reference`` unchanged
+    (device reference on every other vendor).
     """
-    if flag_gems.vendor_name == "kunlunxin":
+    if flag_gems.vendor_name in ("kunlunxin", "ascend"):
         return tu.to_reference(t).cpu()
     return tu.to_reference(t)
 

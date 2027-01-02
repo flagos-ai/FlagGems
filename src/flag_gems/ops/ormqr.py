@@ -22,6 +22,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils.kernel_utils import copy_tensor
+from flag_gems.utils.vendor_utils import vendor_value
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -127,6 +129,14 @@ def ormqr_backward(a, tau, other, grad, left, transpose):
         s = tuple(x.stride())
         return s if left else (*s[:-2], s[-1], s[-2])
 
+    # Strided operands / upstream gradients can have even strides; Ascend's
+    # lowering miscomputes the reflector VJP in that layout, so materialize
+    # dense copies before launching the backward reflectors.
+    if not other.is_contiguous():
+        other = copy_tensor(other)
+    if not grad.is_contiguous():
+        grad = copy_tensor(grad)
+
     dt = torch.empty(tau.shape, dtype=tau.dtype, device=tau.device)
     da = zero_gradient(a)
     states = [other]
@@ -198,6 +208,13 @@ def ormqr_backward(a, tau, other, grad, left, transpose):
 
 
 logger = logging.getLogger(__name__)
+
+# The fused one-program-per-batch kernels materialise a BLOCK_M x BLOCK_N tile
+# in the unified buffer (64x64 already needs ~2x the 192 KiB limit on ascends,
+# BiShengIR: "ub overflow, requires 3178496 bits").  Above 32 the tiled
+# kernels keep every tile small while still being one launch per reflector.
+_FUSED_MAX_DIM = vendor_value(128, ascend=32)
+_TILED_BLOCK = vendor_value(128, ascend=32)
 
 
 # =============================================================================
@@ -562,7 +579,7 @@ def _apply_left(
     """Apply Householder reflectors from the left."""
     # Decide small vs large path based on max active region
     # For left: active_rows = M - i (max at i=0 is M), cols = N
-    use_small = M <= 128 and N <= 128
+    use_small = M <= _FUSED_MAX_DIM and N <= _FUSED_MAX_DIM
 
     if use_small:
         BLOCK_M = triton.next_power_of_2(M)
@@ -587,8 +604,8 @@ def _apply_left(
             )
     else:
         # Large matrix: tiled kernel, one launch per reflector
-        BLOCK_N = 128
-        BLOCK_M_INNER = 128
+        BLOCK_N = _TILED_BLOCK
+        BLOCK_M_INNER = _TILED_BLOCK
         for i in indices:
             num_col_tiles = triton.cdiv(N, BLOCK_N)
             grid = (num_col_tiles, B)
@@ -629,7 +646,7 @@ def _apply_right(
     stride_tb,
 ):
     """Apply Householder reflectors from the right."""
-    use_small = M <= 128 and N <= 128
+    use_small = M <= _FUSED_MAX_DIM and N <= _FUSED_MAX_DIM
 
     if use_small:
         BLOCK_M = triton.next_power_of_2(M)
@@ -654,8 +671,8 @@ def _apply_right(
             )
     else:
         # Large matrix: tiled kernel, one launch per reflector
-        BLOCK_M = 128
-        BLOCK_N_INNER = 128
+        BLOCK_M = _TILED_BLOCK
+        BLOCK_N_INNER = _TILED_BLOCK
         for i in indices:
             num_row_tiles = triton.cdiv(M, BLOCK_M)
             grid = (num_row_tiles, B)

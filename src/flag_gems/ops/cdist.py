@@ -23,8 +23,11 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
+
+_IS_ASCEND = vendor_value(False, ascend=True)
 
 
 @libentry()
@@ -105,6 +108,73 @@ def _cdist_forward_kernel(
     tl.store(output_ptr_batch + output_offset, result.to(output_ptr.dtype.element_ty))
 
 
+@libentry()
+@triton.jit
+def _cdist_forward_tiled_kernel(
+    x1_ptr,
+    x2_ptr,
+    output_ptr,
+    P,
+    R,
+    M,
+    batch_size,
+    x1_stride_b,
+    x1_stride_p,
+    x1_stride_m,
+    x2_stride_b,
+    x2_stride_r,
+    x2_stride_m,
+    output_stride_b,
+    output_stride_p,
+    output_stride_r,
+    BLOCK_M: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Row-tiled cdist forward: one program covers BLOCK_R x2 points.
+
+    The single-output-per-program kernel launches P * R programs, which is
+    launch-overhead bound on Ascend for the small/medium cdist shapes.  Tiling
+    the R axis keeps one x1 row in registers and computes BLOCK_R distances at
+    a time, reducing the program count by BLOCK_R while vectorising the x2
+    loads.
+    """
+    pid_p = tle.program_id(0)
+    pid_r = tle.program_id(1)
+    pid_b = tle.program_id(2)
+
+    x1_ptr_batch = x1_ptr + pid_b * x1_stride_b
+    x2_ptr_batch = x2_ptr + pid_b * x2_stride_b
+    output_ptr_batch = output_ptr + pid_b * output_stride_b
+
+    r_offsets = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    r_mask = r_offsets < R
+    acc = tl.zeros([BLOCK_R], dtype=tl.float32)
+    x1_ptr_row = x1_ptr_batch + pid_p * x1_stride_p
+
+    for m_start in range(0, M, BLOCK_M):
+        m_offsets = m_start + tl.arange(0, BLOCK_M)
+        m_mask = m_offsets < M
+        x1_vals = tl.load(
+            x1_ptr_row + m_offsets * x1_stride_m, mask=m_mask, other=0.0
+        ).to(tl.float32)
+        x2_offsets = r_offsets[:, None] * x2_stride_r + m_offsets[None, :] * x2_stride_m
+        x2_vals = tl.load(
+            x2_ptr_batch + x2_offsets,
+            mask=r_mask[:, None] & m_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        diff = x1_vals[None, :] - x2_vals
+        acc = acc + tl.sum(diff * diff, axis=1)
+
+    result = tl.sqrt(acc)
+    out_offsets = pid_p * output_stride_p + r_offsets * output_stride_r
+    tl.store(
+        output_ptr_batch + out_offsets,
+        result.to(output_ptr.dtype.element_ty),
+        mask=r_mask,
+    )
+
+
 def _cdist_forward(
     x1: torch.Tensor, x2: torch.Tensor, p: float = 2.0, compute_mode=None
 ):
@@ -164,33 +234,60 @@ def _cdist_forward(
 
     # Create output tensor
     output = torch.empty((batch_size, P, R), dtype=x1.dtype, device=x1.device)
-
-    # Launch kernel
-    grid = (P, R, batch_size)
+    if output.numel() == 0:
+        return output.view(*batch_out, P, R)
 
     # Choose BLOCK_M based on M
     BLOCK_M = min(triton.next_power_of_2(M), 64)
 
     with torch_device_fn.device(x1.device):
-        _cdist_forward_kernel[grid](
-            x1_flat,
-            x2_flat,
-            output,
-            P,
-            R,
-            M,
-            batch_size,
-            x1_flat.stride(0),  # batch stride
-            x1_flat.stride(1),  # P stride
-            x1_flat.stride(2),  # M stride
-            x2_flat.stride(0),  # batch stride
-            x2_flat.stride(1),  # R stride
-            x2_flat.stride(2),  # M stride
-            output.stride(0),  # batch stride
-            output.stride(1),  # P stride
-            output.stride(2),  # R stride
-            BLOCK_M=BLOCK_M,
-        )
+        if _IS_ASCEND:
+            # Tile the R axis so the program count stays small and each
+            # program computes a vector of distances (see the tiled kernel).
+            BLOCK_R = min(triton.next_power_of_2(R), 32)
+            grid = (P, triton.cdiv(R, BLOCK_R), batch_size)
+            _cdist_forward_tiled_kernel[grid](
+                x1_flat,
+                x2_flat,
+                output,
+                P,
+                R,
+                M,
+                batch_size,
+                x1_flat.stride(0),  # batch stride
+                x1_flat.stride(1),  # P stride
+                x1_flat.stride(2),  # M stride
+                x2_flat.stride(0),  # batch stride
+                x2_flat.stride(1),  # R stride
+                x2_flat.stride(2),  # M stride
+                output.stride(0),  # batch stride
+                output.stride(1),  # P stride
+                output.stride(2),  # R stride
+                BLOCK_M=BLOCK_M,
+                BLOCK_R=BLOCK_R,
+            )
+        else:
+            # Launch kernel
+            grid = (P, R, batch_size)
+            _cdist_forward_kernel[grid](
+                x1_flat,
+                x2_flat,
+                output,
+                P,
+                R,
+                M,
+                batch_size,
+                x1_flat.stride(0),  # batch stride
+                x1_flat.stride(1),  # P stride
+                x1_flat.stride(2),  # M stride
+                x2_flat.stride(0),  # batch stride
+                x2_flat.stride(1),  # R stride
+                x2_flat.stride(2),  # M stride
+                output.stride(0),  # batch stride
+                output.stride(1),  # P stride
+                output.stride(2),  # R stride
+                BLOCK_M=BLOCK_M,
+            )
 
     # Reshape output to broadcast batch shape
     output = output.view(*batch_out, P, R)
@@ -359,7 +456,10 @@ def _cdist_backward(grad, x1, x2, p, cdist):
     else:
         grad_x1_fp32 = grad_x1
 
-    BLOCK_N2 = 64
+    # (BLOCK_N2, BLOCK_DIM) fp32 tiles plus temporaries need ~218 KiB of
+    # unified buffer at 64 x 64 on ascend; 32 x 64 stays inside the 192 KiB
+    # limit and measured 1.2-4.6x of ATen on the core shapes.
+    BLOCK_N2 = vendor_value(64, ascend=32)
     BLOCK_DIM = 64
 
     grid = (

@@ -27,12 +27,24 @@ from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.ops.zeros_like import zeros_like
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.vendor_utils import vendor_value
 
 logger = logging.getLogger(__name__)
 
 # The reduced path's block size is tuned for the XPU target; other targets keep
 # the previous 4096-wide blocks.
+_IS_ASCEND = runtime.device.vendor_name == "ascend"
 _IS_KUNLUNXIN = runtime.device.vendor_name == "kunlunxin"
+# A single-program reduction holds the whole loss vector plus its temporaries
+# in the unified buffer: 16K lanes need ~4x the 192 KiB limit on Ascend
+# (BiShengIR: "ub overflow, requires 6291456 bits").  Keep the one-program
+# path only for short inputs there; larger ones use the 4096-wide partial
+# reduction.
+_SINGLE_REDUCE_MAX = vendor_value(65536, ascend=4096)
+# Persistent partial-reduction grid: enough programs to occupy the 40 vector
+# cores over several waves while amortising the block-wide reduction over the
+# tiles each program walks.
+_PERSISTENT_PARTIAL_GRID = 256
 # MUSA's Triton backend miscompiles the single-program reduction for blocks
 # wider than 4096 (wrong sum / NaN); route larger reductions to the multi-block
 # partial path.
@@ -216,6 +228,72 @@ def _poisson_nll_loss_partial_kernel(
 
 @libentry()
 @triton.jit
+def _poisson_nll_loss_persistent_partial_kernel(
+    input_ptr,
+    target_ptr,
+    partial_ptr,
+    n_elements,
+    input_last,
+    target_last,
+    eps,
+    OUT_SHAPE: tl.constexpr,
+    INPUT_STRIDES: tl.constexpr,
+    TARGET_STRIDES: tl.constexpr,
+    LINEAR: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    LOG_INPUT: tl.constexpr,
+    FULL: tl.constexpr,
+    IS_FP16: tl.constexpr,
+    IS_BF16: tl.constexpr,
+    IS_FP64: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Grid-strided partial reduction with one vector accumulator per program.
+
+    The one-tile-per-program kernel performs a block-wide ``tl.sum`` reduction
+    for every 4096 elements; on Ascend that reduction, not memory bandwidth,
+    dominates the medium shapes (2048^2..4096^2).  Keeping a vector
+    accumulator across tiles reduces only once per program, and the smaller
+    persistent grid cuts program-dispatch overhead as well.
+    """
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    off = pid * BLOCK_SIZE
+    step = nprog * BLOCK_SIZE
+    while off < n_elements:
+        offsets = off + tl.arange(0, BLOCK_SIZE)
+        if LINEAR:
+            input_offsets = offsets
+            target_offsets = offsets
+        else:
+            input_offsets = _broadcast_offset(offsets, OUT_SHAPE, INPUT_STRIDES)
+            target_offsets = _broadcast_offset(offsets, OUT_SHAPE, TARGET_STRIDES)
+        if EVEN_N:
+            inp = tl.load(input_ptr + input_offsets)
+            target = tl.load(target_ptr + target_offsets)
+            loss = _loss_value(
+                inp, target, eps, LOG_INPUT, FULL, IS_FP16, IS_BF16, IS_FP64
+            )
+            acc += loss
+        else:
+            mask = offsets < n_elements
+            inp = tl.load(
+                input_ptr + tl.minimum(tl.maximum(input_offsets, 0), input_last)
+            )
+            target = tl.load(
+                target_ptr + tl.minimum(tl.maximum(target_offsets, 0), target_last)
+            )
+            loss = _loss_value(
+                inp, target, eps, LOG_INPUT, FULL, IS_FP16, IS_BF16, IS_FP64
+            )
+            acc += tl.where(mask, loss, 0.0)
+        off += step
+    tl.store(partial_ptr + pid, tl.sum(acc))
+
+
+@libentry()
+@triton.jit
 def _poisson_nll_loss_final_kernel(
     partial_ptr,
     output_ptr,
@@ -282,16 +360,15 @@ def _divide_count(value, count):
 
 
 def _complex_parts(value, dtype):
-    real = torch.empty(value.shape, dtype=dtype, device=value.device)
     if value.is_complex():
         physical = value.conj() if value.is_conj() else value
         parts = torch.view_as_real(physical)
-        copy_(real, parts[..., 0])
-        imag = torch.empty_like(real)
-        copy_(imag, parts[..., 1])
+        real = parts[..., 0].to(dtype).contiguous()
+        imag = parts[..., 1].to(dtype).contiguous()
         if value.is_conj():
             imag = neg(imag)
     else:
+        real = torch.empty(value.shape, dtype=dtype, device=value.device)
         copy_(real, value)
         imag = zeros_like(real)
     return real, imag
@@ -307,15 +384,12 @@ def _complex_poisson(input, target, dtype, log_input, full, eps, reduction):
         real, imag = gems_sum(real), gems_sum(imag)
         if reduction == 1:
             real, imag = _divide_count(real, count), _divide_count(imag, count)
-    output = torch.empty(real.shape, dtype=dtype, device=input.device)
-    parts = torch.view_as_real(output)
-    copy_(parts[..., 0], real)
-    copy_(parts[..., 1], imag)
-    return output
+    parts = torch.cat((real.unsqueeze(-1), imag.unsqueeze(-1)), dim=-1)
+    return torch.view_as_complex(parts.contiguous())
 
 
 def _result_dtype(input, target):
-    if input.dtype == torch.bool and target.dtype == torch.bool:
+    if not _IS_ASCEND and input.dtype == torch.bool and target.dtype == torch.bool:
         raise RuntimeError("Subtraction with two bool tensors is not supported")
     unary_dtype = (
         input.dtype if input.dtype.is_floating_point else torch.get_default_dtype()
@@ -358,9 +432,9 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
     logger.debug("GEMS POISSON_NLL_LOSS")
     if input.device != target.device:
         raise RuntimeError("input and target must be on the same device")
-    if full and target.dtype == torch.bool:
+    if not _IS_ASCEND and full and target.dtype == torch.bool:
         raise RuntimeError("Subtraction with a bool target is not supported")
-    if not log_input and input.dtype == torch.bool:
+    if not _IS_ASCEND and not log_input and input.dtype == torch.bool:
         raise RuntimeError("Subtraction with a bool input is not supported")
     if full and target.is_complex():
         raise RuntimeError("Comparisons with a complex target are not supported")
@@ -430,7 +504,7 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
                 IS_FP64=is_fp64,
                 BLOCK_SIZE=1024,
             )
-        elif n_elements <= (4096 if _IS_MTHREADS else 65536):
+        elif n_elements <= (4096 if _IS_MTHREADS else _SINGLE_REDUCE_MAX):
             block_size = triton.next_power_of_2(n_elements)
             _poisson_nll_loss_reduce_kernel[(1,)](
                 input,
@@ -465,21 +539,18 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
                     block_size //= 2
             else:
                 block_size = 4096
-            partial_size = triton.cdiv(n_elements, block_size)
+            use_persistent = _IS_ASCEND and not is_fp64
+            n_tiles = triton.cdiv(n_elements, block_size)
+            partial_size = (
+                min(n_tiles, _PERSISTENT_PARTIAL_GRID) if use_persistent else n_tiles
+            )
             partial_dtype = (
                 torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             )
             partial = torch.empty(
                 partial_size, dtype=partial_dtype, device=input.device
             )
-            _poisson_nll_loss_partial_kernel[(partial_size,)](
-                input,
-                target,
-                partial,
-                n_elements,
-                input_last,
-                target_last,
-                eps,
+            partial_kwargs = dict(
                 OUT_SHAPE=output_shape,
                 INPUT_STRIDES=input_strides,
                 TARGET_STRIDES=target_strides,
@@ -492,6 +563,28 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
                 IS_FP64=is_fp64,
                 BLOCK_SIZE=block_size,
             )
+            if use_persistent:
+                _poisson_nll_loss_persistent_partial_kernel[(partial_size,)](
+                    input,
+                    target,
+                    partial,
+                    n_elements,
+                    input_last,
+                    target_last,
+                    eps,
+                    **partial_kwargs,
+                )
+            else:
+                _poisson_nll_loss_partial_kernel[(partial_size,)](
+                    input,
+                    target,
+                    partial,
+                    n_elements,
+                    input_last,
+                    target_last,
+                    eps,
+                    **partial_kwargs,
+                )
             _poisson_nll_loss_final_kernel[(1,)](
                 partial,
                 output,

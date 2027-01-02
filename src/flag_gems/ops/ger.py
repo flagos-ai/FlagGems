@@ -37,6 +37,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.vendor_utils import vendor_value
+
 logger = logging.getLogger(__name__)
 
 _FP8_DTYPES = (
@@ -49,6 +51,74 @@ _FP8_DTYPES = (
 _BLOCK_M = 64
 _BLOCK_N = 64
 _BLOCK_R = 128
+# The complex forward/backward kernels hold four fp32 output tiles plus the
+# operand broadcasts live: on ascend the 64x64 / 64x128 tiles overflow the
+# 192 KiB unified buffer (BiShengIR: "ub overflow, requires 3211264 /
+# 4284416 bits"), and the 32x32 backward tile still needs 1884160 bits; 32x16
+# fits.  The real paths keep the full-size tiles.
+_BLOCK_C64_M = vendor_value(64, ascend=32)
+_BLOCK_C64_N = vendor_value(64, ascend=32)
+_BLOCK_BWD_C64 = vendor_value(128, ascend=16)
+_IS_ASCEND = vendor_value(False, ascend=True)
+_ASCEND_MUL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+@triton.jit
+def _ger_tile_ascend_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Ascend 2-D tile kernel with the output row stride as a constexpr.
+
+    Making N constexpr is what lets the Ascend backend fold the row offset
+    and emit wide vector stores; with N as a runtime scalar the same tile was
+    ~2x slower.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_mask = rows < M
+    col_mask = cols < N
+    av = tl.load(a_ptr + rows, mask=row_mask, other=0.0)
+    bv = tl.load(b_ptr + cols, mask=col_mask, other=0.0)
+    prod = av[:, None] * bv[None, :]
+    tl.store(
+        o_ptr + rows[:, None] * N + cols[None, :],
+        prod,
+        mask=row_mask[:, None] & col_mask[None, :],
+    )
+
+
+@triton.jit
+def _ger_1d_kernel(
+    a_ptr,
+    b_ptr,
+    o_ptr,
+    n,
+    sa,
+    sb,
+    N_IS_1: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Outer product with one operand of length 1 (flat 1-D output)."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    if N_IS_1:
+        av = tl.load(a_ptr + offs * sa, mask=mask, other=0.0)
+        bv = tl.load(b_ptr)
+        prod = av * bv
+    else:
+        bv = tl.load(b_ptr + offs * sb, mask=mask, other=0.0)
+        av = tl.load(a_ptr)
+        prod = av * bv
+    tl.store(o_ptr + offs, prod, mask=mask)
 
 
 @triton.jit
@@ -299,8 +369,41 @@ def _forward_config(itemsize, M, N):
 def _launch(a, b, out):
     M = a.shape[0]
     N = b.shape[0]
+    if _IS_ASCEND and out.is_contiguous() and a.dtype in _ASCEND_MUL_DTYPES:
+        if M == 0 or N == 0:
+            return out
+        if M == 1 or N == 1:
+            n = max(M, N)
+            block = min(triton.next_power_of_2(n), 1024)
+            _ger_1d_kernel[(triton.cdiv(n, block),)](
+                a,
+                b,
+                out,
+                n,
+                a.stride(0),
+                b.stride(0),
+                N_IS_1=(N == 1),
+                BLOCK=block,
+            )
+            return out
+        if a.stride(0) == 1 and b.stride(0) == 1:
+            block_m = 128
+            block_n = 128
+            grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+            _ger_tile_ascend_kernel[grid](
+                a,
+                b,
+                out,
+                M,
+                N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+            )
+            return out
     if out.is_complex():
-        grid = (triton.cdiv(M, _BLOCK_M), triton.cdiv(N, _BLOCK_N))
+        cm = _BLOCK_C64_M
+        cn = _BLOCK_C64_N
+        grid = (triton.cdiv(M, cm), triton.cdiv(N, cn))
         av = torch.view_as_real(a)
         bv = torch.view_as_real(b)
         ov = torch.view_as_real(out)
@@ -314,12 +417,21 @@ def _launch(a, b, out):
             bv.stride(0),
             ov.stride(0),
             ov.stride(1),
-            BLOCK_M=_BLOCK_M,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_M=cm,
+            BLOCK_N=cn,
         )
     else:
         bm, bn, nw = _forward_config(a.element_size(), M, N)
         no_mask = (M % bm == 0) and (N % bn == 0)
+        if (
+            vendor_value(False, ascend=True)
+            and a.dtype == torch.bfloat16
+            and not no_mask
+        ):
+            # The masked bf16 path keeps the fp32-upcast mask temporaries
+            # live: on ascend 64x64 needs 2048 kbit against the 1572 kbit
+            # limit; the 32-wide tile fits.
+            bn = _BLOCK_C64_N
         swizzle = M * N >= (1 << 22)
         if swizzle:
             grid = (triton.cdiv(N, bn), triton.cdiv(M, bm))
@@ -349,12 +461,14 @@ def _backward(a, b, grad_out, da, db):
     N = b.shape[0]
     high = a.dtype == torch.float64
     if a.is_complex():
+        bm = _BLOCK_C64_M
+        br = _BLOCK_BWD_C64
         gv = torch.view_as_real(grad_out)
         av = torch.view_as_real(a)
         bv = torch.view_as_real(b)
         dav = torch.view_as_real(da)
         dbv = torch.view_as_real(db)
-        _ger_bwd_a_c64[(triton.cdiv(M, _BLOCK_M),)](
+        _ger_bwd_a_c64[(triton.cdiv(M, bm),)](
             gv,
             bv,
             dav,
@@ -363,10 +477,10 @@ def _backward(a, b, grad_out, da, db):
             gv.stride(0),
             gv.stride(1),
             bv.stride(0),
-            BLOCK_M=_BLOCK_M,
-            BLOCK_R=_BLOCK_R,
+            BLOCK_M=bm,
+            BLOCK_R=br,
         )
-        _ger_bwd_b_c64[(triton.cdiv(N, _BLOCK_M),)](
+        _ger_bwd_b_c64[(triton.cdiv(N, bm),)](
             gv,
             av,
             dbv,
@@ -375,8 +489,8 @@ def _backward(a, b, grad_out, da, db):
             gv.stride(0),
             gv.stride(1),
             av.stride(0),
-            BLOCK_N=_BLOCK_M,
-            BLOCK_R=_BLOCK_R,
+            BLOCK_N=bm,
+            BLOCK_R=br,
         )
     else:
         _ger_bwd_a[(triton.cdiv(M, _BLOCK_M),)](

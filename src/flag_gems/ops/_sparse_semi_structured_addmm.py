@@ -36,6 +36,17 @@ if runtime.device.vendor_name == "metax":
             num_warps=4,
         ),
     ]
+elif runtime.device.vendor_name == "ascend":
+    # The 32x32x32 tile keeps a (M, K, N) dequantization working set of
+    # ~2.8 Mbit and overflows Ascend's 192 KiB unified buffer (BiShengIR:
+    # "ub overflow, requires 2772992 bits"); 16x16x16 fits.
+    SPARSE_ADDMM_CONFIGS = [
+        triton.Config(
+            {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 16},
+            num_stages=1,
+            num_warps=4,
+        ),
+    ]
 else:
     SPARSE_ADDMM_CONFIGS = runtime.get_tuned_config("sparse_semi_structured_addmm")
 

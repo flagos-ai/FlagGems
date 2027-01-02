@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -89,6 +90,7 @@ def _weight_int4pack_mm_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     """
     Int4 quantized matrix multiplication kernel.
@@ -100,6 +102,9 @@ def _weight_int4pack_mm_kernel(
     `tl.dot`, so the multiply runs on tensor cores. Two int4 values share a byte
     (k = 2j is the low nibble, k = 2j + 1 the high one), so each nibble is
     decoded over its own half-width fragment and `tl.join` interleaves them back.
+    On Ascend (``ASCEND=True``) the K lanes are decoded directly instead: CANN
+    9.1.1's ConvertLinalgIRToBinary aborts with "getIndexingMaps not
+    implemented" when lowering the join/permute/reshape chain.
     """
     pid = tle.program_id(0)
     grid_n = tl.cdiv(N, BLOCK_N)
@@ -120,55 +125,89 @@ def _weight_int4pack_mm_kernel(
             other=0.0,
         )
 
-        # One byte per two K positions, laid out [BLOCK_K // 2, BLOCK_N].
-        byte_idx = k0 // 2 + offs_kp
-        packed = tl.load(
-            mat2_ptr + offs_n[None, :] * stride_mn + byte_idx[:, None] * stride_mk,
-            mask=(offs_n[None, :] < N) & (byte_idx[:, None] < K2),
-            other=0,
-        )
+        if ASCEND:
+            # Decode every K lane directly. Adjacent lanes share one byte and
+            # pick their nibble from the lane parity, so the weight stays in
+            # its final [BLOCK_K, BLOCK_N] layout with no join/permute/reshape.
+            k_idx = offs_k[:, None]
+            n_idx = offs_n[None, :]
+            k_mask = k_idx < K
+            n_mask = n_idx < N
+            byte_idx = k_idx // 2
+            packed = tl.load(
+                mat2_ptr + n_idx * stride_mn + byte_idx * stride_mk,
+                mask=k_mask & n_mask,
+                other=0,
+            )
+            nibble = tl.where(
+                (k_idx & 1) == 0,
+                packed & 0xF,
+                (packed >> 4) & 0xF,
+            )
+            group = k_idx // qGroupSize
+            scale = tl.load(
+                qScale_ptr + group * stride_sg + n_idx * stride_sn,
+                mask=k_mask & n_mask,
+                other=1.0,
+            ).to(tl.float32)
+            zero = tl.load(
+                qZeros_ptr + group * stride_zg + n_idx * stride_zn,
+                mask=k_mask & n_mask,
+                other=0.0,
+            ).to(tl.float32)
+            w = ((nibble.to(tl.float32) - zero) * scale).to(A_ptr.dtype.element_ty)
+        else:
+            # One byte per two K positions, laid out [BLOCK_K // 2, BLOCK_N].
+            byte_idx = k0 // 2 + offs_kp
+            packed = tl.load(
+                mat2_ptr + offs_n[None, :] * stride_mn + byte_idx[:, None] * stride_mk,
+                mask=(offs_n[None, :] < N) & (byte_idx[:, None] < K2),
+                other=0,
+            )
 
-        # Each nibble carries its own K index, so each gets its own group. They
-        # coincide whenever qGroupSize is even, but deriving both keeps the
-        # kernel correct for any group size.
-        k_low = 2 * byte_idx
-        k_high = k_low + 1
-        n_mask = offs_n[None, :] < N
+            # Each nibble carries its own K index, so each gets its own group.
+            # They coincide whenever qGroupSize is even, but deriving both
+            # keeps the kernel correct for any group size.
+            k_low = 2 * byte_idx
+            k_high = k_low + 1
+            n_mask = offs_n[None, :] < N
 
-        group_low = k_low[:, None] // qGroupSize
-        scale_low = tl.load(
-            qScale_ptr + group_low * stride_sg + offs_n[None, :] * stride_sn,
-            mask=n_mask & (k_low[:, None] < K),
-            other=1.0,
-        ).to(tl.float32)
-        zero_low = tl.load(
-            qZeros_ptr + group_low * stride_zg + offs_n[None, :] * stride_zn,
-            mask=n_mask & (k_low[:, None] < K),
-            other=0.0,
-        ).to(tl.float32)
-        low = (((packed & 0xF).to(tl.float32) - zero_low) * scale_low).to(
-            A_ptr.dtype.element_ty
-        )
+            group_low = k_low[:, None] // qGroupSize
+            scale_low = tl.load(
+                qScale_ptr + group_low * stride_sg + offs_n[None, :] * stride_sn,
+                mask=n_mask & (k_low[:, None] < K),
+                other=1.0,
+            ).to(tl.float32)
+            zero_low = tl.load(
+                qZeros_ptr + group_low * stride_zg + offs_n[None, :] * stride_zn,
+                mask=n_mask & (k_low[:, None] < K),
+                other=0.0,
+            ).to(tl.float32)
+            low = (((packed & 0xF).to(tl.float32) - zero_low) * scale_low).to(
+                A_ptr.dtype.element_ty
+            )
 
-        group_high = k_high[:, None] // qGroupSize
-        scale_high = tl.load(
-            qScale_ptr + group_high * stride_sg + offs_n[None, :] * stride_sn,
-            mask=n_mask & (k_high[:, None] < K),
-            other=1.0,
-        ).to(tl.float32)
-        zero_high = tl.load(
-            qZeros_ptr + group_high * stride_zg + offs_n[None, :] * stride_zn,
-            mask=n_mask & (k_high[:, None] < K),
-            other=0.0,
-        ).to(tl.float32)
-        high = ((((packed >> 4) & 0xF).to(tl.float32) - zero_high) * scale_high).to(
-            A_ptr.dtype.element_ty
-        )
+            group_high = k_high[:, None] // qGroupSize
+            scale_high = tl.load(
+                qScale_ptr + group_high * stride_sg + offs_n[None, :] * stride_sn,
+                mask=n_mask & (k_high[:, None] < K),
+                other=1.0,
+            ).to(tl.float32)
+            zero_high = tl.load(
+                qZeros_ptr + group_high * stride_zg + offs_n[None, :] * stride_zn,
+                mask=n_mask & (k_high[:, None] < K),
+                other=0.0,
+            ).to(tl.float32)
+            high = ((((packed >> 4) & 0xF).to(tl.float32) - zero_high) * scale_high).to(
+                A_ptr.dtype.element_ty
+            )
 
-        # (BLOCK_K // 2, BLOCK_N) x2 -> (BLOCK_K, BLOCK_N), interleaved on K.
-        # Keep the cast above the join: an elementwise op between the join and
-        # the dot blocks the fold that lets the mma see one wide operand.
-        w = tl.reshape(tl.permute(tl.join(low, high), (0, 2, 1)), (BLOCK_K, BLOCK_N))
+            # (BLOCK_K // 2, BLOCK_N) x2 -> (BLOCK_K, BLOCK_N), interleaved on K.
+            # Keep the cast above the join: an elementwise op between the join
+            # and the dot blocks the fold that lets the mma see one wide operand.
+            w = tl.reshape(
+                tl.permute(tl.join(low, high), (0, 2, 1)), (BLOCK_K, BLOCK_N)
+            )
 
         acc = tl.dot(a, w, acc=acc)
 
@@ -229,6 +268,17 @@ def _weight_int4pack_mm_with_scales_and_zeros(
     # Two int4 values share a byte, so BLOCK_K has to be even; 64 also keeps a
     # whole number of native mma K steps for both fp16 and bf16.
     BLOCK_K = 64
+    # On ascend the join/permute/reshape dequantization overflows the 192 KiB
+    # unified buffer at (16, 32, 32) (BiShengIR: "ub overflow, requires 1974272
+    # bits") and crashes CANN 9.1.1's ConvertLinalgIRToBinary ("getIndexingMaps
+    # not implemented"). The kernel therefore decodes K lanes directly on
+    # ascend, where (16, 32, 32) fits the buffer and keeps small test shapes in
+    # a single program per output tile.
+    is_ascend = runtime_device.vendor_name == "ascend"
+    if is_ascend:
+        BLOCK_M = 16
+        BLOCK_N = 32
+        BLOCK_K = 32
     grid = lambda META: (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
 
     with torch_device_fn.device(A.device):
@@ -257,6 +307,7 @@ def _weight_int4pack_mm_with_scales_and_zeros(
             BLOCK_M=BLOCK_M,
             BLOCK_N=BLOCK_N,
             BLOCK_K=BLOCK_K,
+            ASCEND=is_ascend,
         )
 
     return C

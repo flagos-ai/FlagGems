@@ -85,6 +85,11 @@ class WeightInt4packMmWithScalesAndZerosBenchmark(base.Benchmark):
             return
 
         self.init_user_config()
+        # This benchmark overrides run(), so mirror Benchmark.run()'s
+        # dispatch: without it --kernel-check leaves kernel_check_records
+        # empty and pytest_sessionfinish fails the run with no diagnostic.
+        if getattr(Config, "kernel_check", False):
+            return self._run_kernel_check_cases()
         for dtype in self.to_bench_dtypes:
             metrics = []
             input_iter = self.get_input_iter(dtype)

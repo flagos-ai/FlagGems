@@ -26,12 +26,16 @@ from . import base, consts
 # reused here: the cartesian product of three 1024-long vectors would already
 # allocate 2**30 rows.
 CARTESIAN_PROD_SHAPES = [
-    (4096,),
+    # Multi-tensor shapes must come first: the single-tensor form below is a
+    # pass-through (both torch and FlagGems return the input unchanged), so it
+    # launches no device kernel. --kernel-check profiles the first shape only,
+    # and would otherwise report cartesian_prod as having no device kernel.
     (1024, 1024),
     (64, 64, 64),
     (32, 256, 32),
     (16, 128, 64, 16),
     (4, 512, 8, 256),
+    (4096,),
 ]
 
 

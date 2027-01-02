@@ -59,7 +59,14 @@ from flag_gems.ops._sparse_log_softmax import (
     _strides,
     triton_coalesce,
 )
-from flag_gems.ops.sort import sort
+
+
+def _vendor_sort(*args, **kwargs):
+    """Resolve ``sort`` through the vendor-aware ``flag_gems`` namespace."""
+    import flag_gems
+
+    return flag_gems.sort(*args, **kwargs)
+
 
 logger = logging.getLogger(__name__)
 
@@ -834,7 +841,7 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
                 if ordered_groups:
                     sorted_y_keys = y_keys
                 else:
-                    sorted_y_keys, perm_y = sort(y_keys)
+                    sorted_y_keys, perm_y = _vendor_sort(y_keys)
                 slot_sorted, _, ngroups = _ssbd_boundaries(sorted_y_keys)
                 s_buf = torch.zeros(ngroups, dtype=result_flat.dtype, device=device)
                 if ordered_groups:
