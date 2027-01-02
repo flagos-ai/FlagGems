@@ -16,6 +16,7 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -39,26 +40,63 @@ config_large = CodeGenConfig(
     32,
     True,
     prefer_1d_tile=True,
-    unroll_num=16,
+    unroll_num=8,
 )
+
+
+@triton.jit
+def _bitwise_left_shift(a, b):
+    # ATen defines out-of-range shift counts (count >= dtype bit width, or
+    # negative) as 0. The device shift instruction instead wraps the count
+    # modulo the register width, so a count of e.g. 32 on int8/int16/int32
+    # would yield `a` instead of 0. Mask those lanes explicitly and keep the
+    # hardware result for in-range counts (which matches ATen's truncation).
+    # Used by the launch-bound small path and the scalar variants, where the
+    # branchless `where` is cheap enough.
+    num_bits: tl.constexpr = a.dtype.primitive_bitwidth
+    return tl.where((b >= 0) & (b < num_bits), a << b, 0)
+
+
+@triton.jit
+def _bitwise_left_shift_large(a, b):
+    # Large tensors on XPU are instruction-bound rather than bandwidth-bound:
+    # a compare+select nearly doubles the kernel time. Use formulations that
+    # avoid the select on the hot path while keeping ATen's out-of-range
+    # semantics (count >= bit width or negative -> 0).
+    num_bits: tl.constexpr = a.dtype.primitive_bitwidth
+    if num_bits == 8:
+        # min() maps every out-of-range count (negative counts bitcast to a
+        # large unsigned value) to 8; shifting by the full 8 bits in the wider
+        # int16 leaves no low bits, so the truncation back to int8 yields 0.
+        shift = tl.minimum(b.to(tl.uint8, bitcast=True), 8).to(tl.int16)
+        return (a.to(tl.int16) << shift).to(tl.int8)
+    elif num_bits == 16:
+        shift = tl.minimum(b.to(tl.uint16, bitcast=True), 16).to(tl.int32)
+        return (a.to(tl.int32) << shift).to(tl.int16)
+    elif num_bits == 32:
+        valid = (b.to(tl.uint32, bitcast=True) < 32).to(tl.int32)
+        return (a << b) & (-valid)
+    else:
+        valid = (b.to(tl.uint64, bitcast=True) < 64).to(tl.int64)
+        return (a << b) & (-valid)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_left_shift_kernel(a, b):
-    return a << b
+    return _bitwise_left_shift(a, b)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_small)
 @triton.jit
 def bitwise_left_shift_small(a, b):
-    return a << b
+    return _bitwise_left_shift(a, b)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_large)
 @triton.jit
 def bitwise_left_shift_large(a, b):
-    return a << b
+    return _bitwise_left_shift_large(a, b)
 
 
 @pointwise_dynamic(
@@ -68,7 +106,7 @@ def bitwise_left_shift_large(a, b):
 )
 @triton.jit
 def bitwise_left_shift_scalar_small(a, b):
-    return a << b
+    return _bitwise_left_shift(a, b)
 
 
 @pointwise_dynamic(
@@ -78,7 +116,7 @@ def bitwise_left_shift_scalar_small(a, b):
 )
 @triton.jit
 def bitwise_left_shift_scalar_large(a, b):
-    return a << b
+    return _bitwise_left_shift(a, b)
 
 
 def _left_shift_kernel(a, b, *, out=None, out0=None):

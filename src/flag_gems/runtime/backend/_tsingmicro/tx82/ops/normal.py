@@ -148,7 +148,7 @@ def normal_float_tensor(mean, std, *, generator=None):
 
 
 def normal_(self, mean=0, std=1, *, generator=None):
-    logger.debug("GEMS_TSINGMICRO NORMAL_")
+    logger.debug("GEMS_TSINGMICRO_TX82 NORMAL_")
     shape = self.shape
     device = self.device
     self = normal_distribution(shape, device, generator=None, out=self)

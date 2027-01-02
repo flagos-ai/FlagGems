@@ -52,7 +52,7 @@ def channel_shuffle_kernel(
     tl.store(out_ptr + dst_base + offs, val, mask=mask)
 
 
-def channel_shuffle(input: torch.Tensor, groups: int) -> torch.Tensor:
+def _channel_shuffle_forward(input: torch.Tensor, groups: int) -> torch.Tensor:
     logger.debug("GEMS_KUNLUNXIN CHANNEL_SHUFFLE")
 
     x = input
@@ -88,3 +88,36 @@ def channel_shuffle(input: torch.Tensor, groups: int) -> torch.Tensor:
             I64=x.numel() >= 2**31,
         )
     return out
+
+
+class _ChannelShuffleFunction(torch.autograd.Function):
+    """First-order autograd rule for the KLX row-copy kernel.
+
+    The vendor override used to return a raw kernel output, which dropped the
+    ``grad_fn`` contract the generic implementation provides (and that the
+    master backward tests require).  ``channel_shuffle`` is a pure permutation:
+    the input gradient is the inverse permutation of the incoming gradient,
+    i.e. the same kernel with ``C // groups`` groups.
+
+    ``once_differentiable`` keeps the upstream first-order contract: a
+    second-order call raises instead of silently returning an untracked tensor.
+    """
+
+    @staticmethod
+    def forward(ctx, input, groups):
+        out = _channel_shuffle_forward(input, groups)
+        ctx.inverse_groups = input.shape[1] // int(groups)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        return _channel_shuffle_forward(grad, ctx.inverse_groups), None
+
+
+def channel_shuffle(input: torch.Tensor, groups: int) -> torch.Tensor:
+    logger.debug("GEMS_KUNLUNXIN CHANNEL_SHUFFLE")
+
+    if torch.is_grad_enabled() and input.requires_grad:
+        return _ChannelShuffleFunction.apply(input, groups)
+    return _channel_shuffle_forward(input, groups)

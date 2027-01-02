@@ -32,6 +32,81 @@ from .flash_kernel import keep
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _transpose_attn_value(V, VT, N, HEAD_DIM: tl.constexpr, TILE: tl.constexpr):
+    # V is reused by every query block. Pack it once to make the reduction
+    # dimension of the second dot contiguous on wave64.
+    base = tl.program_id(2).to(tl.int64) * N * HEAD_DIM
+    rows = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    value = tl.load(V + base + rows[:, None] * HEAD_DIM + cols[None, :])
+    tl.store(VT + base + cols[:, None] * N + rows[None, :], tl.trans(value))
+
+
+@triton.jit
+def _dense_attn_fwd(
+    Q,
+    K,
+    VT,
+    Out,
+    M,
+    scale_log2,
+    N,
+    HEAD_DIM: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    # Each program owns complete query rows. Move the base pointers once so
+    # that tile-local addressing stays 32-bit even for large batches.
+    head = tl.program_id(1).to(tl.int64)
+    base = head * N * HEAD_DIM
+    Q += base
+    K += base
+    VT += base
+    Out += base
+    block = tl.program_id(0)
+    if CAUSAL:
+        block = N // BLOCK_M - 1 - block
+    rows = block * BLOCK_M + tl.arange(0, BLOCK_M)
+    features = tl.arange(0, HEAD_DIM)
+    offsets = rows[:, None] * HEAD_DIM + features[None, :]
+    q = tl.load(Q + offsets)
+    acc = tl.zeros((BLOCK_M, HEAD_DIM), tl.float32)
+    maximum = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+    total = tl.zeros((BLOCK_M,), tl.float32)
+
+    limit = (block + 1) * BLOCK_M if CAUSAL else N
+    cols = tl.arange(0, BLOCK_N)
+    k_ptrs = K + cols[:, None] * HEAD_DIM + features[None, :]
+    v_ptrs = VT + features[:, None] * N + cols[None, :]
+    k = tl.load(k_ptrs)
+    vt = tl.load(v_ptrs)
+    for start in range(0, limit, BLOCK_N):
+        # Overlap the next pair of loads with both dot products. Clamp the
+        # prefetch on the last iteration to keep all addresses in bounds.
+        next_start = tl.minimum(start + BLOCK_N, limit - BLOCK_N)
+        next_k = tl.load(k_ptrs + next_start * HEAD_DIM)
+        next_vt = tl.load(v_ptrs + next_start)
+        scores = tl.dot(q, tl.trans(k))
+        if CAUSAL:
+            scores = tl.where(
+                rows[:, None] >= start + cols[None, :], scores, -float("inf")
+            )
+        # The caller guarantees a positive scale.
+        new_max = tl.maximum(maximum, tl.max(scores, 1) * scale_log2)
+        probs = tl.math.exp2(scores * scale_log2 - new_max[:, None])
+        alpha = tl.math.exp2(maximum - new_max)
+        total = total * alpha + tl.sum(probs, 1)
+        acc = tl.dot(probs.to(vt.dtype), tl.trans(vt), acc * alpha[:, None])
+        maximum = new_max
+        k = next_k
+        vt = next_vt
+    tl.store(Out + offsets, acc * (1.0 / total)[:, None])
+    # The existing backward kernel consumes base-2 log-sum-exp.
+    tl.store(M + head * N + rows, maximum + tl.math.log2(total))
+
+
 # Modified from Triton tutorial: https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html
 @triton.jit
 def _attn_fwd_inner(
@@ -894,6 +969,50 @@ def scaled_dot_product_attention_forward(
     )
 
     with torch_device_fn.device(query.device):
+        seq_len = query.shape[2]
+        if (
+            attn_mask is None
+            and query.ndim == 4
+            and query.shape == key.shape == value.shape
+            and query.dtype == key.dtype == value.dtype
+            and query.dtype in (torch.float16, torch.bfloat16)
+            and HEAD_DIM_K in (64, 128)
+            and 1024 <= seq_len < (1 << 31) // HEAD_DIM_K
+            and seq_len % 128 == 0
+            and 0 < query.shape[0] * q_head_num <= 65535
+            and query.is_contiguous()
+            and key.is_contiguous()
+            and value.is_contiguous()
+            and isinstance(sm_scale, float)
+            and sm_scale > 0
+            and triton.runtime.driver.active.get_current_target().arch == "gfx936"
+        ):
+            heads = query.shape[0] * q_head_num
+            packed = torch.empty_like(value)
+            _transpose_attn_value[(seq_len // 64, HEAD_DIM_K // 64, heads)](
+                value, packed, seq_len, HEAD_DIM_K, 64, num_warps=4, num_stages=1
+            )
+            block_m, block_n = (64, 64) if is_causal else (128, 32)
+            _dense_attn_fwd[(seq_len // block_m, heads)](
+                query,
+                key,
+                packed,
+                o,
+                M,
+                sm_scale * math.log2(math.e),
+                seq_len,
+                HEAD_DIM_K,
+                is_causal,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=4,
+                num_stages=1,
+                matrix_instr_nonkdim=16,
+                kpack=2 if is_causal else 1,
+                sched_latency="none" if is_causal else "mmac5-ds10",
+            )
+            return o, M
+
         _attn_fwd[grid](
             query,
             key,
@@ -1129,6 +1248,30 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa=False,
 ):
+    # The Hygon kernel below is specialised for a small set of head dims. Model
+    # code routinely slices projections to dims outside that set (the mask
+    # broadcast tests use 72), and rejecting them outright breaks otherwise
+    # valid SDLA calls. Fall back to the generic Triton implementation, which
+    # pads the head axis to the next power of two and masks the padding, so any
+    # head dim runs. Keep the fallback at the public entry point so the whole
+    # autograd Function (forward and backward) comes from the generic module;
+    # mixing a generic forward with the specialised backward would misinterpret
+    # its log-sum-exp buffer.
+    if query.shape[-1] not in (16, 32, 64, 128, 256):
+        from flag_gems.ops.attention import (
+            scaled_dot_product_attention as _generic_sdpa,
+        )
+
+        return _generic_sdpa(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            scale,
+            enable_gqa,
+        )
     return ScaleDotProductAttention.apply(
         query,
         key,

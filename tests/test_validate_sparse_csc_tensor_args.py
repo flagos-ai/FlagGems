@@ -90,10 +90,6 @@ def test_validate_sparse_csc_tensor_args(index_dtype, shape, strided_batch, dtyp
         utils.gems_assert_equal(tensor, utils.to_reference(snapshot))
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="sparse CSC layout not supported on this device",
-)
 @pytest.mark.validate_sparse_csc_tensor_args
 @pytest.mark.underscore_validate_sparse_csc_tensor_args
 @pytest.mark.parametrize("case", ["endpoint", "bounds", "duplicate"])
@@ -148,6 +144,9 @@ flag_gems.runtime.torch_device_fn.synchronize()
         env=child_env,
         capture_output=True,
         text=True,
+        # Vendor runtimes can print raw non-UTF-8 bytes in a device-assert
+        # message; decode tolerantly so the assertion below sees the text.
+        errors="replace",
         timeout=45,
     )
     assert result.returncode != 0, "invalid index content was silently accepted"

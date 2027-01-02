@@ -300,7 +300,7 @@ def _clone_without_copy_dispatch(inp):
 
 
 def index_copy(inp, dim, index, src):
-    logger.debug("GEMS_ENFLAME INDEX_COPY")
+    logger.debug("GEMS_ENFLAME_GCU300 INDEX_COPY")
     assert -inp.ndim <= dim < inp.ndim, "Invalid dim"
     dim %= inp.ndim
     assert index.numel() == src.size(
@@ -341,7 +341,7 @@ def index_copy(inp, dim, index, src):
 
 
 def index_copy_(inp, dim, index, src):
-    logger.debug("GEMS_ENFLAME INDEX_COPY_")
+    logger.debug("GEMS_ENFLAME_GCU300 INDEX_COPY_")
     assert -inp.ndim <= dim < inp.ndim, "Invalid dim"
     dim %= inp.ndim
     assert index.numel() == src.size(

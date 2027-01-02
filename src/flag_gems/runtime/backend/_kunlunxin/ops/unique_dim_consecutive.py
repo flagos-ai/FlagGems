@@ -23,9 +23,13 @@ clamped to stay in bounds, semantics are applied with ``tl.where`` / masked
 linear stores, and compaction is done by search instead of scatter.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -228,6 +232,7 @@ def _row_tiles(M):
 
 
 def unique_dim_consecutive(input, dim, return_inverse=False, return_counts=False):
+    logger.debug("GEMS_KUNLUNXIN UNIQUE_DIM_CONSECUTIVE")
     x = input
     nd = x.dim()
     if nd == 0:

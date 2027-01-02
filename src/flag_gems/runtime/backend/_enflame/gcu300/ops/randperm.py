@@ -433,7 +433,7 @@ def randperm(
     requires_grad=False,
     pin_memory=False,
 ):
-    logger.debug("GEMS_ENFLAME RANDPERM")
+    logger.debug("GEMS_ENFLAME_GCU300 RANDPERM")
     assert dtype == torch.int16 or dtype == torch.int32
     assert n <= _MAX_INT32_VAL, "n exceeds maximum int32"
 

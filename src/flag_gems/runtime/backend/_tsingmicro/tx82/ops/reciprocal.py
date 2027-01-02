@@ -29,10 +29,10 @@ def reciprocal_func(x):
 
 
 def reciprocal(A):
-    logger.debug("GEMS_TSINGMICRO RECIPROCAL")
+    logger.debug("GEMS_TSINGMICRO_TX82 RECIPROCAL")
     return reciprocal_func(A)
 
 
 def reciprocal_(A):
-    logger.debug("GEMS_TSINGMICRO RECIPROCAL_")
+    logger.debug("GEMS_TSINGMICRO_TX82 RECIPROCAL_")
     return reciprocal_func(A, out0=A)

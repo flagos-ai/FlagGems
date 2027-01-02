@@ -30,11 +30,11 @@ def logical_not_func(x):
 
 
 def logical_not(A):
-    logger.debug("GEMS_TSINGMICRO LOGICAL_NOT")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOGICAL_NOT")
     return logical_not_func(A)
 
 
 def logical_not_(A):
-    logger.debug("GEMS_TSINGMICRO LOGICAL_NOT_")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOGICAL_NOT_")
     logical_not_func(A, out0=A)
     return A

@@ -29,9 +29,13 @@ Target facts established on the S60 (ZIXIAOC200 / flagtree enflame):
     exp2(exponent * log2(x)) form instead of libdevice.pow's special-case machinery.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MODE_SQUARE = 1
 _MODE_RSQRT = 2
@@ -157,4 +161,5 @@ def run(A, exponent):
 
 def float_power_tensor_scalar(A, exponent):
     """ATen entry point for ``float_power.Tensor_Scalar``."""
+    logger.debug("GEMS_ENFLAME_GCU300 FLOAT_POWER_TENSOR_SCALAR")
     return run(A, exponent)

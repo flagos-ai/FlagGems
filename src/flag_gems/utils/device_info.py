@@ -50,6 +50,63 @@ def get_device_properties():
 
 
 @lru_cache(maxsize=1)
+def get_max_shared_memory():
+    """Per-block shared-memory budget reported by the active backend, in bytes.
+
+    ``torch.cuda.get_device_properties`` does not expose the opt-in limit on
+    every vendor (Hygon returns ``None`` there while its Triton backend
+    enforces 64 KB), so ask Triton first and fall back to torch. Returns
+    ``None`` when neither source knows, leaving callers free to pick their own
+    conservative default.
+    """
+    device_id = get_device_id()
+    try:
+        import triton
+
+        props = triton.runtime.driver.active.utils.get_device_properties(device_id)
+        limit = props.get("max_shared_mem")
+        if limit:
+            return int(limit)
+    except Exception:
+        pass
+    props = get_device_properties()
+    if props is not None:
+        for attr in (
+            "shared_memory_per_block_optin",
+            "shared_memory_per_block",
+        ):
+            limit = getattr(props, attr, None)
+            if limit:
+                return int(limit)
+    return None
+
+
+def pipeline_stages(stages, bytes_per_stage):
+    """``stages`` lowered until ``stages * bytes_per_stage`` fits in the shared memory."""
+    limit = get_max_shared_memory()
+    # A backend that does not size pipelines in shared memory reports no limit, or 1 byte.
+    if limit and limit >= bytes_per_stage:
+        stages = min(stages, max(1, limit // bytes_per_stage))
+    return stages
+
+
+@lru_cache(maxsize=1)
+def get_default_num_stages():
+    """The pipeline depth the active Triton backend picks for a launch that names none; None if unknown."""
+    try:
+        import triton
+
+        target = triton.runtime.driver.active.get_current_target()
+        try:
+            from triton.compiler import make_backend
+        except ImportError:  # older Triton layout
+            from triton.compiler.compiler import make_backend
+        return make_backend(target).parse_options({}).num_stages
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=1)
 def get_device_capability() -> tuple[int, int]:
     device_id = get_device_id()
     try:

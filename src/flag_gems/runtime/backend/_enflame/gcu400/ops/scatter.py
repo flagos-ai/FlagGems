@@ -21,8 +21,17 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.scatter import (
+    _scatter_value,
+    clear,
+    gather,
+    scalar_scatter_layout,
+    scalar_to_vector,
+    vector_to_scalar,
+)
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.index_autograd import index_autograd
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     has_internal_overlapping,
@@ -357,29 +366,73 @@ class ScatterFunction:
 _scatter_func = ScatterFunction()
 
 
-def scatter(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS_ENFLAME SCATTER")
+def _write_back(dst, src):
+    from .copy import _copy_kernel
 
+    _copy_kernel(src, out0=dst)
+    return dst
+
+
+def _reduce_needs_fp32_upcast(dtype, reduce):
+    """Whether a reduce scatter must accumulate in fp32.
+
+    The reduce kernels rely on 32-bit atomics, which have no bfloat16 form, so
+    every bf16 reduce is staged through fp32 and rounded back afterwards. fp16
+    add/multiply needs the extra mantissa as well to stay inside the aten
+    tolerance and to round once after repeated contributions.
+    """
+    if reduce is None:
+        return False
+    if dtype == torch.bfloat16:
+        return True
+    return reduce in ("add", "multiply") and dtype == torch.float16
+
+
+def _scatter_forward_impl(inp, dim, index, src, reduce=None):
+    if not -inp.ndim <= dim < inp.ndim:
+        raise IndexError("scatter dimension out of range")
+    dim %= inp.ndim
+    if index.numel():
+        if dim >= max(1, src.ndim):
+            raise IndexError("scatter dimension out of range for src")
+        if index.ndim != inp.ndim or index.ndim != src.ndim:
+            raise RuntimeError(
+                "scatter expects self, index and src to have the same rank"
+            )
+        for axis, size in enumerate(index.shape):
+            if size > src.size(axis) or (axis != dim and size > inp.size(axis)):
+                raise RuntimeError(
+                    "scatter index exceeds src or non-scatter input dimensions"
+                )
+    return _enflame_scatter_forward(inp, dim, index, src, reduce)
+
+
+def _enflame_scatter_forward(inp, dim, index, src, reduce=None):
+    inp, src, index = (
+        _scatter_value(inp),
+        _scatter_value(src),
+        _scatter_value(index),
+    )
+    if index.numel() == 0:
+        return inp.clone()
     orig_dtype = inp.dtype
-    needs_upcast = reduce == "multiply" and orig_dtype == torch.float16
+    needs_upcast = _reduce_needs_fp32_upcast(orig_dtype, reduce)
     if needs_upcast:
         inp = inp.to(torch.float32)
         src = src.to(torch.float32)
 
     out = inp.clone()
 
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
-
     if has_internal_overlapping(out) == MemOverlap.Yes:
         out = out.contiguous()
 
     src_strided = src.as_strided(index.shape, src.stride())
-    # src must be judged by the as_strided view: the original src's leading dim may be larger
+    # src must be checked using the view after as_strided: the leading dimensions of the original src may be larger
     if reduce in (None, "add") and is_last_dim_flat(out, dim, index, src_strided):
-        scatter_last_dim(out, dim, index, src_strided, reduce == "add")
+        if reduce is None and enough_rows_for_row_flat(index):
+            scatter_row_flat(out, dim, index, src_strided)
+        else:
+            scatter_last_dim(out, dim, index, src_strided, reduce == "add")
         if needs_upcast:
             out = out.to(orig_dtype)
         return out
@@ -388,17 +441,17 @@ def scatter(inp, dim, index, src, reduce=None):
         if needs_upcast:
             out = out.to(orig_dtype)
         return out
-    inp_restrided = restride_dim(inp, dim, index.shape)
-    dim_size = inp.size(dim)
-    dim_stride = inp.stride(dim)
+    out_restrided = restride_dim(out, dim, index.shape)
+    dim_size = out.size(dim)
+    dim_stride = out.stride(dim)
     N = index.numel()
 
     int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
-    use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
+    use_int32_offset = all(map(int32_size_dim, (out, index, src)))
     _scatter_func(
         src_strided,
         index,
-        inp_restrided,
+        out_restrided,
         out,
         dim_size,
         dim_stride,
@@ -412,21 +465,74 @@ def scatter(inp, dim, index, src, reduce=None):
     return out
 
 
+def _enflame_scatter_invoke(inputs, p):
+    inp, src = inputs
+    return _scatter_forward_impl(inp, p["dim"], p["index"], src)
+
+
+def _enflame_scatter_vjp(grad, inputs, p):
+    dim, index = p["dim"], p["index"]
+    grad = _scatter_value(grad)
+    index = _scatter_value(index)
+    dx = clear(grad, dim, index)
+    if not p["need_src"]:
+        return dx, None
+    if not p["matching_shape"]:
+        raise RuntimeError("scatter backward requires src.shape == index.shape")
+    return dx, gather(grad, dim, index)
+
+
+def _no_prepare(inputs, p, slots):
+    return None
+
+
+def _scatter_autograd(inputs, p):
+    x, src = inputs
+    index = p["index"]
+    scalar = scalar_scatter_layout(x, src, index)
+    if scalar:
+        if p["dim"] not in (-1, 0):
+            raise IndexError("dimension out of range for scalar scatter")
+        p["index"] = scalar_to_vector(index)
+        inputs = tuple(scalar_to_vector(t) for t in inputs)
+    p["need_src"] = src.requires_grad
+    p["matching_shape"] = src.shape == index.shape or (scalar and src.ndim == 0)
+    result = index_autograd(
+        inputs,
+        p,
+        _enflame_scatter_invoke,
+        _no_prepare,
+        _enflame_scatter_vjp,
+        save_inputs=False,
+    )
+    return vector_to_scalar(result) if scalar and x.ndim == 0 else result
+
+
+def scatter(inp, dim, index, src, reduce=None):
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER")
+    if reduce is not None or not isinstance(src, torch.Tensor):
+        return _scatter_forward_impl(inp, dim, index, src, reduce)
+    return _scatter_autograd([inp, src], {"dim": dim, "index": index})
+
+
 def scatter_(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS_ENFLAME SCATTER_")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_")
+    if index.numel() == 0:
+        return inp
+    if inp.is_neg():
+        values = src if reduce == "multiply" else src._neg_view()
+        scatter_(inp._neg_view(), dim, index, values, reduce)
+        return inp
+    src = _scatter_value(src)
+    index = _scatter_value(index)
 
     orig_dtype = inp.dtype
-    needs_upcast = reduce == "multiply" and orig_dtype == torch.float16
+    needs_upcast = _reduce_needs_fp32_upcast(orig_dtype, reduce)
     if needs_upcast:
         out = inp.to(torch.float32)
         src = src.to(torch.float32)
     else:
         out = inp
-
-    if reduce is not None:
-        assert orig_dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
 
     assert (
         has_internal_overlapping(out) != MemOverlap.Yes
@@ -434,16 +540,19 @@ def scatter_(inp, dim, index, src, reduce=None):
 
     src_restrided = src.as_strided(index.shape, src.stride())
     if reduce in (None, "add") and is_last_dim_flat(out, dim, index, src_restrided):
-        scatter_last_dim(out, dim, index, src_restrided, reduce == "add")
+        if reduce is None and enough_rows_for_row_flat(index):
+            scatter_row_flat(out, dim, index, src_restrided)
+        else:
+            scatter_last_dim(out, dim, index, src_restrided, reduce == "add")
         if needs_upcast:
-            inp.copy_(out.to(orig_dtype))
+            _write_back(inp, out.to(orig_dtype))
         return inp
     if reduce == "multiply" and is_last_dim_flat(out, dim, index, src_restrided):
         scatter_last_dim_multiply(out, dim, index, src_restrided)
         if needs_upcast:
-            inp.copy_(out.to(orig_dtype))
+            _write_back(inp, out.to(orig_dtype))
         return inp
-    inp_restrided = restride_dim(out, dim, index.shape)
+    out_restrided = restride_dim(out, dim, index.shape)
     dim_size = out.size(dim)
     dim_stride = out.stride(dim)
     N = index.numel()
@@ -453,7 +562,7 @@ def scatter_(inp, dim, index, src, reduce=None):
     _scatter_func(
         src_restrided,
         index,
-        inp_restrided,
+        out_restrided,
         out,
         dim_size,
         dim_stride,
@@ -463,8 +572,62 @@ def scatter_(inp, dim, index, src, reduce=None):
     )
 
     if needs_upcast:
-        inp.copy_(out.to(orig_dtype))
+        _write_back(inp, out.to(orig_dtype))
     return inp
+
+
+def _install_scatter_autograd_shim():
+    get_kernel = getattr(torch.library, "get_kernel", None)
+    if get_kernel is None or not hasattr(torch.ops.aten, "scatter"):
+        return None
+    lib = torch.library.Library("aten", "IMPL")
+
+    def materialize(grad):
+        if grad.is_neg() and not grad.is_complex():
+            from flag_gems.ops.resolve_neg import resolve_neg
+
+            return resolve_neg(grad)
+        return grad
+
+    entries = (
+        ("scatter.src", torch.ops.aten.scatter.src),
+        ("scatter_add", torch.ops.aten.scatter_add.default),
+    )
+    # The same gcu400/ops/scatter.py can be loaded twice under different
+    # module names (_enflame.gcu400.ops.scatter and gcu400.ops.scatter), so
+    # this module-level shim runs more than once in one process.  Skip a
+    # (op, dispatch key) pair that Python has already registered: re-registering
+    # raises RuntimeError on torch builds whose Library.impl does not default to
+    # allow_override=True.  The existing registration already carries the same
+    # wrapper, so skipping loses nothing.
+    registered = getattr(torch.library, "_impls", ())
+    for key, op in entries:
+        if f"aten/{key}/AutogradPrivateUse1" in registered:
+            continue
+        native = get_kernel(op, "AutogradPrivateUse1")
+        if native is None:
+            continue
+
+        def with_grad(keys, inp, dim, index, src, native=native):
+            out = native.call_boxed(keys, inp, dim, index, src)
+            if out.requires_grad and not out.is_complex():
+                out.register_hook(materialize)
+            return out
+
+        try:
+            lib.impl(
+                key,
+                with_grad,
+                "AutogradPrivateUse1",
+                with_keyset=True,
+                allow_override=True,
+            )
+        except TypeError:
+            lib.impl(key, with_grad, "AutogradPrivateUse1", with_keyset=True)
+    return lib
+
+
+_SCATTER_AUTOGRAD_LIB = _install_scatter_autograd_shim()
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +643,73 @@ def scatter_(inp, dim, index, src, reduce=None):
 LAST_DIM_TILE_BYTES = 4 * 1024
 LAST_DIM_MAX_BLOCK_N = 2048
 LAST_DIM_ATOMIC_BLOCK_N = 4096
+LAST_DIM_ROWOWN_MAX_WIDTH = 16384
+
+
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "width",
+        "idx_row_stride",
+        "src_row_stride",
+        "out_row_stride",
+        "num_col_tile",
+    ]
+)
+def scatter_row_flat_kernel(
+    src_ptr,
+    index_ptr,
+    out_ptr,
+    rows,
+    width,
+    idx_row_stride,
+    src_row_stride,
+    out_row_stride,
+    num_col_tile,
+    INT32: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Row-locked trailing-dim scatter: each CTA claims whole rows in turn and scans column tiles.
+
+    The write address is row base + index value; all scattered writes to the same row are done by
+    the same CTA over adjacent iterations. The row axis needs no mask (the range loop is
+    naturally bounded); only the column mask is used when the trailing width does not divide BLOCK_N.
+    """
+    pid = tl.program_id(0)
+    num_cta = tl.num_programs(0)
+    for row in range(pid, rows, num_cta):
+        if INT32:
+            idx_row = row.to(tl.int32) * idx_row_stride.to(tl.int32)
+            src_row = row.to(tl.int32) * src_row_stride.to(tl.int32)
+            out_row = row.to(tl.int32) * out_row_stride.to(tl.int32)
+        else:
+            idx_row = row.to(tl.int64) * idx_row_stride
+            src_row = row.to(tl.int64) * src_row_stride
+            out_row = row.to(tl.int64) * out_row_stride
+        for col_tile in range(0, num_col_tile):
+            col_idx = col_tile * BLOCK_N + tl.arange(0, BLOCK_N)
+            if EVEN_COLS:
+                index_val = tl.load(index_ptr + idx_row + col_idx)
+                src_val = tl.load(src_ptr + src_row + col_idx)
+            else:
+                cmask = col_idx < width
+                index_val = tl.load(index_ptr + idx_row + col_idx, mask=cmask, other=0)
+                src_val = tl.load(src_ptr + src_row + col_idx, mask=cmask, other=0)
+            if INT32:
+                out_off = out_row + index_val.to(tl.int32)
+            else:
+                out_off = out_row + index_val
+            if EVEN_COLS:
+                tl.store(out_ptr + out_off, src_val)
+            else:
+                tl.store(out_ptr + out_off, src_val, mask=cmask)
+
+
+# Temporary override for tuning (remove after the sweep)
+_TUNE_BLOCK_M = int(os.environ.get("FG_SC_BM", "0"))
+_TUNE_BLOCK_N = int(os.environ.get("FG_SC_BN", "0"))
+_TUNE_WARPS = int(os.environ.get("FG_SC_NW", "0"))
 
 
 @triton.jit(
@@ -626,14 +856,15 @@ SCATTER_MUL_MAX_GRID = 4096
 
 
 def scatter_last_dim_multiply(out, dim, index, src):
-    """Host dispatch for last-dim scatter (multiply), writes out in place and returns it."""
+    """Host-side dispatch for trailing-dim scatter (multiply), writing into out and returning it."""
     rank = index.dim()
     width = index.shape[-1]
     rows = index.numel() // width
+    element_size = max(out.element_size(), index.element_size())  # noqa: F841
     block_m = 1
     block_n = min(triton.next_power_of_2(width), LAST_DIM_MAX_BLOCK_N)
     num_col_tile = triton.cdiv(width, block_n)
-    # When parallelism is low, narrow the column block so more CTAs join the same row
+    # When parallelism is insufficient, narrow the column block so more CTAs participate in the same row
     while triton.cdiv(rows, block_m) * num_col_tile < MAX_GRID_DIM and block_n > 64:
         block_n //= 2
         num_col_tile = triton.cdiv(width, block_n)
@@ -721,6 +952,10 @@ def _last_dim_tile(rows, width, element_size, add):
     if add:
         block_n = min(triton.next_power_of_2(width), LAST_DIM_ATOMIC_BLOCK_N)
         block_m = 1
+        if _TUNE_BLOCK_M:
+            block_m = _TUNE_BLOCK_M
+        if _TUNE_BLOCK_N:
+            block_n = min(triton.next_power_of_2(width), _TUNE_BLOCK_N)
     else:
         block_n = min(triton.next_power_of_2(width), LAST_DIM_MAX_BLOCK_N)
         block_m = _rows_per_tile(block_n)
@@ -760,7 +995,54 @@ def scatter_last_dim(out, dim, index, src, add):
         EVEN=even,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
-        # Atomic write throughput grows linearly with warp count and saturates at 4; plain writes need only 2 warps
-        num_warps=4 if add else 2,
+        # For non-atomic writes, nw4 is measured better than nw2 (2026-11-16 sweep: (4096,4096) oop -4%,
+        # (1024,65536) in-place -0.3%); atomic-write throughput grows linearly with warp count and saturates at 4
+        num_warps=4,
+    )
+    return out
+
+
+def enough_rows_for_row_flat(index):
+    """Dispatch threshold for the row-locked path.
+
+    With fewer rows than MAX_GRID_DIM the row locking lacks parallelism; when the index trailing
+    width exceeds the threshold the row-locked form loses slightly (~0.9%: very wide rows
+    serialize column tiles along the CTA critical path), so both fall back to the tiled form.
+    """
+    if index.dim() < 2 or index.shape[-1] == 0:
+        return False
+    if index.shape[-1] > LAST_DIM_ROWOWN_MAX_WIDTH:
+        return False
+    return index.numel() // index.shape[-1] >= MAX_GRID_DIM
+
+
+def scatter_row_flat(out, dim, index, src):
+    """Host-side dispatch for the row-locked trailing-dim scatter, writing into out."""
+    rank = index.dim()
+    width = index.shape[-1]
+    rows = index.numel() // width
+    block_n = min(triton.next_power_of_2(width), LAST_DIM_MAX_BLOCK_N)
+    if block_n > 512:
+        # Column-block width bands from measurements (2026-11-16 GCU400 sweep): when 512 < width <= 2048,
+        # BN=512; when width > 2048, BN=2048 is best; splitting wide rows into multiple tiles lets the next tile's
+        # load overlap with the previous tile's scatter write. At 512 and below, the whole row is one block.
+        block_n = 512 if width <= 2048 else 2048
+    num_col_tile = triton.cdiv(width, block_n)
+    even_cols = width % block_n == 0
+    int32 = all(_max_offset(t) < 2**31 for t in (out, index, src))
+    scatter_row_flat_kernel[(MAX_GRID_DIM,)](
+        src,
+        index,
+        out,
+        rows,
+        width,
+        index.stride(rank - 2),
+        src.stride(rank - 2),
+        out.stride(rank - 2),
+        num_col_tile,
+        INT32=int32,
+        EVEN_COLS=even_cols,
+        BLOCK_N=block_n,
+        num_warps=4,
     )
     return out

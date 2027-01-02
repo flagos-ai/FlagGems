@@ -39,8 +39,8 @@ class HStackBenchmark(base.Benchmark):
             yield from self.input_fn(shape, dtype, self.device)
 
     def set_more_shapes(self):
-        more_shapes_2d = [[1024, 2**i] for i in range(1, 11, 4)]
-        more_shapes_3d = [[64, 64, 2**i] for i in range(0, 8, 4)]
+        more_shapes_2d = [(1024, 2**i) for i in range(1, 11, 4)]
+        more_shapes_3d = [(64, 64, 2**i) for i in range(0, 8, 4)]
 
         return more_shapes_2d + more_shapes_3d
 

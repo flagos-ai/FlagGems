@@ -80,7 +80,7 @@ def test_nested_sum_backward():
     bench = NestedSumBackwardBenchmark(
         op_name="nested_sum_backward",
         torch_op=_torch_nested_sum_backward,
-        gems_op=flag_gems._nested_sum_backward,
+        gems_op=flag_gems.nested_sum_backward,
         input_fn=_input_fn,
         dtypes=consts.FLOAT_DTYPES,
         get_gbps=_get_gbps,

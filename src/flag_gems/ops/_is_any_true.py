@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,26 @@ logger = logging.getLogger(__name__)
 _SINGLE_MAX = 65536
 # Streaming tiles bound per-program register pressure for large inputs.
 _BLOCK = 8192
+
+
+def _max_warps_per_block():
+    """Warps that fill a 1024-thread block on this backend.
+
+    The reduction picks one warp per 256 elements, which happens to cap at 32
+    warps on a 32-wide-warp CUDA part. A 64-wide-warp backend (Hygon) would
+    then request 2048 threads -- past the 1024-thread block limit -- so derive
+    the cap from the target's warp size instead of hard-coding 32.
+    """
+    try:
+        warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    except Exception:
+        warp_size = 32
+    max_warps = max(1, 1024 // warp_size)
+    if runtime.device.vendor_name == "metax":
+        # A single 65536-wide tile would need 32 warps; the C550 allows 8
+        # (512 threads). Cap the launch width on that vendor.
+        max_warps = min(max_warps, 8)
+    return max_warps
 
 
 @triton.jit
@@ -79,7 +100,7 @@ def _is_any_true(self):
             output = torch.empty((), dtype=torch.bool, device=self.device)
             target = output
             block = max(16, triton.next_power_of_2(n))
-            warps = max(1, min(32, block // 256))
+            warps = max(1, min(_max_warps_per_block(), block // 256))
         _any_kernel[(max(1, triton.cdiv(n, block)),)](
             self,
             target,

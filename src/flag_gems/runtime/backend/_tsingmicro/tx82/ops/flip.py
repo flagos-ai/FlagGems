@@ -45,7 +45,7 @@ def copy_func(x):
 
 
 def flip(A: torch.Tensor, dims) -> torch.Tensor:
-    logger.debug("GEMS_TSINGMICRO FLIP")
+    logger.debug("GEMS_TSINGMICRO_TX82 FLIP")
     strides = list(A.stride())
     flip_dims_b = [False for _ in A.stride()]
     for dim in dims:

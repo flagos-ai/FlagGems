@@ -25,8 +25,30 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
+def _round_bf16_f32(v):
+    """Round a float32 value to bfloat16 precision (RNE) in float32 registers.
+
+    Triton keeps bfloat16 arithmetic in fp32 on some backends and treats a
+    ``.to(tl.bfloat16)`` cast as a no-op until the store, so explicit bf16
+    rounding has to be done with integer bit operations.
+    """
+    v = v.to(tl.float32)
+    bits = v.to(tl.int32, bitcast=True)
+    bits = bits + 0x7FFF + ((bits >> 16) & 1)
+    bits = bits & -65536
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def _margin_ranking_loss_kernel(
-    x1_ptr, x2_ptr, target_ptr, out_ptr, n_elements, margin, BLOCK_SIZE: tl.constexpr
+    x1_ptr,
+    x2_ptr,
+    target_ptr,
+    out_ptr,
+    n_elements,
+    margin,
+    IS_BF16: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
 ):
     """
     Triton kernel for computing margin ranking loss forward pass.
@@ -54,15 +76,26 @@ def _margin_ranking_loss_kernel(
     x2 = tl.load(x2_ptr + offsets, mask=mask, other=0)
     y = tl.load(target_ptr + offsets, mask=mask, other=0)
 
-    # Compute margin ranking loss: max(0, -y * (x1 - x2) + margin)
-    diff = x1 - x2
-    m = tl.full([BLOCK_SIZE], margin, tl.float32)
-    val = -y * diff + m
-    zero = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-    loss = tl.maximum(val, zero)
+    # Compute margin ranking loss: max(0, -y * (x1 - x2) + margin), rounding
+    # each step in the element dtype like ATen's CPU/NPU kernels do (fp16/bf16
+    # results differ from a single fp32-then-cast evaluation by 1 ulp, which
+    # exceeds the shared tolerance near zero).
+    dt = x1.dtype
+    if IS_BF16:
+        diff = _round_bf16_f32(x1 - x2)
+        m = _round_bf16_f32(tl.full([BLOCK_SIZE], margin, tl.float32))
+        val = _round_bf16_f32(-(y * diff))
+        val = _round_bf16_f32(val + m)
+        loss = tl.maximum(val, tl.zeros([BLOCK_SIZE], dtype=tl.float32))
+    else:
+        diff = (x1 - x2).to(dt)
+        m = tl.full([BLOCK_SIZE], margin, tl.float32).to(dt)
+        val = (-(y * diff)).to(dt)
+        val = (val + m).to(dt)
+        loss = tl.maximum(val, tl.zeros([BLOCK_SIZE], dtype=dt))
 
     # Store the result (cast back to input dtype)
-    tl.store(out_ptr + offsets, loss.to(x1.dtype), mask=mask)
+    tl.store(out_ptr + offsets, loss.to(dt), mask=mask)
 
 
 @triton.jit
@@ -208,7 +241,14 @@ class MarginRankingLossOp(torch.autograd.Function):
         BLOCK_SIZE = 1024
         grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
         _margin_ranking_loss_kernel[grid](
-            x1_c, x2_c, tgt_c, out, n_elements, float(margin), BLOCK_SIZE=BLOCK_SIZE
+            x1_c,
+            x2_c,
+            tgt_c,
+            out,
+            n_elements,
+            float(margin),
+            IS_BF16=(x1_c.dtype == torch.bfloat16),
+            BLOCK_SIZE=BLOCK_SIZE,
         )
 
         # Save tensors needed for backward pass
@@ -321,4 +361,5 @@ def margin_ranking_loss(x1, x2, target, margin=0.0, reduction="mean"):
         >>> target = torch.ones(4, device='cuda')
         >>> loss = margin_ranking_loss(x1, x2, target, margin=1.0)
     """
+    logger.debug("GEMS MARGIN_RANKING_LOSS")
     return MarginRankingLossOp.apply(x1, x2, target, margin, reduction)

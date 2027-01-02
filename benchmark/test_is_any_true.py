@@ -45,9 +45,27 @@ class AnyTrueBenchmark(base.Benchmark):
 def test_is_any_true():
     # Native _is_any_true only accepts bool; consts.FLOAT_DTYPES are unsupported.
     bench = AnyTrueBenchmark(
-        op_name="is_any_true",
+        op_name=(
+            _ENFLAME_OP_NAME if flag_gems.vendor_name == "enflame" else "is_any_true"
+        ),
         torch_op=torch.ops.aten._is_any_true.default,
         gems_op=flag_gems._is_any_true,
         dtypes=consts.BOOL_DTYPES,
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    import sys
+
+    from _pytest.mark.structures import Mark
+
+    # run_tests.py selects by op-id marker and keys results by op_name.
+    _ENFLAME_OP_NAME = (
+        "_is_any_true"
+        if any("underscore_is_any_true" in arg for arg in sys.argv)
+        else "is_any_true"
+    )
+    test_is_any_true.pytestmark.insert(
+        0, Mark(_ENFLAME_OP_NAME, (), {}, _ispytest=True)
+    )

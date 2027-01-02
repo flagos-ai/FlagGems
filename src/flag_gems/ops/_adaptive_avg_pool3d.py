@@ -66,9 +66,9 @@ def adaptive_avg_pool3d_vec_kernel(
     collapsed into a fixed trip count that is masked per lane, which keeps the
     whole window reduction inside Triton's vectorized load/reduce path.
     """
-    pid = tl.program_id(axis=0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < TOTAL
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offs64 = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs64 < TOTAL
 
     # Unravel the flat output index -> (n, c, d_o, h_o, w_o). W_out/H_out/D_out/C
     # are runtime ints; the division chain is cheap next to the window reduction.
@@ -76,8 +76,6 @@ def adaptive_avg_pool3d_vec_kernel(
     H_out_i64 = tl.full((), H_out, tl.int64)
     D_out_i64 = tl.full((), D_out, tl.int64)
     C_i64 = tl.full((), C, tl.int64)
-
-    offs64 = offs.to(tl.int64)
     w_o = offs64 % W_out_i64
     idx = offs64 // W_out_i64
     h_o = idx % H_out_i64
@@ -197,15 +195,15 @@ def adaptive_avg_pool3d_tile_kernel(
     BO: tl.constexpr = SPEC[11]
     BR: tl.constexpr = SPEC[12]
 
-    out = tl.program_id(0) * BO + tl.arange(0, BO)
     # Offsets are int32 unless USE_I64 says the tensor can exceed 2^31 elements.
     # Widening unconditionally costs real throughput on small shapes (measured
     # 0.27x vs 1.35x on a 7x7x7 input), so the choice is made host-side from
     # the actual element count; see _launch_adaptive_avg_pool3d_kernel. Where
-    # it is on, every term must be widened or the int32 multiply wraps and
-    # faults with an illegal memory access instead of giving a wrong number.
+    # it is on, every term must be widened before multiplication or the int32
+    # multiply wraps and faults with an illegal memory access instead of giving
+    # a wrong number.
     IDX: tl.constexpr = tl.int64 if USE_I64 else tl.int32
-    out64 = out.to(IDX)
+    out64 = tl.program_id(0).to(IDX) * BO + tl.arange(0, BO).to(IDX)
     w_o = out64 % W_out
     h_o = out64 // W_out % H_out
     d_o = out64 // (W_out * H_out) % D_out
@@ -250,7 +248,7 @@ def adaptive_avg_pool3d_tile_kernel(
         hi = h0[:, None] + kh[None, :]
         wi = w0[:, None] + kw[None, :]
         mask = (
-            (out[:, None] < TOTAL)
+            (out64[:, None] < TOTAL)
             & (r[None, :] < K_VOL)
             & (di < d1[:, None])
             & (hi < h1[:, None])
@@ -263,7 +261,7 @@ def adaptive_avg_pool3d_tile_kernel(
     out_val = tl.sum(acc, 1) / denom
 
     out_idx = n * s_out_n + c * s_out_c + d_o * s_out_d + h_o * s_out_h + w_o * s_out_w
-    tl.store(out_ptr + out_idx, out_val, mask=out < TOTAL)
+    tl.store(out_ptr + out_idx, out_val, mask=out64 < TOTAL)
 
 
 def _adaptive_avg_pool3d_tile_meta(k_d, k_h, k_w):

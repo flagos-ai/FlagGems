@@ -110,4 +110,5 @@ class Tanh(torch.autograd.Function):
 
 
 def tanh(A):
+    logger.debug("GEMS_METAX TANH")
     return Tanh.apply(A)

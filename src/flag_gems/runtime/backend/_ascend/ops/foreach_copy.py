@@ -30,9 +30,13 @@ composite implementation) and ``src[i]`` is copied into it with ATen
   element width, which also keeps ``bool`` off Triton's ``int1`` pointer path).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TL_DTYPE = {
     torch.float16: tl.float16,
@@ -511,6 +515,7 @@ def _copy_pair(dst, src):
 
 
 def foreach_copy(self, src, non_blocking=False):
+    logger.debug("GEMS_ASCEND FOREACH_COPY")
     del non_blocking
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")

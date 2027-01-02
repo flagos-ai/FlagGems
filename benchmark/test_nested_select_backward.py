@@ -68,5 +68,5 @@ def test_nested_select_backward(dtype):
         torch_op=torch.ops.aten._nested_select_backward,
         dtypes=[dtype],
     )
-    bench.set_gems(flag_gems._nested_select_backward)
+    bench.set_gems(flag_gems.nested_select_backward)
     bench.run()

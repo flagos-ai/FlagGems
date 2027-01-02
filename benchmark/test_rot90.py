@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 # rot90 only supports 2D tensors, use square and rectangular shapes for benchmarking
@@ -46,6 +48,21 @@ def test_rot90():
     bench = Rot90Benchmark(
         op_name="rot90",
         torch_op=torch.rot90,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+def _torch_rot90_backward(grad, k, dims):
+    return torch.rot90(grad, -k, dims)
+
+
+@pytest.mark.rot90_backward
+def test_rot90_backward():
+    bench = Rot90Benchmark(
+        op_name="rot90_backward",
+        torch_op=_torch_rot90_backward,
+        gems_op=flag_gems.rot90_backward,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()

@@ -145,18 +145,18 @@ def nonzero_fill_kernel(
     if ndim >= 4:
         d = idx_flat % s3
         idx_flat //= s3
-        tl.store(out + 3 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 3) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 3:
         d = idx_flat % s2
         idx_flat //= s2
-        tl.store(out + 2 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 2) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 2:
         d = idx_flat % s1
         idx_flat //= s1
-        tl.store(out + 1 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 1) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 1:
         d = idx_flat % s0
-        tl.store(out + 0 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 0) + pos, d.to(tl.int64), mask=nz)
 
 
 def _shape_scalars(inp):

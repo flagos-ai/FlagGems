@@ -40,3 +40,15 @@ def test_tan_inplace():
         op_name="tan_", torch_op=torch.tan_, dtypes=consts.FLOAT_DTYPES, is_inplace=True
     )
     bench.run()
+
+
+@pytest.mark.tan_backward
+def test_tan_backward():
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="tan_backward",
+        torch_op=torch.tan,
+        gems_op=flag_gems.tan,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

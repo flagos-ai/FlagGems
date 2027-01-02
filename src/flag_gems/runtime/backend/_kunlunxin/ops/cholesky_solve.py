@@ -14,12 +14,15 @@
 
 import importlib
 import itertools
+import logging
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 _SINGLE_BLOCK_MAX_N = 128
 _SPLIT_HEAD = 128
@@ -808,6 +811,7 @@ def _solve_two_block(X, B, L, batch_size, N, nrhs, upper):
 
 
 def cholesky_solve(B, L, upper=False, *, _out=None):
+    logger.debug("GEMS_KUNLUNXIN CHOLESKY_SOLVE")
     if B.numel() == 0 or L.numel() == 0:
         if _out is not None:
             return _generic._copy_cholesky_solve_out(B, _out)

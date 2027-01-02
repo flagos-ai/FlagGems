@@ -18,7 +18,7 @@
 # The log prefix stays ``GEMS`` because the arch package is imported under its
 # short top-level name (``gcu400.ops...``), so
 # tests/accuracy_utils.gems_log_prefix derives "GEMS" for this module (P23: a
-# committed ``GEMS_ENFLAME`` prefix flips the caplog gate red under the
+# committed ``GEMS_ENFLAME_GCU400`` prefix flips the caplog gate red under the
 # short-name import mechanism).
 import logging
 

@@ -118,3 +118,28 @@ def test_conv1d_padding():
     )
     bench.set_gems(flag_gems.conv1d)
     bench.run()
+
+
+class UnbatchedConv1DBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "channels, length, output channels, stride"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(128, 3000, 1280, 1), (1280, 3000, 1280, 2)]
+
+    def get_input_iter(self, dtype):
+        for channels, length, outputs, stride in self.shapes:
+            x = torch.randn((channels, length), dtype=dtype, device=self.device)
+            w = torch.randn((outputs, channels, 3), dtype=dtype, device=self.device)
+            bias = torch.randn((outputs,), dtype=dtype, device=self.device)
+            yield x, w, bias, stride, 1
+
+
+@pytest.mark.conv1d
+@pytest.mark.skipif(flag_gems.vendor_name == "tsingmicro", reason="Issue #4131")
+def test_conv1d_unbatched():
+    UnbatchedConv1DBenchmark(
+        op_name="conv1d_unbatched",
+        torch_op=torch.nn.functional.conv1d,
+        gems_op=flag_gems.conv1d,
+        dtypes=[torch.float16],
+    ).run()

@@ -25,6 +25,13 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
+# The host normalizes the factor with .contiguous() before launch, so its row
+# stride equals the constexpr n. Passing factor_stride_n as a runtime scalar
+# argument is miscompiled by the T-Head PPU Triton backend inside the
+# substitution loops for some matrix sizes (n=17/18 upper and n=33 lower
+# returned wrong results); making just that stride constexpr specializes the
+# factor offsets and avoids the miscompile.
+
 
 @libentry()
 @triton.jit
@@ -36,7 +43,7 @@ def _cholesky_solve_lower_kernel(
     b_stride_n,
     b_stride_rhs,
     factor_stride_batch,
-    factor_stride_n,
+    factor_stride_n: tl.constexpr,
     out_stride_batch,
     out_stride_n,
     out_stride_rhs,
@@ -93,7 +100,7 @@ def _cholesky_solve_upper_kernel(
     b_stride_n,
     b_stride_rhs,
     factor_stride_batch,
-    factor_stride_n,
+    factor_stride_n: tl.constexpr,
     out_stride_batch,
     out_stride_n,
     out_stride_rhs,

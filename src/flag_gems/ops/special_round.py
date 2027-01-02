@@ -61,8 +61,12 @@ def _special_round_kernel(
         ),
     )
     result = sign * rounded_abs
-    # Divide in fp64 to avoid 1-ULP errors from fp32 reciprocal approximation
-    result = (result.to(tl.float64) / scale).to(x.dtype)
+    # Divide with round-to-nearest-even in fp32 instead of computing in fp64:
+    # the fp64 cast lowers to arith.extf on a type the Ascend hfusion compiler
+    # cannot convert (bishengir-compile aborts with "unsupported datatype for
+    # arith::ExtFOp to hfusion"). div_rn is exact to 0.5 ULP, so it matches the
+    # fp64 division bit-for-bit for the inputs the operator supports.
+    result = tl.div_rn(result, scale).to(x.dtype)
 
     tl.store(out_ptr + offsets, result, mask=mask)
 

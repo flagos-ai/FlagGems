@@ -36,7 +36,7 @@ def _install_i64_safe_eye_shim():
     # chaining under/over the complex-dtype shim installed by
     # _linalg_solve_ex when both are present.
     current = torch.eye
-    if getattr(current, "_flaggems_gcu_i64_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_i64_safe_eye", False):
         return
 
     def _i64_safe_eye(*args, **kwargs):
@@ -63,6 +63,7 @@ def _install_i64_safe_eye_shim():
 
     _i64_safe_eye._flaggems_gcu_i64_safe = True
     torch.eye = _i64_safe_eye
+    torch._flaggems_gcu_shim_i64_safe_eye = True
 
 
 _install_i64_safe_eye_shim()
@@ -103,7 +104,7 @@ def eye(size, *, dtype=None, layout=torch.strided, device=None, pin_memory=None)
     """
     Triton-based implementation of torch.eye(n, n), using 2D tiles to split the matrix into blocks.
     """
-    logger.debug("GEMS_ENFLAME EYE")
+    logger.debug("GEMS_ENFLAME_GCU400 EYE")
 
     if dtype is None:
         dtype = torch.get_default_dtype()

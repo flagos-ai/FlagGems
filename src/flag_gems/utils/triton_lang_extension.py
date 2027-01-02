@@ -46,6 +46,13 @@ def num_programs(
 
 
 @triton.jit
+def column_offset(stride, column: tl.constexpr):
+    # An int32 stride can address a column beyond INT_MAX. Widen before
+    # multiplying, even when the row index is already 64 bit.
+    return tl.cast(stride, tl.int64) * column
+
+
+@triton.jit
 def promote_to_tensor(x):
     # Addition promotes to tensor for us
     return x + tl.zeros((1,), tl.int1)

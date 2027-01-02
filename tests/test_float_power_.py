@@ -6,6 +6,35 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _float_power_reference(base, exponent):
+    """float_power reference rounded to the in-place destination dtype.
+
+    Ascend has no fp64 datapath; the native pow behind the reference deviates
+    up to ~2.5e-6 from the exact fp64 result, past the fp32 tolerance.  Compute
+    the fp64 reference on CPU there, then cast to the input dtype the same way
+    ``copy_`` does on fp64-capable backends.
+    """
+    if flag_gems.vendor_name == "ascend":
+        dtype = base.dtype
+        ref_base = base.cpu().to(torch.float64)
+        ref_exp = (
+            exponent.cpu().to(torch.float64)
+            if isinstance(exponent, torch.Tensor)
+            else exponent
+        )
+        return torch.float_power(ref_base, ref_exp).to(dtype)
+    ref_base = utils.to_reference(base.clone(), True)
+    ref_exp = (
+        utils.to_reference(exponent, True)
+        if isinstance(exponent, torch.Tensor)
+        else exponent
+    )
+    # PyTorch's float_power_ has issues with non-float64 types, so use workaround
+    ref_out = torch.float_power(ref_base, ref_exp)
+    ref_base.copy_(ref_out)
+    return ref_base
+
+
 @pytest.mark.float_power_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -20,13 +49,7 @@ def test_float_power_(shape, dtype):
         inp1 = inp1.uniform_(-1, 1)
         inp2 = inp2.uniform_(-1, 1)
 
-    ref_inp1 = utils.to_reference(inp1.clone(), True)
-    ref_inp2 = utils.to_reference(inp2, True)
-
-    # PyTorch's float_power_ has issues with non-float64 types, so use workaround
-    ref_out = torch.float_power(ref_inp1, ref_inp2)
-    ref_inp1.copy_(ref_out)
-    ref_out = ref_inp1
+    ref_out = _float_power_reference(inp1, inp2)
 
     res_out = flag_gems.float_power_tensor_tensor_(inp1, inp2)
 
@@ -46,12 +69,7 @@ def test_float_power_scalar(shape, dtype):
     if flag_gems.vendor_name == "kunlunxin":
         inp = inp.uniform_(-1, 1)
 
-    ref_inp = utils.to_reference(inp.clone(), True)
-
-    # PyTorch's float_power_ has issues with non-float64 types, so use workaround
-    ref_out = torch.float_power(ref_inp, scalar)
-    ref_inp.copy_(ref_out)
-    ref_out = ref_inp
+    ref_out = _float_power_reference(inp, scalar)
 
     res_out = flag_gems.float_power_tensor_scalar_(inp, scalar)
 

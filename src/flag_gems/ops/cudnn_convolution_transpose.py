@@ -19,10 +19,13 @@ import logging
 
 import torch
 import torch.nn.functional  # noqa: F401
-import torch.nn.grad  # noqa: F401
 import triton
 import triton.language as tl
 
+from flag_gems.ops.convolution_backward import convolution_backward
+from flag_gems.ops.cudnn_convolution_transpose_backward import (
+    cudnn_convolution_transpose_backward,
+)
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -317,6 +320,7 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         ctx.output_padding = (output_padding_height, output_padding_width)
         ctx.dilation = (dilation_height, dilation_width)
         ctx.groups = groups
+        ctx.allow_tf32 = allow_tf32
         ctx.weight_info = (out_c, weight_c, weight_height, weight_width)
         ctx.input_info = (in_n, in_c, input_height, input_width)
 
@@ -332,48 +336,36 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         output_padding = ctx.output_padding
         dilation = ctx.dilation
         groups = ctx.groups
+        allow_tf32 = ctx.allow_tf32
 
-        # Transpose convolution is the adjoint of a plain convolution that uses
-        # the same weight W (layout (in_c, out_c/groups, kH, kW)):
-        #     conv_transpose2d(x, W) == conv2d^T(x, W)
-        # so its input-grad is a plain conv2d and its weight-grad is torch's own
-        # conv2d weight-grad with input and grad_output swapped.
-        #
-        # output_padding extends the output by a strip on the bottom/right. When
-        # output_padding < stride the conv2d below already absorbs it (its stride
-        # floor maps the extended output back to the input size), and the strip
-        # carries real gradient, so it must NOT be cropped. When
-        # output_padding >= stride (only reachable when dilation > stride, e.g.
-        # stride=1/dilation=2/output_padding=1) the strip falls outside every
-        # input position, carries no gradient, and would otherwise cause a size
-        # mismatch, so crop it off grad_output before the adjoint.
-        op_h, op_w = output_padding
-        stride_h, stride_w = stride
-        crop_h = op_h if op_h >= stride_h else 0
-        crop_w = op_w if op_w >= stride_w else 0
-        if crop_h:
-            grad_output = grad_output[..., : grad_output.shape[-2] - crop_h, :]
-        if crop_w:
-            grad_output = grad_output[..., : grad_output.shape[-1] - crop_w]
-
-        grad_input = torch.nn.functional.conv2d(
-            grad_output,
-            weight,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-        )
-
-        grad_weight = torch.nn.grad.conv2d_weight(
-            grad_output,
-            weight.shape,
-            input,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-        )
+        # Both kernels use the full grad_output shape, including output padding.
+        grad_input = grad_weight = None
+        if ctx.needs_input_grad[0]:
+            grad_input = cudnn_convolution_transpose_backward(
+                grad_output,
+                input,
+                weight,
+                padding=padding,
+                output_padding=output_padding,
+                stride=stride,
+                dilation=dilation,
+                groups=groups,
+                allow_tf32=allow_tf32,
+            )
+        if ctx.needs_input_grad[1]:
+            _, grad_weight, _ = convolution_backward(
+                grad_output,
+                input,
+                weight,
+                bias_sizes=None,
+                stride=stride,
+                padding=padding,
+                dilation=dilation,
+                transposed=True,
+                output_padding=output_padding,
+                groups=groups,
+                output_mask=(False, True, False),
+            )
 
         return (
             grad_input,
@@ -402,6 +394,7 @@ def cudnn_convolution_transpose(
     allow_tf32=True,
 ):
     # Handle default values
+    logger.debug("GEMS CUDNN_CONVOLUTION_TRANSPOSE")
     if padding is None:
         padding = (0, 0)
     elif isinstance(padding, int):

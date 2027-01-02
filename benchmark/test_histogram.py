@@ -48,8 +48,12 @@ def _bins_tensor_torch_cpu(inp, bins):
     return hist.to(device), edges.to(device)
 
 
-@pytest.mark.histogram
+class HistogramBenchmark(base.GenericBenchmark):
+    aggregate_results_by_dtype = True
+
+
 @pytest.mark.histogram_bin_ct
+@pytest.mark.histogram
 def test_histogram_bin_ct():
     """
     Benchmark histogram.bin_ct operator.
@@ -62,9 +66,9 @@ def test_histogram_bin_ct():
     torch.histogram does not support float16, so only float32 and float64
     are tested.
     """
-    bench = base.GenericBenchmark(
+    bench = HistogramBenchmark(
         input_fn=_bin_ct_input_fn,
-        op_name="histogram.bin_ct",
+        op_name="histogram",
         torch_op=_bin_ct_torch_cpu,
         dtypes=[torch.float32, torch.float64],
     )
@@ -72,8 +76,8 @@ def test_histogram_bin_ct():
     bench.run()
 
 
-@pytest.mark.histogram
 @pytest.mark.histogram_bins_tensor
+@pytest.mark.histogram
 def test_histogram_bins_tensor():
     """
     Benchmark histogram.bins_tensor operator.
@@ -86,9 +90,9 @@ def test_histogram_bins_tensor():
     torch.histogram does not support float16, so only float32 and float64
     are tested.
     """
-    bench = base.GenericBenchmark(
+    bench = HistogramBenchmark(
         input_fn=_bins_tensor_input_fn,
-        op_name="histogram.bins_tensor",
+        op_name="histogram",
         torch_op=_bins_tensor_torch_cpu,
         dtypes=[torch.float32, torch.float64],
     )

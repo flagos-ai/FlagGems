@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.all import reduce_all
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import libentry
 
@@ -139,7 +140,7 @@ def isin_by_comparation(
         BLOCK_M, BLOCK_N, num_warps = launch_arg(4, 256, N, 8)
     else:
         BLOCK_M, BLOCK_N, num_warps = launch_arg(4, 128, N, 4)
-    ctas_num = min(65536, triton.cdiv(M, BLOCK_M))
+    ctas_num = min(CORE_NUM, triton.cdiv(M, BLOCK_M))
     tiles_per_cta = triton.cdiv(M, BLOCK_M * ctas_num)
     grid = (ctas_num,)
     out = torch.empty_like(in0_ravel, dtype=torch.bool)
@@ -178,18 +179,20 @@ def isin_by_search_impl(
     # load in0_ravel
     in0_ravel = tl.load(in0_ravel_ptr + i0, mask=mask)
 
-    # binary search: lower_bound
+    # Branchless lower_bound: update one of the two bounds on every step and
+    # guard the out-of-range midpoint.  (A per-lane while_mask around tl.where
+    # miscompiles on Ascend with Triton 3.5 and drops most matches.)
     out = tl.zeros_like(r).to(tl.int1)
     start = tl.zeros_like(r)
     end = start + N
-    while_mask = start < end
     for i in range(log_n):
-        mid = tl.where(while_mask, start + (end - start) // 2, 0)
-        mid_val = tl.load(in1_sorted_ptr + mid, mask=while_mask)
-        out = tl.where(while_mask, out or (mid_val == in0_ravel), out)  # found
-        start = tl.where(while_mask and (mid_val < in0_ravel), mid + 1, start)
-        end = tl.where(while_mask and (mid_val > in0_ravel), mid, end)
-        while_mask = start < end
+        mid = (start + end) >> 1
+        valid = mid < N
+        mid_val = tl.load(in1_sorted_ptr + mid, mask=valid, other=0)
+        out = out | (valid & (mid_val == in0_ravel))
+        less = valid & (mid_val < in0_ravel)
+        start = tl.where(less, mid + 1, start)
+        end = tl.where(valid & (mid_val >= in0_ravel), mid, end)
 
     # store out
     tl.store(out_ptr + i0, not out if invert else out, mask=mask)
@@ -260,7 +263,7 @@ def isin_by_search(
     else:
         _, BLOCK_M, num_warps = launch_arg(None, 2048, M, 16)
     log_n = int(math.log2(N)) + 1
-    ctas_num = min(65536, triton.cdiv(M, BLOCK_M))
+    ctas_num = min(CORE_NUM, triton.cdiv(M, BLOCK_M))
     tiles_per_cta = triton.cdiv(M, BLOCK_M * ctas_num)
     grid = (ctas_num,)
     out = torch.empty_like(in0_ravel, dtype=torch.bool)
@@ -282,6 +285,29 @@ def isin_by_search(
     return out.view_as(in0)
 
 
+def _isin_scalar_comparison(scalar, tensor, invert, scalar_is_first):
+    """Scalar-vs-tensor isin without sorting the tensor.
+
+    ``isin_by_search`` sorts the whole ``in1`` tensor, which dominates runtime
+    for scalar queries (tens of ms for a 512K tensor vs 0.1 ms for the native
+    op).  A scalar membership query is one elementwise compare plus a
+    reduction, so reuse the pointwise ``eq``/``ne`` kernels and gems
+    ``any``/``all``.  ``isin(scalar, tensor)`` returns a 0-dim bool, while
+    ``isin(tensor, scalar)`` returns a tensor of the input's shape.
+    """
+    from flag_gems.ops.all import all as gems_all
+    from flag_gems.ops.any import any as gems_any
+    from flag_gems.ops.eq import eq as gems_eq
+    from flag_gems.ops.ne import ne as gems_ne
+
+    scalar_tensor = torch.tensor(scalar, device=tensor.device)
+    compared = (gems_ne if invert else gems_eq)(tensor, scalar_tensor)
+    if not scalar_is_first:
+        return compared
+    reduced = (gems_all if invert else gems_any)(compared)
+    return reduced.reshape(())
+
+
 def isin(
     in0,
     in1,
@@ -290,14 +316,24 @@ def isin(
     invert: bool = False,
 ) -> torch.Tensor:
     logger.debug("GEMS_ASCEND ISIN")
+    scalar_side = None
     if not torch.is_tensor(in0):
         assert torch.is_tensor(in1)
+        scalar_side = ("in0", in0, in1)
         in0 = torch.tensor(in0, device=in1.device)
     elif not torch.is_tensor(in1):
         assert torch.is_tensor(in0)
+        scalar_side = ("in1", in1, in0)
         in1 = torch.tensor(in1, device=in0.device)
     if in0.numel() == 0 or in1.numel() == 0:
         return torch.zeros_like(in0, dtype=torch.bool)
+    if (
+        scalar_side is not None
+        and max(in0.numel(), in1.numel()) > 12288
+        and max(in0.numel(), in1.numel()) <= 100000000
+    ):
+        side, scalar, tensor = scalar_side
+        return _isin_scalar_comparison(scalar, tensor, invert, side == "in0")
     elif in0.numel() <= 12288 and in1.numel() <= 12288:
         return isin_by_comparation(in0, in1, invert)
     elif in0.numel() > 100000000 or in1.numel() > 100000000:
@@ -308,7 +344,7 @@ def isin(
         N = in1_sorted.numel()
         BLOCK_M = 512
         log_n = int(math.log2(N)) + 1
-        ctas_num = min(65536, triton.cdiv(M, BLOCK_M))
+        ctas_num = min(CORE_NUM, triton.cdiv(M, BLOCK_M))
         tiles_per_cta = triton.cdiv(M, BLOCK_M * ctas_num)
         grid = (ctas_num,)
         out = torch.empty_like(in0_ravel, dtype=torch.bool)

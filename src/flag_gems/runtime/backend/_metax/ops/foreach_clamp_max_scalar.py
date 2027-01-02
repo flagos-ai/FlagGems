@@ -26,11 +26,14 @@ stores carry evict-first hints to keep the streaming working set out of the way.
 Non-contiguous or oversized tensors keep the per-tensor strided path.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -513,6 +516,7 @@ def _launch_strided(t, out, numel, bound_arg, is_float, bound64):
 
 
 def foreach_clamp_max_scalar(*args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MAX_SCALAR")
     tensors, bound = _parse_args(args, kwargs)
     if not tensors:
         raise RuntimeError("Tensor list must have at least one tensor.")

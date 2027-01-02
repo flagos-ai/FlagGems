@@ -7,12 +7,16 @@ import triton.language as tl
 
 from flag_gems.utils import tl_extra_shim
 
+from .gcd import _abs_u32, _abs_u64
+
 logger = logging.getLogger(__name__)
 
 
 @triton.jit
 def _ctz(x):
-    return tl_extra_shim.ffs(x) - 1
+    # ffs reads the bit pattern of a signed operand.
+    signed = tl.int64 if x.dtype == tl.uint64 else tl.int32
+    return tl_extra_shim.ffs(x.to(signed)) - 1
 
 
 @triton.jit
@@ -31,7 +35,8 @@ def _binary_gcd(ax, ay, normal, MAX_ITERS: tl.constexpr):
     v = ay
     active = both_nonzero
 
-    for _ in tl.static_range(MAX_ITERS):
+    # Keep a loop in the IR instead of emitting up to 126 copies of its body.
+    for _ in range(MAX_ITERS):
         v_shifted = tl.where(active, v >> _ctz(tl.where(active, v, 1)), v)
         swap = active & (u > v_shifted)
         small = tl.where(swap, v_shifted, u)
@@ -52,24 +57,12 @@ def lcm_kernel_i32(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offsets, mask=mask, other=0)
     y = tl.load(y_ptr + offsets, mask=mask, other=0)
 
-    ax = tl.abs(x).to(tl.int32)
-    ay = tl.abs(y).to(tl.int32)
-
-    # Stein's algorithm worst case is log2(a) + log2(b) iterations.
-    # For int32 inputs up to 2^31-1, we need up to 62 iterations.
+    # Widen narrow integers before taking the magnitude. Unsigned shifts
+    # preserve the high bit when the input is the minimum signed integer.
+    ax = _abs_u32(x.to(tl.int32))
+    ay = _abs_u32(y.to(tl.int32))
     gcd_val = _binary_gcd(ax, ay, mask, MAX_ITERS=62)
-
-    # lcm = |x| / gcd * |y| (divide first to reduce overflow chance)
-    # When gcd is 0 (both inputs 0), lcm is 0
-    # Use unsigned arithmetic to match PyTorch's non-negative result semantics
-    safe_gcd = tl.where(gcd_val == 0, 1, gcd_val)
-    ax_u = ax.to(tl.uint32)
-    ay_u = ay.to(tl.uint32)
-    safe_gcd_u = safe_gcd.to(tl.uint32)
-    result_u = (ax_u // safe_gcd_u) * ay_u
-    result = result_u.to(tl.int32)
-    result = tl.where(gcd_val == 0, 0, result)
-
+    result = (ax // tl.where(gcd_val == 0, 1, gcd_val)) * ay
     tl.store(out_ptr + offsets, result.to(out_ptr.type.element_ty), mask=mask)
 
 
@@ -82,26 +75,17 @@ def lcm_kernel_i64(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     x = tl.load(x_ptr + offsets, mask=mask, other=0)
     y = tl.load(y_ptr + offsets, mask=mask, other=0)
 
-    ax = tl.abs(x).to(tl.int64)
-    ay = tl.abs(y).to(tl.int64)
-
-    # Stein's algorithm worst case is log2(a) + log2(b) iterations.
-    # For int64 inputs up to 2^63-1, we need up to 126 iterations.
+    # Widen narrow integers before taking the magnitude. Unsigned shifts
+    # preserve the high bit when the input is the minimum signed integer.
+    ax = _abs_u64(x.to(tl.int64))
+    ay = _abs_u64(y.to(tl.int64))
     gcd_val = _binary_gcd(ax, ay, mask, MAX_ITERS=126)
-
-    safe_gcd = tl.where(gcd_val == 0, 1, gcd_val)
-    ax_u = ax.to(tl.uint64)
-    ay_u = ay.to(tl.uint64)
-    safe_gcd_u = safe_gcd.to(tl.uint64)
-    result_u = (ax_u // safe_gcd_u) * ay_u
-    result = result_u.to(tl.int64)
-    result = tl.where(gcd_val == 0, 0, result)
-
+    result = (ax // tl.where(gcd_val == 0, 1, gcd_val)) * ay
     tl.store(out_ptr + offsets, result.to(out_ptr.type.element_ty), mask=mask)
 
 
 def _kernel_meta(dtype):
-    if dtype in (torch.int8, torch.int16, torch.int32):
+    if dtype in (torch.int8, torch.uint8, torch.int16, torch.int32):
         return lcm_kernel_i32, 512, 4
     if dtype == torch.int64:
         return lcm_kernel_i64, 256, 4

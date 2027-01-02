@@ -28,9 +28,13 @@ D rounds cover all D*(D-1)/2 pairs exactly once.
   each program rotating its own pair of 8-row blocks (16 rows) to orthogonality.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _SWEEPS_SMALL = 8
 _SWEEPS_SMALL_WIDE = 6
@@ -311,6 +315,7 @@ def _nuc_finish(NR, Out, nrows, BLK: tl.constexpr):
 # host wrapper
 # --------------------------------------------------------------------------- #
 def nuclear_norm(self, keepdim=False):
+    logger.debug("GEMS_METAX NUCLEAR_NORM")
     A = self
     if A.dim() < 2:
         raise RuntimeError(

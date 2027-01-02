@@ -28,9 +28,13 @@ Wrapper strategy (all metadata work only, no host->device staging):
   * noncontiguous tensors use a dim-collapsed strided kernel, one launch each.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _SLOTS = 16
@@ -403,6 +407,7 @@ def _bad_dtype_contract(dtype):
 
 
 def foreach_sigmoid_(self):
+    logger.debug("GEMS_ASCEND FOREACH_SIGMOID_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     tensors = list(self)

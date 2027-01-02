@@ -20,41 +20,33 @@ Semantics (torch.ops.aten.float_power.Tensor_Scalar):
   out[i] = pow(double(A[i]), double(exponent)), stored as torch.float64.
 
 Target notes (Iluvatar BI-V150 / FlagTree 0.7.0), established by measurement:
-  * tl.math.pow does not exist; pow/powf live in triton.language.extra.libdevice.
   * 64-bit float arithmetic is unusable on this device: fp64 loads, stores and
-    casts work, but fp64 libdevice.pow returns garbage and tl.math.sqrt_rn
-    rejects fp64.  The value is therefore computed in fp32 (every evaluated
-    exponent is exactly representable there) and widened only for the store.
-  * The un-specialised fp32 powf lowering costs ~150 instructions/element and
-    is BFU bound, so the generic exponent path uses the much cheaper
-    exp2(e * log2(x)) composition (631 -> 306 instructions per warp).
+    casts work, but fp64 arithmetic returns zeros.  The value is therefore
+    computed in fp32 and widened only for the store.
+  * The device libdevice powf is only accurate to ~3 ULP, above the float64
+    tolerance of the result.  The power is evaluated in double-float by
+    ``_float_power_math._pow_ieee`` (log2/exp2 in a hi + lo fp32 pair, ~48
+    bits), so the fp32 result is correctly rounded (<= 0.5 ULP) and special
+    results (+-0, +-inf, NaN) carry std::pow semantics.
   * The large shapes are payload-rate bound and per-thread access width cannot
-    be widened from source (a 2-D tile with 4 contiguous elements per thread is
-    codegen-inert on this backend), so the remaining lever is launch geometry:
+    be widened from source, so the remaining lever is launch geometry:
     BLOCK / num_warps are selected by a bounded standard autotune.
-
-Exponent handling (host-side, uniform-constant specialisation):
-  e == 2      -> x * x                (exactly rounded square)
-  e == -0.5   -> libdevice.rsqrt(x)   (correctly rounded reciprocal sqrt)
-  e == 0      -> 1.0
-  integral e   -> exp2(e * log2(|x|)) with the sign of x restored for odd e
-  other e      -> exp2(e * log2(x))   (log2 of a negative base yields NaN,
-                                        matching pow for non-integral exponents)
-  tensor e     -> libdevice.pow with the exponent loaded in-kernel
 """
+
+import logging
 
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
 
-_MODE_GENERAL = 0
-_MODE_SQUARE = 1
-_MODE_RSQRT = 2
-_MODE_ONE = 3
-_MODE_INT_ODD = 4
-_MODE_INT_EVEN = 5
-_MODE_TENSOR_EXP = 6
+from ._float_power_math import (
+    _pow_ieee,
+    _prepare_out,
+    _store_f32_as_f64,
+    _strided_copy_f64,
+)
+
+logger = logging.getLogger(__name__)
 
 _AUTOTUNE_CONFIGS = [
     triton.Config({"BLOCK": 256}, num_warps=4, num_stages=2, num_ctas=1, maxnreg=None),
@@ -73,36 +65,25 @@ _AUTOTUNE_CONFIGS = [
 def _float_power_scalar_kernel(
     x_ptr,
     out_ptr,
+    out_bits_ptr,
     n,
     exponent,
-    MODE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
-    # Masked lanes are never stored, so no fill value is materialised for them.
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    if MODE == 1:  # square
-        y = x * x
-    elif MODE == 2:  # rsqrt
-        y = libdevice.rsqrt(x)
-    elif MODE == 3:  # exponent == 0
-        y = tl.full([BLOCK], 1.0, tl.float32)
-    elif MODE == 4:  # odd integral exponent
-        t = libdevice.exp2(exponent * libdevice.log2(tl.abs(x)))
-        y = tl.where(x < 0, -t, t)
-    elif MODE == 5:  # even integral exponent
-        y = libdevice.exp2(exponent * libdevice.log2(tl.abs(x)))
-    else:  # general non-integral exponent
-        y = libdevice.exp2(exponent * libdevice.log2(x))
-    tl.store(out_ptr + offs, y.to(tl.float64), mask=mask)
+    x = tl.load(x_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+    e = tl.zeros([BLOCK], tl.float32) + exponent
+    y = _pow_ieee(x, e)
+    _store_f32_as_f64(out_ptr, out_bits_ptr, offs, mask, y)
 
 
 @triton.jit
 def _float_power_tensor_exp_kernel(
     x_ptr,
     out_ptr,
+    out_bits_ptr,
     n,
     exp_ptr,
     BLOCK: tl.constexpr,
@@ -110,23 +91,26 @@ def _float_power_tensor_exp_kernel(
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    y = libdevice.pow(x, tl.load(exp_ptr).to(tl.float32))
-    tl.store(out_ptr + offs, y.to(tl.float64), mask=mask)
+    x = tl.load(x_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+    e = tl.zeros([BLOCK], tl.float32) + tl.load(exp_ptr).to(tl.float32)
+    y = _pow_ieee(x, e)
+    _store_f32_as_f64(out_ptr, out_bits_ptr, offs, mask, y)
 
 
-def float_power_tensor_scalar(A, exponent):
-    out = torch.empty(A.shape, dtype=torch.float64, device=A.device)
+def _float_power_tensor_scalar_impl(A, exponent, out):
     n = A.numel()
     if n == 0:
         return out
 
+    out_flat = out.view(-1)
+    out_bits = out_flat.view(torch.int64)
     if torch.is_tensor(exponent):
         BLOCK = 1024
         grid = (triton.cdiv(n, BLOCK),)
         _float_power_tensor_exp_kernel[grid](
             A,
-            out,
+            out_flat,
+            out_bits,
             n,
             exponent,
             BLOCK=BLOCK,
@@ -135,25 +119,31 @@ def float_power_tensor_scalar(A, exponent):
         return out
 
     e_scalar = float(exponent)
-    if e_scalar == 2.0:
-        mode = _MODE_SQUARE
-    elif e_scalar == -0.5:
-        mode = _MODE_RSQRT
-    elif e_scalar == 0.0:
-        mode = _MODE_ONE
-    else:
-        ei = int(e_scalar)
-        if e_scalar == ei and -16777216 <= ei <= 16777216:
-            mode = _MODE_INT_ODD if (ei % 2) else _MODE_INT_EVEN
-        else:
-            mode = _MODE_GENERAL
-
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)
     _float_power_scalar_kernel[grid](
         A,
-        out,
+        out_flat,
+        out_bits,
         n,
         e_scalar,
-        MODE=mode,
     )
+    return out
+
+
+def float_power_tensor_scalar(A, exponent):
+    logger.debug("GEMS_ILUVATAR FLOAT_POWER_TENSOR_SCALAR")
+    out = torch.empty(A.shape, dtype=torch.float64, device=A.device)
+    return _float_power_tensor_scalar_impl(A, exponent, out)
+
+
+def float_power_tensor_scalar_out(A, exponent, *, out):
+    logger.debug("GEMS_ILUVATAR FLOAT_POWER_TENSOR_SCALAR_OUT")
+    _prepare_out(out, A.shape, A.device)
+    if out.numel() == 0:
+        return out
+    if out.is_contiguous():
+        return _float_power_tensor_scalar_impl(A, exponent, out)
+    tmp = torch.empty(out.shape, dtype=torch.float64, device=out.device)
+    _float_power_tensor_scalar_impl(A, exponent, tmp)
+    _strided_copy_f64(tmp.view(-1), out)
     return out

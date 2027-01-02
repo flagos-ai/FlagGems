@@ -50,6 +50,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
 
 _PI = 3.1415926535897932384626433832795028841971
@@ -86,6 +88,12 @@ def _flat_cfg(n):
 # Split of pi for the double-float (Dekker) corrected fp32 reflection.
 _PI_HI = tl.constexpr(3.1415927410125732)  # float32(pi)
 _PI_LO = tl.constexpr(-8.742277657347586e-08)  # pi - float32(pi)
+
+# Enflame's GCU backend reports libdevice.div_rn miscompilation, so it keeps
+# the plain `/` (see ops/_fused_moving_avg_obs_fq_helper.py). Other backends
+# use the IEEE intrinsic, which avoids reciprocal saturation on subnormal
+# divisors (MUSA maps 1/subnormal to FLT_MAX with `/`).
+_IEEE_DIV = tl.constexpr(runtime_device.vendor_name != "enflame")
 
 
 # --------------------------------------------------------------------------- #
@@ -133,7 +141,12 @@ def _body32(x):
     y = base
     for _ in range(10):
         m = y < 6.0
-        result = result - tl.where(m, 1.0 / y, 0.0)
+        if _IEEE_DIV:
+            # libdevice.div_rn is IEEE even for subnormal divisors.
+            inv_y = libdevice.div_rn(1.0, y)
+        else:
+            inv_y = 1.0 / y
+        result = result - tl.where(m, inv_y, 0.0)
         y = tl.where(m, y + 1.0, y)
 
     # cephes asymptotic series: y = z * polevl(z, A, 6), z = 1 / y^2.
@@ -157,8 +170,13 @@ def _body32(x):
     out = tl.where(neg, asym + refl, asym)
     nanv = tl.zeros_like(x) * float("nan")
     out = tl.where(isint, nanv, out)
-    # x == 0 (either sign) -> copysign(inf, -x); -1.0 / x is exactly that.
-    return tl.where(x == 0.0, -1.0 / x, out)
+    # x == 0 (either sign) -> copysign(inf, -x); div_rn keeps the signed
+    # infinity independent of the backend's approximate reciprocal.
+    if _IEEE_DIV:
+        recip_x = libdevice.div_rn(1.0, x)
+    else:
+        recip_x = 1.0 / x
+    return tl.where(x == 0.0, -recip_x, out)
 
 
 @triton.jit

@@ -35,5 +35,5 @@ def elu_forward_kernel(x, alpha, scale, input_scale):
 
 
 def elu(A, alpha=1.0, scale=1.0, input_scale=1.0):
-    logger.debug("GEMS_ENFLAME ELU")
+    logger.debug("GEMS_ENFLAME_GCU300 ELU")
     return elu_forward_kernel(A, alpha, scale, input_scale)

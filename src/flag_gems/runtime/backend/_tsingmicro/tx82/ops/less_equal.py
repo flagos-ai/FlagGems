@@ -30,7 +30,7 @@ def less_equal_func(x, y):
 
 
 def less_equal(A, B):
-    logger.debug("GEMS_TSINGMICRO LESS_EQUAL")
+    logger.debug("GEMS_TSINGMICRO_TX82 LESS_EQUAL")
     return less_equal_func(A, B)
 
 

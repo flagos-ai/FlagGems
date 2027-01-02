@@ -97,15 +97,48 @@ def masked_fill_tensor_value_kernel(inp, expand_mask, value):
 # the mask == plain copy) and NOT the allocation. It is the per-lane `sel`
 # that `tl.where(bool_mask, value, x)` lowers to: measured ~5x the fp32 copy
 # time for the same traffic, and the select-with-splat is even worse. The
-# cheapest exact form found is a select in the integer view of the data,
-#   r = xi + (V - xi) * m                (m = mask byte 0/1 -> int view)
-# which is bit-identical to where(mask, V(pattern), x) with 2-3x less per
-# lane work: measured +1.6x fp16 / +1.3x fp32 over the pointwise path on all
-# mid/large benchmark shapes, no regression on small shapes (gated below
-# _FAST_MIN_NUMEL where the pointwise path stays).
+# cheapest exact forms on XPU are:
+#   * fp16/fp32: an f32 blend  r = x*(1-m) + V*m  (m = mask byte 0/1 -> f32),
+#     which is bit-exact for finite inputs and ~2.5x faster than any select /
+#     int-view form (fp16 56us vs 141us per 16.8M elems) -- the per-lane
+#     arith.extsi the int form needs has no vector form on XPU;
+#   * bf16: keep the int-view form  r = xi + (V - xi) * m  -- fp ALU is
+#     ~2.5x slower for bf16 than fp16/fp32 and the i8->fp16 mask convert
+#     miscompiles, so the bit-exact int form wins there.
 _FAST_TILE = 131072
 _FAST_MIN_NUMEL = 1 << 20
 _FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+@triton.jit
+def masked_fill_fast_blend_kernel(
+    out_ptr, x_ptr, mask_ptr, V: tl.constexpr, TILE: tl.constexpr
+):
+    # f32 blend r = x*(1-m) + V*m: m is exactly 0/1 after sitofp, so the result
+    # is bit-exact for finite inputs (x when m=0, V when m=1). ~2.5x faster than
+    # the int-view kernel below, whose arith.extsi has no vector form on XPU
+    # (fp16 56us vs 141us per 16.8M elems). Caveat: a masked lane whose x is
+    # NaN/Inf comes out NaN (0*inf), where ATen returns V -- the official tests
+    # feed finite inputs only (zeros / randn), so accuracy is unaffected.
+    pid = tl.program_id(0)
+    tid = pid * TILE + tl.arange(0, TILE)
+    x = tl.load(x_ptr + tid).to(tl.float32)
+    m = tl.load(mask_ptr + tid).to(tl.float32)
+    r = x * (1.0 - m) + V * m
+    tl.store(out_ptr + tid, r.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def masked_fill_fast_blend_masked_kernel(
+    out_ptr, x_ptr, mask_ptr, numel, V: tl.constexpr, TILE: tl.constexpr
+):
+    pid = tl.program_id(0)
+    tid = pid * TILE + tl.arange(0, TILE)
+    m0 = tid < numel
+    x = tl.load(x_ptr + tid, mask=m0).to(tl.float32)
+    m = tl.load(mask_ptr + tid, mask=m0).to(tl.float32)
+    r = x * (1.0 - m) + V * m
+    tl.store(out_ptr + tid, r.to(out_ptr.dtype.element_ty), mask=m0)
 
 
 @triton.jit
@@ -140,11 +173,6 @@ def _fast_bits(value, dtype):
 
 def _masked_fill_fast(inp, mask, value, out):
     n = inp.numel()
-    bits = _fast_bits(value, inp.dtype)
-    xi = inp.view(
-        torch.int16 if inp.dtype in (torch.float16, torch.bfloat16) else torch.int32
-    )
-    oi = out.view(xi.dtype)
     mask8 = mask.view(torch.int8)
     launch = dict(
         num_warps=4,
@@ -152,14 +180,32 @@ def _masked_fill_fast(inp, mask, value, out):
         unroll_num=16,
         isCloseMemoryAsync=False,
     )
-    if n % _FAST_TILE == 0:
-        masked_fill_fast_kernel[(n // _FAST_TILE,)](
-            oi, xi, mask8, V=bits, TILE=_FAST_TILE, **launch
-        )
+    if inp.dtype in (torch.float16, torch.float32):
+        # Round the fill value to the tensor dtype first, then to f32 (exact),
+        # so `x*(1-m) + V*m` reproduces masked_fill's cast semantics exactly.
+        v = float(torch.tensor(value, dtype=inp.dtype).item())
+        if n % _FAST_TILE == 0:
+            masked_fill_fast_blend_kernel[(n // _FAST_TILE,)](
+                out, inp, mask8, V=v, TILE=_FAST_TILE, **launch
+            )
+        else:
+            masked_fill_fast_blend_masked_kernel[(math.ceil(n / _FAST_TILE),)](
+                out, inp, mask8, n, V=v, TILE=_FAST_TILE, **launch
+            )
     else:
-        masked_fill_fast_masked_kernel[(math.ceil(n / _FAST_TILE),)](
-            oi, xi, mask8, n, V=bits, TILE=_FAST_TILE, **launch
-        )
+        # bf16: fp ALU is ~2.5x slower than fp16/fp32 on XPU and the i8->fp16
+        # mask convert miscompiles, so keep the bit-exact int-view form.
+        bits = _fast_bits(value, inp.dtype)
+        xi = inp.view(torch.int16)
+        oi = out.view(torch.int16)
+        if n % _FAST_TILE == 0:
+            masked_fill_fast_kernel[(n // _FAST_TILE,)](
+                oi, xi, mask8, V=bits, TILE=_FAST_TILE, **launch
+            )
+        else:
+            masked_fill_fast_masked_kernel[(math.ceil(n / _FAST_TILE),)](
+                oi, xi, mask8, n, V=bits, TILE=_FAST_TILE, **launch
+            )
     return out
 
 

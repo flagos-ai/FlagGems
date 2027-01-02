@@ -204,6 +204,7 @@ def _is_dense(strides, shape):
 
 
 def special_chebyshev_polynomial_v(x, n):
+    logger.debug("GEMS_METAX SPECIAL_CHEBYSHEV_POLYNOMIAL_V")
     _dispatch_logger.debug("GEMS SPECIAL_CHEBYSHEV_POLYNOMIAL_V")
     x_shape = x.shape
     n_shape = n.shape

@@ -22,6 +22,43 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _reference_eigenvalues(inp):
+    try:
+        return torch.linalg.eig(inp).eigenvalues
+    except RuntimeError as error:
+        if (
+            flag_gems.vendor_name != "mthreads"
+            or inp.device.type != "cpu"
+            or "requires compiling PyTorch with LAPACK" not in str(error)
+        ):
+            raise
+
+    import numpy as np
+
+    return torch.from_numpy(np.linalg.eigvals(inp.numpy()).astype(np.complex64))
+
+
+def _native_eig_available():
+    """Whether the installed ATen ships a device eig kernel.
+
+    MACA registers the dispatcher entry without a MAGMA/cuSOLVER backend and
+    raises "requires compiling PyTorch with MAGMA"; the reference then has to
+    run on the CPU, where LAPACK serves it. Probe once so only a build that
+    really lacks the device kernel takes the CPU reference path.
+    """
+    try:
+        torch.linalg.eig(torch.zeros((3, 3), device=flag_gems.device))
+    except (RuntimeError, NotImplementedError) as exc:
+        return not any(
+            marker in str(exc)
+            for marker in (
+                "requires compiling PyTorch with MAGMA",
+                "requires compiling PyTorch with cuSOLVER",
+            )
+        )
+    return True
+
+
 @pytest.mark.linalg_eig
 @pytest.mark.parametrize("shape", [(2, 2), (3, 3), (5, 5), (8, 8), (16, 16)])
 # linalg_eig computes a general (non-symmetric) eigendecomposition; the Triton
@@ -35,18 +72,33 @@ def test_linalg_eig(shape, dtype):
     A @ V == V @ diag(eigenvalues).
     """
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    # Ascend has no fp64 and torch_npu implements neither complex64 matmul
+    # (aclnnMatmul) nor complex64 isclose (aclnnIsClose), so the upcast,
+    # eigenvalue comparison and reconstruction residual run on the host.
+    is_ascend = flag_gems.vendor_name == "ascend"
+    use_cpu_reference = (
+        flag_gems.vendor_name == "mthreads" or not _native_eig_available()
+    )
+    ref_inp = inp.cpu() if use_cpu_reference else utils.to_reference(inp)
 
-    ref_w, _ = torch.linalg.eig(ref_inp)
-    res_w, res_v = flag_gems.ops.linalg_eig(inp)
+    ref_w = _reference_eigenvalues(ref_inp)
+    res_w, res_v = flag_gems.linalg_eig(inp)
 
     # Eigenvalues carry no order and no fixed phase, so pair each reference
     # eigenvalue with its nearest kernel counterpart before comparing. Sorting
     # both lists by a scalar key is not enough: two eigenvalues with close real
     # parts can still be ordered differently on the two sides.
     assert len(res_w) == len(ref_w)
-    ref_cpu = ref_w.to(torch.complex128).cpu()
-    res_cpu = res_w.to(torch.complex128).cpu()
+    if use_cpu_reference:
+        assert res_w.device == inp.device
+        ref_cpu = ref_w.to(device="cpu", dtype=torch.complex128)
+        res_cpu = res_w.cpu().to(torch.complex128)
+    elif is_ascend:
+        ref_cpu = ref_w.cpu().to(torch.complex128)
+        res_cpu = res_w.cpu().to(torch.complex128)
+    else:
+        ref_cpu = ref_w.to(torch.complex128).cpu()
+        res_cpu = res_w.to(torch.complex128).cpu()
     remaining = list(range(len(res_cpu)))
     matched = []
     for ref_val in ref_cpu:
@@ -54,15 +106,20 @@ def test_linalg_eig(shape, dtype):
         _, best = min(dists)
         remaining.remove(best)
         matched.append(res_cpu[best])
+    matched_w = torch.stack(matched).to(res_w.dtype)
+    if not use_cpu_reference and not is_ascend:
+        matched_w = matched_w.to(res_w.device)
     utils.gems_assert_close(
-        torch.stack(matched).to(res_w.dtype).to(res_w.device),
-        ref_w,
+        matched_w,
+        ref_w.cpu() if is_ascend else ref_w,
         res_w.dtype,
         atol=1e-3,
     )
 
     # reconstruction residual A @ V - V @ diag(w)
     a_c = inp.to(res_v.dtype)
+    if is_ascend:
+        a_c, res_v, res_w = a_c.cpu(), res_v.cpu(), res_w.cpu()
     recon = a_c @ res_v - res_v @ torch.diag(res_w)
     assert torch.linalg.norm(recon).item() < 1e-2 * (shape[0] ** 0.5 + 1.0)
 
@@ -74,8 +131,33 @@ def test_linalg_eig(shape, dtype):
 def test_linalg_eig_batched(batch, n, dtype):
     inp = torch.randn(batch, n, n, dtype=dtype, device=flag_gems.device)
 
-    res_w, res_v = flag_gems.ops.linalg_eig(inp)
+    res_w, res_v = flag_gems.linalg_eig(inp)
 
     a_c = inp.to(res_v.dtype)
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's aclnnMatmul rejects DT_COMPLEX64; run the residual on CPU.
+        a_c, res_v, res_w = a_c.cpu(), res_v.cpu(), res_w.cpu()
     recon = a_c @ res_v - res_v @ torch.diag_embed(res_w)
     assert torch.linalg.norm(recon).item() < 1e-2 * (batch * n) ** 0.5
+
+
+@pytest.mark.linalg_eig
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-only backward limitation",
+)
+@pytest.mark.parametrize("shape", [(2, 2), (5, 5)])
+def test_linalg_eig_requires_grad_unsupported_on_ascend(shape):
+    """Only the forward pass is supported on Ascend.
+
+    The generic ``linalg_eig_backward`` kernel does not compile on the Ascend
+    backend, so the vendor override rejects ``requires_grad`` inputs up front
+    instead of failing inside backward.  A detached/no_grad call still runs.
+    """
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    inp.requires_grad_(True)
+    with pytest.raises(NotImplementedError, match="linalg_eig backward"):
+        flag_gems.linalg_eig(inp)
+    with torch.no_grad():
+        res_w, res_v = flag_gems.linalg_eig(inp)
+    assert res_w.shape == shape[:-1] and res_v.shape == shape

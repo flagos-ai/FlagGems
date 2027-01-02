@@ -14,18 +14,24 @@
 
 import itertools
 import logging
+from dataclasses import replace
 from typing import List, Tuple, Union
 
 import torch
 import triton
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
 
+# The shared Ascend default tile (512) leaves this pure copy underfed; 4096
+# reaches the memory-bandwidth ceiling and stays inside the 192 KiB UB.
+_CONFIG = replace(get_codegen_config(), max_tile_size=4096)
 
-@pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")])
+
+@pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")], config=_CONFIG)
 @triton.jit
 def copy_func(x):
     return x

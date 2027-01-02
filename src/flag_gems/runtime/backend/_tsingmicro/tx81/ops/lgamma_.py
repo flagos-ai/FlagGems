@@ -37,6 +37,6 @@ def lgamma(A):
 
 
 def lgamma_(A):
-    logger.debug("GEMS_TSINGMICRO LGAMMA_")
+    logger.debug("GEMS_TSINGMICRO_TX81 LGAMMA_")
     lgamma_func(A, out0=A)
     return A

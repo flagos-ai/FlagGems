@@ -40,9 +40,20 @@ def full_like(
         device = x.device
     if dtype is None:
         dtype = x.dtype
-    fill_value = check_dtype(fill_value, dtype, device)
-    size = x.size()
-    out = torch.empty(size, device=device, dtype=dtype)
+    if dtype == torch.bool:
+        fill_value = bool(fill_value)
+    else:
+        fill_value = check_dtype(fill_value, dtype, device)
+    out = torch.empty_like(
+        x,
+        device=device,
+        dtype=dtype,
+        layout=layout,
+        pin_memory=pin_memory,
+        memory_format=memory_format or torch.preserve_format,
+    )
+    if out.numel() == 0:
+        return out
     N = out.numel()
     grid_fn = lambda meta: (min(triton.cdiv(N, meta["BLOCK_SIZE"]), TOTAL_CORE_NUM),)
     with torch_device_fn.device(device):

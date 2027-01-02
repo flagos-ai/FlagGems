@@ -171,7 +171,7 @@ def _run_special_modified_bessel_k0(x: torch.Tensor, out: torch.Tensor):
 
 
 def special_modified_bessel_k0(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_K0")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_MODIFIED_BESSEL_K0")
     x_c = x.contiguous()
     out = torch.empty_like(x_c)
     _run_special_modified_bessel_k0(x_c, out)
@@ -182,7 +182,7 @@ def special_modified_bessel_k0(x: torch.Tensor):
 
 
 def special_modified_bessel_k0_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_K0_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_MODIFIED_BESSEL_K0_OUT")
     if out.dtype != x.dtype:
         raise TypeError("out dtype must match input dtype")
     if out.device != x.device:

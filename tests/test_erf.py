@@ -36,6 +36,43 @@ def test_special_erf(shape, dtype, caplog):
     utils.gems_assert_close(act_out, ref_out, dtype)
 
 
+@pytest.mark.special_erf
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_special_erf_small_int(shape, dtype):
+    """int8/uint8 inputs promote to float32 (ATen INT_TO_FLOAT promotion)."""
+    utils.init_seed(0)
+    inp = torch.randint(-3, 4, shape, dtype=torch.int32, device=flag_gems.device).to(
+        dtype
+    )
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.ops.aten.special_erf(ref_inp.float()).to(torch.float32)
+    res_out = flag_gems.special_erf(inp)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.special_erf
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not utils.FP8_DTYPES,
+    reason="float8 accuracy coverage requires CUDA and PyTorch float8 support",
+)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_special_erf_float8(dtype):
+    """ATen erf is not implemented for float8; verify the uint8 byte pattern."""
+    utils.init_seed(0)
+    inp = torch.rand(32, 17, dtype=torch.float32, device=flag_gems.device).to(dtype)
+
+    res_out = flag_gems.special_erf(inp)
+
+    assert res_out.dtype == dtype
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.ops.aten.special_erf(ref_inp.float()).to(dtype)
+    utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
+
+
 @pytest.mark.erf
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)

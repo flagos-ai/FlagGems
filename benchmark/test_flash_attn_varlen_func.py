@@ -330,6 +330,37 @@ def flash_attn_varlen_legacy(*args, **kwargs):
     return result
 
 
+_ENFLAME_NO_NATIVE_BASELINE_REASON = (
+    "vllm.vllm_flash_attn requires the CUDA flash attention extensions "
+    "(_vllm_fa2_C / _vllm_fa3_C), which the enflame GCU backend does not provide, "
+    "so the native flash attention baseline cannot be executed"
+)
+
+# vLLM's Python package can be importable while its compiled flash-attention
+# extension is missing. On the T-Head PPU image importing
+# vllm.vllm_flash_attn raises ModuleNotFoundError: No module named
+# 'vllm._C_stable_libtorch', and torch.ops._vllm_fa2_C.varlen_fwd is not
+# registered either, so the native vllm baseline cannot run (same capability
+# probe as benchmark/test_flash_attn_varlen_opt_init_func.py, #9433).
+# iluvatar uses the legacy flash_attn wrapper instead of vllm (see
+# flash_attn_varlen_legacy) and is not gated here.
+HAS_VLLM_FA2 = hasattr(torch.ops._vllm_fa2_C, "varlen_fwd")
+_VLLM_BASELINE_UNAVAILABLE = (
+    vendor_name not in ("enflame", "iluvatar") and not HAS_VLLM_FA2
+)
+_VLLM_BASELINE_SKIP_REASON = (
+    "vllm.vllm_flash_attn requires its compiled flash-attention extension "
+    "(torch.ops._vllm_fa2_C.varlen_fwd is not registered; on the T-Head PPU "
+    "image importing it raises ModuleNotFoundError: No module named "
+    "'vllm._C_stable_libtorch'), so the native flash_attn_varlen_func "
+    "baseline cannot run"
+)
+
+
+def _enflame_missing_native_baseline(*args, **kwargs):
+    raise RuntimeError(_ENFLAME_NO_NATIVE_BASELINE_REASON)
+
+
 @pytest.mark.skipif(
     utils.SkipVersion("vllm", "<0.9"),
     reason="vLLM version prior to 0.9 does not include the flash_attn_varlen_func API.",
@@ -340,11 +371,15 @@ def flash_attn_varlen_legacy(*args, **kwargs):
 )
 @pytest.mark.skipif(vendor_name == "hygon", reason="#2816: RuntimeError")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="#2886: TypeError")
+@pytest.mark.skipif(_VLLM_BASELINE_UNAVAILABLE, reason=_VLLM_BASELINE_SKIP_REASON)
+@pytest.mark.skip_native(vendors=["enflame"], reason=_ENFLAME_NO_NATIVE_BASELINE_REASON)
 @pytest.mark.flash_attn_varlen_func
 def test_flash_attn_varlen_func(monkeypatch):
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
 
-    if vendor_name == "iluvatar":
+    if vendor_name == "enflame":
+        flash_attn_varlen_func = _enflame_missing_native_baseline
+    elif vendor_name == "iluvatar":
         # iluvatar does not have updated vllm_flash_attn, use conversion wrapper
         flash_attn_varlen_func = flash_attn_varlen_legacy
     else:
@@ -369,12 +404,16 @@ def test_flash_attn_varlen_func(monkeypatch):
 )
 @pytest.mark.skipif(vendor_name == "hygon", reason="#2816: RuntimeError")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="#2886: TypeError")
+@pytest.mark.skipif(_VLLM_BASELINE_UNAVAILABLE, reason=_VLLM_BASELINE_SKIP_REASON)
+@pytest.mark.skip_native(vendors=["enflame"], reason=_ENFLAME_NO_NATIVE_BASELINE_REASON)
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.flash_attn_varlen_func_noncontig
 def test_flash_attn_varlen_func_noncontig(monkeypatch):
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
 
-    if vendor_name == "iluvatar":
+    if vendor_name == "enflame":
+        flash_attn_varlen_func = _enflame_missing_native_baseline
+    elif vendor_name == "iluvatar":
         # iluvatar does not have updated vllm_flash_attn, use conversion wrapper
         flash_attn_varlen_func = flash_attn_varlen_legacy
     else:

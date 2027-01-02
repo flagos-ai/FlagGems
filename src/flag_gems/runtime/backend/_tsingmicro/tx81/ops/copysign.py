@@ -53,7 +53,7 @@ def copysign_func(input, other):
 
 
 def copysign(input, other, *, out=None):
-    logger.debug("GEMS_TSINGMICRO COPYSIGN")
+    logger.debug("GEMS_TSINGMICRO_TX81 COPYSIGN")
     return copysign_func(input, other)
 
 

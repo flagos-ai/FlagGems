@@ -58,9 +58,13 @@ Design
   preceding entries have already been mutated.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # flagtree/metaX exposes the math library through this path
     from triton.language.extra import libdevice as _libdevice
@@ -629,6 +633,7 @@ def _dispatch_valid(tensors):
 
 
 def foreach_sinh_(self=None, *args):
+    logger.debug("GEMS_METAX FOREACH_SINH_")
     if args:
         if isinstance(self, torch.Tensor):
             tensors = [self]

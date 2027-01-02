@@ -46,27 +46,6 @@ _FORWARD_RESCUE_FLAG = "_flag_gems_gcu400_log_sigmoid_forward_rescue_registered"
 _FORWARD_RESCUE_LIBRARY = None
 
 
-def _ensure_log_sigmoid_forward_rescue():
-    global _FORWARD_RESCUE_LIBRARY
-    if getattr(torch, _FORWARD_RESCUE_FLAG, False):
-        return
-    from .log_sigmoid_forward import log_sigmoid_forward as _forward_impl
-
-    _FORWARD_RESCUE_LIBRARY = torch.library.Library("aten", "IMPL")
-    try:
-        _FORWARD_RESCUE_LIBRARY.impl(
-            "log_sigmoid_forward", _forward_impl, "PrivateUse1"
-        )
-    except RuntimeError as error:
-        logger.warning(
-            "log_sigmoid_forward PrivateUse1 rescue registration skipped: %s", error
-        )
-    setattr(torch, _FORWARD_RESCUE_FLAG, True)
-
-
-_ensure_log_sigmoid_forward_rescue()
-
-
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def log_sigmoid_backward_kernel(grad_output, self):

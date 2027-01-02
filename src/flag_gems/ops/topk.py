@@ -27,6 +27,7 @@ try:
 except ImportError:
     pass
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -88,14 +89,13 @@ def _get_iinfo_val(
         return get_dtype_min(dtype)
 
 
-@libentry()
 @triton.jit
-def topk_single_stage_kernel(
+def _topk_single_stage_kernel_impl(
     y_ptr,
     index_ptr,
     x_ptr,
-    k: tl.constexpr,
-    N: tl.constexpr,
+    k,
+    N,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
 ):
@@ -108,10 +108,11 @@ def topk_single_stage_kernel(
     mask = cols < N
 
     pad_val = float("-inf") if DESCENDING else float("inf")
-    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
 
     x_val = tl.load(x_ptr + cols, mask=mask, other=pad_val).to(tl.float32)
-    idx_val = tl.where(mask, cols, mask_index_val).to(tl.int32)
+    # Use -1 sentinel for out-of-bounds lanes so padding always sorts after all
+    # valid elements (including NaN in ascending order and -inf in descending order).
+    idx_val = tl.where(mask, cols, -1).to(tl.int32)
 
     sorted_x, sorted_idx = argsort(x_val, idx_val, dim=0, descending=DESCENDING)
 
@@ -124,12 +125,55 @@ def topk_single_stage_kernel(
 
 @libentry()
 @triton.jit
-def topk_stage1_kernel(
+def topk_single_stage_kernel(
+    y_ptr,
+    index_ptr,
+    x_ptr,
+    k: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_single_stage_kernel_impl(
+        y_ptr,
+        index_ptr,
+        x_ptr,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["k", "N"])
+def _topk_single_stage_kernel_runtime(
     y_ptr,
     index_ptr,
     x_ptr,
     k,
-    N: tl.constexpr,
+    N,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_single_stage_kernel_impl(
+        y_ptr,
+        index_ptr,
+        x_ptr,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
+    )
+
+
+@triton.jit
+def _topk_stage1_kernel_impl(
+    y_ptr,
+    index_ptr,
+    x_ptr,
+    k,
+    N,
     CHUNK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
 ):
@@ -151,11 +195,26 @@ def topk_stage1_kernel(
     available = mask
 
     for k_idx in range(k):
+        avail_nan = available & (x_val != x_val)
+        has_nan = tl.sum(avail_nan.to(tl.int32)) > 0
         if DESCENDING:
-            chunk_select_val = tl.max(x_val)
+            chunk_select_val = tl.where(has_nan, float("nan"), tl.max(x_val))
+            is_candidate = tl.where(
+                has_nan, avail_nan, available & (x_val == chunk_select_val)
+            )
         else:
-            chunk_select_val = tl.min(x_val)
-        is_candidate = available & (x_val == chunk_select_val)
+            avail_non_nan = available & (x_val == x_val)
+            has_non_nan = tl.sum(avail_non_nan.to(tl.int32)) > 0
+            chunk_select_val = tl.where(
+                has_non_nan,
+                tl.min(x_val),
+                tl.where(has_nan, float("nan"), float("inf")),
+            )
+            is_candidate = tl.where(
+                has_non_nan,
+                avail_non_nan & (x_val == chunk_select_val),
+                avail_nan,
+            )
         candidate_indices = tl.where(is_candidate, cols, CHUNK_SIZE)
         chunk_select_idx = tl.argmin(candidate_indices, axis=0)
 
@@ -176,24 +235,90 @@ Just add indices to sort with values.
 """
 
 
+@libentry()
 @triton.jit
-def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
+def topk_stage1_kernel(
+    y_ptr,
+    index_ptr,
+    x_ptr,
+    k,
+    N: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage1_kernel_impl(
+        y_ptr,
+        index_ptr,
+        x_ptr,
+        k,
+        N,
+        CHUNK_SIZE,
+        DESCENDING,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["k", "N"])
+def _topk_stage1_kernel_runtime(
+    y_ptr,
+    index_ptr,
+    x_ptr,
+    k,
+    N,
+    CHUNK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage1_kernel_impl(
+        y_ptr,
+        index_ptr,
+        x_ptr,
+        k,
+        N,
+        CHUNK_SIZE,
+        DESCENDING,
+    )
+
+
+@triton.jit
+def _compare_and_swap(
+    x,
+    ids,
+    flip,
+    i: core.constexpr,
+    n_dims: core.constexpr,
+    descending: core.constexpr = True,
+):
     n_outer: core.constexpr = x.numel >> n_dims
     shape: core.constexpr = [n_outer * 2**i, 2, 2 ** (n_dims - i - 1)]
 
-    # tl.device_print("shape is: ", shape)
-    y = core.reshape(x, shape)
+    if core.constexpr(x.dtype.primitive_bitwidth) == 8:
+        idtype = core.int8
+    elif core.constexpr(x.dtype.primitive_bitwidth) == 16:
+        idtype = core.int16
+    elif core.constexpr(x.dtype.primitive_bitwidth) == 32:
+        idtype = core.int32
+    elif core.constexpr(x.dtype.primitive_bitwidth) == 64:
+        idtype = core.int64
+    else:
+        raise ValueError("Unsupported dtype")
+
+    # Slice left/right in integer bit space so FP add (tl.sum) never
+    # canonicalizes NaN payloads or -0.0 before the XOR swap.
+    ix = x.to(idtype, bitcast=True)
+    y_bits = core.reshape(ix, shape)
     y_idx = core.reshape(ids, shape)
 
     # slice left/right with 'stride' 2**(n_dims - i - 1)
     mask = core.arange(0, 2)[None, :, None]
 
-    y_left_val = core.where(mask == 0, y, 0.0)
-    y_right_val = core.where(mask == 1, y, 0.0)
-    left = core.broadcast_to(tl.sum(y_left_val, 1)[:, None, :], shape).to(x.dtype)
-    right = core.broadcast_to(tl.sum(y_right_val, 1)[:, None, :], shape).to(x.dtype)
-    left = core.reshape(left, x.shape)
-    right = core.reshape(right, x.shape)
+    y_left_bits = core.where(mask == 0, y_bits, 0)
+    y_right_bits = core.where(mask == 1, y_bits, 0)
+    ileft = core.broadcast_to(tl.sum(y_left_bits, 1)[:, None, :], shape).to(idtype)
+    iright = core.broadcast_to(tl.sum(y_right_bits, 1)[:, None, :], shape).to(idtype)
+    ileft = core.reshape(ileft, x.shape)
+    iright = core.reshape(iright, x.shape)
+    left = ileft.to(x.dtype, bitcast=True)
+    right = iright.to(x.dtype, bitcast=True)
 
     idx_left_val = core.where(mask == 0, y_idx, 0)
     idx_right_val = core.where(mask == 1, y_idx, 0)
@@ -206,23 +331,27 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
     left_idx = core.reshape(left_idx, ids.shape)
     right_idx = core.reshape(right_idx, ids.shape)
 
-    # actual compare-and-swap
-    if core.constexpr(x.dtype.primitive_bitwidth) == 8:
-        idtype = core.int8
-    elif core.constexpr(x.dtype.primitive_bitwidth) == 16:
-        idtype = core.int16
-    elif core.constexpr(x.dtype.primitive_bitwidth) == 32:
-        idtype = core.int32
-    elif core.constexpr(x.dtype.primitive_bitwidth) == 64:
-        idtype = core.int64
+    # Total order matching PyTorch: NaN > +inf > finite > -inf, ties keep smaller
+    # index first, and out-of-bounds padding (idx < 0) always sorts last.
+    left_pad = left_idx < 0
+    right_pad = right_idx < 0
+    left_nan = left != left
+    right_nan = right != right
+    both_valid = (~left_pad) & (~right_pad)
+    val_gt = (left > right) | (left_nan & (~right_nan))
+    val_lt = (left < right) | ((~left_nan) & right_nan)
+    val_eq = (left == right) | (left_nan & right_nan)
+    if descending:
+        tie_gt = val_eq & (left_idx < right_idx)
+        tie_lt = val_eq & (left_idx > right_idx)
+        gt = (both_valid & (val_gt | tie_gt)) | ((~left_pad) & right_pad)
+        lt = (both_valid & (val_lt | tie_lt)) | (left_pad & (~right_pad))
     else:
-        raise ValueError("Unsupported dtype")
-
-    ileft = left.to(idtype, bitcast=True)
-    iright = right.to(idtype, bitcast=True)
-    ix = x.to(idtype, bitcast=True)
-
-    cond = (left > right) ^ flip
+        tie_gt = val_eq & (left_idx > right_idx)
+        tie_lt = val_eq & (left_idx < right_idx)
+        gt = (both_valid & (val_gt | tie_gt)) | (left_pad & (~right_pad))
+        lt = (both_valid & (val_lt | tie_lt)) | ((~left_pad) & right_pad)
+    cond = core.where(flip == 0, gt, lt)
     ret = ix ^ core.where(cond, ileft ^ iright, zeros_like(ix))
 
     if core.constexpr(ids.dtype.primitive_bitwidth) == 8:
@@ -246,7 +375,12 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
 
 @triton.jit
 def _bitonic_merge(
-    x, ids, stage: core.constexpr, order: core.constexpr, n_dims: core.constexpr
+    x,
+    ids,
+    stage: core.constexpr,
+    order: core.constexpr,
+    n_dims: core.constexpr,
+    descending: core.constexpr = True,
 ):
     """
     order_type 0 == ascending
@@ -269,7 +403,9 @@ def _bitonic_merge(
         flip = order
     # perform `stage` rounds of `compare-and-swap`
     for i in core.static_range(stage):
-        x, ids = _compare_and_swap(x, ids, flip, i + (n_dims - stage), n_dims)
+        x, ids = _compare_and_swap(
+            x, ids, flip, i + (n_dims - stage), n_dims, descending
+        )
     return x, ids
 
 
@@ -279,20 +415,21 @@ def argsort(x, ids, dim: tl.constexpr, descending: core.constexpr):
     _dim: core.constexpr = dim
     n_dims: core.constexpr = _log2(x.shape[_dim])
     for i in core.static_range(1, n_dims + 1):
-        x, ids = _bitonic_merge(x, ids, i, 2 if i < n_dims else descending, n_dims)
+        x, ids = _bitonic_merge(
+            x, ids, i, 2 if i < n_dims else descending, n_dims, descending
+        )
     return x, ids
 
 
-@libentry()
 @triton.jit
-def topk_stage2_kernel(
+def _topk_stage2_kernel_impl(
     y_ptr,
     index_ptr,
     chunk_x,
     chunk_index,
     sort_dim: tl.constexpr,
-    k: tl.constexpr,
-    N: tl.constexpr,
+    k,
+    N,
     BLOCK_SIZE: tl.constexpr,
     DESCENDING: tl.constexpr,
 ):
@@ -316,11 +453,26 @@ def topk_stage2_kernel(
     # in the bitonic sort's compare-and-swap (y * mask where mask has 0).
     available = mask
     for k_idx in range(k):
+        avail_nan = available & (chunk_x_val != chunk_x_val)
+        has_nan = tl.sum(avail_nan.to(tl.int32)) > 0
         if DESCENDING:
-            select_val = tl.max(chunk_x_val)
+            select_val = tl.where(has_nan, float("nan"), tl.max(chunk_x_val))
+            is_candidate = tl.where(
+                has_nan, avail_nan, available & (chunk_x_val == select_val)
+            )
         else:
-            select_val = tl.min(chunk_x_val)
-        is_candidate = available & (chunk_x_val == select_val)
+            avail_non_nan = available & (chunk_x_val == chunk_x_val)
+            has_non_nan = tl.sum(avail_non_nan.to(tl.int32)) > 0
+            select_val = tl.where(
+                has_non_nan,
+                tl.min(chunk_x_val),
+                tl.where(has_nan, float("nan"), float("inf")),
+            )
+            is_candidate = tl.where(
+                has_non_nan,
+                avail_non_nan & (chunk_x_val == select_val),
+                avail_nan,
+            )
         candidate_indices = tl.where(is_candidate, cols, BLOCK_SIZE)
         select_idx = tl.argmin(candidate_indices, axis=0)
 
@@ -332,6 +484,58 @@ def topk_stage2_kernel(
         else:
             chunk_x_val = tl.where(cols == select_idx, float("inf"), chunk_x_val)
         available = available & (cols != select_idx)
+
+
+@libentry()
+@triton.jit
+def topk_stage2_kernel(
+    y_ptr,
+    index_ptr,
+    chunk_x,
+    chunk_index,
+    sort_dim: tl.constexpr,
+    k: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage2_kernel_impl(
+        y_ptr,
+        index_ptr,
+        chunk_x,
+        chunk_index,
+        sort_dim,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["k", "N"])
+def _topk_stage2_kernel_runtime(
+    y_ptr,
+    index_ptr,
+    chunk_x,
+    chunk_index,
+    sort_dim: tl.constexpr,
+    k,
+    N,
+    BLOCK_SIZE: tl.constexpr,
+    DESCENDING: tl.constexpr,
+):
+    _topk_stage2_kernel_impl(
+        y_ptr,
+        index_ptr,
+        chunk_x,
+        chunk_index,
+        sort_dim,
+        k,
+        N,
+        BLOCK_SIZE,
+        DESCENDING,
+    )
 
 
 if HAS_TLE:
@@ -556,6 +760,23 @@ def _get_topk_radix_tle_config(x_dtype, topk_elem_cnt, k, k_pad):
     return block_n_radix, radix_bits, num_warps
 
 
+_dispatch_topk_single_stage_kernel = (
+    _topk_single_stage_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_single_stage_kernel
+)
+_dispatch_topk_stage1_kernel = (
+    _topk_stage1_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_stage1_kernel
+)
+_dispatch_topk_stage2_kernel = (
+    _topk_stage2_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_stage2_kernel
+)
+
+
 def topk(x, k, dim=-1, largest=True, sorted=True):
     logger.debug("GEMS TOPK")
     # If dim equals to last dim, we set it to -1.
@@ -574,6 +795,12 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
             torch.empty(out_shape, device=x.device, dtype=x.dtype),
             torch.empty(out_shape, device=x.device, dtype=torch.int64),
         )
+
+    # The kernels below assume a dense (batch, dim) layout: the batch stride is
+    # the last-dim size and the last-dim stride is 1. Materialise strided views
+    # (e.g. ``x.t().contiguous().t()``) first, otherwise they read elements at
+    # the wrong offsets and return wrong values/indices (issue #7829).
+    x = x.contiguous()
 
     descending = True
     if not largest:
@@ -630,7 +857,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
         BLOCK_SIZE = triton.next_power_of_2(topk_elem_cnt)
 
         with torch_device_fn.device(x.device):
-            topk_single_stage_kernel[(batch_size,)](
+            _dispatch_topk_single_stage_kernel[(batch_size,)](
                 y_vals,
                 y_idx,
                 x,
@@ -663,7 +890,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
     stage2_out_idx = torch.empty(out_shape, device=x.device, dtype=torch.int64)
 
     with torch_device_fn.device(x.device):
-        topk_stage1_kernel[
+        _dispatch_topk_stage1_kernel[
             batch_size,
             chunk_num,
         ](
@@ -679,7 +906,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
     BLOCK_SIZE = triton.next_power_of_2(stage2_elem_cnt)
 
     with torch_device_fn.device(x.device):
-        topk_stage2_kernel[batch_size,](
+        _dispatch_topk_stage2_kernel[batch_size,](
             stage2_out,
             stage2_out_idx,
             stage1_out,

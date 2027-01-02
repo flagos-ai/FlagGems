@@ -33,6 +33,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
@@ -645,7 +647,10 @@ def _launch_forward(x, weight, bias, out, dims):
     has_bias = bias is not None
     is_f64 = x.dtype == torch.float64
 
-    if is_f64:
+    # Ascend's bishengir-opt fails to parse the bytecode emitted for the
+    # tl.dot forward kernels (dot/1x1); the broadcast-FMA kernel produces the
+    # same fp32-accumulated result without tl.dot.
+    if is_f64 or runtime.device.vendor_name == "ascend":
         grid = (triton.cdiv(m, 16), triton.cdiv(c_out, 16))
         _conv2d_fwd_fma_kernel[grid](
             x,
@@ -680,7 +685,7 @@ def _launch_forward(x, weight, bias, out, dims):
             PH=p_h,
             PW=p_w,
             HAS_BIAS=has_bias,
-            IS_F64=True,
+            IS_F64=is_f64,
             BLOCK_M=16,
             BLOCK_N=16,
             num_warps=4,
@@ -801,6 +806,26 @@ def _backward(x, weight, bias, grad_out, dims, needs):
     c_out = weight.shape[0]
     is_f64 = x.dtype == torch.float64
     go = grad_out
+    # For the dtypes the shared backward operator serves with tensor cores
+    # (fp16/bf16/fp32), delegate so that this autograd Function and the
+    # registered `aten::_slow_conv2d_backward.output_mask` entry run one set of
+    # kernels instead of two divergent implementations. fp64 keeps the
+    # scalar-accumulation code below: it is already exact to ~1e-14 relative and
+    # Triton has no fp64 tl.dot, so there is nothing to gain by reshaping it.
+    if not is_f64:
+        from flag_gems.ops._slow_conv2d_backward import (
+            _slow_conv2d_backward as _slow_conv2d_backward_op,
+        )
+
+        return _slow_conv2d_backward_op(
+            grad_out,
+            x,
+            weight,
+            [k_h, k_w],
+            [s_h, s_w],
+            [p_h, p_w],
+            [bool(needs[0]), bool(needs[1]), bool(needs[2] and bias is not None)],
+        )
     if not go.is_contiguous():
         go = go.contiguous()
     go_sn, go_sc, go_sh, go_sw = go.stride()

@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+
 from ..utils.codegen_config_utils import CodeGenConfig
 from ..utils.pointwise_dynamic import pointwise_dynamic
 from ..utils.tle_copy import tle_copy
@@ -152,6 +154,12 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
             ) from None
     if dst.numel() == 0:
         return dst
+    if has_internal_overlapping(dst) == MemOverlap.Yes:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
 
     logger.debug("GEMS_KUNLUNXIN COPY_")
 
@@ -248,5 +256,12 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         snapshot = torch.empty(dst.shape, dtype=src.dtype, device=src.device)
         overload(expanded_src, out0=snapshot)
         expanded_src = snapshot
-    overload(expanded_src, out0=dst)
+    # XPU represents bool pointers as uint8. A plain store would preserve
+    # nonzero bytes such as 2 instead of writing the canonical True value.
+    if expanded_src.dtype == torch.uint8 and dst.dtype == torch.bool:
+        from .ne import ne_func_scalar
+
+        ne_func_scalar(expanded_src, 0, out0=dst)
+    else:
+        overload(expanded_src, out0=dst)
     return dst

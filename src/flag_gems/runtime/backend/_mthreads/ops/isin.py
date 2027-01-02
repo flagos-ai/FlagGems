@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import math
 import numbers
 
@@ -26,6 +27,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import libentry
+
+logger = logging.getLogger(__name__)
 
 
 # A scalar test set has no set-operation work to do: isin(x, scalar) is an
@@ -441,6 +444,7 @@ def isin(
     assume_unique: bool = False,
     invert: bool = False,
 ) -> torch.Tensor:
+    logger.debug("GEMS_MTHREADS ISIN")
     if torch.is_tensor(in0) and not torch.is_tensor(in1):
         return isin_tensor_scalar(in0, in1, assume_unique=assume_unique, invert=invert)
     return _isin_mthreads_original(in0, in1, assume_unique=assume_unique, invert=invert)

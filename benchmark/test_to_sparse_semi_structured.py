@@ -18,8 +18,32 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.utils.device_info import get_device_capability
 
 from .base import Benchmark
+
+# The native aten baseline mis-sizes its packed buffer on Ampere (compute
+# capability 8.x, CUTLASS 2:4 sizing off by one/two elements), so it is skipped
+# there. Hopper and later run the native 2:4 sparse conversion correctly.
+_NVIDIA_AMPERE = (
+    flag_gems.vendor_name == "nvidia"
+    and torch.cuda.is_available()
+    and get_device_capability()[0] == 8
+)
+
+
+def _skip_native_on_nvidia_ampere(fn):
+    if not _NVIDIA_AMPERE:
+        return fn
+    return pytest.mark.skip_native(
+        vendors="nvidia",
+        reason=(
+            "native aten _to_sparse_semi_structured returns a mis-sized packed "
+            "buffer on Ampere (CUTLASS 2:4 sizing is off by one/two elements), "
+            "so aten's reshape fails intermittently; the FlagGems candidate is "
+            "still benchmarked."
+        ),
+    )(fn)
 
 
 def _valid_dense(shape, dtype, device):
@@ -53,15 +77,7 @@ class ToSparseSemiStructuredBenchmark(Benchmark):
 
 
 @pytest.mark.to_sparse_semi_structured
-@pytest.mark.skip_native(
-    vendors="nvidia",
-    reason=(
-        "native aten _to_sparse_semi_structured returns a mis-sized packed "
-        "buffer on Ampere (CUTLASS 2:4 sizing is off by one/two elements), "
-        "so aten's reshape fails intermittently; the FlagGems candidate is "
-        "still benchmarked."
-    ),
-)
+@_skip_native_on_nvidia_ampere
 def test_to_sparse_semi_structured():
     bench = ToSparseSemiStructuredBenchmark(
         op_name="to_sparse_semi_structured",

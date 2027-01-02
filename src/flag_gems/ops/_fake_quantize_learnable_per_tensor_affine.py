@@ -21,6 +21,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 # out = (clamp(rint(x / scale) + zero_point, qmin, qmax) - zero_point) * scale
@@ -43,6 +45,10 @@ logger = logging.getLogger(__name__)
 
 _BLOCK_MAX = 131072
 _BLOCK_MAX_HUGE = 262144
+if runtime.device.vendor_name == "metax":
+    # Bound the per-thread live values to the C550's 4 KiB/thread budget.
+    _BLOCK_MAX = 16384
+    _BLOCK_MAX_HUGE = 16384
 _MAX_GRID_X = 65535
 
 
@@ -61,6 +67,8 @@ def _pick_block(n):
 
 
 def _pick_warps(block, nblocks):
+    if runtime.device.vendor_name == "metax":
+        return 8
     if block <= 16384:
         return 2
     if block <= 32768:

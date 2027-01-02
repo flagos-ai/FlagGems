@@ -29,7 +29,7 @@ def bitwise_or_func(x, y):
 
 
 def bitwise_or_tensor(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR")
+    logger.debug("GEMS_ENFLAME_GCU300 BITWISE_OR")
     if A.dtype == torch.int64:
         A = A.to(torch.int32)
     if B.dtype == torch.int64:
@@ -38,7 +38,7 @@ def bitwise_or_tensor(A, B):
 
 
 def bitwise_or_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_")
+    logger.debug("GEMS_ENFLAME_GCU300 BITWISE_OR_")
     if A.dtype == torch.int64:
         A = A.to(torch.int32)
     if B.dtype == torch.int64:
@@ -53,7 +53,7 @@ def bitwise_or_func_scalar(x, y):
 
 
 def bitwise_or_scalar(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU300 BITWISE_OR_SCALAR")
     if isinstance(A, torch.Tensor) and A.dtype == torch.int64:
         A = A.to(torch.int32)
     if isinstance(B, torch.Tensor) and B.dtype == torch.int64:
@@ -62,7 +62,7 @@ def bitwise_or_scalar(A, B):
 
 
 def bitwise_or_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU300 BITWISE_OR_SCALAR_")
     if isinstance(A, torch.Tensor) and A.dtype == torch.int64:
         A = A.to(torch.int32)
     if isinstance(B, torch.Tensor) and B.dtype == torch.int64:
@@ -71,5 +71,5 @@ def bitwise_or_scalar_(A, B):
 
 
 def bitwise_or_scalar_tensor(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU300 BITWISE_OR_SCALAR_TENSOR")
     return bitwise_or_func_scalar(B, A)

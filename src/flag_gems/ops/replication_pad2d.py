@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
+
 logger = logging.getLogger(__name__)
 
 
@@ -130,8 +132,8 @@ def _prepare_dims_and_out(input: torch.Tensor, padding, out: torch.Tensor | None
 def _launch_replication_pad2d_kernel(
     input: torch.Tensor, out: torch.Tensor, kernel_params
 ):
-    if not input.is_cuda or not out.is_cuda:
-        raise ValueError("Tensors must be CUDA tensors")
+    if input.device.type != flag_gems.device or out.device.type != flag_gems.device:
+        raise ValueError(f"Tensors must be {flag_gems.device} tensors")
     if not input.is_contiguous() or not out.is_contiguous():
         raise ValueError("Only contiguous tensors are supported")
 

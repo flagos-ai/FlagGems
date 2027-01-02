@@ -130,7 +130,7 @@ def _launch_acos_flat(inp, out, N_total, dtype):
 
 
 def acos_(A):
-    logger.debug("GEMS_ENFLAME ACOS_")
+    logger.debug("GEMS_ENFLAME_GCU400 ACOS_")
     if A.dtype in (torch.float16, torch.bfloat16, torch.float32) and A.is_contiguous():
         N_total = A.numel()
         if N_total > 0:

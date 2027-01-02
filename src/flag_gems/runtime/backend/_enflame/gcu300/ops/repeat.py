@@ -940,7 +940,7 @@ _repeat_func = RepeatFunction()
 
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME REPEAT")
+    logger.debug("GEMS_ENFLAME_GCU300 REPEAT")
 
     out = _repeat_func(inp, sizes)
     return out

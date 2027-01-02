@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from typing import Generator
 
 import pytest
@@ -63,9 +64,23 @@ _FP64 = (
     else []
 )
 _DTYPES = consts.FLOAT_DTYPES + _FP64
+if flag_gems.vendor_name == "enflame":
+    # torch_gcu provides no aten::multilabel_margin_loss kernel for fp16/bf16,
+    # so the baseline side cannot be timed for those dtypes. Keep fp32 (plus
+    # fp64 when the device reports it) so the operator is still measured
+    # against the aten baseline; other vendors keep the full dtype list.
+    _DTYPES = [torch.float32] + _FP64
 
 
 class MultilabelMarginLossBenchmark(base.Benchmark):
+    def record_shapes(self, inp, target, reduction):
+        case = {
+            "shape": list(inp.shape),
+            "reduction": reduction,
+            "density": self.density,
+        }
+        return {**case, "baseline_key": json.dumps(case, sort_keys=True)}
+
     def __init__(self, *, reduction, density, **kwargs):
         super().__init__(**kwargs)
         self.reduction = reduction

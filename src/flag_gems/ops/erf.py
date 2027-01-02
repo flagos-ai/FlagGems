@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -22,7 +23,10 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+# INT_TO_FLOAT matches ATen: integral inputs promote to the default float dtype
+# (torch.erf(int8) -> float32) instead of truncating the result back into the
+# integer dtype.
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def erf_func(x):
     output = tl.math.erf(x.to(tl.float32))
@@ -31,6 +35,15 @@ def erf_func(x):
 
 def erf(x):
     logger.debug("GEMS ERF")
+    if (
+        isinstance(x, torch.Tensor)
+        and x.requires_grad
+        and torch.is_grad_enabled()
+        and not x.is_complex()
+    ):
+        from flag_gems.ops.erf_backward import ErfFunction
+
+        return ErfFunction.apply(x)
     return erf_func(x)
 
 

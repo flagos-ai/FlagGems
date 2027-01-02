@@ -749,7 +749,7 @@ def _run(self, weight, kernel_size, bias, stride, padding, dilation, out):
             device=x.device,
             dtype=x.dtype,
         )
-    result = _launch(x, weight, bias, out, dims)
+    result = out if out.numel() == 0 else _launch(x, weight, bias, out, dims)
     if not unbatched:
         return result
     # ATen's ``.out`` overload returns the very object the caller passed, so a

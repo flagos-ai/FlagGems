@@ -30,6 +30,7 @@ def nll_loss_input_fn(shape, cur_dtype, device):
         yield inp, target, {"weight": weight, "ignore_index": 1, "reduction": "none"}
 
 
+@pytest.mark.nll_loss
 @pytest.mark.nll_loss_forward
 def test_nll_loss_forward():
     bench = base.GenericBenchmark2DOnly(

@@ -68,22 +68,34 @@ def arange_float_func(
 def arange_start(
     start, end, step=1, *, dtype=None, layout=None, device=None, pin_memory=None
 ):
-    logger.debug("GEMS_ENFLAME ARANGE")
+    logger.debug("GEMS_ENFLAME_GCU300 ARANGE")
     dtype_return = dtype
+    if dtype is None:
+        # ATen infers the default dtype from the argument types: any
+        # floating-point start/end/step produces the default float dtype,
+        # all-integer arguments produce int64.
+        if any(isinstance(v, float) for v in (start, end, step)):
+            dtype_return = torch.get_default_dtype()
+        else:
+            dtype_return = torch.int64
+        dtype = dtype_return
     if dtype is torch.int64:
         dtype = torch.int32
 
-    size = math.ceil((end - start) / step)
+    if dtype.is_floating_point or dtype.is_complex:
+        size = math.ceil((end - start) / step)
+    else:
+        # ATen truncates start/end/step to the integral output dtype before
+        # computing the length, so arange(0.1, 5.9, 1.0, dtype=int64) has 5
+        # elements, not ceil(5.8) == 6.
+        i_start, i_end, i_step = int(start), int(end), int(step)
+        size = math.ceil((i_end - i_start) / i_step)
     size = max(int(size), 0)
 
     BLOCK_SIZE = 128
     if size // BLOCK_SIZE > 65535:
         BLOCK_SIZE = 32768
     grid = triton.cdiv(size, BLOCK_SIZE)
-
-    if dtype is None:
-        dtype = torch.int32
-        dtype_return = torch.int64
 
     if pin_memory is None:
         pin_memory = False
@@ -113,6 +125,7 @@ def arange_start(
 
 
 def arange(end, *, dtype=None, layout=None, device=None, pin_memory=None):
+    logger.debug("GEMS_ENFLAME_GCU300 ARANGE")
     return arange_start(
         0, end, 1, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
     )

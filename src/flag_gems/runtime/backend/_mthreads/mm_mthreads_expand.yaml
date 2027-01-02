@@ -123,3 +123,260 @@ gemv:
      K: default
      stride_am: default
      stride_bk: default
+
+mm_mthreads_splitk:
+  - config:
+    param_map:
+      META: {BLOCK_M: block_m, BLOCK_N: block_n, BLOCK_K: block_k}
+      num_stages: stages
+      num_warps: warps
+    block_m: [16, 32, 64, 128]
+    block_n: [16, 32, 64, 128]
+    block_k: [16, 32, 64, 128]
+    stages: [1, 2]
+    warps: [4, 8]
+
+mm_mthreads_ws:
+  - config:
+    param_map: &ws_params
+      META:
+        block_m: block_m
+        block_n: block_n
+        block_k: block_k
+        panel_width: panel_width
+        pipeline_stages: pipeline_stages
+        UNROLL_K: unroll_k
+      num_stages: stages
+      num_warps: warps
+    # The async SQMMA accumulator layout requires a 256-row tile.
+    block_m: [256]
+    block_n: [128, 256]
+    block_k: [32, 64]
+    panel_width: &ws_panel_widths [1, 2, 3, 4, 6, 8, 12, 16]
+    pipeline_stages: [2, 3]
+    unroll_k: [true, false]
+    stages: [3]
+    warps: [16]
+  # A fourth TME slot fits in 192 KiB with the 32-wide K tile.
+  - config:
+    param_map: *ws_params
+    block_m: [256]
+    block_n: [128, 256]
+    block_k: [32]
+    panel_width: *ws_panel_widths
+    pipeline_stages: [4]
+    unroll_k: [true, false]
+    stages: [3]
+    warps: [16]
+  # Narrower N tiles leave room for either deeper buffering or a wider K tile.
+  - config:
+    param_map: *ws_params
+    block_m: [256]
+    block_n: [128]
+    block_k: [64]
+    panel_width: *ws_panel_widths
+    pipeline_stages: [4]
+    unroll_k: [true, false]
+    stages: [3]
+    warps: [16]
+  - config:
+    param_map: *ws_params
+    block_m: [256]
+    block_n: [128]
+    block_k: [128]
+    panel_width: *ws_panel_widths
+    pipeline_stages: [2]
+    unroll_k: [true, false]
+    stages: [3]
+    warps: [16]
+
+mm_mthreads_stream:
+  - &stream_base
+    config:
+    param_map:
+      META:
+        BLOCK_M: block_m
+        BLOCK_N: block_n
+        BLOCK_K: block_k
+        STAGES: stages
+        LEADER_ONLY: leader_only
+        INNER_CACHE: inner_cache
+        OUTER_CACHE: outer_cache
+      num_stages: compiler_stages
+      num_warps: warps
+    block_m: [32]
+    block_n: [64]
+    block_k: [128]
+    stages: [3]
+    leader_only: [true, false]
+    # Cache hints use the kernel's none=0, once=1, normal=2 encoding.
+    inner_cache: [0, 1, 2]
+    outer_cache: [0, 2]
+    compiler_stages: [1]
+    warps: [4]
+  - <<: *stream_base
+    block_m: [16]
+    stages: [2]
+  - <<: *stream_base
+    stages: [2]
+    leader_only: [false]
+  - <<: *stream_base
+    stages: [4]
+    leader_only: [true]
+  - <<: *stream_base
+    block_n: [128]
+    stages: [2]
+  - <<: *stream_base
+    block_n: [128]
+    leader_only: [true]
+
+# Each group uses a single consumer warp count for both the pipeline and its launch.
+mm_mthreads_tme:
+  - &tme_stream
+    config:
+    param_map:
+      META:
+        ALGORITHM: algorithm
+        BLOCK_M: block_m
+        BLOCK_N: block_n
+        BLOCK_TAIL: block_tail
+        BLOCK_K: block_k
+        STAGES: stages
+        CACHE_A: cache_a
+        LEADER_ONLY: leader_only
+        ROTATE_K: rotate_k
+        CONSUMER_WARPS: consumer_warps
+      num_stages: compiler_stages
+      num_warps: consumer_warps
+    compiler_stages: [1]
+    algorithm: [1]
+    block_m: [64]
+    block_n: [64]
+    block_tail: [0]
+    block_k: [64]
+    stages: [4]
+    cache_a: [false, true]
+    leader_only: [false]
+    rotate_k: [0]
+    consumer_warps: [4]
+  - <<: *tme_stream
+    block_m: [128]
+    block_n: [256]
+    leader_only: [true]
+    consumer_warps: [16]
+  - <<: *tme_stream
+    block_m: [256]
+    block_n: [256]
+    block_k: [32]
+    consumer_warps: [16]
+  - <<: *tme_stream
+    block_m: [256]
+    block_n: [256]
+    stages: [2]
+    consumer_warps: [16]
+  - <<: *tme_stream
+    block_n: [256]
+    block_k: [128]
+    stages: [2]
+    consumer_warps: [8]
+  - <<: *tme_stream
+    block_m: [128]
+    block_n: [256]
+    consumer_warps: [8]
+  - <<: *tme_stream
+    block_m: [128]
+    block_n: [256]
+    block_k: [128]
+    stages: [2]
+    consumer_warps: [16]
+  - &tme_ilp
+    <<: *tme_stream
+    algorithm: [2]
+    block_m: [64]
+    block_n: [128]
+    block_tail: [32]
+    stages: [4, 5]
+    consumer_warps: [8]
+    leader_only: [true]
+    rotate_k: [0, 5, 11]
+  - <<: *tme_ilp
+    block_m: [128]
+    block_n: [64]
+    block_tail: [16]
+    stages: [7]
+  - &tme_ilp_wide
+    <<: *tme_ilp
+    block_m: [128]
+    block_n: [128]
+    block_tail: [128]
+    stages: [3]
+    consumer_warps: [16]
+    leader_only: [false]
+    rotate_k: [0]
+  - <<: *tme_ilp_wide
+    block_n: [64]
+    block_tail: [64]
+    stages: [4, 6]
+    consumer_warps: [8]
+  - <<: *tme_ilp_wide
+    block_m: [64]
+    block_n: [256]
+    block_tail: [64]
+    stages: [4]
+    consumer_warps: [8]
+  - <<: *tme_ilp_wide
+    block_n: [256]
+    block_tail: [64]
+  - <<: *tme_ilp_wide
+    block_tail: [32]
+    stages: [4]
+  - <<: *tme_ilp_wide
+    block_tail: [64]
+    stages: [4]
+    consumer_warps: [8]
+  - <<: *tme_ilp_wide
+    algorithm: [3]
+    block_m: [256]
+    block_n: [256]
+    block_tail: [64]
+    block_k: [32, 64]
+    stages: [2]
+    cache_a: [false]
+
+mm_mthreads_wide_tle:
+  - config:
+    param_map:
+      META:
+        BLOCK_K: block_k
+        BLOCK_TAIL: block_tail
+        STAGES: stages
+        GROUP_M: group_m
+      num_warps: warps
+      num_stages: num_stages
+    block_k: [32, 64]
+    block_tail: [32, 64]
+    stages: [2, 3, 4, 5]
+    group_m: [1, 2, 4, 8]
+    warps: [16]
+    num_stages: [1]
+
+mm_mthreads_narrow_stream:
+  - config:
+    param_map:
+      META:
+        BLOCK_M: block_m
+        BLOCK_N: block_n
+        BLOCK_K: block_k
+        STAGES: stages
+        INNER_CACHE: inner_cache
+        OUTER_CACHE: outer_cache
+      num_warps: num_warps
+      num_stages: num_stages
+    block_m: [16, 32]
+    block_n: [32, 64]
+    block_k: [256]
+    stages: [2, 3, 4]
+    inner_cache: [0, 1, 2, 3]
+    outer_cache: [0, 1, 2, 3]
+    num_warps: [4]
+    num_stages: [1]

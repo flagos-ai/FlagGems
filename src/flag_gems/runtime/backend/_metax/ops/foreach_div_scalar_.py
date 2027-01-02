@@ -39,10 +39,14 @@ and bandwidth-bound for large ones.  Two things keep the host side small:
   assumes; otherwise the regular JIT path runs.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.runtime import driver as _driver
+
+logger = logging.getLogger(__name__)
 
 try:  # correctly-rounded fp32/fp64 reciprocals
     import numpy as _np
@@ -406,6 +410,7 @@ def _div_one_(t, inv32, inv_hi, inv_lo):
 # entry point
 # ---------------------------------------------------------------------------
 def foreach_div_scalar_(self=None, scalar=None, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_DIV_SCALAR_")
     if self is None:
         self = kwargs.pop("tensors", kwargs.pop("input", None))
     if scalar is None and args:

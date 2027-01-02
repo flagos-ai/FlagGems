@@ -165,12 +165,12 @@ def _launch_replication_pad2d_kernel(
 
 
 def replication_pad2d(input: torch.Tensor, padding):
-    logger.debug("GEMS_ENFLAME REPLICATION_PAD2D")
+    logger.debug("GEMS_ENFLAME_GCU300 REPLICATION_PAD2D")
     kernel_params, out = _prepare_dims_and_out(input, padding, out=None)
     return _launch_replication_pad2d_kernel(input, out, kernel_params)
 
 
 def replication_pad2d_out(input: torch.Tensor, padding, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME REPLICATION_PAD2D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 REPLICATION_PAD2D_OUT")
     kernel_params, out = _prepare_dims_and_out(input, padding, out=out)
     return _launch_replication_pad2d_kernel(input, out, kernel_params)

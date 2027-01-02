@@ -118,7 +118,12 @@ def _bn_partial(
     p = tl.program_id(1)
     r = p * B + tl.arange(0, B)
     acc: tl.constexpr = tl.float64 if DOUBLE else tl.float32
-    x = tl.load(X + r // S * NS + c * CS + r % S * SS, r < M, 0).to(acc)
+    # Clamp instead of masking the load: on XPU a mask derived from
+    # ``program_id(1)`` may be dropped, turning the tail lanes into
+    # out-of-bounds reads.  In-bounds addresses plus ``tl.where`` keep the
+    # tail lanes at zero everywhere.
+    safe_r = tl.minimum(r, M - 1)
+    x = tl.load(X + safe_r // S * NS + c * CS + safe_r % S * SS).to(acc)
     anchor = tl.load(X + c * CS).to(acc)
     anchor = tl.where(tl.abs(anchor) < float("inf"), anchor, 0)
     x = tl.where(r < M, x - anchor, 0)
@@ -154,8 +159,13 @@ def _bn_merge(
     c = tl.program_id(0)
     p = tl.arange(0, B)
     acc: tl.constexpr = tl.float64 if DOUBLE else tl.float32
-    means = tl.load(PMean + c * PARTS + p, p < PARTS, 0).to(acc)
-    m2 = tl.load(PM2 + c * PARTS + p, p < PARTS, 0).to(acc)
+    # Same XPU tail-lane issue as _bn_partial: clamp the in-bounds address and
+    # zero the padding lanes with ``tl.where``.
+    safe_p = tl.minimum(p, PARTS - 1)
+    means = tl.load(PMean + c * PARTS + safe_p).to(acc)
+    m2 = tl.load(PM2 + c * PARTS + safe_p).to(acc)
+    means = tl.where(p < PARTS, means, 0)
+    m2 = tl.where(p < PARTS, m2, 0)
     counts = tl.where(p < PARTS, tl.minimum(STAT_B, M - p * STAT_B), 0)
     mean = tl.sum(means * counts, 0) / M
     delta = means - mean
@@ -269,14 +279,23 @@ def _bn_eval_backward(
     db = tl.full((B,), 0, acc)
     for start in range(tl.cdiv(M, B)):
         r = start * B + tl.arange(0, B)
-        offsets = r // S * NS + c * CS + r % S * SS
-        x = tl.load(X + offsets, r < M, 0).to(acc)
+        valid = r < M
+        # Clamp tail lanes instead of predicating the loads: an XPU mask
+        # shared by several loads in this loop can be dropped, which would
+        # read out of bounds.  The clamped addresses stay in bounds and the
+        # ``tl.where`` zeroes the tail contributions.
+        safe_r = tl.minimum(r, M - 1)
+        offsets = safe_r // S * NS + c * CS + safe_r % S * SS
         # DY is made contiguous; DX retains X's memory format.
-        dy = tl.load(DY + r // S * C * S + c * S + r % S, r < M, 0).to(acc)
+        dy_offsets = safe_r // S * C * S + c * S + safe_r % S
+        x = tl.load(X + offsets).to(acc)
+        dy = tl.load(DY + dy_offsets).to(acc)
+        x = tl.where(valid, x, 0)
+        dy = tl.where(valid, dy, 0)
         norm = (x - mean) * inv
-        dw += tl.where(r < M, dy * norm, 0)
+        dw += dy * norm
         db += dy
-        tl.store(DX + offsets, dy * w * inv, r < M)
+        tl.store(DX + offsets, dy * w * inv, valid)
     tl.store(DW + c, tl.sum(dw, 0))
     tl.store(DB + c, tl.sum(db, 0))
 

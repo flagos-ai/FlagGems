@@ -15,7 +15,23 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
+
+
+def bench_dtypes():
+    """Dtypes exercised by the cumsum benchmark.
+
+    The native baseline leg calls ``torch.cumsum`` on the device. On the enflame
+    backend that aten call asserts at op_aten_cumsum.cc:144 for int16 (the
+    output dtype must match the input dtype) and aborts the process, which would
+    take down the whole benchmark run, so int16 is excluded on enflame only.
+    """
+    dtypes = consts.FLOAT_DTYPES + consts.INT_DTYPES
+    if flag_gems.vendor_name == "enflame":
+        dtypes = [dtype for dtype in dtypes if dtype != torch.int16]
+    return dtypes
 
 
 def input_fn(shape, dtype, device):
@@ -35,7 +51,7 @@ def test_cumsum():
         input_fn=input_fn,
         op_name="cumsum",
         torch_op=torch.cumsum,
-        dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES,
+        dtypes=bench_dtypes(),
     )
 
     bench.run()

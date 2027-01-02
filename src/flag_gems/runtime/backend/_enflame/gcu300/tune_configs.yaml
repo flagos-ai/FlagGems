@@ -526,6 +526,22 @@ upsample_bicubic2d_aa:
   block_y: [32]
   warps: [4]
 
+
+# BLOCK_Y=1 makes the Enflame compiler emit vector-2 helper calls
+# (tops_abs_v2_fp32/tops_broadcast_v2_fp32) that fail at link time with
+# "relocation R_DTU_ADDR16_*_ICALL cannot be used against symbol ...
+# recompile with -fPIC". BLOCK_Y=2 compiles and links cleanly.
+upsample_bilinear2d_aa:
+- gen : true
+  param_map:
+    META:
+      BLOCK_X: block_x
+      BLOCK_Y: block_y
+    num_warps: warps
+  block_x: [128, 256]
+  block_y: [2]
+  warps: [4]
+
 mv:
 - gen: true
   param_map:

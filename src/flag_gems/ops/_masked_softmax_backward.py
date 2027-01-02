@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 
@@ -95,7 +97,10 @@ def _masked_softmax_backward(grad_output, output, mask, dim=None):
     elif BLOCK_SIZE <= 2048:
         num_warps = 8
     else:
-        num_warps = 16
+        # MetaX allows 512 threads per CTA (64-thread warps); 16 warps asks
+        # for 1024 threads and fails to launch. 8 warps fit while keeping
+        # the same block tile.
+        num_warps = 8 if runtime.device.vendor_name == "metax" else 16
 
     grid = (M,)
     _masked_softmax_backward_kernel[grid](

@@ -44,9 +44,13 @@ pointer, unavailable binding, first call) uses the ordinary JIT launch, which
 also stays the fallback if a bound launch ever fails.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _BATCH = 16
@@ -352,6 +356,7 @@ def _run_general_one(t):
 
 
 def foreach_abs_(self):
+    logger.debug("GEMS_METAX FOREACH_ABS_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     count = len(self)

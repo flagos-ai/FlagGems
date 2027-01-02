@@ -37,7 +37,7 @@ def asinh_func(x):
 
 
 def asinh(A):
-    logger.debug("GEMS_TSINGMICRO ASINH")
+    logger.debug("GEMS_TSINGMICRO_TX82 ASINH")
     return asinh_func(A)
 
 

@@ -13,14 +13,17 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.linear import _prepare_linear_bias, _validate_linear_inputs
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to, fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +63,11 @@ def linear_kernel(
     stride_wk,
     stride_om,
     stride_on,
+    stride_bm,
     stride_bn,
     # Bias is present or not
     BIAS: tl.constexpr,
+    ROW_BIAS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -124,9 +129,16 @@ def linear_kernel(
 
     # Add bias if present
     if BIAS:
-        bias_ptrs = bias_ptr + offs_on * stride_bn
-        bias = tl.load(bias_ptrs, mask=output_mask_n, other=0.0)
-        accumulator = accumulator + bias
+        if ROW_BIAS:
+            bias_ptrs = (
+                bias_ptr + offs_m[:, None] * stride_bm + offs_n[None, :] * stride_bn
+            )
+            bias = tl.load(bias_ptrs, mask=output_mask, other=0.0)
+            accumulator = accumulator + bias
+        else:
+            bias_ptrs = bias_ptr + offs_on * stride_bn
+            bias = tl.load(bias_ptrs, mask=output_mask_n, other=0.0)
+            accumulator = accumulator + bias
 
     # Store result
     output = accumulator.to(output_ptr.dtype.element_ty)
@@ -356,6 +368,8 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS_THEAD LINEAR")
 
+    K, N = _validate_linear_inputs(input, weight, bias)
+    bias = _prepare_linear_bias(bias, input, N)
     if input.dim() == 1:
         input = input.unsqueeze(0)
         single_1d = True
@@ -363,32 +377,41 @@ def linear(input, weight, bias=None):
         single_1d = False
 
     batch_dims = input.shape[:-1]
-    K = input.shape[-1]
-    N = weight.shape[0]
+    M = math.prod(batch_dims)
+    if input.ndim > 2 and not input.is_contiguous():
+        input = contiguous_cast(input)
+    input_flat = input.view(M, K)
+    if M == 0 or N == 0 or K == 0:
+        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
+        if output.numel():
+            if bias is None:
+                fill_scalar_(output, 0)
+            else:
+                copy_to(output.view(M, N), bias.expand((M, N)))
+        return output.squeeze(0) if single_1d else output
 
-    input_flat = input.view(-1, K)
-    M = input_flat.shape[0]
+    if bias is not None:
+        bias_row_stride = bias.stride(0) if bias.ndim == 2 else 0
+        bias_stride = bias.stride(-1)
+        row_bias = bias.ndim == 2 and bias_row_stride != 0
+    else:
+        bias_row_stride = 0
+        bias_stride = 0
+        row_bias = False
 
-    post_bias = None
-    if bias is not None and not (
-        (bias.dim() == 1 or bias.squeeze().dim() == 1) and bias.shape[-1] == N
-    ):
-        post_bias, bias = bias, None
-
-    if input.dtype == torch.float32 and M <= _gemv_max_m(N, K):
+    if input.dtype == torch.float32 and M <= _gemv_max_m(N, K) and not row_bias:
         output = _linear_gemv(input_flat, weight, bias, M, K, N)
         output = output.view(*batch_dims, N)
         if single_1d:
             output = output.squeeze(0)
-        if post_bias is not None:
-            output = output + post_bias
         return output
 
     if input.dtype == torch.float32:
         weight = _transpose_weight(weight)
         stride_wk, stride_wn = weight.stride(0), weight.stride(1)
     else:
-        weight = weight.contiguous()
+        if not weight.is_contiguous():
+            weight = contiguous_cast(weight)
         stride_wk, stride_wn = weight.stride(1), weight.stride(0)
 
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
@@ -413,16 +436,15 @@ def linear(input, weight, bias=None):
             stride_wk,
             output.stride(0),
             output.stride(1),
-            _bias_stride(bias),
+            bias_row_stride,
+            bias_stride,
             BIAS=bias is not None,
+            ROW_BIAS=row_bias,
         )
 
     output = output.view(*batch_dims, N)
 
     if single_1d:
         output = output.squeeze(0)
-
-    if post_bias is not None:
-        output = output + post_bias
 
     return output

@@ -29,7 +29,8 @@ random.seed(time.time() // 100)
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.cfloat])
 def test_accuracy_resolve_neg(shape, dtype):
-    if flag_gems.vendor_name == "ascend":
+    # TOPSOP normal cannot construct a complex sample on GCU300.
+    if flag_gems.vendor_name in ("ascend", "enflame"):
         x = torch.randn(size=shape, dtype=dtype).to(device=flag_gems.device)
     else:
         x = torch.randn(size=shape, dtype=dtype, device=flag_gems.device)
@@ -40,3 +41,38 @@ def test_accuracy_resolve_neg(shape, dtype):
 
     out = flag_gems.resolve_neg(z)
     assert not out.is_neg()
+
+
+@pytest.mark.resolve_neg
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16, torch.int32])
+@pytest.mark.parametrize("layout", ["dense", "offset", "transpose", "expand", "empty"])
+def test_resolve_neg_integer(layout, dtype):
+    info = torch.iinfo(dtype)
+    values = [info.min, info.max, 0, 1, 2, 3]
+    modulus = info.max - info.min + 1
+    expected = [(-v - info.min) % modulus + info.min for v in values]
+    physical = torch.tensor(values, dtype=dtype).reshape(2, 3)
+    ref = torch.tensor(expected, dtype=dtype).reshape_as(physical)
+    utils.gems_assert_equal(torch.neg(physical), ref)
+
+    def view(t):
+        if layout == "offset":
+            return t[:, 1:]
+        if layout == "transpose":
+            return t.T
+        if layout == "expand":
+            return t[:1].expand(3, -1)
+        if layout == "empty":
+            return t[:, :0]
+        return t
+
+    storage = physical.to(flag_gems.device, copy=True)
+    raw = view(storage)
+    assert flag_gems.resolve_neg(raw) is raw
+    inp = raw._neg_view()
+    assert inp.is_neg()
+    out = flag_gems.resolve_neg(inp)
+    assert inp.is_neg() and not out.is_neg()
+    assert out.dtype == dtype and out.device == inp.device and out.shape == raw.shape
+    utils.gems_assert_equal(out.cpu(), view(ref))
+    utils.gems_assert_equal(storage.cpu(), physical)

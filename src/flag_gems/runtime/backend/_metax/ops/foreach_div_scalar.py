@@ -30,9 +30,13 @@ Slow path: non-dense views (gaps in storage) fall back to a gather kernel with
 in-kernel stride decomposition after TensorIterator-style dimension collapse.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_SLOTS = 8
 _BLOCK = 1024
@@ -446,6 +450,7 @@ def _run_tensor_divisor(tensors, divisor):
 
 def foreach_div_scalar(self, scalar=None, *args, **kwargs):
     """Apply ``self / scalar`` out-of-place to every tensor in ``self``."""
+    logger.debug("GEMS_METAX FOREACH_DIV_SCALAR")
     other = scalar
     if other is None:
         if "scalar" in kwargs:

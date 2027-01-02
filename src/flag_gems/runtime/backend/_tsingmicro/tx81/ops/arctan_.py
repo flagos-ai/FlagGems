@@ -38,6 +38,11 @@ def arctan(A):
 
 
 def arctan_(A):
-    logger.debug("GEMS_TSINGMICRO ARCTAN_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ARCTAN_")
+    if not A.is_floating_point():
+        raise RuntimeError(
+            "arctan_ does not support integer inputs: the float result "
+            "cannot be cast back into the original buffer"
+        )
     arctan_func(A, out0=A)
     return A

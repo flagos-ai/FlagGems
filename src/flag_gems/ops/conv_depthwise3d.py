@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.conv3d import conv3d_output_size
 from flag_gems.utils import libentry
 
@@ -28,7 +29,8 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.autotune(
-    configs=[
+    configs=runtime.get_tuned_config("conv_depthwise3d_forward")
+    or [
         triton.Config({"BLOCK_SIZE": bs}, num_warps=w)
         for bs in [256, 512, 1024, 2048]
         for w in [4, 8]
@@ -154,7 +156,86 @@ def conv_depthwise3d_kernel(
     tl.store(output_ptr, accum, mask=mask)
 
 
+class ConvDepthwise3DFunction(torch.autograd.Function):
+    """Autograd node for ``conv_depthwise3d``.
+
+    ``aten::conv_depthwise3d`` is a CompositeExplicitAutograd op whose autograd
+    node is ATen's ``ConvolutionBackward0``. It differentiates w.r.t. the
+    input, the weight and the bias, so this wrapper must produce all three --
+    returning ``None`` for the parameter gradients silently drops them.
+
+    The three gradients are computed by the Triton kernels in
+    ``flag_gems.ops.conv_depthwise3d_backward``.
+    """
+
+    @staticmethod
+    def forward(ctx, input, weight, kernel_size, bias, stride, padding, dilation):
+        # The backward needs the input and the weight values (grad_weight and
+        # grad_bias are reductions over both), not just their metadata. The bias
+        # is saved only so that grad_bias can reuse its shape/dtype/device.
+        ctx.save_for_backward(input, weight, bias)
+        ctx.kernel_size = kernel_size
+        ctx.stride = stride
+        ctx.padding = padding
+        ctx.dilation = dilation
+        return conv_depthwise3d_impl(
+            input, weight, kernel_size, bias, stride, padding, dilation
+        )
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input, weight, bias = ctx.saved_tensors
+        from flag_gems.ops.conv_depthwise3d_backward import conv_depthwise3d_backward
+
+        # ``None`` marks "this input does not need its gradient" for the
+        # autograd engine; ATen returns None for the same slots.
+        needs_input, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        needs_bias = bias is not None and ctx.needs_input_grad[3]
+        grad_input = grad_weight = grad_bias = None
+        if needs_input or needs_weight or needs_bias:
+            gi, gw, gb = conv_depthwise3d_backward(
+                grad_output,
+                input,
+                weight,
+                ctx.kernel_size,
+                ctx.stride,
+                ctx.padding,
+                ctx.dilation,
+                bias=bias if needs_bias else None,
+            )
+            if needs_input:
+                grad_input = gi
+            if needs_weight:
+                grad_weight = gw
+            if needs_bias:
+                grad_bias = gb
+        return grad_input, grad_weight, None, grad_bias, None, None, None
+
+
 def conv_depthwise3d(input, weight, kernel_size, bias, stride, padding, dilation):
+    logger.debug("GEMS CONV_DEPTHWISE3D")
+    # Unsupported training requests must be rejected *before* the custom path
+    # is entered, otherwise the wrapper would silently return a wrong gradient.
+    if bias is not None and bias.shape != (weight.shape[0],):
+        raise RuntimeError(
+            "conv_depthwise3d: bias must have one element per output channel, "
+            f"got shape {tuple(bias.shape)} for {weight.shape[0]} channels"
+        )
+    needs_grad = (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    )
+    if torch.is_grad_enabled() and needs_grad:
+        return ConvDepthwise3DFunction.apply(
+            input, weight, kernel_size, bias, stride, padding, dilation
+        )
+    return conv_depthwise3d_impl(
+        input, weight, kernel_size, bias, stride, padding, dilation
+    )
+
+
+def conv_depthwise3d_impl(input, weight, kernel_size, bias, stride, padding, dilation):
     logger.debug("GEMS CONV_DEPTHWISE3D")
     assert (
         input.ndim == 5

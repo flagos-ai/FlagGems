@@ -13,18 +13,18 @@
 # limitations under the License.
 
 from .cross_entropy_loss import cross_entropy_loss
-from .decode_attention import (
+from .decode_attention import (  # noqa: F401
     decode_attention_fwd,
     decode_attention_fwd_grouped,
     decode_attention_fwd_normal,
     decode_attention_fwd_sglang,
 )
-from .extend_attention import extend_attention_fwd
-from .fla import chunk_gated_delta_rule, chunk_gated_delta_rule_fwd
+from .extend_attention import extend_attention_fwd  # noqa: F401
+from .fla import chunk_gated_delta_rule, chunk_gated_delta_rule_fwd  # noqa: F401
 from .flash_mla import flash_mla
 from .flashmla_sparse import flash_mla_sparse_fwd
 from .fused_add_rms_norm import fused_add_rms_norm
-from .fused_moe import (
+from .fused_moe import (  # noqa: F401
     dispatch_fused_moe_kernel,
     fused_experts_impl,
     inplace_fused_experts,
@@ -45,15 +45,9 @@ from .silu_and_mul_with_clamp import (
 from .top_k_per_row_decode import top_k_per_row_decode
 
 __all__ = [
-    "extend_attention_fwd",
-    "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
     "flash_mla_sparse_fwd",
     "cross_entropy_loss",
-    "decode_attention_fwd",
-    "decode_attention_fwd_grouped",
-    "decode_attention_fwd_normal",
-    "decode_attention_fwd_sglang",
     "flash_mla",
     "fused_add_rms_norm",
     "grouped_topk",
@@ -71,6 +65,5 @@ __all__ = [
     "dispatch_fused_moe_kernel",
     "fused_experts_impl",
     "inplace_fused_experts",
-    "invoke_fused_moe_triton_kernel",
     "outplace_fused_experts",
 ]

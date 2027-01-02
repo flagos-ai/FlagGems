@@ -31,8 +31,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from flag_gems.ops._foreach_unary import apply_unary
+from flag_gems.ops._foreach_unary import logger as _family_logger
 from flag_gems.utils.foreach import (
     check_tensor_list,
     has_internal_overlap,
@@ -192,16 +194,377 @@ def _fast(tensors, inplace):
     return results
 
 
+# ---------------------------------------------------------------------------
+# Candidate replacement (generation166 .best_kernel.py,
+# sha256 89d3ccec4bcf8c94875e47619ff5ac3be377963fa6f756d5b987fae0e8d75f2e).
+#
+# One fused launch per homogeneous (device, dtype, shape) list of up to 16
+# tensors; per-tensor tile kernels otherwise.  Used for the floating dtypes the
+# candidate was measured on (fp16/fp32/bf16); complex, fp64, bool and integral
+# inputs keep the shared executor / previous vendor paths so master contracts
+# are not narrowed.  Math is libdevice.log1p for bf16 and tl.log(1+x) for the
+# other two, as in the frozen candidate.
+# ---------------------------------------------------------------------------
+_MAX_T = 16
+_NCTAS = 128
+_SMALL_NUMEL = 2048 * 64
+_BAD_TILE = 32768
+_BAD_TILE_FALLBACK = 16384
+_UNROLL = 8
+_BUFFER_LIMIT = 4096
+_BIG_TILE = 1 << 16
+_BIG_WARPS = 4
+_CTA_TARGET = {torch.bfloat16: 64}
+_FALLBACK_BLOCK = 1024
+_CANDIDATE_DTYPES = frozenset((torch.float16, torch.bfloat16, torch.float32))
+
+
+@triton.jit
+def _log1p_tile_kernel(x_ptr, out_ptr, num_tasks, tile_size: tl.constexpr):
+    tid = tl.program_id(0) * tile_size + tl.arange(0, tile_size)
+    mask = tid < num_tasks
+    x = tl.load(x_ptr + tid, mask=mask).to(tl.float32)
+    y = libdevice.log1p(x)
+    tl.store(out_ptr + tid, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _log1p_group_kernel(
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    p8,
+    p9,
+    p10,
+    p11,
+    p12,
+    p13,
+    p14,
+    p15,
+    o0,
+    o1,
+    o2,
+    o3,
+    o4,
+    o5,
+    o6,
+    o7,
+    o8,
+    o9,
+    o10,
+    o11,
+    o12,
+    o13,
+    o14,
+    o15,
+    num_tasks,
+    tile_size: tl.constexpr,
+    NT: tl.constexpr,
+    MASKED: tl.constexpr,
+    LOG_MATH: tl.constexpr,
+):
+    t = tl.program_id(1)
+    ip = p0
+    op = o0
+    if NT > 1:
+        ip = tl.where(t == 1, p1, ip)
+        op = tl.where(t == 1, o1, op)
+    if NT > 2:
+        ip = tl.where(t == 2, p2, ip)
+        op = tl.where(t == 2, o2, op)
+    if NT > 3:
+        ip = tl.where(t == 3, p3, ip)
+        op = tl.where(t == 3, o3, op)
+    if NT > 4:
+        ip = tl.where(t == 4, p4, ip)
+        op = tl.where(t == 4, o4, op)
+    if NT > 5:
+        ip = tl.where(t == 5, p5, ip)
+        op = tl.where(t == 5, o5, op)
+    if NT > 6:
+        ip = tl.where(t == 6, p6, ip)
+        op = tl.where(t == 6, o6, op)
+    if NT > 7:
+        ip = tl.where(t == 7, p7, ip)
+        op = tl.where(t == 7, o7, op)
+    if NT > 8:
+        ip = tl.where(t == 8, p8, ip)
+        op = tl.where(t == 8, o8, op)
+    if NT > 9:
+        ip = tl.where(t == 9, p9, ip)
+        op = tl.where(t == 9, o9, op)
+    if NT > 10:
+        ip = tl.where(t == 10, p10, ip)
+        op = tl.where(t == 10, o10, op)
+    if NT > 11:
+        ip = tl.where(t == 11, p11, ip)
+        op = tl.where(t == 11, o11, op)
+    if NT > 12:
+        ip = tl.where(t == 12, p12, ip)
+        op = tl.where(t == 12, o12, op)
+    if NT > 13:
+        ip = tl.where(t == 13, p13, ip)
+        op = tl.where(t == 13, o13, op)
+    if NT > 14:
+        ip = tl.where(t == 14, p14, ip)
+        op = tl.where(t == 14, o14, op)
+    if NT > 15:
+        ip = tl.where(t == 15, p15, ip)
+        op = tl.where(t == 15, o15, op)
+    tid = tl.program_id(0) * tile_size + tl.arange(0, tile_size)
+    if MASKED:
+        mask = tid < num_tasks
+        x = tl.load(ip + tid, mask=mask).to(tl.float32)
+        if LOG_MATH:
+            y = tl.log(1.0 + x)
+        else:
+            y = libdevice.log1p(x)
+        tl.store(op + tid, y.to(op.dtype.element_ty), mask=mask)
+    else:
+        x = tl.load(ip + tid).to(tl.float32)
+        if LOG_MATH:
+            y = tl.log(1.0 + x)
+        else:
+            y = libdevice.log1p(x)
+        tl.store(op + tid, y.to(op.dtype.element_ty))
+
+
+@triton.jit
+def _log1p_strided_kernel(
+    x_ptr,
+    out_ptr,
+    n_elem,
+    s0,
+    s1,
+    s2,
+    s3,
+    xs0,
+    xs1,
+    xs2,
+    xs3,
+    os0,
+    os1,
+    os2,
+    os3,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elem
+    rem = offs
+    i3 = rem % s3
+    rem = rem // s3
+    i2 = rem % s2
+    rem = rem // s2
+    i1 = rem % s1
+    i0 = rem // s1
+    xoff = i0 * xs0 + i1 * xs1 + i2 * xs2 + i3 * xs3
+    ooff = i0 * os0 + i1 * os1 + i2 * os2 + i3 * os3
+    x = tl.load(x_ptr + xoff, mask=mask, other=0)
+    y = libdevice.log1p(x.to(tl.float32))
+    tl.store(out_ptr + ooff, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _out_dtype(x):
+    if x.is_floating_point():
+        return x.dtype
+    return torch.get_default_dtype()
+
+
+def _pad4(seq, fill):
+    seq = list(seq)
+    return [fill] * (4 - len(seq)) + seq
+
+
+def _tile_params(num_tasks, dtype=None):
+    n = num_tasks
+    if n <= _SMALL_NUMEL:
+        tile = 1 << (n - 1).bit_length()
+    else:
+        target = _CTA_TARGET.get(dtype, _NCTAS)
+        tile = 1 << ((n + target - 1) // target - 1).bit_length()
+        if tile == _BAD_TILE:
+            tile = _BAD_TILE_FALLBACK
+    nctas = -(-n // tile)
+    if tile >= _BIG_TILE:
+        num_warps = _BIG_WARPS
+    else:
+        num_warps = 4 if tile < 2048 else (8 if tile < 4096 else 16)
+    return nctas, tile, num_warps
+
+
+def _launch_one(x, out, n):
+    nctas, tile, num_warps = _tile_params(n, x.dtype)
+    _log1p_tile_kernel[(nctas,)](
+        x,
+        out,
+        n,
+        tile_size=tile,
+        num_warps=num_warps,
+        buffer_size_limit=_BUFFER_LIMIT,
+        unroll_num=_UNROLL,
+    )
+
+
+def _launch_group(xs, outs, n):
+    nt = len(xs)
+    nctas, tile, num_warps = _tile_params(n, xs[0].dtype)
+    ins = xs if type(xs) is list else list(xs)
+    os_ = outs if type(outs) is list else list(outs)
+    pad = _MAX_T - nt
+    if pad:
+        args = ins + [ins[0]] * pad + os_ + [os_[0]] * pad
+    else:
+        args = ins + os_
+    _log1p_group_kernel[(nctas, nt)](
+        *args,
+        n,
+        tile_size=tile,
+        NT=nt,
+        MASKED=(nctas * tile != n),
+        LOG_MATH=(ins[0].dtype != torch.bfloat16),
+        num_warps=num_warps,
+        buffer_size_limit=_BUFFER_LIMIT,
+        unroll_num=_UNROLL,
+    )
+
+
+def _strided_launch(x, out):
+    n = x.numel()
+    shape = _pad4(x.shape, 1)
+    xst = _pad4(x.stride(), 0)
+    ost = _pad4(out.stride(), 0)
+    _log1p_strided_kernel[(triton.cdiv(n, _FALLBACK_BLOCK),)](
+        x,
+        out,
+        n,
+        shape[0],
+        shape[1],
+        shape[2],
+        shape[3],
+        xst[0],
+        xst[1],
+        xst[2],
+        xst[3],
+        ost[0],
+        ost[1],
+        ost[2],
+        ost[3],
+        BLOCK=_FALLBACK_BLOCK,
+        num_warps=4,
+    )
+
+
+def _is_dense_perm(x):
+    nd = x.ndim
+    if nd == 0:
+        return True
+    step = 1
+    for d in sorted(range(nd), key=lambda i: -x.stride(i)):
+        if x.shape[d] != 1:
+            if x.stride(d) != step:
+                return False
+            step *= x.shape[d]
+    return True
+
+
+def _one(x):
+    dtype = _out_dtype(x)
+    if x.is_complex():
+        raise RuntimeError("log1p: complex dtypes are not supported on this device")
+    if x.is_contiguous():
+        n = x.numel()
+        out = torch.empty(x.shape, dtype=dtype, device=x.device)
+        if n == 0:
+            return out
+        _launch_one(x, out, n)
+        return out
+    if _is_dense_perm(x):
+        ndim = x.ndim
+        perm = sorted(range(ndim), key=lambda d: -x.stride(d))
+        xp = x.permute(perm)
+        inv = sorted(range(ndim), key=lambda d: perm.index(d))
+        out = torch.empty(xp.shape, dtype=dtype, device=x.device)
+        n = xp.numel()
+        if n == 0:
+            return out.permute(inv)
+        _launch_one(xp, out, n)
+        return out.permute(inv)
+    out = torch.empty(x.shape, dtype=dtype, device=x.device)
+    if x.numel() == 0:
+        return out
+    if x.ndim <= 4:
+        _strided_launch(x, out)
+        return out
+    raise RuntimeError("log1p: unsupported layout for tensors with more than 4 dims")
+
+
+def _candidate_layout_ok(x):
+    """Whether ``_one`` can address ``x`` without narrowing the op contract.
+
+    ``_one`` covers contiguous tensors, dense permutations and <=4-D strided
+    views.  A non-contiguous view with more than four dimensions cannot be
+    expressed by either candidate kernel, so the caller falls back to the
+    previous vendor implementation instead of raising where master succeeded.
+    """
+    return x.is_contiguous() or _is_dense_perm(x) or x.ndim <= 4
+
+
+def _one_list(items):
+    if all(_candidate_layout_ok(x) for x in items):
+        return [_one(x) for x in items]
+    return _fast(items, inplace=False)
+
+
+def _candidate_run(self):
+    items = self
+    n_items = len(items)
+    if n_items == 0:
+        raise RuntimeError("Tensor list must have at least one tensor.")
+    first = items[0]
+    dtype = first.dtype
+    if dtype.is_floating_point and first.is_contiguous():
+        shape0 = first.shape
+        dev_index = first.device.index
+        for x in items:
+            if (
+                x.dtype != dtype
+                or x.get_device() != dev_index
+                or x.shape != shape0
+                or not x.is_contiguous()
+            ):
+                return _one_list(items)
+        outs = [torch.empty_like(x) for x in items]
+        n = shape0.numel()
+        if n:
+            if n_items <= _MAX_T:
+                _launch_group(items, outs, n)
+            else:
+                for start in range(0, n_items, _MAX_T):
+                    _launch_group(
+                        items[start : start + _MAX_T], outs[start : start + _MAX_T], n
+                    )
+        return outs
+    return _one_list(items)
+
+
 def _foreach_log1p(self):
     logger.debug("GEMS_KUNLUNXIN _FOREACH_LOG1P")
+    _family_logger.debug("GEMS _FOREACH_LOG1P")
     self = check_tensor_list(self)
-    if all(t.is_floating_point() and not t.dtype.is_complex for t in self):
-        return _fast(self, inplace=False)
+    if all(t.dtype in _CANDIDATE_DTYPES for t in self):
+        return _candidate_run(self)
     return apply_unary("log1p", self, inplace=False)
 
 
 def _foreach_log1p_(self):
     logger.debug("GEMS_KUNLUNXIN _FOREACH_LOG1P_")
+    _family_logger.debug("GEMS _FOREACH_LOG1P_")
     self = check_tensor_list(self)
     if all(t.is_floating_point() and not t.dtype.is_complex for t in self):
         _fast(self, inplace=True)

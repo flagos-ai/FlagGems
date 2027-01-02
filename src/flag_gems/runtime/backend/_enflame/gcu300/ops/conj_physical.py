@@ -20,5 +20,5 @@ logger = logging.getLogger(__name__)
 
 
 def conj_physical(A):
-    logger.debug("GEMS_ENFLAME CONJ_PHYSICAL")
+    logger.debug("GEMS_ENFLAME_GCU300 CONJ_PHYSICAL")
     return A.clone()

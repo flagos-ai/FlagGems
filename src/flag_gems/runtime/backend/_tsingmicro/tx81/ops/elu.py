@@ -62,12 +62,12 @@ def elu_backward_kernel_with_result(grad_output, alpha, scale, input_scale, y):
 
 
 def elu(A, alpha=1.0, scale=1.0, input_scale=1.0):
-    logger.debug("GEMS_TSINGMICRO ELU")
+    logger.debug("GEMS_TSINGMICRO_TX81 ELU")
     return elu_forward_kernel(A, alpha, scale, input_scale)
 
 
 def elu_(A, alpha=1.0, scale=1.0, input_scale=1.0):
-    logger.debug("GEMS_TSINGMICRO ELU_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ELU_")
     return elu_forward_kernel(A, alpha, scale, input_scale, out0=A)
 
 

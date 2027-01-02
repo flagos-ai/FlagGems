@@ -63,6 +63,6 @@ def shape_as_tensor(self: torch.Tensor) -> torch.Tensor:
     re-entry from inside the override would recurse); it reads only
     ``self.shape``, which is TensorImpl metadata.
     """
-    logger.debug("GEMS _SHAPE_AS_TENSOR")
+    logger.debug("GEMS SHAPE_AS_TENSOR")
     # Native resolves the result device to CPU unconditionally (see above).
     return torch.tensor(self.shape, dtype=torch.long, device="cpu")

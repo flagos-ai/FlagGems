@@ -124,6 +124,34 @@ def _svd_shape(A):
     return batch, A.shape[-2], A.shape[-1]
 
 
+@triton.jit
+def _rank2_upper_tri_svals(sx, sy, c, s, zero, one):
+    """Singular values (sig_max, sig_min) of [[sx, sy * c], [0, sy * s]]."""
+    nan_mask = (sx != sx) | (sy != sy)
+    nan_val = sx + sy
+    x_ge_y = sx >= sy
+    s1 = tl.where(nan_mask, nan_val, tl.where(x_ge_y, sx, sy))
+    s2 = tl.where(nan_mask, nan_val, tl.where(x_ge_y, sy, sx))
+    s1_safe = tl.where(s1 == zero, one, s1)
+    rho = tl.where(s1 == zero, zero, s2 / s1_safe)
+
+    rho2 = rho * rho
+    c2_s2 = c * c + s * s
+    f2 = tl.where(x_ge_y, one, rho2)
+    g2_h2 = tl.where(x_ge_y, rho2 * c2_s2, c2_s2)
+
+    tau = f2 + g2_h2
+    diff = f2 - g2_h2
+    two = one + one
+    cross = two * rho * tl.abs(c)
+    disc = tl.sqrt(diff * diff + cross * cross)
+    sig_max_unit = tl.sqrt((tau + disc) / two)
+    sig_max = s1 * sig_max_unit
+    sm_safe = tl.where(sig_max_unit == zero, one, sig_max_unit)
+    sig_min = tl.where(sig_max_unit == zero, zero, (s2 / sm_safe) * s)
+    return sig_max, sig_min
+
+
 @libentry()
 @triton.jit
 def _rank2_svals_kernel(
@@ -136,12 +164,13 @@ def _rank2_svals_kernel(
     BLOCK_B: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
-    """Closed-form SVD for k=2. BLOCK_B matrices per program."""
+    """Closed-form SVD for k=2 using per-vector scaling and orthogonal residual."""
     pid = tl.program_id(0)
-    eps = 1.0e-20
     c_dtype = A.type.element_ty
     if c_dtype != tl.float64:
         c_dtype = tl.float32
+    zero = tl.zeros([], dtype=c_dtype)
+    one = zero + 1.0
 
     if BLOCK_B == 1:
         # --- Single matrix per program (regular path) ---
@@ -157,18 +186,31 @@ def _rank2_svals_kernel(
             x = tl.load(base + offs, mask=mask, other=0.0).to(c_dtype)
             y = tl.load(base + N + offs, mask=mask, other=0.0).to(c_dtype)
 
-        aa = tl.sum(x * x)
-        bbv = tl.sum(y * y)
-        ab = tl.sum(x * y)
-        diff = aa - bbv
-        root = tl.sqrt(diff * diff + 4.0 * ab * ab)
-        l0 = tl.maximum(0.0, 0.5 * (aa + bbv + root))
-        det = tl.maximum(0.0, aa * bbv - ab * ab)
-        l1 = tl.where(l0 > eps, det / l0, 0.0)
+        mx = tl.max(tl.abs(x), axis=0)
+        my = tl.max(tl.abs(y), axis=0)
+        ux = x / tl.where(mx == zero, one, mx)
+        uy = y / tl.where(my == zero, one, my)
+        nx = tl.sqrt(tl.sum(ux * ux, axis=0))
+        ny = tl.sqrt(tl.sum(uy * uy, axis=0))
+        sx = mx * nx
+        sy = my * ny
+        ux = ux / tl.where(nx == zero, one, nx)
+        uy = uy / tl.where(ny == zero, one, ny)
+
+        c1 = tl.sum(ux * uy, axis=0)
+        r1 = uy - c1 * ux
+        c2 = tl.sum(ux * r1, axis=0)
+        r = r1 - c2 * ux
+        c = c1 + c2
+        mr = tl.max(tl.abs(r), axis=0)
+        ur = r / tl.where(mr == zero, one, mr)
+        s = mr * tl.sqrt(tl.sum(ur * ur, axis=0))
+
+        sig_max, sig_min = _rank2_upper_tri_svals(sx, sy, c, s, zero, one)
 
         sbase = S + pid * 2
-        tl.store(sbase, tl.sqrt(l0))
-        tl.store(sbase + 1, tl.sqrt(l1))
+        tl.store(sbase, sig_max.to(S.dtype.element_ty))
+        tl.store(sbase + 1, sig_min.to(S.dtype.element_ty))
 
     else:
         # --- BLOCK_B matrices per program (vectorized, tiny rows) ---
@@ -189,16 +231,30 @@ def _rank2_svals_kernel(
             x = tl.load(base, mask=mask, other=0.0).to(c_dtype)
             y = tl.load(base + N, mask=mask, other=0.0).to(c_dtype)
 
-        aa = tl.sum(x * x, axis=1)
-        bbv = tl.sum(y * y, axis=1)
-        ab = tl.sum(x * y, axis=1)
-        diff = aa - bbv
-        root = tl.sqrt(diff * diff + 4.0 * ab * ab)
-        l0 = tl.maximum(0.0, 0.5 * (aa + bbv + root))
-        det = tl.maximum(0.0, aa * bbv - ab * ab)
-        l1 = tl.where(l0 > 1.0e-20, det / l0, 0.0)
-        tl.store(S + b * 2, tl.sqrt(l0), mask=bmask)
-        tl.store(S + b * 2 + 1, tl.sqrt(l1), mask=bmask)
+        mx = tl.max(tl.abs(x), axis=1)
+        my = tl.max(tl.abs(y), axis=1)
+        ux = x / tl.where(mx == zero, one, mx)[:, None]
+        uy = y / tl.where(my == zero, one, my)[:, None]
+        nx = tl.sqrt(tl.sum(ux * ux, axis=1))
+        ny = tl.sqrt(tl.sum(uy * uy, axis=1))
+        sx = mx * nx
+        sy = my * ny
+        ux = ux / tl.where(nx == zero, one, nx)[:, None]
+        uy = uy / tl.where(ny == zero, one, ny)[:, None]
+
+        c1 = tl.sum(ux * uy, axis=1)
+        r1 = uy - c1[:, None] * ux
+        c2 = tl.sum(ux * r1, axis=1)
+        res = r1 - c2[:, None] * ux
+        c = c1 + c2
+        mr = tl.max(tl.abs(res), axis=1)
+        ur = res / tl.where(mr == zero, one, mr)[:, None]
+        s = mr * tl.sqrt(tl.sum(ur * ur, axis=1))
+
+        sig_max, sig_min = _rank2_upper_tri_svals(sx, sy, c, s, zero, one)
+
+        tl.store(S + b * 2, sig_max.to(S.dtype.element_ty), mask=bmask)
+        tl.store(S + b * 2 + 1, sig_min.to(S.dtype.element_ty), mask=bmask)
 
 
 logger = logging.getLogger(__name__)

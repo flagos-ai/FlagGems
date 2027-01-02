@@ -108,12 +108,12 @@ def native_dropout_backward_kernel(
         idx_mask = off < N
         m = tl.load(mask + off, mask=idx_mask, other=0)
         g = tl.load(grad + off, mask=idx_mask, other=0.0)
-        r = tl.where(m != 0, g * scale.to(g.dtype), tl.zeros_like(g))
+        r = tl.where(m != 0, g, tl.zeros_like(g)) * scale.to(g.dtype)
         tl.store(out + off, r, mask=idx_mask)
     else:
         m = tl.load(mask + off)
         g = tl.load(grad + off)
-        r = tl.where(m != 0, g * scale.to(g.dtype), tl.zeros_like(g))
+        r = tl.where(m != 0, g, tl.zeros_like(g)) * scale.to(g.dtype)
         tl.store(out + off, r)
 
 
@@ -122,8 +122,10 @@ def native_dropout_backward(grad_output, mask, scale):
 
     out = grad * (mask != 0) * scale. fp16/fp32 take the SDNN coprocessor
     tier (descriptor-DMA + unified-precision multiply); bf16 (whose SDNN
-    pipeline does not verify) takes the unified-precision LSU tier (mask
-    feeds the select predicate only, the fp32 scale is cast once).
+    pipeline does not verify) takes the unified-precision LSU tier. There the
+    mask is a select predicate and the fp32 scale multiplies the selected
+    value afterwards, matching ATen CPU's grad*(mask*scale): a masked lane
+    still does 0*scale, so scale=inf stays NaN instead of being shortcut to 0.
     """
     logger.debug("GEMS_KUNLUNXIN NATIVE_DROPOUT_BACKWARD")
     num_tasks = grad_output.numel()

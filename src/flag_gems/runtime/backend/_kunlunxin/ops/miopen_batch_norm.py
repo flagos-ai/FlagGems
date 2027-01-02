@@ -54,7 +54,7 @@ def miopen_batch_norm(
     Returns:
         Tuple of (output, save_mean, save_invstd)
     """
-    logger.debug("GEMS_KUNLUNXIN MIOPEN_BATCH_NORM_FORWARD")
+    logger.debug("GEMS_KUNLUNXIN MIOPEN_BATCH_NORM")
 
     # exponential_average_factor is used as momentum; the vendor entry point
     # expects the running-stat buffers to be real tensors even when unused.

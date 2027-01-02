@@ -24,10 +24,35 @@ from . import conftest as cfg
 
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
+    GNK_SHAPES = [(2, 64, 128)]
 else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
+    GNK_SHAPES = [(16, 512, 2048), (16, 2560, 2048), (64, 2048, 128)]
 
-GNK_SHAPES = [(16, 512, 2048), (16, 2560, 2048), (64, 2048, 128)]
+_DEVICE_GROUPED_MM_AVAILABLE = None
+
+
+def _device_grouped_mm_available():
+    """Whether the installed ATen ships a device torch._grouped_mm kernel.
+
+    MACA registers the Python entry but raises "grouped mm is not supported
+    on your system"; the CPU kernel still serves the --ref cpu lane. Probe
+    once so the default lane skips only when no device reference exists.
+    """
+    global _DEVICE_GROUPED_MM_AVAILABLE
+    if _DEVICE_GROUPED_MM_AVAILABLE is None:
+        mat_a = torch.zeros((2, 8), dtype=torch.bfloat16, device=flag_gems.device)
+        mat_b = torch.zeros((1, 8, 8), dtype=torch.bfloat16, device=flag_gems.device)
+        offs = torch.tensor([2], dtype=torch.int32, device=flag_gems.device)
+        try:
+            torch._grouped_mm(mat_a, mat_b, offs)
+        except RuntimeError as exc:
+            if "grouped mm is not supported on your system" not in str(exc):
+                raise
+            _DEVICE_GROUPED_MM_AVAILABLE = False
+        else:
+            _DEVICE_GROUPED_MM_AVAILABLE = True
+    return _DEVICE_GROUPED_MM_AVAILABLE
 
 
 @pytest.mark.grouped_mm
@@ -39,6 +64,11 @@ GNK_SHAPES = [(16, 512, 2048), (16, 2560, 2048), (64, 2048, 128)]
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_grouped_mm(groups, N, K, dtype):
     assert dtype == torch.bfloat16
+    if not utils.TO_CPU and not _device_grouped_mm_available():
+        pytest.skip(
+            "device torch._grouped_mm is unavailable on this build; "
+            "the reference only runs on CPU (--ref cpu)"
+        )
     group_A_list = []
     group_B_list = []
     M_list = []

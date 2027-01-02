@@ -11,6 +11,18 @@ _pow = tl_extra_shim.pow
 logger = logging.getLogger(__name__)
 
 
+# Triton's LLVM backend has no direct fp8 -> fp64 conversion ("Unsupported
+# conversion from f8E4M3FN to f64"), so an fp8 operand must reach the fp64
+# computation through an intermediate float32 cast. fp8 ⊂ fp32 ⊂ fp64, so the
+# detour is lossless and bit-identical to ATen's promote-to-double semantics.
+@triton.jit
+def _widen_fp8(x):
+    if x.dtype == tl.float8e4nv or x.dtype == tl.float8e5:
+        return x.to(tl.float32)
+    else:
+        return x.to(x.dtype)
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def float_power_func(x, exponent):
@@ -30,6 +42,11 @@ def float_power_tensor_tensor(A, exponent):
 def float_power_tensor_tensor_(A, exponent):
     logger.debug("GEMS FLOAT_POWER_TENSOR_TENSOR_")
     return float_power_func(A, exponent, out0=A)
+
+
+# Bare alias for the float_power_ operator id: ATen's float_power_ is the
+# in-place variant, whose primary overload is float_power.Tensor -> this.
+float_power_ = float_power_tensor_tensor_
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
@@ -52,19 +69,19 @@ def float_power_tensor_scalar_(A, exponent):
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def float_power_tensor_tensor_func(x, exponent):
-    return _pow(x.to(tl.float64), exponent.to(tl.float64))
+    return _pow(_widen_fp8(x).to(tl.float64), _widen_fp8(exponent).to(tl.float64))
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def float_power_tensor_scalar_func(x, exponent):
-    return _pow(x.to(tl.float64), exponent.to(tl.float64))
+    return _pow(_widen_fp8(x).to(tl.float64), _widen_fp8(exponent).to(tl.float64))
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def float_power_scalar_tensor_func(x, exponent):
-    return _pow(x.to(tl.float64), exponent.to(tl.float64))
+    return _pow(_widen_fp8(x).to(tl.float64), _widen_fp8(exponent).to(tl.float64))
 
 
 def _prepare_out(out, shape, device):

@@ -429,7 +429,20 @@ _index_func = IndexFunction()
 
 
 def index(inp, indices):
-    logger.debug("GEMS_ENFLAME INDEX")
+    logger.debug("GEMS_ENFLAME_GCU300 INDEX")
+    # The generated GCU300 kernels use int32 element offsets. Tensors whose
+    # element ranges exceed int32 need the generic implementation, which
+    # promotes the offset arithmetic to int64 (issue #4153); otherwise the
+    # wrap-around reads out of bounds (e.g. a (2**28+1, 8) int8 input).
+    from flag_gems.utils.shape_utils import can_use_int32_index
+
+    if not can_use_int32_index(inp) or any(
+        idx is not None and not can_use_int32_index(idx) for idx in indices
+    ):
+        from flag_gems.ops.index import index as _generic_index
+
+        return _generic_index(inp, indices)
+
     original_indices = list(indices)  # Save original indices for later checks
     indices = list(indices)
 

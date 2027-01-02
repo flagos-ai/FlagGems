@@ -27,11 +27,14 @@ Layout of the implementation:
   * general rank<=8 strided/broadcast kernel for noncontiguous pairs.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _BATCH_SLOTS = 4
@@ -596,6 +599,7 @@ def _batch_launch(self_list, other_list):
 
 
 def foreach_clamp_min_list(self, other):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MIN_LIST")
     if not _is_seq(self):
         return _entry(self, other)
 

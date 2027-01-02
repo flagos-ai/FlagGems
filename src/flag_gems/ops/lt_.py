@@ -26,7 +26,10 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def lt_func(x, y):
-    return x.to(tl.float32) < y
+    # fp8 self tensors reject an int1 store (Triton has no int1 -> fp8 cast),
+    # so the comparison result is widened to float32; 0.0/1.0 store exactly
+    # into every destination dtype, including fp8.
+    return (x.to(tl.float32) < y.to(tl.float32)).to(tl.float32)
 
 
 def lt_(A, B):
@@ -38,7 +41,8 @@ def lt_(A, B):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def lt_func_scalar(x, y):
-    return x.to(tl.float32) < y
+    # See lt_func: float32 widening keeps the in-place fp8 store legal.
+    return (x.to(tl.float32) < y.to(tl.float32)).to(tl.float32)
 
 
 def lt_scalar_(A, B):

@@ -3,7 +3,7 @@ import logging
 import torch
 import triton
 
-from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
+from flag_gems.ops.nested_view_from_jagged import nested_view_from_jagged
 
 from .copy import _copy_flat_kernel, _pick_flat_block
 
@@ -60,7 +60,7 @@ def _nested_view_from_jagged_copy(
                 buffer_size_limit=1024,
             )
 
-    return _nested_view_from_jagged(
+    return nested_view_from_jagged(
         values_copy, offsets, dummy, lengths, ragged_idx, min_seqlen, max_seqlen
     )
 

@@ -36,28 +36,29 @@ def _prelu_kernel_backward_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
+    step = tl.num_programs(axis=0) * BLOCK_SIZE
+    for block_start in tl.range(pid * BLOCK_SIZE, n_elements, step):
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
 
-    grad_output = tl.load(grad_output_ptr + offsets, mask=mask)
-    x = tl.load(x_ptr + offsets, mask=mask)
+        grad_output = tl.load(grad_output_ptr + offsets, mask=mask)
+        x = tl.load(x_ptr + offsets, mask=mask)
 
-    # Weight index is based on the last dimension
-    # For 1D input: c = offset % C
-    # For 2D input (M, N): c = offset % N (column index)
-    # For 3D input (M, N, P): c = offset % P (last dimension index)
-    c = offsets % C
-    weight = tl.load(weight_ptr + c, mask=mask)
+        # Weight index is based on the last dimension
+        # For 1D input: c = offset % C
+        # For 2D input (M, N): c = offset % N (column index)
+        # For 3D input (M, N, P): c = offset % P (last dimension index)
+        c = offsets % C
+        weight = tl.load(weight_ptr + c, mask=mask)
 
-    # grad_input = grad_output if x > 0 else grad_output * weight
-    grad_input = tl.where(x > 0, grad_output, grad_output * weight)
+        # grad_input = grad_output if x > 0 else grad_output * weight
+        grad_input = tl.where(x > 0, grad_output, grad_output * weight)
 
-    # grad_weight = grad_output * x if x < 0 else 0
-    grad_weight = tl.where(x < 0, grad_output * x, 0.0)
+        # grad_weight = grad_output * x if x < 0 else 0
+        grad_weight = tl.where(x < 0, grad_output * x, 0.0)
 
-    tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
-    tl.store(grad_weight_ptr + offsets, grad_weight, mask=mask)
+        tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
+        tl.store(grad_weight_ptr + offsets, grad_weight, mask=mask)
 
 
 def _prelu_kernel_backward(*args, **kwargs):
@@ -124,7 +125,9 @@ def _prelu_kernel_backward(*args, **kwargs):
 
     # BLOCK_SIZE of 1024 balances occupancy and parallelism for typical element-wise backward kernels
     BLOCK_SIZE = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    # grid.x is capped at 65535 by several backends (including Enflame GCU);
+    # the kernel grid-strides from there.
+    grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), 65535),)
 
     _prelu_kernel_backward_kernel[grid](
         grad_output,

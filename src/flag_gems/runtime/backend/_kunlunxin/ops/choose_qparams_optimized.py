@@ -35,9 +35,13 @@ walk.  Executed work then scales with the length of the actual walk (0-3 steps
 for the benchmarked inputs) instead of the worst-case n_bins - min_bins.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # 1.5 * 2^23: adding and subtracting this rounds an fp32 value to the nearest
 # integer with ties-to-even, matching libdevice nearbyint / std::nearbyint.
@@ -232,4 +236,5 @@ def run(input, numel, n_bins, ratio, bit_width):
 
 # --- backend entry point ---------------------------------------------------
 def choose_qparams_optimized(input, numel, n_bins, ratio, bit_width):
+    logger.debug("GEMS_KUNLUNXIN CHOOSE_QPARAMS_OPTIMIZED")
     return run(input, numel, n_bins, ratio, bit_width)

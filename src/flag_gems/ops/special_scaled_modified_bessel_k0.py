@@ -46,6 +46,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
 
 try:  # Triton >= 3.0 canonical path
@@ -150,12 +152,27 @@ def _bessel_k0e(w):
     t = half * half
     i0 = _poly(t, _IA, 9)
     s = _poly(t, _SA, 9)
-    lg = _ld.log(half)
-    small = _ld.exp(w) * (-(lg + _GAMMA) * i0 + s)
-    rs = _ld.rsqrt(w)
+    if w.dtype == tl.float64:
+        # libdevice keeps the double-precision accuracy on CUDA-family targets.
+        lg = _ld.log(half)
+        small = _ld.exp(w) * (-(lg + _GAMMA) * i0 + s)
+        # T-Head PPU's libdevice rsqrt(float64) returns a float32-precision
+        # value (relative error ~2.7e-7 at sqrt(2)), which fails the fp64
+        # rtol=1e-7 edge check; a division by tl.sqrt is accurate to 1 ulp.
+        rs = 1.0 / tl.sqrt(w)
+    else:
+        # The Ascend backend does not implement the libdevice entry points used
+        # above (they lower to None); the core language ops are portable and
+        # evaluate to the same fp32 functions there.
+        lg = tl.log(half)
+        small = tl.exp(w) * (-(lg + _GAMMA) * i0 + s)
+        rs = tl.rsqrt(w)
     z = 4.0 * (rs * rs) - 1.0
     large = _poly(z, _CB, 9) * rs
-    return tl.where(w > 2.0, large, small)
+    result = tl.where(w > 2.0, large, small)
+    # K0e(+inf) = 0, but MUSA's libdevice rsqrt(+inf) returns NaN instead of
+    # 0, so pin the infinite endpoint instead of relying on the large branch.
+    return tl.where(w == float("inf"), 0.0, result)
 
 
 @triton.jit
@@ -478,8 +495,11 @@ def special_scaled_modified_bessel_k0(x, *, out=None):
     logger.debug("GEMS SPECIAL_SCALED_MODIFIED_BESSEL_K0")
     if not isinstance(x, torch.Tensor):
         raise TypeError("special_scaled_modified_bessel_k0: x must be a Tensor")
-    if x.device.type != "cuda":
-        raise RuntimeError("special_scaled_modified_bessel_k0 requires a CUDA tensor")
+    if x.device.type != runtime_device.name:
+        raise RuntimeError(
+            "special_scaled_modified_bessel_k0 requires a tensor on the active "
+            "accelerator backend"
+        )
     if x.dtype not in _SUPPORTED_INPUT_DTYPES:
         # Unsupported half / bfloat16 / float8 / complex inputs are rejected
         # with the same message the native kernel raises.

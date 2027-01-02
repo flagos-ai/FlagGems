@@ -104,7 +104,7 @@ def _choose_block(N_total, itemsize):
 
 def sigmoid(self):
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SIGMOID")
+        logger.debug("GEMS_ENFLAME_GCU400 SIGMOID")
     inp = self.contiguous()
     N_total = inp.numel()
     out = torch.empty_like(inp)
@@ -140,14 +140,14 @@ def _choose_block_backward(N_total, itemsize):
         return 8192
     if itemsize >= 4:
         return 32768
-    if N_total <= (1 << 25):
+    if N_total <= 524288:
         return 32768
     return 65536
 
 
 def sigmoid_backward(grad_output, output):
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SIGMOID_BACKWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 SIGMOID_BACKWARD")
     # Floating types use a hand-written flat kernel (fp32 codegen at (64,64) is 31.9us vs flat
     # 3.7us - pointwise_dynamic Python overhead dominates; fp64 / integer / mixed dtype/device
     # keep codegen).
@@ -184,16 +184,15 @@ def sigmoid_backward(grad_output, output):
 
 def sigmoid_(A):
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SIGMOID_")
+        logger.debug("GEMS_ENFLAME_GCU400 SIGMOID_")
     inp = A.contiguous()
     N_total = inp.numel()
-    # Empty tensors have no CTA to launch; return directly to avoid a 0-CTA grid
+    # An empty tensor has no CTA to launch, so return directly to avoid a 0-CTA grid
     if N_total == 0:
         return A
-    # The kernel writes a contiguous buffer by linear offsets; a contiguous copy of a non-contiguous input has a
-    # different
-    # layout from the original, so write a temporary buffer and copy back by the original stride to preserve in-place
-    # semantics
+    # The kernel writes a contiguous buffer by linear offset; the contiguous copy of a non-contiguous input has a
+    # different layout from the original tensor, so write to a temporary buffer then copy back with the original stride
+    # to preserve in-place semantics
     output = A if inp.data_ptr() == A.data_ptr() else torch.empty_like(inp)
 
     BLOCK = _choose_block(N_total, inp.element_size())

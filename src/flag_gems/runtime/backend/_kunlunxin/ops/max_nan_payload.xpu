@@ -1,0 +1,248 @@
+// NaN-propagating full-reduction max payload for Kunlunxin XPU3.
+//
+// Build (from this directory or anywhere; the shipped object is
+// payload/obj/max_nan.o):
+//   clang --xpu-arch=xpu3 -x xpu --xpu-device-only -c -O2 -std=c++11 \
+//       max_nan_payload.xpu -o max_nan.o
+//   (the repo's toolchain is triton/backends/xpu/xpu3/bin/clang; see the
+//    payload packing helper and max.o for the strip/harden step).
+//
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_fp16.h"
+#include "xpu/kernel/xtdk_simd.h"
+
+#define MAXNAN_LM_BYTES 4096
+
+static __device__ __attribute__((always_inline)) void max_nan_core(
+    _global_ptr_ const char *in_, long long start, long long end, int esz,
+    int type_code, float &acc, int &flag) {
+  acc = -__builtin_inff();
+  flag = 0;
+  if (start < end) {
+    __local__ char lbuf[MAXNAN_LM_BYTES] __attribute__((aligned(64)));
+    long long pos = start;
+    if (type_code == 0) {
+      const int elems = MAXNAN_LM_BYTES / 4;
+      __local__ float initv[16] __attribute__((aligned(64)));
+      for (int i = 0; i < 16; ++i) initv[i] = -__builtin_inff();
+      float32x16_t accv = vload_lm_float32x16(initv);
+      unsigned int nanmask = 0xFFFFu;
+      for (; pos < end; pos += elems) {
+        int n = (int)((end - pos) < elems ? (end - pos) : elems);
+        GM2LM(in_ + pos * 4, lbuf, n * 4);
+        const float *p = (const float *)lbuf;
+        int nv = n & ~15;
+        for (int i = 0; i < nv; i += 16) {
+          float32x16_t v = vload_lm_float32x16(p + i);
+          nanmask &= (unsigned int)vveq_float32x16(v, v) & 0xFFFFu;
+          accv = vvmax_float32x16(v, accv);
+        }
+        for (int i = nv; i < n; ++i) {
+          float v = p[i];
+          if (v != v) flag = 1;
+          else if (v > acc) acc = v;
+        }
+        mfence_lm();
+      }
+      float vmax = vrmax_float32x16(accv);
+      if (vmax > acc) acc = vmax;
+      if (nanmask != 0xFFFFu) flag = 1;
+    } else if (type_code == 1) {
+      const int elems = MAXNAN_LM_BYTES / 2;
+      __local__ unsigned short initv[32] __attribute__((aligned(64)));
+      for (int i = 0; i < 32; ++i) initv[i] = 0xFC00u;  // -inf (fp16)
+      float16x32_t accv = vload_lm_float16x32(initv);
+      unsigned int nanmask = 0xFFFFFFFFu;
+      for (; pos < end; pos += elems) {
+        int n = (int)((end - pos) < elems ? (end - pos) : elems);
+        GM2LM(in_ + pos * 2, lbuf, n * 2);
+        const unsigned short *p = (const unsigned short *)lbuf;
+        int nv = n & ~31;
+        for (int i = 0; i < nv; i += 32) {
+          float16x32_t v = vload_lm_float16x32(p + i);
+          nanmask &= (unsigned int)vveq_float16x32(v, v);
+          accv = vvmax_float16x32(v, accv);
+        }
+        for (int i = nv; i < n; ++i) {
+          unsigned short u = p[i];
+          if ((u & 0x7FFFu) > 0x7C00u) flag = 1;
+          else {
+            __half_raw hr;
+            hr.x = u;
+            float v = __half2float((__half)hr);
+            if (v > acc) acc = v;
+          }
+        }
+        mfence_lm();
+      }
+      float32x16_t lo = vfp162float_l(accv);
+      float32x16_t hi = vfp162float_h(accv);
+      float vmax = vrmax_float32x16(vvmax_float32x16(lo, hi));
+      if (vmax > acc) acc = vmax;
+      if (nanmask != 0xFFFFFFFFu) flag = 1;
+    } else {
+      const int elems = MAXNAN_LM_BYTES / 2;
+      __local__ float initv[16] __attribute__((aligned(64)));
+      for (int i = 0; i < 16; ++i) initv[i] = -__builtin_inff();
+      float32x16_t acc_lo = vload_lm_float32x16(initv);
+      float32x16_t acc_hi = vload_lm_float32x16(initv);
+      unsigned int nanmask = 0xFFFFu;
+      int16x32_t pad;
+      for (int i = 0; i < 32; ++i) ((unsigned short *)&pad)[i] = 0;
+      for (; pos < end; pos += elems) {
+        int n = (int)((end - pos) < elems ? (end - pos) : elems);
+        GM2LM(in_ + pos * 2, lbuf, n * 2);
+        const unsigned short *p = (const unsigned short *)lbuf;
+        int nv = n & ~31;
+        for (int i = 0; i < nv; i += 32) {
+          int16x32_t raw = vload_lm_int16x32(p + i);
+          float32x16_t vl, vh;
+          __asm__("vmerge_l.hf %0, %1, %2" : "=&v"(vl) : "v"(pad), "v"(raw));
+          __asm__("vmerge_h.hf %0, %1, %2" : "=&v"(vh) : "v"(pad), "v"(raw));
+          nanmask &= (unsigned int)vveq_float32x16(vl, vl) & 0xFFFFu;
+          nanmask &= (unsigned int)vveq_float32x16(vh, vh) & 0xFFFFu;
+          acc_lo = vvmax_float32x16(vl, acc_lo);
+          acc_hi = vvmax_float32x16(vh, acc_hi);
+        }
+        for (int i = nv; i < n; ++i) {
+          unsigned short u = p[i];
+          if ((u & 0x7FFFu) > 0x7F80u) flag = 1;
+          else {
+            float v = __builtin_xpu_bf162float_rn(u);
+            if (v > acc) acc = v;
+          }
+        }
+        mfence_lm();
+      }
+      float vmax = vrmax_float32x16(vvmax_float32x16(acc_lo, acc_hi));
+      if (vmax > acc) acc = vmax;
+      if (nanmask != 0xFFFFu) flag = 1;
+    }
+  }
+
+}
+
+static __device__ __attribute__((always_inline)) float reduce_sm64(
+    __shared_ptr__ float *sm_val, int ncores) {
+  if (ncores < 16) {
+    float a = -__builtin_inff();
+    for (int i = 0; i < ncores; ++i) {
+      float v = sm_val[i];
+      if (v != v) return v;
+      if (v > a) a = v;
+    }
+    return a;
+  }
+  float32x16_t acc = vload_sm_float32x16(sm_val);
+  unsigned int nanmask = (unsigned int)vveq_float32x16(acc, acc) & 0xFFFFu;
+  int i = 16;
+  for (; i + 16 <= ncores; i += 16) {
+    float32x16_t v = vload_sm_float32x16(sm_val + i);
+    nanmask &= (unsigned int)vveq_float32x16(v, v) & 0xFFFFu;
+    acc = vvmax_float32x16(acc, v);
+  }
+  float m = vrmax_float32x16(acc);
+  for (; i < ncores; ++i) {
+    float v = sm_val[i];
+    if (v != v) return v;
+    if (v > m) m = v;
+  }
+  if (nanmask != 0xFFFFu) return __builtin_nanf("");
+  return m;
+}
+
+extern "C" __device__ void m_full_nan_raw(
+    _global_ptr_ const char *in_, _global_ptr_ float *mid, int M, int esz,
+    int type_code, int per, int slot) {
+  int cid = core_id();
+  int tid = slot * core_num() + cid;
+  long long start = (long long)tid * (long long)per;
+  long long end = start + (long long)per;
+  if (end > (long long)M) end = (long long)M;
+  float acc;
+  int flag;
+  max_nan_core(in_, start, end, esz, type_code, acc, flag);
+  __shared__ __simd__ float sm_val[64];
+  int cid2 = core_id();
+  sm_val[cid2] = flag ? __builtin_nanf("") : acc;
+  mfence_sm();
+  sync_all();
+  if (cid2 == 0) {
+    float cl_acc = reduce_sm64(sm_val, core_num());
+    __local__ float obuf[1] __attribute__((aligned(4)));
+    obuf[0] = cl_acc;
+    LM2GM(obuf, mid + slot, 4);
+  }
+  mfence();
+}
+
+extern "C" __device__ void m_full_nan_combine(
+    _global_ptr_ const float *mid, _global_ptr_ char *out, int n, int esz,
+    int type_code) {
+  if (core_id() != 0) return;
+  float acc = -__builtin_inff();
+  __local__ float lv[64] __attribute__((aligned(64)));
+  if (n > 0) {
+    GM2LM(mid, lv, n * 4);
+    for (int i = 0; i < n; ++i) {
+      float v = lv[i];
+      if (v != v) { acc = v; break; }
+      if (v > acc) acc = v;
+    }
+  }
+  __local__ char obuf[4] __attribute__((aligned(4)));
+  if (acc != acc) {
+    if (type_code == 0) *((unsigned int *)obuf) = 0x7FC00000u;
+    else if (type_code == 1) *((unsigned short *)obuf) = 0x7E00u;
+    else *((unsigned short *)obuf) = 0x7FC0u;
+  } else if (type_code == 0) {
+    *((float *)obuf) = acc;
+  } else if (type_code == 1) {
+    __half hh = __float2half_rn(acc);
+    __half_raw hr = hh;
+    *((unsigned short *)obuf) = hr.x;
+  } else {
+    *((unsigned short *)obuf) = __builtin_xpu_float2bf16_rn(acc);
+  }
+  LM2GM(obuf, out, esz);
+  mfence();
+}
+
+extern "C" __device__ void m_full_nan_1c(
+    _global_ptr_ const char *in_, _global_ptr_ char *out, int M, int esz,
+    int type_code) {
+  int cid = core_id();
+  int ncores = core_num();
+  long long per = ((long long)M + (long long)ncores - 1) / (long long)ncores;
+  long long start = (long long)cid * per;
+  long long end = start + per;
+  if (end > (long long)M) end = (long long)M;
+  float acc;
+  int flag;
+  max_nan_core(in_, start, end, esz, type_code, acc, flag);
+  __shared__ __simd__ float sm_val[64];
+  sm_val[cid] = flag ? __builtin_nanf("") : acc;
+  mfence_sm();
+  sync_all();
+  if (cid == 0) {
+    float cl_acc = reduce_sm64(sm_val, ncores);
+    int cl_flag = (cl_acc != cl_acc);
+    __local__ char obuf[4] __attribute__((aligned(4)));
+    if (cl_flag) {
+      if (type_code == 0) *((unsigned int *)obuf) = 0x7FC00000u;
+      else if (type_code == 1) *((unsigned short *)obuf) = 0x7E00u;
+      else *((unsigned short *)obuf) = 0x7FC0u;
+    } else {
+      if (type_code == 0) *((float *)obuf) = cl_acc;
+      else if (type_code == 1) {
+        __half hh = __float2half_rn(cl_acc);
+        __half_raw hr = hh;
+        *((unsigned short *)obuf) = hr.x;
+      } else {
+        *((unsigned short *)obuf) = __builtin_xpu_float2bf16_rn(cl_acc);
+      }
+    }
+    LM2GM(obuf, out, esz);
+  }
+  mfence();
+}

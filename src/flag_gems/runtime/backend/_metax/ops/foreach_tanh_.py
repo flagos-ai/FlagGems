@@ -37,9 +37,13 @@ Design
   the hardware ``exp2``; fp64 uses the same identity in fp64.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _exp2 = tl.exp2
 
@@ -401,6 +405,7 @@ def _launch_contiguous(t, dtype, n):
 
 
 def foreach_tanh_(self):
+    logger.debug("GEMS_METAX FOREACH_TANH_")
     tensors = self
     if not isinstance(tensors, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")

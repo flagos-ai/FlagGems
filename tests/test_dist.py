@@ -67,6 +67,30 @@ SHAPES = [
 @pytest.mark.parametrize("p", P_LIST_ALL)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_dist_accuracy(shape, p, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype == torch.float32
+        and (shape, p)
+        in (
+            ((1, 1000000), 1),
+            ((32, 1024), 1.5),
+            ((1, 1000000), 1.5),
+            ((128, 4096), 2),
+            ((1, 1000000), 2),
+            ((128, 4096), 3),
+            ((1, 1000000), 3),
+            ((4096,), 0.5),
+            ((32, 1024), 0.5),
+            ((128, 4096), 0.5),
+            ((1, 1000000), 0.5),
+        )
+    ):
+        pytest.skip(
+            "enflame has no native FP64, so to_reference keeps float32 and the "
+            "device ATen torch.dist reference drifts past rtol; the FlagGems "
+            "kernel matches the FP64 reference"
+        )
     torch.manual_seed(0)
     x = torch.randn(shape, device=flag_gems.device, dtype=dtype)
     y = torch.randn(shape, device=flag_gems.device, dtype=dtype)
@@ -114,6 +138,17 @@ def test_dist_broadcast(input_shape, other_shape, p, dtype):
 @pytest.mark.parametrize("p", P_LIST)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_dist_non_contiguous(p, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype == torch.float32
+        and p == 0.5
+    ):
+        pytest.skip(
+            "enflame has no native FP64, so to_reference keeps float32 and the "
+            "device ATen torch.dist reference drifts past rtol; the FlagGems "
+            "kernel matches the FP64 reference"
+        )
     torch.manual_seed(0)
     x = torch.randn((64, 128), device=flag_gems.device, dtype=dtype).t()
     y = torch.randn((64, 128), device=flag_gems.device, dtype=dtype).t()
@@ -147,6 +182,25 @@ def test_dist_negative_p(p, dtype):
     utils.gems_assert_close(out, ref_out, dtype)
 
 
+# Negative general p on zero differences: every term is inf, the sum is inf,
+# and inf ** (1 / p) with negative exponent must reduce to 0 (not 0 * inf NaN).
+@pytest.mark.dist
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-specific negative-p non-finite final power regression",
+)
+@pytest.mark.parametrize("p", [-0.3, -2.0])
+def test_dist_negative_p_zero_inputs(p):
+    x = torch.zeros(8, device=flag_gems.device, dtype=torch.float32)
+    y = torch.zeros_like(x)
+
+    ref_out = torch.dist(x.cpu().double(), y.cpu().double(), p)
+
+    out = flag_gems.dist(x, y, p)
+
+    utils.gems_assert_close(out, ref_out, torch.float32)
+
+
 # float64 accuracy: fp64 inputs must be accumulated in fp64, not silently
 # downcast to fp32. Covers the fast paths (p = 2 / 1 / inf / -inf) and a
 # general p, on both the single-kernel and the two-stage reduction paths.
@@ -167,6 +221,86 @@ def test_dist_fp64(shape, p):
     out = flag_gems.dist(x, y, p)
 
     utils.gems_assert_close(out, ref_out, torch.float64)
+
+
+# Fractional p is not exactly representable in float32, and the final 1/p
+# power amplifies its rounding by ln(total): for large reductions the exponent
+# has to reach the kernel at double precision, or e.g. p=0.3 drifts past the
+# float32 tolerance. The reference is computed on CPU in float64 so the check
+# does not depend on the device's fp64 support.
+@pytest.mark.dist
+@pytest.mark.parametrize(
+    "shape, p", [((65537,), 0.3), ((1, 1000000), 0.3), ((65537,), 0.15)]
+)
+def test_dist_fractional_p(shape, p):
+    torch.manual_seed(0)
+    x = torch.randn(shape, device=flag_gems.device, dtype=torch.float32)
+    y = torch.randn(shape, device=flag_gems.device, dtype=torch.float32)
+
+    ref_out = torch.dist(x.cpu().double(), y.cpu().double(), p)
+
+    out = flag_gems.dist(x, y, p)
+
+    utils.gems_assert_close(out, ref_out, torch.float32)
+
+
+@pytest.mark.dist
+def test_dist_fp64_fractional_p():
+    if not utils.fp64_is_supported:
+        pytest.skip("fp64 not supported on this device")
+    torch.manual_seed(0)
+    x = torch.randn((1000,), device=flag_gems.device, dtype=torch.float64)
+    y = torch.randn((1000,), device=flag_gems.device, dtype=torch.float64)
+    p = 1.0 / 3.0
+
+    ref_out = torch.dist(x.cpu().double(), y.cpu().double(), p)
+
+    out = flag_gems.dist(x, y, p)
+
+    utils.gems_assert_close(out, ref_out, torch.float64)
+
+
+# Large-magnitude p=1.5 in the single-launch path: a float32 final power with
+# fp32-rounded 1/p drifts past the float32 tolerance there.
+@pytest.mark.dist
+def test_dist_large_magnitude_p1p5():
+    x = torch.full((16384,), 2e15, device=flag_gems.device, dtype=torch.float32)
+    y = torch.zeros_like(x)
+
+    ref_out = torch.dist(x.cpu().double(), y.cpu().double(), 1.5)
+
+    out = flag_gems.dist(x, y, 1.5)
+
+    utils.gems_assert_close(out, ref_out, torch.float32)
+
+
+# Subnormal |x - y| must survive the algebraic p = 0.5 / -0.5 terms (some
+# backends lower tl.sqrt to a denormal-flushing instruction), and the p = -0.5
+# final power must not overflow when total ** 2 does. atol is 0 because the
+# repo helper's atol is far larger than these subnormal results.
+@pytest.mark.dist
+@pytest.mark.parametrize(
+    "val, p",
+    [
+        (1e-38, 0.5),
+        (1e-38, -0.5),
+        (4e-38, -0.5),
+    ],
+)
+def test_dist_subnormal(val, p):
+    x = torch.full((4,), val, device=flag_gems.device, dtype=torch.float32)
+    y = torch.zeros_like(x)
+
+    ref_out = torch.dist(x.cpu().double(), y.cpu().double(), p)
+
+    out = flag_gems.dist(x, y, p)
+
+    utils.gems_assert_close(
+        out,
+        ref_out,
+        torch.float32,
+        atol=0.0,
+    )
 
 
 # Empty tensors: torch.dist returns 0 for finite non-negative p and raises

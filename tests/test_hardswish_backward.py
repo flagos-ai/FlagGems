@@ -29,8 +29,14 @@ def test_hardswish_backward(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad_output = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp, True)
-    ref_grad_output = utils.to_reference(grad_output, True)
+    if flag_gems.vendor_name == "ascend":
+        # Ascend native hardswish_backward returns 1.0 instead of grad_output
+        # at the x == 3 boundary; compare against independent CPU ATen.
+        ref_inp = inp.detach().cpu().to(torch.float64)
+        ref_grad_output = grad_output.detach().cpu().to(torch.float64)
+    else:
+        ref_inp = utils.to_reference(inp, True)
+        ref_grad_output = utils.to_reference(grad_output, True)
 
     ref_out = torch.ops.aten.hardswish_backward(ref_grad_output, ref_inp)
     res_out = flag_gems.hardswish_backward(grad_output, inp)

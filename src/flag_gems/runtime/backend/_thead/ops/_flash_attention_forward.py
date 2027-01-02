@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+logger = logging.getLogger(__name__)
+
 
 @triton.jit
 def _fa_fwd(
@@ -309,6 +311,7 @@ def _flash_attention_forward(
     seqused_k=None,
     alibi_slopes=None,
 ):
+    logger.debug("GEMS_THEAD _FLASH_ATTENTION_FORWARD")
     logging.getLogger(__name__).debug("GEMS _FLASH_ATTENTION_FORWARD")
 
     q = query

@@ -4,11 +4,20 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
+from .contiguous import contiguous
+
 logger = logging.getLogger(__name__)
+
+# TSM_FORCE_CUDAGRAPH: when set, index never falls back to CPU for advanced
+# indexing (full on-device path incl. bool masks / broadcast / transpose),
+# so the op graph can be captured by CUDA Graph.
+_FORCE_CUDAGRAPH = os.environ.get("TSM_FORCE_CUDAGRAPH") is not None
 
 _INT_INDEX_DTYPES = (torch.int32, torch.int64, torch.long, torch.int)
 # inp larger than this uses device-native aten.index; smaller tensors use CPU fallback.
@@ -400,8 +409,196 @@ class IndexFunction:
 _index_func = IndexFunction()
 
 
-def index(inp, indices):
-    logger.debug("GEMS_TSINGMICRO INDEX")
+def _cudagraph_index(inp, indices):
+    """On-device-only advanced indexing path (TSM_FORCE_CUDAGRAPH).
+
+    Mirrors PyTorch's meta implementation: bool/int8 masks are converted to
+    long indices, tensor indices are broadcast together, non-contiguous
+    index subspaces are gathered through a permute, and every intermediate
+    stays on device (contiguous materializes dense copies) — no
+    CPU round-trip anywhere.
+    """
+    original_indices = list(indices)  # Save original indices for later checks
+    indices = list(indices)
+
+    if not indices:
+        raise ValueError("at least one index must be provided")
+
+    fast = _try_fast_dim0(inp, indices)
+    if fast is not None:
+        return fast
+
+    indices = [
+        (
+            index.to(inp.device)
+            if index is not None and index.device != inp.device
+            else index
+        )
+        for index in indices
+    ]
+
+    # Step 1: Process indices (convert bool/int8 to long, handle None)
+    # Following PyTorch meta implementation
+    processed_indices = []
+    for i, index in enumerate(indices):
+        if index is not None:
+            # Check dtype
+            if index.dtype in [torch.int8, torch.bool]:
+                # Convert boolean/int8 mask to long indices
+                nonzero = index.nonzero()
+                k = len(processed_indices)
+                if k + index.ndim > inp.ndim:
+                    raise IndexError(
+                        f"too many indices for tensor of dimension {inp.ndim}"
+                    )
+                # Check shape matches
+                for j in range(index.ndim):
+                    if index.shape[j] != inp.shape[k + j]:
+                        raise IndexError(
+                            f"The shape of the mask {index.shape} at index {i} "
+                            f"does not match the shape of the indexed tensor {inp.shape} at dimension {k + j}"
+                        )
+                # Extract indices from nonzero
+                for j in range(index.ndim):
+                    processed_indices.append(nonzero.select(1, j))
+            elif index.dtype in [torch.long, torch.int, torch.int32, torch.int64]:
+                processed_indices.append(index)
+            else:
+                raise TypeError(
+                    "tensors used as indices must be long, int, byte or bool tensors"
+                )
+        else:
+            processed_indices.append(None)
+
+    indices = processed_indices
+
+    # Check indices count
+    if len(indices) > inp.ndim:
+        raise IndexError(
+            f"too many indices for tensor of dimension {inp.ndim} (got {len(indices)})"
+        )
+
+    # Save for later use
+    has_any_tensor = any(idx is not None for idx in indices)
+    starts_with_none = indices[0] is None if indices else False
+
+    # Step 2: Broadcast indices (only tensor indices, not None)
+    tensor_indices = [idx for idx in indices if idx is not None]
+    if tensor_indices:
+        # Broadcast all tensor indices together
+        if len(tensor_indices) > 1:
+            tensor_indices = list(torch.broadcast_tensors(*tensor_indices))
+        # Update indices list with broadcasted tensors
+        tensor_idx = 0
+        for i in range(len(indices)):
+            if indices[i] is not None:
+                indices[i] = tensor_indices[tensor_idx]
+                tensor_idx += 1
+
+    # Step 3: Add missing None indices (pad to input.ndim)
+    while len(indices) < inp.ndim:
+        indices.append(None)
+
+    # Step 4: Check if has contiguous subspace
+    # (all non-None tensors are adjacent)
+    state = 0
+    has_contiguous_subspace = False
+    for index in indices:
+        if state == 0:
+            if index is not None:
+                state = 1
+        elif state == 1:
+            if index is None:
+                state = 2
+        else:
+            if index is not None:
+                break
+    else:
+        has_contiguous_subspace = True
+
+    # Transpose if not contiguous OR starts with None (and has tensor indices)
+    need_post_process = False
+    first_tensor_dim = None
+    if not has_contiguous_subspace or (starts_with_none and has_any_tensor):
+        dims = []
+        transposed_indices = []
+        # First add all non-None index positions
+        for i, index in enumerate(indices):
+            if index is not None:
+                dims.append(i)
+                transposed_indices.append(index)
+        # Then add all None positions
+        for i, index in enumerate(indices):
+            if index is None:
+                dims.append(i)
+                transposed_indices.append(index)
+        # Permute input
+        inp = inp.permute(dims)
+        indices = transposed_indices
+
+        # Check if we need post-processing
+        # (only when originally started with None and was contiguous)
+        if starts_with_none and has_any_tensor and has_contiguous_subspace:
+            need_post_process = True
+            # Find first tensor dimension in original indices
+            for i, idx in enumerate(original_indices):
+                if idx is not None:
+                    first_tensor_dim = i
+                    break
+
+    # Step 5: Now indices have contiguous subspace (after potential transpose)
+    # Calculate output shape: before_shape + replacement_shape + after_shape
+    before_shape = []
+    after_shape = []
+    replacement_shape = []
+
+    for dim, index in enumerate(indices):
+        if index is None:
+            if replacement_shape:
+                # None after tensor indices -> goes to after_shape
+                after_shape.append(inp.shape[dim])
+            else:
+                # None before tensor indices -> goes to before_shape
+                before_shape.append(inp.shape[dim])
+        else:
+            # First tensor index determines replacement_shape
+            if not replacement_shape:
+                replacement_shape = list(index.shape)
+
+    # Step 6: Build output shape and create output tensor
+    out_shape = before_shape + replacement_shape + after_shape
+    out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+
+    # Step 7: Handle empty tensor case
+    if inp.numel() == 0:
+        return contiguous(out)
+
+    # Step 8: Extract only tensor indices for kernel
+    tensor_indices = [idx for idx in indices if idx is not None]
+    if not tensor_indices:
+        # All None, just reshape
+        return contiguous(inp.view(*out_shape))
+
+    # Step 9: Call kernel with tensor indices
+    _index_func(inp, tensor_indices, out)
+
+    # Step 10: Post-process if needed (for originally contiguous tensor indices starting with None)
+    if need_post_process:
+        # Calculate index_rank from the first tensor index
+        index_rank = tensor_indices[0].ndim
+        # Create permutation order to move broadcast dimensions to correct position
+        pre_dims = list(range(index_rank, index_rank + first_tensor_dim))
+        broadcast_dims = list(range(index_rank))
+        post_dims = list(range(index_rank + first_tensor_dim, out.ndim))
+        new_order = pre_dims + broadcast_dims + post_dims
+        out = out.permute(new_order)
+
+    return contiguous(out)
+
+
+def _index_forward_impl(inp, indices):
+    if _FORCE_CUDAGRAPH:
+        return _cudagraph_index(inp, indices)
     indices = list(indices)
 
     if not indices:
@@ -413,3 +610,136 @@ def index(inp, indices):
     # if _inp_nbytes(inp) > _INDEX_CPU_FALLBACK_MAX_BYTES:
     #     return _native_index(inp, indices)
     return _fallback_cpu(inp, indices)
+
+
+@triton.jit
+def _is_start_kernel(rows_ptr, is_start_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    r = tl.load(rows_ptr + offs, mask=mask, other=0)
+    has_prev = offs > 0
+    r_prev = tl.load(rows_ptr + offs - 1, mask=mask & has_prev, other=0)
+    diff = r != r_prev
+    s = tl.where(has_prev, diff.to(tl.int32), 1)
+    tl.store(is_start_ptr + offs, s, mask=mask)
+
+
+@triton.jit
+def _seg_sum_kernel(
+    g_ptr, starts_ptr, ends_ptr, rows_ptr, out_ptr, R, BLOCK: tl.constexpr
+):
+    k = tl.program_id(0)
+    blk = tl.program_id(1)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < R
+    s = tl.load(starts_ptr + k)
+    e = tl.load(ends_ptr + k)
+    row = tl.load(rows_ptr + k).to(tl.int64)
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for i in range(s, e):
+        acc += tl.load(g_ptr + i.to(tl.int64) * R + offs, mask=mask, other=0.0)
+    tl.store(out_ptr + row * R + offs, acc, mask=mask)
+
+
+def _scatter_add_rows(grad_flat, row_offsets, num_rows):
+    """out[row_offsets[i]] += grad_flat[i] without atomics.
+
+    Sorts the source rows by target row so equal targets become contiguous,
+    then takes the difference of a prefix sum over the sorted rows. This is
+    much faster than the ``index_put_(accumulate=True)`` kernel, which is
+    serialised on duplicate indices on this backend.
+    """
+    import flag_gems
+
+    n, row_numel = grad_flat.shape
+    sorted_rows, order = flag_gems.sort(row_offsets)
+    grad_sorted = _index_forward_impl(grad_flat, [order])
+    is_start = torch.empty(n, dtype=torch.int32, device=grad_flat.device)
+    BLOCK = 1024
+    _is_start_kernel[(triton.cdiv(n, BLOCK),)](sorted_rows, is_start, n, BLOCK=BLOCK)
+    starts = flag_gems.nonzero(is_start).reshape(-1).to(torch.int64)
+    ends = torch.cat(
+        [starts[1:], torch.full((1,), n, dtype=torch.int64, device=grad_flat.device)]
+    )
+    rows = _index_forward_impl(sorted_rows.unsqueeze(1), [starts.unsqueeze(1)]).reshape(
+        -1
+    )
+    out = torch.zeros(
+        (num_rows, row_numel), dtype=grad_flat.dtype, device=grad_flat.device
+    )
+    _seg_sum_kernel[(starts.shape[0], triton.cdiv(row_numel, BLOCK))](
+        grad_sorted, starts, ends, rows, out, row_numel, BLOCK=BLOCK
+    )
+    return out
+
+
+def index_backward(grad_output, indices, input_size):
+    """Scatter the output gradient back to the indexed rows, accumulating on
+    duplicate indices to match ``torch.ops.aten.index`` autograd."""
+    logger.debug("GEMS_TSINGMICRO_TX81 INDEX_BACKWARD")
+    compute_dtype = (
+        torch.float32
+        if grad_output.dtype in (torch.float16, torch.bfloat16)
+        else grad_output.dtype
+    )
+    grad = grad_output.to(compute_dtype).contiguous()
+    tensors = [t for t in indices if t is not None]
+    if (
+        not tensors
+        or any(t is None for t in indices[: len(tensors)])
+        or len(tensors) != len(indices)
+    ):
+        from .index_put import index_put_
+
+        inp = torch.zeros(input_size, dtype=compute_dtype, device=grad.device)
+        return index_put_(inp, list(indices), grad, accumulate=True).to(
+            grad_output.dtype
+        )
+
+    broadcasted = torch.broadcast_tensors(*tensors)
+    bshape = tuple(broadcasted[0].shape)
+    idx_numel = 1
+    for s in bshape:
+        idx_numel *= s
+    tail = tuple(input_size[len(tensors) :])
+    row_numel = 1
+    for s in tail:
+        row_numel *= s
+    num_rows = 1
+    for s in input_size[: len(tensors)]:
+        num_rows *= s
+
+    grad_flat = grad.reshape(idx_numel, row_numel)
+    row_offsets = torch.zeros(bshape, dtype=torch.int64, device=grad.device)
+    row_stride = 1
+    for dim in range(len(tensors) - 1, -1, -1):
+        row_offsets = row_offsets + broadcasted[dim].to(torch.int64) * row_stride
+        row_stride *= input_size[dim]
+    row_offsets = row_offsets.reshape(-1)
+
+    if idx_numel == 0 or row_numel == 0:
+        return torch.zeros(input_size, dtype=grad_output.dtype, device=grad.device)
+
+    out = _scatter_add_rows(grad_flat, row_offsets, num_rows)
+    return out.reshape(input_size).to(grad_output.dtype)
+
+
+class IndexFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, indices):
+        ctx.save_for_backward(inp)
+        ctx.indices = list(indices)
+        ctx.input_size = tuple(inp.shape)
+        return _index_forward_impl(inp, indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return index_backward(grad_output, ctx.indices, ctx.input_size), None
+
+
+def index(inp, indices):
+    logger.debug("GEMS_TSINGMICRO_TX81 INDEX")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return IndexFunction.apply(inp, list(indices))
+    return _index_forward_impl(inp, indices)

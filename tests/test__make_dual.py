@@ -51,8 +51,7 @@ def _ref_make_dual(primal, tangent, level):
     Calls the public ``torch._make_dual`` entry point with no FlagGems
     registration active, so the native Autograd kernel (normal mode) or the
     native composite kernel (inference mode) serves the call. Dispatch tests
-    that enable FlagGems compute this reference first, because
-    ``flag_gems.enable()`` is process-wide and not undone.
+    that enable FlagGems compute this reference before registering the override.
     """
     return torch._make_dual(primal, tangent, level)
 
@@ -66,23 +65,20 @@ def _gen(shape, dtype, device):
     return torch.randint(lo, hi, shape, dtype=dtype, device=device)
 
 
-# ``flag_gems.use_gems()`` is forbidden in test files by
-# ``tools/ci_checks/check_kernelgen_tests.py``; ``flag_gems.enable()`` is the
-# sanctioned registration API. ``enable()`` is process-wide and is not undone,
-# so only the dispatch tests at the bottom of this file call it, after every
-# native reference has been computed.
-_gems_enabled = False
+@pytest.fixture
+def enable_gems_dispatch():
+    """Activate only this operator and release its registrations after the test."""
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
 
+    def activate():
+        flag_gems.only_enable(lib=lib, include=["_make_dual"])
 
-def _enable_gems_dispatch():
-    global _gems_enabled
-    if _gems_enabled:
-        return
     try:
-        flag_gems.enable()
-    except Exception:
-        pytest.skip("flag_gems.enable() unavailable in this environment")
-    _gems_enabled = True
+        yield activate
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.make_dual
@@ -347,12 +343,9 @@ def test_accuracy__make_dual_reentry_guard_requires_inference_mode():
             impl_mod._reentry.active = False
 
 
-# The dispatch tests below call flag_gems.enable(), which is process-wide and
-# not undone on exit; they are kept at the end of the file so no earlier test
-# observes a registered dispatch override. Native references are computed
-# before enable() in each test.
+# Compute native references before activating the scoped dispatch override.
 @pytest.mark.make_dual
-def test_accuracy__make_dual_inference_mode(caplog):
+def test_accuracy__make_dual_inference_mode(caplog, enable_gems_dispatch):
     # Under ``torch.inference_mode()`` inference tensors carry neither the
     # Autograd nor the ADInplaceOrView key, so dispatch reaches the registered
     # FlagGems CUDA override. Its depth-1 entry delegates to
@@ -369,7 +362,7 @@ def test_accuracy__make_dual_inference_mode(caplog):
         # Native reference first, before FlagGems is enabled.
         ref_out = _ref_make_dual(ref_primal, ref_tangent, 0)
 
-        _enable_gems_dispatch()
+        enable_gems_dispatch()
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="flag_gems.ops._make_dual"):
             res_out = torch._make_dual(primal, tangent, 0)
@@ -396,10 +389,12 @@ def test_accuracy__make_dual_inference_mode(caplog):
 
 
 @pytest.mark.make_dual
-def test_accuracy__make_dual_normal_mode_dispatch_bypasses_override(caplog):
+def test_accuracy__make_dual_normal_mode_dispatch_bypasses_override(
+    caplog, enable_gems_dispatch
+):
     # Documents the native dispatch topology: in normal grad mode the Autograd
     # kernel intercepts ``aten::_make_dual`` before the CUDA key, so even with
-    # FlagGems fully enabled the registered override is not called (no
+    # FlagGems enabled the registered override is not called (no
     # ``GEMS _MAKE_DUAL`` record). The inference-mode test above is the case
     # that does exercise the override.
     primal = _gen((3, 4), torch.float32, flag_gems.device)
@@ -411,7 +406,7 @@ def test_accuracy__make_dual_normal_mode_dispatch_bypasses_override(caplog):
         # Native reference first, before FlagGems is enabled.
         ref_out = _ref_make_dual(ref_primal, ref_tangent, 0)
 
-        _enable_gems_dispatch()
+        enable_gems_dispatch()
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="flag_gems.ops._make_dual"):
             res_out = torch._make_dual(primal, tangent, 0)
@@ -423,7 +418,7 @@ def test_accuracy__make_dual_normal_mode_dispatch_bypasses_override(caplog):
 
 
 @pytest.mark.make_dual
-def test_accuracy__make_dual_registration_wiring(caplog):
+def test_accuracy__make_dual_registration_wiring(caplog, enable_gems_dispatch):
     # The operator is wired into the FlagGems registry: the plain entry in
     # ``_FULL_CONFIG`` (dense-side registration on CUDA) maps the aten name to
     # this module's implementation, and a dispatched call actually reaches
@@ -457,7 +452,7 @@ def test_accuracy__make_dual_registration_wiring(caplog):
             utils.to_reference(primal), utils.to_reference(tangent), 0
         )
 
-        _enable_gems_dispatch()
+        enable_gems_dispatch()
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="flag_gems.ops._make_dual"):
             res_out = torch._make_dual(primal, tangent, 0)

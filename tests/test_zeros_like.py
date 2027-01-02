@@ -14,6 +14,7 @@
 
 import importlib
 import math
+import types
 
 import pytest
 import torch
@@ -36,6 +37,27 @@ def test_zeros_like(shape, dtype):
     res_out = flag_gems.zeros_like(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.zeros_like
+def test_zeros_like_capped_grid_covers_all_tiles(monkeypatch):
+    # The factory shares the zeros launcher; force several grid-stride rounds
+    # and check that every element is written (Issue #8848).
+    zeros_like_ops = importlib.import_module(flag_gems.zeros_like.__module__)
+    kernel_module = importlib.import_module(zeros_like_ops.zeros_kernel.__module__)
+    if kernel_module.__name__ != "flag_gems.ops.zeros":
+        pytest.skip(f"{kernel_module.__name__} overrides the generic zeros launcher")
+    monkeypatch.setattr(
+        kernel_module,
+        "get_codegen_config",
+        lambda: types.SimpleNamespace(max_grid_size=(2, 1, 1)),
+    )
+    numel = 9 * 1024 + 257
+    inp = torch.full((numel,), 7, dtype=torch.int8, device=flag_gems.device)
+    out = flag_gems.zeros_like(inp)
+    torch.testing.assert_close(
+        out.cpu(), torch.zeros(numel, dtype=torch.int8), rtol=0, atol=0
+    )
 
 
 # Ascend coreDim and capped-grid regressions for zeros_like.

@@ -46,9 +46,13 @@ inside that limit while giving each program at least ~64 KB of work, which also
 amortises the per-program tile setup.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _NT = 16
 _MAX_DIMS = 6
@@ -347,6 +351,7 @@ def _abs_group(group):
 
 
 def foreach_abs_(self, *extra):
+    logger.debug("GEMS_ASCEND FOREACH_ABS_")
     tensors = (self,) + extra if extra else self
     if isinstance(tensors, torch.Tensor):
         tensors = (tensors,)

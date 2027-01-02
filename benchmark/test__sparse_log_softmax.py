@@ -20,6 +20,8 @@ dense block path (``dim >= sparse_dim``) are represented, including the dense
 tail axis of the 4-dim shape.
 """
 
+import json
+
 import pytest
 import torch
 
@@ -181,6 +183,11 @@ def _build_inputs_fn(plan, dtype, device):
 
 class SparseLogSoftmaxBenchmark(OperatorBenchmark):
     """Timing driver whose shapes come from the generated plans."""
+
+    def record_shapes(self, inp, dim, **kwargs):
+        # Equal COO shapes can time different sparse and dense reduction axes.
+        case = {"shape": list(inp.shape), "sparse_dim": inp.sparse_dim(), "dim": dim}
+        return {**case, "baseline_key": json.dumps(case, sort_keys=True)}
 
     def set_shapes(self, shape_file_path=None):
         super().set_shapes(shape_file_path, default_shapes=SPARSE_SHAPES)

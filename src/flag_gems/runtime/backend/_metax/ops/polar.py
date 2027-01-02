@@ -54,6 +54,23 @@ def polar_kernel_kernel(
 
 def polar(abs, angle):
     logger.debug("GEMS_METAX POLAR")
+    # Keep the generic implementation's input contract (same device, same
+    # dtype, float32/float64 only) before touching either the Triton kernel
+    # or the autograd wrapper.
+    from flag_gems.ops.polar import PolarFunction, _validate_polar_inputs
+
+    _validate_polar_inputs(abs, angle)
+    # The kernel indexes abs/angle linearly and assumes a dense layout; make
+    # non-contiguous inputs (e.g. transposed or storage[..., 1] views) dense
+    # first, otherwise the wrong elements are read.
+    abs = abs.contiguous()
+    angle = angle.contiguous()
+    # Preserve the autograd contract of the generic implementation: the MetaX
+    # override publishes a forward-only kernel, so route grad-enabled calls
+    # through the shared PolarFunction wrapper instead of silently dropping
+    # the autograd graph.
+    if torch.is_grad_enabled() and (abs.requires_grad or angle.requires_grad):
+        return PolarFunction.apply(abs, angle)
     output = torch.empty((*abs.shape, 2), dtype=abs.dtype, device=abs.device)
     n_input = abs.numel()
     n_output = output.numel()

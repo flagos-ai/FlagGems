@@ -27,9 +27,31 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.new_zeros import _zero_bytes, _zero_strided
+from flag_gems.ops.clone import _is_fake_or_meta
+from flag_gems.ops.new_zeros import _zero_bytes
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _zero_strided(
+    p,
+    N,
+    NDIM: tl.constexpr,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Zero the ``N`` logical elements of an arbitrary strided view of ``p``."""
+    k = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = k < N
+    off = tl.zeros([BLOCK], tl.int64)
+    rem = k
+    for i in tl.static_range(NDIM):
+        s = SHAPE[i]
+        off += (rem % s) * STRIDES[i]
+        rem = rem // s
+    tl.store(p + off, tl.zeros([BLOCK], p.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -39,14 +61,27 @@ def _zero_words(p, N, BLOCK: tl.constexpr):
     tl.store(p + offs, tl.zeros([BLOCK], p.dtype.element_ty), mask=offs < N)
 
 
+@triton.jit
+def _zero_words_nomask(p, N, BLOCK: tl.constexpr):
+    """Used when numel is an exact multiple of BLOCK: drops the predicate, tighter store sequence."""
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(p + offs, tl.zeros([BLOCK], p.dtype.element_ty))
+
+
 # --- TUNING PARAMS START ---
 DIRECT_DEVICE = 1
-USE_WORDS = 1
-BLOCK_BYTES = 8192
-BLOCK_WORDS = 16384
-NUM_WARPS = 4
-SMALL_THRESHOLD_BYTES = 0
-SMALL_BLOCK_BYTES = 8192
+# Bucketing rationale: measurements show that for the same shape it is the "number of programs", not just the byte
+# count, that determines throughput. A program-count sweep on the benchmark shapes (256 / 1M / 96K / 7.9M elements)
+# moves the optimum from 12 to 16 programs for a 4 MiB fp32 buffer (0.0057 -> 0.0038 ms), and a 2 MiB per-program
+# cap keeps the 31 MiB case on the measured best block (262144 int64 slots). Lowering the large-buffer target from
+# 64 to 16 measured identical (2.697 vs 2.699 ms), so it stays at the original value.
+TARGET_PROGRAMS_MEDIUM = 16
+TARGET_PROGRAMS_LARGE = 64
+LARGE_BUFFER_BYTES = 8 * 1024 * 1024
+MIN_PROGRAM_BYTES = 16 * 1024
+MAX_PROGRAM_BYTES = 2 * 1024 * 1024
+STORE_BYTES = 8
+NUM_WARPS = 2
 BLOCK_ELEMS_STRIDED = 1024
 STRIDED_WARPS = 4
 SKIP_PINNED_CHECK = 1
@@ -82,25 +117,71 @@ def _empty(size_t, dtype, layout, device, pin_memory):
     return torch.empty(size_t, **kwargs)
 
 
+def _program_bytes(num_bytes):
+    """Derives the per-program byte target from the total byte count.
+
+    The rule puts the program count in the measured best tier (8 for medium buffers, 64 for
+    large ones) clamped to [MIN_PROGRAM_BYTES, MAX_PROGRAM_BYTES]; tiny buffers therefore land
+    on a single program, and larger ones do not slow down from over-long blocks.
+    """
+    target_programs = (
+        TARGET_PROGRAMS_MEDIUM
+        if num_bytes <= LARGE_BUFFER_BYTES
+        else TARGET_PROGRAMS_LARGE
+    )
+    program_bytes = num_bytes // target_programs
+    return max(MIN_PROGRAM_BYTES, min(MAX_PROGRAM_BYTES, program_bytes))
+
+
+def _power_of_two_at_most(value):
+    """Rounds down to a power of two: ``tl.arange`` block lengths must be powers of two."""
+    value = max(1, int(value))
+    return 1 << (value.bit_length() - 1)
+
+
+def _power_of_two_at_least(value):
+    """Rounds up to a power of two (block length must be a power of two; rounding up wins full-tile writes)."""
+    value = max(1, int(value))
+    return 1 << (value - 1).bit_length()
+
+
 def _fill_contiguous(buf):
-    """Contiguous buffer: prefer 32-bit word launches; fall back to the byte path when bytes are not a multiple of 4."""
+    """Contiguous buffer: emit the zeroing store at 64/32/8-bit width, chosen by byte alignment.
+
+    Wider stores move the same bytes with fewer write instructions and longer contiguous runs;
+    the int64 view requires the total bytes to be a multiple of 8 (always true for new buffers).
+    """
     flat = buf.reshape(-1)
     byte_view = flat.view(torch.uint8)
     num_bytes = byte_view.numel()
-    if USE_WORDS and num_bytes % 4 == 0 and num_bytes > 0:
-        word_view = byte_view.view(torch.int32)
-        num_words = word_view.numel()
-        block = BLOCK_WORDS
-        if SMALL_THRESHOLD_BYTES and num_bytes <= SMALL_THRESHOLD_BYTES:
-            block = max(1, SMALL_BLOCK_BYTES // 4)
-        grid = (triton.cdiv(num_words, block),)
-        _zero_words[grid](word_view, num_words, block, num_warps=NUM_WARPS)
+    if num_bytes == 0:
         return
-    block = BLOCK_BYTES
-    if SMALL_THRESHOLD_BYTES and num_bytes <= SMALL_THRESHOLD_BYTES:
-        block = SMALL_BLOCK_BYTES
-    grid = (triton.cdiv(num_bytes, block),)
-    _zero_bytes[grid](byte_view, num_bytes, block, num_warps=NUM_WARPS)
+
+    program_bytes = _program_bytes(num_bytes)
+    if STORE_BYTES >= 8 and num_bytes % 8 == 0:
+        store_view = byte_view.view(torch.int64)
+        elem_bytes = 8
+    elif num_bytes % 4 == 0:
+        store_view = byte_view.view(torch.int32)
+        elem_bytes = 4
+    else:
+        store_view = byte_view
+        elem_bytes = 1
+
+    num_elems = store_view.numel()
+    block = _power_of_two_at_least(max(1, program_bytes // elem_bytes))
+    if num_elems < block:
+        # A single program can cover the whole buffer: narrow the block length to the actual number of elements to avoid
+        # idle threads.
+        block = _power_of_two_at_least(num_elems)
+    num_warps = NUM_WARPS
+    grid = (triton.cdiv(num_elems, block),)
+    if elem_bytes == 1:
+        _zero_bytes[grid](store_view, num_elems, block, num_warps=num_warps)
+    elif num_elems % block == 0:
+        _zero_words_nomask[grid](store_view, num_elems, block, num_warps=num_warps)
+    else:
+        _zero_words[grid](store_view, num_elems, block, num_warps=num_warps)
 
 
 def _fill_strided(buf):
@@ -133,11 +214,11 @@ def _fill_device(buf):
 
 
 def _fill_any(t):
-    """Zero a dense buffer (GCU device / UVA pinned / CPU fallback)."""
+    """Zeroes a dense buffer (GCU device / UVA pinned / CPU fallback)."""
     if t.numel() == 0 or t.device.type == "meta":
         return
     if (DIRECT_DEVICE and t.device.type == "gcu") or t.device.type == "cuda":
-        # GCU device memory is directly addressable by Triton kernels, no scratch detour needed.
+        # GCU device memory can be addressed directly by the Triton kernel, with no intermediate scratch needed.
         _fill_device(t)
     elif not SKIP_PINNED_CHECK and t.is_pinned():
         _fill_device(t)
@@ -151,6 +232,8 @@ def _fill_any(t):
 
 
 def _zero_buffer(buf):
+    if _is_fake_or_meta(buf):
+        return
     if buf.layout == torch.sparse_csr or buf.layout == torch.sparse_csc:
         aux = (
             buf.crow_indices() if buf.layout == torch.sparse_csr else buf.ccol_indices()
@@ -162,10 +245,36 @@ def _zero_buffer(buf):
     _fill_any(buf)
 
 
+def _prepare_out(out, size):
+    if out.layout == torch.sparse_coo:
+        out.sparse_resize_(size, len(size), 0)
+        out.sparse_resize_and_clear_(size, len(size), 0)
+        return False
+    if out.layout in (torch.sparse_csr, torch.sparse_csc):
+        if out._nnz():
+            raise RuntimeError(
+                "torch.copy_: only sparse compressed tensors with the same "
+                "number of specified elements are supported."
+            )
+    elif out.layout != torch.strided:
+        raise RuntimeError(f"new_zeros.out does not support layout {out.layout}")
+    if tuple(out.shape) != size:
+        out.resize_(size)
+    return True
+
+
+def _new_zeros_out_impl(out, size, fill=_zero_buffer):
+    if _prepare_out(out, _as_size(size)):
+        fill(out)
+    return out
+
+
 def new_zeros(
     self, size, *, dtype=None, layout=None, device=None, pin_memory=None, out=None
 ):
-    logger.debug("GEMS_GCU400 NEW_ZEROS")
+    logger.debug("GEMS_ENFLAME_GCU400 NEW_ZEROS")
+    if out is not None:
+        return _new_zeros_out_impl(out, size)
     size_t = _as_size(size)
 
     if dtype is None:
@@ -180,13 +289,7 @@ def new_zeros(
         except Exception:  # noqa: BLE001 - sparse/meta sources have no pin state
             pin_memory = False
 
-    if out is None:
-        buf = _empty(size_t, dtype, layout, device, pin_memory)
-    else:
-        buf = out
-        if tuple(buf.shape) != size_t:
-            buf = buf.resize_(size_t)
-
+    buf = _empty(size_t, dtype, layout, device, pin_memory)
     _zero_buffer(buf)
     return buf
 
@@ -195,7 +298,7 @@ def new_zeros_out(
     self, size, *, dtype=None, layout=None, device=None, pin_memory=None, out=None
 ):
     """``aten::new_zeros.out``: zero the caller's buffer and return its alias."""
-    logger.debug("GEMS_GCU400 NEW_ZEROS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 NEW_ZEROS_OUT")
     return new_zeros(
         self,
         size,

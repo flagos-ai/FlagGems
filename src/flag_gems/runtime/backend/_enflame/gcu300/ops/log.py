@@ -29,5 +29,5 @@ def log_func(x):
 
 
 def log(A):
-    logger.debug("GEMS_ENFLAME LOG")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG")
     return log_func(A)

@@ -651,6 +651,7 @@ def grouped_gemm_w8a8(A, As, B, Bs, C, m_indices, m_rows) -> None:
     Inputs are already quantized and grouped. No routing, activation or
     top-k weighted reduction is performed. All tensors must be contiguous.
     """
+    logger.debug("GEMS_METAX GROUPED_GEMM_W8A8")
     tensors = (A, As, B, Bs, C, m_indices, m_rows)
     if not all(isinstance(t, torch.Tensor) for t in tensors):
         raise TypeError("all grouped_gemm_w8a8 arguments must be tensors")

@@ -259,6 +259,7 @@ def chunk_cat(tensors: List[torch.Tensor], dim: int, num_chunks: int) -> torch.T
     emit 64-bit accesses (~1 TB/s) while f64 loads emit 128-bit (~1.8 TB/s);
     see _launch_chunk_cat_kernels.
     """
+    logger.debug("GEMS_KUNLUNXIN CHUNK_CAT")
     if len(tensors) == 0:
         raise ValueError("_chunk_cat(): expected a non-empty list of Tensors")
 

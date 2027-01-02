@@ -34,7 +34,7 @@ _WIDEN_TO_INT32 = (torch.int8, torch.uint8, torch.int16)
 
 
 def cumprod(inp, dim, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMPROD")
+    logger.debug("GEMS_ENFLAME_GCU300 CUMPROD")
     # `bool` is only widened when the requested output is not boolean; the
     # boolean-output form redispatches to aten and must see the original dtype.
     if inp.dtype in _WIDEN_TO_INT32 or (
@@ -45,7 +45,7 @@ def cumprod(inp, dim, *, dtype=None):
 
 
 def cumprod_(inp, dim, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMPROD_")
+    logger.debug("GEMS_ENFLAME_GCU300 CUMPROD_")
     mismatched = dtype is not None and dtype != inp.dtype
     if inp.dtype not in _WIDEN_TO_INT32 or mismatched:
         # Boolean input has to keep raising, and a dtype mismatch has to keep

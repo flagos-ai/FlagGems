@@ -52,7 +52,7 @@ def test_nested_select_backward(dtype, sizes, dense_dim, index):
     ref_out = torch.ops.aten._nested_select_backward(
         utils.to_reference(grad), self_nt, 0, index
     )
-    res_out = flag_gems._nested_select_backward(grad, self_nt, 0, index)
+    res_out = flag_gems.nested_select_backward(grad, self_nt, 0, index)
 
     assert res_out.is_nested
     assert torch.equal(res_out.offsets(), ref_out.offsets())
@@ -73,7 +73,7 @@ def test_nested_select_backward_1d_components(dtype):
     ref_out = torch.ops.aten._nested_select_backward(
         utils.to_reference(grad), self_nt, 0, 1
     )
-    res_out = flag_gems._nested_select_backward(grad, self_nt, 0, 1)
+    res_out = flag_gems.nested_select_backward(grad, self_nt, 0, 1)
 
     assert res_out.is_nested
     assert torch.equal(res_out.offsets(), ref_out.offsets())

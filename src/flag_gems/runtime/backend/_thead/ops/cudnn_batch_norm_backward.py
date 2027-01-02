@@ -21,7 +21,6 @@ import triton.language as tl
 from torch import Tensor
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +98,9 @@ def partial_reduce_kernel(
     n_idx = tile_off % n_tiles
 
     mean = tl.load(feat_pid + mean_pointer).to(tl.float32)
-    var = tl.load(feat_pid + var_pointer).to(tl.float32)
-    inv_std = tl_extra_shim.rsqrt(var + eps)
+    # save_var is the saved inverse standard deviation (same contract as the
+    # generic kernel and the forward op), not the variance.
+    inv_std = tl.load(feat_pid + var_pointer).to(tl.float32)
 
     batch_offset = m_idx * BLOCK_M + tl.arange(0, BLOCK_M)
     batch_mask = batch_offset < batch_dim
@@ -171,8 +171,9 @@ def input_grad_kernel(
     n_idx = tile_off % n_tiles
 
     mean = tl.load(feat_pid + mean_pointer).to(tl.float32)
-    var = tl.load(feat_pid + var_pointer).to(tl.float32)
-    inv_std = tl_extra_shim.rsqrt(var + eps)
+    # save_var is the saved inverse standard deviation (same contract as the
+    # generic kernel and the forward op), not the variance.
+    inv_std = tl.load(feat_pid + var_pointer).to(tl.float32)
 
     term1 = tl.load(feat_pid + weight_grad_pointer).to(tl.float32)
     term2 = tl.load(feat_pid + bias_grad_pointer).to(tl.float32)
@@ -296,7 +297,7 @@ def _run_multi_tile(
             num_warps=1,
         )
 
-    return weight_grad.to(input_3d.dtype), bias_grad.to(input_3d.dtype)
+    return weight_grad.to(weight.dtype), bias_grad.to(weight.dtype)
 
 
 def _run_single_kernel(
@@ -380,8 +381,8 @@ def cudnn_batch_norm_backward(
     total_per_channel = batch_dim * spatial_dim
 
     if total_per_channel < _MULTI_TILE_THRESHOLD:
-        weight_grad = torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
-        bias_grad = torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        weight_grad = torch.empty((feat_dim,), dtype=weight.dtype, device=input.device)
+        bias_grad = torch.empty((feat_dim,), dtype=weight.dtype, device=input.device)
         with torch_device_fn.device(input.device):
             _run_single_kernel(
                 input_3d,

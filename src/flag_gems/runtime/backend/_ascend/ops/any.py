@@ -99,6 +99,10 @@ def any_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 def any(inp):
     logger.debug("GEMS_ASCEND ANY")
+    # any_kernel_1 walks flat offsets over numel elements, so a non-contiguous
+    # view would reduce memory it does not own. Same normalization as the
+    # generic any() and the Ascend all(). See Issue #6961.
+    inp = inp.contiguous()
     n_elements = inp.numel()
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
     mid_size = triton.cdiv(n_elements, block_size)

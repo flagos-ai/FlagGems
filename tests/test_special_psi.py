@@ -355,6 +355,10 @@ def test_special_psi_layout(kind, dtype):
 def test_special_psi_boundary_values(kind, dtype):
     inp = _boundary_input(dtype, kind)
     ref_inp = to_reference(inp)
+    if flag_gems.vendor_name == "mthreads" and kind == "tiny_values":
+        # MUSA's native aten saturates 1/subnormal to FLT_MAX instead of +-inf;
+        # compare against the CPU oracle, which matches CUDA.
+        ref_inp = inp.cpu()
 
     ref_out = torch.ops.aten.special_psi(ref_inp)
     res_out = flag_gems.special_psi(inp)

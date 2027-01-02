@@ -17,6 +17,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 DTYPES = [
     torch.bool,
     torch.uint8,
@@ -27,7 +29,7 @@ DTYPES = [
     torch.float16,
     torch.bfloat16,
     torch.float32,
-    torch.float64,
+    pytest.param(torch.float64, marks=utils._SKIP_FP64),
 ]
 
 
@@ -79,5 +81,5 @@ def test_cast_Long_strided(dtype, layout):
     elif layout == "permuted_slice":
         x = x.transpose(0, 3)[::2, :, 1::2, :]
     else:
-        x = x.contiguous(memory_format=torch.channels_last)
+        x = x.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
     assert_cast(x)

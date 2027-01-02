@@ -473,7 +473,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_METAX FLASH_ATTENTION_BACKWARD")
     return _aten_flash_backward(
         grad_out,
         query,

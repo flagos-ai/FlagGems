@@ -33,9 +33,13 @@ Structure:
   rounded back to the storage dtype, matching ATen's opmath.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TL_DTYPE = {
     torch.float16: tl.float16,
@@ -459,6 +463,7 @@ def _launch_uniform(tensors, count, tdt, acc, block, warps):
 
 
 def foreach_log2_(self):
+    logger.debug("GEMS_METAX FOREACH_LOG2_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     count = len(self)

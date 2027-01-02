@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.cann.extension as al
 
 from flag_gems import runtime
 from flag_gems.ops.topk import argsort
@@ -110,25 +111,12 @@ def bitonic_sortbykey_kernel(
 
 @triton.jit
 def radix_type_convert(k):
-    if tl.constexpr(k.dtype == tl.int8):
-        ik = k.to(tl.int8, bitcast=True)
-        mask = ((ik >> 7) & 0x1) != 0
-        o = tl.where(mask, ik & 0x7F, ik | 0x80)
-    elif tl.constexpr(k.dtype == tl.int16):
-        ik = k.to(tl.int16, bitcast=True)
-        mask = ((ik >> 15) & 0x1) != 0
-        o = tl.where(mask, ik & 0x7FFF, ik | 0x8000)
-    elif tl.constexpr(k.dtype == tl.int32):
-        ik = k.to(tl.int32, bitcast=True)
-        mask = ((ik >> 31) & 0x1) != 0
-        o = tl.where(mask, ik & 0x7FFFFFFF, ik | 0x80000000)
-    elif tl.constexpr(k.dtype == tl.int64):
-        ik = k.to(tl.int64, bitcast=True)
-        mask = ((ik >> 63) & 0x1) != 0
-        o = tl.where(mask, ik & 0x7FFFFFFFFFFFFFFF, ik | 0x8000000000000000)
-    else:
-        o = k
-    return o
+    if k.dtype.is_int_signed():
+        # Flip the sign bit with a mask representable in the signed key dtype.
+        # The radix passes then read the low bits of the transformed key.
+        SIGN_BIT: tl.constexpr = -(1 << (k.dtype.primitive_bitwidth - 1))
+        k = k ^ SIGN_BIT
+    return k
 
 
 @libentry()
@@ -158,7 +146,7 @@ def digit_hist_kernel(
         blk_bin_start = bin_segid * bins_segment
         for s in range(bins_segment):
             bin_id = s + blk_bin_start
-            digit_mask = tl.where(key_digit == bin_id and key_mask, 1, 0)
+            digit_mask = ((key_digit == bin_id) & key_mask).to(tl.int32)
             digit_sum = tl.sum(digit_mask)
             # +1 for exclusive
             bin_offset = p * (bins + 1) * grid0 + (bin_id + 1) * grid0 + pid0
@@ -194,10 +182,10 @@ def radix_sortbykey_scatter_kernel(
     bins: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    LOOKBACK_PARTIAL_MASK = 1 << 30
-    LOOKBACK_GLOBAL_MASK = 1 << 31
-    LOOKBACK_KIND_MASK = LOOKBACK_PARTIAL_MASK | LOOKBACK_GLOBAL_MASK
-    LOOKBACK_VALUE_MASK = ~LOOKBACK_KIND_MASK
+    LOOKBACK_PARTIAL_MASK: tl.constexpr = 1 << 30
+    # The lookback buffer stores signed int32 counters and flags.
+    LOOKBACK_GLOBAL_MASK: tl.constexpr = -(1 << 31)
+    LOOKBACK_VALUE_MASK: tl.constexpr = LOOKBACK_PARTIAL_MASK - 1
 
     pid0 = tl.program_id(0)
     portion_id_i64 = portion_id
@@ -278,13 +266,17 @@ def radix_sortbykey_scatter_kernel(
 @libentry()
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
 def duplicate_keys_shuffle_kernel(
-    value_in, n_elements, philox_seed, philox_offset, BLOCK_SIZE: tl.constexpr
+    value_in,
+    value_out,
+    n_elements,
+    philox_seed,
+    philox_offset,
+    BLOCK_SIZE: tl.constexpr,
 ):
     pid0 = tl.program_id(0)
     offset_range = tl.arange(0, BLOCK_SIZE)
     value_offset = pid0.to(tl.int64) * BLOCK_SIZE + offset_range
     value_mask = value_offset < n_elements
-    value_data = tl.load(value_in + value_offset, mask=value_mask)
 
     philox_seed = philox_seed.to(tl.int64)
     philox_offset = philox_offset.to(tl.int64)
@@ -298,19 +290,19 @@ def duplicate_keys_shuffle_kernel(
 
     r0, _, _, _ = tl.philox(philox_seed, c0, c1, _O, _O)
 
-    r0_int = r0.to(tl.int32)
-    r1 = r0_int - (r0_int // BLOCK_SIZE) * BLOCK_SIZE
+    # Pack the lane into the key, then encode the keys as positive normal
+    # FP32 values for Ascend's vector sort. Padding sorts after valid lanes.
+    code = (r0 & 0xFFFF).to(tl.int32) * BLOCK_SIZE + offset_range
+    code = tl.where(value_mask, code, (1 << 16) * BLOCK_SIZE + offset_range)
+    encoded = (code + (1 << 23)).to(tl.float32, bitcast=True)
+    ordered = al.sort(encoded, descending=False)
+    source_lane = ordered.to(tl.int32, bitcast=True) & (BLOCK_SIZE - 1)
+    source_offset = pid0.to(tl.int64) * BLOCK_SIZE + source_lane
+    value = tl.load(value_in + source_offset, mask=source_offset < n_elements, other=0)
+    tl.store(value_out + value_offset, value, mask=value_mask)
 
-    mask_val = tl.full([BLOCK_SIZE], BLOCK_SIZE, dtype=tl.int32)
-    r1 = tl.where(value_mask, r1, mask_val)
 
-    _, sorted_chunk_index = argsort(r1, offset_range, 0, descending=False)
-
-    store_offset = pid0.to(tl.int64) * BLOCK_SIZE + sorted_chunk_index.to(tl.int64)
-    tl.store(value_in + store_offset, value_data, mask=store_offset < n_elements)
-
-
-def sort_by_key(key, value, valid_bits):
+def sort_by_key(key, value, valid_bits, output_dtype):
     n_elements = key.numel()
     if n_elements > 4:
         # radix method
@@ -409,16 +401,21 @@ def sort_by_key(key, value, valid_bits):
         BLOCK_SIZE_SHUFFLE = 128
         grid_shuffle = (triton.cdiv(n_elements, BLOCK_SIZE_SHUFFLE),)
         philox_seed, philox_offset = philox_backend_seed_offset(n_elements)
+        if value.dtype == output_dtype:
+            shuffled = value_out_p if passes % 2 else value_out_q
+        else:
+            shuffled = torch.empty_like(value, dtype=output_dtype)
         with torch_device_fn.device(key.device):
             duplicate_keys_shuffle_kernel[grid_shuffle](
                 v_out,
+                shuffled,
                 n_elements,
                 philox_seed,
                 philox_offset,
                 BLOCK_SIZE_SHUFFLE,
                 num_warps=4,
             )
-        return v_out
+        return shuffled
     else:
         # bitonic method
         BLOCK_SIZE = triton.next_power_of_2(n_elements)
@@ -426,7 +423,7 @@ def sort_by_key(key, value, valid_bits):
 
         grid = (1,)
         k_out = torch.empty_like(key)
-        v_out = torch.empty_like(value)
+        v_out = torch.empty_like(value, dtype=output_dtype)
         with torch_device_fn.device(key.device):
             bitonic_sortbykey_kernel[grid](
                 k_out, v_out, key, value, n_elements, BLOCK_SIZE, False
@@ -451,7 +448,10 @@ def randperm(
 
     if device is None:
         device = torch.device(device_.name)
-    in_range = torch.arange(n, dtype=dtype, device=device)
+    # CANN does not implement int16 output for arange. Generate the index
+    # range in int32 and narrow after sorting when the public dtype is int16.
+    range_dtype = torch.int32 if dtype == torch.int16 else dtype
+    in_range = torch.arange(n, dtype=range_dtype, device=device)
 
     u8max = 2**8
     u16max = 2**16
@@ -487,6 +487,4 @@ def randperm(
     rand_key = torch.randint(
         low=keymin, high=keymax, size=[n], dtype=key_dtype, device=device
     )
-    # breakpoint()
-    perm_range = sort_by_key(rand_key, in_range, valid_bits)
-    return perm_range
+    return sort_by_key(rand_key, in_range, valid_bits, dtype)

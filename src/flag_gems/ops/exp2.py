@@ -29,10 +29,10 @@ def exp2_func(x):
 
 
 def exp2(A):
-    logger.debug("GEMS EXP")
+    logger.debug("GEMS EXP2")
     return exp2_func(A)
 
 
 def exp2_(A):
-    logger.debug("GEMS EXP_")
+    logger.debug("GEMS EXP2_")
     return exp2_func(A, out0=A)

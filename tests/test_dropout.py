@@ -41,7 +41,8 @@ device = flag_gems.device
 def test_dropout(shape, p, dtype):
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
-        torch.cuda.manual_seed_all(0)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(0)
     else:
         utils.init_seed(0)
 
@@ -97,7 +98,8 @@ def test_dropout(shape, p, dtype):
 def test_native_dropout_backward(shape, p, dtype):
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
-        torch.cuda.manual_seed_all(0)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(0)
 
     res_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     res_mask = torch.randint(0, 2, shape, dtype=torch.bool, device=flag_gems.device)

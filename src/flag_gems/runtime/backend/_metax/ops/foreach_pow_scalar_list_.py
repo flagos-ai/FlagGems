@@ -33,9 +33,12 @@ Design:
 """
 
 import importlib
+import logging
 
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_pow():
@@ -635,6 +638,7 @@ def _launch_multi(ts, es):
 
 
 def foreach_pow_scalar_list_(self, exponent=None, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_POW_SCALAR_LIST_")
     tensors = self
     if exponent is None:
         exponent = kwargs.get("exponents", kwargs.get("exponent"))

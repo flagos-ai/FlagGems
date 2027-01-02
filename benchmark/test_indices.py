@@ -15,7 +15,16 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
+
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+# ``indices`` and ``_indices`` are metadata-only accessors: they return a
+# zero-copy view of the sparse coordinate buffer and never launch a device
+# kernel, so --kernel-check has nothing to profile for them.
+_KERNEL_CHECK = getattr(base.Config, "kernel_check", False)
 
 # ``indices`` reads the (sparse_dim, nnz) coordinate buffer of a coalesced
 # sparse COO tensor, so the workload axis is nnz alone; sparse_dim stays 2.
@@ -45,9 +54,18 @@ def _make_coo(nnz, size, device):
     perm = torch.arange(nnz)
     for d in reversed(range(nnd)):
         perm = perm[torch.argsort(indices[d][perm], stable=True)]
-    indices = indices[:, perm].contiguous().to(device)
-    values = torch.randn(nnz, device=device)
-    return torch.sparse_coo_tensor(indices, values, size).coalesce()
+    if _IS_KUNLUNXIN:
+        return (
+            torch.sparse_coo_tensor(
+                indices[:, perm].contiguous(), torch.randn(nnz), size
+            )
+            .coalesce()
+            .to(device)
+        )
+    else:
+        indices = indices[:, perm].contiguous().to(device)
+        values = torch.randn(nnz, device=device)
+        return torch.sparse_coo_tensor(indices, values, size).coalesce()
 
 
 class IndicesBenchmark(base.Benchmark):
@@ -65,6 +83,7 @@ class IndicesBenchmark(base.Benchmark):
 
 
 @pytest.mark.indices
+@pytest.mark.skipif(_KERNEL_CHECK, reason="aten::indices launches no device kernel")
 def test_indices():
     bench = IndicesBenchmark(
         op_name="indices",
@@ -91,6 +110,7 @@ class UnderscoreIndicesBenchmark(base.Benchmark):
 
 
 @pytest.mark.underscore_indices
+@pytest.mark.skipif(_KERNEL_CHECK, reason="aten::_indices launches no device kernel")
 def test__indices():
     bench = UnderscoreIndicesBenchmark(
         op_name="_indices",

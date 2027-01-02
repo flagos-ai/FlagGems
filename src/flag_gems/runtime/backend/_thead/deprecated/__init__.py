@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .unified_attention import unified_attention
+from .unified_attention import unified_attention  # noqa: F401
 
-__all__ = [
-    "unified_attention",
-]
+__all__ = []

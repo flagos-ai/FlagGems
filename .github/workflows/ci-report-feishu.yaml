@@ -36,7 +36,7 @@ jobs:
       http_proxy: ${{ secrets.CI_HTTP_PROXY }}
       https_proxy: ${{ secrets.CI_HTTP_PROXY }}
     steps:
-      - uses: flagos-ai/FlagOps/actions/robust-checkout@main
+      - uses: flagos-ai/FlagOps/actions/robust-checkout@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
         with:
           ssh-key: ${{ secrets.CI_SSH_KEY }}
           rounds: "5"

@@ -40,6 +40,7 @@ import torch
 
 import flag_gems
 from flag_gems.dynamic_registry import DynamicOpOverride
+from flag_gems.runtime import common
 
 # Needed for TestPytestIntegration, which uses the `pytester` fixture to
 # run pytest itself as a subprocess and verify the --override/--override-config
@@ -863,6 +864,29 @@ def _apply(cli, spec):
     )
 
 
+def _load_registrar(device=None):
+    def register_error(exc):
+        raise exc
+
+    tree = ast.parse((ROOT / "src/flag_gems/runtime/op_registrar.py").read_text())
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
+    )
+    scope = {
+        "DeviceDetector": lambda: device,
+        "common": common,
+        "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
+        "error": types.SimpleNamespace(register_error=register_error),
+    }
+    exec(
+        compile(ast.Module(body=[cls], type_ignores=[]), "<registrar class>", "exec"),
+        scope,
+    )
+    return scope["GeneralOpRegistrar"]
+
+
 class TestRegistrarLiveOverrideResolution:
     """
     Tests for `GeneralOpRegistrar._resolve_live_override`, which makes sure
@@ -907,27 +931,10 @@ class TestRegistrarLiveOverrideResolution:
     def test_existing_registration_uses_candidate(self, fake_flag_gems):
         """Registering `_softmax` should pick up an active override for `softmax`."""
         gems, registry_module, _ = fake_flag_gems
-        # Execute the real registrar class with host-only device/library stubs.
-        tree = ast.parse((ROOT / "src/flag_gems/runtime/op_registrar.py").read_text())
-        cls = next(
-            n
-            for n in tree.body
-            if isinstance(n, ast.ClassDef) and n.name == "GeneralOpRegistrar"
-        )
-        scope = {
-            "DeviceDetector": lambda: types.SimpleNamespace(
-                dispatch_key="CUDA", vendor="test", vendor_name="test"
-            ),
-            "common": types.SimpleNamespace(
-                vendors=types.SimpleNamespace(CAMBRICON="cambricon")
-            ),
-            "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
-        }
-        exec(
-            compile(
-                ast.Module(body=[cls], type_ignores=[]), "<registrar class>", "exec"
-            ),
-            scope,
+        registrar_cls = _load_registrar(
+            types.SimpleNamespace(
+                dispatch_key="CUDA", vendor=common.vendors.NVIDIA, vendor_name="nvidia"
+            )
         )
         config = (("_softmax", gems.softmax),)
         registered = {}
@@ -938,8 +945,88 @@ class TestRegistrarLiveOverrideResolution:
         with registry_module.DynamicOpOverride() as registry:
             assert registry.override("softmax", candidate)
             assert gems.softmax is candidate
-            scope["GeneralOpRegistrar"](config, lib=library)
+            registrar_cls(config, lib=library)
             assert registered["_softmax"] is candidate
+
+    def test_ascend_registration_allows_privateuse1_override(self):
+        registrar_cls = _load_registrar()
+        calls = []
+
+        def impl(*args, **kwargs):
+            calls.append((args, kwargs))
+
+        registrar = registrar_cls.__new__(registrar_cls)
+        registrar.device = types.SimpleNamespace(vendor=common.vendors.ASCEND)
+        registrar.lib = types.SimpleNamespace(impl=impl)
+        registrar.reg_key = "PrivateUse1"
+        registrar.all_ops = []
+        registrar.all_keys = []
+
+        def bitwise_and_scalar(self, other):
+            return self
+
+        registrar.register_impl("__and__.Scalar", bitwise_and_scalar)
+
+        assert calls == [
+            (
+                ("__and__.Scalar", bitwise_and_scalar, "PrivateUse1"),
+                {"allow_override": True},
+            )
+        ]
+
+    def test_kunlunxin_python_shim_override_only_for_cudnn_batch_norm(self):
+        registrar_cls = _load_registrar()
+        calls = []
+
+        def impl(key, fn, device, **kwargs):
+            calls.append((key, kwargs))
+            if not kwargs.get("allow_override"):
+                raise RuntimeError("already a kernel registered from python")
+
+        registrar = registrar_cls.__new__(registrar_cls)
+        registrar.device = types.SimpleNamespace(vendor=common.vendors.KUNLUNXIN)
+        registrar.lib = types.SimpleNamespace(impl=impl)
+        registrar.reg_key = "CUDA"
+        registrar.all_ops = []
+        registrar.all_keys = []
+
+        def some_op(x):
+            return x
+
+        with pytest.raises(RuntimeError, match="already a kernel registered"):
+            registrar.register_impl("softmax", some_op)
+        assert calls == [("softmax", {})]
+
+        calls.clear()
+        registrar.register_impl("cudnn_batch_norm", some_op)
+        assert calls == [
+            ("cudnn_batch_norm", {}),
+            ("cudnn_batch_norm", {"allow_override": True}),
+        ]
+
+    def test_exclude_matches_dispatch_name_after_backend_rename(self):
+        registrar_cls = _load_registrar(
+            types.SimpleNamespace(
+                dispatch_key="PrivateUse1",
+                vendor=common.vendors.ASCEND,
+                vendor_name="ascend",
+            )
+        )
+
+        def _index_copy__generic(inp, dim, index, src):
+            return inp
+
+        registrations = []
+        library = types.SimpleNamespace(
+            impl=lambda *args, **kwargs: registrations.append((args, kwargs))
+        )
+        registrar_cls(
+            (("index_copy_", _index_copy__generic),),
+            user_exclude_ops=["index_copy_"],
+            lib=library,
+        )
+
+        assert registrations == []
 
     @pytest.mark.parametrize("operator", ["softmax", "sparse_csr_tensor", "softamx"])
     def test_unused_candidate_makes_pytest_fail(self, tmp_path, operator):

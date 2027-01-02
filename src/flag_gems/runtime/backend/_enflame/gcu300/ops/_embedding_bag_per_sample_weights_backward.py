@@ -99,7 +99,7 @@ def _embedding_bag_per_sample_weights_backward(
     Returns:
         Gradient w.r.t. per_sample_weights of shape (num_samples,)
     """
-    logger.debug("GEMS_ENFLAME _EMBEDDING_BAG_PER_SAMPLE_WEIGHTS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 _EMBEDDING_BAG_PER_SAMPLE_WEIGHTS_BACKWARD")
 
     assert indices.dtype in (
         torch.int32,

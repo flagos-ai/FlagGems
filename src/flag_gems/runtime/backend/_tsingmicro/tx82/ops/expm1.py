@@ -29,12 +29,12 @@ def expm1_func(x):
 
 
 def expm1(A):
-    logger.debug("GEMS_TSINGMICRO EXPM1")
+    logger.debug("GEMS_TSINGMICRO_TX82 EXPM1")
     return expm1_func(A)
 
 
 def expm1_(A):
-    logger.debug("GEMS_TSINGMICRO EXPM1_")
+    logger.debug("GEMS_TSINGMICRO_TX82 EXPM1_")
     return expm1_func(A, out0=A)
 
 

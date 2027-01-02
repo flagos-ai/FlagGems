@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 REAL_DTYPES = (
     utils.ALL_FLOAT_DTYPES
     + [torch.int8, torch.uint8]
@@ -120,6 +122,45 @@ def test_take_along_dim_none(dtype):
 def test_take_along_dim_noncontiguous(dtype):
     inp = _make_input((7, 11), dtype).transpose(0, 1)
     index = _make_index(tuple(inp.shape), (11, 4), 1)
+    ref_inp = utils.to_reference(inp)
+    ref_idx = utils.to_reference(index)
+
+    ref_out = torch.take_along_dim(ref_inp, ref_idx, dim=1)
+    res_out = flag_gems.take_along_dim(inp, index, dim=1)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+LARGE_SHAPES = [
+    (96, 1500),
+    (16, 5000),
+    (8, 4096),
+    (1025, 64),
+]
+
+
+@pytest.mark.take_along_dim
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="kunlunxin backend path")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("inp_shape", LARGE_SHAPES)
+def test_take_along_dim_large(dtype, inp_shape):
+    inp = _make_input(inp_shape, dtype)
+    index = _make_index(inp_shape, inp_shape, 1)
+    ref_inp = utils.to_reference(inp)
+    ref_idx = utils.to_reference(index)
+
+    ref_out = torch.take_along_dim(ref_inp, ref_idx, dim=1)
+    res_out = flag_gems.take_along_dim(inp, index, dim=1)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.take_along_dim
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="kunlunxin backend path")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_take_along_dim_large_transposed(dtype):
+    inp = _make_input((1500, 96), dtype).transpose(0, 1)
+    index = _make_index(tuple(inp.shape), (96, 1500), 1)
     ref_inp = utils.to_reference(inp)
     ref_idx = utils.to_reference(index)
 

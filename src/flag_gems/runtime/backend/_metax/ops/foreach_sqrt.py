@@ -14,10 +14,14 @@
 
 """Triton implementation of aten::_foreach_sqrt (elementwise sqrt over a tensor list)."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _BLOCK = 1024
@@ -422,6 +426,7 @@ def _prepare(t_raw):
 
 
 def foreach_sqrt(self, *args):
+    logger.debug("GEMS_METAX FOREACH_SQRT")
     tensors = [self, *args] if isinstance(self, torch.Tensor) else list(self)
     if not tensors:
         raise RuntimeError("Tensor list must have at least one tensor.")

@@ -40,6 +40,6 @@ def frac(A):
 
 
 def frac_(A):
-    logger.debug("GEMS_TSINGMICRO FRAC_")
+    logger.debug("GEMS_TSINGMICRO_TX81 FRAC_")
     frac_func(A, out0=A)
     return A

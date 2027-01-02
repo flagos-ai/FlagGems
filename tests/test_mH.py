@@ -103,6 +103,7 @@ def test_mH_non_contiguous(shape, dtype):
 
 
 @pytest.mark.mH
+@utils._SKIP_COMPLEX
 @pytest.mark.parametrize("shape", [(4, 6), (2, 3, 8, 16)])
 def test_mH_complex(shape):
     # mH conjugates the last two dimensions as well as transposing them; the
@@ -145,6 +146,7 @@ def test_mH_1d_raises():
 
 
 @pytest.mark.mH
+@utils._SKIP_COMPLEX
 def test_mH_0d_warns_and_conjugates():
     """0-D input follows the deprecated aten path: warn once, return conj()."""
     inp_real = torch.randn((), dtype=torch.float32, device=flag_gems.device)
@@ -154,7 +156,7 @@ def test_mH_0d_warns_and_conjugates():
         res_real.untyped_storage().data_ptr() == inp_real.untyped_storage().data_ptr()
     )
 
-    inp_cplx = torch.randn((), dtype=torch.complex64, device=flag_gems.device)
+    inp_cplx = utils.randn((), dtype=torch.complex64, device=flag_gems.device)
     res_cplx = flag_gems.ops.mH(inp_cplx)
     assert res_cplx.is_conj()
     assert (

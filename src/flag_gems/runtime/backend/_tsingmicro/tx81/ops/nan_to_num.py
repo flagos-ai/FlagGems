@@ -43,7 +43,7 @@ def nan_to_num_func(x, nan, posinf, neginf):
 
 # nan_to_num(Tensor self, float? nan=None, float? posinf=None, float? neginf=None) -> Tensor
 def nan_to_num(A, nan=None, posinf=None, neginf=None):
-    logger.debug("GEMS_TSINGMICRO NAN_TO_NUM")
+    logger.debug("GEMS_TSINGMICRO_TX81 NAN_TO_NUM")
     if posinf is None:
         posinf = torch.finfo(A.dtype).max
     if neginf is None:

@@ -33,9 +33,13 @@ Design notes
   up to 16 pointer arguments and walks them with a static unrolled loop.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_M = 16
 _MAX_RANK = 8
@@ -454,6 +458,7 @@ def _apply_strided(t):
 
 
 def foreach_log1p_(self):
+    logger.debug("GEMS_ASCEND FOREACH_LOG1P_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     if len(self) == 0:

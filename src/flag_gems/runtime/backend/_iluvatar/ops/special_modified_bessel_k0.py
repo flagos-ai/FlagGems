@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice as tld
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # special_modified_bessel_k0: K0(x) elementwise, matching
@@ -259,6 +263,7 @@ def _k0_kernel(
 
 
 def special_modified_bessel_k0(self):
+    logger.debug("GEMS_ILUVATAR SPECIAL_MODIFIED_BESSEL_K0")
     out = torch.empty_like(self)
     numel = self.numel()
     if numel == 0:

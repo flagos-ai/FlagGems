@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_S = 128
 _SM_CACHE = {}
@@ -452,6 +456,7 @@ def _sm_count(device):
 def grid_sampler_3d(
     input, grid, interpolation_mode=0, padding_mode=0, align_corners=False
 ):
+    logger.debug("GEMS_METAX GRID_SAMPLER_3D")
     ishape = input.shape
     gshape = grid.shape
     if len(ishape) != 5 or len(gshape) != 5:

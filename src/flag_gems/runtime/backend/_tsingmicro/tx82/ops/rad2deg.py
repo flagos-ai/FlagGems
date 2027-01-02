@@ -31,11 +31,11 @@ def rad2deg_func(x):
 
 
 def rad2deg(A):
-    logger.debug("GEMS_TSINGMICRO RAD2DEG")
+    logger.debug("GEMS_TSINGMICRO_TX82 RAD2DEG")
     return rad2deg_func(A)
 
 
 def rad2deg_(A):
-    logger.debug("GEMS_TSINGMICRO RAD2DEG_")
+    logger.debug("GEMS_TSINGMICRO_TX82 RAD2DEG_")
     rad2deg_func(A, out0=A)
     return A

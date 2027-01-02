@@ -646,7 +646,7 @@ def _fp8_quantize(
         block_k = block_shape[1]
         assert A.size(-1) % block_k == 0
         if A.ndim == 2 and A.stride(-1) == 1:
-            from flag_gems.ops.per_token_group_quant_fp8 import (
+            from flag_gems.deprecated.per_token_group_quant_fp8 import (
                 per_token_group_quant_fp8,
             )
 
@@ -1846,7 +1846,7 @@ def fused_experts_impl(
     w1_bias: Optional[torch.Tensor] = None,
     w2_bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME FUSED_MOE")
+    logger.debug("GEMS_ENFLAME_GCU300 FUSED_MOE")
     assert (
         activation == "silu"
     ), f"Only 'silu' activation is supported, got {activation}"

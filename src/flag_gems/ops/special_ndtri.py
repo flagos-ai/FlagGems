@@ -19,13 +19,18 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.kernel_utils import strided_offset
+
 logger = logging.getLogger(__name__)
 
 # The launch is grid-strided and every CTA runs several tiles: a CTA prologue
 # dominates the launch cost on the measured backend, so the grid is sized so
 # that each program walks ~_TARGET_ITERS tiles instead of one tile per program.
 _BLOCK = 1024
-_WARPS = 1
+_WARPS = 4 if runtime_device.vendor_name == "nvidia" else 1
 # Big inputs: fat tiles + a small persistent grid.
 _BLOCK_BIG = 16384
 _BIG_TOTAL = 1 << 20
@@ -41,47 +46,56 @@ _NINF = tl.constexpr(float("-inf"))
 
 @triton.jit
 def _ndtri_math(p):
-    # fp32 rational approximation (Acklam). The branch split is moved from
-    # 0.02425 to 0.1 because the measured fp32 error of the central rational
-    # branch reaches ~9e-5 near its boundary, while the symmetric tail branch
-    # stays at ~1e-6 all the way out to p = 1e-10..1e-38.
-    # symmetric tail: work on pp = min(p, 1 - p) so a single log covers both
-    # tails (1 - p is exact for p > 1/2 by Sterbenz).
+    if p.dtype == tl.float64:
+        return tl_extra_shim.normcdfinv(p)
+
+    # FP32 Acklam approximation. Fold the two tails onto a single
+    # probability so that both use the same logarithm.
     lo = p < 0.5
     pp = tl.where(lo, p, 1.0 - p)
     s = tl.where(lo, 1.0, -1.0)
-    q = tl.sqrt(-2.0 * tl.log(pp))
-    num = -7.784894002430293e-03
-    num = -3.223964580411365e-01 + num * q
-    num = -2.400758277161838e00 + num * q
-    num = -2.549732539343734e00 + num * q
-    num = 4.374664141464968e00 + num * q
-    num = 2.938163982698783e00 + num * q
-    den = 7.784695709041462e-03
-    den = 3.224671290700398e-01 + den * q
-    den = 2.445134137142996e00 + den * q
-    den = 3.754408661907416e00 + den * q
-    den = 1.0 + den * q
-    tail = s * num / den
+    u = -2.0 * tl.log(pp)
+    q = tl.sqrt(u)
+    # Recenter Acklam's tail R(q) at q=3. For h=q-3 the same rational
+    # function is R(q) = (R(3) + 3) - q + h*C(h)/D(h), with D(0)=1.
+    # Evaluating only the small correction as a quotient limits rounding
+    # error before the VJP exponentiates the squared quantile.
+    h = q - 3.0
+    corr = -4.547324517076378e-09
+    corr = -0.0001258008238420321 + corr * h
+    corr = -0.005766941561212377 + corr * h
+    corr = -0.05748548238773403 + corr * h
+    corr = -0.140956704723239 + corr * h
+    den = 0.0001785210180954322
+    den = 0.009537166846503634 + den * h
+    den = 0.1322669289941616 + den * h
+    den = 0.641475584443684 + den * h
+    den = 1.0 + den * h
+    # Apply the Newton correction for sqrt(u) to the small term before
+    # subtracting q. Rounding it away can push tail gradients past 2e-5.
+    residual = tl.fma(-q, q, u) / (2.0 * q)
+    tail = s * ((0.7133796621733375 + h * (corr / den) - residual) - q)
 
-    # central branch for |p - 1/2| <= 0.4
+    # Write Acklam's central P(r)/Q(r) as P(0) + r*C(t)/D(t).
+    # Shift both polynomials to t = (15/32)^2 - r and normalize D(0)=1.
+    # All terms are then positive for pp >= 1/32, avoiding cancellation.
     d = p - 0.5
     r = d * d
-    cnum = -3.969683028665376e01
-    cnum = 2.209460984245205e02 + cnum * r
-    cnum = -2.759285104469687e02 + cnum * r
-    cnum = 1.383577518672690e02 + cnum * r
-    cnum = -3.066479806614716e01 + cnum * r
-    cnum = 2.506628277459239e00 + cnum * r
-    cden = -5.447609879822406e01
-    cden = 1.615858368580409e02 + cden * r
-    cden = -1.556989798598866e02 + cden * r
-    cden = 6.680131188771972e01 + cden * r
-    cden = -1.328068155288572e01 + cden * r
-    cden = 1.0 + cden * r
-    cen = cnum * d / cden
+    t = pp * (1.0 - pp) - 0.0302734375  # 31/1024
+    cnum = 23800.176287704024
+    cnum = 24318.4247529623 + cnum * t
+    cnum = 5174.9893366191845 + cnum * t
+    cnum = 341.55481814824293 + cnum * t
+    cnum = 6.677388870249936 + cnum * t
+    cden = 13386.479335571841
+    cden = 24999.862697286047 + cden * t
+    cden = 9824.607493300768 + cden * t
+    cden = 1276.9789016378777 + cden * t
+    cden = 62.472951658945696 + cden * t
+    cden = 1.0 + cden * t
+    cen = d * 2.506628277459239 + (d * r) * (cnum / cden)
 
-    x = tl.where((p >= 0.1) & (p <= 0.9), cen, tail)
+    x = tl.where(pp >= 0.03125, cen, tail)
     # neither rational form reaches the exact end points by itself
     x = tl.where(p == 0.0, _NINF, x)
     x = tl.where(p == 1.0, _INF, x)
@@ -157,14 +171,26 @@ def _ndtri_strided_kernel(
         tl.store(out_ptr + offs, _ndtri_math(p), mask=mask)
 
 
+@triton.jit
+def _special_ndtri_derivative(grad, result):
+    return grad * 2.5066282746310002 * tl_extra_shim.exp(result * result * 0.5)
+
+
 def _pad8(shape, stride):
     pad = 8 - len(shape)
     return [1] * pad + [int(v) for v in shape], [0] * pad + [int(v) for v in stride]
 
 
-def _pick(n):
+def _pick(n, dt):
     """(grid.x, BLOCK) for a launch over n elements; the kernel is grid-stride."""
-    if n < _BIG_TOTAL:
+    if dt == torch.float64 or runtime_device.vendor_name == "nvidia":
+        # FP64 normcdfinv needs a smaller tile. For NVIDIA FP32, use a
+        # full grid of 1K tiles to avoid register spills with 16K tiles.
+        block = 256 if dt == torch.float64 else _BLOCK
+        return (min(triton.cdiv(n, block), 65535),), block
+    # The large 16K tile exceeds the 910B unified buffer for the
+    # rational approximation. Reuse the 1K tile and grid-stride loop.
+    if runtime_device.vendor_name == "ascend" or n < _BIG_TOTAL:
         block = _BLOCK
         ctas = (n + block - 1) // block
         return (ctas if ctas < _MAX_CTAS else _MAX_CTAS,), block
@@ -182,21 +208,25 @@ def _pick(n):
 _SUPPORTED_DTYPES = (torch.float32, torch.float64)
 
 
-def special_ndtri(self):
-    logger.debug("GEMS SPECIAL_NDTRI")
-    if self.dtype not in _SUPPORTED_DTYPES:
+def _special_ndtri_forward(x):
+    with torch_device_fn.device(x.device):
+        return _special_ndtri_forward_impl(x)
+
+
+def _special_ndtri_forward_impl(x):
+    """Raw Triton forward. No autograd tracking, no recursion."""
+    if x.dtype not in _SUPPORTED_DTYPES:
         raise NotImplementedError(
-            f"\"ndtri\" not implemented for '{self.dtype}'; supported dtypes are "
+            f"\"ndtri\" not implemented for '{x.dtype}'; supported dtypes are "
             f"{_SUPPORTED_DTYPES}"
         )
-    x = self
     dt = x.dtype
     n = x.numel()
     out = torch.empty(x.shape, dtype=dt, device=x.device)
     if n == 0:
         return out
 
-    grid, block = _pick(n)
+    grid, block = _pick(n, dt)
     even = n % block == 0
 
     if dt is torch.float64 and x.device.type == "gcu":
@@ -241,3 +271,96 @@ def special_ndtri(self):
         num_warps=_WARPS,
     )
     return out
+
+
+@triton.jit
+def _special_ndtri_backward_kernel(
+    grad_ptr,
+    result_ptr,
+    out_ptr,
+    n,
+    shape: tl.constexpr,
+    grad_stride: tl.constexpr,
+    result_stride: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n, tl.num_programs(0) * BLOCK):
+        idx = base + tl.arange(0, BLOCK)
+        mask = idx < n
+        grad_offset = (
+            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+        )
+        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+        result_offset = (
+            idx if result_stride is None else strided_offset(idx, shape, result_stride)
+        )
+        result = tl.load(result_ptr + result_offset, mask, other=0.0)
+        tl.store(out_ptr + idx, _special_ndtri_derivative(grad, result), mask)
+
+
+def _special_ndtri_backward(grad, result):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
+            _special_ndtri_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
+                grad,
+                result,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if result.is_contiguous() else result.stride(),
+                1024,
+            )
+    return out
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _special_ndtri_double_backward(gg, grad, result):
+    return gg * result * _special_ndtri_derivative(grad, result)
+
+
+class _SpecialNdtriBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, result):
+        ctx.save_for_backward(grad, result)
+        return _special_ndtri_backward(grad, result)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, result = ctx.saved_tensors
+        gg = gg.resolve_neg()
+        dg = _special_ndtri_backward(gg, result) if ctx.needs_input_grad[0] else None
+        dx = _special_ndtri_double_backward(gg, grad, result)
+        return dg, dx
+
+
+class _SpecialNdtriFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = _special_ndtri_forward(x)
+        ctx.save_for_backward(result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        (result,) = ctx.saved_tensors
+        grad = grad.resolve_neg()
+        if torch.is_grad_enabled():
+            return _SpecialNdtriBackward.apply(grad, result)
+        return _special_ndtri_backward(grad, result)
+
+
+def special_ndtri(self):
+    logger.debug("GEMS SPECIAL_NDTRI")
+    self = self.resolve_neg()
+    if not (self.requires_grad and torch.is_grad_enabled()):
+        return _special_ndtri_forward(self)
+    return _SpecialNdtriFunction.apply(self)
+
+
+special_ndtri.attaches_autograd = True

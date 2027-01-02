@@ -59,3 +59,22 @@ def test_special_scaled_modified_bessel_k1_edge_cases(dtype):
     ref_out = torch.special.scaled_modified_bessel_k1(ref_inp)
     res_out = flag_gems.special_scaled_modified_bessel_k1(inp)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.special_scaled_modified_bessel_k1
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_special_scaled_modified_bessel_k1_small_int(shape, dtype):
+    # ATen promotes integer inputs to float32 (INT_TO_FLOAT). Byte values
+    # are shifted into the positive domain [1, 8] since K1 is defined on
+    # (0, inf) and the kernel returns NaN for non-positive inputs.
+    inp = torch.randint(1, 9, shape, dtype=torch.int32, device=flag_gems.device).to(
+        dtype
+    )
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.special.scaled_modified_bessel_k1(ref_inp)
+    res_out = flag_gems.special_scaled_modified_bessel_k1(inp)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)

@@ -45,10 +45,12 @@ def clip_kernel(
         offsets = start + tl.arange(0, BLOCK)
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
-        if HAS_MAX:
-            x = tl.minimum(x, maxi)
+        # ATen's clamp applies max last: min(max(x, mini), maxi). With an
+        # inverted range (mini > maxi) that returns maxi everywhere, not mini.
         if HAS_MIN:
             x = tl.maximum(x, mini)
+        if HAS_MAX:
+            x = tl.minimum(x, maxi)
         tl.store(x_ptr + offsets, x, mask=mask)
 
 

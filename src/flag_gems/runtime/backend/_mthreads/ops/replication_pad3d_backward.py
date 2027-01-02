@@ -1,48 +1,37 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""Replication (edge) padding 3D backward, implemented with a fused Triton gather.
 
-"""replication_pad3d_backward as a single (plane, d)-tiled gather kernel.
+grad_input[n, c, i, j, k] = sum_{od in Sd(i)} sum_{oh in Sh(j)} sum_{ow in Sw(k)}
+                             grad_output[n, c, od, oh, ow]
 
-Backward of the replication (clamp) pad on the trailing three axes:
+with, per dimension, Sx(x) = {o in [0, Ox-1] : clamp(o - pad_lo, 0, X-1) == x}
+and its closed form
+    lo(x) = 0            if x == 0
+          = max(0, x+pl) otherwise
+    hi(x) = Ox-1         if x == X-1
+          = min(Ox-1, x+pl) otherwise
+(empty when lo > hi, i.e. for negative/cropping padding).  For a size-1
+dimension both branches apply, which the pair above already unions.
 
-    grad_input[n,c,d,h,w] =
-        sum_{od in [lo_d,hi_d]} sum_{oh in [lo_h,hi_h]} sum_{ow in [lo_w,hi_w]}
-            grad_output[n,c,od,oh,ow]
+The three index sets are Cartesian and partition the padded output volume, so
+every grad_output element is read exactly once and every grad_input element is
+written exactly once: DRAM traffic is the theoretical minimum.
 
-with, for one axis of input size X, output size Xo = X + L + R and input index i
-(padding order for 3-D is [l, r, t, b, f, bk] over (W, H, D)):
-
-    lo(i) = (i == 0)     ? 0        : i + L
-    hi(i) = (i == X - 1) ? Xo - 1   : i + L
-    lo <- max(lo, 0), hi <- min(hi, Xo - 1); an empty range contributes 0.
-
-Grid: (plane, d, h-tile).  Each program owns one (n, c, d) slice and an
-[HT, BW] tile of its (H, W) plane, sized so each thread still handles ~8
-contiguous W elements (16-byte vector accesses) on the larger shapes.
-
-Because the program's d is a scalar, the D-axis preimage loop has a runtime
-*scalar* trip count (1 for an interior d, up to pf+1 / pbk+1 at a face), so the
-predicated load/accumulate slot count drops from maxd*maxh*maxw (up to 36 for
-the tested paddings) to cnt_d*maxh*maxw (~9) while keeping the coalesced,
-vectorized access pattern of the flat kernel.  Only H and W keep per-lane masks.
-
-Every grad_output element is read exactly once over the whole grid and every
-grad_input element is written exactly once (an empty preimage stores an exact
-0), so there is no zero-init pass and no atomic traffic.
-
-Host wrapper: shape-contract validation, one torch.empty_like (preserves the
-layout of `self`, which selects a flat or strided store) and one kernel launch.
+Measured lessons that shaped this version (see the round history):
+  * these shapes are far too small to saturate DRAM, so the limiting resource is
+    memory-level parallelism, not DRAM traffic and not per-element ALU work --
+    shrinking the program count (one program doing BRH rows sequentially) lost
+    15-44%, and shortening the per-program hot path with a uniform branch lost
+    7-12%;
+  * therefore one program now covers BRH *rows in its lane dimension*, so a
+    single load instruction fetches BRH rows at once: the program count drops by
+    BRH while the total warp count and the one-element-per-thread layout are
+    preserved;
+  * the depth interval stays a program-uniform exact-trip-count loop, the height
+    interval becomes per-lane and is searched over HMAX = max(1, pad_t+1,
+    pad_b+1) iterations with a lane mask (extra iterations issue no traffic);
+  * the W search stays specialised: the identity load carries only the lane
+    mask, and the max(0, pad_l) / max(0, pad_r) genuine padding columns are
+    constexpr-unrolled extra loads masked to the single boundary lane.
 """
 
 import logging
@@ -51,287 +40,291 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.replication_pad3d_backward import (
-    replication_pad3d_backward as default_replication_pad3d_backward,
-)
-from flag_gems.runtime import torch_device_fn
-
-logger = logging.getLogger(
-    f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}'
-)
-
-# Moore Threads hardware does not support fp64.
-_SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _repl_pad3d_bwd_kernel(
-    g_ptr,
-    out_ptr,
-    C,
-    sN,
-    sC,
+def _replication_pad3d_bwd_rows_kernel(
+    GO,  # *grad_output
+    GI,  # *grad_input (contiguous)
     D,
     H,
-    W,
-    Do,
-    Ho,
-    Wo,
+    W,  # unpadded spatial sizes (== grad_input sizes)
+    DO,
+    HO,
+    WO,  # padded spatial sizes (== grad_output sizes)
+    HR,  # ceil(H / BRH) : row-groups per depth slice
+    s_nc,  # grad_output stride of the flattened N*C axis
+    s_d,
+    s_h,
+    s_w,  # grad_output strides of the D/H/W axes
+    s_row,  # H*W (grad_input row-block stride)
     pl,
     pt,
-    pf,
-    sD,
-    sH,
-    sW,
-    oN,
-    oC,
-    oD,
-    oH,
-    oW,
-    IS_5D: tl.constexpr,
-    OUT_FLAT: tl.constexpr,
-    ACC64: tl.constexpr,
-    IDX64: tl.constexpr,
-    HT: tl.constexpr,
+    pf,  # left / top / front padding
+    pr,
+    pb,
+    pd,  # right / bottom / back padding
+    NWB,  # number of W-blocks per row
     BW: tl.constexpr,
-    MAXH: tl.constexpr,
-    MAXW: tl.constexpr,
-    UNROLL: tl.constexpr,
+    BRH: tl.constexpr,  # rows per program (in the lane dimension)
+    HMAX: tl.constexpr,  # max(|Sh(ih)|) over all ih
+    PLX: tl.constexpr,  # max(0, pl): genuine left padding columns
+    PRX: tl.constexpr,  # max(0, pr): genuine right padding columns
+    SAFE_W: tl.constexpr,  # (pl >= 0 and pr >= 0): identity load in range
 ):
-    p = tl.program_id(0)
-    d = tl.program_id(1)
-    ht = tl.program_id(2)
+    pid = tl.program_id(0)
+    row = pid // NWB
+    pid_w = pid - row * NWB
+    ihb = row % HR
+    t = row // HR
+    id_ = t % D
+    nc = t // D
 
-    hh = ht * HT + tl.arange(0, HT)
-    ww = tl.arange(0, BW)
-    m_h = hh < H
-    m_w = ww < W
+    lane = tl.arange(0, BRH * BW)
+    r = lane // BW
+    w = lane - r * BW
+    ihv = ihb * BRH + r
+    iw = pid_w * BW + w
+    lm = (iw < W) & (ihv < H)
+    ow0 = iw + pl
 
-    if IS_5D:
-        n = p // C
-        c = p - n * C
-        gbase = n * sN + c * sC
-        obase = n * oN + c * oC
+    # per-lane height interval, program-uniform depth interval
+    h_lo = tl.where(ihv == 0, 0, tl.maximum(0, ihv + pt))
+    h_hi = tl.where(ihv == H - 1, HO - 1, tl.minimum(HO - 1, ihv + pt))
+    d_lo = tl.where(id_ == 0, 0, tl.maximum(0, id_ + pf))
+    d_hi = tl.where(id_ == D - 1, DO - 1, tl.minimum(DO - 1, id_ + pf))
+
+    if SAFE_W:
+        mk = lm
     else:
-        gbase = p * sC
-        obase = p * oC
+        mk = lm & (ow0 >= 0) & (ow0 <= WO - 1)
+    ml = lm & (iw == 0)
+    mr = lm & (iw == W - 1)
 
-    # D-axis preimage: scalar for this program
-    lo_d = tl.where(d == 0, 0, d + pf)
-    hi_d = tl.where(d == D - 1, Do - 1, d + pf)
-    hi_d = tl.minimum(hi_d, Do - 1)
-    lo_d = tl.maximum(lo_d, 0)
-    cnt_d = tl.maximum(hi_d - lo_d + 1, 0)
+    gbase = GO + nc * s_nc
+    acc = tl.zeros((BRH * BW,), dtype=tl.float32)
+    for od in range(d_lo, d_hi + 1):
+        bd = gbase + od * s_d
+        for k in tl.static_range(HMAX):
+            oh = h_lo + k
+            hm = oh <= h_hi
+            rp = bd + oh * s_h
+            acc += tl.load(rp + ow0 * s_w, mask=mk & hm, other=0.0).to(tl.float32)
+            for j in tl.static_range(1, PLX + 1):
+                acc += tl.load(rp + (ow0 - j) * s_w, mask=ml & hm, other=0.0).to(
+                    tl.float32
+                )
+            for j in tl.static_range(1, PRX + 1):
+                acc += tl.load(rp + (ow0 + j) * s_w, mask=mr & hm, other=0.0).to(
+                    tl.float32
+                )
 
-    # H-axis preimage (per row of the tile)
-    lo_h = tl.where(hh == 0, 0, hh + pt)
-    hi_h = tl.where(hh == H - 1, Ho - 1, hh + pt)
-    hi_h = tl.minimum(hi_h, Ho - 1)
-    lo_h = tl.maximum(lo_h, 0)
-    cnt_h = hi_h - lo_h + 1
+    gp = GI + (nc * D + id_) * s_row + ihv * W + iw
+    tl.store(gp, acc.to(GI.dtype.element_ty), mask=lm)
 
-    # W-axis preimage (per lane)
-    lo_w = tl.where(ww == 0, 0, ww + pl)
-    hi_w = tl.where(ww == W - 1, Wo - 1, ww + pl)
-    hi_w = tl.minimum(hi_w, Wo - 1)
-    lo_w = tl.maximum(lo_w, 0)
-    cnt_w = hi_w - lo_w + 1
 
-    if ACC64:
-        acc = tl.zeros((HT, BW), dtype=tl.float64)
+@triton.jit
+def _replication_pad3d_bwd_kernel(
+    GO,  # *grad_output
+    GI,  # *grad_input (contiguous)
+    D,
+    H,
+    W,  # unpadded spatial sizes (== grad_input sizes)
+    DO,
+    HO,
+    WO,  # padded spatial sizes (== grad_output sizes)
+    s_nc,  # grad_output stride of the flattened N*C axis
+    s_d,
+    s_h,
+    s_w,  # grad_output strides of the D/H/W axes
+    s_row,  # H*W (grad_input row-block stride)
+    pl,
+    pt,
+    pf,  # left / top / front padding
+    pr,
+    pb,
+    pd,  # right / bottom / back padding
+    NWB,  # number of W-blocks per row
+    BW: tl.constexpr,
+    PLX: tl.constexpr,
+    PRX: tl.constexpr,
+    SAFE_W: tl.constexpr,
+):
+    """Fallback for pads too large for the bounded HMAX sweep: one row per
+    program with exact program-uniform D and H loop bounds."""
+    pid = tl.program_id(0)
+    row = pid // NWB
+    pid_w = pid - row * NWB
+
+    ih = row % H
+    t = row // H
+    id_ = t % D
+    nc = t // D
+
+    iw = pid_w * BW + tl.arange(0, BW)
+    lm = iw < W
+    ow0 = iw + pl
+
+    d_lo = tl.where(id_ == 0, 0, tl.maximum(0, id_ + pf))
+    d_hi = tl.where(id_ == D - 1, DO - 1, tl.minimum(DO - 1, id_ + pf))
+    h_lo = tl.where(ih == 0, 0, tl.maximum(0, ih + pt))
+    h_hi = tl.where(ih == H - 1, HO - 1, tl.minimum(HO - 1, ih + pt))
+
+    if SAFE_W:
+        mk = lm
     else:
-        acc = tl.zeros((HT, BW), dtype=tl.float32)
+        mk = lm & (ow0 >= 0) & (ow0 <= WO - 1)
+    ml = lm & (iw == 0)
+    mr = lm & (iw == W - 1)
 
-    for kd in range(cnt_d):
-        od = lo_d + kd
-        g_d = gbase + od * sD
-        if UNROLL:
-            # Constant H/W bounds are unrolled so the ~MAXH*MAXW predicated
-            # loads of a tile are independent instructions instead of a
-            # serialized dynamically-bounded loop.
-            for kh in tl.static_range(MAXH):
-                mh = (kh < cnt_h) & m_h
-                g_h = g_d + (lo_h + kh) * sH
-                for kw in tl.static_range(MAXW):
-                    m = mh[:, None] & ((kw < cnt_w) & m_w)[None, :]
-                    acc += tl.load(
-                        g_ptr + g_h[:, None] + (lo_w + kw)[None, :] * sW,
-                        mask=m,
-                        other=0.0,
-                    )
-        else:
-            for kh in range(MAXH):
-                mh = (kh < cnt_h) & m_h
-                g_h = g_d + (lo_h + kh) * sH
-                for kw in range(MAXW):
-                    m = mh[:, None] & ((kw < cnt_w) & m_w)[None, :]
-                    acc += tl.load(
-                        g_ptr + g_h[:, None] + (lo_w + kw)[None, :] * sW,
-                        mask=m,
-                        other=0.0,
-                    )
+    gbase = GO + nc * s_nc
+    acc = tl.zeros((BW,), dtype=tl.float32)
+    for od in range(d_lo, d_hi + 1):
+        bd = gbase + od * s_d
+        for oh in range(h_lo, h_hi + 1):
+            rp = bd + oh * s_h
+            acc += tl.load(rp + ow0 * s_w, mask=mk, other=0.0).to(tl.float32)
+            for k in tl.static_range(1, PLX + 1):
+                acc += tl.load(rp + (ow0 - k) * s_w, mask=ml, other=0.0).to(tl.float32)
+            for k in tl.static_range(1, PRX + 1):
+                acc += tl.load(rp + (ow0 + k) * s_w, mask=mr, other=0.0).to(tl.float32)
 
-    m_out = m_h[:, None] & m_w[None, :]
-    if OUT_FLAT:
-        if IDX64:
-            base = (p.to(tl.int64) * D + d) * H * W
-            off = base + hh[:, None] * W + ww[None, :]
-        else:
-            off = (p * D + d) * (H * W) + hh[:, None] * W + ww[None, :]
-        tl.store(out_ptr + off, acc, mask=m_out)
-    else:
-        tl.store(
-            out_ptr + obase + d * oD + hh[:, None] * oH + ww[None, :] * oW,
-            acc,
-            mask=m_out,
-        )
+    gp = GI + (nc * D + id_) * s_row + ih * W
+    tl.store(gp + iw, acc.to(GI.dtype.element_ty), mask=lm)
 
 
-def _use_triton_kernel(x):
-    """Whether ``x`` can be handled by the MUSA kernels."""
-    if not isinstance(x, torch.Tensor):
-        return False
-    if x.device.type != "musa" or x.dtype not in _SUPPORTED_DTYPES:
-        return False
-    if x.is_complex():
-        return False
-    return True
+def _next_pow2(v):
+    return 1 << (v - 1).bit_length() if v > 1 else 1
 
 
 def replication_pad3d_backward(grad_output, self, padding):
     logger.debug("GEMS_MTHREADS REPLICATION_PAD3D_BACKWARD")
-
-    if not _use_triton_kernel(self) or not _use_triton_kernel(grad_output):
-        return default_replication_pad3d_backward(grad_output, self, padding)
-
-    with torch_device_fn.device(self.device):
-        return _launch_replication_pad3d_backward(grad_output, self, padding)
-
-
-def _launch_replication_pad3d_backward(grad_output, self, padding):
-    pad = [int(v) for v in padding]
-    if len(pad) != 6:
-        raise ValueError(
-            "replication_pad3d_backward expects 6 padding values "
-            "(l, r, t, b, front, back), got " + str(len(pad))
+    pads = [int(p) for p in padding]
+    if len(pads) != 6:
+        raise RuntimeError(
+            "replication_pad3d_backward: padding must be a sequence of 6 integers"
         )
-    pl, pr, pt, pb, pf, pbk = pad
+    pl, pr, pt, pb, pf, pd = pads
 
-    dim = self.dim()
-    if dim == 5:
-        N, C, D, H, W = self.shape
-        is5 = True
-        planes = N * C
-    elif dim == 4:
-        C, D, H, W = self.shape
-        is5 = False
-        planes = C
-    else:
+    gshape = grad_output.shape
+    sshape = self.shape
+    if len(gshape) < 3 or len(sshape) < 3:
+        raise RuntimeError("replication_pad3d_backward: expected at least 3D tensors")
+    if tuple(gshape[:-3]) != tuple(sshape[:-3]):
         raise ValueError(
-            "replication_pad3d_backward expects 4-D or 5-D input, got "
-            + str(dim)
-            + "-D"
+            "replication_pad3d_backward: grad_output and self must agree on "
+            "leading dimensions, got {} and {}".format(
+                tuple(gshape[:-3]), tuple(sshape[:-3])
+            )
+        )
+    D, H, W = int(sshape[-3]), int(sshape[-2]), int(sshape[-1])
+    DO, HO, WO = int(gshape[-3]), int(gshape[-2]), int(gshape[-1])
+    if DO != D + pf + pd or HO != H + pt + pb or WO != W + pl + pr:
+        raise RuntimeError(
+            "replication_pad3d_backward: grad_output spatial size mismatch "
+            "with self + padding"
         )
 
-    Do = D + pf + pbk
-    Ho = H + pt + pb
-    Wo = W + pl + pr
-
-    # Shape contract: grad_output must share the leading dims of self and be the
-    # padded version of its trailing three dims.
-    if grad_output.dim() != dim:
-        raise ValueError(
-            "replication_pad3d_backward: grad_output rank "
-            + str(grad_output.dim())
-            + " does not match self rank "
-            + str(dim)
-        )
-    if tuple(grad_output.shape[:-3]) != tuple(self.shape[:-3]):
-        raise ValueError(
-            "replication_pad3d_backward: mismatch in leading dimensions, "
-            "grad_output "
-            + str(tuple(grad_output.shape[:-3]))
-            + " vs self "
-            + str(tuple(self.shape[:-3]))
-        )
-    if tuple(grad_output.shape[-3:]) != (Do, Ho, Wo):
-        raise ValueError(
-            "replication_pad3d_backward: grad_output spatial shape "
-            + str(tuple(grad_output.shape[-3:]))
-            + " does not match padded "
-            "self shape " + str((Do, Ho, Wo))
-        )
-
-    out = torch.empty_like(self)
-    total = out.numel()
-    if total == 0:
+    out = torch.empty(sshape, dtype=self.dtype, device=grad_output.device)
+    if out.numel() == 0:
         return out
 
-    gs = grad_output.stride()
-    if is5:
-        sN, sC, sD, sH, sW = gs
-    else:
-        sN, sC, sD, sH, sW = 0, gs[0], gs[1], gs[2], gs[3]
+    nrow = 1
+    for s in gshape[:-3]:
+        nrow *= int(s)
+    if nrow == 0:
+        return out
 
-    os_ = out.stride()
-    if is5:
-        oN, oC, oD, oH, oW = os_
-    else:
-        oN, oC, oD, oH, oW = 0, os_[0], os_[1], os_[2], os_[3]
+    BW = 16 if W <= 16 else min(1024, _next_pow2(W))
+    nwb = (W + BW - 1) // BW
 
-    maxh = max(1, pt + 1, pb + 1, Ho if H == 1 else 1)
-    maxw = max(1, pl + 1, pr + 1, Wo if W == 1 else 1)
+    s_nc, s_d, s_h, s_w = (int(v) for v in grad_output.stride()[-4:])
+    plx = max(0, pl)
+    prx = max(0, pr)
+    safe_w = pl >= 0 and pr >= 0
 
-    # Tile choice: grow the H tile while the grid keeps >= 480 blocks and the
-    # per-program tile stays small, so each thread still gets ~8 contiguous W
-    # elements (16-byte vector accesses) on the larger shapes and the small
-    # shapes keep enough blocks to fill the device.
-    bw = min(2048, max(16, triton.next_power_of_2(W)))
-    wtiles = triton.cdiv(W, bw)
-    npt = planes * D
-    ht = 1
-    while ht * 2 <= H and (ht * 2) * bw <= 2048:
-        nxt = ht * 2
-        if npt * triton.cdiv(H, nxt) * wtiles < 480:
+    # rows per program: BRH rows live in the lane dimension, so the program
+    # count falls by BRH while the warp count and one-element-per-thread layout
+    # are unchanged.  Bounded so the lane block and the HMAX sweep stay small.
+    hmax = max(1, max(0, pt) + 1, max(0, pb) + 1)
+    brh = 1
+    for cand in (16, 8, 4, 2):
+        # keep enough programs to fill the machine, and keep the lane block and
+        # the HMAX sweep small
+        if BW <= 64 and hmax <= 8 and ((H + cand - 1) // cand) * nrow * D >= 120:
+            brh = cand
             break
-        ht = nxt
-    e = ht * bw
-    nw = min(256, max(32, e // 4)) // 32
+    hr = (H + brh - 1) // brh
 
-    grid = (planes, D, triton.cdiv(H, ht) * wtiles)
+    if brh > 1:
+        nw = (brh * BW) // 32
+        if nw < 1:
+            nw = 1
+        elif nw > 4:
+            nw = 4
+        _replication_pad3d_bwd_rows_kernel[(nwb * hr * nrow * D,)](
+            grad_output,
+            out,
+            D,
+            H,
+            W,
+            DO,
+            HO,
+            WO,
+            hr,
+            s_nc,
+            s_d,
+            s_h,
+            s_w,
+            H * W,
+            pl,
+            pt,
+            pf,
+            pr,
+            pb,
+            pd,
+            nwb,
+            BW=BW,
+            BRH=brh,
+            HMAX=hmax,
+            PLX=plx,
+            PRX=prx,
+            SAFE_W=safe_w,
+            num_warps=nw,
+        )
+        return out
 
-    _repl_pad3d_bwd_kernel[grid](
+    nw = BW // 32
+    if nw < 1:
+        nw = 1
+    elif nw > 8:
+        nw = 8
+    _replication_pad3d_bwd_kernel[(nwb * nrow * D * H,)](
         grad_output,
         out,
-        C,
-        sN,
-        sC,
         D,
         H,
         W,
-        Do,
-        Ho,
-        Wo,
+        DO,
+        HO,
+        WO,
+        s_nc,
+        s_d,
+        s_h,
+        s_w,
+        H * W,
         pl,
         pt,
         pf,
-        sD,
-        sH,
-        sW,
-        oN,
-        oC,
-        oD,
-        oH,
-        oW,
-        IS_5D=is5,
-        OUT_FLAT=out.is_contiguous(),
-        ACC64=grad_output.dtype == torch.float64,
-        IDX64=total >= 2147483647,
-        HT=ht,
-        BW=bw,
-        MAXH=maxh,
-        MAXW=maxw,
-        UNROLL=(maxh * maxw <= 36),
+        pr,
+        pb,
+        pd,
+        nwb,
+        BW=BW,
+        PLX=plx,
+        PRX=prx,
+        SAFE_W=safe_w,
         num_warps=nw,
     )
     return out

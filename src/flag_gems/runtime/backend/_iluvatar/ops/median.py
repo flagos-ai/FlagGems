@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _RADIX_THRESHOLD = 2048  # use radix selection for n > this, bitonic sort below
 
@@ -180,6 +184,7 @@ def _nbytes(dtype):
 
 
 def median(inp):
+    logger.debug("GEMS_ILUVATAR MEDIAN")
     n = inp.numel()
     dtype = inp.dtype
     out = torch.empty((), dtype=dtype, device=inp.device)

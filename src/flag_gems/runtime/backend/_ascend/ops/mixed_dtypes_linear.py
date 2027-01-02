@@ -38,9 +38,13 @@ select unmasked loads and stores; the masked form is kept for the smaller
 correctness shapes that do not divide.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _ACT_MAP = {"none": 0, None: 0, "relu": 1, "silu": 2}
 
@@ -294,6 +298,7 @@ def _pick_blocks(M, N, K, int4):
 
 
 def mixed_dtypes_linear(input, weight, scale, bias=None, activation=None):
+    logger.debug("GEMS_ASCEND MIXED_DTYPES_LINEAR")
     assert input.dtype in (
         torch.float16,
         torch.bfloat16,

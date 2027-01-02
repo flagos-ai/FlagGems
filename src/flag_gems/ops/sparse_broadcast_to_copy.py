@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 def sparse_broadcast_to_copy(self, size, out=None):
-    logger.debug("GEMS SPARSE BROADCAST TO COPY")
+    logger.debug("GEMS SPARSE_BROADCAST_TO_COPY BROADCAST TO COPY")
     result = sparse_broadcast_to(self, size)
     if out is not None:
         out.copy_(result)

@@ -50,7 +50,10 @@ def _ppu_baddbmm_forward(bias, A, B, beta, alpha):
         dtype=A.dtype,
         device=A.device,
     )
-    return _dispatch_ppu_bmm(A, B, out, bias=bias, alpha=alpha, beta=beta)
+    routed = _dispatch_ppu_bmm(A, B, out, bias=bias, alpha=alpha, beta=beta)
+    if routed is not None:
+        return routed
+    return _generic_baddbmm_out(bias, A, B, beta=beta, alpha=alpha, out=out)
 
 
 class _PPUBaddbmmFunction(BaddbmmFunction):
@@ -74,14 +77,9 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
     if _can_use_ppu_baddbmm(bias, A, B, out):
         if _output_overlaps_inputs(out, bias, A, B):
             return out.copy_(baddbmm(bias, A, B, beta=beta, alpha=alpha))
-        return _dispatch_ppu_bmm(
-            A,
-            B,
-            out,
-            bias=bias,
-            alpha=alpha,
-            beta=beta,
-        )
+        routed = _dispatch_ppu_bmm(A, B, out, bias=bias, alpha=alpha, beta=beta)
+        if routed is not None:
+            return routed
     return _generic_baddbmm_out(bias, A, B, beta=beta, alpha=alpha, out=out)
 
 

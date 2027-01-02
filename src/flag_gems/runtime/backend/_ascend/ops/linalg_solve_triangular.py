@@ -26,9 +26,10 @@ Design (v0.2, see version log 2026_08_27_linalg_solve_triangular_v0_2_log.md):
     Without the cap a large batched or wide-RHS solve ran the row loop against
     a stale X and returned wrong values in a run-dependent pattern; see
     _num_cores for the measurements.
-  - GEMM updates use the ascend mm (runtime/backend/_ascend/ops/mm.py), which
-    works on NPU (avoids the generic mm's SPLIT_K issue) and is contribution
-    compliant.  The update subtraction is a dedicated Triton kernel (sub2d).
+  - GEMM updates use the ascend mm (runtime/backend/_ascend/ops/mm.py) when the
+    toolchain can compile it.  On toolchains whose bishengir rejects mm's dot
+    hints (CANN 9.2.1), a local hint-free GEMM fused with the subtraction takes
+    over for the rest of the process.
   - Contribution guide (docs/contribution/overview.md): no PyTorch computation
     ops in host functions; only data-init functions and FlagGems/Triton ops.
     Forward and backward avoid torch.matmul / torch.linalg.* / torch.triu /
@@ -42,6 +43,11 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    from triton.compiler.errors import MLIRCompilationError
+except Exception:
+    MLIRCompilationError = None
+
 from flag_gems.utils import get_device_properties, libentry
 
 from .mm import mm as _mm
@@ -50,6 +56,14 @@ logger = logging.getLogger(__name__)
 
 BLOCK_SIZE: tl.constexpr = 64
 SLIDE_SIZE: tl.constexpr = 64
+
+# Set when the ascend mm cannot be compiled on this toolchain: its dot hints
+# produce IR the bundled bishengir rejects (CANN 9.2.1). The local GEMM stays
+# in use for the rest of the process.
+_MM_BROKEN = False
+_MM_ERRORS = (
+    (MLIRCompilationError,) if MLIRCompilationError is not None else (Exception,)
+)
 
 # Fallback for the vector-core count when the device properties are unavailable.
 _DEFAULT_CORES = 40
@@ -161,6 +175,66 @@ def trsm_diag_single_kernel(
             tl.debug_barrier()
 
 
+GEMM_BLOCK_M: tl.constexpr = 64
+GEMM_BLOCK_N: tl.constexpr = 64
+GEMM_BLOCK_K: tl.constexpr = 64
+
+
+@libentry()
+@triton.jit
+def trsm_gemm_kernel(
+    A_ptr,
+    B_ptr,
+    C_ptr,
+    M,
+    N,
+    K,
+    sa_b,
+    sa_m,
+    sa_k,
+    sb_b,
+    sb_m,
+    sb_k,
+    sc_b,
+    sc_m,
+    sc_n,
+    SUBTRACT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """C = A @ B, or C -= A @ B when SUBTRACT.
+
+    Plain Triton dot, so the IR stays free of the TLE dot hints that the CANN
+    9.2.1 bishengir cannot deserialize (the same bytecode failure that hits the
+    ascend mm on that toolchain).
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_b = tl.program_id(2)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for k0 in range(0, tl.cdiv(K, BLOCK_K)):
+        offs_k = k0 * BLOCK_K + tl.arange(0, BLOCK_K)
+        a = tl.load(
+            A_ptr + pid_b * sa_b + offs_m[:, None] * sa_m + offs_k[None, :] * sa_k,
+            mask=(offs_m < M)[:, None] & (offs_k < K)[None, :],
+            other=0.0,
+        )
+        b = tl.load(
+            B_ptr + pid_b * sb_b + offs_k[:, None] * sb_m + offs_n[None, :] * sb_k,
+            mask=(offs_k < K)[:, None] & (offs_n < N)[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(a, b, acc)
+    c_offsets = C_ptr + pid_b * sc_b + offs_m[:, None] * sc_m + offs_n[None, :] * sc_n
+    c_mask = (offs_m < M)[:, None] & (offs_n < N)[None, :]
+    if SUBTRACT:
+        acc = tl.load(c_offsets, mask=c_mask, other=0.0) - acc
+    tl.store(c_offsets, acc.to(C_ptr.dtype.element_ty), mask=c_mask)
+
+
 def _solve_diag_block(A, X, k, row_start, row_end, upper, unitriangular):
     batch = A.shape[0]
     n_col = triton.cdiv(k, SLIDE_SIZE)
@@ -186,27 +260,81 @@ def _solve_diag_block(A, X, k, row_start, row_end, upper, unitriangular):
     )
 
 
-def _sub_view(X_view, update):
-    """X_view = X_view - update via flag_gems.sub.
+def _gemm(a, b, c, subtract):
+    """Launch trsm_gemm_kernel over (M tiles, N tiles, batch)."""
+    batch, M, K = a.shape
+    N = b.shape[2]
+    if M == 0 or N == 0 or K == 0:
+        return
+    grid = (
+        triton.cdiv(M, GEMM_BLOCK_M),
+        triton.cdiv(N, GEMM_BLOCK_N),
+        batch,
+    )
+    trsm_gemm_kernel[grid](
+        a,
+        b,
+        c,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        a.stride(2),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        SUBTRACT=subtract,
+        BLOCK_M=GEMM_BLOCK_M,
+        BLOCK_N=GEMM_BLOCK_N,
+        BLOCK_K=GEMM_BLOCK_K,
+    )
 
-    A custom Triton elementwise sub kernel was measured to corrupt the
-    top-left region for certain shapes on triton-ascend 3.2.0 (same class of
-    backend issue as the general impl's first-columns bug); the library's
-    pointwise op is correct and contribution compliant.
-    """
+
+def _sub_view(X_view, update):
+    """X_view = X_view - update via flag_gems.sub."""
+    # Deferred import: flag_gems.ops is heavy and can be circular at import time.
     from flag_gems.ops import sub
 
     return sub(X_view, update)
 
 
+def _update_block(A_view, X1_view, X2_view):
+    """X2 -= A_view @ X1_view for every batch item.
+
+    Prefer the tuned ascend mm; when this toolchain cannot compile it, fall back
+    to the local hint-free GEMM (fused with the subtraction) for the process.
+    """
+    global _MM_BROKEN
+    if not _MM_BROKEN:
+        try:
+            for b in range(A_view.shape[0]):
+                update = _mm(A_view[b], X1_view[b])
+                X2_view[b].copy_(_sub_view(X2_view[b], update))
+            return
+        except _MM_ERRORS:
+            _MM_BROKEN = True
+    _gemm(A_view, X1_view, X2_view, True)
+
+
 def _mm_batched(a, b):
-    """(batch, M, K) x (batch, K, N) -> (batch, M, N) via ascend mm."""
+    """(batch, M, K) x (batch, K, N) -> (batch, M, N) in fp32."""
+    global _MM_BROKEN
     batch = a.shape[0]
     M = a.shape[1]
     N = b.shape[2]
     out = torch.empty((batch, M, N), device=a.device, dtype=torch.float32)
-    for i in range(batch):
-        out[i] = _mm(a[i], b[i])
+    if not _MM_BROKEN:
+        try:
+            for i in range(batch):
+                out[i] = _mm(a[i], b[i])
+            return out
+        except _MM_ERRORS:
+            _MM_BROKEN = True
+    _gemm(a, b, out, False)
     return out
 
 
@@ -258,12 +386,11 @@ def _blocked_trsm_impl(A, B, upper, unitriangular):
         for i_start, i_end in reversed(blocks):
             _solve_diag_block(A, X, k, i_start, i_end, True, unitriangular)
             if i_start > 0:
-                for b in range(batch):
-                    update = _mm(
-                        A[b, :i_start, i_start:i_end],
-                        X[b, i_start:i_end, :],
-                    )
-                    X[b, :i_start, :] = _sub_view(X[b, :i_start, :], update)
+                _update_block(
+                    A[:, :i_start, i_start:i_end],
+                    X[:, i_start:i_end, :],
+                    X[:, :i_start, :],
+                )
     else:
         for i in range(0, n, BLOCK_SIZE):
             i_end = min(i + BLOCK_SIZE, n)
@@ -271,12 +398,11 @@ def _blocked_trsm_impl(A, B, upper, unitriangular):
             _solve_diag_block(A, X, k, i, i_end, False, unitriangular)
 
             if i_end < n:
-                for b in range(batch):
-                    update = _mm(
-                        A[b, i_end:, i:i_end],
-                        X[b, i:i_end, :],
-                    )
-                    X[b, i_end:, :] = _sub_view(X[b, i_end:, :], update)
+                _update_block(
+                    A[:, i_end:, i:i_end],
+                    X[:, i:i_end, :],
+                    X[:, i_end:, :],
+                )
 
     return X.reshape(*batch_shape, n, k)
 

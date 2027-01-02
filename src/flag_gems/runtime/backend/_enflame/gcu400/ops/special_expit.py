@@ -68,7 +68,7 @@ def _choose_block(N_total, itemsize):
 
 
 def special_expit(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_EXPIT_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_EXPIT")
     inp = A if A.is_contiguous() else A.contiguous()
     # aten's expit returns float32 for integer / bool inputs; the common implementation guarantees this with
     # INT_TO_FLOAT

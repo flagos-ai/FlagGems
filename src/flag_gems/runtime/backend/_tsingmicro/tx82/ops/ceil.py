@@ -29,7 +29,7 @@ def ceil_func(x):
 
 
 def ceil(A):
-    logger.debug("GEMS_TSINGMICRO CEIL")
+    logger.debug("GEMS_TSINGMICRO_TX82 CEIL")
     return ceil_func(A)
 
 
@@ -42,6 +42,6 @@ def ceil_out(A, *, out=None):
 
 
 def ceil_(A):
-    logger.debug("GEMS_TSINGMICRO CEIL_")
+    logger.debug("GEMS_TSINGMICRO_TX82 CEIL_")
     ceil_func(A, out0=A)
     return A

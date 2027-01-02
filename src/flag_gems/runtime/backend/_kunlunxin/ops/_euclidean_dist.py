@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._euclidean_dist import _euclidean_dist as _generic_euclidean_dist
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -79,6 +80,10 @@ def _euclidean_dist_mm_kernel(
 
 def _euclidean_dist(x1, x2):
     logger.debug("GEMS_KUNLUNXIN _EUCLIDEAN_DIST")
+
+    if x1.ndim != 2 or x2.ndim != 2:
+        # Batched and broadcast inputs follow the generic implementation.
+        return _generic_euclidean_dist(x1, x2)
 
     assert x1.ndim == 2, "x1 must be a 2D tensor"
     assert x2.ndim == 2, "x2 must be a 2D tensor"

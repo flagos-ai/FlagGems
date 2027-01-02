@@ -17,20 +17,144 @@ import logging
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.kernel_utils import strided_offset
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+# INT_TO_FLOAT matches ATen: integral inputs promote to the default float dtype
+# (torch.special.erfcx(int8) -> float32).  ATen's own erfcx dispatches only
+# float32/float64, so float inputs keep their dtype and the kernel computes at
+# the input precision via libdevice erfcx.
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def special_erfcx_func(x):
+    # INT_TO_FLOAT promotes integral *outputs* but the kernel still receives the
+    # raw int payload, so cast non-float loads to float32 for libdevice erfcx
+    # (fp32/fp64 only).  float64 keeps its precision via the compile-time branch.
+    if x.dtype.is_int():
+        xf = x.to(tl.float32)
+    else:
+        xf = x
     # Use libdevice erfcx for accurate computation
-    return tl_extra_shim.erfcx(x)
+    return tl_extra_shim.erfcx(xf)
+
+
+# Fused backward: d/dx erfcx(x) = 2 * x * erfcx(x) - 2 / sqrt(pi)
+# Kernel takes the incoming gradient first, followed by the saved tensors.
+@triton.jit
+def _special_erfcx_derivative(grad, x, result):
+    return (2.0 * x * result - 1.1283791670955126) * grad
+
+
+@triton.jit
+def _special_erfcx_backward_kernel(
+    grad_ptr,
+    x_ptr,
+    result_ptr,
+    out_ptr,
+    n,
+    shape: tl.constexpr,
+    grad_stride: tl.constexpr,
+    x_stride: tl.constexpr,
+    result_stride: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    start = tl.program_id(0).to(tl.int64) * BLOCK
+    for base in range(start, n, tl.num_programs(0) * BLOCK):
+        idx = base + tl.arange(0, BLOCK)
+        mask = idx < n
+        grad_offset = (
+            idx if grad_stride is None else strided_offset(idx, shape, grad_stride)
+        )
+        grad = tl.load(grad_ptr + grad_offset, mask, other=0.0)
+        x_offset = idx if x_stride is None else strided_offset(idx, shape, x_stride)
+        x = tl.load(x_ptr + x_offset, mask, other=0.0)
+        result_offset = (
+            idx if result_stride is None else strided_offset(idx, shape, result_stride)
+        )
+        result = tl.load(result_ptr + result_offset, mask, other=0.0)
+        tl.store(out_ptr + idx, _special_erfcx_derivative(grad, x, result), mask)
+
+
+def _special_erfcx_backward(grad, x, result):
+    out = torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
+    n = grad.numel()
+    if n:
+        with torch_device_fn.device(grad.device):
+            # Grid-stride over 1K tiles to respect the 65535-program limit.
+            _special_erfcx_backward_kernel[(min(triton.cdiv(n, 1024), 65535),)](
+                grad,
+                x,
+                result,
+                out,
+                n,
+                tuple(grad.shape),
+                None if grad.is_contiguous() else grad.stride(),
+                None if x.is_contiguous() else x.stride(),
+                None if result.is_contiguous() else result.stride(),
+                1024,
+            )
+    return out
+
+
+@pointwise_dynamic(num_outputs=2, promotion_methods=[(0, "DEFAULT"), (0, "DEFAULT")])
+@triton.jit
+def _special_erfcx_double_backward(gg, grad, x, result):
+    scale = 2.0 * grad * gg
+    return scale * result, scale * x
+
+
+class _SpecialErfcxBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, x, result):
+        ctx.save_for_backward(grad, x, result)
+        return _special_erfcx_backward(grad, x, result)
+
+    @staticmethod
+    def backward(ctx, gg):
+        grad, x, result = ctx.saved_tensors
+        gg = gg.resolve_neg()
+        dg = _special_erfcx_backward(gg, x, result) if ctx.needs_input_grad[0] else None
+        dx, dy = _special_erfcx_double_backward(gg, grad, x, result)
+        return dg, dx, dy
+
+
+class _SpecialErfcxFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = special_erfcx_func(x)
+        ctx.save_for_backward(x, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, result = ctx.saved_tensors
+        grad = grad.resolve_neg()
+        if torch.is_grad_enabled():
+            return _SpecialErfcxBackward.apply(grad, x, result)
+        return _special_erfcx_backward(grad, x, result)
 
 
 def special_erfcx(x):
     logger.debug("GEMS SPECIAL_ERFCX")
-    assert x.dtype == torch.float32, "special_erfcx only supports float32"
+    # ATen's erfcx dispatches only float32/float64 (fp16/bf16/fp8 raise
+    # NotImplementedError); integral inputs are promoted to float32 by
+    # INT_TO_FLOAT inside the kernel, so they pass through here.
+    assert x.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    ), "special_erfcx only supports float32/float64 and integer dtypes"
+    x = x.resolve_neg()
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _SpecialErfcxFunction.apply(x)
     return special_erfcx_func(x)
+
+
+special_erfcx.attaches_autograd = True

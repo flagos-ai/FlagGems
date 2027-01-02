@@ -30,10 +30,17 @@ class AdaptiveMaxPool2dBenchmark(base.Benchmark):
         ]
         self.shape_desc = "N, C, H, W, OUT_H, OUT_W"
 
-    def get_input_iter(self, cur_dtype) -> Generator:
-        for n, c, h, w, out_h, out_w in self.shapes:
-            inp = torch.randn((n, c, h, w), dtype=cur_dtype, device=self.device)
-            yield inp, (out_h, out_w)
+    def get_case_iter(self, dtype) -> Generator:
+        for ordinal, (n, c, h, w, out_h, out_w) in enumerate(self.shapes):
+            plan = consts.BenchmarkCasePlan(
+                shape={"input": (n, c, h, w)},
+                params={"output_size": (out_h, out_w), "layout": "contiguous"},
+            )
+            yield self._case_from_plan(dtype, ordinal, plan)
+
+    def build_inputs(self, case: consts.BenchmarkCaseSpec):
+        inp = torch.randn(case.shape["input"], dtype=case.dtype, device=self.device)
+        return inp, case.params["output_size"]
 
 
 @pytest.mark.adaptive_max_pool2d

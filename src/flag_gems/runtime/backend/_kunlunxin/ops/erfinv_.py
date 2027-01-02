@@ -15,10 +15,9 @@
 """Kunlunxin erfinv_ (aten::erfinv_) vendor override.
 
 The in-place variant shares the exact same kernel entry as erfinv (see
-`erfinv.py`): the previous libdevice-based kernel here (~0.4x dtype-equal)
-has been superseded by the Chebyshev-24/Clenshaw (fp32) and shifted-power-
-basis Horner (fp16/bf16) polynomial kernel introduced with erfinv.  This
-module only keeps the `erfinv_` name bound for `ops/__init__.py`.
+`erfinv.py`): the full-domain -log(1 - x^2) formulation with minimax
+polynomial tails and the raw-int16 bf16 path.  This module only keeps the
+`erfinv_` name bound for `ops/__init__.py`.
 """
 
 from .erfinv import erfinv_  # noqa: F401

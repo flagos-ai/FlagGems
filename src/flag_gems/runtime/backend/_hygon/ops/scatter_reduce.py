@@ -1218,12 +1218,12 @@ def _scatter_reduce(inp, dim, index, src, reduce, include_self):
 
 
 def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_HYGON SCATTER_REDUCE_TWO")
+    logger.debug("GEMS_HYGON SCATTER_REDUCE")
     return _scatter_reduce(inp, dim, index, src, reduce, include_self)
 
 
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_HYGON SCATTER_REDUCE_TWO_")
+    logger.debug("GEMS_HYGON SCATTER_REDUCE_")
     if reduce == "prod" and _can_use_linked_product(inp, dim, index, src, inp):
         return _scatter_reduce_linked_product(inp, index, src, include_self, result=inp)
     if _can_use_small_reduction(inp, dim, index, src, reduce, inp):

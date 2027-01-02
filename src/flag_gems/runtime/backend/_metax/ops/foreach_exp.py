@@ -31,9 +31,13 @@ Dispatch:
     (exp(a)*(cos b + i sin b)).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -566,6 +570,7 @@ def _extract(args, kwargs):
 
 
 def foreach_exp(*args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_EXP")
     self = _extract(args, kwargs)
 
     if isinstance(self, torch.Tensor):

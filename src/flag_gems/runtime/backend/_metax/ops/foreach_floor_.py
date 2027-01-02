@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton import knobs as _knobs
 from triton.runtime import driver as _tr_driver
+
+logger = logging.getLogger(__name__)
 
 # tl.math.floor exists across Triton 2.x/3.x; tl.floor is the newer core alias.
 try:
@@ -496,6 +500,7 @@ def _as_list(args, kwargs):
 
 
 def foreach_floor_(*args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_FLOOR_")
     tensors = _as_list(args, kwargs)
     n = len(tensors)
     if n == 0:

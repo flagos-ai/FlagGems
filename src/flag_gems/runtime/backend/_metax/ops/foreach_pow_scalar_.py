@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tld
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # aten::_foreach_pow_.Scalar semantics (pow_tensor_scalar_kernel_impl, CUDA):
@@ -323,6 +327,7 @@ def _launch_strided(t, fe, mode, f32, block, warps):
 
 
 def foreach_pow_scalar_(self, exponent):
+    logger.debug("GEMS_METAX FOREACH_POW_SCALAR_")
     if self is None:
         return None
     if isinstance(self, (list, tuple)):

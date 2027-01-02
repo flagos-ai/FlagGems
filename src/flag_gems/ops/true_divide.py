@@ -20,20 +20,38 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.div import true_divide as _div_true_divide
+from flag_gems.runtime import device
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 
 logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
+if device.vendor_name == "metax":
+    # The 4/5-D strided tile at BLOCK=4096 exceeds the C550 per-thread
+    # private-memory limit (kernel request 6-7 KB/thread vs the 4 KB system
+    # cap), so the launch fails with "memory size or pointer value too large
+    # to fit in 32 bit". 2048 fits with headroom for NDIM=8 stride math.
+    _BLOCK = 2048
 _NUM_WARPS = 1
 _MAX_DIMS = 8
 _MAX_GRID = 65535
 _INT32_MAX = 2**31 - 1
 
-# Fixed launch shape: 16384 elements per program on a persistent 48-program
-# grid, num_warps=1.  The previous autotune search only offered num_warps 4/8,
-# which costs 2-3x on this streaming kernel.
-_FLAT_BLOCK = 16384
-_FLAT_CTAS = 48
+# Fixed launch shape. The persistent 48-program / num_warps=1 grid is tuned
+# for NVIDIA; on MetaX C550 the same shape costs 2.4 ms vs aten's 0.14 ms on
+# a 4096x4096 fp32 tile (ratio 0.06): 48 CTAs is far below the device's
+# occupancy and num_warps=1 starves memory parallelism. A work-stealing grid
+# with 2048-element tiles, num_warps=4 and a larger CTA cap lands within 3-6%
+# of aten across the benchmark shapes (0.4x on 4K elements, 0.9-1.0x from
+# 16M elements up).
+if device.vendor_name == "metax":
+    _FLAT_BLOCK = 2048
+    _FLAT_CTAS = 1024
+    _FLAT_WARPS = 4
+else:
+    _FLAT_BLOCK = 16384
+    _FLAT_CTAS = 48
+    _FLAT_WARPS = 1
 
 _FLOAT_DTYPES = {
     torch.float16,
@@ -290,7 +308,7 @@ def run(self, other, *, out=None):
             INT64=n > _INT32_MAX,
             BLOCK=blk,
             NUM_CTAS=_FLAT_CTAS,
-            num_warps=1,
+            num_warps=_FLAT_WARPS,
         )
         return dest
 
@@ -321,15 +339,40 @@ def run(self, other, *, out=None):
     return dest
 
 
+def _true_divide_tensor_tensor(A, B):
+    """Tensor/tensor forward without the autograd bridge.
+
+    ``DivFunction.forward`` calls this directly so the autograd wrapper does
+    not re-enter itself.
+    """
+    return run(A, B)
+
+
 def true_divide(A, B):
     """Canonical Tensor overload for element-wise true division."""
     logger.debug("GEMS TRUE_DIVIDE")
+    A, B = normalize_binary_devices(A, B)
     if (isinstance(A, torch.Tensor) and A.is_complex()) or (
         isinstance(B, torch.Tensor) and B.is_complex()
     ):
         return _div_true_divide(A, B)
     if not isinstance(A, torch.Tensor) and not isinstance(B, torch.Tensor):
         return torch.tensor(A / B)
+    # This Torch build has no standalone ``aten::div_backward`` schema, so
+    # differentiable *tensor/tensor* inputs are routed through the FlagGems
+    # ``autograd.Function`` bridge to reach the Triton backward kernel
+    # (the deg2rad_backward pattern merged in #9331). Scalar operands,
+    # complex inputs and non-differentiable calls keep their previous
+    # behaviour (ATen's own DivBackward0 covers the scalar case).
+    if (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.requires_grad or B.requires_grad)
+        and torch.is_grad_enabled()
+    ):
+        from flag_gems.ops.div_backward import DivFunction
+
+        return DivFunction.apply(A, B)
     return run(A, B)
 
 

@@ -17,7 +17,12 @@ import torch
 
 import flag_gems
 
-from .accuracy_utils import FLOAT_DTYPES, gems_assert_close, to_reference
+from .accuracy_utils import (
+    FLOAT_DTYPES,
+    gems_assert_close,
+    gems_assert_equal,
+    to_reference,
+)
 from .conftest import QUICK_MODE
 
 FLOAT_DTYPES = [torch.float32] if QUICK_MODE else FLOAT_DTYPES
@@ -177,3 +182,216 @@ def test_avg_pool3d_backward(
     gems_assert_close(
         res_inp_grad, ref_inp_grad, dtype, reduce_dim=kernel_volume * kernel_volume
     )
+
+
+@pytest.mark.avg_pool3d
+@pytest.mark.parametrize(
+    "shape, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override",
+    AVGPOOL3D_CONFIGS,
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name in ("cambricon", "sunrise"),
+    reason="Issue #7797: vendor avg_pool3d forward still assumes 5D; tracked by #7799",
+)
+def test_avg_pool3d_unbatched(
+    shape,
+    kernel_size,
+    stride,
+    padding,
+    ceil_mode,
+    count_include_pad,
+    divisor_override,
+    dtype,
+):
+    # Drop the batch dim: ATen accepts (C, D, H, W) for avg_pool3d and returns a
+    # 4D tensor (Issue #7797).
+    inp = torch.randn(shape[1:], dtype=dtype, device=flag_gems.device)
+    ref_inp = to_reference(inp, True)
+
+    ref_out = torch.ops.aten.avg_pool3d(
+        ref_inp,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        ceil_mode=ceil_mode,
+        count_include_pad=count_include_pad,
+        divisor_override=divisor_override,
+    )
+
+    res_out = flag_gems.avg_pool3d(
+        inp,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        ceil_mode=ceil_mode,
+        count_include_pad=count_include_pad,
+        divisor_override=divisor_override,
+    )
+
+    assert res_out.shape == ref_out.shape
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.parametrize(
+    "shape, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override",
+    AVGPOOL3D_CONFIGS,
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name in ("cambricon", "hygon", "iluvatar", "metax", "sunrise"),
+    reason="Issue #7797: vendor avg_pool3d_backward still assumes 5D; tracked by #7799",
+)
+def test_avg_pool3d_backward_unbatched(
+    shape,
+    kernel_size,
+    stride,
+    padding,
+    ceil_mode,
+    count_include_pad,
+    divisor_override,
+    dtype,
+):
+    if flag_gems.vendor_name == "kunlunxin" and ceil_mode:
+        pytest.skip(
+            "torch_xmlir XPU native avg_pool3d_backward does not support ceil_mode"
+        )
+    inp = torch.randn(
+        shape[1:], dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    ref_inp = to_reference(inp, True)
+
+    ref_out = torch.ops.aten.avg_pool3d(
+        ref_inp,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        ceil_mode=ceil_mode,
+        count_include_pad=count_include_pad,
+        divisor_override=divisor_override,
+    )
+    out_grad = torch.randn_like(ref_out, dtype=inp.dtype, device=flag_gems.device)
+    ref_out_grad = to_reference(out_grad, True)
+    ref_inp_grad = torch.ops.aten.avg_pool3d_backward(
+        ref_out_grad,
+        ref_inp,
+        kernel_size,
+        stride,
+        padding,
+        ceil_mode,
+        count_include_pad,
+        divisor_override,
+    )
+
+    res_inp_grad = flag_gems.avg_pool3d_backward(
+        out_grad,
+        inp,
+        kernel_size,
+        stride,
+        padding,
+        ceil_mode,
+        count_include_pad,
+        divisor_override,
+    )
+
+    assert res_inp_grad.shape == ref_inp_grad.shape
+    if isinstance(kernel_size, int):
+        kd = kh = kw = kernel_size
+    else:
+        kd, kh, kw = kernel_size
+    kernel_volume = kd * kh * kw
+    gems_assert_close(
+        res_inp_grad, ref_inp_grad, dtype, reduce_dim=kernel_volume * kernel_volume
+    )
+
+
+@pytest.mark.avg_pool3d_backward
+def test_avg_pool3d_backward_rejects_batched_grad_for_unbatched_input():
+    inp = torch.randn(2, 7, 9, 11, device=flag_gems.device)
+    grad = torch.randn(1, 2, 3, 4, 5, device=flag_gems.device)
+
+    with pytest.raises(ValueError):
+        flag_gems.avg_pool3d_backward(grad, inp, 2, 2, 0, False, True, None)
+
+
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend override")
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_avg_pool3d_backward_ascend_strided_grad(dtype):
+    # Asymmetric pools with ceil mode exercise both window truncation and
+    # independent physical strides on the input and output gradients.
+    inp = torch.randn((2, 5, 7, 9, 3), dtype=dtype, device=flag_gems.device).permute(
+        0, 4, 1, 2, 3
+    )
+    params = ((2, 3, 4), (3, 2, 3), (0, 1, 1), True, False, None)
+    ref_inp = to_reference(inp, True)
+    ref_out = torch.ops.aten.avg_pool3d.default(ref_inp, *params)
+    *prefix, width = ref_out.shape
+    grad = torch.randn((*prefix, 2 * width), dtype=dtype, device=flag_gems.device)[
+        ..., 1::2
+    ]
+    expected = torch.ops.aten.avg_pool3d_backward.default(
+        to_reference(grad, True), ref_inp, *params
+    )
+    actual = flag_gems.avg_pool3d_backward(grad, inp, *params)
+    gems_assert_close(actual, expected, dtype, reduce_dim=24**2)
+
+
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend override")
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("stride", [None, []])
+@pytest.mark.parametrize(
+    "padding, ceil_mode", [((0, 0, 0), False), ((0, 1, 1), False), ((0, 1, 1), True)]
+)
+@pytest.mark.parametrize(
+    "shape,kernel",
+    [
+        ((2, 5, 7, 19, 137), (2, 3, 4)),
+        ((4, 128, 17, 33, 65), (3, 3, 3)),  # Odd plane boundaries after 2**24.
+    ],
+)
+def test_avg_pool3d_backward_default_stride(
+    dtype, stride, padding, ceil_mode, shape, kernel
+):
+    """Empty and omitted strides use the kernel size, including partial tiles."""
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    args = (kernel, [], padding, ceil_mode, False, None)
+    ref_inp = to_reference(inp, True)
+    pooled = torch.ops.aten.avg_pool3d.default(ref_inp, *args)
+    grad = torch.randn(pooled.shape, dtype=dtype, device=inp.device)
+    inp_before = to_reference(inp).clone()
+    grad_before = to_reference(grad).clone()
+    expected = torch.ops.aten.avg_pool3d_backward.default(
+        to_reference(grad, True), ref_inp, *args
+    )
+    result = flag_gems.avg_pool3d_backward(grad, inp, kernel, stride, *args[2:])
+    assert result.shape == inp.shape and result.stride() == inp.stride()
+    assert result.data_ptr() not in (inp.data_ptr(), grad.data_ptr())
+    gems_assert_close(result, expected, dtype, reduce_dim=24**2)
+    gems_assert_equal(inp, inp_before)
+    gems_assert_equal(grad, grad_before)
+
+
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend override")
+def test_avg_pool3d_backward_aliased_operands(caplog):
+    """The identity window must return independent storage even for aliased inputs."""
+    from .accuracy_utils import gems_log_logger, gems_log_prefix
+
+    inp = torch.randn((3, 5, 7, 9), device=flag_gems.device)
+    before = to_reference(inp).clone()
+    op = flag_gems.avg_pool3d_backward
+    with caplog.at_level("DEBUG", logger=gems_log_logger(op)):
+        result = op(inp, inp, 1, [], 0, False, True, None)
+    assert f"{gems_log_prefix(op)} AVG_POOL3D_BACKWARD" in caplog.text
+    assert result.data_ptr() != inp.data_ptr()
+    gems_assert_equal(inp, before)
+    gems_assert_equal(result, before)

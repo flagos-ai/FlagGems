@@ -117,7 +117,7 @@ def count_nonzero_combin_kernel(
 
 
 def count_nonzero(x, dim=None):
-    logger.debug("GEMS_ENFLAME COUNT_NONZERO")
+    logger.debug("GEMS_ENFLAME_GCU300 COUNT_NONZERO")
     if dim is not None:
         assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
         if dim < 0:

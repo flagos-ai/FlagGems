@@ -37,9 +37,13 @@ Reference semantics reproduced (verified against torch.pinverse on this target):
     NotImplementedError (a subclass of RuntimeError, which is what ATen raises).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -497,6 +501,7 @@ def _sweeps_for(c):
 
 
 def pinverse(self, rcond=1e-15):
+    logger.debug("GEMS_ILUVATAR PINVERSE")
     inp = self
     if not isinstance(inp, torch.Tensor):
         raise NotImplementedError(

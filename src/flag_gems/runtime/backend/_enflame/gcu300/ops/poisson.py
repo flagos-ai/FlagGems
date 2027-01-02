@@ -164,7 +164,7 @@ def poisson(input, generator=None):
     Returns:
         Tensor: output tensor with Poisson samples
     """
-    logger.debug("GEMS_ENFLAME POISSON")
+    logger.debug("GEMS_ENFLAME_GCU300 POISSON")
 
     assert input.dtype in (
         torch.float16,

@@ -7,6 +7,7 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.standard_gamma_grad
+@pytest.mark.underscore_standard_gamma_grad
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
 def test_standard_gamma_grad(shape, dtype):

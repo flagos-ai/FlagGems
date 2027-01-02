@@ -29,7 +29,7 @@ def logical_and_func(x, y):
 
 
 def logical_and(A, B):
-    logger.debug("GEMS_TSINGMICRO LOGICAL_AND")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOGICAL_AND")
     return logical_and_func(A, B)
 
 
@@ -40,6 +40,6 @@ def logical_and_func_(x, y):
 
 
 def logical_and_(A, B):
-    logger.debug("GEMS_TSINGMICRO LOGICAL_AND_")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOGICAL_AND_")
     logical_and_func_(A, B, out0=A)
     return A

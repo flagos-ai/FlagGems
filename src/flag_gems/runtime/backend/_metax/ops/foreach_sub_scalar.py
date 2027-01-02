@@ -24,9 +24,13 @@ program). The launch-bound small-tensor workloads were paying ~4.9 us of host la
 overhead per tensor while their streaming work is a few microseconds.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _MAX_DIMS = 8
@@ -544,6 +548,7 @@ def _launch_slot_group(chunk, scalar, is_int):
 
 
 def foreach_sub_scalar(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_SUB_SCALAR")
     if not isinstance(self, (list, tuple)):
         raise TypeError(
             "_foreach_sub() received an invalid combination of arguments - got ("

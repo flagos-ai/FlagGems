@@ -35,9 +35,13 @@ the per-tensor kernels.
 is bit-identical to ATen after rounding but avoids the out-of-line sinf call.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _MAX_RANK = 8
@@ -603,6 +607,7 @@ def _normalize(args, kwargs):
 
 
 def foreach_sin(*args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_SIN")
     tensors = _normalize(args, kwargs)
     total = len(tensors)
     if total == 0:

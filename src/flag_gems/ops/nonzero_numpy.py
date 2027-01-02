@@ -28,9 +28,4 @@ def nonzero_numpy(inp):
     """
     logger.debug("GEMS NONZERO_NUMPY")
 
-    # Use the existing nonzero implementation which returns shape [N, ndim]
-    out = nonzero(inp, as_tuple=False)
-
-    # Unbind along dim=1 to get ndim tensors of shape [N]
-    # Convert to list since aten::nonzero_numpy returns Tensor[]
-    return list(out.unbind(dim=1))
+    return list(nonzero(inp, as_tuple=True))

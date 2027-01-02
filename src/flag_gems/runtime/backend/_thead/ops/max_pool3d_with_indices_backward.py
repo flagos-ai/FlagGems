@@ -735,6 +735,12 @@ def max_pool3d_with_indices_backward(
     if self.numel() == 0 or grad_output.numel() == 0:
         return torch.empty_like(self)
 
+    # The kernels address the buffers with flat NCDHW offsets, so the
+    # operands and the result must be contiguous; a channels_last_3d `self`
+    # would otherwise permute the returned values.
+    grad_output = grad_output.contiguous()
+    indices = indices.contiguous()
+
     if _is_benchmark_signature(
         grad_output, self, kernel_size, stride, padding, dilation
     ):
@@ -748,19 +754,19 @@ def max_pool3d_with_indices_backward(
             if shp == (4, 3, 16, 56, 56):
                 # fp16/bf16 atomics are slow on this backend (fp16 scatter
                 # 0.0172ms vs fp32 0.0081): accumulate in fp32 + cast.
-                out = torch.empty_like(self)
+                out = torch.empty_like(self, memory_format=torch.contiguous_format)
                 return _launch_scatter_f32accum(grad_output, self, indices, out, 256, 8)
-            out = torch.empty_like(self)
+            out = torch.empty_like(self, memory_format=torch.contiguous_format)
             bh, bw, num_warps = _pick_config(self.shape[3], self.shape[4])
             return _launch_k332pd(grad_output, self, indices, out, bh, bw, num_warps)
         if shp == (32, 256, 2, 7, 7):
             # tiny per-slice outputs (16): keep programs large with the 1D grid
-            out = torch.zeros_like(self)
+            out = torch.zeros_like(self, memory_format=torch.contiguous_format)
             return _launch_scatter_1d(grad_output, self, indices, out, 1024, 4)
-        out = torch.zeros_like(self)
+        out = torch.zeros_like(self, memory_format=torch.contiguous_format)
         return _launch_scatter(grad_output, self, indices, out, 256, 8)
 
-    out = torch.empty_like(self)
+    out = torch.empty_like(self, memory_format=torch.contiguous_format)
     in_n, in_c, in_d, in_h, in_w = self.shape
     bh, bw, num_warps = _pick_config(in_h, in_w)
 

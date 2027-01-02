@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -92,6 +96,7 @@ def _thnn_fused_lstm_cell_kernel(
 
 
 def thnn_fused_lstm_cell(input_gates, hidden_gates, cx, input_bias, hidden_bias):
+    logger.debug("GEMS_ASCEND THNN_FUSED_LSTM_CELL")
     N = input_gates.shape[0]
     H = input_gates.shape[1] // 4
     BLOCK_H = triton.next_power_of_2(H)

@@ -3,6 +3,8 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -11,6 +13,8 @@ from flag_gems.ops.copy import copy_ as _gems_copy_
 from flag_gems.utils import libentry
 
 from .expand_copy import _launch_bcast
+
+logger = logging.getLogger(__name__)
 
 _MAX_GATHER_NDIM = 6
 
@@ -84,6 +88,7 @@ def _materialize_contiguous(tensor):
 
 
 def split_with_sizes_copy(input, split_sizes, dim=0):
+    logger.debug("GEMS_KUNLUNXIN SPLIT_WITH_SIZES_COPY")
     dim = _normalize_dim(input, dim)
     split_sizes = _normalize_split_sizes(split_sizes)
     assert all(size >= 0 for size in split_sizes), "Invalid split_sizes"

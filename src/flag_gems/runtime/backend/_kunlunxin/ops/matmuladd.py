@@ -58,6 +58,65 @@ def _tile_config(M, N, dtype):
     return bm, bn, bk, warps
 
 
+def _lacks_unit_inner_stride(x):
+    """True when a rank-2 operand's inner stride is not 1.
+
+    ``matmuladd_kernel`` keeps every stride out of the specialization set, so a
+    unit stride that sits on the *outer* axis is never folded into a constant
+    and the tile handed to ``tl.dot`` is mis-compiled. Only the inner axis can
+    carry the unit stride here. A size-1 axis does not exempt the operand: the
+    tile is still loaded at full width, so a size-1 axis with an inner stride
+    of 2 reads past the operand.
+    """
+    return x.stride(1) != 1
+
+
+@libentry()
+@triton.jit
+def _matmuladd_gather_2d(
+    src,
+    dst,
+    rows,
+    cols,
+    src_stride0,
+    src_stride1,
+    BLOCK: tl.constexpr,
+):
+    """Gather a logical rank-2 view into contiguous storage."""
+    pid = ext.program_id(axis=0)
+    offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    count = tl.cast(rows, tl.int64) * cols
+    mask = offsets < count
+    row = offsets // cols
+    col = offsets - row * cols
+    values = tl.load(
+        src + row * src_stride0 + col * src_stride1,
+        mask=mask,
+        other=0,
+    )
+    tl.store(dst + offsets, values, mask=mask)
+
+
+def _materialise_contiguous_2d(x):
+    """Return a contiguous copy of a rank-2 tensor."""
+    rows, cols = x.shape
+    out = torch.empty((rows, cols), dtype=x.dtype, device=x.device)
+    if rows and cols:
+        block = 1024
+        grid = (triton.cdiv(rows * cols, block),)
+        with torch_device_fn.device(x.device):
+            _matmuladd_gather_2d[grid](
+                x,
+                out,
+                rows,
+                cols,
+                x.stride(0),
+                x.stride(1),
+                BLOCK=block,
+            )
+    return out
+
+
 @libentry()
 @triton.jit(
     # alpha/beta stay unspecialized (they are the kernels' tuning knobs), and
@@ -183,7 +242,10 @@ def matmuladd(input, other, bias):
     M, K = input.shape
     _, N = other.shape
 
-    input = input.contiguous()
+    if _lacks_unit_inner_stride(input):
+        input = _materialise_contiguous_2d(input)
+    if _lacks_unit_inner_stride(other):
+        other = _materialise_contiguous_2d(other)
     out = torch.empty((M, N), device=input.device, dtype=input.dtype)
     bias = bias.broadcast_to((M, N)).contiguous()
 

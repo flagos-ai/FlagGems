@@ -20,6 +20,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.normalization_helpers import (
+    dense_norm_operand,
+    resolve_norm_operand,
+)
+
 logger = logging.getLogger(__name__)
 
 _TILE_MAX = 8192  # max BLOCK_M * BLOCK_N for the single-pass fused kernel
@@ -314,6 +319,14 @@ def _fused_rms_norm_backward(
     grad_out, input, normalized_shape, rstd, weight=None, output_mask=(True, True)
 ):
     logger.debug("GEMS_THEAD FUSED_RMS_NORM_BACKWARD")
+    if input.numel() == 0:
+        from flag_gems.ops._fused_rms_norm import (
+            _fused_rms_norm_backward as generic_backward,
+        )
+
+        return generic_backward(
+            grad_out, input, normalized_shape, rstd, weight, output_mask
+        )
 
     if len(output_mask) != 2:
         raise ValueError("output_mask must contain two booleans")
@@ -322,6 +335,10 @@ def _fused_rms_norm_backward(
     if need_dw and weight is None:
         raise RuntimeError("weight gradient requested without a weight tensor")
 
+    input = resolve_norm_operand(input)
+    grad_out = resolve_norm_operand(grad_out)
+    rstd = dense_norm_operand(rstd)
+    weight = dense_norm_operand(weight)
     nshape = [int(s) for s in normalized_shape]
     rank = len(nshape)
     N = 1

@@ -19,12 +19,19 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mean import (
+    _mean_dtype,
+    _MeanDimFunction,
+    _MeanFunction,
+    _normalize_mean_dims,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.complex_reduction import complex_reduction
 
 from ..utils.block_size_utils import get_block_size_1d
-from .sum import _resolve_acc_dtype, _tle_sum_flat
+from .sum import _TLE_CORE_NUM, _resolve_acc_dtype, _tle_row_geom, _tle_sum_flat
 from .sum import sum_dim as _sum_dim_tle
 
 logger = logging.getLogger(__name__)
@@ -32,6 +39,187 @@ logger = logging.getLogger(__name__)
 # Dtypes the TLE sum path (moved onto tle.gpu upstream, see `sum.py`) can carry.
 # Outside this set `mean_dim` keeps the original dim_compress + pointer path.
 _TLE_FAST_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
+
+
+@triton.jit
+def _mean_dim_dot_row_kernel(
+    X,
+    Out,
+    N,
+    inv_n,
+    BM: tl.constexpr,
+    CN: tl.constexpr,
+    IEEE: tl.constexpr,
+):
+    """Row mean over the last (contiguous) axis with an MXU dot reduction.
+
+    `mean = sum / N` is a matrix-vector product with a column of ones, which
+    lowers to one dot per [BM, CN] tile. The 16 output columns of the dot are
+    identical copies of the row sum; `tl.sum(...) * (1 / 16)` picks the value
+    (summing identical floats and dividing by 16 are exact power-of-two
+    operations). N is a runtime operand so one compiled kernel serves every
+    row length, and `inv_n` is runtime for the same reason.
+    """
+    pid = tl.program_id(0)
+    rows = pid * BM + tl.arange(0, BM)
+    cols0 = tl.arange(0, CN)
+    DT = X.dtype.element_ty
+    ones = tl.full([CN, 16], 1.0, dtype=DT)
+    acc = tl.zeros([BM, 16], dtype=tl.float32)
+    for c in range(0, N, CN):
+        v = tl.load(X + rows[:, None] * N + (c + cols0)[None, :])
+        if IEEE:
+            acc = tl.dot(v, ones, acc, input_precision="ieee")
+        else:
+            acc = tl.dot(v, ones, acc)
+    s = tl.sum(acc, axis=1) * (inv_n / 16.0)
+    tl.store(Out + rows, s.to(Out.dtype.element_ty))
+
+
+@triton.jit
+def _mean_dim_dot_mid_kernel(
+    X,
+    Out,
+    N,
+    K,
+    inv_n,
+    BK: tl.constexpr,
+    BN: tl.constexpr,
+    IEEE: tl.constexpr,
+):
+    """Mean over a middle axis of a contiguous [B, N, K] view with tl.dot.
+
+    Program `(kb, b)` owns a BK-wide slice of the trailing axis for batch `b`.
+    A [16, BN] block of ones times the [BN, BK] data tile accumulates the sum
+    over N; all 16 output rows are identical copies, so `tl.sum(acc, axis=0)`
+    picks one and `(1 / 16)` restores its scale exactly.
+    """
+    kb = tl.program_id(0)
+    b = tl.program_id(1)
+    cols = kb * BK + tl.arange(0, BK)
+    rows0 = tl.arange(0, BN)
+    DT = X.dtype.element_ty
+    ones = tl.full([16, BN], 1.0, dtype=DT)
+    acc = tl.zeros([16, BK], dtype=tl.float32)
+    base = b * N * K
+    for n0 in range(0, N, BN):
+        v = tl.load(X + base + (n0 + rows0)[:, None] * K + cols[None, :])
+        if IEEE:
+            acc = tl.dot(ones, v, acc, input_precision="ieee")
+        else:
+            acc = tl.dot(ones, v, acc)
+    s = tl.sum(acc, axis=0) * (inv_n / 16.0)
+    tl.store(Out + b * K + cols, s.to(Out.dtype.element_ty))
+
+
+@triton.jit
+def _repair_mean_nan(X, Out, M, N, K, BLOCK: tl.constexpr):
+    # MXU dot maps single infinities to NaN. Recover affected outputs
+    # with vector arithmetic without synchronizing to the host.
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    y = tl.load(Out + rows, rows < M, 0.0).to(tl.float32)
+    invalid = y != y
+    if tl.sum(invalid.to(tl.int32), 0) > 0:
+        start = (rows // K) * N * K + rows % K
+        total = tl.full((BLOCK,), 0.0, tl.float32)
+        for j in range(0, N):
+            total += tl.load(X + start + j * K, invalid, 0.0).to(tl.float32)
+        tl.store(Out + rows, total / N, invalid)
+
+
+def _dot_row_config(M, N, in_dtype):
+    """Tile choice for the dot row kernel, or None when the layout is out of reach."""
+    total = M * N
+    if in_dtype == torch.float32:
+        if total <= 65536 and M % 64 == 0 and N % 64 == 0:
+            return 64, 64, True
+        if M % 128 == 0 and N % 128 == 0:
+            if N >= 2048 and M % 32 == 0:
+                return 32, 128, True
+            return 128, 128, True
+        if M % 64 == 0 and N % 64 == 0:
+            return 64, 64, True
+        return None
+    if in_dtype == torch.float16:
+        if total <= 65536 and M % 64 == 0 and N % 64 == 0:
+            return 64, 64, False
+        if M % 128 == 0 and N % 128 == 0:
+            return 128, 128, False
+        if M % 64 == 0 and N % 64 == 0:
+            return 64, 64, False
+        return None
+    # bf16 dot only wins over the TLE row kernel on small tiles; larger bf16
+    # reductions stay on the validated TLE path.
+    if total <= 65536 and M % 64 == 0 and N % 64 == 0:
+        return 64, 64, False
+    return None
+
+
+def _dot_mid_config(N, K, B, in_dtype):
+    """Tile choice for the dot middle-axis kernel, or None to keep the TLE path."""
+    if in_dtype == torch.float32:
+        bk, bn, ieee = 256, 128, True
+    elif in_dtype == torch.float16:
+        bk, bn, ieee = 256, 128, False
+    else:
+        # bf16: the TLE fold path is already as fast as the dot path here.
+        return None
+    if N % bn or K % bk or B > 65535 or K // bk > 65535:
+        return None
+    return bk, bn, ieee
+
+
+def _mean_dim_dot_fast(x, keepdim, dtype, d_norm):
+    """Try the dot-based single-axis reduction; None falls back to the TLE path."""
+    if x.dtype not in _TLE_FAST_DTYPES or dtype not in _TLE_FAST_DTYPES:
+        return None
+    shape = list(x.shape)
+    N = shape[d_norm]
+    if N <= 1 or x.numel() >= 2**31:
+        return None
+    M = x.numel() // N
+    if M <= 1:
+        return None
+    out_shape = list(shape)
+    out_shape[d_norm] = 1
+    if not keepdim:
+        out_shape = [s for i, s in enumerate(out_shape) if i != d_norm]
+
+    if d_norm == x.ndim - 1:
+        cfg = _dot_row_config(M, N, x.dtype)
+        if cfg is None:
+            return None
+        BM, CN, ieee = cfg
+        out = torch.empty(out_shape, dtype=dtype, device=x.device)
+        with torch_device_fn.device(x.device):
+            _mean_dim_dot_row_kernel[(M // BM,)](x, out, N, 1.0 / N, BM, CN, ieee)
+            _repair_mean_nan[(triton.cdiv(M, 256),)](x, out, M, N, 1, 256)
+        logger.debug("GEMS_KUNLUNXIN MEAN_DIM dot row path N=%d BM=%d CN=%d", N, BM, CN)
+        return out
+
+    B = 1
+    for s in shape[:d_norm]:
+        B *= s
+    K = 1
+    for s in shape[d_norm + 1 :]:
+        K *= s
+    cfg = _dot_mid_config(N, K, B, x.dtype)
+    if cfg is None:
+        return None
+    BK, BN, ieee = cfg
+    out = torch.empty(out_shape, dtype=dtype, device=x.device)
+    with torch_device_fn.device(x.device):
+        _mean_dim_dot_mid_kernel[(K // BK, B)](x, out, N, K, 1.0 / N, BK, BN, ieee)
+        _repair_mean_nan[(triton.cdiv(M, 256),)](x, out, M, N, K, 256)
+    logger.debug(
+        "GEMS_KUNLUNXIN MEAN_DIM dot mid path B=%d N=%d K=%d BK=%d BN=%d",
+        B,
+        N,
+        K,
+        BK,
+        BN,
+    )
+    return out
 
 
 @libentry()
@@ -54,11 +242,37 @@ def mean_scalar_kernel(inp, out, M, BLOCK_SIZE: tl.constexpr):
     tl.store(out, result)
 
 
+class _KunlunMeanFunction(_MeanFunction):
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        with torch.no_grad():
+            return mean(inp, dtype=dtype)
+
+
+class _KunlunMeanDimFunction(_MeanDimFunction):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        ctx.dims = _normalize_mean_dims(dim, inp.ndim)
+        with torch.no_grad():
+            return mean_dim(inp, dim, keepdim, dtype=dtype)
+
+
 def mean(inp, *, dtype=None):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        if inp.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _KunlunMeanFunction.apply(inp, dtype)
     logger.debug("GEMS_KUNLUNXIN MEAN")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="mean")
     M = inp.numel()
-    if dtype is None:
-        dtype = inp.dtype
+    dtype = _mean_dtype(inp, dtype)
     if M == 0:
         # torch returns NaN for the mean of an empty tensor (verified against
         # CPU torch); `get_block_size_1d(0)` is not a defined launch config on
@@ -166,7 +380,7 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
         _mean += a
@@ -174,11 +388,18 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
     tl.store(Mean, mean, row_mask)
 
 
-def mean_dim(x, dim, keepdim=False, *, dtype=None):
+def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if torch.is_grad_enabled() and x.requires_grad:
+        if x.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _KunlunMeanDimFunction.apply(x, dim, keepdim, dtype)
     logger.debug("GEMS_KUNLUNXIN MEAN_DIM")
+    if x.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(x, dim, keepdim, dtype=dtype, operation="mean")
 
-    if dtype is None:
-        dtype = x.dtype
+    dtype = _mean_dtype(x, dtype)
     if dim is None or dim == () or dim == []:
         # `dim == ()` / `dim == []` behave like `dim is None` in torch: a full
         # reduction. keepdim then returns the (1,)*ndim shape, and without it
@@ -209,6 +430,17 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
             out_shape = [s for _i, s in enumerate(out_shape) if _i not in dim]
         return torch.full(out_shape, float("nan"), dtype=dtype, device=x.device)
 
+    # --- dot fast path ---------------------------------------------------------
+    # A single-axis reduce over a contiguous tensor can use the MXU dot unit
+    # (ones-vector product) instead of the general tl.sum row kernels, which
+    # are 2-4x slower on the TLE row/fold shapes and on the latency-bound
+    # [64, 64] case. Anything outside the gated shapes falls through to the TLE
+    # fast path and then the original dim_compress + pointer path, unchanged.
+    if len(dim) == 1 and x.is_contiguous() and x.dtype in _TLE_FAST_DTYPES:
+        dot_out = _mean_dim_dot_fast(x, keepdim, dtype, dim[0])
+        if dot_out is not None:
+            return dot_out
+
     # --- TLE fast path (D-022) -----------------------------------------------
     # A single-axis reduce over a contiguous TLE-supported dtype does not need
     # `dim_compress`: the sum path already has a row kernel for the last axis
@@ -218,8 +450,24 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
     # aten call.  Anything outside the gate below falls through to the original
     # path, unchanged.
     if len(dim) == 1 and x.is_contiguous() and x.dtype in _TLE_FAST_DTYPES:
-        N_tle = shape[dim[0]]
-        if N_tle > 1 and x.numel() // N_tle > 1:
+        d_norm = dim[0] % x.ndim
+        N_tle = shape[d_norm]
+        M_tle = x.numel() // N_tle
+        K_tle = 1
+        for _s in shape[d_norm + 1 :]:
+            K_tle *= _s
+        # _tle_sum_row_kernel faults (-714) when M_tle is not a multiple of its
+        # XBLOCK on Kunlunxin XPU, and _tle_sum_mid only handles K_tle >= _TLE_CORE_NUM.
+        # Keep incompatible shapes on mean_dim_kernel so they never poison XPU context.
+        use_tle_mid = (
+            d_norm != x.ndim - 1
+            and K_tle >= _TLE_CORE_NUM
+            and M_tle >= 4 * _TLE_CORE_NUM
+        )
+        use_tle_row = (
+            M_tle > 1 and M_tle % _tle_row_geom(M_tle, N_tle, x.element_size())[0] == 0
+        )
+        if N_tle > 1 and M_tle > 1 and (use_tle_mid or use_tle_row):
             try:
                 # One launch total: `scale` is folded into the sum kernel before its
                 # store, so `mean = sum * (1/N)` needs no second elementwise op. That

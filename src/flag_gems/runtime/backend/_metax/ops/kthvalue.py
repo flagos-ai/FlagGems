@@ -516,6 +516,7 @@ def _get_scratch(key, factory):
 
 
 def kthvalue(input, k, dim=-1, keepdim=False):
+    logger.debug("GEMS_METAX KTHVALUE")
     k = int(_scalar(k))
     if dim is None:
         dim = -1

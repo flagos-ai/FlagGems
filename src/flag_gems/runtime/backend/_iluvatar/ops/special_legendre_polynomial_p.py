@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +173,7 @@ def _scalar_n_value(n):
 
 
 def special_legendre_polynomial_p(x, n):
+    logger.debug("GEMS_ILUVATAR SPECIAL_LEGENDRE_POLYNOMIAL_P")
     cdtype = _compute_dtype(x)
 
     if _is_scalar_n(n):

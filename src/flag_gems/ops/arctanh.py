@@ -18,7 +18,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +40,27 @@ _MAX_GRID = 65535
 # Persistent grid: launch cost is ~0.46 us per program, so a few hundred
 # programs already saturate the device while a wider grid only adds dispatch.
 _GRID_CAP = 512
+# The wide tiles below are the GCU300 tune from #8497 ("Widen the GCU300
+# arctanh tiles"), measured on gcu:2. On NVIDIA the same constexprs blow up
+# ptxas: the while-loop body at BLOCK=131072 / num_warps=1 compiles to an
+# 11 MB PTX with ~170k registers and ptxas runs for many minutes per
+# (dtype, EVEN, LONG) variant -- the op-test shard times out on it. Other
+# backends therefore get a tile that compiles in under a second; GCU300
+# keeps its tuned geometry (GCU400 overrides this file entirely).
 _BLOCK_WIDE = 131072  # fp16 / bf16
 _BLOCK_NARROW = 65536  # fp32 / fp64
+_BLOCK_GENERIC = 4096
 _NUM_WARPS = 1
+_NUM_WARPS_GENERIC = 4
 _MIN_BLOCK = 1024
+
+
+def _launch_geometry(element_size):
+    """(BLOCK, num_warps) for a contiguous launch of this element width."""
+    if runtime.device.vendor_name == "enflame":
+        wide = _BLOCK_WIDE if element_size <= 2 else _BLOCK_NARROW
+        return wide, _NUM_WARPS
+    return _BLOCK_GENERIC, _NUM_WARPS_GENERIC
 
 
 @triton.jit(do_not_specialize=["n_elements"])
@@ -73,8 +92,9 @@ def _arctanh_kernel(
             xf = x.to(tl.float32)
         else:
             xf = x
-        u = tl.fdiv(1.0 + xf, 1.0 - xf, ieee_rounding=False)
-        y = 0.5 * tl.log(u)
+        # libdevice atanhf preserves the sign at ±0.0 exactly as ATen
+        # does; the 0.5*log((1+x)/(1-x)) form returns +0.0 for x = -0.0.
+        y = tl_extra_shim.atanh(xf)
         if EVEN:
             tl.store(out_ptr + offs, y.to(out_ptr.dtype.element_ty))
         else:
@@ -106,9 +126,14 @@ def _arctanh_strided_kernel(
         src = i1 * s1 + i2 * s2 + i3 * s3 + i4 * s4
         x = tl.load(x_ptr + src, mask=mask, other=0.0)
         xf = x.to(tl.float32)
-        u = tl.fdiv(1.0 + xf, 1.0 - xf, ieee_rounding=False)
-        y = 0.5 * tl.log(u)
-        tl.store(out_ptr + src, y.to(out_ptr.dtype.element_ty), mask=mask)
+        # libdevice atanhf preserves the sign at ±0.0 exactly as ATen
+        # does; the 0.5*log((1+x)/(1-x)) form returns +0.0 for x = -0.0.
+        y = tl_extra_shim.atanh(xf)
+        # Store at the flat output index, not at `src`: for a broadcast
+        # (stride-0) input the input offset repeats while the output
+        # location must advance with `offs`, or every element after the
+        # first reads and writes the same slot.
+        tl.store(out_ptr + offs, y.to(out_ptr.dtype.element_ty), mask=mask)
         base += step
 
 
@@ -182,13 +207,25 @@ def _plan(key, build):
 
 
 def _collapse_layout(shape, strides):
-    """Merge adjacent dims that are already contiguous in memory."""
+    """Merge adjacent dims that are already contiguous in memory.
+
+    Two dims (a, sa), (b, sb) merge into (a*b, sb) when sb * b == sa: the
+    inner block is dense, so the merged dim walks with the inner stride.
+    For a (20, 320, 15) tensor sliced [::2] (strides 9600/15/1), the
+    (320, 15) pair merges to (4800, stride 1) — keeping the outer stride
+    (15) would enumerate elements in the wrong order and read garbage.
+    """
     dims, sts = [], []
     for size, stride in zip(shape, strides):
         if size == 1:
             continue
         if dims and sts[-1] == stride * size:
             dims[-1] *= size
+            # The merged logical dim keeps the inner dim's stride: flat index
+            # i = outer * size + inner maps to i * stride. Leaving the outer
+            # stride here scales the address by `size` and reads past the
+            # tensor (illegal address on non-contiguous inputs).
+            sts[-1] = stride
         else:
             dims.append(size)
             sts.append(stride)
@@ -245,7 +282,7 @@ def _launch_arctanh(x: torch.Tensor, out: torch.Tensor):
     # The comparison runs in the input element type, so a 2-byte operand needs
     # the widening step while a 4-byte one does not.
     fp32_compute = x.dtype is not torch.float64
-    block = _BLOCK_WIDE if x.element_size() <= 2 else _BLOCK_NARROW
+    block, num_warps = _launch_geometry(x.element_size())
     if n < block:
         block = max(_MIN_BLOCK, triton.next_power_of_2(n))
     grid = (min(triton.cdiv(n, block), _GRID_CAP),)
@@ -253,13 +290,18 @@ def _launch_arctanh(x: torch.Tensor, out: torch.Tensor):
     dt = (x.dtype, out.dtype)
     _plan(
         (_arctanh_kernel, consts, grid, dt),
-        lambda: _launcher(_arctanh_kernel, grid, _NUM_WARPS, consts, dt),
+        lambda: _launcher(_arctanh_kernel, grid, num_warps, consts, dt),
     )(x, out, n)
     return out
 
 
 def arctanh(x: torch.Tensor):
     logger.debug("GEMS ARCTANH")
+    # Match ATen's INT_TO_FLOAT promotion: integer/bool inputs compute in and
+    # return the default float dtype (the kernel itself only accepts fp16,
+    # bf16 and fp32).
+    if not x.dtype.is_floating_point:
+        return arctanh(x.to(torch.get_default_dtype()))
     out = torch.empty_like(x)
     _launch_arctanh(x, out)
     return out
@@ -267,5 +309,14 @@ def arctanh(x: torch.Tensor):
 
 def arctanh_out(x: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS ARCTANH_OUT")
+    if not x.dtype.is_floating_point:
+        # ATen rejects an integer/bool out buffer for float results, exactly
+        # like arcsin.out; mirror that instead of silently truncating.
+        if not out.dtype.is_floating_point:
+            raise RuntimeError(
+                "result type Float can't be cast to the desired output type "
+                f"{out.dtype}"
+            )
+        return arctanh_out(x.to(out.dtype), out)
     _launch_arctanh(x, out)
     return out

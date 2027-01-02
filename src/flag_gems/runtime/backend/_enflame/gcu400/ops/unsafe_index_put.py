@@ -18,11 +18,39 @@ import os
 from typing import Any, Callable, Mapping, Tuple
 
 import torch
+import triton
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.index_autograd import _overwrite_rows, index_autograd
+from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
+
+from ._unsafe_masked_index_put_accumulate import (
+    _MAX_INDEX_DIMS,
+    _as_int32_indices,
+    indexed,
+    reduce_values,
+)
+from .unsafe_index import _unsafe_index_forward_impl
 
 logger = logging.getLogger(__name__)
+
+# Target CTA count for the fully indexed case (inp_rank == indices_len), where
+# each CTA writes BLOCK_SIZE0 consecutive scattered elements and the launch is
+# bound by the number of CTAs rather than by memory traffic.
+_FULLY_INDEXED_TARGET_CTAS = 256
+
+# Default 2D tile for the sliced case (rows x slice elements per CTA).
+_DEFAULT_BLOCK_SIZE0 = 2
+_DEFAULT_BLOCK_SIZE1 = 2048
+
+# A sliced launch is CTA-bound once it needs more than this many CTAs: few rows
+# over a long slice (e.g. 2x128 indices into a 512^3 tensor) then costs one tiny
+# CTA per 2048 slice elements. Above the threshold the tile switches to many
+# rows over a shorter slice block, which cuts the CTA count 4x.
+_SLICED_MAX_CTAS = 2048
+_SLICED_WIDE_TILE = 16384
+_SLICED_MAX_ROWS = 64
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
@@ -62,6 +90,7 @@ def generate_index_put_kernel(
             "M,",
             "N,",
             "IS_ACCUMULATE: tl.constexpr,",
+            "SLICE_UNIFORM_VALUES: tl.constexpr = False,",
             "BLOCK_SIZE0: tl.constexpr = 2,",
             "BLOCK_SIZE1: tl.constexpr = 2048,",
         ]
@@ -112,13 +141,34 @@ def generate_index_put_kernel(
         ]
         code.writeline(f"input_offset = {' + '.join(comp)}")
         comp = [f"indices_idx{i} * values_stride{i}" for i in range(index_rank)]
+        uniform_comp = list(comp)
         comp += [
             f"input_idx{indices_len + i} * values_stride{index_rank + i}"
             for i in range(inp_rank - indices_len)
         ]
-        code.writeline(f"values_offset = {' + '.join(comp)}")
         code.newline()
-        code.writeline("cur_value = tl.load(values_ptr + values_offset, mask=mask)")
+        if inp_rank > indices_len:
+            # A broadcast value (torch.index_put with a scalar or a per-index-row
+            # value) has stride 0 on every slice axis. Loading such a tile as a
+            # full 2D gather turns into one address computation and one scalar
+            # load per lane; hoisting the load to the row axis keeps it at
+            # BLOCK_SIZE0 lanes and lets the tile broadcast instead.
+            code.writeline("if SLICE_UNIFORM_VALUES:")
+            with code.indent():
+                code.writeline(f"values_offset = {' + '.join(uniform_comp)}")
+                code.writeline(
+                    "cur_value = tl.load("
+                    "values_ptr + values_offset, mask=mask0 & index_mask, other=0)"
+                )
+            code.writeline("else:")
+            with code.indent():
+                code.writeline(f"values_offset = {' + '.join(comp)}")
+                code.writeline(
+                    "cur_value = tl.load(values_ptr + values_offset, mask=mask)"
+                )
+        else:
+            code.writeline(f"values_offset = {' + '.join(comp)}")
+            code.writeline("cur_value = tl.load(values_ptr + values_offset, mask=mask)")
         code.writeline("if IS_ACCUMULATE:")
         with code.indent():
             code.writeline(
@@ -153,11 +203,71 @@ def generate_index_put_wrapper(
         code.writeline("M = indices[0].numel()")
         code.writeline(f"N = volume(input_shape[{indices_len}: ])")
         code.newline()
-        code.writeline("grid = lambda meta: (")
-        with code.indent():
-            code.writeline("triton.cdiv(M, meta['BLOCK_SIZE0']), ")
-            code.writeline("triton.cdiv(N, meta['BLOCK_SIZE1']), ")
-        code.writeline(")")
+        # Block sizing. Every CTA owns BLOCK_SIZE0 rows (one gathered row per
+        # index entry) times BLOCK_SIZE1 slice elements.
+        if inp_rank == indices_len:
+            # Fully indexed input: the slice axis is dead, so the 2D tile is
+            # BLOCK_SIZE0 x 1 and the CTA count dominates the cost. The kernel
+            # default BLOCK_SIZE0=2 turns a (2**28,) scatter of 2**16 indices
+            # into 32768 two-element CTAs, which is ~10x slower than the 1D
+            # copy it replaces. Pick the row block from a target CTA count
+            # instead, clamped to the 8192-lane tile limit.
+            code.writeline(
+                "rows_per_cta = max(1, triton.cdiv(M, %d))" % _FULLY_INDEXED_TARGET_CTAS
+            )
+            code.writeline(
+                "BLOCK_SIZE0 = min(8192, max(2, 1 << (rows_per_cta - 1).bit_length()))"
+            )
+            code.writeline("BLOCK_SIZE1 = 1")
+        else:
+            # Sliced input. grid.y <= 255, so BLOCK_SIZE1 must cover N/255 at
+            # least; grid.x <= 65535 is handled by the need_b0 guard below.
+            code.writeline("BLOCK_SIZE0 = %d" % _DEFAULT_BLOCK_SIZE0)
+            code.writeline("need_b1 = max(1, triton.cdiv(N, 255))")
+            code.writeline(
+                "BLOCK_SIZE1 = max(%d, 1 << (need_b1 - 1).bit_length())"
+                % _DEFAULT_BLOCK_SIZE1
+            )
+            # Few rows over a long slice needs one tiny CTA per BLOCK_SIZE1
+            # slice elements; use the extra rows per CTA instead (see
+            # _SLICED_MAX_CTAS).
+            code.writeline(
+                "if triton.cdiv(M, BLOCK_SIZE0) * triton.cdiv(N, BLOCK_SIZE1) > %d:"
+                % _SLICED_MAX_CTAS
+            )
+            with code.indent():
+                code.writeline(
+                    "BLOCK_SIZE0 = min(%d, 1 << (max(M, 1) - 1).bit_length(),"
+                    " max(1, %d // BLOCK_SIZE1))"
+                    % (_SLICED_MAX_ROWS, _SLICED_WIDE_TILE)
+                )
+            code.writeline("need_b0 = max(2, triton.cdiv(M, 65535))")
+            code.writeline("if need_b0 > BLOCK_SIZE0:")
+            with code.indent():
+                code.writeline("BLOCK_SIZE0 = 1 << (need_b0 - 1).bit_length()")
+                # Keep the 2D tile at most 8192 lanes; the row block grows only
+                # on the large-M path, so shrink the slice block to compensate.
+                code.writeline(
+                    "BLOCK_SIZE1 = max(1, min(BLOCK_SIZE1, 8192 // BLOCK_SIZE0))"
+                )
+        code.writeline(
+            "grid = (triton.cdiv(M, BLOCK_SIZE0), triton.cdiv(N, BLOCK_SIZE1))"
+        )
+        if inp_rank > indices_len:
+            # The value tensor only has to be gathered per slice element when at
+            # least one slice stride is non-zero; a broadcasted value keeps the
+            # cheap row-only load.
+            slice_strides = [
+                f"values_stride[{index_rank + i}]"
+                for i in range(inp_rank - indices_len)
+            ]
+            code.writeline(
+                "slice_uniform_values = all(s == 0 for s in ("
+                + ", ".join(slice_strides)
+                + ",))"
+            )
+        else:
+            code.writeline("slice_uniform_values = False")
         code.newline()
         code.writeline(f"{kernel_name}[grid](")
         with code.indent():
@@ -174,7 +284,14 @@ def generate_index_put_wrapper(
                 f"values_stride[{i}],"
                 for i in range(index_rank + inp_rank - indices_len)
             ]
-            args += ["M,", "N,", "accumulate==True,"]
+            args += [
+                "M,",
+                "N,",
+                "accumulate==True,",
+                "SLICE_UNIFORM_VALUES=slice_uniform_values,",
+                "BLOCK_SIZE0=BLOCK_SIZE0,",
+                "BLOCK_SIZE1=BLOCK_SIZE1,",
+            ]
             code.writelines(args)
         code.writeline(")")
         code.writeline("return input")
@@ -254,11 +371,157 @@ class UnsafeIndexPutFunction:
 _unsafe_index_put_func = UnsafeIndexPutFunction()
 
 
-def unsafe_index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME_GCU400 UNSAFE_INDEX_PUT")
+def _unsafe_index_put_forward(inp, indices, values, accumulate):
+    # The accumulation path (accumulate=True) uses tl.atomic_add to accumulate in place in the input dtype:
+    # native atomic adds for fp16/bf16 round to low precision after every add; with repeated indices (especially when a
+    # single
+    # add makes the magnitude far larger than the final result and cancellation occurs), the accumulated error exceeds
+    # the test tolerance.
+    # Therefore, the accumulation path for low-precision inputs first promotes everything to fp32 for accumulation, then
+    # writes back to the original dtype once at the end.
+    if accumulate and inp.dtype in (torch.float16, torch.bfloat16):
+        fp32_accumulator = inp.float()
+        unsafe_index_put_impl(fp32_accumulator, indices, values.float(), accumulate)
+        return fp32_accumulator.to(inp.dtype)
 
     out = inp.clone()
     return unsafe_index_put_impl(out, indices, values, accumulate)
+
+
+def _invoke(inputs, p):
+    return _unsafe_index_put_forward(
+        inputs[0], p["indices"], inputs[1], p["accumulate"]
+    )
+
+
+def _device_indices(inp, indices):
+    return [
+        (
+            index.to(inp.device)
+            if index is not None and index.device != inp.device
+            else index
+        )
+        for index in indices
+    ]
+
+
+def _kernel_indices(inp, indices):
+    indices = _device_indices(inp, indices)
+    if any(
+        index is not None and index.dtype not in (torch.int32, torch.int64)
+        for index in indices
+    ):
+        return None
+    return _as_int32_indices(indices)
+
+
+def prepare_index(inputs, p, slots):
+    """Return a guarded fast plan or keep the existing general implementation."""
+    x = inputs[0]
+    shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
+    if not p["accumulate"]:
+        indices = p["indices"]
+        if (
+            x.ndim != 2
+            or len(indices) != 2
+            or indices[0] is not None
+            or (indices[1] is None)
+        ):
+            return None
+        index = indices[1]
+        if index.ndim != 1 or index.dtype not in (torch.int64, torch.int32):
+            return None
+        # A device transfer can compact a strided CPU index. Let the
+        # general path derive strides from the transferred tensor.
+        if index.device != x.device:
+            return None
+        d, k = (shape[1], index.numel())
+        if not 0 < d <= 256 or not 0 < k <= 128 or inputs[1].shape != (shape[0], k):
+            return None
+        slot, vshape = (slots[id(index)], tuple(inputs[1].shape))
+        constants = (
+            d,
+            k,
+            True,
+            d,
+            0,
+            index.stride(0),
+            triton.next_power_of_2(d),
+            triton.next_power_of_2(k),
+        )
+        launch = Launch(_overwrite_rows, shape[0], constants)
+
+        def backward(saved, grad):
+            dx = torch.empty(shape, dtype=dtype, device=device)
+            dv = torch.empty(vshape, dtype=dtype, device=device)
+            if n:
+                launch(grad, saved[slot].to(device), dx, dv)
+            return (dx, dv)
+
+    else:
+        return None
+
+    return backward
+
+
+def _wide_index_grads(grad_output, indices, values_shape, accumulate):
+    """Backward for more index tensors than ``indexed`` can pack.
+
+    ``indexed()`` packs at most ``_MAX_INDEX_DIMS`` pointer slots, so a valid
+    rank-9 input with nine index tensors raises there.  The code-generated
+    ``unsafe_index_put`` / ``unsafe_index`` kernels take one pointer per index
+    and have no such limit, so route those cases through them.
+    """
+    if accumulate:
+        dx = grad_output
+    else:
+        dx = grad_output.clone()
+        zero = torch.zeros((), dtype=grad_output.dtype, device=grad_output.device)
+        unsafe_index_put_impl(dx, list(indices), zero, False)
+    dv = _unsafe_index_forward_impl(grad_output, list(indices))
+    return (dx, reduce_values(dv, values_shape))
+
+
+def _put_grads(grad_output, self, indices, values_shape, accumulate):
+    non_none = sum(index is not None for index in indices)
+    if non_none > _MAX_INDEX_DIMS:
+        return _wide_index_grads(grad_output, indices, values_shape, accumulate)
+    dx = grad_output if accumulate else indexed(grad_output, self, indices, 2)
+    dv = indexed(grad_output, self, indices, 0)
+    return (dx, reduce_values(dv, values_shape))
+
+
+def _index_put_grads(grad_output, self, indices, values_shape, accumulate):
+    indices = _as_int32_indices(_device_indices(self, indices))
+    return _put_grads(grad_output, self, indices, values_shape, accumulate)
+
+
+def unsafe_index_put_backward(grad_output, self, indices, values, accumulate=False):
+    return _index_put_grads(grad_output, self, indices, values.shape, accumulate)
+
+
+def _vjp(grad, inputs, p):
+    indices = p.get("kernel_indices")
+    if indices is None:
+        indices = _as_int32_indices(_device_indices(grad, p["indices"]))
+    return _put_grads(grad, grad, indices, p["values_shape"], p["accumulate"])
+
+
+def unsafe_index_put(inp, indices, values, accumulate=False):
+    logger.debug("GEMS_ENFLAME_GCU400 UNSAFE_INDEX_PUT")
+    params = {
+        "indices": indices,
+        "accumulate": accumulate,
+        "values_shape": tuple(values.shape),
+    }
+    if torch.is_grad_enabled() and (inp.requires_grad or values.requires_grad):
+        params["kernel_indices"] = _kernel_indices(inp, indices)
+    return index_autograd(
+        [inp, values], params, _invoke, prepare_index, _vjp, save_inputs=False
+    )
+
+
+unsafe_index_put.attaches_autograd = True
 
 
 def unsafe_index_put_impl(inp, indices, values, accumulate=False):

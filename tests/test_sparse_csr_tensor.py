@@ -19,6 +19,9 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_ENFLAME = flag_gems.vendor_name == "enflame"
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 def _make_csr(shape, dtype, density=0.3):
     """Build a compressed sparse row tensor on the device."""
@@ -144,6 +147,32 @@ def test_sparse_csr_tensor_rejects_dtype_mismatch(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_csr_tensor_autograd_flows_into_values(dtype):
     """Gradients reach the caller's values through the constructed tensor."""
+    if IS_ENFLAME:
+        # enflame backend capability gap (not an operator defect): the returned CSR tensor has
+        # requires_grad=True, so ``out.values()`` carries ValuesBackward0 whose backward needs
+        # ``aten::sparse_mask``; torch_gcu does not register that kernel for SparseCsrPrivateUse1,
+        # NotImplementedError: Could not run 'aten::sparse_mask' with arguments
+        # from the 'SparseCsrgcu' backend (the available backends listed in the message omit
+        # SparseCsrPrivateUse1, which proves a backend gap rather than an argument problem).
+        pytest.skip(
+            "enflame: aten::sparse_mask has no SparseCsrPrivateUse1 kernel, "
+            "so backward through SparseCsr .values() cannot run on GCU"
+        )
+    if IS_KUNLUNXIN:
+        # kunlunxin backend capability gap (not an operator defect): backward
+        # through the constructed CSR tensor's ``.values()`` lowers to an
+        # ``index_add`` with a boolean mask and int64 index, which the KLX
+        # wrapper rejects. Reproduced with native ``torch.sparse_csr_tensor``
+        # (Gems disabled):
+        #   RuntimeError: [NOT IMPLEMENTED]: error code= 4
+        #   (index_add.cpp:214) [XDNN_UNIMPLEMENTED] scalar type of
+        #   (ret, index) : (kbool, kint64) combined is unsupported
+        # Keep the master gradient assertions for every other backend.
+        pytest.skip(
+            "kunlunxin: backward through SparseCsr .values() needs an "
+            "index_add with (kbool, kint64), which the KLX wrapper does not "
+            "implement; the native autograd path fails identically"
+        )
     sp = _make_csr((128, 128), dtype)
     crow_indices = sp.crow_indices()
     col_indices = sp.col_indices()

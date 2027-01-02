@@ -136,9 +136,18 @@ def linspace(
             end = end.item()
         mid = steps // 2
         step_size = (float(end) - float(start)) / (steps - 1)
-        BLOCK_SIZE = 128
+        # 128-element blocks launch one program per 256 bytes, and the MetaX
+        # launch overhead makes that pathological for long sequences (a
+        # 730M-step bf16 linspace spent ~17 ms mostly on the 5.7M-program
+        # grid). Larger blocks cut it to ~5.8 ms (measured on C550: 4096
+        # with 4 warps plateaus at 254 GB/s; small steps are unaffected).
+        BLOCK_SIZE = 4096 if steps > 65536 else 128
+        num_warps = 4 if BLOCK_SIZE > 128 else None
         grid = (triton.cdiv(steps, BLOCK_SIZE),)
+        launch_kwargs = {"BLOCK_SIZE": BLOCK_SIZE}
+        if num_warps is not None:
+            launch_kwargs["num_warps"] = num_warps
         linspace_kernel[grid](
-            out, out.stride(0), start, mid, end, step_size, steps, BLOCK_SIZE=BLOCK_SIZE
+            out, out.stride(0), start, mid, end, step_size, steps, **launch_kwargs
         )
         return out

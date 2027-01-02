@@ -30,9 +30,13 @@ launch configuration is baked into the kernels (no BLOCK/num_warps kwargs)
 and the host path keeps the Python work minimal.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _BLOCK = 1024
@@ -300,6 +304,7 @@ def _launch_fused(srcs, outs, ns):
 
 
 def foreach_neg(self):
+    logger.debug("GEMS_METAX FOREACH_NEG")
     count = len(self)
     if count == 1:
         x = self[0]

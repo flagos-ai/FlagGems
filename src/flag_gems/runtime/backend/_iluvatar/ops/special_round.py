@@ -30,9 +30,13 @@ write-back) is measurably faster than both plain and .cs+evict_first streaming
 for the multi-GB 1G class.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _THRESHOLD = 65536
 _THRESHOLD2 = 67108864  # 64M elements: above this, use .cg store
@@ -95,6 +99,7 @@ def _special_round_kernel(
 
 
 def special_round(A, *, decimals=0):
+    logger.debug("GEMS_ILUVATAR SPECIAL_ROUND")
     n = A.numel()
     out = torch.empty_like(A)
     if n == 0:

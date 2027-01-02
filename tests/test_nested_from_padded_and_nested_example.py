@@ -72,7 +72,7 @@ def test_nested_from_padded_and_nested_example_3d(dtype, B, T, D):
         ref_padded, ref_example
     )
 
-    res_out = flag_gems._nested_from_padded_and_nested_example(padded, example)
+    res_out = flag_gems.nested_from_padded_and_nested_example(padded, example)
 
     _assert_nested_close(res_out, ref_out, dtype)
     # The output structure is taken verbatim from the example's metadata.
@@ -98,7 +98,7 @@ def test_nested_from_padded_and_nested_example_2d(dtype, B, T):
         ref_padded, ref_example
     )
 
-    res_out = flag_gems._nested_from_padded_and_nested_example(padded, example)
+    res_out = flag_gems.nested_from_padded_and_nested_example(padded, example)
 
     _assert_nested_close(res_out, ref_out, dtype)
 
@@ -122,7 +122,7 @@ def test_nested_from_padded_and_nested_example_ragged_idx(dtype):
         ref_padded, ref_example
     )
 
-    res_out = flag_gems._nested_from_padded_and_nested_example(padded, example)
+    res_out = flag_gems.nested_from_padded_and_nested_example(padded, example)
 
     _assert_nested_close(res_out, ref_out, dtype)
 
@@ -143,6 +143,6 @@ def test_nested_from_padded_and_nested_example_zero_length(dtype):
         ref_padded, ref_example
     )
 
-    res_out = flag_gems._nested_from_padded_and_nested_example(padded, example)
+    res_out = flag_gems.nested_from_padded_and_nested_example(padded, example)
 
     _assert_nested_close(res_out, ref_out, dtype)

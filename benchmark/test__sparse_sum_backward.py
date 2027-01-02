@@ -406,7 +406,11 @@ class SparseSumBackwardBenchmark(OperatorBenchmark):
 @pytest.mark.sparse_sum_backward
 def test__sparse_sum_backward():
     bench = SparseSumBackwardBenchmark(
-        op_name="sparse_sum_backward",
+        op_name=(
+            _ENFLAME_OP_NAME
+            if flag_gems.vendor_name == "enflame"
+            else "sparse_sum_backward"
+        ),
         case_fn=_case_fn,
         build_inputs_fn=_build_inputs_fn,
         torch_op=torch.ops.aten._sparse_sum_backward,
@@ -414,3 +418,27 @@ def test__sparse_sum_backward():
         dtypes=_BENCH_DTYPES,
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    import sys
+
+    from _pytest.mark.structures import Mark
+
+    # tools/run_tests.py selects by operator marker and keys results by op_name.
+    _ENFLAME_OP_NAME = (
+        "_sparse_sum_backward"
+        if any("underscore_sparse_sum_backward" in arg for arg in sys.argv)
+        else "sparse_sum_backward"
+    )
+    test__sparse_sum_backward.pytestmark = (
+        [
+            Mark(_ENFLAME_OP_NAME, (), {}, _ispytest=True),
+        ]
+        + (
+            [pytest.mark.underscore_sparse_sum_backward]
+            if _ENFLAME_OP_NAME == "_sparse_sum_backward"
+            else []
+        )
+        + list(getattr(test__sparse_sum_backward, "pytestmark", []))
+    )

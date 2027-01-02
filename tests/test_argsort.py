@@ -117,6 +117,18 @@ def _argsort_reference(inp, dim, descending):
     )
 
 
+def _make_nan_payload_input(n, dtype):
+    if dtype == torch.float32:
+        bit_dtype = torch.int32
+        nan_bits = [0x7FC00001, -4194302, 0x7FC00003, -4194300]
+    else:
+        bit_dtype = torch.int16
+        nan_bits = [0x7E01, -510, 0x7E03, -508]
+    finite = torch.arange(1, n - 3, dtype=torch.float32, device=flag_gems.device)
+    nans = torch.tensor(nan_bits, dtype=bit_dtype, device=flag_gems.device).view(dtype)
+    return torch.cat([finite.to(dtype), nans])
+
+
 @pytest.mark.argsort
 @pytest.mark.parametrize("rows,dtype", SHORT_ROWS_CASES)
 def test_argsort_many_short_rows(rows, dtype):
@@ -261,6 +273,23 @@ def test_argsort_stable_extrema(dtype, length, descending, dim):
 
 
 @pytest.mark.argsort
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("n", [64, 2049, 8192])
+@pytest.mark.parametrize("descending", [False, True])
+def test_argsort_nan_payload_matches_torch(dtype, n, descending):
+    inp = _make_nan_payload_input(n, dtype)
+    ref_inp = inp.cpu()
+    expected = torch.argsort(ref_inp, dim=-1, stable=True, descending=descending)
+    actual = flag_gems.argsort(inp, dim=-1, descending=descending).cpu()
+    utils.gems_assert_equal(actual, expected)
+
+    bit_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+    actual_values = torch.gather(ref_inp, -1, actual)
+    ref_values = torch.sort(ref_inp, dim=-1, stable=True, descending=descending).values
+    assert torch.equal(actual_values.view(bit_dtype), ref_values.view(bit_dtype))
+
+
+@pytest.mark.argsort
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 @pytest.mark.parametrize("descending", [False, True])
 @pytest.mark.parametrize(
@@ -377,3 +406,18 @@ def test_argsort_large_tiled_launch_boundary(shape, dtype):
     expected = torch.argsort(inp.cpu(), dim=-1, stable=True)
     actual = flag_gems.argsort(inp, dim=-1)
     utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.argsort
+@pytest.mark.parametrize("n", [1025, 2049, 4097])
+@pytest.mark.parametrize("dtype", [torch.int16, torch.float32, torch.int64])
+def test_argsort_merge_buffer_parity(n, dtype):
+    # Non-last-axis writes expose any overlap with the final pass input.
+    host = torch.arange(n * 3, dtype=torch.int64).reshape(n, 3).flip(0)
+    if dtype == torch.int64:
+        host += 2**48
+    host = host.to(dtype)
+    inp = host.to(flag_gems.device)
+    expected = torch.argsort(host, dim=0, descending=True)
+    actual = flag_gems.argsort(inp, dim=0, descending=True)
+    utils.gems_assert_equal(actual, expected)

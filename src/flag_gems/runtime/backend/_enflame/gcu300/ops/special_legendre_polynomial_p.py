@@ -81,7 +81,7 @@ def special_legendre_polynomial_p_forward(x, n):
 
 
 def special_legendre_polynomial_p(x: torch.Tensor, n) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME SPECIAL_LEGENDRE_POLYNOMIAL_P")
+    logger.debug("GEMS_ENFLAME_GCU300 SPECIAL_LEGENDRE_POLYNOMIAL_P")
     assert x.dtype == torch.float32, "only float32 supported"
     # Convert scalar n to tensor so pointwise_dynamic's tensor check passes.
     # torch.special.legendre_polynomial_p(x, n) with a python int dispatches to

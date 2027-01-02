@@ -4,8 +4,12 @@ import torch
 import triton
 import triton.language as tl
 import triton.language.extra.xpu.libdevice as xpu
+from torch.autograd.graph import increment_version
 
+from flag_gems.ops.acos import acos_backward
 from flag_gems.utils import triton_lang_extension as ext
+
+from ..utils.bf16_fast_store import bf16_fast_store
 
 logger = logging.getLogger(__name__)
 
@@ -18,14 +22,16 @@ IS_CLOSE_MEMORY_ASYNC = False
 
 
 def _pick_block(n_elements):
+    if n_elements >= (1 << 24) and n_elements % 131072 == 0:
+        return 131072, 8, False
+    if n_elements >= (1 << 19) and n_elements % 32768 == 0:
+        return 32768, 8, False
+    if n_elements >= (1 << 14) and n_elements % 8192 == 0:
+        return 8192, 8, False
     if n_elements <= 16384:
         return 2048, 4, True
-    if n_elements <= 262144 and n_elements % 8192 == 0:
-        return 8192, 4, False
-    if n_elements % 32768 == 0:
-        return 32768, 8, False
-    if n_elements <= 65536:
-        return 2048, 4, True
+    if n_elements % 16384 == 0:
+        return 16384, 8, False
     return 16384, 8, True
 
 
@@ -58,19 +64,7 @@ def acos_kernel(
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
     x = tl.load(x_ptr + offset, mask=mask, other=0).to(tl.float32)
-    t = 0.5 - 0.5 * tl.abs(x)
-    s = tl.sqrt(t)
-    p = -246.59942627
-    p = p * t + 530.01574707
-    p = p * t + -470.57415771
-    p = p * t + 222.85160828
-    p = p * t + -60.52576828
-    p = p * t + 9.49576759
-    p = p * t + -0.72389036
-    p = p * t + 0.19823363
-    p = p * t + 0.99959993
-    y = (s * p) * 2.0
-    r = tl.where(x < 0.0, 3.1415927 - y, y)
+    r = _acos_body(x)
     tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -83,19 +77,7 @@ def acos_kernel_unmasked(
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     x = tl.load(x_ptr + offset).to(tl.float32)
-    t = 0.5 - 0.5 * tl.abs(x)
-    s = tl.sqrt(t)
-    p = -246.59942627
-    p = p * t + 530.01574707
-    p = p * t + -470.57415771
-    p = p * t + 222.85160828
-    p = p * t + -60.52576828
-    p = p * t + 9.49576759
-    p = p * t + -0.72389036
-    p = p * t + 0.19823363
-    p = p * t + 0.99959993
-    y = (s * p) * 2.0
-    r = tl.where(x < 0.0, 3.1415927 - y, y)
+    r = _acos_body(x)
     tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty))
 
 
@@ -104,29 +86,31 @@ def _launch(x, out, unroll_num=UNROLL_NUM):
     if n_elements == 0:
         return
     block_size, num_warps, masked = _pick_block(n_elements)
-    if masked:
-        grid = (triton.cdiv(n_elements, block_size),)
-        acos_kernel[grid](
-            x,
-            out,
-            n_elements,
-            BLOCK_SIZE=block_size,
-            num_warps=num_warps,
-            unroll_num=unroll_num,
-            buffer_size_limit=BUFFER_SIZE_LIMIT,
-            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
-        )
-    else:
-        grid = (n_elements // block_size,)
-        acos_kernel_unmasked[grid](
-            x,
-            out,
-            BLOCK_SIZE=block_size,
-            num_warps=num_warps,
-            unroll_num=unroll_num,
-            buffer_size_limit=BUFFER_SIZE_LIMIT,
-            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
-        )
+    fast_dtype = out.dtype if n_elements >= (1 << 16) else torch.float32
+    with bf16_fast_store(fast_dtype):
+        if masked:
+            grid = (triton.cdiv(n_elements, block_size),)
+            acos_kernel[grid](
+                x,
+                out,
+                n_elements,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+                unroll_num=unroll_num,
+                buffer_size_limit=BUFFER_SIZE_LIMIT,
+                isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+            )
+        else:
+            grid = (n_elements // block_size,)
+            acos_kernel_unmasked[grid](
+                x,
+                out,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+                unroll_num=unroll_num,
+                buffer_size_limit=BUFFER_SIZE_LIMIT,
+                isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+            )
 
 
 def _inplace_unroll(dtype):
@@ -135,8 +119,27 @@ def _inplace_unroll(dtype):
     return INPLACE_UNROLL_NUM
 
 
+class AcosFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input):
+        input = input.contiguous()
+        ctx.save_for_backward(input)
+        out = torch.empty_like(input)
+        _launch(input, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        return acos_backward(grad_output, input)
+
+
 def acos(x):
     logger.debug("GEMS_KUNLUNXIN ACOS")
+    if x.requires_grad and torch.is_grad_enabled() and not x.dtype.is_complex:
+        return AcosFunction.apply(x)
     x = x.contiguous()
     out = torch.empty_like(x)
     _launch(x, out)
@@ -149,4 +152,6 @@ def acos_(A):
     _launch(x, x, unroll_num=_inplace_unroll(x.dtype))
     if x.data_ptr() != A.data_ptr():
         A.copy_(x.view(A.shape))
+    else:
+        increment_version(A)
     return A

@@ -1,3 +1,4 @@
+import logging
 import math
 from typing import List, Tuple, Union
 
@@ -7,6 +8,9 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.memory_overlap import assert_no_overlap
+
+logger = logging.getLogger(__name__)
 
 _ASCEND_MAX_CORE_DIM = 65535
 
@@ -34,47 +38,6 @@ def _cat_copy_flat_kernel(
 
         tl.store(
             output_ptr + OUTPUT_OFFSET + offsets,
-            values,
-            mask=mask,
-        )
-
-
-@libentry()
-@triton.jit
-def _cat_copy_strided_kernel(
-    input_ptr,
-    output_ptr,
-    n_elements,
-    INNER_SIZE: tl.constexpr,
-    INPUT_CAT_SIZE: tl.constexpr,
-    OUTPUT_CAT_SIZE: tl.constexpr,
-    CAT_OFFSET: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    lanes = tl.arange(0, BLOCK_SIZE)
-    for block in range(
-        tl.program_id(0), tl.cdiv(n_elements, BLOCK_SIZE), tl.num_programs(0)
-    ):
-        offsets = block * BLOCK_SIZE + lanes
-        mask = offsets < n_elements
-
-        inner_idx = offsets % INNER_SIZE
-        tmp = offsets // INNER_SIZE
-
-        cat_idx = tmp % INPUT_CAT_SIZE
-        outer_idx = tmp // INPUT_CAT_SIZE
-
-        output_offsets = (
-            outer_idx * OUTPUT_CAT_SIZE + CAT_OFFSET + cat_idx
-        ) * INNER_SIZE + inner_idx
-
-        values = tl.load(
-            input_ptr + offsets,
-            mask=mask,
-        )
-
-        tl.store(
-            output_ptr + output_offsets,
             values,
             mask=mask,
         )
@@ -137,10 +100,21 @@ def _cat_fill_triton(out, A, dim):
     if len(A) == 0 or out.numel() == 0:
         return
 
-    BLOCK_SIZE = 256
+    element_size = out.element_size()
+    # Wide tiles amortise the per-block launch cost, but BiShengIR double
+    # buffers the loaded tile: keep 2 * BLOCK_SIZE * element_size inside the
+    # 192 KB unified buffer (32K fp16 works, 32K fp32 overflows).
+    if element_size <= 2:
+        flat_block = 32768
+    elif element_size <= 4:
+        flat_block = 16384
+    else:
+        flat_block = 8192
 
-    output_cat_size = out.shape[dim]
     inner_size = math.prod(out.shape[dim + 1 :])
+
+    if inner_size == 0:
+        return
 
     cat_offset = 0
 
@@ -152,15 +126,10 @@ def _cat_fill_triton(out, A, dim):
                 cat_offset += input_cat_size
                 continue
 
-            if not a.is_contiguous():
-                a = a.contiguous()
-
-            n_elements = a.numel()
-
-            # CANN limits the flattened launch grid (coreDim) to 65535.
-            grid = (min(triton.cdiv(n_elements, BLOCK_SIZE), _ASCEND_MAX_CORE_DIM),)
-
-            if dim == 0:
+            if dim == 0 and a.is_contiguous():
+                n_elements = a.numel()
+                # CANN limits the flattened launch grid (coreDim) to 65535.
+                grid = (min(triton.cdiv(n_elements, flat_block), _ASCEND_MAX_CORE_DIM),)
                 output_offset = cat_offset * inner_size
 
                 _cat_copy_flat_kernel[grid](
@@ -168,20 +137,15 @@ def _cat_fill_triton(out, A, dim):
                     out,
                     n_elements,
                     OUTPUT_OFFSET=output_offset,
-                    BLOCK_SIZE=BLOCK_SIZE,
+                    BLOCK_SIZE=flat_block,
                 )
 
             else:
-                _cat_copy_strided_kernel[grid](
-                    a,
-                    out,
-                    n_elements,
-                    INNER_SIZE=inner_size,
-                    INPUT_CAT_SIZE=input_cat_size,
-                    OUTPUT_CAT_SIZE=output_cat_size,
-                    CAT_OFFSET=cat_offset,
-                    BLOCK_SIZE=BLOCK_SIZE,
-                )
+                # dim > 0 (and non-contiguous input for dim == 0): a Triton
+                # scatter of inner_size-sized rows is integer-bound and orders
+                # of magnitude slower than the vendor layout copy, so write
+                # straight into the destination slice.
+                out.narrow(dim, cat_offset, input_cat_size).copy_(a)
 
             cat_offset += input_cat_size
 
@@ -193,6 +157,28 @@ def cat(
     ],
     dim: int = 0,
 ):
+    logger.debug("GEMS_ASCEND CAT")
+    from flag_gems.ops.cat import _needs_graph_op
+    from flag_gems.ops.cat import cat as _generic_cat
+
+    if _needs_graph_op(tuple(A)):
+        return _generic_cat(A, dim)
+    # The raw Triton copy has no autograd history. Reuse the shared CatFunction
+    # for gradient-tracked inputs and keep the tuned copy path for inference.
+    grad_enabled = torch.is_grad_enabled()
+    if any(
+        (grad_enabled and t.requires_grad)
+        or t.ndim == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        return _generic_cat(A, dim)
+    return _cat_impl(A, dim)
+
+
+def _cat_impl(A, dim):
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if len(A) == 0:
@@ -201,9 +187,6 @@ def cat(
             device=device,
             dtype=dtype,
         )
-
-    if len(A) == 1:
-        return A[0]
 
     out = torch.empty(
         out_shape,
@@ -225,6 +208,32 @@ def cat_out(
     *,
     out: torch.Tensor,
 ):
+    from flag_gems.ops.cat import _needs_graph_op
+
+    if (
+        _needs_graph_op(list(A), out)
+        or not out.is_contiguous()
+        or any(
+            t.ndim == 0
+            or not t.is_contiguous()
+            or t.numel() > 2**31 - 1
+            or t.device != out.device
+            or t.dtype != out.dtype
+            or t.dtype != A[0].dtype
+            for t in A
+        )
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    if any(t.shape != torch.Size([0]) for t in A):
+        output_numel = sum(t.numel() for t in A)
+        for tensor in A:
+            assert_no_overlap(out, tensor)
+            if output_numel != out.numel():
+                assert_no_overlap(out, tensor, destination_numel=output_numel)
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if not torch.can_cast(dtype, out.dtype):

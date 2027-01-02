@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 
 logger = logging.getLogger(__name__)
@@ -167,7 +167,12 @@ def feature_dropout(input, p, train=True):
     else:
         row_shift = -1
 
-    block = _BLOCK
+    # MetaX C550 caps private local memory at 4 KB/thread; the 16384-element
+    # single-warp tile spills past that limit, so use the smaller Ascend tile
+    # and four warps there.
+    small_tile = device.vendor_name in ("ascend", "metax")
+    block = 4096 if small_tile else _BLOCK
+    num_warps = 4 if device.vendor_name == "metax" else 1
     tiles = triton.cdiv(numel, block)
     # Give every program several tiles so the persistent loop can overlap the
     # next tile's load with the current tile's store; a 1-iteration launch
@@ -188,7 +193,7 @@ def feature_dropout(input, p, train=True):
         BLOCK=block,
         EXACT=(numel % block == 0),
         MODE=mode,
-        num_warps=1,
+        num_warps=num_warps,
     )
     return out
 

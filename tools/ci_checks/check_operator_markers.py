@@ -36,6 +36,8 @@ import yaml
 
 OPERATORS_YAML = Path("conf/operators.yaml")
 TESTS_DIR = Path("tests")
+# Tests of operators migrated to flag_gems.deprecated live in tests/deprecated.
+DEPRECATED_TESTS_DIR = TESTS_DIR / "deprecated"
 ALIASES_FILE = Path("conf/ci_test_aliases.yaml")
 
 
@@ -134,6 +136,8 @@ def check_marker_in_file(filepath: Path, op_id: str) -> bool:
             for decorator in node.decorator_list:
                 if _is_pytest_mark(decorator, op_id):
                     return True
+                if op_id in _param_mark_names(decorator):
+                    return True
     return False
 
 
@@ -178,12 +182,49 @@ def build_marker_index(tests_dir: Path) -> dict[str, list[str]]:
                     name = _pytest_mark_name(decorator)
                     if name:
                         names.append(name)
+                    names.extend(_param_mark_names(decorator))
         names.extend(_module_pytestmark_names(tree))
         for name in names:
             index.setdefault(name, [])
             if str(filepath) not in index[name]:
                 index[name].append(str(filepath))
     return index
+
+
+def _param_mark_names(decorator: ast.expr) -> list[str]:
+    """Return marker names attached via ``pytest.param(..., marks=...)``.
+
+    Supports markers declared per parameter inside a decorator such as::
+
+        @pytest.mark.parametrize(
+            "overload",
+            [pytest.param("out", marks=pytest.mark.foo_out)],
+        )
+
+    ``marks`` may be a single mark or a list/tuple of marks. Pytest applies
+    these to the generated test cases, so ``pytest -m foo_out`` selects them.
+    """
+    names: list[str] = []
+    for node in ast.walk(decorator):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        func = node.func
+        if func.attr != "param" or not (
+            isinstance(func.value, ast.Name) and func.value.id == "pytest"
+        ):
+            continue
+        for kw in node.keywords:
+            if kw.arg != "marks":
+                continue
+            value = kw.value
+            elements = (
+                value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+            )
+            for element in elements:
+                name = _pytest_mark_name(element)
+                if name:
+                    names.append(name)
+    return names
 
 
 def _module_pytestmark_names(tree: ast.Module) -> list[str]:
@@ -271,6 +312,8 @@ def main():
     # when the test lived in a differently-named file (e.g. native_group_norm
     # tested in tests/test_group_norm.py).
     marker_index = build_marker_index(TESTS_DIR)
+    for name, files in build_marker_index(DEPRECATED_TESTS_DIR).items():
+        marker_index.setdefault(name, []).extend(files)
     print(f"Indexed {len(marker_index)} pytest markers across test files")
 
     def marker_present(name: str) -> bool:

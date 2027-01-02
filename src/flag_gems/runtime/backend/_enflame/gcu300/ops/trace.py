@@ -67,7 +67,7 @@ def trace_kernel(
 
 
 def trace(self):
-    logger.debug("GEMS_ENFLAME TRACE")
+    logger.debug("GEMS_ENFLAME_GCU300 TRACE")
 
     if self.ndim != 2:
         raise RuntimeError(

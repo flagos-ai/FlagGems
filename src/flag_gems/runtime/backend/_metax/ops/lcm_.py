@@ -110,6 +110,7 @@ def _lcm_strided(
 
 
 def lcm_(self, other):
+    logger.debug("GEMS_METAX LCM_")
     n = self.numel()
     if n == 0:
         return self

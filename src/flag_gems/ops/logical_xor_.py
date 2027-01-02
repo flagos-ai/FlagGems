@@ -27,7 +27,17 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def logical_xor_func_(x, y):
-    return tl.where((x != 0) ^ (y != 0), 1, 0)
+    # fp8 operands cannot cast to int1 in Triton, so their truthiness goes
+    # through an exact fp32 upcast; the result is widened to float32 because
+    # the store path rejects int1 -> fp8 for the in-place self tensor.
+    # 0.0/1.0 store exactly into every destination dtype. Non-fp8 inputs
+    # keep the int1 where-path.
+    if x.dtype.is_fp8() or y.dtype.is_fp8():
+        xf = x.to(tl.float32) != 0.0
+        yf = y.to(tl.float32) != 0.0
+        return (xf ^ yf).to(tl.float32)
+    else:
+        return tl.where((x != 0) ^ (y != 0), 1, 0)
 
 
 def logical_xor_(A, B):

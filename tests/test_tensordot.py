@@ -277,8 +277,8 @@ def test_tensordot_unsupported_dtypes():
 
     # Complex dtypes should raise error (if not supported)
     if hasattr(torch, "complex64"):
-        a_complex = torch.randn(3, 4, device=flag_gems.device, dtype=torch.complex64)
-        b_complex = torch.randn(4, 5, device=flag_gems.device, dtype=torch.complex64)
+        a_complex = utils.randn(3, 4, device=flag_gems.device, dtype=torch.complex64)
+        b_complex = utils.randn(4, 5, device=flag_gems.device, dtype=torch.complex64)
 
         with pytest.raises((RuntimeError, NotImplementedError)):
             flag_gems.tensordot(a_complex, b_complex, [1], [0])

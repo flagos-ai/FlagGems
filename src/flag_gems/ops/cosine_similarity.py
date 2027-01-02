@@ -46,13 +46,16 @@ def cosine_similarity_kernel(
     # Accumulate in float32 (or float64 for double inputs) so half/bfloat16
     # dot products and norms do not lose precision during the reduction.
     acc_dtype = tl.float64 if x1_ptr.type.element_ty == tl.float64 else tl.float32
-    pid = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    pid = (
+        tl.program_id(0).to(tl.int64) * BLOCK_M
+        + tl.arange(0, BLOCK_M).to(tl.int64)[:, None]
+    )
     row_mask = pid < N
     dot = tl.zeros([BLOCK_M], dtype=acc_dtype)
     norm1 = tl.zeros([BLOCK_M], dtype=acc_dtype)
     norm2 = tl.zeros([BLOCK_M], dtype=acc_dtype)
     for start in range(0, D, BLOCK_D):
-        cols = start + tl.arange(0, BLOCK_D)[None, :]
+        cols = tl.arange(0, BLOCK_D).to(tl.int64)[None, :] + start
         col_mask = cols < D
         mask = row_mask & col_mask
         a = tl.load(x1_ptr + pid * D + cols, mask=mask, other=0.0).to(acc_dtype)

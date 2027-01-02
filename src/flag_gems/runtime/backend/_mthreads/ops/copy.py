@@ -33,6 +33,7 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
     # reads raw storage therefore leaks un-resolved physical values into every
     # operator that takes the fallback. Defer those cases to PyTorch, which
     # resolves the bit correctly.
+    logger.debug("GEMS_MTHREADS COPY_")
     if isinstance(src, torch.Tensor) and (
         dst.is_neg() or dst.is_conj() or src.is_neg() or src.is_conj()
     ):

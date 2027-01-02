@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.scatter import _can_use_dense_scatter, _validate_scatter
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
@@ -72,123 +73,72 @@ try:
         "scatter_add.o",
     )
 
+    def _sa2d_entry(payload):
+        # Some FlagTree wheels expose a raw payload as a runtime handle.
+        # Bind it in the JIT closure, as in the XPU nonzero kernels, so the
+        # compiler can retain the payload and its object-file dependency.
+        # Sizes and strides of one are runtime ABI parameters as well.
+        @triton.jit(do_not_specialize=["R", "K", "S", "SRC_RS", "ZINIT"])
+        def run(OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT):
+            tle.raw.call(payload, (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT))
+
+        return run
+
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_payload(out, inp, index, src, R, K, S, src_rs, zinit): ...
-
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_tle_kernel(OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT):
-        tle.raw.call(
-            _scatter_add_2d_payload, (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT)
-        )
 
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_payload_fp16(out, inp, index, src, R, K, S, src_rs, zinit): ...
 
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_tle_kernel_fp16(OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT):
-        tle.raw.call(
-            _scatter_add_2d_payload_fp16, (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT)
-        )
-
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_payload_bf16(out, inp, index, src, R, K, S, src_rs, zinit): ...
-
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_tle_kernel_bf16(OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT):
-        tle.raw.call(
-            _scatter_add_2d_payload_bf16, (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT)
-        )
 
     # dtype -> on-chip kernel. fp16/bf16 accumulate in an f32 LM row (widen on
     # load, narrow on store) so no host-side .to(f32) copy (slow under use_gems).
     _SA2D_TLE_KERNELS = {
-        torch.float32: _scatter_add_2d_tle_kernel,
-        torch.float16: _scatter_add_2d_tle_kernel_fp16,
-        torch.bfloat16: _scatter_add_2d_tle_kernel_bf16,
+        torch.float32: _sa2d_entry(_scatter_add_2d_payload),
+        torch.float16: _sa2d_entry(_scatter_add_2d_payload_fp16),
+        torch.bfloat16: _sa2d_entry(_scatter_add_2d_payload_bf16),
     }
 
-    # Big-K (1024 < K <= 65536): cluster-cooperative, out row resident in SM.
+    # Big-K (8192 < K <= 65536): cluster-cooperative, out row resident in SM.
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_big_payload(out, inp, index, src, R, K, S, src_rs, zinit): ...
-
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_big_tle_kernel(OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT):
-        tle.raw.call(
-            _scatter_add_2d_big_payload, (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT)
-        )
 
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_big_payload_fp16(
         out, inp, index, src, R, K, S, src_rs, zinit
     ): ...
 
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_big_tle_kernel_fp16(OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT):
-        tle.raw.call(
-            _scatter_add_2d_big_payload_fp16,
-            (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT),
-        )
-
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_big_payload_bf16(
         out, inp, index, src, R, K, S, src_rs, zinit
     ): ...
 
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_big_tle_kernel_bf16(OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT):
-        tle.raw.call(
-            _scatter_add_2d_big_payload_bf16,
-            (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT),
-        )
-
     _SA2D_TLE_BIG_KERNELS = {
-        torch.float32: _scatter_add_2d_big_tle_kernel,
-        torch.float16: _scatter_add_2d_big_tle_kernel_fp16,
-        torch.bfloat16: _scatter_add_2d_big_tle_kernel_bf16,
+        torch.float32: _sa2d_entry(_scatter_add_2d_big_payload),
+        torch.float16: _sa2d_entry(_scatter_add_2d_big_payload_fp16),
+        torch.bfloat16: _sa2d_entry(_scatter_add_2d_big_payload_bf16),
     }
 
     # Moderate-big-K (1024 < K <= 8192): single-owner tiled, NON-atomic.
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_tile_payload(out, inp, index, src, R, K, S, src_rs, zinit): ...
 
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_tile_tle_kernel(OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT):
-        tle.raw.call(
-            _scatter_add_2d_tile_payload, (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT)
-        )
-
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_tile_payload_fp16(
         out, inp, index, src, R, K, S, src_rs, zinit
     ): ...
-
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_tile_tle_kernel_fp16(
-        OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT
-    ):
-        tle.raw.call(
-            _scatter_add_2d_tile_payload_fp16,
-            (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT),
-        )
 
     @tle.raw.dialect("xpu3", object=_SA2D_OBJ, arch=3)
     def _scatter_add_2d_tile_payload_bf16(
         out, inp, index, src, R, K, S, src_rs, zinit
     ): ...
 
-    @triton.jit(do_not_specialize=["ZINIT"])
-    def _scatter_add_2d_tile_tle_kernel_bf16(
-        OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT
-    ):
-        tle.raw.call(
-            _scatter_add_2d_tile_payload_bf16,
-            (OUT, INP, IDX, SRC, R, K, S, SRC_RS, ZINIT),
-        )
-
     _SA2D_TLE_TILE_KERNELS = {
-        torch.float32: _scatter_add_2d_tile_tle_kernel,
-        torch.float16: _scatter_add_2d_tile_tle_kernel_fp16,
-        torch.bfloat16: _scatter_add_2d_tile_tle_kernel_bf16,
+        torch.float32: _sa2d_entry(_scatter_add_2d_tile_payload),
+        torch.float16: _sa2d_entry(_scatter_add_2d_tile_payload_fp16),
+        torch.bfloat16: _sa2d_entry(_scatter_add_2d_tile_payload_bf16),
     }
 
     _HAS_SA2D_TLE = True
@@ -716,8 +666,9 @@ def scatter_add_1(x, dim, index, src):
         if dtype_convert:
             return origin.copy_(x.to(src.dtype).permute(order))
         return x.permute(order)
-    else:
-        return x.to(src.dtype)
+    if dtype_convert:
+        return origin.copy_(x.to(src.dtype))
+    return origin
 
 
 def _try_scatter_add_2d_tle(
@@ -797,6 +748,12 @@ def _try_scatter_add_2d_tle(
 
 
 def scatter_add_(x, dim, index, src):
+    if not _can_use_dense_scatter(x, index, src) or dim % x.ndim != x.ndim - 1:
+        from flag_gems.ops.scatter_add import scatter_add_ as common_scatter_add_
+
+        return common_scatter_add_(x, dim, index, src)
+    dim = _validate_scatter(x, dim, index, src, None)
+    logger.debug("GEMS_KUNLUNXIN SCATTER_ADD_")
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
@@ -829,6 +786,15 @@ def scatter_add_(x, dim, index, src):
 
 
 def scatter_add(inp, dim, index, src):
+    if (
+        not _can_use_dense_scatter(inp, index, src)
+        or dim % inp.ndim != inp.ndim - 1
+        or (torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad))
+    ):
+        from flag_gems.ops.scatter_add import scatter_add as common_scatter_add
+
+        return common_scatter_add(inp, dim, index, src)
+    dim = _validate_scatter(inp, dim, index, src, None)
     logger.debug("GEMS_KUNLUNXIN SCATTER_ADD")
     # Fused out-of-place fast path: allocate a FRESH out (native torch.empty_like,
     # cheap ~0.005ms) and let the on-chip payload read each base row from `inp`

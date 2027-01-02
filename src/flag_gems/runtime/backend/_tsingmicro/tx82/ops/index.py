@@ -401,7 +401,7 @@ _index_func = IndexFunction()
 
 
 def index(inp, indices):
-    logger.debug("GEMS_TSINGMICRO INDEX")
+    logger.debug("GEMS_TSINGMICRO_TX82 INDEX")
     indices = list(indices)
 
     if not indices:

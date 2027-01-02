@@ -16,6 +16,7 @@ import importlib
 import json
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,6 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.testing.reference import validate_ref_as_candidate_options
 
 from . import consts
-from .baseline import BaselineData
 from .profile_hook import ProfileHooks
 from .reference import reference_report, validate_reference_options
 
@@ -51,7 +51,7 @@ BUILTIN_MARKS = (
     "tryfirst",
     "trylast",
 )
-BENCHMARK_CONTROL_MARKS = ("skip_native",)
+BENCHMARK_CONTROL_MARKS = ("op_timeout", "skip_native")
 NON_OPERATOR_MARKS = BUILTIN_MARKS + BENCHMARK_CONTROL_MARKS
 REGISTERED_MARKS = []
 TEST_RESULTS = {}
@@ -103,6 +103,8 @@ class BenchConfig:
         self.bench_level = consts.BenchLevel.COMPREHENSIVE
         self.warm_up = consts.DEFAULT_WARMUP_TIME
         self.repetition = consts.DEFAULT_ITER_TIME
+        self.warm_up_times = consts.DEFAULT_WARMUP_TIMES
+        self.repet_times = consts.DEFAULT_REPET_TIMES
 
         # Speed Up Benchmark Test, Big Shape Will Cause Timeout
         if vendor_name == "kunlunxin":
@@ -143,10 +145,55 @@ class BenchConfig:
         self.skip_native = False
         self.native_baseline_skip_reason = None
         self.base_data = None
+        self.base_data_path = None
         # Model profiling YAML loaded from --model-profile; None means disabled.
         # When set, each op's profiling.prefill/decode metadata is attached to
         # BenchmarkMetrics.time_share so it appears as an extra column.
         self.model_profile = None
+
+
+@lru_cache(maxsize=None)
+def read_baseline(path):
+    with open(path, encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a baseline JSON object in {path}")
+    return data
+
+
+@lru_cache(maxsize=None)
+def _load_base_data(path):
+    """Load the NVIDIA baseline JSON for the optional 'vs Base' column.
+
+    Returns the parsed dict, or None when no path is given or the file cannot
+    be read/parsed. Never raises: a missing or malformed baseline must not
+    break the benchmark run (silent degradation to N/A).
+    """
+    if not path:
+        print("[base-data] --base-data not specified; 'vs Base' column disabled.")
+        return None
+    try:
+        data = read_baseline(path)
+        n_ops = sum(1 for k in data if not k.startswith("_"))
+        has_sf = "_scaling_factors" in data
+        print(
+            f"[base-data] Loaded baseline {path}: "
+            f"{n_ops} operators, _scaling_factors={'yes' if has_sf else 'no'}."
+        )
+        return data
+    except (OSError, ValueError) as e:
+        print(f"[base-data] Failed to load {path}: {e}; 'vs Base' column disabled.")
+        return None
+
+
+def _configure_baseline(config, item_path):
+    Config.base_data_path = config.getoption("--base-data")
+    Config.base_data = _load_base_data(Config.base_data_path)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _configure_baseline(item.config, item.path)
 
 
 def _load_model_profile(path):
@@ -161,7 +208,9 @@ def _load_model_profile(path):
         with open(path, "r") as f:
             data = yaml.safe_load(f)
         if not isinstance(data, dict):
-            print(f"[model-profile] {path} 不是有效的 mapping，'Time Share' 列关闭。")
+            print(
+                f"[model-profile] {path} is not a valid mapping; 'Time Share' column disabled."
+            )
             return None
         result = {}
         for op_name, entry in data.items():
@@ -172,7 +221,9 @@ def _load_model_profile(path):
                 result[op_name] = profiling
         return result or None
     except Exception as e:
-        print(f"[model-profile] 加载失败 {path}: {e}；'Time Share' 列关闭。")
+        print(
+            f"[model-profile] Failed to load {path}: {e}; 'Time Share' column disabled."
+        )
         return None
 
 
@@ -238,9 +289,13 @@ def _deactivate_inactive_native_marker(item, current_vendor):
 def pytest_addoption(parser):
     parser.addoption(
         "--base-data",
+        action="store",
         default=None,
-        metavar="FILE",
-        help="Optional ops-baseline JSON for external NVIDIA speedup comparison.",
+        required=False,
+        help=(
+            "Path to an NVIDIA baseline JSON (e.g. op_perf_baseline.json). "
+            "Used for the optional 'vs Base' column."
+        ),
     )
     parser.addoption(
         "--reference-only",
@@ -282,6 +337,20 @@ def pytest_addoption(parser):
         "--iter",
         default=consts.DEFAULT_ITER_TIME,
         help="Time(ms) of reps for each benchmark run.",
+    )
+
+    parser.addoption(
+        "--warmup-times",
+        type=int,
+        default=consts.DEFAULT_WARMUP_TIMES,
+        help="Number of warmup iterations (used on Ascend NPU).",
+    )
+
+    parser.addoption(
+        "--repet-times",
+        type=int,
+        default=consts.DEFAULT_REPET_TIMES,
+        help="Number of timed iterations (used on Ascend NPU).",
     )
 
     parser.addoption(
@@ -523,6 +592,13 @@ def pytest_configure(config):
     iter_value = config.getoption("--iter")
     Config.repetition = int(iter_value)
 
+    Config.warm_up_times = config.getoption("--warmup-times")
+    Config.repet_times = config.getoption("--repet-times")
+    if Config.warm_up_times < 0 or Config.repet_times < 1:
+        raise pytest.UsageError(
+            "warmup times must be non-negative and repet times positive"
+        )
+
     types_str = config.getoption("--dtypes")
     dtypes = [getattr(torch, dtype) for dtype in types_str] if types_str else types_str
     Config.user_desired_dtypes = dtypes
@@ -532,7 +608,6 @@ def pytest_configure(config):
 
     shape_file_str = config.getoption("--shape_file")
     Config.shape_file = shape_file_str
-    Config.base_data = BaselineData.load(config.getoption("--base-data"))
 
     # --model-profile: load profiling YAML and force --shape_file to it so
     # only the ops/shapes defined there are benchmarked.
@@ -543,8 +618,8 @@ def pytest_configure(config):
             Config.model_profile = loaded
             Config.shape_file = model_profile_path
             print(
-                f"[model-profile] 已加载 {model_profile_path}："
-                f"{len(loaded)} 个算子；--shape_file 已覆盖为该文件。"
+                f"[model-profile] Loaded {model_profile_path}: "
+                f"{len(loaded)} operators; --shape_file overridden with this file."
             )
 
     Config.record_log = config.getoption("--record") == "log"
@@ -690,6 +765,35 @@ def extract_and_log_op_attributes(request):
 _RESULT_PRIORITY = {"skipped": 0, "passed": 1, "failed": 2}
 
 
+@lru_cache(maxsize=1)
+def _operator_ids():
+    root = Path(__file__).resolve().parents[1]
+    ids = set()
+    for name in ("operators.yaml", "deprecated_operators.yaml"):
+        path = root / "conf" / name
+        if path.exists():
+            with path.open() as f:
+                data = yaml.safe_load(f) or {}
+            ids.update(op["id"] for op in data.get("ops", []) if "id" in op)
+    return frozenset(ids)
+
+
+def _canonical_op_id(mark_name):
+    """Invert tools/run_tests.py:op_marker() to the registered operator ID."""
+    op_ids = _operator_ids()
+    if mark_name in op_ids:
+        return mark_name
+    if mark_name.startswith("underscore_"):
+        candidate = "_" + mark_name[len("underscore_") :]
+        if candidate in op_ids:
+            return candidate
+    elif not mark_name.startswith("_"):
+        candidate = "_" + mark_name
+        if candidate in op_ids:
+            return candidate
+    return mark_name
+
+
 def _record_outcome(op, outcome, test_case, reason):
     entry = TEST_RESULTS[op]
     previous = entry.get("result")
@@ -719,8 +823,8 @@ def pytest_runtest_makereport(item, call):
     all_marks = [mark.name for mark in item.iter_markers()]
     # exclude pytest and benchmark control marks
     marks = [mark for mark in all_marks if mark not in NON_OPERATOR_MARKS]
-    # Assume the first mark is the operator's ID
-    opid = marks[0] if marks else item.nodeid
+    # Assume the first mark is the operator's ID, mapped back from op_marker().
+    opid = _canonical_op_id(marks[0]) if marks else item.nodeid
     # Set the operator ID for the next function to use
     report.opid = opid
 
@@ -742,18 +846,17 @@ def pytest_runtest_logreport(report):
     if not Config.record_json:
         return
 
+    if report.when != "call" and report.outcome == "passed":
+        return
+
     op = report.opid
-    TEST_RESULTS.setdefault(op, {})
-
-    if report.when == "setup":
-        if report.outcome == "skipped":
-            _record_outcome(op, "skipped", report.nodeid, get_reason(report))
-
-    elif report.when == "call":
-        reason = None
-        if report.outcome in ["skipped", "failed"]:
-            reason = get_reason(report)
-        _record_outcome(op, report.outcome, report.nodeid, reason)
+    result = TEST_RESULTS.setdefault(op, {})
+    reason = None if report.outcome == "passed" else get_reason(report)
+    if report.outcome == "skipped":
+        result.setdefault("skipped_cases", []).append(
+            {"test_case": report.nodeid, "phase": report.when, "reason": reason}
+        )
+    _record_outcome(op, report.outcome, report.nodeid, reason)
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
@@ -866,6 +969,7 @@ def pytest_sessionfinish(session, exitstatus):
             op
             for op, records in by_operator.items()
             if not any(r.get("invoked_kernel") for r in records)
+            and not any(r.get("status") == "exempt" for r in records)
         )
         if no_kernel_ops and session.exitstatus == pytest.ExitCode.OK:
             import sys
@@ -947,3 +1051,57 @@ def pytest_collection_modifyitems(session, config, items):
 
     # Skip all tests
     items.clear()
+
+
+# ---------------------------------------------------------------------------
+# Build-capability skips, mirroring tests/conftest.py.
+#
+# Benchmark tests can also hit vendor kernels that are stubs in this ATen build
+# (cuDNN, mem-efficient attention, MKL-DNN, CUTLASS, cuSOLVER, QuantizedCUDA,
+# ROCm grouped GEMM, vLLM fa3, ...). Turn exactly the backend's own build
+# messages into skips; any other exception still fails, and a host that ships
+# the kernel never raises.
+_BACKEND_UNAVAILABLE_MESSAGES = (
+    "not compiled with cuDNN support",
+    "PyTorch was not compiled with cuDNN Flash Attention enabled",
+    "USE_MEM_EFF_ATTENTION was not enabled for build",
+    "MKL-DNN build is disabled",
+    "CUTLASS not supported",
+    "_sparse_semi_structured_tile: not supported",
+    "_sparse_semi_structured_apply: not supported",
+    "_sparse_semi_structured_apply_dense: not supported",
+    "hipFFT doesn't support transforms of type",
+    "is only supported on AMD gpu arch greater than or equal to CDNA2",
+    "requires compiling PyTorch with cuSOLVER",
+    "Could not run 'quantized::linear_prepack' with arguments from the "
+    "'QuantizedCUDA' backend",
+    "grouped gemm is not supported on ROCM",
+    "hipSPARSELt not supported",
+)
+_BACKEND_MISSING_MODULES = ("No module named 'triton.language.extra.cuda'",)
+_BACKEND_MISSING_ATTRS = ("object has no attribute 'get_scheduler_metadata'",)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    try:
+        return (yield)
+    except (
+        RuntimeError,
+        ModuleNotFoundError,
+        AttributeError,
+        pytest.fail.Exception,
+    ) as exc:
+        message = str(exc)
+        unavailable = any(phrase in message for phrase in _BACKEND_UNAVAILABLE_MESSAGES)
+        if isinstance(exc, ModuleNotFoundError):
+            unavailable = unavailable or any(
+                phrase in message for phrase in _BACKEND_MISSING_MODULES
+            )
+        if isinstance(exc, AttributeError):
+            unavailable = unavailable or any(
+                phrase in message for phrase in _BACKEND_MISSING_ATTRS
+            )
+        if unavailable:
+            pytest.skip("backend capability unavailable: " + message.splitlines()[0])
+        raise

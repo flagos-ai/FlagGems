@@ -12,24 +12,58 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: 🚀 Feature request
-description: Submit a proposal/request for a new FlagGems feature
-labels: [Feature]
+name: 🚀 Feature Request
+description: Propose a new operator, backend, or improvement to FlagGems
+title: "[Feature]: "
+labels: ["feature request"]
 
 body:
-- type: textarea
+- type: checkboxes
   attributes:
-    label: The feature, motivation and pitch
-    description: >
-      A clear description of the feature proposal and its motivation. If related to a specific problem or another issue, please provide details and links.
+    label: Checklist
+    options:
+      - label: I searched [existing and past issues](https://github.com/flagos-ai/FlagGems/issues?q=is%3Aissue+sort%3Acreated-desc) and found no duplicate.
+        required: true
+
+- type: dropdown
+  id: kind
+  attributes:
+    label: Request type
+    description: What kind of change are you proposing?
+    options:
+      - New operator (ops/fused)
+      - New backend / vendor support
+      - Performance improvement to an existing operator
+      - API or integration change
+      - Tooling / CI / testing
+      - Other
   validations:
     required: true
+
 - type: textarea
   attributes:
-    label: Alternatives
-    description: >
-      A description of any alternative solutions or features you've considered, if any.
-- type: markdown
+    label: Motivation and pitch
+    description: |
+      Describe the problem you are trying to solve and why FlagGems should address it.
+      If this is a new operator, include the ATen signature (e.g. `aten::foo.Tensor`).
+      Link any related issues or PRs.
+  validations:
+    required: true
+
+- type: textarea
   attributes:
-    value: >
-      Thanks for contributing 🎉!
+    label: Proposed solution
+    description: |
+      Describe your proposed approach. For a new operator, outline the kernel strategy
+      (e.g. pointwise_dynamic, tiled reduction, fused). For a backend, name the
+      vendor and toolchain.
+
+- type: textarea
+  attributes:
+    label: Alternatives considered
+    description: What other approaches did you consider and why did you rule them out?
+
+- type: textarea
+  attributes:
+    label: Additional context
+    description: References, benchmarks, related papers, or screenshots.

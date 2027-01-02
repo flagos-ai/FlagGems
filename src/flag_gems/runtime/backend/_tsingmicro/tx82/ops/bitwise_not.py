@@ -28,11 +28,11 @@ def bitwise_not_func(x):
 
 
 def bitwise_not(A):
-    logger.debug("GEMS_TSINGMICRO BITWISE_NOT")
+    logger.debug("GEMS_TSINGMICRO_TX82 BITWISE_NOT")
     return bitwise_not_func(A)
 
 
 def bitwise_not_(A):
-    logger.debug("GEMS_TSINGMICRO BITWISE_NOT_")
+    logger.debug("GEMS_TSINGMICRO_TX82 BITWISE_NOT_")
     bitwise_not_func(A, out0=A)
     return A

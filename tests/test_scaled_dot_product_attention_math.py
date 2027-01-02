@@ -299,6 +299,21 @@ def test_scaled_dot_product_attention_math_empty_heads_invalid_broadcast(
 
 
 @pytest.mark.scaled_dot_product_attention_math
+@pytest.mark.skipif(not generic_math, reason="Checks the generic kernel's empty grid")
+@pytest.mark.parametrize("batch,q_seq_len", [(0, 8), (2, 0)], ids=["batch", "query"])
+def test_scaled_dot_product_attention_math_empty_grid(batch, q_seq_len):
+    query = torch.empty(batch, 2, q_seq_len, 16, dtype=torch.float32, device=device)
+    key = torch.empty(batch, 2, 8, 16, dtype=query.dtype, device=device)
+    value = torch.empty_like(key)
+    expected_out, expected_weights = sdpa_math(query.cpu(), key.cpu(), value.cpu())
+    out, weights = flag_gems._scaled_dot_product_attention_math(query, key, value)
+
+    assert out.device == weights.device == query.device
+    torch.testing.assert_close(out.cpu(), expected_out)
+    torch.testing.assert_close(weights.cpu(), expected_weights)
+
+
+@pytest.mark.scaled_dot_product_attention_math
 @pytest.mark.skipif(not generic_math, reason="Checks generic GQA error handling")
 @pytest.mark.parametrize("key_heads,value_heads", [(4, 2), (2, 4)])
 def test_scaled_dot_product_attention_math_invalid_gqa(key_heads, value_heads):

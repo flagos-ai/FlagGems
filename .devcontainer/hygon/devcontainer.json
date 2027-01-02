@@ -7,10 +7,10 @@
       // Image produced by build-infra (see .devcontainer/build-infra/runtime/Containerfile).
       // Naming: flagos-runtime-{vendor}-{backend}:latest (see .devcontainer/build-infra/configs.yaml).
       // Override to use a different backend or registry, e.g.:
-      //   "IMAGE": "myregistry/flagos-runtime-hygon-dtk26.04:latest"
+      //   "IMAGE": "myregistry/flagos-runtime-hygon-dtk26.10:latest"
       "VENDOR": "hygon",
-      "BACKEND": "dtk26.04",
-      "TAG": "2.1.1"
+      "BACKEND": "dtk26.10",
+      "TAG": "2.3.0"
     }
   },
   "runArgs": [
@@ -54,7 +54,7 @@
   ],
   "containerEnv": {
     "PIP_USER": "0", // <‑‑ disable implicit --user
-    "FLAGGEMS_DEVCONTAINER_BACKEND": "hygon-dtk2604"
+    "FLAGGEMS_DEVCONTAINER_BACKEND": "hygon-dtk2610"
   },
   // Use 'postCreateCommand' to run commands after the container is created.
   // Installs FlagGems in editable mode so source edits take effect immediately.

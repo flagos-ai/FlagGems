@@ -802,6 +802,155 @@ def _mode_impl(inp, dim, keepdim):
     return ModeResult(values=values, indices=indices)
 
 
+# ---------------------------------------------------------------------------
+# Mode backward on XPU3.  The generic `mode_backward` writes every element
+# through a 64-bit offset plus an `offsets == index` select, which the XPU
+# lowering scalarizes: 8.72 ms for 1024x65536 fp16 against 1.29 ms for ATen.
+# For the common last-dim reduction the same result is two affine passes:
+# a wide predicate-free zero fill (tail compare kept out of the hot programs)
+# and a one-element-per-row gradient scatter.  Everything stays 32-bit
+# addressed except the row pointer, which is 64-bit because a 67M-element row
+# stride still has to stay exact.
+# ---------------------------------------------------------------------------
+_MODE_BWD_FILL_BLOCK = 16384
+_MODE_BWD_SCATTER_BLOCK = 1024
+
+
+@libentry()
+@triton.jit(do_not_specialize=["total", "full_tiles"])
+def _mode_backward_fill_kernel(OUT, total, full_tiles, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    if pid < full_tiles:
+        tl.store(OUT + offsets, 0)
+    else:
+        tl.store(OUT + offsets, 0, offsets < total)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["n", "rows"])
+def _mode_backward_scatter_kernel(OUT, GRAD, IDX, n, rows, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    row = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = row < rows
+    grad = tl.load(GRAD + row, mask, other=0)
+    index = tl.load(IDX + row, mask, other=0)
+    tl.store(OUT + row.to(tl.int64) * n + index, grad, mask)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["inner", "reduction", "slots"])
+def _mode_backward_scatter_inner_kernel(
+    OUT, GRAD, IDX, inner, reduction, slots, BLOCK: tl.constexpr
+):
+    # Reduction axis not last: `slots` = outer * inner (row, column) pairs.  The
+    # values gradient is flat in that same (row, column) order, so it is loaded
+    # at `slot`; the destination offset of a pair is
+    # (row * reduction + index[row, col]) * inner + col.  64-bit because a
+    # generic inner layout is not bounded by the reduced-row arithmetic.
+    pid = tl.program_id(0)
+    slot = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = slot < slots
+    row = (slot // inner).to(tl.int64)
+    col = slot.to(tl.int64) - row * inner
+    index = tl.load(IDX + slot, mask, other=0)
+    offset = (row * reduction + index) * inner + col
+    grad = tl.load(GRAD + slot, mask, other=0)
+    tl.store(OUT + offset, grad, mask)
+
+
+def _mode_backward_fast(grad, dim, indices, sizes, keepdim):
+    out = grad.new_empty(sizes)
+    total = out.numel()
+    if total == 0:
+        return out
+    ndim = len(sizes)
+    axis = dim + ndim if dim < 0 else dim
+    reduction = sizes[axis]
+    inner = 1
+    for size in sizes[axis + 1 :]:
+        inner *= size
+    # 2**31 elements is the 32-bit fill ceiling.  The generic backward is only
+    # kept for that overflow case: its inner-column kernel does not lower on
+    # XPU3 (the `column_mask` compare mixes integer widths in
+    # TritonXPULegalize), which is why inner layouts get their own scatter.
+    if total > 0x7FFFFFFF:
+        from flag_gems.ops.mode import mode_backward as _generic_mode_backward
+
+        return _generic_mode_backward(grad, dim, indices, sizes, keepdim)
+    grad = grad.contiguous()
+    index = indices.reshape(-1)
+    slots = index.numel()
+    with torch_device_fn.device(grad.device):
+        _mode_backward_fill_kernel[(triton.cdiv(total, _MODE_BWD_FILL_BLOCK),)](
+            out, total, total // _MODE_BWD_FILL_BLOCK, BLOCK=_MODE_BWD_FILL_BLOCK
+        )
+        flat_grad = grad.reshape(-1)
+        if slots:
+            if inner == 1:
+                _mode_backward_scatter_kernel[
+                    (triton.cdiv(slots, _MODE_BWD_SCATTER_BLOCK),)
+                ](
+                    out,
+                    flat_grad,
+                    index,
+                    reduction,
+                    slots,
+                    BLOCK=_MODE_BWD_SCATTER_BLOCK,
+                )
+            else:
+                _mode_backward_scatter_inner_kernel[
+                    (triton.cdiv(slots, _MODE_BWD_SCATTER_BLOCK),)
+                ](
+                    out,
+                    flat_grad,
+                    index,
+                    inner,
+                    reduction,
+                    slots,
+                    BLOCK=_MODE_BWD_SCATTER_BLOCK,
+                )
+    return out
+
+
+class _ModeFunction(torch.autograd.Function):
+    """Autograd bridge for the Kunlunxin ``mode`` fast path.
+
+    The vendor forward owns the tuned TLE/Triton selection, so it cannot reuse
+    the generic ``ModeFunction`` (whose ``forward`` calls the generic ``mode``
+    and would leave the vendor kernels idle). ``indices`` is integral and
+    marked non-differentiable, matching the native contract; the values
+    gradient is scattered onto the saved indices by ``_mode_backward_fast``
+    (zero fill + one scatter per row), i.e. the same contract as
+    ``aten::value_selecting_reduction_backward`` but without the 64-bit
+    per-element select the generic Triton backward pays for.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        values, indices = _mode_impl(inp, dim, keepdim)
+        ctx.save_for_backward(indices)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        ctx.sizes = tuple(inp.shape)
+        ctx.mark_non_differentiable(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        if not ctx.needs_input_grad[0] or grad_values is None:
+            return None, None, None
+        (indices,) = ctx.saved_tensors
+        return (
+            _mode_backward_fast(grad_values, ctx.dim, indices, ctx.sizes, ctx.keepdim),
+            None,
+            None,
+        )
+
+
 def mode(inp, dim=-1, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN MODE")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        values, indices = _ModeFunction.apply(inp, dim, keepdim)
+        return ModeResult(values=values, indices=indices)
     return _mode_impl(inp, dim, keepdim)

@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils import triton_lang_extension as ext
+
 _BLOCK_C = 4096  # count kernel block size (split into 1024 sub-blocks)
 _SPLIT = 4  # count sub-blocks per count block (-> 1024 granularity)
 _BLOCK_S = 1024  # scatter kernel block size
@@ -160,7 +162,7 @@ def _scatter_chunk_kernel(
         i2 = (rem - i1.to(tl.int32) * ST1).to(tl.int64)
         tl.store(outs_ptr + gpos, i0, mask=nz)
         tl.store(outs_ptr + n_elements + gpos, i1, mask=nz)
-        tl.store(outs_ptr + 2 * n_elements + gpos, i2, mask=nz)
+        tl.store(outs_ptr + ext.column_offset(n_elements, 2) + gpos, i2, mask=nz)
     if pid == n_blocks - 1:
         tl.store(counts_ptr + n_blocks, (base + tl.sum(nz32).to(tl.int64)).to(tl.int32))
 

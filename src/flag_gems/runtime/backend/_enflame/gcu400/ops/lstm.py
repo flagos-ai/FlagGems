@@ -290,6 +290,222 @@ def _lstm_step_kernel(
     tl.store(out_ptr + out_offsets, h_next, mask=bh_mask)
 
 
+_PERSIST_H_MAX = 128
+_ROUND_CODE = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2}
+
+
+@libentry()
+@triton.jit
+def _lstm_seq_kernel(
+    x_ptr,
+    h0_ptr,
+    c0_ptr,
+    w_ih_ptr,
+    w_hh_ptr,
+    b_ih_ptr,
+    b_hh_ptr,
+    out_ptr,
+    hn_ptr,
+    cn_ptr,
+    out_feature_offset,
+    input_size,
+    hidden_size,
+    batch_size,
+    seq_len,
+    x_stride_s,
+    x_stride_b,
+    x_stride_f,
+    w_ih_stride_r,
+    w_ih_stride_c,
+    w_hh_stride_r,
+    w_hh_stride_c,
+    b_ih_stride,
+    b_hh_stride,
+    out_stride_s,
+    out_stride_b,
+    out_stride_f,
+    h_stride_b,
+    h_stride_h,
+    HAS_BIAS: tl.constexpr,
+    REVERSE: tl.constexpr,
+    ROUND_CODE: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    INPUT_TILES: tl.constexpr,
+    HIDDEN_TILES: tl.constexpr,
+):
+    pid_b = tl.program_id(0)
+    offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
+    offs_h = tl.arange(0, BLOCK_H)
+    mb = offs_b < batch_size
+    mh = offs_h < hidden_size
+    bmask = mb[:, None] & mh[None, :]
+
+    state_offsets = offs_b[:, None] * h_stride_b + offs_h[None, :] * h_stride_h
+    h = tl.load(h0_ptr + state_offsets, mask=bmask, other=0.0).to(tl.float32)
+    c = tl.load(c0_ptr + state_offsets, mask=bmask, other=0.0).to(tl.float32)
+
+    log2e: tl.constexpr = 1.4426950408889634
+    for step in range(0, seq_len):
+        if REVERSE:
+            seq_idx = seq_len - 1 - step
+        else:
+            seq_idx = step
+
+        i_acc = tl.zeros((BLOCK_B, BLOCK_H), dtype=tl.float32)
+        f_acc = tl.zeros((BLOCK_B, BLOCK_H), dtype=tl.float32)
+        g_acc = tl.zeros((BLOCK_B, BLOCK_H), dtype=tl.float32)
+        o_acc = tl.zeros((BLOCK_B, BLOCK_H), dtype=tl.float32)
+
+        for kb in tl.static_range(INPUT_TILES):
+            offs_k = kb * BLOCK_K + tl.arange(0, BLOCK_K)
+            x_offsets = (
+                seq_idx * x_stride_s
+                + offs_b[:, None] * x_stride_b
+                + offs_k[None, :] * x_stride_f
+            )
+            x = tl.load(
+                x_ptr + x_offsets,
+                mask=mb[:, None] & (offs_k[None, :] < input_size),
+                other=0.0,
+            )
+            kmask = offs_k[:, None] < input_size
+            w_i = tl.load(
+                w_ih_ptr
+                + offs_h[None, :] * w_ih_stride_r
+                + offs_k[:, None] * w_ih_stride_c,
+                mask=kmask & mh[None, :],
+                other=0.0,
+            )
+            w_f = tl.load(
+                w_ih_ptr
+                + (hidden_size + offs_h[None, :]) * w_ih_stride_r
+                + offs_k[:, None] * w_ih_stride_c,
+                mask=kmask & mh[None, :],
+                other=0.0,
+            )
+            w_g = tl.load(
+                w_ih_ptr
+                + (2 * hidden_size + offs_h[None, :]) * w_ih_stride_r
+                + offs_k[:, None] * w_ih_stride_c,
+                mask=kmask & mh[None, :],
+                other=0.0,
+            )
+            w_o = tl.load(
+                w_ih_ptr
+                + (3 * hidden_size + offs_h[None, :]) * w_ih_stride_r
+                + offs_k[:, None] * w_ih_stride_c,
+                mask=kmask & mh[None, :],
+                other=0.0,
+            )
+            i_acc += tl.dot(x, w_i, out_dtype=tl.float32, allow_tf32=False)
+            f_acc += tl.dot(x, w_f, out_dtype=tl.float32, allow_tf32=False)
+            g_acc += tl.dot(x, w_g, out_dtype=tl.float32, allow_tf32=False)
+            o_acc += tl.dot(x, w_o, out_dtype=tl.float32, allow_tf32=False)
+
+        for kb in tl.static_range(HIDDEN_TILES):
+            offs_k = kb * BLOCK_K + tl.arange(0, BLOCK_K)
+            hmask_k = offs_k < hidden_size
+            if ROUND_CODE == 0:
+                hk = tl.where(hmask_k[None, :], h, 0.0).to(tl.float16)
+            elif ROUND_CODE == 1:
+                hk = tl.where(hmask_k[None, :], h, 0.0).to(tl.bfloat16)
+            else:
+                hk = tl.where(hmask_k[None, :], h, 0.0)
+            kmask = offs_k[:, None] < hidden_size
+            w_i = tl.load(
+                w_hh_ptr
+                + offs_h[None, :] * w_hh_stride_r
+                + offs_k[:, None] * w_hh_stride_c,
+                mask=kmask & mh[None, :],
+                other=0.0,
+            )
+            w_f = tl.load(
+                w_hh_ptr
+                + (hidden_size + offs_h[None, :]) * w_hh_stride_r
+                + offs_k[:, None] * w_hh_stride_c,
+                mask=kmask & mh[None, :],
+                other=0.0,
+            )
+            w_g = tl.load(
+                w_hh_ptr
+                + (2 * hidden_size + offs_h[None, :]) * w_hh_stride_r
+                + offs_k[:, None] * w_hh_stride_c,
+                mask=kmask & mh[None, :],
+                other=0.0,
+            )
+            w_o = tl.load(
+                w_hh_ptr
+                + (3 * hidden_size + offs_h[None, :]) * w_hh_stride_r
+                + offs_k[:, None] * w_hh_stride_c,
+                mask=kmask & mh[None, :],
+                other=0.0,
+            )
+            i_acc += tl.dot(hk, w_i, out_dtype=tl.float32, allow_tf32=False)
+            f_acc += tl.dot(hk, w_f, out_dtype=tl.float32, allow_tf32=False)
+            g_acc += tl.dot(hk, w_g, out_dtype=tl.float32, allow_tf32=False)
+            o_acc += tl.dot(hk, w_o, out_dtype=tl.float32, allow_tf32=False)
+
+        if HAS_BIAS:
+            bias_i = tl.load(
+                b_ih_ptr + offs_h * b_ih_stride, mask=mh, other=0.0
+            ) + tl.load(b_hh_ptr + offs_h * b_hh_stride, mask=mh, other=0.0)
+            bias_f = tl.load(
+                b_ih_ptr + (hidden_size + offs_h) * b_ih_stride, mask=mh, other=0.0
+            ) + tl.load(
+                b_hh_ptr + (hidden_size + offs_h) * b_hh_stride, mask=mh, other=0.0
+            )
+            bias_g = tl.load(
+                b_ih_ptr + (2 * hidden_size + offs_h) * b_ih_stride,
+                mask=mh,
+                other=0.0,
+            ) + tl.load(
+                b_hh_ptr + (2 * hidden_size + offs_h) * b_hh_stride,
+                mask=mh,
+                other=0.0,
+            )
+            bias_o = tl.load(
+                b_ih_ptr + (3 * hidden_size + offs_h) * b_ih_stride,
+                mask=mh,
+                other=0.0,
+            ) + tl.load(
+                b_hh_ptr + (3 * hidden_size + offs_h) * b_hh_stride,
+                mask=mh,
+                other=0.0,
+            )
+            i_acc += bias_i[None, :]
+            f_acc += bias_f[None, :]
+            g_acc += bias_g[None, :]
+            o_acc += bias_o[None, :]
+
+        i_gate = 1.0 / (1.0 + tl.exp2(-i_acc * log2e))
+        f_gate = 1.0 / (1.0 + tl.exp2(-f_acc * log2e))
+        g_gate = 2.0 / (1.0 + tl.exp2(-2.0 * g_acc * log2e)) - 1.0
+        o_gate = 1.0 / (1.0 + tl.exp2(-o_acc * log2e))
+
+        c_next = f_gate * c + i_gate * g_gate
+        h_next = o_gate * (2.0 / (1.0 + tl.exp2(-2.0 * c_next * log2e)) - 1.0)
+        if ROUND_CODE == 0:
+            h_next = h_next.to(tl.float16).to(tl.float32)
+            c_next = c_next.to(tl.float16).to(tl.float32)
+        elif ROUND_CODE == 1:
+            h_next = h_next.to(tl.bfloat16).to(tl.float32)
+            c_next = c_next.to(tl.bfloat16).to(tl.float32)
+        h = h_next
+        c = c_next
+
+        out_offsets = (
+            seq_idx * out_stride_s
+            + offs_b[:, None] * out_stride_b
+            + (out_feature_offset + offs_h[None, :]) * out_stride_f
+        )
+        tl.store(out_ptr + out_offsets, h_next, mask=bmask)
+
+    tl.store(hn_ptr + state_offsets, h, mask=bmask)
+    tl.store(cn_ptr + state_offsets, c, mask=bmask)
+
+
 def _ceil_power_of_2(value: int) -> int:
     return 1 << (value - 1).bit_length()
 
@@ -368,6 +584,82 @@ def _store_hx_slice(src, dst, state_idx: int, batch_size: int, hidden_size: int)
         )
 
 
+def _run_direction_persistent(
+    layer_input,
+    hx,
+    cx,
+    layer_output,
+    final_h,
+    final_c,
+    params,
+    state_idx,
+    param_idx,
+    out_feature_offset,
+    input_size,
+    hidden_size,
+    batch_size,
+    seq_len,
+    has_biases,
+    reverse,
+):
+    w_ih, w_hh, b_ih, b_hh = _param_group(params, param_idx, has_biases)
+    w_ih_stride_r, w_ih_stride_c = _matrix_strides(w_ih, 4 * hidden_size, input_size)
+    w_hh_stride_r, w_hh_stride_c = _matrix_strides(w_hh, 4 * hidden_size, hidden_size)
+    b_ih_stride = _bias_stride(b_ih, 4 * hidden_size) if has_biases else 1
+    b_hh_stride = _bias_stride(b_hh, 4 * hidden_size) if has_biases else 1
+
+    block_h = max(_ceil_power_of_2(hidden_size), 16)
+    block_k = block_h
+    input_tiles = (input_size + block_k - 1) // block_k
+    hidden_tiles = (hidden_size + block_k - 1) // block_k
+    grid = (triton.cdiv(batch_size, _BLOCK_B),)
+
+    h0 = hx[state_idx]
+    c0 = cx[state_idx]
+    hn = final_h[state_idx]
+    cn = final_c[state_idx]
+    with torch_device_fn.device(layer_input.device):
+        _lstm_seq_kernel[grid](
+            layer_input,
+            h0,
+            c0,
+            w_ih,
+            w_hh,
+            b_ih,
+            b_hh,
+            layer_output,
+            hn,
+            cn,
+            out_feature_offset,
+            input_size,
+            hidden_size,
+            batch_size,
+            seq_len,
+            layer_input.stride(0),
+            layer_input.stride(1),
+            layer_input.stride(2),
+            w_ih_stride_r,
+            w_ih_stride_c,
+            w_hh_stride_r,
+            w_hh_stride_c,
+            b_ih_stride,
+            b_hh_stride,
+            layer_output.stride(0),
+            layer_output.stride(1),
+            layer_output.stride(2),
+            h0.stride(0),
+            h0.stride(1),
+            HAS_BIAS=has_biases,
+            REVERSE=reverse,
+            ROUND_CODE=_ROUND_CODE[layer_input.dtype],
+            BLOCK_B=_BLOCK_B,
+            BLOCK_H=block_h,
+            BLOCK_K=block_k,
+            INPUT_TILES=input_tiles,
+            HIDDEN_TILES=hidden_tiles,
+        )
+
+
 def _run_direction(
     layer_input,
     hx,
@@ -386,6 +678,34 @@ def _run_direction(
     has_biases: bool,
     reverse: bool,
 ):
+    if (
+        hidden_size <= _PERSIST_H_MAX
+        and hx.stride(1) == cx.stride(1)
+        and hx.stride(2) == cx.stride(2)
+        and final_h.stride(1) == hx.stride(1)
+        and final_c.stride(1) == hx.stride(1)
+        and final_h.stride(2) == hx.stride(2)
+        and final_c.stride(2) == hx.stride(2)
+    ):
+        _run_direction_persistent(
+            layer_input,
+            hx,
+            cx,
+            layer_output,
+            final_h,
+            final_c,
+            params,
+            state_idx,
+            param_idx,
+            out_feature_offset,
+            input_size,
+            hidden_size,
+            batch_size,
+            seq_len,
+            has_biases,
+            reverse,
+        )
+        return
     w_ih, w_hh, b_ih, b_hh = _param_group(params, param_idx, has_biases)
     w_ih_stride_r, w_ih_stride_c = _matrix_strides(w_ih, 4 * hidden_size, input_size)
     w_hh_stride_r, w_hh_stride_c = _matrix_strides(w_hh, 4 * hidden_size, hidden_size)

@@ -912,7 +912,7 @@ def top_k_per_row_decode(
         stride1: ``logits.stride(1)``.
         top_k: number of top elements to select per row.
     """
-    logger.debug("GEMS_TSINGMICRO TOP_K_PER_ROW_DECODE")
+    logger.debug("GEMS_ENFLAME_GCU400 TOP_K_PER_ROW_DECODE")
 
     assert num_rows == logits.shape[0]
     vocab_size = logits.shape[1]

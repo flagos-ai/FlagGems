@@ -34,7 +34,7 @@ def arcsin_kernel(x):
 
 
 def arcsin(x, *, out=None):
-    logger.debug("GEMS_TSINGMICRO ARCSIN")
+    logger.debug("GEMS_TSINGMICRO_TX82 ARCSIN")
     if out is None:
         return arcsin_kernel(x)
     arcsin_kernel(x, out0=out)
@@ -42,7 +42,7 @@ def arcsin(x, *, out=None):
 
 
 def arcsin_(x):
-    logger.debug("GEMS_TSINGMICRO ARCSIN_")
+    logger.debug("GEMS_TSINGMICRO_TX82 ARCSIN_")
     arcsin_kernel(x, out0=x)
     return x
 

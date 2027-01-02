@@ -27,8 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         continue-on-error: true
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-      - uses: flagos-ai/FlagOps/actions/setup-project@main
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
+      - uses: flagos-ai/FlagOps/actions/setup-project@99e865a1d7ecd68c6d5201715e2bc7f1c2161682 # main
         with:
           backend: nvidia-cuda133
           vllm-version: '0.21.0'

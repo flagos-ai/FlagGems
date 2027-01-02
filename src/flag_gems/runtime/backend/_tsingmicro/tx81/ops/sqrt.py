@@ -29,11 +29,11 @@ def sqrt_func(x):
 
 
 def sqrt(A):
-    logger.debug("GEMS_TSINGMICRO SQRT")
+    logger.debug("GEMS_TSINGMICRO_TX81 SQRT")
     return sqrt_func(A)
 
 
 def sqrt_(A):
-    logger.debug("GEMS_TSINGMICRO SQRT_")
+    logger.debug("GEMS_TSINGMICRO_TX81 SQRT_")
     sqrt_func(A, out0=A)
     return A

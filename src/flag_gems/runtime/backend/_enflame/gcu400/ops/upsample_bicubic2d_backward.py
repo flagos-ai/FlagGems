@@ -50,8 +50,8 @@ def _cubic_coefficients(t):
 def _cubic_axis_weight(
     index,
     output_index,
-    INPUT: tl.constexpr,
-    SCALE: tl.constexpr,
+    INPUT,
+    SCALE,
     ALIGN: tl.constexpr,
     FP64: tl.constexpr,
 ):
@@ -88,54 +88,75 @@ def _cubic_axis_weight(
 @triton.jit
 def _cubic_contributors(
     index,
-    INPUT: tl.constexpr,
-    OUTPUT: tl.constexpr,
-    SCALE: tl.constexpr,
+    INPUT,
+    OUTPUT,
+    SCALE,
+    FULL_RANGE: tl.constexpr,
     ALIGN: tl.constexpr,
     FP64: tl.constexpr,
 ):
     dtype: tl.constexpr = tl.float64 if FP64 else tl.float32
+    out_val = tl.full((), OUTPUT, index.dtype)
     # Inverting a tiny positive scale can overflow even when all forward
     # coordinates are finite. A conservative full candidate range avoids that
     # inverse and its float-to-index conversion; geometric tap masks still
     # select the actual contributors, including zero-weight nonfinite taps.
-    if SCALE < (INPUT + 4) / 1073741824.0 or INPUT == 1:
+    if FULL_RANGE:
         start = tl.full(index.shape, 0, index.dtype)
-        end = tl.full(index.shape, OUTPUT, index.dtype)
+        end = start + out_val
     else:
-        inverse = tl.full((), 1.0 / SCALE, dtype)
+        inverse = 1.0 / tl.full((), SCALE, dtype)
         shift: tl.constexpr = 0.0 if ALIGN else 0.5
         center = (index.to(dtype) + shift) * inverse - shift
         # An extra output element on each side protects inverse-rounding boundaries.
         start = (center - 2.0 * inverse).to(index.dtype) - 1
         end = (center + 2.0 * inverse).to(index.dtype) + 2
-        start = tl.minimum(tl.maximum(start, 0), OUTPUT)
-        end = tl.minimum(tl.maximum(end, 0), OUTPUT)
+        start = tl.minimum(tl.maximum(start, 0), out_val)
+        end = tl.minimum(tl.maximum(end, 0), out_val)
         start = tl.where(index == 0, 0, start)
-        end = tl.where(index == INPUT - 1, OUTPUT, end)
+        end = tl.where(index == INPUT - 1, out_val, end)
     return start, end
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "numel",
+        "C",
+        "H",
+        "W",
+        "INPUT",
+        "OUTPUT",
+        "S0",
+        "S1",
+        "S2",
+        "S3",
+        "D0",
+        "D1",
+        "D2",
+        "D3",
+        "SCALE",
+    ]
+)
 def _upsample_bicubic2d_backward_axis(
     source,
     destination,
     numel,
-    C: tl.constexpr,
-    H: tl.constexpr,
-    W: tl.constexpr,
-    INPUT: tl.constexpr,
-    OUTPUT: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    S3: tl.constexpr,
-    D0: tl.constexpr,
-    D1: tl.constexpr,
-    D2: tl.constexpr,
-    D3: tl.constexpr,
-    SCALE: tl.constexpr,
+    C,
+    H,
+    W,
+    INPUT,
+    OUTPUT,
+    S0,
+    S1,
+    S2,
+    S3,
+    D0,
+    D1,
+    D2,
+    D3,
+    SCALE,
+    FULL_RANGE: tl.constexpr,
     ALIGN: tl.constexpr,
     X_AXIS: tl.constexpr,
     FP64: tl.constexpr,
@@ -146,10 +167,16 @@ def _upsample_bicubic2d_backward_axis(
     itype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
     offset = tl.program_id(0).to(itype) * BLOCK + tl.arange(0, BLOCK)
     valid = offset < numel
-    x = offset % W
-    y = offset // W % H
-    c = offset // (W * H) % C
-    n = offset // (W * H * C)
+    if INDEX64:
+        c_w = tl.cast(C, tl.int64)
+        h_w = tl.cast(H, tl.int64)
+        w_w = tl.cast(W, tl.int64)
+    else:
+        c_w, h_w, w_w = C, H, W
+    x = offset % w_w
+    y = offset // w_w % h_w
+    c = offset // (w_w * h_w) % c_w
+    n = offset // (w_w * h_w * c_w)
     destination_offset = n * D0 + c * D1 + y * D2 + x * D3
     if COPY:
         value = tl.load(
@@ -159,15 +186,17 @@ def _upsample_bicubic2d_backward_axis(
     else:
         dtype: tl.constexpr = tl.float64 if FP64 else tl.float32
         index = x if X_AXIS else y
-        start, end = _cubic_contributors(index, INPUT, OUTPUT, SCALE, ALIGN, FP64)
+        start, end = _cubic_contributors(
+            index, INPUT, OUTPUT, SCALE, FULL_RANGE, ALIGN, FP64
+        )
         count = tl.max(tl.where(valid, end - start, 0), 0)
         acc = tl.full((BLOCK,), 0.0, dtype)
         if X_AXIS:
             source_base = n * S0 + c * S1 + y * S2
-            stride: tl.constexpr = S3
+            stride = S3
         else:
             source_base = n * S0 + c * S1 + x * S3
-            stride: tl.constexpr = S2
+            stride = S2
         for contributor in range(count):
             output_index = start + contributor
             weight, touched, nonfinite_nan = _cubic_axis_weight(
@@ -189,26 +218,47 @@ def _upsample_bicubic2d_backward_axis(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "numel",
+        "C",
+        "IH",
+        "IW",
+        "OH",
+        "OW",
+        "S0",
+        "S1",
+        "S2",
+        "S3",
+        "D0",
+        "D1",
+        "D2",
+        "D3",
+        "SH",
+        "SW",
+    ]
+)
 def _upsample_bicubic2d_backward_gather(
     source,
     destination,
     numel,
-    C: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    S3: tl.constexpr,
-    D0: tl.constexpr,
-    D1: tl.constexpr,
-    D2: tl.constexpr,
-    D3: tl.constexpr,
-    SH: tl.constexpr,
-    SW: tl.constexpr,
+    C,
+    IH,
+    IW,
+    OH,
+    OW,
+    S0,
+    S1,
+    S2,
+    S3,
+    D0,
+    D1,
+    D2,
+    D3,
+    SH,
+    SW,
+    FULL_Y: tl.constexpr,
+    FULL_X: tl.constexpr,
     ALIGN: tl.constexpr,
     FP64: tl.constexpr,
     INDEX64: tl.constexpr,
@@ -219,12 +269,18 @@ def _upsample_bicubic2d_backward_gather(
     itype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
     offset = tl.program_id(0).to(itype) * BLOCK + tl.arange(0, BLOCK)
     valid = offset < numel
-    x = offset % IW
-    y = offset // IW % IH
-    c = offset // (IW * IH) % C
-    n = offset // (IW * IH * C)
-    ys, ye = _cubic_contributors(y, IH, OH, SH, ALIGN, FP64)
-    xs, xe = _cubic_contributors(x, IW, OW, SW, ALIGN, FP64)
+    if INDEX64:
+        c_w = tl.cast(C, tl.int64)
+        ih_w = tl.cast(IH, tl.int64)
+        iw_w = tl.cast(IW, tl.int64)
+    else:
+        c_w, ih_w, iw_w = C, IH, IW
+    x = offset % iw_w
+    y = offset // iw_w % ih_w
+    c = offset // (iw_w * ih_w) % c_w
+    n = offset // (iw_w * ih_w * c_w)
+    ys, ye = _cubic_contributors(y, IH, OH, SH, FULL_Y, ALIGN, FP64)
+    xs, xe = _cubic_contributors(x, IW, OW, SW, FULL_X, ALIGN, FP64)
     r = tl.arange(0, RH * RW)
     oy = ys[:, None] + (r // RW)[None, :]
     ox = xs[:, None] + (r % RW)[None, :]
@@ -286,8 +342,24 @@ def _upsample_bicubic2d_backward_wide_scalar(
             value = tl.load(source + n * S0 + c * S1 + y * S2 + x * S3)
             tl.store(destination + destination_offset, value)
         else:
-            ys, ye = _cubic_contributors(y, IH, OH, SH, ALIGN, FP64)
-            xs, xe = _cubic_contributors(x, IW, OW, SW, ALIGN, FP64)
+            ys, ye = _cubic_contributors(
+                y,
+                IH,
+                OH,
+                SH,
+                SH < (IH + 4) / 1073741824.0 or IH == 1,
+                ALIGN,
+                FP64,
+            )
+            xs, xe = _cubic_contributors(
+                x,
+                IW,
+                OW,
+                SW,
+                SW < (IW + 4) / 1073741824.0 or IW == 1,
+                ALIGN,
+                FP64,
+            )
             dtype: tl.constexpr = tl.float64 if FP64 else tl.float32
             acc = tl.full((), 0.0, dtype)
             for oy in range(ys, ye):
@@ -395,7 +467,15 @@ def _upsample_bicubic2d_backward_axis_vector(
         c = offset // (W * H) % C
         n = offset // (W * H * C)
         index = x if X_AXIS else y
-        start, end = _cubic_contributors(index, INPUT, OUTPUT, SCALE, ALIGN, FP64)
+        start, end = _cubic_contributors(
+            index,
+            INPUT,
+            OUTPUT,
+            SCALE,
+            SCALE < (INPUT + 4) / 1073741824.0 or INPUT == 1,
+            ALIGN,
+            FP64,
+        )
         output_index = start[None, :] + tl.arange(0, R)[:, None]
         weight, touched, nonfinite_nan = _cubic_axis_weight(
             index[None, :], output_index, INPUT, SCALE, ALIGN, FP64
@@ -498,7 +578,15 @@ def _upsample_bicubic2d_backward_row_x(
         ).to(tl.float32)
         for tile in range((IW + B - 1) // B):
             x = tile * B + tl.arange(0, B)
-            start, end = _cubic_contributors(x, IW, OW, SW, ALIGN, False)
+            start, end = _cubic_contributors(
+                x,
+                IW,
+                OW,
+                SW,
+                SW < (IW + 4) / 1073741824.0 or IW == 1,
+                ALIGN,
+                False,
+            )
             ox = start[None, :] + r
             wx, touched, nan = _cubic_axis_weight(x[None, :], ox, IW, SW, ALIGN, False)
             valid = (x[None, :] < IW) & (ox < end[None, :]) & touched
@@ -535,7 +623,15 @@ def _upsample_bicubic2d_backward_row_y(
         y = row % IH
         c = row // IH % C
         n = row // (IH * C)
-        start, end = _cubic_contributors(y, IH, OH, SH, ALIGN, False)
+        start, end = _cubic_contributors(
+            y,
+            IH,
+            OH,
+            SH,
+            SH < (IH + 4) / 1073741824.0 or IH == 1,
+            ALIGN,
+            False,
+        )
         oy = start + r
         wy, touched, nan = _cubic_axis_weight(y, oy, IH, SH, ALIGN, False)
         for tile in range((IW + B - 1) // B):
@@ -808,6 +904,7 @@ def _upsample_bicubic2d_backward_impl(
                 *grad_output.stride(),
                 *grad_input.stride(),
                 sw,
+                sw < (iw + 4) / 1073741824.0 or iw == 1,
                 align_corners,
                 True,
                 fp64,
@@ -1013,6 +1110,8 @@ def _upsample_bicubic2d_backward_impl(
                 *grad_input.stride(),
                 sh,
                 sw,
+                sh < (ih + 4) / 1073741824.0 or ih == 1,
+                sw < (iw + 4) / 1073741824.0 or iw == 1,
                 align_corners,
                 fp64,
                 index64,
@@ -1041,6 +1140,7 @@ def _upsample_bicubic2d_backward_impl(
                 *grad_output.stride(),
                 *intermediate.stride(),
                 sw,
+                sw < (iw + 4) / 1073741824.0 or iw == 1,
                 align_corners,
                 True,
                 fp64,
@@ -1063,6 +1163,7 @@ def _upsample_bicubic2d_backward_impl(
                 *intermediate.stride(),
                 *grad_input.stride(),
                 sh,
+                sh < (ih + 4) / 1073741824.0 or ih == 1,
                 align_corners,
                 False,
                 fp64,

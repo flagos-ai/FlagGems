@@ -24,11 +24,15 @@ one launch instead of one per tensor.  Strided tensors fall back to a
 per-tensor canonicalised index-decomposition kernel.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton import knobs as _knobs
 from triton.runtime.driver import driver as _driver
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _WARPS = 4
@@ -328,6 +332,7 @@ def foreach_div_tensor_(self, other):
     # issued through the cached compiled kernel when every pointer is 16-byte
     # aligned (the alignment that binary was specialised for); otherwise the
     # ordinary Triton launch is used, which is always correct.
+    logger.debug("GEMS_METAX FOREACH_DIV_TENSOR_")
     if type(self) is list and len(self) == 4 and torch.is_tensor(other):
         a, b, c, d = self
         dt = a.dtype

@@ -47,6 +47,7 @@ def _upsample_nearest1d_backward_kernel(
     IS_FP64: tl.constexpr,
     IS_UINT8: tl.constexpr,
     MAX_CONTRIBUTORS: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -66,6 +67,13 @@ def _upsample_nearest1d_backward_kernel(
     end = tl.ceil((input_x_f32 + 1.0) * backward_scale).to(tl.int64)
     start = tl.minimum(tl.maximum(start, 0), output_w)
     end = tl.minimum(tl.maximum(end, 0), output_w)
+    max_contributors = MAX_CONTRIBUTORS
+    if HAS_TAIL:
+        # The forward pass clamps every output past input_w * scale onto the last
+        # input index, so that index accumulates the whole trailing tail. Only the
+        # blocks holding a last input index then need a long loop.
+        end = tl.where(input_x == input_w - 1, output_w, end)
+        max_contributors = tl.max(tl.where(mask, end - start, 0), axis=0)
 
     if BATCH_LOOP:
         for batch_index in range(BATCH):
@@ -78,7 +86,7 @@ def _upsample_nearest1d_backward_kernel(
             output_base = (
                 batch_index * grad_output_stride_n + channel * grad_output_stride_c
             )
-            for contributor in range(MAX_CONTRIBUTORS):
+            for contributor in range(max_contributors):
                 output_x = start + contributor
                 contributor_mask = mask & (output_x < end)
                 value = tl.load(
@@ -101,7 +109,7 @@ def _upsample_nearest1d_backward_kernel(
         else:
             accumulator = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
         output_base = batch * grad_output_stride_n + channel * grad_output_stride_c
-        for contributor in range(MAX_CONTRIBUTORS):
+        for contributor in range(max_contributors):
             output_x = start + contributor
             contributor_mask = mask & (output_x < end)
             value = tl.load(
@@ -153,6 +161,15 @@ def _validate_args(
 
 def _as_float32(value: float) -> float:
     return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _has_tail(input_w: int, output_w: int, backward_scale: float) -> bool:
+    # Whether the kernel's float32 window of the last input index ends before
+    # output_w. float32 cannot hold every index past 2**24, so assume a tail there.
+    return (
+        max(input_w, output_w) > 2**24
+        or _as_float32(input_w * backward_scale) <= output_w - 1
+    )
 
 
 def _upsample_nearest1d_backward_impl(
@@ -211,6 +228,7 @@ def _upsample_nearest1d_backward_impl(
             IS_FP64=grad_output.dtype == torch.float64,
             IS_UINT8=grad_output.dtype == torch.uint8,
             MAX_CONTRIBUTORS=max_contributors,
+            HAS_TAIL=_has_tail(input_w, output_w, backward_scale),
             BLOCK_SIZE=block_size,
         )
     return grad_input

@@ -22,6 +22,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # Each entry is one tensor list. The single-tensor entries check the zero-copy
 # view fast path, the two-to-four contiguous entries check the 2-D grid kernel,
 # and the five-plus entries check the metadata fallback. Mixed ranks and
@@ -46,6 +48,7 @@ else:
         [(9,), (9,), (9,), (9,), (9,)],
         [(2, 3, 4), (5, 6)],
         [(13, 3, 64, 5, 2), (13, 3, 96, 5, 2)],
+        [(2, 5), (7, 3, 4)],
     ]
 
 # Zero-element inputs still contribute their slot, so the output can be empty
@@ -76,6 +79,7 @@ def test_flatten_dense_tensors(dtype, count, layout):
     refs = [utils.to_reference(t) for t in tensors]
     ref = torch.ops.aten.flatten_dense_tensors.default(refs)
     res = flag_gems.flatten_dense_tensors(tensors)
+    assert res.device == tensors[0].device
     utils.gems_assert_equal(res, ref)
     assert res.stride() == ref.stride()
     if res.numel():
@@ -93,7 +97,9 @@ def _make_inputs(shapes, dtype):
             for s in shapes
         ]
     return [
-        torch.randint(0, 0x7FFF, s, dtype=dtype, device="cpu").to(flag_gems.device)
+        torch.randint(
+            0, min(0x7FFF, torch.iinfo(dtype).max + 1), s, dtype=dtype, device="cpu"
+        ).to(flag_gems.device)
         for s in shapes
     ]
 
@@ -112,10 +118,64 @@ def test_flatten_dense_tensors_shapes(shapes, dtype):
 
     ref_out = _reference(inp)
     res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
 
     assert res_out.shape == ref_out.shape
     # The op only moves elements, so the result must match bit for bit.
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.flatten_dense_tensors
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        [(8192,), (4096,)],
+        [(4096,), (8192,)],
+        [(8192,), (4096,), (8192,)],
+        [(8192,), (8192,)],
+        [(4096,), (4096,)],
+    ],
+)
+def test_flatten_dense_tensors_block_aligned_sizes(shapes):
+    # On Kunlunxin's contiguous fast path FP32 uses a 4096-element tile. Every
+    # size here is a multiple of the tile, so the unequal inputs used to take
+    # the unmasked path and read/write past the shorter tensors' storage;
+    # unequal block-aligned sizes must stay masked while equal ones may stay
+    # unmasked.
+    # Construct FP32 inputs directly so this test does not depend on the
+    # dtype dispatch in _make_inputs (which picks the integer branch when
+    # FLOAT_DTYPES is reduced to bfloat16 in QUICK_MODE CI runs).
+    inp = [torch.randn(s, dtype=torch.float32, device=flag_gems.device) for s in shapes]
+
+    ref_out = _reference(inp)
+    res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_equal(res_out, ref_out)
+
+    if IS_KUNLUNXIN:
+        # The contiguous fused path writes chunks on a shared grid. A backing
+        # buffer with a guard region after the flattened output turns any
+        # out-of-bounds store from the shorter tensors into a visible
+        # corruption instead of silent allocator damage.
+        from flag_gems.runtime.backend._kunlunxin.ops.flatten_dense_tensors import (
+            _fused_contig,
+        )
+
+        total = sum(t.numel() for t in inp)
+        guard = 4096
+        backing = torch.randn(
+            total + guard, dtype=torch.float32, device=flag_gems.device
+        )
+        guard_before = backing[total:].clone()
+        out = backing[:total]
+        _fused_contig(inp, out)
+        utils.gems_assert_equal(out, ref_out)
+        assert torch.equal(backing[total:], guard_before), (
+            "flatten_dense_tensors wrote past the output for block-aligned "
+            "unequal input sizes"
+        )
 
 
 @pytest.mark.flatten_dense_tensors
@@ -126,6 +186,7 @@ def test_flatten_dense_tensors_int_bool(shapes, dtype):
 
     ref_out = _reference(inp)
     res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
 
     assert res_out.dtype == ref_out.dtype
     utils.gems_assert_equal(res_out, ref_out)
@@ -139,6 +200,7 @@ def test_flatten_dense_tensors_zero_sized(shapes, dtype):
 
     ref_out = _reference(inp)
     res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
 
     assert res_out.shape == ref_out.shape
     utils.gems_assert_equal(res_out, ref_out)
@@ -156,6 +218,7 @@ def test_flatten_dense_tensors_element_order(count):
 
     ref_out = _reference(inp)
     res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -189,6 +252,7 @@ def test_flatten_dense_tensors_non_contiguous(make_inputs, dtype):
 
     ref_out = _reference(inp)
     res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -204,6 +268,7 @@ def test_flatten_dense_tensors_mixed_dtype():
     refs = [utils.to_reference(t) for t in tensors]
     ref = torch.ops.aten.flatten_dense_tensors.default(refs)
     res = flag_gems.flatten_dense_tensors(tensors)
+    assert res.device == tensors[0].device
     utils.gems_assert_equal(res, ref)
     assert res.dtype == ref.dtype
 
@@ -223,6 +288,7 @@ def test_flatten_dense_tensors_single_non_contiguous(dtype):
 
     ref_out = _reference(inp)
     res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -238,6 +304,7 @@ def test_flatten_dense_tensors_nan_inf(dtype):
 
     ref_out = _reference(inp)
     res_out = flag_gems.flatten_dense_tensors(inp)
+    assert res_out.device == inp[0].device
 
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
 

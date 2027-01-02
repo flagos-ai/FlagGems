@@ -24,6 +24,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,8 @@ def _to_tl_type(ty):
 )
 @triton.heuristics(
     {
+        "EVEN_M": lambda args: args["M"] % args["BLOCK_M"] == 0,
+        "EVEN_N": lambda args: args["N"] % args["BLOCK_N"] == 0,
         "EVEN_K": lambda args: args["K"] % (args["BLOCK_K"] * args["SPLIT_K"]) == 0,
         "UPGRADE": lambda args: math.ceil(
             (args["M"] * args["N"]) / (args["BLOCK_M"] * args["BLOCK_N"])
@@ -81,7 +84,11 @@ def mm_kernel(
     C,
     M,
     N,
-    K,
+    # K is constexpr: this Triton build miscompiles the masked K-tail when the
+    # loop trip count is a runtime value (non-multiple-of-BLOCK_K K gave wrong
+    # results regardless of BLOCK_K). The autotuner already keys on K, so the
+    # per-K specialization costs no extra kernels.
+    K: tl.constexpr,
     stride_am,
     stride_ak,
     stride_bk,
@@ -97,6 +104,8 @@ def mm_kernel(
     GROUP_M: tl.constexpr,
     SPLIT_K: tl.constexpr,
     EVEN_K: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
     AB_DTYPE: tl.constexpr,
     UPGRADE: tl.constexpr,
     UPGRADE_A_OFFS: tl.constexpr,
@@ -121,69 +130,42 @@ def mm_kernel(
     pid_m = pid // grid_n
     pid_n = pid % grid_n
     # do matrix multiplication
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     if UPGRADE_A_OFFS:
-        rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-        ram = (tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)).to(tl.int64)
-    else:
-        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
+        rm = rm.to(tl.int64)
     if UPGRADE_B_OFFS:
-        rn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
-        rbn = (tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)).to(tl.int64)
-    else:
-        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
+        rn = rn.to(tl.int64)
+    # Wrapped tail lanes are not contiguous. On full tiles the original
+    # aranges already convey the alignment and contiguous run to Triton.
+    ram = rm if EVEN_M else rm % M
+    rbn = rn if EVEN_N else rn % N
     rk = pid_z * BLOCK_K + tl.arange(0, BLOCK_K)
     # pointers
     A = A + (ram[:, None] * stride_am + rk[None, :] * stride_ak)
     B = B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
-    if EVEN_K:
-        for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
+    # Keep a single dot loop. In the ragged case every tile uses the same
+    # logical K mask and input conversions, including the final partial tile.
+    for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
+        if EVEN_K:
             a = tl.load(A)
             b = tl.load(B)
-            if AB_DTYPE is not None:
-                a = a.to(AB_DTYPE)
-                b = b.to(AB_DTYPE)
-            if fp8_fast_accum:
-                acc = tl.dot(
-                    a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            else:
-                acc += tl.dot(
-                    a, b, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            A += BLOCK_K * SPLIT_K * stride_ak
-            B += BLOCK_K * SPLIT_K * stride_bk
-    else:
-        loop_num = tl.cdiv(K, BLOCK_K * SPLIT_K) - 1
-        for k in range(0, loop_num):
-            a = tl.load(A)
-            b = tl.load(B)
-            if AB_DTYPE is not None:
-                a = a.to(AB_DTYPE)
-                b = b.to(AB_DTYPE)
-            if fp8_fast_accum:
-                acc = tl.dot(
-                    a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            else:
-                acc += tl.dot(
-                    a, b, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            A += BLOCK_K * SPLIT_K * stride_ak
-            B += BLOCK_K * SPLIT_K * stride_bk
-
-        _0 = tl.zeros((1, 1), dtype=C.dtype.element_ty)
-        k_remaining = K - loop_num * (BLOCK_K * SPLIT_K)
-        a = tl.load(A, mask=rk[None, :] < k_remaining, other=_0)
-        b = tl.load(B, mask=rk[:, None] < k_remaining, other=_0)
+        else:
+            valid_k = rk < K - k * (BLOCK_K * SPLIT_K)
+            a = tl.load(A, mask=valid_k[None, :], other=0.0)
+            b = tl.load(B, mask=valid_k[:, None], other=0.0)
+        if AB_DTYPE is not None:
+            a = a.to(AB_DTYPE)
+            b = b.to(AB_DTYPE)
         if fp8_fast_accum:
             acc = tl.dot(
                 a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
             )
         else:
             acc += tl.dot(a, b, out_dtype=acc_dtype, input_precision=input_precision)
+        A += BLOCK_K * SPLIT_K * stride_ak
+        B += BLOCK_K * SPLIT_K * stride_bk
 
     acc = acc.to(C.dtype.element_ty)
     # rematerialize rm and rn to save registers
@@ -237,6 +219,7 @@ def _launch_mm(a, b, c, M, N, K):
     return c
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_ILUVATAR MM")
     device = a.device
@@ -252,6 +235,7 @@ def mm(a, b):
     return _launch_mm(a, b, c, M, N, K)
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_ILUVATAR MM_OUT")
     if a.stride(0) > 1 and a.stride(1) > 1:

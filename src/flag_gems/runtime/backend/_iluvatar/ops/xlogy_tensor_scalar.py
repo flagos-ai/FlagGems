@@ -25,9 +25,13 @@ nan whenever `other` is nan, so selecting 0 only when `self == 0 and other == ot
 gives the exact same observable order.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -231,4 +235,5 @@ def _xlogy_ts_impl(self, other):
 
 
 def xlogy_tensor_scalar(self, other):
+    logger.debug("GEMS_ILUVATAR XLOGY_TENSOR_SCALAR")
     return _xlogy_ts_impl(self, other)

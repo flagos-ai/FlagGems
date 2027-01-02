@@ -10,11 +10,23 @@
 # `neg_func(A, out0=A)` exactly like the in-place `neg_` override.
 import logging
 
+import torch
+
 from .neg import neg_func
+from .negative import _UNVECTORIZED_INT_DTYPES, _try_launch_bf16_xor, negative_int_func
 
 logger = logging.getLogger(__name__)
 
 
 def negative_(A):
     logger.debug("GEMS_KUNLUNXIN NEGATIVE_")
-    return neg_func(A, out0=A)
+    if A.dtype in _UNVECTORIZED_INT_DTYPES:
+        result = negative_int_func(A, out0=A)
+    elif A.is_floating_point() and _try_launch_bf16_xor(A, A):
+        result = A
+    else:
+        result = neg_func(A, out0=A)
+    # The kernels write the tensor storage directly; bump the version counter
+    # once like native in-place ATen ops so saved-tensor checks observe it.
+    torch.autograd.graph.increment_version(A)
+    return result

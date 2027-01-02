@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.kth_order_stat import radix_kthvalue, use_radix_kthvalue
 from flag_gems.ops.kthvalue import kthvalue as default_kthvalue
 
 logger = logging.getLogger(__name__)
@@ -569,8 +571,19 @@ def _specialized_kthvalue(inp, k, dim=-1, keepdim=False):
     return values, indices
 
 
+@lru_cache(maxsize=None)
+def _is_mp31(device):
+    return torch.musa.get_device_capability(device) == (3, 1)
+
+
 def kthvalue(inp, k, dim=-1, keepdim=False):
     logger.debug("GEMS_MTHREADS KTHVALUE")
+    if (
+        inp.device.type == "musa"
+        and use_radix_kthvalue(inp, k, dim)
+        and _is_mp31(inp.device)
+    ):
+        return radix_kthvalue(inp, k, dim, keepdim)
     if (
         isinstance(inp, torch.Tensor)
         and inp.device.type == "musa"

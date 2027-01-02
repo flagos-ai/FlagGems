@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.accurate_trig import acos_f32, sin_cos_f32
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +42,8 @@ def shifted_chebyshev_polynomial_u_kernel(x, n):
     x_shifted = tl.where(x_shifted > 1.0, 1.0, x_shifted)
     x_shifted = tl.where(x_shifted < -1.0, -1.0, x_shifted)
 
-    acos_val = tl_extra_shim.acos(x_shifted)
-    sin_acos = tl_extra_shim.sin(acos_val)
+    acos_val = acos_f32(x_shifted)
+    sin_acos, _ = sin_cos_f32(acos_val)
 
     # Handle boundary conditions where sin(acos_val) is close to 0
     # At x=0: x_shifted=-1, acos_val=pi, sin=0, limit = (-1)^n * (n+1)
@@ -62,7 +63,7 @@ def shifted_chebyshev_polynomial_u_kernel(x, n):
     )
 
     # Regular calculation using the trigonometric formula
-    numerator = tl_extra_shim.sin((n_f32 + 1.0) * acos_val)
+    numerator, _ = sin_cos_f32((n_f32 + 1.0) * acos_val)
     result = numerator / sin_acos
 
     # Select boundary or regular value
@@ -85,8 +86,8 @@ def shifted_chebyshev_polynomial_u_kernel_scalar_n(x, n):
     x_shifted = tl.where(x_shifted > 1.0, 1.0, x_shifted)
     x_shifted = tl.where(x_shifted < -1.0, -1.0, x_shifted)
 
-    acos_val = tl_extra_shim.acos(x_shifted)
-    sin_acos = tl_extra_shim.sin(acos_val)
+    acos_val = acos_f32(x_shifted)
+    sin_acos, _ = sin_cos_f32(acos_val)
 
     near_boundary = tl.abs(sin_acos) < 1e-6
 
@@ -97,7 +98,7 @@ def shifted_chebyshev_polynomial_u_kernel_scalar_n(x, n):
         x_shifted < 0.0, tl.where(is_odd, -1.0 - n_f32, n_f32 + 1.0), n_f32 + 1.0
     )
 
-    numerator = tl_extra_shim.sin((n_f32 + 1.0) * acos_val)
+    numerator, _ = sin_cos_f32((n_f32 + 1.0) * acos_val)
     result = numerator / sin_acos
 
     result = tl.where(near_boundary, boundary_val, result)

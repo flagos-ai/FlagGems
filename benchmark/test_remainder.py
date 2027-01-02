@@ -47,6 +47,7 @@ def test_remainder_tensor():
     bench.run()
 
 
+@pytest.mark.remainder_
 @pytest.mark.remainder_tensor_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -112,6 +113,7 @@ def test_remainder_scalar():
     bench.run()
 
 
+@pytest.mark.remainder_
 @pytest.mark.remainder_scalar_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -147,5 +149,17 @@ def test_remainder_scalar_tensor():
         torch_op=torch.remainder,
         input_fn=scalar_tensor_remainder_input_fn,
         dtypes=consts.INT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.remainder_backward
+def test_remainder_backward():
+    bench = base.BinaryPointwiseBenchmark(
+        op_name="remainder_backward",
+        torch_op=torch.remainder,
+        gems_op=flag_gems.remainder,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()

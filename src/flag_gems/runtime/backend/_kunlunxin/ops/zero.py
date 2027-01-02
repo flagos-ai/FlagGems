@@ -65,10 +65,22 @@ def _launch_zero_kernel(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def _prepare_zero_out(self: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    if out.dtype != self.dtype:
+        raise RuntimeError(
+            f"Expected out tensor to have dtype {self.dtype}, got {out.dtype}"
+        )
+    if out.device != self.device:
+        raise RuntimeError("zero.out input and output must be on the same device")
+    if out.shape != self.shape:
+        out.resize_(self.shape)
+    return out
+
+
 def zero(self: torch.Tensor) -> torch.Tensor:
-    """aten::zero(Tensor self) -> Tensor  — in-place zero-fill, returns self."""
+    """aten::zero(Tensor self) -> Tensor  — fresh zero tensor, input untouched."""
     logger.debug("GEMS_KUNLUNXIN ZERO")
-    return _launch_zero_kernel(self)
+    return _launch_zero_kernel(torch.empty_like(self))
 
 
 def zero_(self: torch.Tensor) -> torch.Tensor:
@@ -86,4 +98,4 @@ def zero_(self: torch.Tensor) -> torch.Tensor:
 def zero_out(self: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
     """aten::zero.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)  — writes zeros to out."""
     logger.debug("GEMS_KUNLUNXIN ZERO_OUT")
-    return _launch_zero_kernel(out)
+    return _launch_zero_kernel(_prepare_zero_out(self, out))

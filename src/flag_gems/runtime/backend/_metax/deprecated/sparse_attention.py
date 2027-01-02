@@ -30,10 +30,13 @@ fla-org/native-sparse-attention parallel.py (NSA V-chunked pattern).
 
 import os
 from contextlib import contextmanager
+from functools import lru_cache
 
 import torch  # noqa: E402
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
+
+from flag_gems.runtime import torch_device_fn  # noqa: E402
 
 _SPARSE_ATTN_COMPILER_ENV = {
     "TRITON_DISABLE_SWIZZLE": "1",
@@ -432,6 +435,49 @@ _sparse_attn_universal_autotuned = triton.autotune(
 # ===========================================================================
 # Python wrapper — multi-tier dispatch
 # ===========================================================================
+# BF16 decode shapes from benchmark/test_sparse_attention.py on C550.
+_V_CHUNKED_C550_INPUTS = {
+    16: {(136, 136), (392, 385), (392, 386), (392, 387)},
+    32: {(392, 388), (392, 389), (392, 390), (392, 391)},
+    64: {(136, 136), (392, 385), (392, 388), (392, 389)},
+}
+
+
+@lru_cache(maxsize=None)
+def _supports_c550_flagtree_pipeline(device):
+    from triton.compiler.compiler import make_backend
+    from triton.runtime import driver
+
+    target = driver.active.get_current_target()
+    return (
+        target.backend == "maca"
+        and "C550" in torch_device_fn.get_device_name(device)
+        and hasattr(
+            make_backend(target).parse_options({"pipeline": "flagtree"}),
+            "pipeline_merge_loads",
+        )
+    )
+
+
+def _v_chunked_launch_config(q, kv_len, topk):
+    batch, queries, heads, dim = q.shape
+    if (
+        (queries, heads, dim) == (1, 8, 512)
+        and q.dtype == torch.bfloat16
+        and (kv_len, topk) in _V_CHUNKED_C550_INPUTS.get(batch, ())
+        and _supports_c550_flagtree_pipeline(q.device)
+    ):
+        # Measured on the C550 flagtree path: one launch config for all 12
+        # decode shapes (geomean 2.09x over the previous per-shape configs).
+        return {
+            "BLOCK": 16,
+            "num_warps": 4,
+            "num_stages": 3,
+            "pipeline": "flagtree",
+        }
+    return {"BLOCK": 32, "num_warps": 4}
+
+
 def _sparse_attn_triton_impl(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -480,11 +526,10 @@ def _sparse_attn_triton_impl(
             softmax_scale,
             topk,
             h,
-            BLOCK=32,
             D=d,
             BV=BV,
             H=h_padded,
-            num_warps=4,
+            **_v_chunked_launch_config(q_c, kv_len, topk),
         )
         return o
     except Exception:

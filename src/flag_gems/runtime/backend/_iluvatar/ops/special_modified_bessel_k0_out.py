@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -66,6 +70,7 @@ def _bessel_k0_kernel(
 
 
 def special_modified_bessel_k0_out(self, out):
+    logger.debug("GEMS_ILUVATAR SPECIAL_MODIFIED_BESSEL_K0_OUT")
     x = self
     n = x.numel()
     BLOCK_SIZE = 512

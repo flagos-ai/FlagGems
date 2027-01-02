@@ -202,7 +202,12 @@ def _fused_sgd_kernel(
     if LR_IS_TENSOR:
         lr = tl.load(lr_ptr).to(ACC_DTYPE)
     else:
-        lr = lr_scalar.to(ACC_DTYPE) if ACC_DTYPE == tl.float64 else lr_scalar
+        # Cast the scalar LR to the accumulator dtype. Leaving it at f64 for
+        # f32 accumulation promoted the final param update to f64, and the
+        # Hygon backend's TruncFOpConversion only implements f64 -> f32: the
+        # f64 -> bf16 truncf aborted compilation ("unsupported conversion").
+        # Native fused SGD also uses the opmath (f32) lr for f32 parameters.
+        lr = lr_scalar.to(ACC_DTYPE)
     param_new = param_load - lr * update
     tl.store(param + offsets, param_new.to(OUT_DTYPE), mask=mask)
 

@@ -51,7 +51,7 @@ def rem_st(x, y):
 
 
 def remainder(A, B):
-    logger.debug("GEMS_TSINGMICRO REMAINDER")
+    logger.debug("GEMS_TSINGMICRO_TX82 REMAINDER")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return rem_tt(A, B)
     elif isinstance(A, torch.Tensor):

@@ -23,6 +23,9 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
+# ATen fixed the diagonal bound for tall matrices in PyTorch 2.12.
+_LEGACY_TRACE_BACKWARD = tuple(map(int, torch.__version__.split(".")[:2])) < (2, 12)
+
 
 @libentry()
 @triton.jit
@@ -67,13 +70,9 @@ def trace_backward(grad, sizes):
     if numel == 0:
         return out
 
-    # aten::trace_backward scatters `grad` into the flat positions
-    # arange(0, N * M, M + 1), matching the gradient of trace() which sums the
-    # main diagonal of a contiguous (N, M) tensor (element (d, d) lives at the
-    # flat offset d * M + d = d * (M + 1)). The number of such positions is
-    # ceil(N * M / (M + 1)).
     diag_stride = M + 1
-    num_diag = triton.cdiv(numel, diag_stride)
+    # Older ATen used arange(0, numel, diag_stride), including wrapped rows.
+    num_diag = triton.cdiv(numel, diag_stride) if _LEGACY_TRACE_BACKWARD else min(N, M)
 
     BLOCK_SIZE = 1024
     grid = (triton.cdiv(num_diag, BLOCK_SIZE),)

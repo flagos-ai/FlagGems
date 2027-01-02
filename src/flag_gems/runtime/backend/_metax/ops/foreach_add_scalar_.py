@@ -37,9 +37,13 @@ Design
   kernel (no materialization, storage identity preserved).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 _NUM_WARPS = 4
@@ -412,6 +416,7 @@ def _launch4(x0, n0, x1, n1, x2, n2, x3, n3, s, g0, dtype):
 
 
 def foreach_add_scalar_(*args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_ADD_SCALAR_")
     if args:
         tensors = args[0]
         scalar = args[1] if len(args) > 1 else kwargs.get("scalar", 0.0)

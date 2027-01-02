@@ -521,4 +521,5 @@ class WeightNorm(torch.autograd.Function):
 
 
 def weight_norm(v, g, dim=0):
+    logger.debug("GEMS_HYGON WEIGHT_NORM")
     return WeightNorm.apply(v, g, dim)

@@ -1,7 +1,40 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
+
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+if IS_KUNLUNXIN:
+    # Deliberately bind the generic implementation: on Kunlunxin
+    # flag_gems._cdist_forward resolves to the vendor override, which is the
+    # candidate under test, not a device baseline.
+    # fmt: off
+    from flag_gems.ops.cdist import _cdist_forward as _device_cdist_forward  # isort: skip  # noqa: flag_gems_dispatch
+    # fmt: on
+
+    def _cdist_mm_baseline(x1, x2):
+        x1_norm = (x1 * x1).sum(-1, keepdim=True)
+        x2_norm = (x2 * x2).sum(-1, keepdim=True)
+        dist = (
+            x1_norm
+            + x2_norm.transpose(-2, -1)
+            - 2.0 * torch.matmul(x1, x2.transpose(-2, -1))
+        )
+        return dist.clamp_min_(0.0).sqrt_()
+
+    def _cdist_device_baseline(
+        x1, x2, p=2.0, compute_mode="use_mm_for_euclid_dist_if_necessary"
+    ):
+        if p == 2.0:
+            if compute_mode in ("use_mm_for_euclid_dist", 1):
+                return _cdist_mm_baseline(x1, x2)
+            if compute_mode in ("use_mm_for_euclid_dist_if_necessary", 0, None):
+                if x1.shape[-2] >= 16 or x2.shape[-2] >= 16:
+                    return _cdist_mm_baseline(x1, x2)
+        return _device_cdist_forward(x1, x2, p, compute_mode)
+
 
 # Shapes for cdist benchmark: (P, M), (R, M) -> (P, R)
 # torch.cdist doesn't support float16 on CUDA
@@ -32,10 +65,18 @@ class CdistBenchmark(base.Benchmark):
 
 @pytest.mark.cdist
 def test_cdist():
-    bench = CdistBenchmark(
-        op_name="cdist",
-        torch_op=torch.cdist,
-        # torch.cdist doesn't support float16 on CUDA; only float32 is numerically stable
-        dtypes=[torch.float32],
-    )
+    if IS_KUNLUNXIN:
+        bench = CdistBenchmark(
+            op_name="cdist",
+            torch_op=_cdist_device_baseline,
+            gems_op=flag_gems.cdist,
+            dtypes=[torch.float32],
+        )
+    else:
+        bench = CdistBenchmark(
+            op_name="cdist",
+            torch_op=torch.cdist,
+            # torch.cdist doesn't support float16 on CUDA; only float32 is numerically stable
+            dtypes=[torch.float32],
+        )
     bench.run()

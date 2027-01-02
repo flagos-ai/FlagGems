@@ -97,5 +97,6 @@ class Gelu(torch.autograd.Function):
 
 
 def gelu(A, *, approximate="none"):
+    logger.debug("GEMS_NVIDIA GELU")
     print("\n.......test for mutibackend specific gelu........\n")
     return Gelu.apply(A, approximate)

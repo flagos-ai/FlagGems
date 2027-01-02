@@ -88,14 +88,13 @@ def test_type_promotion_int_to_float(shape, float_type):
 
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 def test_type_promotion_always_bool(shape):
-    # arg0:int  arg0:int
-    inp1 = torch.randint(0, 10, shape, device=flag_gems.device)
-    inp2 = torch.randint(0, 10, shape, device=flag_gems.device)
-    ref_inp1 = to_reference(inp1)
-    ref_inp2 = to_reference(inp2)
-    ref_out = torch.eq(ref_inp1, ref_inp2)
-    res_out = flag_gems.eq(inp1, inp2)
-    gems_assert_equal(res_out, ref_out)
+    ref_inp = torch.randint(0, 10, shape)
+    inp = ref_inp.to(flag_gems.device)
+    for offset in (0, 1):
+        other = ref_inp + offset
+        ref_out = torch.eq(ref_inp, other)
+        res_out = flag_gems.eq(inp, other.to(flag_gems.device))
+        gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)

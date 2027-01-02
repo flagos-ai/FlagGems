@@ -14,8 +14,20 @@
 
 import warnings
 
+import torch
+
 from . import backend, common, error
 from .backend.device_finder import DeviceDetector
+
+# Preserve include/exclude selections made before overloads had their own names.
+OVERLOAD_PARENTS = {
+    "_softmax": "softmax",
+    "mul.Scalar": "mul",
+    "div.Scalar_mode": "div_mode",
+    "div.Tensor_mode": "div_mode",
+    "div_.Scalar_mode": "div_mode_",
+    "div_.Tensor_mode": "div_mode_",
+}
 
 
 class GeneralOpRegistrar:
@@ -70,14 +82,16 @@ class GeneralOpRegistrar:
         self.include_config = []
 
         if self.full_config_by_func:
+            seen = set()
             for name in self.include_ops:
                 for config_item in self.full_config_by_func.get(name, []):
                     op_name, func = config_item[0], config_item[1]
                     # respect optional condition functions
                     if not self._config_enabled(config_item):
                         continue
-                    if op_name in self.cpp_patched_ops:
+                    if op_name in self.cpp_patched_ops or op_name in seen:
                         continue
+                    seen.add(op_name)
                     self.include_config.append(self._normalized_config(config_item))
         else:
             # fallback: scan provided config and match by func name or op name
@@ -87,6 +101,7 @@ class GeneralOpRegistrar:
                 if (
                     func_name not in self.include_ops
                     and op_name not in self.include_ops
+                    and OVERLOAD_PARENTS.get(op_name) not in self.include_ops
                 ):
                     continue
                 if not self._config_enabled(config_item):
@@ -110,13 +125,40 @@ class GeneralOpRegistrar:
     def _extra_dispatch_keys(item):
         return tuple(item[3]) if len(item) > 3 else ()
 
+    @staticmethod
+    def _is_generic_autograd_fallthrough(dispatch_spec):
+        # ``(dispatch_key, fallthrough_kernel)`` on an Autograd key replaces
+        # ATen's own backward formula for that operator.
+        return (
+            isinstance(dispatch_spec, tuple)
+            and len(dispatch_spec) == 2
+            and dispatch_spec[1] is torch.library.fallthrough_kernel
+            and str(dispatch_spec[0]).startswith(torch._C.DispatchKey.Autograd.name)
+        )
+
     def _normalized_config(self, item):
         key, fn = item[0], item[1]
-        return (
-            key,
-            self._resolve_live_override(key, fn),
-            self._extra_dispatch_keys(item),
-        )
+        resolved = self._resolve_live_override(key, fn)
+        extra = self._extra_dispatch_keys(item)
+        # An Autograd fallthrough belongs to the implementation that declared
+        # it (an ``autograd.Function`` wrapper builds the node itself). When a
+        # backend override replaces that implementation with a forward-only
+        # one, the formula is gone and the call returns a tensor with no
+        # ``grad_fn`` -- gradients silently disappear. A plain backend Autograd
+        # key would also register the replacement in place of ATen's formula.
+        # Drop both while keeping any explicit per-key implementations.
+        if (
+            getattr(fn, "attaches_autograd", False)
+            and not getattr(resolved, "attaches_autograd", False)
+            and resolved is not fn
+        ):
+            extra = tuple(
+                spec
+                for spec in extra
+                if spec != f"Autograd{self.reg_key}"
+                and not self._is_generic_autograd_fallthrough(spec)
+            )
+        return (key, resolved, extra)
 
     def _resolve_live_override(self, key, fn):
         # Config entries capture a function reference at import time. If that
@@ -126,7 +168,7 @@ class GeneralOpRegistrar:
         #
         # The dispatch key alone is ambiguous for naming purposes: several
         # overloads of one op (e.g. "_softmax" and "_softmax.out") share a
-        # dispatch-key prefix but are bound to distinct functions (softmax
+        # dispatch-key prefix but are bound to distinct functions (_softmax
         # vs. softmax_out). To avoid colliding those onto the same module
         # attribute, look the key up in the authoritative _FULL_CONFIG to
         # find its originally-bound function, and resolve by *that*
@@ -188,7 +230,12 @@ class GeneralOpRegistrar:
             self._normalized_config(item)
             for item in self.config
             if self._config_enabled(item)
-            and item[1].__name__ not in self.exclude_ops
+            and not {
+                item[0],
+                item[0].split(".", 1)[0],
+                item[1].__name__,
+                OVERLOAD_PARENTS.get(item[0]),
+            }.intersection(self.exclude_ops)
             and item[0] not in self.cpp_patched_ops
         ]
 
@@ -248,16 +295,227 @@ class GeneralOpRegistrar:
                 )
             except Exception:
                 pass
+
+        if self.device.vendor in (
+            common.vendors.ASCEND,
+            common.vendors.CAMBRICON,
+        ):
             try:
                 self.lib.impl(key, device_fn, device_key, allow_override=True)
             except TypeError:
                 # Older torch versions don't support allow_override
                 self.lib.impl(key, device_fn, device_key)
         else:
-            self.lib.impl(key, device_fn, device_key)
+            try:
+                self.lib.impl(key, device_fn, device_key)
+            except RuntimeError as err:
+                # The Kunlunxin vendor torch ships a persistent Python shim
+                # only for aten::cudnn_batch_norm (which its torch lacks);
+                # use_gems()/only_enable() must still be able to take it over
+                # while the context is active.  Other registrations keep the
+                # normal duplicate-kernel error.
+                if (
+                    key == "cudnn_batch_norm"
+                    and self.device.vendor == common.vendors.KUNLUNXIN
+                    and "already a kernel registered from python" in str(err)
+                ):
+                    self.lib.impl(key, device_fn, device_key, allow_override=True)
+                else:
+                    raise
 
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
+            if key == "_foreach_copy_" and dispatch_key == "Functionalize":
+                from ._foreach_copy_compile import install_foreach_copy_compile_rule
+
+                install_foreach_copy_compile_rule()
+
+        if key == "new_zeros.out":
+            from flag_gems.runtime.new_zeros_fake import register_new_zeros_out_fake
+
+            register_new_zeros_out_fake(self.lib)
+
+        if (
+            key
+            in (
+                "scatter.src",
+                "scatter.reduce",
+                "scatter_.src",
+                "scatter_.reduce",
+                "scatter_add",
+                "scatter_add_",
+            )
+            and self.device.vendor == common.vendors.KUNLUNXIN
+        ):
+            self._register_kunlun_scatter_views(key, dispatch_impls)
+
+        if (
+            key in self._COMPLEX_REDUCTIONS
+            and self.device.vendor == common.vendors.KUNLUNXIN
+        ):
+            self._register_kunlun_reduction_views(key)
+        if (
+            key in ("masked_scatter", "masked_scatter_")
+            and self.device.vendor == common.vendors.KUNLUNXIN
+        ):
+            self._register_kunlun_masked_scatter_views(key)
+
+    def _register_kunlun_masked_scatter_views(self, key):
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin masked_scatter view routing requires torch.library.get_kernel; "
+                "using native Negative dispatch."
+            )
+            return
+
+        op = getattr(torch.ops.aten, key).default
+        native = get_kernel(op, "Negative")
+        negative = torch._C.DispatchKey.Negative
+        device = self.device.name
+
+        def dispatch(keys, inp, mask, source):
+            # XPU's native Negative fallback can copy physical bytes and
+            # drop the sign before dispatch. Our kernels consume these bits.
+            # The registration is global, so preserve all other boxed calls.
+            if (
+                inp.device.type == device
+                and mask.device == source.device == inp.device
+                and inp.layout == mask.layout == source.layout == torch.strided
+                and not inp.is_complex()
+                and not source.is_complex()
+            ):
+                return op.redispatch(keys.remove(negative), inp, mask, source)
+            return native.call_boxed(keys, inp, mask, source)
+
+        self.lib.impl(key, dispatch, "Negative", with_keyset=True)
+
+    _COMPLEX_REDUCTIONS = {
+        "sum",
+        "sum.dim_IntList",
+        "sum.out",
+        "sum.IntList_out",
+        "mean",
+        "mean.dim",
+        "prod",
+        "prod.dim_int",
+    }
+
+    def _register_kunlun_reduction_views(self, key):
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin complex view routing requires torch.library.get_kernel; "
+                "using the native math-bit fallback."
+            )
+            return
+
+        name, _, overload = key.partition(".")
+        op = getattr(getattr(torch.ops.aten, name), overload or "default")
+        device = self.device.name
+        negative = torch._C.DispatchKey.Negative
+        conjugate = torch._C.DispatchKey.Conjugate
+
+        def handler(native):
+            def dispatch(keys, inp, *args, **kwargs):
+                # Math-bit registrations are global, including other devices
+                # and real reductions. Keep their original boxed paths.
+                out = kwargs.get("out")
+                dtype = kwargs.get("dtype")
+                if (
+                    inp.device.type == device
+                    and inp.layout == torch.strided
+                    and (
+                        out is None
+                        or (out.device == inp.device and out.layout == torch.strided)
+                    )
+                    and (
+                        inp.is_complex()
+                        or (out is not None and out.is_complex())
+                        or (dtype is not None and dtype.is_complex)
+                    )
+                ):
+                    # complex_reduction consumes lazy input/output flags itself.
+                    # The native fallbacks can first clone/copy the view.
+                    return op.redispatch(
+                        keys.remove(negative).remove(conjugate), inp, *args, **kwargs
+                    )
+                return native.call_boxed(keys, inp, *args, **kwargs)
+
+            return dispatch
+
+        # Capture both original handlers before installing either override.
+        # Own the overrides in the same Library as the device entry.
+        bits = ("Negative", "Conjugate")
+        native_handlers = [(bit, get_kernel(op, bit)) for bit in bits]
+        for bit, native in native_handlers:
+            self.lib.impl(key, handler(native), bit, with_keyset=True)
+
+    def _register_kunlun_scatter_views(self, key, dispatch_impls):
+        get_kernel = getattr(torch.library, "get_kernel", None)
+        if get_kernel is None:
+            warnings.warn(
+                "KunlunXin scatter view routing requires torch.library.get_kernel; "
+                "using native Negative dispatch."
+            )
+            return
+        name, _, overload = key.partition(".")
+        op = getattr(getattr(torch.ops.aten, name), overload or "default")
+        native = get_kernel(op, "Negative")
+        negative = torch._C.DispatchKey.Negative
+        device = self.device.name
+
+        def dispatch(keys, inp, dim, index, src, **kwargs):
+            # XPU's native Negative fallback can strip the sign while copying
+            # storage. The scatter kernels already consume the logical values.
+            # Negative is global, so keep native dispatch for all other inputs.
+            if (
+                inp.device.type == device
+                and index.device == src.device == inp.device
+                and inp.layout == index.layout == src.layout == torch.strided
+                and not inp.is_complex()
+                and not src.is_complex()
+            ):
+                return op.redispatch(
+                    keys.remove(negative), inp, dim, index, src, **kwargs
+                )
+            return native.call_boxed(keys, inp, dim, index, src, **kwargs)
+
+        self.lib.impl(key, dispatch, "Negative", with_keyset=True)
+
+        if key not in ("scatter.src", "scatter_add"):
+            return
+        grad_key = f"Autograd{self.reg_key}"
+        if any(k == grad_key for k, _ in dispatch_impls):
+            return
+        autograd = get_kernel(op, grad_key)
+
+        class LogicalGradient(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, grad):
+                from flag_gems.ops.resolve_neg import resolve_neg
+
+                return resolve_neg(grad)
+
+            @staticmethod
+            def backward(ctx, grad):
+                # Materializing the logical values is an identity on gradients.
+                return grad
+
+        def materialize(grad):
+            if grad.is_neg() and not grad.is_complex():
+                return LogicalGradient.apply(grad)
+
+        def with_grad(keys, inp, dim, index, src):
+            # Native scatter backward passes the incoming gradient to gather
+            # and scatter.value. XPU drops its negative bit in those calls.
+            # Keep both the native graph and the selected forward kernel.
+            out = autograd.call_boxed(keys, inp, dim, index, src)
+            if out.requires_grad and not out.is_complex():
+                out.register_hook(materialize)
+            return out
+
+        self.lib.impl(key, with_grad, grad_key, with_keyset=True)
 
     def for_each(self):
         for key, func, extra_dispatch_keys in self.config:

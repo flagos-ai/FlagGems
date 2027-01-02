@@ -105,6 +105,7 @@ def batch_norm_elemt(input, weight, bias, mean, invstd, eps=0.0):
     Returns:
         Tensor of same shape as input.
     """
+    logger.debug("GEMS BATCH_NORM_ELEMT")
     # The kernel is platform-agnostic, so check that every operand lives on the
     # same device rather than asserting a specific backend.
     for name, t in (

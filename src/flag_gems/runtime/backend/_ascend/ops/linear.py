@@ -14,6 +14,7 @@
 
 import contextlib
 import logging
+import math
 import os
 
 import torch
@@ -21,6 +22,8 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.add import add_
+from flag_gems.ops.linear import _linear_bias_shape, _validate_linear_inputs
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
@@ -204,89 +207,34 @@ def linear_kernel(
     output_mask = (ram < M)[:, None] & (rbn < N)[None, :]
     out_ty = output_ptr.dtype.element_ty
 
-    # The BiSheng backend miscompiles the epilogue when a single tl.dot's f32
-    # result is consumed by an elementwise bias add: it fuses the add into the
-    # Cube/FixPipe epilogue and returns garbage. Only the *fusion* is broken --
-    # the bias load itself is fine at any position, and the same add is correct
-    # after two accumulations, so anything non-fusable between the dot and the
-    # add avoids it. Two workarounds are measured, and which one is cheaper
-    # depends only on whether a truncation is available to hide behind:
-    #
-    #   * no truncation available (fp32 out, or K > BLOCK_K): run the K loop with
-    #     a floor of two iterations. The second iteration's mask is all-false so
-    #     it contributes zero.
-    #   * fp16/bf16 out and K <= BLOCK_K: one dot, then add the bias *after* the
-    #     truncation, in the output dtype. This keeps f32->f16 as the only f32
-    #     consumer of the accumulator, so the broken fusion never forms, and it
-    #     drops the wasted iteration: 1.25x over the loop at (4096,14336,64)
-    #     fp16, 1.60x over torch, and 1.46-1.60x across the small-K shapes.
-    #
-    # The cost is one extra rounding when the sum is truncated, so the worst-case
-    # error goes from half an fp16 ulp of the result magnitude to a full one
-    # (1.56e-02 -> 3.13e-02 on values in [32,64)). It still passes
-    # flag_gems.testing.assert_close(fp16: atol=1e-4*K, rtol=1e-3) on every shape
-    # tried, using 0.81-0.87 of the allowance where the loop uses 0.69.
-    #
-    # Every f32-preserving alternative measured *slower* than the wasted second
-    # iteration, so the floor is kept where it is still the cheaper fix: an
-    # equivalent no-op barrier (tl.where(acc == acc, acc, 0.0) or -(-acc)), a
-    # rank-32 outer-product dot for the bias, and folding the bias into the
-    # reduction as an extra unit column all cost 1.13-2.2x the floor. `acc * 1.0`
-    # is folded away and does not work; tl.minimum/tl.maximum fail to compile.
-    single_dot = (
-        BIAS and K <= BLOCK_K and (out_ty == tl.float16 or out_ty == tl.bfloat16)
-    )
+    # A single Cube accumulation followed by an FP32 bias add can be
+    # miscompiled by BiSheng. Keep at least two iterations; the extra masked
+    # iteration contributes zero. Add bias before converting to the output
+    # dtype, so cancellation does not lose the low bits of the accumulator.
+    n_iter = tl.cdiv(K, BLOCK_K)
+    if n_iter < 2:
+        n_iter = 2
 
-    if single_dot:
-        # Distinct names from the loop arm below: triton joins the two branches
-        # as real control flow and would otherwise unify `bias` across them,
-        # where it is fp16 here and fp32 there.
-        a1 = tl.load(
+    for k in range(0, n_iter):
+        k_remaining = K - k * BLOCK_K
+        a = tl.load(
             input_ptrs,
-            mask=(ram < M)[:, None] & (rk < K)[None, :],
+            mask=(ram < M)[:, None] & (rk < k_remaining)[None, :],
             other=0.0,
         )
-        b1 = tl.load(
+        b = tl.load(
             weight_ptrs,
-            mask=(rk < K)[:, None] & (rbn < N)[None, :],
+            mask=(rk < k_remaining)[:, None] & (rbn < N)[None, :],
             other=0.0,
         )
-        acc1 = accumulator + tl.dot(a1, b1, allow_tf32=False)
-        bias1 = tl.load(bias_ptr + rbn, mask=rbn < N, other=0.0).to(out_ty)
-        out1 = acc1.to(out_ty) + tl.broadcast_to(bias1[None, :], (BLOCK_M, BLOCK_N))
-        tl.store(output_ptrs, out1, mask=output_mask)
-    else:
-        # A one-trip K loop miscompiles the epilogue, so floor it at 2 (the extra
-        # iteration's mask is all-false).
-        n_iter = tl.cdiv(K, BLOCK_K)
-        if n_iter < 2:
-            n_iter = 2
+        accumulator += tl.dot(a, b, allow_tf32=False)
+        input_ptrs += BLOCK_K
+        weight_ptrs += BLOCK_K
 
-        for k in range(0, n_iter):
-            k_remaining = K - k * BLOCK_K
-            a = tl.load(
-                input_ptrs,
-                mask=(ram < M)[:, None] & (rk < k_remaining)[None, :],
-                other=0.0,
-            )
-            b = tl.load(
-                weight_ptrs,
-                mask=(rk < k_remaining)[:, None] & (rbn < N)[None, :],
-                other=0.0,
-            )
-            accumulator += tl.dot(a, b, allow_tf32=False)
-            input_ptrs += BLOCK_K
-            weight_ptrs += BLOCK_K
-
-        # Truncate before the bias add: an f32 elementwise op on the Cube result
-        # forces a full-precision L0C -> UB round trip that costs more than the
-        # half-precision add. The fp16 ulp shift is within the operator's
-        # tolerance.
-        output = accumulator.to(out_ty)
-        if BIAS:
-            bias = tl.load(bias_ptr + rbn, mask=rbn < N, other=0.0).to(out_ty)
-            output = output + tl.broadcast_to(bias[None, :], (BLOCK_M, BLOCK_N))
-        tl.store(output_ptrs, output, mask=output_mask)
+    if BIAS:
+        bias = tl.load(bias_ptr + rbn, mask=rbn < N, other=0.0).to(tl.float32)
+        accumulator += tl.broadcast_to(bias[None, :], (BLOCK_M, BLOCK_N))
+    tl.store(output_ptrs, accumulator.to(out_ty), mask=output_mask)
 
 
 @libentry()
@@ -363,37 +311,30 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS_ASCEND LINEAR")
 
-    input_dim = input.dim()
-    if input_dim == 1:
-        # Single 1D input: treat as (1, in_features)
-        input = input.unsqueeze(0)
-        single_1d = True
-    else:
-        single_1d = False
-
-    # Flatten batch dimensions: (*, in_features) -> (batch, in_features)
+    K, N = _validate_linear_inputs(input, weight, bias)
     batch_dims = input.shape[:-1]
-    batch_size = 1
-    for dim in batch_dims:
-        batch_size *= dim
-    M = batch_size
-    K = input.shape[-1]  # in_features
-    N = weight.shape[0]  # out_features
+    M = math.prod(batch_dims)
+    output_shape = (*batch_dims, N)
 
-    assert weight.dim() == 2 and weight.shape[1] == K, "incompatible dimensions"
+    if bias is not None:
+        # Validate broadcasting before the empty shortcut, copies or a launch.
+        bias_shape = _linear_bias_shape(bias, input, N)
+        expanded_bias = bias.expand(bias_shape)
 
-    # An empty product needs no kernel (and no operand copies) -- return first.
     if M == 0 or N == 0:
-        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
-        return output.squeeze(0) if single_1d else output
+        return torch.empty(output_shape, device=input.device, dtype=input.dtype)
 
     bias_is_vector = (
         bias is not None
         and bias.numel() == N
         and (bias.dim() == 1 or all(dim == 1 for dim in bias.shape[:-1]))
     )
-    if bias_is_vector and bias.dim() > 0 and bias.stride(-1) != 1:
-        bias = bias.contiguous()
+    if bias_is_vector:
+        if bias.dim() > 0 and bias.stride(-1) != 1:
+            bias = bias.contiguous()
+    elif bias is not None and bias.ndim > 1 and bias_shape != output_shape:
+        # A flattened addmm bias can be viewed in the unflattened output layout.
+        bias = expanded_bias.view(output_shape)
 
     input_flat = input.reshape(M, K)
     if not input_flat.is_contiguous():
@@ -401,7 +342,15 @@ def linear(input, weight, bias=None):
 
     weight = weight.contiguous()
 
-    output = torch.empty((M, N), device=input.device, dtype=input.dtype)
+    # Keep cancellation residuals until a broadcast bias has been added.
+    output_dtype = (
+        torch.float32
+        if bias is not None
+        and not bias_is_vector
+        and input.dtype in (torch.float16, torch.bfloat16)
+        else input.dtype
+    )
+    output = torch.empty((M, N), device=input.device, dtype=output_dtype)
     bias_arg = bias if bias_is_vector else weight  # dummy ptr when unfused
 
     if (
@@ -442,13 +391,11 @@ def linear(input, weight, bias=None):
                 enable_auto_blockify=True,
             )
 
-    output = output.view(*batch_dims, N)
+    output = output.view(output_shape)
 
     if bias is not None and not bias_is_vector:
-        output.add_(bias)
-
-    # If original input was 1D, squeeze the batch dim
-    if single_1d:
-        output = output.squeeze(0)
+        add_(output, bias)
+        if output.dtype != input.dtype:
+            output = output.to(input.dtype)
 
     return output

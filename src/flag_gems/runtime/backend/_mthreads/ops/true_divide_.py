@@ -38,11 +38,12 @@ import triton.language as tl
 from triton.runtime import driver as _triton_driver
 
 from flag_gems.ops.true_divide_ import true_divide_ as default_true_divide_
+from flag_gems.ops.true_divide_ import (
+    true_divide_tensor_ as default_true_divide_tensor_,
+)
 from flag_gems.runtime import torch_device_fn
 
-logger = logging.getLogger(
-    f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}'
-)
+logger = logging.getLogger(__name__)
 
 # Moore Threads hardware does not support fp64.
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
@@ -54,7 +55,7 @@ _INT32_MAX = 0x7FFFFFFF
 _DIV_LOG = "GEMS_MTHREADS TRUE_DIVIDE_"
 _DEBUG = logging.DEBUG
 
-_log = logging.getLogger(__name__)
+_log = logger
 # Loggers used by the vendor / canonical operator modules for the same contract.
 _log_vendor = logging.getLogger("flag_gems.runtime.backend._mthreads.ops.div")
 _log_canon = logging.getLogger("flag_gems.ops.true_divide_")
@@ -628,6 +629,30 @@ def true_divide_(self, other):
 
     with torch_device_fn.device(self.device):
         return _launch_true_divide_(self, other)
+
+
+def true_divide_tensor_(A, B):
+    logger.debug("GEMS_MTHREADS TRUE_DIVIDE_")
+    # Keep the proven MUSA strided kernel for dense same-dtype BF16 views.
+    # The generic Tensor wrapper otherwise calls its own Python true_divide_
+    # directly, without reaching the registered MUSA specialization.
+    if (
+        _use_triton_kernel(A)
+        and _use_triton_kernel(B)
+        and A.dtype == B.dtype == torch.bfloat16
+        and A.device == B.device
+        and A.layout == B.layout == torch.strided
+        and A.shape == B.shape
+        and 0 < A.ndim <= _MAX_RANK
+        and A.numel() > 0
+        and not A.is_contiguous()
+        and B.is_contiguous()
+        and not (A.is_neg() or B.is_neg() or A.requires_grad or B.requires_grad)
+        and torch._debug_has_internal_overlap(A) == 0
+        and not torch._C._overlaps(A, B)
+    ):
+        return true_divide_(A, B)
+    return default_true_divide_tensor_(A, B)
 
 
 def _launch_true_divide_(self, other):

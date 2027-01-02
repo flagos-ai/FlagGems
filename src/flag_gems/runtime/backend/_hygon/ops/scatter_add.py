@@ -165,6 +165,13 @@ def _fast_config(j):
 
 
 def run(inp, dim, index, src):
+    # The raw kernels read physical storage. Use the common logical
+    # implementation for lazy signs and for mixed scalar/vector ranks.
+    if any(t.is_neg() or t.ndim == 0 for t in (inp, index, src)):
+        from flag_gems.ops.scatter_add import scatter_add as common_scatter_add
+
+        return common_scatter_add(inp, dim, index, src)
+
     ndim = inp.dim()
 
     if isinstance(dim, torch.Tensor):
@@ -173,14 +180,6 @@ def run(inp, dim, index, src):
         d = int(dim)
     if d < 0:
         d += ndim
-
-    # 0-dim inputs: view as 1-element 1-D tensors (zero-copy view).
-    if ndim == 0:
-        inp = inp.view(1)
-        index = index.view(1)
-        src = src.view(1)
-        ndim = 1
-        d = 0
 
     out = torch.empty_like(inp)
 

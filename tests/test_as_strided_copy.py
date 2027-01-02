@@ -180,8 +180,16 @@ def test_accuracy_as_strided_copy_out_dtype_mismatch_raises():
 def test_accuracy_as_strided_copy_float8_byte_path(dtype):
     inp = torch.arange(24, dtype=torch.uint8, device=flag_gems.device).reshape(4, 6)
     inp = inp.view(dtype)
-    ref_inp = utils.to_reference(inp)
-    ref_out = torch.ops.aten.as_strided_copy(ref_inp, (2, 3), (1, 6), 0)
+    if flag_gems.vendor_name == "kunlunxin":
+        # KLX native as_strided_copy rejects float8 ([NOT IMPLEMENTED]), so
+        # compute the reference from the identical byte view.  This is a pure
+        # element copy, so the byte reference preserves shape/stride/offset
+        # semantics; all candidate calls and assertions below are unchanged.
+        ref_inp = utils.to_reference(inp.view(torch.uint8))
+        ref_out = torch.ops.aten.as_strided_copy(ref_inp, (2, 3), (1, 6), 0)
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_out = torch.ops.aten.as_strided_copy(ref_inp, (2, 3), (1, 6), 0)
 
     res_out = flag_gems.as_strided_copy(inp, (2, 3), (1, 6), 0)
 
@@ -200,8 +208,15 @@ def test_accuracy_as_strided_copy_float8_byte_path(dtype):
 def test_accuracy_as_strided_copy_out_float8_byte_path(dtype):
     inp = torch.arange(24, dtype=torch.uint8, device=flag_gems.device).reshape(4, 6)
     inp = inp.view(dtype)
-    ref_inp = utils.to_reference(inp)
-    ref_out_buf = torch.empty((2, 3), dtype=dtype, device=ref_inp.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # KLX native as_strided_copy.out also rejects float8 ([NOT IMPLEMENTED]);
+        # use the identical byte view for the reference and keep every
+        # candidate call, output-identity and value assertion unchanged.
+        ref_inp = utils.to_reference(inp.view(torch.uint8))
+        ref_out_buf = torch.empty((2, 3), dtype=torch.uint8, device=ref_inp.device)
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_out_buf = torch.empty((2, 3), dtype=dtype, device=ref_inp.device)
     res_out_buf = torch.empty((2, 3), dtype=dtype, device=flag_gems.device)
     ref_out = torch.ops.aten.as_strided_copy(
         ref_inp, (2, 3), (1, 6), 0, out=ref_out_buf

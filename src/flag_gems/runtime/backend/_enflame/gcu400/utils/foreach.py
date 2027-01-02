@@ -43,6 +43,7 @@ from .config_utils import MAX_GRID_DIM
 # Backend-independent parts of the common executor; referenced as bindings rather than attribute chains for static
 # checks.
 check_tensor_list = _common.check_tensor_list
+_check_same_length = _common._check_same_length
 check_dtype_supported = _common.check_dtype_supported
 has_internal_overlap = _common.has_internal_overlap
 _finish_inplace = _common._finish_inplace

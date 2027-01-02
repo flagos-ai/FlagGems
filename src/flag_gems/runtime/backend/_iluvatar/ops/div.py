@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -124,8 +125,17 @@ def trunc_divide(A, B):
     elif isinstance(B, torch.Tensor):
         return trunc_div_func_scalar_tensor(A, B)
     else:
-        # Both scalar
-        return torch.tensor(A / B)
+        # Both scalar: truncate toward zero and preserve ATen's scalar dtype
+        # (float32 for Python floats, int64 for Python ints).
+        if isinstance(A, int) and isinstance(B, int):
+            q = abs(A) // abs(B)
+            if (A < 0) ^ (B < 0):
+                q = -q
+        else:
+            q = math.trunc(A / B)
+            if isinstance(A, float) or isinstance(B, float):
+                q = float(q)
+        return torch.tensor(q)
 
 
 def trunc_divide_(A, B):

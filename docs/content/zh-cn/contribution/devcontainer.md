@@ -3,43 +3,17 @@ title: 开发容器
 weight: 15
 ---
 
-<!--
-# Dev Container (Recommended)
-
-FlagGems ships VS Code Dev Container configurations for each supported hardware backend.
-A Dev Container gives you a ready-to-use development environment — the correct base image,
-drivers, pip dependencies, and FlagGems installed in editable mode — without touching your
-host system.
--->
 # 开发容器（推荐）
 
 FlagGems 为每种支持的硬件后端提供了 VS Code Dev Container 配置。
 开发容器能够为您提供一个开箱即用的开发环境——包括正确的基础镜像、驱动、pip 依赖，
 以及以可编辑模式（editable mode）安装好的 FlagGems——无需对宿主机做任何配置。
 
-<!--
-## Prerequisites
-
-- [VS Code](https://code.visualstudio.com/) with the
-  [Dev Containers](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) extension
-- Docker (with GPU pass-through support for your hardware)
--->
 ## 前提条件
 
 - 安装了 [Dev Containers](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) 扩展的 [VS Code](https://code.visualstudio.com/)
 - Docker（需支持对应硬件的 GPU 透传）
 
-<!--
-## Available backends
-
-| Directory | Backend | Hardware   |
-|-----------|---------|------------|
-| `nvidia/` | CUDA    | NVIDIA GPU |
-| `hygon/`  | DTK     | HYGON DCU  |
-
-See [`.devcontainer/README.md`](https://github.com/FlagOpen/FlagGems/blob/master/.devcontainer/README.md)
-for details on the directory layout and instructions for adding a new backend.
--->
 ## 可用后端
 
 | 目录        | 后端  | 硬件       |
@@ -52,11 +26,6 @@ for details on the directory layout and instructions for adding a new backend.
 
 ---
 
-<!--
-## Scenario A — Local machine
-
-Use this path when Docker and your GPU are on the same machine as VS Code.
--->
 ## 场景 A — 本地机器
 
 适用于 Docker、GPU 和 VS Code 均在同一台机器上的情况。
@@ -89,17 +58,6 @@ Use this path when Docker and your GPU are on the same machine as VS Code.
 └─────────────────────────────────────────────────────────────┘
 ```
 
-<!--
-**Step-by-step:**
-
-1. Clone the repository and open the folder in VS Code.
-2. VS Code detects `.devcontainer/` and shows the **Reopen in Container** notification.
-   Click it (or run **Dev Containers: Reopen in Container** from the Command Palette).
-3. Select your hardware backend when prompted.
-4. Docker builds the image on the first launch. Subsequent opens reuse the cached image.
-5. After the build, `install-dev-tools.sh` runs automatically and installs FlagGems in
-   editable mode. The VS Code workspace is now inside the container.
--->
 **操作步骤：**
 
 1. 克隆仓库，在 VS Code 中打开对应文件夹。
@@ -112,12 +70,6 @@ Use this path when Docker and your GPU are on the same machine as VS Code.
 
 ---
 
-<!--
-## Scenario B — Remote server via SSH
-
-Use this path when the GPU is on a remote server. VS Code connects to the server over SSH
-and then starts the Dev Container on the server side.
--->
 ## 场景 B — 通过 SSH 登录远端服务器后进入容器
 
 适用于 GPU 部署在远端服务器的情况。VS Code 先通过 SSH 连接到服务器，再在服务器端启动 Dev Container。
@@ -154,23 +106,6 @@ and then starts the Dev Container on the server side.
 └─────────────────────┘          └──────────────────────────────────────────┘
 ```
 
-<!--
-**Step-by-step:**
-
-1. Install the
-   [Remote - SSH](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-ssh)
-   extension in VS Code (in addition to Dev Containers).
-2. Connect to the remote server: open the Command Palette and run
-   **Remote-SSH: Connect to Host…**, then enter `user@hostname`.
-3. Once connected, open the repository folder on the remote server
-   (**File › Open Folder…**).
-4. VS Code detects `.devcontainer/` on the remote host and shows the
-   **Reopen in Container** notification. Click it and select your backend.
-5. Docker builds the image **on the remote server**. Port forwarding, file I/O,
-   and terminal sessions all run remotely; only the UI is rendered locally.
-6. `install-dev-tools.sh` runs automatically after the build and installs FlagGems
-   in editable mode on the remote container.
--->
 **操作步骤：**
 
 1. 在 VS Code 中安装

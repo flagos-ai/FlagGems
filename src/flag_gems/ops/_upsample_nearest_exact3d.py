@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -135,10 +136,18 @@ def _launch_upsample_nearest_exact3d_kernel(input, out, output_size=None, scale=
         raise ValueError(
             f"_upsample_nearest_exact3d expects a 5D tensor (N, C, D, H, W); got shape {tuple(input.shape)}"
         )
-    if not input.is_cuda or not out.is_cuda:
-        # Fallback to the native operator on CPU or non-CUDA devices
+    if (
+        input.device.type != runtime_device.name
+        or out.device.type != runtime_device.name
+    ):
+        # Fallback to the native operator on CPU or non-accelerator devices.
+        # aten's scales are Optional[float], not a tuple.
         return torch.ops.aten._upsample_nearest_exact3d(
-            input, list(out.shape[-3:]), scale if scale else None
+            input,
+            list(out.shape[-3:]),
+            scale[0] if scale is not None else None,
+            scale[1] if scale is not None else None,
+            scale[2] if scale is not None else None,
         )
 
     N, C, ID, IH, IW = input.shape

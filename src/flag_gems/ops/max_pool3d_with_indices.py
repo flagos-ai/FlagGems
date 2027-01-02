@@ -45,6 +45,25 @@ def pool3d_output_size(
     return output_size
 
 
+def _prune_max_pool3d_configs(configs, named_args, **kwargs):
+    # BiSheng miscompiles FP16/BF16 loads and masks for the 16x8 tile,
+    # returning stale values and wrong argmax indices.
+    inp = named_args.get("input_ptr")
+    if (
+        inp is not None
+        and getattr(inp.device, "type", None) == "npu"
+        and inp.dtype in (torch.float16, torch.bfloat16)
+    ):
+        return [
+            config
+            for config in configs
+            if not (
+                config.kwargs.get("BLOCK_H") == 16 and config.kwargs.get("BLOCK_W") == 8
+            )
+        ]
+    return configs
+
+
 @libentry()
 @triton.autotune(
     configs=[
@@ -72,6 +91,7 @@ def pool3d_output_size(
         "stride_h",
         "stride_w",
     ],
+    prune_configs_by={"early_config_prune": _prune_max_pool3d_configs},
 )
 @triton.jit
 def max_pool3d_forward_kernel(

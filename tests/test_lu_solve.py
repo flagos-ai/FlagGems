@@ -37,6 +37,21 @@ def _make_inputs(n, nrhs, dtype, batch=()):
     and the Triton result agree to close to machine precision.
     """
     eye = torch.eye(n, dtype=dtype, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # The XPU build hangs on a native matmul whose transposed operand
+        # aliases its source tensor, and a host->device copy of the
+        # column-major (non-contiguous) LU returned by CPU lu_factor never
+        # completes.  Build the same A and factorization on the host, then
+        # move contiguous tensors to the device.
+        M = torch.randn(batch + (n, n), dtype=dtype)
+        A = M @ M.transpose(-2, -1) + torch.eye(n, dtype=dtype) * n
+        LU, pivots = torch.linalg.lu_factor(A)
+        LU = LU.contiguous().to(flag_gems.device)
+        pivots = pivots.contiguous().to(flag_gems.device)
+        B = torch.randn(batch + (n, nrhs), dtype=dtype, device=flag_gems.device)
+        return B, LU, pivots
+
+    eye = torch.eye(n, dtype=dtype, device=flag_gems.device)
     M = torch.randn(batch + (n, n), dtype=dtype, device=flag_gems.device)
     A = M @ M.transpose(-2, -1) + eye * n
     LU, pivots = torch.linalg.lu_factor(A)
@@ -156,12 +171,118 @@ def test_lu_solve_out_non_contiguous(dtype):
     utils.gems_assert_close(out, ref_out, dtype)
 
 
+def _spy_large_order_branch(monkeypatch):
+    import importlib
+
+    klx_lu_solve = importlib.import_module(flag_gems.lu_solve_out.__module__)
+    calls = []
+    real_triangular = klx_lu_solve.linalg_solve_triangular
+
+    def _recording_triangular(*args, **kwargs):
+        calls.append(kwargs)
+        return real_triangular(*args, **kwargs)
+
+    monkeypatch.setattr(klx_lu_solve, "linalg_solve_triangular", _recording_triangular)
+    return calls
+
+
+def _assert_large_order_branch(calls):
+    assert len(calls) == 2
+    assert calls[0]["upper"] is False and calls[0]["unitriangular"] is True
+    assert calls[1]["upper"] is True
+
+
+@pytest.mark.lu_solve
+@pytest.mark.lu_solve_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="kunlunxin n > 256 solver path"
+)
+@pytest.mark.parametrize(
+    "batch,shape", [((), (300, 7)), ((), (512, 16)), ((2,), (320, 5))]
+)
+@pytest.mark.parametrize("dtype", LU_SOLVE_DTYPES)
+def test_lu_solve_large_order(batch, shape, dtype, monkeypatch):
+    """Only aligned large orders use two triangular solves."""
+    calls = _spy_large_order_branch(monkeypatch)
+    n, nrhs = shape
+    B, LU, pivots = _make_inputs(n, nrhs, dtype, batch=batch)
+
+    ref_B = utils.to_reference(B)
+    ref_LU = utils.to_reference(LU)
+    ref_pivots = utils.to_reference(pivots)
+    ref_out = torch.lu_solve(ref_B, ref_LU, ref_pivots)
+
+    res_out = flag_gems.lu_solve(B, LU, pivots)
+
+    if n % 64 == 0 and dtype == torch.float32:
+        _assert_large_order_branch(calls)
+    else:
+        assert not calls
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.lu_solve
+@pytest.mark.lu_solve_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="kunlunxin n > 256 solver path"
+)
+@pytest.mark.parametrize("dtype", LU_SOLVE_DTYPES)
+def test_lu_solve_out_large_order_non_contiguous(dtype, monkeypatch):
+    """A large non-contiguous ``out`` exercises the copy-back path."""
+    calls = _spy_large_order_branch(monkeypatch)
+    n, nrhs = 300, 7
+    B, LU, pivots = _make_inputs(n, nrhs, dtype)
+
+    ref_B = utils.to_reference(B)
+    ref_LU = utils.to_reference(LU)
+    ref_pivots = utils.to_reference(pivots)
+    ref_out = torch.lu_solve(ref_B, ref_LU, ref_pivots)
+
+    out = torch.empty(n, 2 * nrhs, dtype=dtype, device=flag_gems.device)[:, ::2]
+    res_out = flag_gems.lu_solve_out(B, LU, pivots, out=out)
+
+    assert not calls
+    assert res_out is out
+    assert not out.is_contiguous()
+    utils.gems_assert_close(out, ref_out, dtype)
+
+
 @pytest.mark.lu_solve
 def test_lu_solve_dtype_mismatch():
     n, nrhs = 4, 2
     B, LU, pivots = _make_inputs(n, nrhs, torch.float32)
+    if utils.fp64_is_supported:
+        mismatched = LU.double()
+    elif utils.bf16_is_supported:
+        # Devices without float64 (e.g. P800, Ascend) silently keep .double()
+        # in float32, so the mismatched operand uses a 16-bit float dtype.
+        mismatched = LU.to(torch.bfloat16)
+    else:
+        mismatched = LU.to(torch.float16)
+    assert mismatched.dtype != B.dtype
     with pytest.raises(ValueError, match="same dtype"):
-        flag_gems.lu_solve(B, LU.double(), pivots)
+        flag_gems.lu_solve(B, mismatched, pivots)
+
+
+@pytest.mark.lu_solve
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="kunlunxin panel solver ragged-panel coverage",
+)
+@pytest.mark.parametrize("shape", [(200, 7), (200, 32)])
+def test_lu_solve_panel_ragged(shape):
+    """Order/RHS widths off the panel tiles exercise the ragged update path."""
+    n, nrhs = shape
+    B, LU, pivots = _make_inputs(n, nrhs, torch.float32)
+
+    ref_B = utils.to_reference(B)
+    ref_LU = utils.to_reference(LU)
+    ref_pivots = utils.to_reference(pivots)
+    ref_out = torch.lu_solve(ref_B, ref_LU, ref_pivots)
+
+    res_out = flag_gems.lu_solve(B, LU, pivots)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
 
 
 @pytest.mark.lu_solve

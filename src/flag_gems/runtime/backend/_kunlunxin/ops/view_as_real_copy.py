@@ -34,9 +34,13 @@ carried through an 8-byte integer carrier (16 B/lane, the observed maximum)
 instead of the native 2/4-byte real element type.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Configuration (fixed: a runtime autotune sweep can be charged to a measured
@@ -317,6 +321,7 @@ def _flat_copy_i64(src64, dst64, count):
 # Entry point
 # ---------------------------------------------------------------------------
 def view_as_real_copy(self):
+    logger.debug("GEMS_KUNLUNXIN VIEW_AS_REAL_COPY")
     x = self
     if not x.is_complex():
         raise RuntimeError("view_as_real is only supported for complex tensors")

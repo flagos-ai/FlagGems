@@ -180,7 +180,7 @@ def alpha_dropout_(input, p=0.5, train=True):
     separate output buffer. The philox stream (seed/offset rules) is identical
     to the generic implementation.
     """
-    logger.debug("GEMS_KUNLUNXIN ALPHA_DROPOUT__INPLACE_FORWARD")
+    logger.debug("GEMS_KUNLUNXIN ALPHA_DROPOUT_")
 
     if not train or p == 0:
         return input

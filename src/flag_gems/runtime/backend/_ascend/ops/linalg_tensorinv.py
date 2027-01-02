@@ -31,9 +31,13 @@ The inverse is produced entirely by the Triton kernels; the host wrapper only
 validates shapes, allocates the output and launches.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Largest n for which the augmented [BLOCK_N, 2*BLOCK_N] fp32 tile is kept
 # fully resident on chip (n=32 -> 8 KB tile; BLOCK_N=64 needs ~230 KB of UB and
@@ -222,6 +226,7 @@ def _check_input(A, ind):
 
 def linalg_tensorinv(A, ind=2, *, out=None):
     """Multiplicative inverse of tensordot (torch.linalg.tensorinv)."""
+    logger.debug("GEMS_ASCEND LINALG_TENSORINV")
     ind = int(ind)
     n = _check_input(A, ind)
 

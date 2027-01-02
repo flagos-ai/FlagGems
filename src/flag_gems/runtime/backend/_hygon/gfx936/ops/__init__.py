@@ -12,6 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .arange import arange
+from .avg_pool2d import avg_pool2d, avg_pool2d_backward
 from .flash_attention_backward import flash_attention_backward
+from .linspace import linspace
+from .neg import neg
+from .ones import ones
+from .ones_like import ones_like
+from .select_backward import select_backward
+from .slice_scatter import slice_scatter
 
-__all__ = ["flash_attention_backward"]
+__all__ = [
+    "arange",
+    "avg_pool2d",
+    "avg_pool2d_backward",
+    "flash_attention_backward",
+    "linspace",
+    "neg",
+    "ones",
+    "ones_like",
+    "select_backward",
+    "slice_scatter",
+]

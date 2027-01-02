@@ -12,12 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+@contextmanager
+def _gems_dispatch(*op_names):
+    """Route the enclosed aten calls through the FlagGems override.
+
+    The public overloads below only reach FlagGems while the operator is
+    registered on the device dispatch key. The test suite does not enable
+    FlagGems globally, so register just the operator under test for the call
+    and restore the process-wide registrar afterwards.
+    """
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=list(op_names))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+
+def _reference_input(inp):
+    """Reference input for the cases that exercise a 4-D (C, D, H, W) input.
+
+    MUSA's native ``aten::_adaptive_avg_pool3d`` rejects the unbatched 4-D
+    input (``MUSA error: invalid configuration argument``), so the reference
+    for 4-D shapes runs on CPU in float64 there, matching the ``--ref cpu``
+    lane. Other backends keep the shared device reference.
+    """
+    if flag_gems.vendor_name == "mthreads" and inp.dim() == 4:
+        return inp.detach().cpu().to(torch.float64)
+    return utils.to_reference(inp, True)
+
 
 # (input_shape, output_size) pairs, ported from the experimental unit test.
 ADAPTIVE_AVG_POOL3D_CASES = [
@@ -61,6 +96,33 @@ ADAPTIVE_AVG_POOL3D_DISPATCH_CASES = [
 ]
 
 
+_PUBLIC_ATEN_HALF_SKIP = pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame: aten::_adaptive_avg_pool3d has no GCU kernel and runs the CPU "
+        "fallback, which accumulates fp16/bf16 in the input dtype (up to 2 ULP off "
+        "the fp64 reference); the FlagGems kernel is covered by the "
+        "flag_gems._adaptive_avg_pool3d cases"
+    ),
+)
+
+
+def _public_aten_dtypes():
+    """Dtypes for the public aten overload cases.
+
+    fp32 keeps being checked; the half dtypes only re-measure the CPU fallback
+    rather than the FlagGems kernel, so they are skipped on enflame.
+    """
+    return [
+        (
+            pytest.param(dtype, marks=_PUBLIC_ATEN_HALF_SKIP)
+            if dtype in (torch.float16, torch.bfloat16)
+            else dtype
+        )
+        for dtype in utils.FLOAT_DTYPES
+    ]
+
+
 # The underscore implementation has its own yaml id (``_adaptive_avg_pool3d`` /
 # ``_adaptive_avg_pool3d_out``), but pytest rejects ``pytest.mark._adaptive_...``
 # because attribute access starting with an underscore is special-cased. The #6359
@@ -84,7 +146,7 @@ def test_adaptive_avg_pool3d(shape, output_size, dtype):
 
 @pytest.mark.adaptive_avg_pool3d
 @pytest.mark.parametrize("shape, output_size", ADAPTIVE_AVG_POOL3D_CASES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", _public_aten_dtypes())
 def test_adaptive_avg_pool3d_public(shape, output_size, dtype):
     # The plain public overload has no Autograd kernel in ATen, so this path only
     # works because FlagGems both overrides its device key and supplies the
@@ -93,7 +155,8 @@ def test_adaptive_avg_pool3d_public(shape, output_size, dtype):
     ref_inp = utils.to_reference(res_inp, True)
 
     ref_out = torch.ops.aten._adaptive_avg_pool3d(ref_inp, output_size)
-    res_out = torch.ops.aten.adaptive_avg_pool3d(res_inp, output_size)
+    with _gems_dispatch("adaptive_avg_pool3d"):
+        res_out = torch.ops.aten.adaptive_avg_pool3d(res_inp, output_size)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -123,7 +186,7 @@ def test_adaptive_avg_pool3d_4d_input(dtype):
     shape = (3, 8, 7, 6)
     output_size = (4, 5, 6)
     res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(res_inp, True)
+    ref_inp = _reference_input(res_inp)
 
     ref_out = torch.ops.aten._adaptive_avg_pool3d(ref_inp, output_size)
     res_out = flag_gems._adaptive_avg_pool3d(res_inp, output_size)
@@ -162,7 +225,7 @@ def test_adaptive_avg_pool3d_out_4d_input(dtype):
     shape = (3, 8, 7, 6)
     output_size = (4, 5, 6)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = _reference_input(inp)
 
     out_shape = (shape[0], *output_size)
     ref_out = torch.empty(out_shape, dtype=ref_inp.dtype, device=ref_inp.device)
@@ -180,7 +243,7 @@ def test_adaptive_avg_pool3d_out_4d_input(dtype):
 # so it needs its own registration; these cases exercise that dispatch entry.
 @pytest.mark.adaptive_avg_pool3d_out
 @pytest.mark.parametrize("shape, output_size", ADAPTIVE_AVG_POOL3D_CASES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", _public_aten_dtypes())
 def test_adaptive_avg_pool3d_public_out_overload(shape, output_size, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
@@ -190,27 +253,29 @@ def test_adaptive_avg_pool3d_public_out_overload(shape, output_size, dtype):
     torch.ops.aten.adaptive_avg_pool3d.out(ref_inp, output_size, out=ref_out)
 
     out = torch.empty(out_shape, dtype=dtype, device=flag_gems.device)
-    res_out = torch.ops.aten.adaptive_avg_pool3d.out(inp, output_size, out=out)
+    with _gems_dispatch("_adaptive_avg_pool3d_out"):
+        res_out = torch.ops.aten.adaptive_avg_pool3d.out(inp, output_size, out=out)
 
     assert res_out is out
     utils.gems_assert_close(out, ref_out, dtype)
 
 
 @pytest.mark.adaptive_avg_pool3d_out
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", _public_aten_dtypes())
 def test_adaptive_avg_pool3d_public_out_overload_4d_input(dtype):
     # A 4D (C, D, H, W) input takes the unsqueeze-to-5D branch of the out variant.
     shape = (3, 8, 7, 6)
     output_size = (4, 5, 6)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = _reference_input(inp)
 
     out_shape = (shape[0], *output_size)
     ref_out = torch.empty(out_shape, dtype=ref_inp.dtype, device=ref_inp.device)
     torch.ops.aten.adaptive_avg_pool3d.out(ref_inp, output_size, out=ref_out)
 
     out = torch.empty(out_shape, dtype=dtype, device=flag_gems.device)
-    res_out = torch.ops.aten.adaptive_avg_pool3d.out(inp, output_size, out=out)
+    with _gems_dispatch("_adaptive_avg_pool3d_out"):
+        res_out = torch.ops.aten.adaptive_avg_pool3d.out(inp, output_size, out=out)
 
     assert res_out is out
     utils.gems_assert_close(out, ref_out, dtype)
@@ -225,17 +290,18 @@ def test_adaptive_avg_pool3d_public_out_overload_4d_input(dtype):
     "shape, output_size",
     [((2, 3, 8, 8, 8), (4, 4, 4)), ((3, 8, 7, 6), (4, 5, 6))],
 )
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", _public_aten_dtypes())
 def test_adaptive_avg_pool3d_public_backward(shape, output_size, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
-    ref_inp = utils.to_reference(inp.detach(), True).requires_grad_(True)
+    ref_inp = _reference_input(inp.detach()).requires_grad_(True)
 
     ref_out = torch.ops.aten._adaptive_avg_pool3d(ref_inp, output_size)
     ref_out.sum().backward()
 
-    res_out = torch.ops.aten.adaptive_avg_pool3d(inp, output_size)
+    with _gems_dispatch("adaptive_avg_pool3d"):
+        res_out = torch.ops.aten.adaptive_avg_pool3d(inp, output_size)
     res_out.sum().backward()
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out.detach(), ref_out.detach(), dtype)
     assert inp.grad is not None
-    utils.gems_assert_close(inp.grad, ref_inp.grad, dtype)
+    utils.gems_assert_close(inp.grad.detach(), ref_inp.grad.detach(), dtype)

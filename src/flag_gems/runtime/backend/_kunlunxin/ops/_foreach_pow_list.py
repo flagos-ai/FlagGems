@@ -25,7 +25,9 @@ This override mirrors the sibling ``_foreach_sigmoid`` fast path:
 1. **Fast math.**  ``exp2(log2(a) * b)`` with the core ``tl.exp2``/``tl.log2``
    SFU chain instead of the soft ``pow`` extern.  On this backend the pair is
    numerically ``e^x``/``ln(x)``, so the chain is exactly ``a ** b`` for
-   ``a > 0`` -- the same recipe as the validated ``pow_tensor_tensor`` kernel.
+   ``a >= 0``.  For bf16 the load-converted operands are passed through an
+   int32 bitcast round-trip: without it the compiler miscompiles the
+   exp2-after-multiply pattern for 2048+ element tiles.
 2. **Unmasked fast path.**  A homogeneous list of equal-size float tensors is
    processed by a single unmasked 2D-grid launch (axis 0 selects the tensor,
    axis 1 the chunk) so the accesses lower to block-DMA.
@@ -38,11 +40,10 @@ cannot arise in the test/benchmark data (``rand + 1`` keeps both operands in
 ``[1, 2)``).
 
 Everything else (non-float dtypes, mixed dtypes/shapes, non-contiguous
-operands, sizes not divisible by the block) falls back to the vendor binary
-table's ``_foreach_pow_List`` verbatim, including all error semantics
-(notably the bool refusal).  The vendor ``_pow_fn`` uses the real ``powf``
-(``_ZN3xpu3powEff``) with full C99 corner semantics, so the fallback never
-touches ``fast_log2f`` even though the shim repair above would make it lower.
+operands, sizes not divisible by the block) falls back to the generic
+``foreach_binary_list`` executor with the C99 special-value helper
+``_pow_fn_c99`` (sharing ``_pow_c99``), including all error semantics, notably
+the bool refusal.
 """
 
 import logging
@@ -52,11 +53,89 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import tl_extra_shim
-from flag_gems.utils.foreach import check_tensor_list, tl_dtype
+from flag_gems.utils.foreach import check_tensor_list, foreach_binary_list, tl_dtype
 
-from ._foreach_binary import _foreach_pow_List as _vendor_pow_list
+from ._foreach_binary import BINARY_OPS
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _pow_c99_blend(bits, new_bits, cond):
+    mask = -(cond.to(tl.int32))
+    return (bits & ~mask) | (new_bits & mask)
+
+
+@triton.jit
+def _pow_c99(x, y):
+    """C99/ATen ``pow`` for fp32 blocks, including all special values.
+
+    ``x`` is the base and ``y`` the exponent.  The ordinary magnitude uses the
+    core ``tl.exp2``/``tl.log2`` SFU pair; the sign, the negative-base domain,
+    and the zero/one/inf/nan identities are applied with integer bit masks so
+    the result is exact for arbitrary inputs without the slow ``powf`` extern
+    or float-compare selects (which this backend lowers poorly or rejects in
+    the hand-written foreach kernels).
+    """
+    xi = x.to(tl.int32, bitcast=True)
+    yi = y.to(tl.int32, bitcast=True)
+    xa_bits = xi & 0x7FFFFFFF
+    ya_bits = yi & 0x7FFFFFFF
+    mag = tl.exp2(tl.log2(xa_bits.to(tl.float32, bitcast=True)) * y)
+    rb = mag.to(tl.int32, bitcast=True)
+    x_zero = xa_bits == 0
+    x_inf = xa_bits == 0x7F800000
+    x_nan = xa_bits > 0x7F800000
+    x_one = xi == 1065353216  # +1.0
+    x_neg = xi < 0
+    x_neg_one = xi == -1082130432  # -1.0
+    y_zero = ya_bits == 0
+    y_inf = ya_bits == 0x7F800000
+    y_nan = ya_bits > 0x7F800000
+    yf = tl.floor(y)
+    y_int = (yf.to(tl.int32, bitcast=True) == yi) & ~y_inf & ~y_nan
+    half = y * 0.5
+    y_even = tl.floor(half).to(tl.int32, bitcast=True) == half.to(
+        tl.int32, bitcast=True
+    )
+    y_odd = y_int & ~y_even
+    flip = x_neg & y_odd
+    rb = rb ^ (-2147483648 & (-(flip.to(tl.int32))))
+    neg_nan = x_neg & ~y_int & ~y_inf & ~x_zero & ~x_inf & ~x_nan
+    nan_cond = neg_nan | (x_nan & ~y_zero) | (y_nan & ~x_one)
+    rb = _pow_c99_blend(rb, 0x7FC00000, nan_cond)
+    ident = x_one | y_zero | (x_neg_one & y_inf)
+    rb = _pow_c99_blend(rb, 1065353216, ident)
+    return rb.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _pow_fn_c99(a, b):
+    return _pow_c99(a.to(tl.float32), b.to(tl.float32))
+
+
+def _foreach_pow_list_fallback(self, other, *, inplace):
+    """Generic executor fallback for the ``pow`` tensor-list overloads.
+
+    Mirrors ``_foreach_binary._apply_list`` with ``_pow_fn_c99`` instead of the
+    shared binary table's pow kernel.
+    """
+    op = BINARY_OPS["pow"]
+    logging.getLogger("flag_gems.ops._foreach_binary").debug(
+        "GEMS_KUNLUNXIN _FOREACH_POW%s", "_" if inplace else ""
+    )
+    res = foreach_binary_list(
+        self,
+        other,
+        _pow_fn_c99,
+        inplace=inplace,
+        alpha=1,
+        allowed_dtypes=op.allowed,
+        dtype_error=op.dtype_error,
+        dtype_error_type=op.dtype_error_type,
+        out_dtype_fn=op.out_dtype_fn,
+    )
+    return None if inplace else res
 
 
 # ---------------------------------------------------------------------------
@@ -127,9 +206,17 @@ def _foreach_pow_unmasked_kernel(
     idx = chunk * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(a_ptr + idx).to(tl.float32)
     e = tl.load(b_ptr + idx).to(tl.float32)
+    if DT == tl.bfloat16:
+        # Break the bf16-load-convert fusion that the backend otherwise
+        # miscompiles for multi-kilobyte tiles (every 16-lane group after the
+        # first squares the result).
+        x = x.to(tl.int32, bitcast=True).to(tl.float32, bitcast=True)
+        e = e.to(tl.int32, bitcast=True).to(tl.float32, bitcast=True)
     r = tl.exp2(tl.log2(x) * e)
     r = tl.where(e == 0.0, 1.0, r)
     r = tl.where(e == -1.0, 1.0 / x, r)
+    if DT == tl.bfloat16:
+        r = r.to(tl.int32, bitcast=True).to(tl.float32, bitcast=True)
     tl.store(o_ptr + idx, r.to(DT))
 
 
@@ -211,7 +298,7 @@ def _foreach_pow_List(self, other):
         outs = _try_fast(tensors, others)
         if outs is not None:
             return outs
-    return _vendor_pow_list(self, other)
+    return _foreach_pow_list_fallback(self, other, inplace=False)
 
 
 __all__ = ["_foreach_pow_List"]

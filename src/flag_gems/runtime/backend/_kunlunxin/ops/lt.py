@@ -216,6 +216,14 @@ def lt_(A, B):
     logger.debug("GEMS_KUNLUNXIN LT_")
     if A.device != B.device:
         B = B.to(A.device)
+    if A.dtype in (torch.int8, torch.uint8, torch.int16):
+        # Widen before subtraction: byte arithmetic wraps and int16 vector
+        # arithmetic is not supported by the floating saturation path.
+        a = A.to(torch.float32)
+        b = B.to(torch.float32)
+        lt_func_(a, b, out0=a)
+        A.copy_(a.to(A.dtype))
+        return A
     lt_func_(A, B, out0=A)
     return A
 
@@ -247,6 +255,11 @@ def lt_func_scalar_(x, y):
 
 def lt_scalar_(A, B):
     logger.debug("GEMS_KUNLUNXIN LT_SCALAR_")
+    if A.dtype in (torch.int8, torch.uint8, torch.int16):
+        a = A.to(torch.float32)
+        lt_func_scalar_(a, B, out0=a)
+        A.copy_(a.to(A.dtype))
+        return A
     numel = A.numel()
     if (
         A.is_contiguous()

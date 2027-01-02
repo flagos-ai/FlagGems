@@ -33,6 +33,10 @@ logger = logging.getLogger(__name__)
 # The reduced path's block size is tuned for the XPU target; other targets keep
 # the previous 4096-wide blocks.
 _IS_KUNLUNXIN = runtime.device.vendor_name == "kunlunxin"
+# MUSA's Triton backend miscompiles the single-program reduction for blocks
+# wider than 4096 (wrong sum / NaN); route larger reductions to the multi-block
+# partial path.
+_IS_MTHREADS = runtime.device.vendor_name == "mthreads"
 
 
 @triton.jit
@@ -399,7 +403,10 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
     is_fp16 = dtype == torch.float16
     is_bf16 = dtype == torch.bfloat16
     is_fp64 = dtype == torch.float64
-    eps = float(torch.tensor(eps, dtype=dtype).item())
+    # Keep eps in fp32/fp64. Rounding it through a 16-bit dtype underflows
+    # 1e-8 to 0, which turns log(input + eps) into log(0) for input == 0 and
+    # produces inf/NaN instead of the native result.
+    eps = float(eps)
     # Safe upper bound for the flat offsets of each operand.
     input_last = max(input.numel() - 1, 0)
     target_last = max(target.numel() - 1, 0)
@@ -423,7 +430,7 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
                 IS_FP64=is_fp64,
                 BLOCK_SIZE=1024,
             )
-        elif n_elements <= 65536:
+        elif n_elements <= (4096 if _IS_MTHREADS else 65536):
             block_size = triton.next_power_of_2(n_elements)
             _poisson_nll_loss_reduce_kernel[(1,)](
                 input,

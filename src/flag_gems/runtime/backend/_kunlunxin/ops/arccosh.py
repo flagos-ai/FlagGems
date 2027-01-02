@@ -29,5 +29,6 @@ def arccosh_func(x):
 
 
 def arccosh_(A):
+    logger.debug("GEMS_KUNLUNXIN ARCCOSH_")
     arccosh_func(A, out0=A)
     return A

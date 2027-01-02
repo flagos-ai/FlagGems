@@ -17,5 +17,5 @@ def concatenate(
     This is an alias for torch.cat. The function signature matches
     aten::concatenate(Tensor[] tensors, int dim=0) -> Tensor
     """
-    logger.debug("GEMS_ENFLAME CONCATENATE")
+    logger.debug("GEMS_ENFLAME_GCU300 CONCATENATE")
     return cat(A, dim=dim)

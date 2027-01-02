@@ -99,7 +99,7 @@ def clamp_min_(A, mini):
 
 
 def clamp(A, mini=None, maxi=None):
-    logger.debug("GEMS_TSINGMICRO CLAMP")
+    logger.debug("GEMS_TSINGMICRO_TX82 CLAMP")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
@@ -111,7 +111,7 @@ def clamp(A, mini=None, maxi=None):
 
 
 def clamp_(A, mini=None, maxi=None):
-    logger.debug("GEMS_TSINGMICRO CLAMP_")
+    logger.debug("GEMS_TSINGMICRO_TX82 CLAMP_")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:

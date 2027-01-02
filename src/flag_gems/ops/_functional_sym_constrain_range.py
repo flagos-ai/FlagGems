@@ -32,11 +32,12 @@ def _functional_sym_constrain_range_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask)
-    tl.store(y_ptr + offsets, x, mask=mask)
+    step = tl.num_programs(axis=0) * BLOCK_SIZE
+    for block_start in tl.range(pid * BLOCK_SIZE, n_elements, step):
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        x = tl.load(x_ptr + offsets, mask=mask)
+        tl.store(y_ptr + offsets, x, mask=mask)
 
 
 def _functional_sym_constrain_range(*args, **kwargs):
@@ -59,7 +60,11 @@ def _functional_sym_constrain_range(*args, **kwargs):
         if tensor_arg.is_contiguous():
             n_elements = tensor_arg.numel()
             if n_elements > 0:
-                grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+                # grid.x is capped at 65535 by several backends (including
+                # Enflame GCU); the kernel grid-strides from there.
+                grid = lambda meta: (
+                    min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), 65535),
+                )
                 with torch_device_fn.device(tensor_arg.device):
                     output = torch.empty_like(tensor_arg)
                     _functional_sym_constrain_range_kernel[grid](

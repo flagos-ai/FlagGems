@@ -17,25 +17,18 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
 
-# Cholesky decomposition benchmark shapes
-# Square matrices from 2x2 to 256x256 covering small to medium-large use cases
-CHOLESKY_SHAPES = [
-    (2, 2),
-    (4, 4),
-    (8, 8),
-    (16, 16),
-    (32, 32),
-    (64, 64),
-    (128, 128),
-    (256, 256),
-]
+# Portable small-matrix workload for the public legacy Cholesky API.
+# The linalg_cholesky benchmark separately covers larger matrix orders.
+CHOLESKY_SHAPES = [(2, 2), (4, 4), (8, 8), (16, 16), (32, 32)]
 
 
 class CholeskyBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
-        self.shapes = CHOLESKY_SHAPES
+        self.shapes = list(CHOLESKY_SHAPES)
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
@@ -53,8 +46,11 @@ class CholeskyBenchmark(base.Benchmark):
 def test_cholesky():
     bench = CholeskyBenchmark(
         op_name="cholesky",
-        torch_op=torch.cholesky,
-        # Cholesky only supports float32/float64; fp16/bf16 not supported by PyTorch
-        dtypes=[torch.float32, torch.float64],
+        torch_op=torch.linalg.cholesky,
+        gems_op=flag_gems.cholesky,
+        # Match the linalg_cholesky benchmark and accuracy tests: FP64 is
+        # only executable on devices that advertise support for it.
+        dtypes=[torch.float32]
+        + ([torch.float64] if flag_gems.runtime.device.support_fp64 else []),
     )
     bench.run()

@@ -50,8 +50,14 @@ def test_accuracy_fake_quantize_per_tensor_affine_cachemask_boundaries(scale):
         dtype=torch.float32,
         device=flag_gems.device,
     )
+    # MUSA's native aten diverges from CPU ATen on non-finite inputs (NaN mask
+    # and overflow clamping), so compare against the CPU reference there.
+    if flag_gems.vendor_name == "mthreads":
+        ref_input = input.cpu()
+    else:
+        ref_input = utils.to_reference(input)
     ref_output, ref_mask = torch.ops.aten.fake_quantize_per_tensor_affine_cachemask(
-        utils.to_reference(input), scale, 0, -2, 2
+        ref_input, scale, 0, -2, 2
     )
 
     output, cachemask = flag_gems.fake_quantize_per_tensor_affine_cachemask(

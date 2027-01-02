@@ -34,6 +34,11 @@ SWAPAXES_SHAPES = [
 class SwapaxesBenchmark(base.Benchmark):
     """Benchmark for ``aten::swapaxes`` (zero-copy axis swap view)."""
 
+    # swapaxes only rewrites shape/stride metadata: neither the native baseline
+    # nor the Gems candidate launches a device kernel, so --kernel-check has
+    # nothing to profile. There is no materialized result to check.
+    kernel_check_exempt = True
+
     DEFAULT_SHAPE_DESC = "input shape"
 
     def set_shapes(self, shape_file_path=None):

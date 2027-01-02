@@ -16,9 +16,13 @@
 
 """Triton implementation of aten::not_equal (elementwise !=) for Gems."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 2048
 _NUM_WARPS = 4
@@ -561,6 +565,7 @@ def _tensor_scalar(a, s):
 
 def not_equal(self, other):
     """Elementwise not-equal; returns a torch.bool tensor."""
+    logger.debug("GEMS_ILUVATAR NOT_EQUAL")
     a = self
     if not isinstance(a, torch.Tensor):
         if isinstance(other, torch.Tensor):

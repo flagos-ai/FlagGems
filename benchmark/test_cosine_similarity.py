@@ -48,3 +48,32 @@ def test_cosine_similarity():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+class QueryCosineBenchmark(base.GenericBenchmark2DOnly):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (rows, width)
+            for rows in (256, 2048, 8192)
+            for width in (384, 768, 1536, 3584, 4096)
+        ]
+
+
+@pytest.mark.cosine_similarity
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 broadcast query backend",
+)
+def test_cosine_similarity_query():
+    def query_inputs(shape, dtype, device):
+        x = utils.generate_tensor_input(shape, dtype, device)
+        query = utils.generate_tensor_input((shape[-1],), dtype, device)
+        yield x, query, {"dim": -1}
+
+    QueryCosineBenchmark(
+        op_name="cosine_similarity",
+        input_fn=query_inputs,
+        torch_op=torch.cosine_similarity,
+        gems_op=flag_gems.cosine_similarity,
+        dtypes=consts.FLOAT_DTYPES,
+    ).run()

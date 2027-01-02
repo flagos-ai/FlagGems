@@ -20,11 +20,14 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.div import true_divide_ as _div_true_divide_
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 
 logger = logging.getLogger(__name__)
 
-_BLOCK = 16384
+# Large masked division tiles exceed the per-thread private-memory limit on C550
+# and hang ppu-llc compilation at BLOCK=16384 on T-Head PPU.
+_BLOCK = 4096 if device.vendor_name in ("metax", "thead") else 16384
 _NUM_WARPS = 1
 _MAXD = 8
 _MAX_GRID = 48
@@ -368,6 +371,10 @@ def run(self, other):
     if n == 0:
         return self
 
+    # Linear kernels ignore strides and can overwrite elements outside a view.
+    if not self.is_contiguous():
+        return _div_true_divide_(self, other)
+
     if isinstance(other, torch.Tensor):
         if other.shape == self.shape and self.is_contiguous() and other.is_contiguous():
             if n > _INT32_LIMIT:
@@ -433,6 +440,7 @@ def run(self, other):
 def true_divide_(A, B):
     """Canonical Tensor overload for in-place true division."""
     logger.debug("GEMS TRUE_DIVIDE_")
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and A.is_complex():
         return _div_true_divide_(A, B)
     return run(A, B)

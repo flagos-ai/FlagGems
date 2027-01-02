@@ -86,6 +86,7 @@ def _gcd_strided_kernel(
 
 def gcd_(A, B):
     """In-place elementwise gcd: A[:] = gcd(A, B); returns A (torch.gcd_ semantics)."""
+    logger.debug("GEMS_METAX GCD_")
     n = A.numel()
     if n == 0:
         return A

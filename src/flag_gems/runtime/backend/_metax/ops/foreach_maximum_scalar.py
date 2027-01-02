@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _BLOCK = 1024
@@ -175,6 +179,7 @@ def _strided_args(t, out):
 
 
 def foreach_maximum_scalar(self, scalar, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_MAXIMUM_SCALAR")
     tensors = self
     if isinstance(tensors, torch.Tensor):
         tensors = [tensors]

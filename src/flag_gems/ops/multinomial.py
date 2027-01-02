@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops import normed_cumsum
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset, uniform
 
@@ -82,6 +83,11 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
         #   1. fp16/bf16 overflow when small q values cause prob/q -> inf
         #   2. Multiple inf values making topk return duplicate indices
         prob_f32 = prob.float()
+        if prob_f32 is prob:
+            # Tensor.float() returns the input itself for float32 inputs, so
+            # the in-place clamp below would mutate caller-owned storage.
+            # Clone first to keep multinomial a non-mutating API.
+            prob_f32 = prob_f32.clone()
         prob_f32.clamp_(min=1e-12)  # avoid 0/q=0 ties for zero-prob categories
         q = torch.empty(
             prob.shape, dtype=torch.float32, device=prob.device
@@ -108,9 +114,12 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
     # The CTA level parallelism is framed in a 2d grid of blocks with grid.y
     # indexing into distributions and grid.x output sample batches
     increment = n_dist * n_samples
-    philox_seed, philox_offset = philox_backend_seed_offset(increment, generator=gen)
     grid = lambda META: (triton.cdiv(n_samples, META["NBLOCK"]), n_dist)
-    multinomial_with_replacement[grid](
-        cum_prob, out, n_categories, n_samples, philox_seed, philox_offset
-    )
+    with torch_device_fn.device(prob.device):
+        philox_seed, philox_offset = philox_backend_seed_offset(
+            increment, generator=gen
+        )
+        multinomial_with_replacement[grid](
+            cum_prob, out, n_categories, n_samples, philox_seed, philox_offset
+        )
     return out

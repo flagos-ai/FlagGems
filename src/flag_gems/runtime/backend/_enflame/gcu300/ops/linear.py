@@ -148,7 +148,7 @@ def linear(input, weight, bias=None):
     Returns:
         Output tensor of shape (*, out_features)
     """
-    logger.debug("GEMS_ENFLAME LINEAR")
+    logger.debug("GEMS_ENFLAME_GCU300 LINEAR")
 
     input_dim = input.dim()
     if input_dim == 1:

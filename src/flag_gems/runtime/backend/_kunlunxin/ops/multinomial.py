@@ -49,6 +49,10 @@ def multinomial_with_replacement(
     rv = tl.where(rv > 0.9999, 0.9999, rv)
 
     cdf_ptr += tl.program_id(1) * K
+    if cdf_ptr.dtype.element_ty == tl.bfloat16:
+        # The stored CDF may end just below one after BF16 conversion.
+        # Sample its represented mass so a trailing zero never wins by overflow.
+        rv = rv * tl.load(cdf_ptr + K - 1).to(tl.float32)
     start = tl.zeros((NBLOCK,), dtype=tl.int32)
     end = tl.zeros((NBLOCK,), dtype=tl.int32) + K - 1
     steps = tl.extra.xpu.libdevice.log2(K.to(tl.float32)).to(tl.int32) + 1
@@ -69,6 +73,8 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
     assert prob.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.float64)
     assert 0 < prob.dim() <= 2, "prob_dist must be 1 or 2 dim"
     n_categories = prob.size(-1)
+    if n_categories == 0:
+        raise RuntimeError("multinomial requires at least one category")
     assert n_categories <= (1 << 24), "number of categories cannot exceed 2^24"
     assert (
         with_replacement or n_samples <= n_categories

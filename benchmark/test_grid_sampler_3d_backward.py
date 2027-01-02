@@ -3,7 +3,7 @@ from typing import Generator
 import pytest
 import torch
 
-from . import base
+from . import base, consts
 
 
 class GridSampler3dBackwardBenchmark(base.Benchmark):
@@ -23,29 +23,41 @@ class GridSampler3dBackwardBenchmark(base.Benchmark):
             (1, 128, 32, 32, 32, 16, 16, 16),
         ]
 
+    def _make_inputs(self, config, dtype):
+        n, c, id_, ih, iw, od, oh, ow = config
+        grad_output = torch.randn(n, c, od, oh, ow, device=self.device, dtype=dtype)
+        input_tensor = torch.randn(n, c, id_, ih, iw, device=self.device, dtype=dtype)
+        # Grid values in [-1, 1].
+        grid = torch.rand(n, od, oh, ow, 3, device=self.device, dtype=dtype) * 2 - 1
+        return grad_output, input_tensor, grid, 0, 0, True, [True, True]
+
     def get_input_iter(self, cur_dtype) -> Generator:
         for config in self.shapes:
-            N, C, iD, iH, iW, oD, oH, oW = config
-            grad_output = torch.randn(
-                N, C, oD, oH, oW, device=self.device, dtype=cur_dtype
+            yield self._make_inputs(config, cur_dtype)
+
+    def get_case_iter(self, dtype):
+        for ordinal, config in enumerate(self.shapes):
+            n, c, id_, ih, iw, od, oh, ow = config
+            yield consts.BenchmarkCaseSpec(
+                case_id=self._case_id(dtype, ordinal),
+                ordinal=ordinal,
+                dtype=dtype,
+                shape={
+                    "grad_output": (n, c, od, oh, ow),
+                    "input": (n, c, id_, ih, iw),
+                    "grid": (n, od, oh, ow, 3),
+                },
+                params={
+                    "interpolation_mode": 0,
+                    "padding_mode": 0,
+                    "align_corners": True,
+                    "output_mask": [True, True],
+                },
+                builder_args=config,
             )
-            input_tensor = torch.randn(
-                N, C, iD, iH, iW, device=self.device, dtype=cur_dtype
-            )
-            # Grid values in [-1, 1]
-            grid = (
-                torch.rand(N, oD, oH, oW, 3, device=self.device, dtype=cur_dtype) * 2
-                - 1
-            )
-            yield (
-                grad_output,
-                input_tensor,
-                grid,
-                0,  # interpolation_mode: bilinear
-                0,  # padding_mode: zeros
-                True,  # align_corners
-                [True, True],  # output_mask
-            )
+
+    def build_inputs(self, case):
+        return self._make_inputs(case.builder_args, case.dtype)
 
 
 @pytest.mark.grid_sampler_3d_backward

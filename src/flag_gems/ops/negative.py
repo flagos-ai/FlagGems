@@ -29,8 +29,13 @@ def negative_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask)
-    tl.store(out_ptr + offsets, -x, mask=mask)
+    # other=0.0 (not 0): an integer sentinel promotes an fp8 load to int32.
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    # Negation in float32: Triton has no fp8 subtract (subf on fp8 fails to
+    # lower), while float32 -> fp8 stores fine, so the float32 relay keeps the
+    # fp8 path compilable. 0.0 round-trips exactly through every dtype.
+    y = -x.to(tl.float32)
+    tl.store(out_ptr + offsets, y, mask=mask)
 
 
 def _launch_negative(x: torch.Tensor, out: torch.Tensor):

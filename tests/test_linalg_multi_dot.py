@@ -29,6 +29,7 @@ CHAIN_CASES = [
     ((1, 64, 32, 128, 16), True, False),
     ((64, 32, 128, 64, 32, 1), False, True),
     ((1, 64, 1), True, True),
+    ((64, 32, 1), False, False),
 ]
 
 

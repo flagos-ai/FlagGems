@@ -255,7 +255,7 @@ def _scatter_reduce_linked_product(inp, index, src, include_self, result=None):
 
 
 def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_MTHREADS SCATTER_REDUCE_TWO")
+    logger.debug("GEMS_MTHREADS SCATTER_REDUCE")
     if reduce == "prod":
         result = _try_rowwise_product(inp, dim, index, src, include_self)
         if result is not None:
@@ -273,7 +273,7 @@ def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
 
 
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_MTHREADS SCATTER_REDUCE_TWO_")
+    logger.debug("GEMS_MTHREADS SCATTER_REDUCE_")
     if reduce == "prod":
         result = _try_rowwise_product(
             inp,

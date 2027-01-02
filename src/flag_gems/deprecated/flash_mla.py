@@ -199,7 +199,13 @@ def flash_mla(
     o = torch.empty([b * s_q, h_q, dv], dtype=q.dtype, device=device)
 
     major, _ = get_device_capability()
-    if is_amd_radeon():
+    BLOCK_N = 64
+    if vendor_name == "hygon":
+        # Keep the 512-wide KV tile within the 64 KiB LDS budget on Hygon BW.
+        BLOCK_H = 32
+        BLOCK_N = 32
+        num_stages = 1
+    elif is_amd_radeon():
         # Radeon has 64KB of LDS; the sm80 tile (BLOCK_H=32, 2 stages) needs 76KB.
         BLOCK_H = 32
         num_stages = 1
@@ -217,7 +223,6 @@ def flash_mla(
         num_stages = 1
     else:
         error.backend_not_support(device)
-    BLOCK_N = 64
     grid = (
         triton.cdiv(head_num, BLOCK_H),
         batch_size,

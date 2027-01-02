@@ -42,8 +42,13 @@ DTYPES = [
     pytest.param(
         torch.float64,
         marks=pytest.mark.skipif(
-            flag_gems.vendor_name in ("ascend", "mthreads", "iluvatar"),
-            reason="FP64 arithmetic unavailable on Iluvatar; native backward rejects FP64 on Ascend/MUSA",
+            flag_gems.vendor_name
+            in ("ascend", "mthreads", "iluvatar", "enflame", "kunlunxin"),
+            reason=(
+                "FP64 arithmetic unavailable on Iluvatar/enflame/kunlunxin; "
+                "native backward rejects FP64 on Ascend/MUSA; kunlunxin XPU "
+                "devices silently downcast FP64 to FP32"
+            ),
         ),
     ),
     torch.float16,
@@ -129,7 +134,11 @@ def test_upsample_bilinear2d_backward(dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_upsample_bilinear2d_backward_grad_input(dtype):
     bench = UpsampleBilinear2dBackwardBenchmark(
-        op_name="upsample_bilinear2d_backward.grad_input",
+        op_name=(
+            "upsample_bilinear2d_backward_grad_input"
+            if flag_gems.vendor_name == "enflame"
+            else "upsample_bilinear2d_backward.grad_input"
+        ),
         torch_op=torch.ops.aten.upsample_bilinear2d_backward.grad_input,
         gems_op=flag_gems.ops.upsample_bilinear2d_backward_grad_input,
         dtypes=[dtype],

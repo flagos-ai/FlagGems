@@ -421,6 +421,50 @@ def sort_by_key(key, value, valid_bits, generator=None):
         return v_out
 
 
+@triton.jit(do_not_specialize=["seed", "offset"])
+def _randperm_small(
+    Out, N: tl.constexpr, seed, offset, INDEX_BITS: tl.constexpr, BLOCK: tl.constexpr
+):
+    i = tl.arange(0, BLOCK)
+    counter = offset.to(tl.uint64) + i.to(tl.uint64)
+    lo = counter.to(tl.uint32)
+    hi = (counter >> 32).to(tl.uint32)
+    attempt = 0
+    duplicate = True
+    order = tl.full((BLOCK,), 0, tl.uint64)
+    # Reject an entire draw on a tie so the sort order stays uniform. The
+    # attempt counter occupies a separate Philox word from the lane offsets.
+    while duplicate:
+        a, b, _, _ = tl.philox(
+            seed.to(tl.uint64),
+            lo,
+            hi,
+            tl.full((BLOCK,), 0, tl.uint32) + attempt,
+            lo * 0,
+        )
+        key = ((a.to(tl.uint64) << 32) | b.to(tl.uint64)) >> INDEX_BITS
+        # Reserve the largest random key as the padding sentinel.
+        key = tl.where(i < N, key, (1 << (64 - INDEX_BITS)) - 1)
+        order = tl.sort((key << INDEX_BITS) | i.to(tl.uint64), descending=False)
+        keys = order >> INDEX_BITS
+        following = tl.gather(keys, tl.minimum(i + 1, BLOCK - 1), 0)
+        duplicate = (
+            tl.max(
+                (
+                    (i < N)
+                    & (
+                        ((i + 1 < N) & (keys == following))
+                        | (keys == (1 << (64 - INDEX_BITS)) - 1)
+                    )
+                ).to(tl.int32),
+                0,
+            )
+            != 0
+        )
+        attempt += 1
+    tl.store(Out + i, order & ((1 << INDEX_BITS) - 1), i < N)
+
+
 def randperm(
     n,
     *,
@@ -438,6 +482,30 @@ def randperm(
 
     if device is None:
         device = torch.device(device_.name)
+    if (
+        device_.vendor_name == "nvidia"
+        and torch.device(device).type == "cuda"
+        and 0 <= n <= 4096
+        and out is None
+        and layout == torch.strided
+        and not requires_grad
+        and not pin_memory
+    ):
+        perm = torch.empty(n, dtype=dtype, device=device)
+        if n:
+            block = max(2, triton.next_power_of_2(n))
+            with torch_device_fn.device(perm.device):
+                seed, offset = philox_backend_seed_offset(block, generator=generator)
+                _randperm_small[(1,)](
+                    perm,
+                    n,
+                    seed,
+                    offset,
+                    (block - 1).bit_length(),
+                    block,
+                    num_warps=4 if block < 2048 else 8,
+                )
+        return perm
     in_range = torch.arange(n, dtype=dtype, device=device)
 
     u8max = 2**8

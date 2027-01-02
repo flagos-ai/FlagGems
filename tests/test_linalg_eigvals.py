@@ -20,6 +20,46 @@ import flag_gems
 from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
+_NATIVE_EIGVALS_AVAILABLE = None
+
+
+def _native_eigvals_available():
+    """Whether the installed ATen ships a device eigvals kernel.
+
+    The FlagGems eigvals entries delegate to the native kernel; some builds
+    register the dispatcher entry without a MAGMA/cuSOLVER implementation
+    (MACA raises "requires compiling PyTorch with MAGMA"). Probe the call
+    once so such a build skips the module, while a host that can run it keeps
+    the full coverage.
+    """
+    global _NATIVE_EIGVALS_AVAILABLE
+    if _NATIVE_EIGVALS_AVAILABLE is None:
+        try:
+            torch.ops.aten._linalg_eigvals.default(
+                torch.zeros((3, 3), device=flag_gems.device)
+            )
+        except (RuntimeError, NotImplementedError) as exc:
+            _NATIVE_EIGVALS_AVAILABLE = not any(
+                marker in str(exc)
+                for marker in (
+                    "requires compiling PyTorch with MAGMA",
+                    "requires compiling PyTorch with cuSOLVER",
+                )
+            )
+        else:
+            _NATIVE_EIGVALS_AVAILABLE = True
+    return _NATIVE_EIGVALS_AVAILABLE
+
+
+@pytest.fixture(autouse=True)
+def _require_native_eigvals():
+    if not _native_eigvals_available():
+        pytest.skip(
+            "aten::_linalg_eigvals has no native MAGMA/cuSOLVER kernel on this "
+            "build; the FlagGems eigvals entries delegate to it"
+        )
+
+
 # Eigenvalue decomposition needs a square matrix. The native CUDA kernel
 # accepts float32/complex64/complex128 (float64 upcasts to complex128).
 EIGVALS_SHAPES = [(2, 2), (3, 3), (5, 5), (10, 10), (20, 20)]
@@ -33,6 +73,9 @@ def _sorted_eigvals(values):
     normalised before an element-wise comparison is meaningful.  Works on the
     flattened view so batched inputs sort the eigenvalue axis, not dim 0.
     """
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's aclnnIndex rejects DT_COMPLEX64, so sort on the host.
+        values = values.cpu()
     shape = values.shape
     flat = values.reshape(-1)
     ordered = flat[torch.argsort(flat.imag, stable=True)]
@@ -57,11 +100,16 @@ def _sorted_eigvals(values):
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test__linalg_eigvals(shape, dtype):
     """Test _linalg_eigvals accuracy against PyTorch reference."""
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten._linalg_eigvals.default(ref_inp)
-    res_out = flag_gems.ops._linalg_eigvals(inp)
+    res_out = flag_gems._linalg_eigvals(inp)
+
+    assert isinstance(res_out, torch.Tensor)
+    assert res_out.device == inp.device
+    assert res_out.dtype == torch.complex64
+    assert res_out.shape == inp.shape[:-1]
 
     # For float32 input, the eigenvalues come back as complex64.
     utils.gems_assert_close(
@@ -76,11 +124,11 @@ def test__linalg_eigvals(shape, dtype):
 )
 def test__linalg_eigvals_complex(shape, dtype):
     """Complex input is supported natively and must stay delegate-clean."""
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten._linalg_eigvals.default(ref_inp)
-    res_out = flag_gems.ops._linalg_eigvals(inp)
+    res_out = flag_gems._linalg_eigvals(inp)
 
     assert res_out.dtype == dtype
     utils.gems_assert_close(
@@ -92,11 +140,11 @@ def test__linalg_eigvals_complex(shape, dtype):
 @pytest.mark.parametrize("shape", [(3, 4, 4), (2, 3, 5, 5)])
 def test__linalg_eigvals_batched(shape):
     """Batched square matrices must keep the native batched result shape."""
-    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    inp = utils.randn(shape, dtype=torch.float32, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten._linalg_eigvals.default(ref_inp)
-    res_out = flag_gems.ops._linalg_eigvals(inp)
+    res_out = flag_gems._linalg_eigvals(inp)
 
     assert res_out.shape == ref_out.shape == (*shape[:-1],)
     utils.gems_assert_close(
@@ -114,7 +162,7 @@ def test__linalg_eigvals_batched(shape):
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_linalg_eigvals(shape, dtype):
     """The canonical linalg_eigvals entry must reach the GEMS wrapper."""
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.ops.aten.linalg_eigvals.default(ref_inp)
@@ -129,7 +177,7 @@ def test_linalg_eigvals(shape, dtype):
 @pytest.mark.parametrize("shape", EIGVALS_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_linalg_eigvals_out(shape, dtype):
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     # complex64 is the eigenvalue dtype produced for a float32 input
@@ -150,7 +198,7 @@ def test_linalg_eigvals_out(shape, dtype):
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_linalg_eigvals_out_resize(dtype):
     """An empty ``out`` must be resized to the eigenvalue shape."""
-    inp = torch.randn((6, 6), dtype=dtype, device=flag_gems.device)
+    inp = utils.randn((6, 6), dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.empty(0, dtype=torch.complex64, device=ref_inp.device)
@@ -174,7 +222,7 @@ def test_linalg_eigvals_out_dtype_mismatch(dtype):
     eigenvalue; the native kernel rejects it, and that contract must hold
     through the GEMS wrapper.
     """
-    inp = torch.randn((5, 5), dtype=dtype, device=flag_gems.device)
+    inp = utils.randn((5, 5), dtype=dtype, device=flag_gems.device)
     out = torch.empty(5, dtype=torch.float32, device=flag_gems.device)
 
     with pytest.raises(RuntimeError):
@@ -185,7 +233,7 @@ def test_linalg_eigvals_out_dtype_mismatch(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_linalg_eigvals_out_non_contiguous(dtype):
     """A non-contiguous ``out`` view must be written correctly in place."""
-    inp = torch.randn((6, 6), dtype=dtype, device=flag_gems.device)
+    inp = utils.randn((6, 6), dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     ref_storage = torch.empty(20, dtype=torch.complex64, device=ref_inp.device)
@@ -204,10 +252,10 @@ def test_linalg_eigvals_out_non_contiguous(dtype):
 
 
 @pytest.mark.linalg_eigvals_out
-@pytest.mark.parametrize("dtype", [torch.float64])
+@pytest.mark.parametrize("dtype", [pytest.param(torch.float64, marks=_SKIP_FP64)])
 def test_linalg_eigvals_out_float64(dtype):
     """float64 input returns complex128 and must stay on device."""
-    inp = torch.randn((5, 5), dtype=dtype, device=flag_gems.device)
+    inp = utils.randn((5, 5), dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.empty(5, dtype=torch.complex128, device=ref_inp.device)

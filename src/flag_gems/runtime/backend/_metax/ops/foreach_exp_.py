@@ -27,9 +27,13 @@ compiled kernel.  Tensors sharing (device, dtype, numel) are fused into a single
 zero-numel, aliasing) takes the general path.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -579,6 +583,7 @@ def _run_general(self):
 
 
 def foreach_exp_(self):
+    logger.debug("GEMS_METAX FOREACH_EXP_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     if not self:

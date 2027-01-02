@@ -154,6 +154,7 @@ def _maxpool3d_bwd_gather(
 def max_pool3d_with_indices_backward(
     grad_output, self, kernel_size, stride, padding, dilation, ceil_mode, indices
 ):
+    logger.debug("GEMS_METAX MAX_POOL3D_WITH_INDICES_BACKWARD")
     k = _triple(kernel_size)
     s = _triple(stride)
     p = _triple(padding)
@@ -166,7 +167,14 @@ def max_pool3d_with_indices_backward(
     plane_size_out = D_out * H_out * W_out
 
     if plane_size_out == 0:
-        return torch.zeros_like(self)
+        return torch.zeros_like(self, memory_format=torch.contiguous_format)
+
+    # The kernels address grad_output/indices/grad_input linearly under an
+    # NCDHW-contiguous assumption. A channels_last_3d self makes zeros_like /
+    # empty_like allocate NDHWC-strided buffers, so normalize the operands and
+    # the work buffers explicitly.
+    grad_output = grad_output.contiguous()
+    indices = indices.contiguous()
 
     # Large-plane class: the per-output-index scatter reads each grad/index
     # exactly once and is far cheaper than the candidate gather, which scans
@@ -177,7 +185,7 @@ def max_pool3d_with_indices_backward(
         BLOCK = 512
         grid = (triton.cdiv(plane_size_out, BLOCK), n_planes)
         if grad_output.dtype == torch.float32:
-            grad_input = torch.zeros_like(self)
+            grad_input = torch.zeros_like(self, memory_format=torch.contiguous_format)
             _maxpool3d_bwd_scatter[grid](
                 grad_output,
                 indices,
@@ -199,7 +207,7 @@ def max_pool3d_with_indices_backward(
                 BLOCK=BLOCK,
                 num_warps=4,
             )
-            grad_input = torch.empty_like(self)
+            grad_input = torch.empty_like(self, memory_format=torch.contiguous_format)
             _cast_f32_to_lowp[(triton.cdiv(self.numel(), BLOCK),)](
                 acc,
                 grad_input,
@@ -210,7 +218,7 @@ def max_pool3d_with_indices_backward(
             return grad_input
 
     # Gather path (round-6 winner).
-    out = torch.empty_like(self)
+    out = torch.empty_like(self, memory_format=torch.contiguous_format)
 
     Q_D = (dil[0] * (k[0] - 1) + s[0] - 1) // s[0] + 1
     Q_H = (dil[1] * (k[1] - 1) + s[1] - 1) // s[1] + 1

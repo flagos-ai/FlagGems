@@ -75,7 +75,7 @@ def _run(values, offsets, lengths=None, ragged_idx=1, min_seqlen=None, max_seqle
         min_seqlen,
         max_seqlen,
     )
-    res_out = flag_gems._nested_view_from_jagged(
+    res_out = flag_gems.nested_view_from_jagged(
         values, offsets, dummy, lengths, ragged_idx, min_seqlen, max_seqlen
     )
     return res_out, ref_out

@@ -54,13 +54,18 @@ def range(start, end, *, dtype=None, layout=None, device=None, pin_memory=None):
         else:
             dtype = torch.int64
 
-    if dtype in (torch.int32, torch.int64):
+    if dtype.is_floating_point or dtype.is_complex:
+        # Float types
+        size = math.ceil(end - start) + 1
+    else:
+        # Any integral output dtype (not only int32/int64): keep start/end
+        # integral so the kernel computes in integer arithmetic. Passing
+        # floats here made the store lower to an fp32->narrow-int conversion,
+        # which fails to link on Enflame GCU
+        # (tops_fp2si_v2_fp32_to_v1_si16 relocation error).
         start = int(start)
         end = int(end)
         size = end - start + 1
-    else:
-        # Float types
-        size = math.ceil(end - start) + 1
 
     size = int(size)
     if size < 0:

@@ -40,6 +40,11 @@ from flag_gems.utils.shape_utils import volume
 device_ = device
 logger = logging.getLogger(__name__)
 
+# TSM_FORCE_CUDAGRAPH: when set, randn never generates on CPU (float64
+# widens from an on-device f32 scratch), so the op graph can be captured by
+# CUDA Graph.
+_FORCE_CUDAGRAPH = os.environ.get("TSM_FORCE_CUDAGRAPH") is not None
+
 _U64 = (1 << 64) - 1
 
 # Below this numel, CPU generate + H2D beats on-device DSA (launch floor now
@@ -135,7 +140,7 @@ def randn_kernel(
 
 
 def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_TSINGMICRO RANDN (tle.dsa.tsingmicro.randn)")
+    logger.debug("GEMS_TSINGMICRO_TX81 RANDN (tle.dsa.tsingmicro.randn)")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if device is None:
@@ -147,15 +152,35 @@ def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     # Advance Philox state for FlagGems RNG accounting (both paths).
     philox_seed, philox_offset = philox_backend_seed_offset(max(N, 1))
 
+    if _FORCE_CUDAGRAPH:
+        out = torch.empty(size, device=device, dtype=dtype)
+        # DSA randn is float32-only; float64 generates into an f32 scratch on
+        # device and widens afterwards (no CPU round-trip).
+        scratch = (
+            out
+            if dtype is not torch.float64
+            else torch.empty(size, device=device, dtype=torch.float32)
+        )
+        seed0, seed1 = _philox_to_dsa_seed_scalars(philox_seed, philox_offset)
+
+        grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"]),)
+        with torch_device_fn.device(device):
+            randn_kernel[grid_fn](scratch.view(-1), seed0, seed1, N)
+        if scratch is not out:
+            out.copy_(scratch)
+        return out
+
     # float64: DSA randn is float32-only; keep CPU for correctness.
     if dtype is torch.float64:
-        logger.debug("GEMS_TSINGMICRO RANDN f64 → CPU")
+        logger.debug("GEMS_TSINGMICRO_TX81 RANDN f64 → CPU")
         return _native_cpu_randn(size, dtype, device)
 
     # Small tensors: DSA launch + Box-Muller floor (~0.5ms) loses to CPU+H2D.
     if _should_cpu_fallback(N, device):
         logger.debug(
-            "GEMS_TSINGMICRO RANDN cpu fallback N=%s (max=%s)", N, _CPU_FALLBACK_MAX
+            "GEMS_TSINGMICRO_TX81 RANDN cpu fallback N=%s (max=%s)",
+            N,
+            _CPU_FALLBACK_MAX,
         )
         return _native_cpu_randn(size, dtype, device)
 

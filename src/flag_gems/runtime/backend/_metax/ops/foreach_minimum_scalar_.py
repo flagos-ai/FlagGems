@@ -25,8 +25,12 @@ per-call JIT binding.  Other lists fall back to per-(dtype, numel) bucketing, an
 noncontiguous tensors are written through their collapsed strides.
 """
 
+import logging
+
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +219,7 @@ def _launch_strided(t, scalar):
 
 def foreach_minimum_scalar_(tensors, scalar=None, **kwargs):
     """aten::_foreach_minimum_.Scalar — in place, returns None."""
+    logger.debug("GEMS_METAX FOREACH_MINIMUM_SCALAR_")
     if tensors is None:
         tensors = kwargs.get("self")
     if scalar is None and "scalar" in kwargs:

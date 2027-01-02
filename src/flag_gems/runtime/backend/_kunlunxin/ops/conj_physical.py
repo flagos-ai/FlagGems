@@ -16,19 +16,43 @@ import logging
 
 import torch
 
-from ._conj import _conj
+from ._conj import _conj_materialize
+from .conj_physical_backward_ import conj_physical_backward_
 from .resolve_conj import resolve_conj
 
 logger = logging.getLogger(__name__)
 
 
-def conj_physical(input: torch.Tensor) -> torch.Tensor:
-    """Materialize the complex conjugate with the vendor stride-1 kernel."""
-    logger.debug("GEMS_KUNLUNXIN CONJ_PHYSICAL")
+class ConjPhysicalFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input):
+        ctx.save_for_backward(input)
+        return _conj_physical_impl(input)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # ``conj_physical`` is its own derivative: the VJP is conj(grad_output).
+        (input,) = ctx.saved_tensors
+        return conj_physical_backward_(grad_output, input)
+
+
+def _conj_physical_impl(input: torch.Tensor) -> torch.Tensor:
     if not input.is_complex():
         return input
     # Same behavior as the generic implementation: resolve a pending conjugate
     # bit first, since torch.view_as_real() (used by _conj) rejects unresolved
     # conj views. resolve_conj() is a no-op when the bit is not set.
     input = resolve_conj(input)
-    return _conj(input)
+    return _conj_materialize(input)
+
+
+def conj_physical(input: torch.Tensor) -> torch.Tensor:
+    """Materialize the complex conjugate with the vendor stride-1 kernel."""
+    logger.debug("GEMS_KUNLUNXIN CONJ_PHYSICAL")
+    # The device-key override runs with the Autograd key falling through (see
+    # _FULL_CONFIG), so this wrapper owns the differentiable path: without it
+    # the result is detached from the input and autograd reports "element 0 of
+    # tensors does not require grad".
+    if torch.is_grad_enabled() and input.is_complex() and input.requires_grad:
+        return ConjPhysicalFunction.apply(input)
+    return _conj_physical_impl(input)

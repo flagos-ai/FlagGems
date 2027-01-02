@@ -19,10 +19,6 @@ weight: 20
  limitations under the License.
  -->
 
-
-<!--
-# Unit-test coverage
--->
 # 单元测试覆盖率
 
 (TBD)

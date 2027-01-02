@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 
@@ -469,8 +470,8 @@ def _launcher(kern, grid, num_warps, consts):
     grid_x = grid if isinstance(grid, int) else int(grid[0])
     key = (id(kern), grid_x, num_warps, consts)
 
-    def jit_launch(*args):
-        return kern[(grid_x,)](*args, *consts, num_warps=num_warps)
+    def jit_launch(*all_args):
+        return kern[(grid_x,)](*all_args, num_warps=num_warps)
 
     def launch(*args):
         dev = torch_device_fn.current_device()
@@ -478,7 +479,7 @@ def _launcher(kern, grid, num_warps, consts):
         if st is not None and st[0] == dev:
             st[1](*args, *consts)
             return
-        runner = _bind_runner(jit_launch(*args), grid_x, dev) or jit_launch
+        runner = _bind_runner(jit_launch(*args, *consts), grid_x, dev) or jit_launch
         _LAUNCH_STATE[key] = (dev, runner)
 
     return launch
@@ -633,8 +634,11 @@ def _f32_view(t):
         )
 
 
+_GCU_FP64_AS_F32 = runtime.device.vendor_name == "enflame"
+
+
 def _dtypes(t, cmp_dtype):
-    if cmp_dtype == torch.float64:
+    if _GCU_FP64_AS_F32 and cmp_dtype == torch.float64:
         return tl.float32, tl.float32
     return _cmp_tl_dtype(cmp_dtype), _tl_dtype(t.dtype)
 
@@ -680,7 +684,7 @@ def _run_tensor(t, other):
 
     cmp_dtype = torch.result_type(t, other)
     cmp_tl, out_tl = _dtypes(t, cmp_dtype)
-    if cmp_dtype == torch.float64:
+    if _GCU_FP64_AS_F32 and cmp_dtype == torch.float64:
         if t.dtype != torch.float64 or other.dtype != torch.float64:
             raise RuntimeError(
                 "greater_: mixed float64 comparison is not supported by this " "backend"
@@ -730,7 +734,7 @@ def _run_scalar(t, other):
                 )
 
     cmp_tl, out_tl = _dtypes(t, cmp_dtype)
-    if cmp_dtype == torch.float64 and t.dtype != torch.float64:
+    if _GCU_FP64_AS_F32 and cmp_dtype == torch.float64 and t.dtype != torch.float64:
         raise RuntimeError(
             "greater_: mixed float64 comparison is not supported by this " "backend"
         )
@@ -745,7 +749,7 @@ def _run_scalar(t, other):
         return t
     merged = _collapse(t.shape, t.stride(), [0] * rank)
     launch = _emit(merged, s_off, 0, cmp_tl, out_tl)
-    if cmp_dtype == torch.float64:
+    if _GCU_FP64_AS_F32 and cmp_dtype == torch.float64:
         val = torch.tensor(other, dtype=torch.float32, device=t.device)
 
         def call(tt, _launch=launch, _val=val):

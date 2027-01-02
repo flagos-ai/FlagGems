@@ -31,6 +31,8 @@ from flag_gems.utils.random_utils import (
     uint_to_uniform_float,
 )
 
+from .feature_alpha_dropout import _fad_zero_p_one_launch
+
 logger = logging.getLogger(__name__)
 
 _ALPHA = 1.7580993408473766
@@ -83,6 +85,23 @@ def _fad_inplace_apply_kernel(
     tl.store(input_ptr + offsets, output, mask=active)
 
 
+@triton.jit(do_not_specialize=["n_elements"])
+def _fad_zero_kernel(input_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    active = offsets < n_elements
+    value = tl.load(input_ptr + offsets, mask=active, other=0.0)
+    # `value * 0.0` matches the reference for non-finite inputs (inf * 0 is
+    # NaN), but the XPU multiply folds finite lanes to +0.0 and loses the sign
+    # of zero (e.g. -1.0 * 0 -> +0.0 instead of -0.0). Rebuild the signed zero
+    # from the input's sign bit.
+    value_f32 = value.to(tl.float32)
+    nonfinite = (value_f32 != value_f32) | (tl.abs(value_f32) == float("inf"))
+    bits = value_f32.to(tl.int32, bitcast=True)
+    signed_zero = (bits & -2147483648).to(tl.float32, bitcast=True)
+    output = tl.where(nonfinite, value_f32 * 0.0, signed_zero)
+    tl.store(input_ptr + offsets, output, mask=active)
+
+
 def feature_alpha_dropout_(input, p=0.5, train=True):
     logger.debug("GEMS_KUNLUNXIN FEATURE_ALPHA_DROPOUT_")
 
@@ -93,7 +112,22 @@ def feature_alpha_dropout_(input, p=0.5, train=True):
     if p == 0.0 or not train or input.numel() == 0:
         return input
     if p == 1.0:
-        return input.mul_(0)
+        working_input = input if input.is_contiguous() else input.contiguous()
+        n_elements = working_input.numel()
+        block_size = min(triton.next_power_of_2(n_elements), 1024)
+        with torch_device_fn.device(working_input.device):
+            _fad_zero_kernel[(triton.cdiv(n_elements, block_size),)](
+                working_input, n_elements, BLOCK_SIZE=block_size
+            )
+        if working_input is not input:
+            input.copy_(working_input)
+
+        # Same kernel as the out-of-place operator, with the input buffer bound
+        # to both pointers: every logical element is read and written exactly
+        # once, in stride order, so a non-contiguous view needs neither a
+        # contiguous copy nor a temporary.
+        _fad_zero_p_one_launch(input, input)
+        return input
     if input.ndim < 2:
         raise RuntimeError(
             "Feature dropout requires at least 2 dimensions in the input"

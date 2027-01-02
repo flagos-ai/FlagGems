@@ -254,6 +254,11 @@ def _strided_launch(x, n, out, numel, degree, n_mode, block, warps):
 
 def _run(x, n, out=None):
     dtype = x.dtype
+    # ATen promotes integral inputs to float32 (wrapped-number semantics) and
+    # only rejects non-floating dtypes; fp8 has no CUDA kernel in ATen either.
+    if dtype in (torch.int8, torch.uint8):
+        x = x.float()
+        dtype = x.dtype
     if dtype is not torch.float32 and dtype is not torch.float64:
         raise ValueError(
             "special_chebyshev_polynomial_w only supports float32/float64, "

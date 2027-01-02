@@ -23,17 +23,29 @@ from triton.ops.matmul_perf_model import early_config_prune, estimate_matmul_tim
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry, libtuner
-from flag_gems.utils import triton_lang_extension as tle
-
-from .mm import _to_tl_type, get_higher_dtype
+from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _accumulate_dot(
+    accumulator,
+    a,
+    b,
+    IS_FP64: tl.constexpr,
+):
+    if IS_FP64:
+        a = a.to(tl.float32)
+        b = b.to(tl.float32)
+    return accumulator + tl.dot(a, b, allow_tf32=False)
 
 
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
-    key=["M", "N", "K"],
+    key=["M", "N", "K", "stride_am", "stride_bk"],
+    strategy=["align32", "align32", "align32", "align32", "align32"],
     prune_configs_by={
         "early_config_prune": early_config_prune,
         "perf_model": estimate_matmul_time,
@@ -41,6 +53,7 @@ logger = logging.getLogger(__name__)
     },
     warmup=5,
     rep=10,
+    flagtune_op_name="addmm",
 )
 @triton.heuristics(
     {
@@ -61,7 +74,7 @@ logger = logging.getLogger(__name__)
 def addmm_kernel(
     A,
     B,
-    bias_ptr,
+    i_ptr,
     C,
     alpha,
     beta,
@@ -76,133 +89,165 @@ def addmm_kernel(
     stride_in,
     stride_cm,
     stride_cn,
-    acc_dtype: tl.constexpr,
-    input_precision: tl.constexpr,
-    fp8_fast_accum: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
     SPLIT_K: tl.constexpr,
     EVEN_K: tl.constexpr,
-    AB_DTYPE: tl.constexpr,
     UPGRADE: tl.constexpr,
     UPGRADE_A_OFFS: tl.constexpr,
     UPGRADE_B_OFFS: tl.constexpr,
     UPGRADE_C_OFFS: tl.constexpr,
+    BIAS_IS_VECTOR: tl.constexpr,
+    BIAS_IS_SCALAR: tl.constexpr,
+    HAS_K: tl.constexpr,
+    IS_FP64: tl.constexpr = False,
 ):
+    # SPLIT_K only feeds the Triton matmul perf model; the grid carries no
+    # reduction-split dimension, so a split would silently drop partial sums.
+    tl.static_assert(SPLIT_K == 1, "addmm_kernel requires SPLIT_K == 1")
+
+    # int64 index math is expensive here, so widen only when the tile count or
+    # an operand's element count can overflow int32.
+    # Consecutive programs must advance along N: a resident wave then streams B
+    # as whole contiguous rows, while advancing along M streams row-major A as
+    # one BLOCK_K-wide fragment per row. Both issue the same number of SME loads,
+    # but the latter measures ~7% lower DRAM read efficiency and costs ~7% once
+    # the working set outgrows the 16MB LLC; below that either order is equal.
     if UPGRADE:
-        pid = tle.program_id(0)
-        pid_z = tle.program_id(1)
+        pid = ext.program_id(0)
     else:
         pid = tl.program_id(0)
-        pid_z = tl.program_id(1)
     grid_n = tl.cdiv(N, BLOCK_N)
     pid_m = pid // grid_n
     pid_n = pid % grid_n
 
-    # index ranges for A, B
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+
+    # Wrapping the row/column offsets keeps every K-loop load in range without
+    # an M/N mask; the store mask discards the duplicated tail lanes.
     if UPGRADE_A_OFFS:
-        rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-        ram = (tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)).to(tl.int64)
-    else:
-        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
-    if UPGRADE_B_OFFS:
-        rn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
-        rbn = (tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)).to(tl.int64)
-    else:
-        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
-    rk = pid_z * BLOCK_K + tl.arange(0, BLOCK_K)
-
-    A = A + (ram[:, None] * stride_am + rk[None, :] * stride_ak)
-    B = B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn)
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
-
-    if EVEN_K:
-        for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
-            a = tl.load(A)
-            b = tl.load(B)
-            if AB_DTYPE is not None:
-                a = a.to(AB_DTYPE)
-                b = b.to(AB_DTYPE)
-            if fp8_fast_accum:
-                acc = tl.dot(
-                    a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            else:
-                acc += tl.dot(
-                    a, b, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            A += BLOCK_K * SPLIT_K * stride_ak
-            B += BLOCK_K * SPLIT_K * stride_bk
-    else:
-        loop_num = tl.cdiv(K, BLOCK_K * SPLIT_K) - 1
-        for k in range(0, loop_num):
-            a = tl.load(A)
-            b = tl.load(B)
-            if AB_DTYPE is not None:
-                a = a.to(AB_DTYPE)
-                b = b.to(AB_DTYPE)
-            if fp8_fast_accum:
-                acc = tl.dot(
-                    a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            else:
-                acc += tl.dot(
-                    a, b, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            A += BLOCK_K * SPLIT_K * stride_ak
-            B += BLOCK_K * SPLIT_K * stride_bk
-
-        _0 = tl.zeros((1, 1), dtype=C.dtype.element_ty)
-        k_remaining = K - loop_num * (BLOCK_K * SPLIT_K)
-        a = tl.load(A, mask=rk[None, :] < k_remaining, other=_0)
-        b = tl.load(B, mask=rk[:, None] < k_remaining, other=_0)
-        if fp8_fast_accum:
-            acc = tl.dot(
-                a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
-            )
-        else:
-            acc += tl.dot(a, b, out_dtype=acc_dtype, input_precision=input_precision)
-
-    # rematerialize rm, rn for C and bias
-    if UPGRADE_C_OFFS:
-        rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-        rn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
-        C = C + (rm[:, None] * stride_cm + rn[None, :] * stride_cn).to(tl.int64)
-        bias_ptr = bias_ptr + (rm[:, None] * stride_im + rn[None, :] * stride_in).to(
+        ram = (tl.max_contiguous(tl.multiple_of(offs_m % M, BLOCK_M), BLOCK_M)).to(
             tl.int64
         )
     else:
-        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        C = C + (rm[:, None] * stride_cm + rn[None, :] * stride_cn)
-        bias_ptr = bias_ptr + (rm[:, None] * stride_im + rn[None, :] * stride_in)
-
-    mask = (rm < M)[:, None] & (rn < N)[None, :]
-    bias = tl.load(bias_ptr, mask=mask, other=0.0)
-
-    acc = acc * alpha + tl.where(pid_z == 0, bias.to(tl.float32) * beta, 0.0)
-    c = acc.to(C.dtype.element_ty)
-    if SPLIT_K == 1:
-        tl.store(C, c, mask=mask)
+        ram = tl.max_contiguous(tl.multiple_of(offs_m % M, BLOCK_M), BLOCK_M)
+    if UPGRADE_B_OFFS:
+        rbn = (tl.max_contiguous(tl.multiple_of(offs_n % N, BLOCK_N), BLOCK_N)).to(
+            tl.int64
+        )
     else:
-        tl.atomic_add(C, c, mask=mask)
+        rbn = tl.max_contiguous(tl.multiple_of(offs_n % N, BLOCK_N), BLOCK_N)
+
+    a_ptrs = A + ram[:, None] * stride_am + offs_k[None, :] * stride_ak
+    b_ptrs = B + offs_k[:, None] * stride_bk + rbn[None, :] * stride_bn
+
+    if IS_FP64:
+        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float64)
+    else:
+        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    if HAS_K:
+        if EVEN_K:
+            for k in range(0, tl.cdiv(K, BLOCK_K)):
+                a = tl.load(a_ptrs)
+                b = tl.load(b_ptrs)
+                accumulator = _accumulate_dot(
+                    accumulator,
+                    a,
+                    b,
+                    IS_FP64,
+                )
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+        else:
+            loop_num = tl.cdiv(K, BLOCK_K) - 1
+            for k in range(0, loop_num):
+                a = tl.load(a_ptrs)
+                b = tl.load(b_ptrs)
+                accumulator = _accumulate_dot(
+                    accumulator,
+                    a,
+                    b,
+                    IS_FP64,
+                )
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+
+            k_remaining = K - loop_num * BLOCK_K
+            a = tl.load(a_ptrs, mask=offs_k[None, :] < k_remaining, other=0.0)
+            b = tl.load(b_ptrs, mask=offs_k[:, None] < k_remaining, other=0.0)
+            accumulator = _accumulate_dot(
+                accumulator,
+                a,
+                b,
+                IS_FP64,
+            )
+
+    if UPGRADE_C_OFFS:
+        offs_cm = offs_m.to(tl.int64)
+        offs_cn = offs_n.to(tl.int64)
+    else:
+        offs_cm = offs_m
+        offs_cn = offs_n
+
+    mask = (offs_m < M)[:, None] & (offs_n < N)[None, :]
+    # PyTorch ignores bias, including NaN and Inf values, when beta is zero.
+    if beta == 0:
+        result = accumulator * alpha
+    else:
+        if BIAS_IS_VECTOR:
+            bias = tl.load(
+                i_ptr + offs_cn * stride_in,
+                mask=offs_n < N,
+                other=0.0,
+            )[None, :]
+        elif BIAS_IS_SCALAR:
+            bias = tl.load(i_ptr)
+        else:
+            i_ptrs = i_ptr + offs_cm[:, None] * stride_im + offs_cn[None, :] * stride_in
+            bias = tl.load(i_ptrs, mask=mask, other=0.0)
+        result = accumulator * alpha + bias.to(accumulator.dtype) * beta
+
+    c_ptrs = C + offs_cm[:, None] * stride_cm + offs_cn[None, :] * stride_cn
+    tl.store(c_ptrs, result.to(C.dtype.element_ty), mask=mask)
 
 
-def _launch_addmm(mat1, mat2, bias, out, M, N, K, alpha, beta):
-    """Launch Triton addmm kernel; out must be pre-allocated."""
-    ab_dtype = get_higher_dtype(mat1.dtype, mat2.dtype)
-    acc_dtype_tl = tl.float32
-    ab_dtype_tl = _to_tl_type(ab_dtype)
+def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
+    assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
+    assert broadcastable_to(
+        bias.shape, (mat1.shape[0], mat2.shape[1])
+    ), "Incompatible input shape"
+    M, K = mat1.shape
+    _, N = mat2.shape
 
+    # Preserve row- and column-contiguous matrices; materialize general views.
+    if mat1.stride(0) > 1 and mat1.stride(1) > 1:
+        mat1 = mat1.contiguous()
+    if mat2.stride(0) > 1 and mat2.stride(1) > 1:
+        mat2 = mat2.contiguous()
+    if out is None:
+        out = torch.empty((M, N), device=mat1.device, dtype=mat1.dtype)
+    else:
+        assert out.shape == (M, N), "Incompatible output shape"
+
+    # Keep vector/scalar bias compact; broadcast strides cover other valid shapes.
+    bias_is_vector = bias.ndim == 1 and bias.shape[0] == N
+    bias_is_scalar = not bias_is_vector and bias.numel() == 1
+    if bias_is_vector:
+        bias_stride_m = 0
+        bias_stride_n = bias.stride(0)
+    elif bias_is_scalar:
+        bias_stride_m = 0
+        bias_stride_n = 0
+    else:
+        bias = bias.broadcast_to(out.shape)
+        bias_stride_m = bias.stride(0)
+        bias_stride_n = bias.stride(1)
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-        META["SPLIT_K"],
     )
-
     with torch_device_fn.device(mat1.device):
         addmm_kernel[grid](
             mat1,
@@ -218,59 +263,78 @@ def _launch_addmm(mat1, mat2, bias, out, M, N, K, alpha, beta):
             mat1.stride(1),
             mat2.stride(0),
             mat2.stride(1),
-            bias.stride(0),
-            bias.stride(1),
+            bias_stride_m,
+            bias_stride_n,
             out.stride(0),
             out.stride(1),
-            acc_dtype=acc_dtype_tl,
-            input_precision=None,
-            fp8_fast_accum=True,
-            GROUP_M=8,
-            AB_DTYPE=ab_dtype_tl,
+            BIAS_IS_VECTOR=bias_is_vector,
+            BIAS_IS_SCALAR=bias_is_scalar,
+            HAS_K=K > 0,
+            IS_FP64=mat1.dtype == torch.float64,
         )
     return out
 
 
 def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
-    logger.debug("GEMS_ILUVATAR ADDMM")
-    assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
-    assert broadcastable_to(
-        bias.shape, (mat1.shape[0], mat2.shape[1])
-    ), "Incompatible input shape"
-    M, K = mat1.shape
-    _, N = mat2.shape
-
-    if mat1.stride(0) > 1 and mat1.stride(1) > 1:
-        mat1 = mat1.contiguous()
-    if mat2.stride(0) > 1 and mat2.stride(1) > 1:
-        mat2 = mat2.contiguous()
-
-    out_dtype = get_higher_dtype(mat1.dtype, mat2.dtype)
-    out = torch.empty((M, N), device=mat1.device, dtype=out_dtype)
-    bias = bias.broadcast_to(out.shape).contiguous()
-
-    return _launch_addmm(mat1, mat2, bias, out, M, N, K, alpha, beta)
+    logger.debug(
+        "GEMS_ILUVATAR ADDMM, [shape info]: [-, %s, %s, %s](batch, M, N, K), "
+        "[A column-major]: %s, [B column-major]: %s, [bias column-major]: %s",
+        mat1.shape[0],
+        mat2.shape[1],
+        mat1.shape[1],
+        mat1.stride(0) == 1,
+        mat2.stride(0) == 1,
+        bias.ndim > 0 and bias.stride(0) == 1,
+    )
+    return _addmm_impl(bias, mat1, mat2, None, beta, alpha)
 
 
 def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
-    logger.debug("GEMS_ILUVATAR ADDMM_OUT")
-    assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
-    assert broadcastable_to(
-        bias.shape, (mat1.shape[0], mat2.shape[1])
-    ), "Incompatible input shape"
-    M, K = mat1.shape
-    _, N = mat2.shape
-    if out is None:
-        out = torch.empty(
-            (M, N), device=mat1.device, dtype=get_higher_dtype(mat1.dtype, mat2.dtype)
+    logger.debug(
+        "GEMS_ILUVATAR ADDMM_OUT, [shape info]: [-, %s, %s, %s](batch, M, N, K), "
+        "[A column-major]: %s, [B column-major]: %s, [bias column-major]: %s",
+        mat1.shape[0],
+        mat2.shape[1],
+        mat1.shape[1],
+        mat1.stride(0) == 1,
+        mat2.stride(0) == 1,
+        bias.ndim > 0 and bias.stride(0) == 1,
+    )
+    return _addmm_impl(bias, mat1, mat2, out, beta, alpha)
+
+
+def addmm_dtype(bias, mat1, mat2, out_dtype, *, beta=1, alpha=1):
+    logger.debug("GEMS_ILUVATAR ADDMM_DTYPE")
+    out = torch.empty(
+        (mat1.shape[0], mat2.shape[1]),
+        device=mat1.device,
+        dtype=out_dtype,
+    )
+    return addmm_dtype_out(bias, mat1, mat2, out_dtype, beta=beta, alpha=alpha, out=out)
+
+
+def addmm_dtype_out(bias, mat1, mat2, out_dtype, *, beta=1, alpha=1, out):
+    logger.debug("GEMS_ILUVATAR ADDMM_DTYPE_OUT")
+    if mat1.dtype != mat2.dtype:
+        raise RuntimeError(
+            f"mat1 and mat2 must have the same dtype, but got {mat1.dtype} and {mat2.dtype}"
         )
-    else:
-        assert out.shape == (M, N), "Incompatible output shape"
+    if out.dtype != out_dtype:
+        raise RuntimeError(
+            "out_dtype must be the same as the dtype of the provided out tensor"
+        )
+    if not (
+        out_dtype == mat1.dtype
+        or (
+            out_dtype == torch.float32 and mat1.dtype in (torch.float16, torch.bfloat16)
+        )
+    ):
+        raise RuntimeError(
+            "out_dtype must be the same as input dtype or fp32 for fp16/bf16 inputs"
+        )
+    if bias.dtype != out_dtype and bias.dtype != mat1.dtype:
+        raise RuntimeError("self dtype must match either out_dtype or mat1 dtype")
 
-    if mat1.stride(0) > 1 and mat1.stride(1) > 1:
-        mat1 = mat1.contiguous()
-    if mat2.stride(0) > 1 and mat2.stride(1) > 1:
-        mat2 = mat2.contiguous()
-    bias = bias.broadcast_to(out.shape).contiguous()
-
-    return _launch_addmm(mat1, mat2, bias, out, M, N, K, alpha, beta)
+    # beta=0 must not read bias; otherwise cast it directly to the output dtype.
+    bias_c = bias if beta == 0 else bias.to(out_dtype)
+    return addmm_out(bias_c, mat1, mat2, beta=beta, alpha=alpha, out=out)

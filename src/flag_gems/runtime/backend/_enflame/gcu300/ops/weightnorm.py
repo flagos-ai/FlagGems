@@ -213,7 +213,7 @@ def weight_norm_bwd_kernel_first(
 
 
 def weight_norm_interface(v, g, dim=0):
-    logger.debug("GEMS_ENFLAME WEIGHT_NORM_INTERFACE")
+    logger.debug("GEMS_ENFLAME_GCU300 WEIGHT_NORM_INTERFACE")
     v = v.contiguous()
     g = g.contiguous()
     output = torch.empty_like(v)
@@ -238,7 +238,7 @@ def weight_norm_interface(v, g, dim=0):
 
 
 def weight_norm_interface_backward(w_grad, saved_v, saved_g, saved_norms, dim):
-    logger.debug("GEMS_ENFLAME WEIGHT_NORM_INTERFACE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 WEIGHT_NORM_INTERFACE_BACKWARD")
     w_grad = w_grad.contiguous()
     saved_v = saved_v.contiguous()
     saved_g = saved_g.contiguous()

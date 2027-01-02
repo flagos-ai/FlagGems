@@ -100,7 +100,7 @@ def hermite_polynomial_h_func_tensor_scalar(x, n):
 
 
 def special_hermite_polynomial_h(x, n):
-    logger.debug("GEMS_TSINGMICRO SPECIAL_HERMITE_POLYNOMIAL_H")
+    logger.debug("GEMS_TSINGMICRO_TX81 SPECIAL_HERMITE_POLYNOMIAL_H")
     if x.dtype not in (torch.float32, torch.float64):
         raise ValueError(f"Unsupported dtype {x.dtype}")
 

@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.amin import amin_backward as _generic_amin_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -11,6 +12,7 @@ from flag_gems.utils.limits import get_dtype_max
 
 from ..utils.block_size_utils import get_block_size_1d
 from ..utils.tle_copy import tle_copy
+from .copy import copy_
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +318,18 @@ if _HAS_TLE:
         _HAS_RAW = True
     except Exception:  # pragma: no cover - environment without tle.raw
         _HAS_RAW = False
+        # amin_ consults the raw routing dicts without a _HAS_RAW guard when
+        # selecting a fused in-place reduction, so keep them defined when the
+        # raw path could not be built.
+        _RAW_FLAT = {}
+        _RAW_FLAT1C = {}
+        _RAW_ROWS = {}
+        _RAW_MID = {}
+        _RAW_MIDPART = {}
+        _RAW_ROWFILL = {}
+        _RAW_MIDFILL = {}
+
+_HAS_RAW = False
 
 
 # Raw-path routing thresholds (P800, do_bench median vs torch.amin):
@@ -586,7 +600,11 @@ def amin_kernel_1(
     inp_ptrs = inp + offset
     if NEED_MASK:
         mask = offset < M
-        inp_val = tl.load(inp_ptrs, mask=mask, other=float("inf"))
+        if inp.type.element_ty == tl.int1:
+            other = True
+        else:
+            other = get_dtype_max(inp.type.element_ty)
+        inp_val = tl.load(inp_ptrs, mask=mask, other=other)
     else:
         inp_val = tl.load(inp_ptrs)
     amin_val = tl.min(inp_val)
@@ -613,16 +631,32 @@ def amin_rows_kernel(inp, out, M, NW, BLOCK_M: tl.constexpr, BLOCK_N: tl.constex
     loads (rows clamped to [0, M-1]), reduce-OUTSIDE accumulation into a
     [BLOCK_M, BLOCK_N] tile with a single final `tl.min(axis=1)`, masked row
     stores.  Exact (same validated pattern as _sum_row_full_kernel)."""
+    dtype = inp.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+        max_value = get_dtype_max(dtype)
+    else:
+        ACC = tl.float32
+        max_value = float("inf")
     pid = ext.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     rows_c = tl.where(rows < M, rows, M - 1)
     inp = inp + rows_c * NW
     out = out + rows
     row_mask = rows < M
-    acc = tl.full([BLOCK_M, BLOCK_N], value=float("inf"), dtype=tl.float32)
+    acc = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=ACC)
     for off in range(0, NW, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
-        a = tl.load(inp + cols).to(tl.float32)
+        a = tl.load(inp + cols).to(ACC)
         acc = tl.minimum(acc, a)
     tl.store(out, tl.min(acc, axis=1)[:, None], row_mask)
 
@@ -692,6 +726,8 @@ def _tle_row_config(M, N, dtype):
             return None
         cap = 128
         yblock = min(ypow, cap)
+        if N % yblock:
+            return None
         return xblock, yblock
     if dtype == torch.bfloat16:
         xblock = 256 if M % 256 == 0 else (128 if M % 128 == 0 else 64)
@@ -701,6 +737,8 @@ def _tle_row_config(M, N, dtype):
         cap = 256
     yblock = min(triton.next_power_of_2(N), cap)
     yblock = max(yblock, 1)
+    if N % yblock:
+        return None
     return xblock, yblock
 
 
@@ -731,9 +769,23 @@ def _amin_tle_row(src, out, M, N):
 @triton.jit
 def amin_flat_chunk_kernel(inp, out, CHUNK: tl.constexpr):
     """Unmasked exact-size 1-D chunk reduce.  Grid = number of full chunks."""
+    dtype = inp.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+    else:
+        ACC = tl.float32
     pid = ext.program_id(0)
     off = pid * CHUNK + tl.arange(0, CHUNK)
-    a = tl.load(inp + off).to(tl.float32)
+    a = tl.load(inp + off).to(ACC)
     tl.store(out + pid, tl.min(a))
 
 
@@ -742,8 +794,24 @@ def amin_flat_chunk_kernel(inp, out, CHUNK: tl.constexpr):
 def amin_flat_tail_kernel(inp, out, start, NTAIL, TL: tl.constexpr):
     """Single-shot masked tail (NTAIL <= 8192 lanes; validated 2026-08-22).
     start is a scalar flat offset."""
+    dtype = inp.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+        max_value = get_dtype_max(dtype)
+    else:
+        ACC = tl.float32
+        max_value = float("inf")
     off = tl.arange(0, TL)
-    a = tl.load(inp + start + off, mask=off < NTAIL, other=float("inf")).to(tl.float32)
+    a = tl.load(inp + start + off, mask=off < NTAIL, other=max_value).to(ACC)
     tl.store(out, tl.min(a))
 
 
@@ -752,9 +820,23 @@ def amin_flat_tail_kernel(inp, out, start, NTAIL, TL: tl.constexpr):
 def amin_flat_group_kernel(mid, gsum, GCHUNK: tl.constexpr):
     """Unmasked group-reduce of a zero-padded partial buffer (compresses
     8192 partials per program)."""
+    dtype = mid.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+    else:
+        ACC = tl.float32
     pid = ext.program_id(0)
     off = pid * GCHUNK + tl.arange(0, GCHUNK)
-    a = tl.load(mid + off).to(tl.float32)
+    a = tl.load(mid + off).to(ACC)
     tl.store(gsum + pid, tl.min(a))
 
 
@@ -762,8 +844,24 @@ def amin_flat_group_kernel(mid, gsum, GCHUNK: tl.constexpr):
 @triton.jit
 def amin_flat_merge_kernel(mid, out, np, NLANES: tl.constexpr):
     """Single-shot masked merge of np partials (np <= 8192)."""
+    dtype = mid.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+        max_value = get_dtype_max(dtype)
+    else:
+        ACC = tl.float32
+        max_value = float("inf")
     off = tl.arange(0, NLANES)
-    a = tl.load(mid + off, mask=off < np, other=float("inf")).to(tl.float32)
+    a = tl.load(mid + off, mask=off < np, other=max_value).to(ACC)
     tl.store(out, tl.min(a))
 
 
@@ -834,16 +932,46 @@ def amin_rows_masked_kernel(inp, out, M, N, BLOCK: tl.constexpr):
     family) avoid both; verified exact for fp16/fp32/bf16 on the functional
     matrix, both (600, 40999) orientations, and odd-N / multi-chunk / N<BLOCK
     edge cases."""
+    dtype = inp.type.element_ty
+    if (
+        dtype == tl.int8
+        or dtype == tl.uint8
+        or dtype == tl.int16
+        or dtype == tl.uint16
+        or dtype == tl.int32
+        or dtype == tl.uint32
+        or dtype == tl.int64
+        or dtype == tl.uint64
+    ):
+        ACC = dtype
+        max_value = get_dtype_max(dtype)
+    else:
+        ACC = tl.float32
+        max_value = float("inf")
     row = ext.program_id(0)
     start = row * N
     off = tl.arange(0, BLOCK)
-    acc = tl.full([BLOCK], value=float("inf"), dtype=tl.float32)
+    acc = tl.full([BLOCK], value=max_value, dtype=ACC)
     for s in range(0, N, BLOCK):
         cols = s + off
         m = cols < N
-        a = tl.load(inp + start + cols, mask=m, other=float("inf")).to(tl.float32)
+        # Clamp addresses instead of masking the load: a masked load whose
+        # `other` is float inf casts to a dtype-dependent junk value for
+        # integer pointers (int8 became -128, poisoning the min).
+        safe = tl.minimum(cols, N - 1)
+        a = tl.load(inp + start + safe).to(ACC)
+        a = tl.where(m, a, max_value).to(ACC)
         acc = tl.minimum(acc, a)
     tl.store(out + row, tl.min(acc, axis=0))
+
+
+def _amin_neutral(dtype):
+    """Value that never wins an amin reduction once padded into `dtype`."""
+    if dtype.is_floating_point:
+        return float("inf")
+    if dtype == torch.bool:
+        return True
+    return torch.iinfo(dtype).max
 
 
 def _amin_flat(inp, out, device):
@@ -875,7 +1003,9 @@ def _amin_flat(inp, out, device):
                     )
                 else:
                     TL = triton.next_power_of_2(tail)
-                    staged = torch.zeros((TL,), dtype=inp.dtype, device=device)
+                    staged = torch.full(
+                        (TL,), _amin_neutral(inp.dtype), dtype=inp.dtype, device=device
+                    )
                     src_tail = inp[nfull * _FLAT_CHUNK :]
                     if not tle_copy(src_tail, staged[:tail]):
                         torch.ops.aten._copy_from(src_tail, staged[:tail], False)
@@ -912,7 +1042,12 @@ def _amin_flat(inp, out, device):
                 )
             else:
                 g = (nb + 8191) // 8192
-                padded = torch.zeros((g * 8192,), dtype=inp.dtype, device=device)
+                padded = torch.full(
+                    (g * 8192,),
+                    _amin_neutral(inp.dtype),
+                    dtype=inp.dtype,
+                    device=device,
+                )
                 if not tle_copy(mid, padded[:nb]):
                     torch.ops.aten._copy_from(mid, padded[:nb], False)
                 gsum = torch.empty((g,), dtype=inp.dtype, device=device)
@@ -922,8 +1057,451 @@ def _amin_flat(inp, out, device):
                 )
 
 
+_AB_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
+_AB_MAX_INNER = 64
+_AB_FAST_BN = (512, 1024, 256, 128, 64, 16, 32)
+_AB_FAST_BM = (32, 64, 16, 8, 4, 2, 1, 128)
+
+
+@triton.jit
+def amin_backward_tile_kernel(
+    grad_output,
+    inp,
+    output,
+    grad_input,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    base = rows * N
+    if NEED_MASK:
+        row_mask = rows < M
+        minimum = tl.load(output + rows, mask=row_mask)
+        grad = tl.load(grad_output + rows, mask=row_mask).to(tl.float32)
+        mask = row_mask & (cols < N)
+        value = tl.load(inp + base + cols, mask=mask)
+        packed_lane = (value == minimum).to(tl.int32) * 65536 + (value != value).to(
+            tl.int32
+        )
+        packed = tl.sum(tl.where(mask, packed_lane, 0), axis=1)
+    else:
+        minimum = tl.load(output + rows)
+        grad = tl.load(grad_output + rows).to(tl.float32)
+        value = tl.load(inp + base + cols)
+        packed_lane = (value == minimum).to(tl.int32) * 65536 + (value != value).to(
+            tl.int32
+        )
+        packed = tl.sum(packed_lane, axis=1)
+    count = packed >> 16
+    nan_count = packed & 0xFFFF
+    count = tl.where(nan_count > 0, 0, count)
+    scaled = grad / count[:, None]
+    result = tl.where(value == minimum, scaled, 0.0)
+    result = tl.where(count[:, None] == 0, float("nan"), result)
+    if NEED_MASK:
+        tl.store(grad_input + base + cols, result, mask=mask)
+    else:
+        tl.store(grad_input + base + cols, result)
+
+
+@libentry()
+@triton.jit
+def amin_backward_rows_kernel(
+    inp,
+    out,
+    grad_out,
+    grad_in,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    base = rows * N
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    minimum = tl.load(out + rows).to(tl.float32)
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+    for off in range(0, N, BLOCK_N):
+        value = tl.load(inp + base + off + cols).to(tl.float32)
+        acc += (value == minimum).to(tl.int32) + ((value != value).to(tl.int32) << 16)
+    count = tl.sum(acc & 0xFFFF, axis=1)
+    nan_count = tl.sum(acc >> 16, axis=1)
+    count = tl.where(nan_count > 0, 0, count)
+
+    grad = tl.load(grad_out + rows).to(tl.float32)
+    scaled_grad = grad / count[:, None]
+    for off in range(0, N, BLOCK_N):
+        value = tl.load(inp + base + off + cols).to(tl.float32)
+        result = tl.where(value == minimum, scaled_grad, 0.0)
+        result = tl.where(count[:, None] == 0, float("nan"), result)
+        tl.store(grad_in + base + off + cols, result)
+
+
+@libentry()
+@triton.jit
+def amin_backward_row_masked_kernel(
+    inp,
+    out,
+    grad_out,
+    grad_in,
+    N,
+    BLOCK: tl.constexpr,
+):
+    row = ext.program_id(0)
+    base = row * N
+    minimum = tl.load(out + row).to(tl.float32)
+    offs = tl.arange(0, BLOCK)
+
+    eq_acc = tl.zeros([BLOCK], dtype=tl.int32)
+    nan_acc = tl.zeros([BLOCK], dtype=tl.int32)
+    for start in range(0, N, BLOCK):
+        cols = start + offs
+        mask = cols < N
+        value = tl.load(inp + base + cols, mask=mask, other=float("inf")).to(tl.float32)
+        eq_acc += ((value == minimum) & mask).to(tl.int32)
+        nan_acc += ((value != value) & mask).to(tl.int32)
+    count = tl.sum(eq_acc, axis=0)
+    count = tl.where(tl.sum(nan_acc, axis=0) > 0, 0, count)
+
+    grad = tl.load(grad_out + row).to(tl.float32)
+    scaled_grad = grad / count
+    for start in range(0, N, BLOCK):
+        cols = start + offs
+        mask = cols < N
+        value = tl.load(inp + base + cols, mask=mask, other=float("inf")).to(tl.float32)
+        result = tl.where(value == minimum, scaled_grad, 0.0)
+        result = tl.where(count == 0, float("nan"), result)
+        tl.store(grad_in + base + cols, result, mask=mask)
+
+
+@libentry()
+@triton.jit
+def amin_backward_count_rows_kernel(
+    src,
+    out,
+    grad_out,
+    scale,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    base = rows * N
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    minimum = tl.load(out + rows).to(tl.float32)
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+    for off in range(0, N, BLOCK_N):
+        value = tl.load(src + base + off + cols).to(tl.float32)
+        acc += (value == minimum).to(tl.int32) + ((value != value).to(tl.int32) << 16)
+    count = tl.sum(acc & 0xFFFF, axis=1)
+    nan_count = tl.sum(acc >> 16, axis=1)
+    grad = tl.load(grad_out + rows).to(tl.float32)
+    sc = grad / count[:, None]
+    sc = tl.where(nan_count[:, None] > 0, float("nan"), sc)
+    sc = tl.where(count[:, None] == 0, float("nan"), sc)
+    tl.store(scale + rows, sc)
+
+
+@libentry()
+@triton.jit
+def amin_backward_count_row_masked_kernel(
+    src,
+    out,
+    grad_out,
+    scale,
+    N,
+    BLOCK: tl.constexpr,
+):
+    row = ext.program_id(0)
+    base = row * N
+    minimum = tl.load(out + row).to(tl.float32)
+    offs = tl.arange(0, BLOCK)
+    eq_acc = tl.zeros([BLOCK], dtype=tl.int32)
+    nan_acc = tl.zeros([BLOCK], dtype=tl.int32)
+    for start in range(0, N, BLOCK):
+        cols = start + offs
+        mask = cols < N
+        value = tl.load(src + base + cols, mask=mask, other=float("inf")).to(tl.float32)
+        eq_acc += ((value == minimum) & mask).to(tl.int32)
+        nan_acc += ((value != value) & mask).to(tl.int32)
+    count = tl.sum(eq_acc, axis=0)
+    nan_count = tl.sum(nan_acc, axis=0)
+    grad = tl.load(grad_out + row).to(tl.float32)
+    sc = grad / count
+    sc = tl.where(nan_count > 0, float("nan"), sc)
+    sc = tl.where(count == 0, float("nan"), sc)
+    tl.store(scale + row, sc)
+
+
+@libentry()
+@triton.jit
+def amin_backward_mid_write_kernel(
+    inp,
+    out,
+    scale,
+    grad_in,
+    NUMEL,
+    GROUP: tl.constexpr,
+    INNER: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < NUMEL
+    outer = idx // GROUP
+    inner = (idx - outer * GROUP) % INNER
+    slot = outer * INNER + inner
+    value = tl.load(inp + idx, mask=mask, other=float("inf")).to(tl.float32)
+    minimum = tl.load(out + slot, mask=mask, other=float("inf")).to(tl.float32)
+    sc = tl.load(scale + slot, mask=mask, other=0.0)
+    result = tl.where(value == minimum, sc, 0.0)
+    result = tl.where(sc != sc, sc, result)
+    tl.store(grad_in + idx, result, mask=mask)
+
+
+def _amin_backward_row_launch(inp, out, grad_out, grad_in, M, N):
+    if M < 1 or N < 1:
+        return False
+    if N <= 1024:
+        block_n = triton.next_power_of_2(N)
+        block_m = 32
+        amin_backward_tile_kernel[(triton.cdiv(M, block_m),)](
+            grad_out,
+            inp,
+            out,
+            grad_in,
+            M,
+            N=N,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            NEED_MASK=M % block_m != 0 or N != block_n,
+            num_warps=4,
+        )
+        return True
+    if (N * inp.element_size()) % 16 == 0:
+        block_n = next((b for b in _AB_FAST_BN if N % b == 0), None)
+        block_m = next((m for m in _AB_FAST_BM if M % m == 0), None)
+        if block_n is not None and block_m is not None:
+            grid = (triton.cdiv(M, block_m),)
+            amin_backward_rows_kernel[grid](
+                inp,
+                out,
+                grad_out,
+                grad_in,
+                M,
+                N=N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=4,
+                buffer_size_limit=2048,
+            )
+            return True
+    block = min(1024, triton.next_power_of_2(max(N, 512)))
+    amin_backward_row_masked_kernel[(M,)](
+        inp,
+        out,
+        grad_out,
+        grad_in,
+        N,
+        BLOCK=block,
+        num_warps=4,
+        buffer_size_limit=2048,
+    )
+    return True
+
+
+def _amin_backward_mid_launch(inp, out, grad_out, grad_in, outer, mid, inner, axis):
+    if not (1 < inner <= _AB_MAX_INNER and (inner & (inner - 1)) == 0):
+        return False
+    if mid < 1 or (inner * inp.element_size()) % 16 != 0:
+        return False
+
+    order = tuple(i for i in range(inp.ndim) if i != axis) + (axis,)
+    view = inp.permute(order)
+    src = torch.empty(list(view.shape), dtype=inp.dtype, device=inp.device)
+    if not tle_copy(view, src):
+        copy_(src, view)
+    rows = outer * inner
+    src = src.reshape(rows, mid)
+    scale = torch.empty((rows,), dtype=torch.float32, device=inp.device)
+
+    block_n = next((b for b in _AB_FAST_BN if mid % b == 0), None)
+    block_m = next((m for m in _AB_FAST_BM if rows % m == 0), None)
+    if block_n is not None and block_m is not None:
+        amin_backward_count_rows_kernel[(triton.cdiv(rows, block_m),)](
+            src,
+            out,
+            grad_out,
+            scale,
+            N=mid,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=4,
+            buffer_size_limit=2048,
+        )
+    else:
+        block = min(1024, triton.next_power_of_2(max(mid, 512)))
+        amin_backward_count_row_masked_kernel[(rows,)](
+            src,
+            out,
+            grad_out,
+            scale,
+            mid,
+            BLOCK=block,
+            num_warps=4,
+            buffer_size_limit=2048,
+        )
+
+    numel = outer * mid * inner
+    block = 2048
+    amin_backward_mid_write_kernel[(triton.cdiv(numel, block),)](
+        inp,
+        out,
+        scale,
+        grad_in,
+        numel,
+        GROUP=mid * inner,
+        INNER=inner,
+        BLOCK=block,
+        num_warps=4,
+        buffer_size_limit=2048,
+    )
+    return True
+
+
+def _amin_backward_general_launch(grad_output, inp, output, dims, keepdim):
+    if inp.ndim == 0 or inp.numel() == 0 or inp.dtype not in _AB_DTYPES:
+        return None
+    ndim = inp.ndim
+    batch_dims = [i for i in range(ndim) if i not in dims]
+    order = tuple(batch_dims) + tuple(dims)
+    view = inp.permute(order)
+    if view.is_contiguous():
+        src = view
+    else:
+        src = torch.empty(list(view.shape), dtype=inp.dtype, device=inp.device)
+        if not tle_copy(view, src):
+            copy_(src, view)
+    M = 1
+    for i in batch_dims:
+        M *= inp.shape[i]
+    N = 1
+    for i in dims:
+        N *= inp.shape[i]
+    if M < 1 or N < 1:
+        return None
+    if keepdim:
+        out_flat = output.permute(order).reshape(M)
+        grad_flat = grad_output.permute(order).reshape(M)
+    else:
+        out_flat = output.reshape(M)
+        grad_flat = grad_output.reshape(M)
+    if not out_flat.is_contiguous():
+        tmp = torch.empty((M,), dtype=inp.dtype, device=inp.device)
+        if not tle_copy(out_flat, tmp):
+            copy_(tmp, out_flat)
+        out_flat = tmp
+    if not grad_flat.is_contiguous():
+        tmp = torch.empty((M,), dtype=inp.dtype, device=inp.device)
+        if not tle_copy(grad_flat, tmp):
+            copy_(tmp, grad_flat)
+        grad_flat = tmp
+    grad_perm = torch.empty(list(view.shape), dtype=inp.dtype, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        if not _amin_backward_row_launch(
+            src.reshape(M, N), out_flat, grad_flat, grad_perm.reshape(M, N), M, N
+        ):
+            return None
+    inv_order = tuple(order.index(i) for i in range(ndim))
+    return grad_perm.permute(inv_order)
+
+
+def amin_backward(grad_output, inp, output, dim=None, keepdim=False):
+    logger.debug("GEMS_KUNLUNXIN AMIN_BACKWARD")
+    if dim is None or (not isinstance(dim, int) and len(dim) == 0):
+        dims = tuple(range(inp.ndim))
+    elif isinstance(dim, int):
+        dims = (dim % inp.ndim,)
+    else:
+        dims = tuple(axis % inp.ndim for axis in dim)
+
+    if (
+        len(dims) == 1
+        and inp.ndim > 0
+        and inp.dtype in _AB_DTYPES
+        and inp.is_contiguous()
+        and output.is_contiguous()
+        and grad_output.is_contiguous()
+    ):
+        axis = dims[0]
+        shape = inp.shape
+        outer = 1
+        for i in range(axis):
+            outer *= shape[i]
+        mid = shape[axis]
+        inner = 1
+        for i in range(axis + 1, inp.ndim):
+            inner *= shape[i]
+        groups = outer * inner
+        if groups > 0 and output.numel() == groups and grad_output.numel() == groups:
+            grad_input = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+            with torch_device_fn.device(inp.device):
+                if inner == 1:
+                    if _amin_backward_row_launch(
+                        inp, output, grad_output, grad_input, outer, mid
+                    ):
+                        return grad_input
+                elif _amin_backward_mid_launch(
+                    inp,
+                    output,
+                    grad_output,
+                    grad_input,
+                    outer,
+                    mid,
+                    inner,
+                    axis,
+                ):
+                    return grad_input
+
+    general = _amin_backward_general_launch(grad_output, inp, output, dims, keepdim)
+    if general is not None:
+        return general
+
+    return _generic_amin_backward(grad_output, inp, output, dim=dim, keepdim=keepdim)
+
+
+class AminFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        output = amin(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(inp, output)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        inp, output = ctx.saved_tensors
+        return (
+            amin_backward(grad_output, inp, output, ctx.dim, ctx.keepdim),
+            None,
+            None,
+        )
+
+
 def amin(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN AMIN")
+    if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
+        return AminFunction.apply(inp, dim, keepdim)
     if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
         dtype = inp.dtype
         if not keepdim:
@@ -1142,8 +1720,8 @@ def amin_(inp, dim=None, keepdim=False):
                     if _amin_inplace_midfill(inp, outer, mid, inner):
                         return inp
         result = amin(inp, dim=dim, keepdim=True)
-        # IMPLICIT broadcast writeback: copy_ from the [.,1,.] keepdim result hits
-        # the native fill-like fast path (~free), matching the benchmark torch ref.
-        # An explicit expand_as view would force the slow stride-0 gather path.
-        inp.copy_(result)
+        # Explicit broadcast writeback: an implicit-broadcast copy_ leaves the
+        # destination unchanged on this backend, while an expanded source copies
+        # correctly.
+        inp.copy_(result if result.shape == inp.shape else result.expand_as(inp))
         return inp

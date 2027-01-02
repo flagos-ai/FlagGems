@@ -34,9 +34,13 @@ Design:
 * half/bfloat16 are evaluated in float32 and rounded back on store.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -412,6 +416,7 @@ def _as_tensor_list(args, kwargs):
 
 
 def foreach_sin_(*args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_SIN_")
     tensors = _as_tensor_list(args, kwargs)
     if len(tensors) == 0:
         raise RuntimeError("Tensor list must have at least one tensor.")

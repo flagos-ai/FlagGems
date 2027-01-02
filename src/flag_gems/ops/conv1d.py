@@ -32,9 +32,26 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     else:
         dilation_width = dilation
 
+    unbatched = input.ndim == 2
+    if unbatched:
+        # Conv2d reads the physical storage and assumes a unit-stride bias.
+        # Negating the underlying view through FlagGems preserves autograd.
+        if input.is_neg() or weight.is_neg() or (bias is not None and bias.is_neg()):
+            from flag_gems.ops.neg import neg
+
+            if input.is_neg():
+                input = neg(input._neg_view())
+            if weight.is_neg():
+                weight = neg(weight._neg_view())
+            if bias is not None and bias.is_neg():
+                bias = neg(bias._neg_view())
+        if bias is not None:
+            bias = bias.contiguous()
+        input = input.unsqueeze(0)
+    trim_left = 0
     if isinstance(padding, str):
         if padding == "same":
-            assert stride == 1, "Doesn't support any stride values other than 1 \
+            assert stride_width == 1, "Doesn't support any stride values other than 1 \
                 in padding = 'same' mode, received stride value {stride}"
             il = input.shape[-1]
             kernel_size = weight.shape[-1]
@@ -47,15 +64,7 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
                 / stride_width
                 + 1
             )
-            return conv2d(
-                input.unsqueeze(-1),
-                weight.unsqueeze(-1),
-                bias,
-                (stride_width, 1),
-                (padding_width, 0),
-                (dilation_width, 1),
-                groups,
-            ).squeeze(-1)[..., (ol - il) :]
+            trim_left = ol - il
         elif padding == "valid":
             padding_width = 0
         else:
@@ -66,7 +75,7 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         padding_width = padding[0]
     else:
         padding_width = padding
-    return conv2d(
+    output = conv2d(
         input.unsqueeze(-1),
         weight.unsqueeze(-1),
         bias,
@@ -75,3 +84,6 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         (dilation_width, 1),
         groups,
     ).squeeze(-1)
+    if trim_left:
+        output = output[..., trim_left:]
+    return output.squeeze(0) if unbatched else output

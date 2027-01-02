@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 
 from flag_gems.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 FALLBACK_AIC_CORES = 24
 WEIGHT_BLOCK_N = 256
@@ -273,6 +277,7 @@ def grouped_matmul(
     ``x`` has shape ``[M,K]``, ``weight`` has shape ``[G,K,N]`` and
     ``group_list`` stores cumulative ends (type 0) or group sizes (type 1).
     """
+    logger.debug("GEMS_ASCEND GROUPED_MATMUL")
     if weight.ndim != 3:
         raise ValueError("weight must have shape [G, K, N]")
     groups, weight_k, n = weight.shape

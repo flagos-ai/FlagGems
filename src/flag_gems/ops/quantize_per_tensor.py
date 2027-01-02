@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
@@ -26,6 +27,11 @@ logger = logging.getLogger(__name__)
 
 # Mapping from a quantized dtype to the underlying integer storage dtype and
 # the representable integer range (qmin, qmax) used for clamping.
+# Device fp64 is unusable on some targets (e.g. Iluvatar BI-V150 Triton),
+# where the ATen reference also divides in fp32 rather than fp64. Select the
+# matching arithmetic at compile time.
+_SUPPORTS_FP64 = runtime.device.support_fp64
+
 _QUANT_INFO = {
     torch.quint8: (torch.uint8, 0, 255),
     torch.qint8: (torch.int8, -128, 127),
@@ -66,9 +72,11 @@ def quantize_per_tensor_kernel(
     x_ptr,
     out_ptr,
     scale_ptr,
+    scale32,
     zero_point,
     qmin: tl.constexpr,
     qmax: tl.constexpr,
+    USE_FP64: tl.constexpr,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -76,14 +84,21 @@ def quantize_per_tensor_kernel(
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float64)
-    # ``scale`` is loaded from a 0-dim fp64 tensor rather than passed as a Python
-    # float: Triton narrows a float kernel argument to fp32, which silently turns
-    # the division below back into a single-precision one.
-    scale = tl.load(scale_ptr)
+    raw = tl.load(x_ptr + offsets, mask=mask, other=0.0)
     # zero_point + nearbyint(raw_val / scale), then clamp. Rounding happens
     # before the zero_point add -- see (2) above.
-    q = tl_extra_shim.rint(x / scale) + zero_point
+    if USE_FP64:
+        # ``scale`` is loaded from a 0-dim fp64 tensor rather than passed as a
+        # Python float: Triton narrows a float kernel argument to fp32, which
+        # silently turns the division back into a single-precision one.
+        x = raw.to(tl.float64)
+        scale = tl.load(scale_ptr)
+        q = tl_extra_shim.rint(x / scale) + zero_point
+    else:
+        # fp64 is unavailable on this target and its ATen reference divides in
+        # fp32; div_rn keeps the division IEEE instead of the fast reciprocal.
+        x = raw.to(tl.float32)
+        q = tl_extra_shim.rint(tl.math.div_rn(x, scale32)) + zero_point
     q = tl.minimum(tl.maximum(q, qmin), qmax)
     tl.store(out_ptr + offsets, q.to(out_ptr.dtype.element_ty), mask=mask)
 
@@ -93,6 +108,7 @@ def quantize_per_tensor_strided_kernel(
     x_ptr,
     out_ptr,
     scale_ptr,
+    scale32,
     zero_point,
     s0,
     s1,
@@ -120,6 +136,7 @@ def quantize_per_tensor_strided_kernel(
     o7,
     qmin: tl.constexpr,
     qmax: tl.constexpr,
+    USE_FP64: tl.constexpr,
     n_elements,
     ndim: tl.constexpr,
     IDX32: tl.constexpr,
@@ -188,9 +205,14 @@ def quantize_per_tensor_strided_kernel(
         src += rem_col * xst
         dst += rem_col * ost
         rem = rem // size
-    x = tl.load(x_ptr + src, mask=mask, other=0.0).to(tl.float64)
-    scale = tl.load(scale_ptr)
-    q = tl_extra_shim.rint(x / scale) + zero_point
+    raw = tl.load(x_ptr + src, mask=mask, other=0.0)
+    if USE_FP64:
+        x = raw.to(tl.float64)
+        scale = tl.load(scale_ptr)
+        q = tl_extra_shim.rint(x / scale) + zero_point
+    else:
+        x = raw.to(tl.float32)
+        q = tl_extra_shim.rint(tl.math.div_rn(x, scale32)) + zero_point
     q = tl.minimum(tl.maximum(q, qmin), qmax)
     tl.store(out_ptr + dst, q.to(out_ptr.dtype.element_ty), mask=mask)
 
@@ -398,15 +420,23 @@ def _launch_quantize_kernel(a, out_int, scale, zero_point, qmin, qmax):
     grid = (triton.cdiv(n_elements, BLOCK_SIZE),)
     # Carried in a 0-dim fp64 tensor so the exact double reaches the kernel; see
     # the note in the kernel about Triton narrowing float scalar arguments.
-    scale_tensor = torch.tensor(float(scale), dtype=torch.float64, device=a.device)
+    # Without device fp64 the kernel uses the fp32 ``scale32`` argument instead,
+    # so no fp64 tensor is materialised.
+    scale_tensor = (
+        torch.tensor(float(scale), dtype=torch.float64, device=a.device)
+        if _SUPPORTS_FP64
+        else a
+    )
     if _linear_layout(a, out_int):
         quantize_per_tensor_kernel[grid](
             a,
             out_int,
             scale_tensor,
+            float(scale),
             int(zero_point),
             qmin=qmin,
             qmax=qmax,
+            USE_FP64=_SUPPORTS_FP64,
             n_elements=n_elements,
             BLOCK_SIZE=BLOCK_SIZE,
         )
@@ -421,12 +451,14 @@ def _launch_quantize_kernel(a, out_int, scale, zero_point, qmin, qmax):
             a,
             out_int,
             scale_tensor,
+            float(scale),
             int(zero_point),
             *_padded(out_int.shape, ndim),
             *_padded(a.stride(), ndim),
             *_padded(out_int.stride(), ndim),
             qmin=qmin,
             qmax=qmax,
+            USE_FP64=_SUPPORTS_FP64,
             n_elements=n_elements,
             ndim=ndim,
             IDX32=_int32_safe(a, out_int),

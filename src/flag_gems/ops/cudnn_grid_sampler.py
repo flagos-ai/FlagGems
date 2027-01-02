@@ -90,11 +90,17 @@ def cudnn_grid_sampler_kernel(
 
     idx = pid_spatial * BLOCK + tl.arange(0, BLOCK)
     mask = idx < num_spatial
+    # Clamp the tail lanes so every load below reads an in-bounds address:
+    # on XPU a masked load with out-of-range or mixed lanes returns garbage
+    # and can fault. The masked-out lanes are discarded with tl.where.
+    safe_idx = tl.where(mask, idx, 0)
 
     # Grid has shape (N, H_out, W_out, 2) and is contiguous
-    grid_offsets = n * num_spatial * 2 + idx * 2
-    grid_x = tl.load(grid_ptr + grid_offsets, mask=mask, other=0.0).to(tl.float32)
-    grid_y = tl.load(grid_ptr + grid_offsets + 1, mask=mask, other=0.0).to(tl.float32)
+    grid_offsets = n * num_spatial * 2 + safe_idx * 2
+    grid_x = tl.load(grid_ptr + grid_offsets).to(tl.float32)
+    grid_y = tl.load(grid_ptr + grid_offsets + 1).to(tl.float32)
+    grid_x = tl.where(mask, grid_x, 0.0)
+    grid_y = tl.where(mask, grid_y, 0.0)
 
     # Non-finite grid coordinates produce NaN (matches the cuDNN behaviour)
     non_finite = (grid_x != grid_x) | (grid_y != grid_y)
@@ -129,6 +135,13 @@ def cudnn_grid_sampler_kernel(
     m10 = valid & x0_in & y1_in
     m11 = valid & x1_in & y1_in
 
+    # Clamped coordinates: out-of-range / non-finite samples read (0, 0) and
+    # are zeroed with the masks below, so no gather address leaves the tensor.
+    sx0 = tl.where(x0_in, x0, 0)
+    sx1 = tl.where(x1_in, x1, 0)
+    sy0 = tl.where(y0_in, y0, 0)
+    sy1 = tl.where(y1_in, y1, 0)
+
     one_minus_wx = 1.0 - wx
     one_minus_wy = 1.0 - wy
     w00 = one_minus_wx * one_minus_wy
@@ -138,18 +151,22 @@ def cudnn_grid_sampler_kernel(
 
     # Input has shape (N, C, H_in, W_in) and is contiguous
     plane_in = (n * C + c) * (H_in * W_in)
-    row0 = y0 * W_in
-    row1 = y1 * W_in
-    v00 = tl.load(inp_ptr + plane_in + row0 + x0, mask=m00, other=0.0).to(tl.float32)
-    v01 = tl.load(inp_ptr + plane_in + row0 + x1, mask=m01, other=0.0).to(tl.float32)
-    v10 = tl.load(inp_ptr + plane_in + row1 + x0, mask=m10, other=0.0).to(tl.float32)
-    v11 = tl.load(inp_ptr + plane_in + row1 + x1, mask=m11, other=0.0).to(tl.float32)
+    row0 = sy0 * W_in
+    row1 = sy1 * W_in
+    v00 = tl.load(inp_ptr + plane_in + row0 + sx0).to(tl.float32)
+    v01 = tl.load(inp_ptr + plane_in + row0 + sx1).to(tl.float32)
+    v10 = tl.load(inp_ptr + plane_in + row1 + sx0).to(tl.float32)
+    v11 = tl.load(inp_ptr + plane_in + row1 + sx1).to(tl.float32)
+    v00 = tl.where(m00, v00, 0.0)
+    v01 = tl.where(m01, v01, 0.0)
+    v10 = tl.where(m10, v10, 0.0)
+    v11 = tl.where(m11, v11, 0.0)
 
     val = v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11
     # Propagate NaN for non-finite grid samples
     val = tl.where(mask & non_finite, float("nan"), val)
 
-    tl.store(out_ptr + pid_nc * num_spatial + idx, val, mask=mask)
+    tl.store(out_ptr + pid_nc * num_spatial + safe_idx, val, mask=mask)
 
 
 def _cudnn_grid_sampler_launch(inp, grid, out):

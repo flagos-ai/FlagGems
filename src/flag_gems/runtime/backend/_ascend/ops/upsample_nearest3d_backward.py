@@ -41,11 +41,14 @@ index math is float32, matching ATen's accscalar_t, and all accumulation is
 float32 with a single cast on store.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -230,6 +233,7 @@ def upsample_nearest3d_backward(
     scales_h=None,
     scales_w=None,
 ):
+    logger.debug("GEMS_ASCEND UPSAMPLE_NEAREST3D_BACKWARD")
     OD = int(output_size[0])
     OH = int(output_size[1])
     OW = int(output_size[2])

@@ -28,9 +28,13 @@ Design
   In every case the tensor's own storage is written in place.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TL = {
     torch.float16: tl.float16,
@@ -307,6 +311,7 @@ def _general(tensors):
 
 
 def foreach_cos_(self):
+    logger.debug("GEMS_METAX FOREACH_COS_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     k = len(self)

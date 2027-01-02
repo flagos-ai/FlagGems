@@ -33,6 +33,7 @@ Target facts driving the design (established by target probes / debug jobs):
     claimed.
 """
 
+import logging
 import math
 import struct
 
@@ -40,6 +41,8 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # double-float helpers
@@ -606,4 +609,5 @@ def run(A, exponent, *args, out=None):
 
 def float_power_tensor_tensor_out(A, exponent, *, out):
     """ATen entry point for ``float_power.Tensor_Tensor_out``."""
+    logger.debug("GEMS_ENFLAME_GCU300 FLOAT_POWER_TENSOR_TENSOR_OUT")
     return run(A, exponent, out=out)

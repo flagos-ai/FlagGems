@@ -470,6 +470,7 @@ _REDUCTION_MAP = {"none": 0, "mean": 1, "sum": 2}
 
 
 def margin_ranking_loss(input1, input2, target, margin=0.0, reduction=1):
+    logger.debug("GEMS_KUNLUNXIN MARGIN_RANKING_LOSS")
     if isinstance(reduction, str):
         if reduction not in _REDUCTION_MAP:
             raise ValueError("reduction must be 'none', 'mean', or 'sum'")

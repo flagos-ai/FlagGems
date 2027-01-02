@@ -7,6 +7,12 @@ logger = logging.getLogger(__name__)
 
 LinalgLUFactorExResult = namedtuple("LinalgLUFactorExResult", ["LU", "pivots", "info"])
 
+# The vendor .out primitive handle and the XPU keyset are resolved once: the
+# out form is a thin pass-through, so per-call attribute/mode setup would show
+# up directly in the measured latency of small factorizations.
+_LINALG_LU_FACTOR_EX_OUT_HANDLE = torch.ops.aten.linalg_lu_factor_ex.out._handle
+_XPU_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.XPU)
+
 
 def _check_linalg_lu_factor_ex_args(pivot, check_errors):
     if pivot not in (True, False):
@@ -56,9 +62,8 @@ def _native_linalg_lu_factor_ex_out(input, pivot, check_errors, LU, pivots, info
     skips the CUDA key (where the FlagGems kernel is registered) and reaches
     the vendor native implementation instead.
     """
-    handle = torch.ops.aten.linalg_lu_factor_ex.out._handle
-    keyset = torch._C.DispatchKeySet(torch._C.DispatchKey.XPU)
-    return handle.redispatch_boxed(
+    keyset = _XPU_KEYSET
+    return _LINALG_LU_FACTOR_EX_OUT_HANDLE.redispatch_boxed(
         keyset,
         input,
         pivot=pivot,
@@ -74,15 +79,15 @@ def _allocate_outputs(input, LU, pivots, info):
     k = min(input.shape[-2], input.shape[-1])
     if LU is None:
         LU = torch.empty(input.shape, dtype=input.dtype, device=input.device)
-    else:
+    elif LU.shape != input.shape:
         LU.resize_(input.shape)
     if pivots is None:
         pivots = torch.empty((*batch_shape, k), device=input.device, dtype=torch.int32)
-    else:
+    elif pivots.shape != (*batch_shape, k):
         pivots.resize_((*batch_shape, k))
     if info is None:
         info = torch.empty(batch_shape, device=input.device, dtype=torch.int32)
-    else:
+    elif info.shape != batch_shape:
         info.resize_(batch_shape)
     return LU, pivots, info
 
@@ -92,7 +97,8 @@ def linalg_lu_factor_ex(input, *, pivot=True, check_errors=False):
     _check_linalg_lu_factor_ex_args(pivot, check_errors)
     _check_linalg_lu_factor_input(input, pivot)
 
-    input = input.contiguous()
+    if not input.is_contiguous():
+        input = input.contiguous()
     lu, pivots, info = _allocate_outputs(input, None, None, None)
     lu, pivots, info = _native_linalg_lu_factor_ex_out(
         input, pivot, check_errors, lu, pivots, info
@@ -137,7 +143,8 @@ def linalg_lu_factor_ex_out(
         LU, pivots, info, out
     )
 
-    input = input.contiguous()
+    if not input.is_contiguous():
+        input = input.contiguous()
     lu_out, pivots_out, info_out = _allocate_outputs(
         input, lu_out, pivots_out, info_out
     )

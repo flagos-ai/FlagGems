@@ -29,7 +29,7 @@ def greater_func(x, y):
 
 
 def greater(A, B):
-    logger.debug("GEMS_TSINGMICRO GREATER")
+    logger.debug("GEMS_TSINGMICRO_TX82 GREATER")
     return greater_func(A, B)
 
 

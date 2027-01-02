@@ -44,9 +44,13 @@ the ~5e-7 absolute error of a log subtraction would be amplified past the fp32
 tolerance of the operator.  ``log(x)`` itself is derived as ``log(alpha) + u``.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -322,6 +326,7 @@ def _sgg_strided_kernel(
 
 
 def standard_gamma_grad(self, output):
+    logger.debug("GEMS_METAX STANDARD_GAMMA_GRAD")
     a = self
     x = output
     if not a.is_floating_point() or not x.is_floating_point():

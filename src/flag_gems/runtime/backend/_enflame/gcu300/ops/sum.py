@@ -217,7 +217,7 @@ def sum_kernel(
 
 
 def sum(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM")
+    logger.debug("GEMS_ENFLAME_GCU300 SUM")
     if inp.dtype == torch.int64:
         inp = inp.to(torch.int32)
     if dtype == torch.int64:
@@ -252,7 +252,7 @@ def sum(inp, *, dtype=None):
 
 
 def sum_out(inp, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME SUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 SUM_OUT")
     if inp.dtype == torch.int64:
         inp = inp.to(torch.int32)
     if dtype == torch.int64:
@@ -288,7 +288,7 @@ def sum_out(inp, *, dtype=None, out):
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM_DIM")
+    logger.debug("GEMS_ENFLAME_GCU300 SUM_DIM")
     if dtype is None:
         dtype = inp.dtype
         if dtype is torch.bool:
@@ -338,7 +338,7 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
 
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME SUM_DIM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 SUM_DIM_OUT")
     if dtype is None:
         dtype = inp.dtype
         if dtype is torch.bool:

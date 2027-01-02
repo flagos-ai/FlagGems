@@ -43,14 +43,15 @@ flaggems-setup --list
 | :--- | :--- | :--- | :--- | :--- |
 | `nvidia-cuda128` | NVIDIA GPU (CUDA 12.8) | 3.12 | `CUDA` | FlagTree / Triton |
 | `nvidia-cuda133` | NVIDIA GPU (CUDA 13.3) | 3.12 | `CUDA` | FlagTree / Triton |
-| `ascend-cann900` | 华为昇腾 NPU (CANN 9.0.0) | 3.11 | `NPU` | FlagTree / Triton |
+| `ascend-cann900` | 华为昇腾 NPU (CANN 9.0.0) | 3.12 | `NPU` | FlagTree / Triton |
 | `ascend-cann850` | 华为昇腾 NPU (CANN 8.5.0) | 3.11 | `NPU` | FlagTree / Triton |
-| `hygon-dtk2604` | 海光 DCU (DTK) | 3.10 | 纯 Python / 扩展适配中 | Triton |
+| `hygon-dtk2604` | 海光 DCU (DTK 26.04) | 3.10 | 纯 Python / 扩展适配中 | FlagTree / Triton |
+| `hygon-dtk2610` | 海光 DCU (DTK 26.10) | 3.10 | 纯 Python / 扩展适配中 | FlagTree / Triton |
 | `metax-maca3810` | 沐曦 GPU (MACA 3.8.1) | 3.12 | 纯 Python | Triton |
 | `metax-maca3720` | 沐曦 GPU (MACA 3.7.2) | 3.12 | 纯 Python | Triton |
 | `mthreads-musa520` | 摩尔线程 GPU (MUSA 5.2.0) | 3.10 | `MUSA` | FlagTree / Triton |
 | `mthreads-musa436` | 摩尔线程 GPU (MUSA 4.3.6) | 3.10 | `MUSA` | FlagTree / Triton |
-| `enflame-tops1910` | 燧原 GCU (TopsRider 1.9.1) | 3.12 | `GCU` | Triton |
+| `enflame-tops1929` | 燧原 GCU (TopsRider 1.9.29) | 3.12 | `GCU` | Triton |
 | `cambricon-neuware472`| 寒武纪 MLU (Neuware 4.7.2)| 3.12 | `MLU` | Triton |
 | `cambricon-neuware443`| 寒武纪 MLU (Neuware 4.4.3)| 3.10 | `MLU` | Triton |
 | `iluvatar-corex450` | 天数智芯 GPU (BI-V) | 3.12 | `IX` | Triton |
@@ -85,6 +86,7 @@ flaggems-setup --list
 | :--- | :--- | :--- |
 | `USE_C_EXTENSION` | `1` | 激活 C++ 加速调度链路。开启后，在 `flag_gems.enable()` 时会优先通过 C++ 封装层进行 ATen 拦截派发，降低 Python 层的调度与参数解析开销。 |
 | | `0` 或 *(未设置)* | **默认值**：使用 Python 层的 ATen 调度分发。 |
+| `TRITON_HIP_USE_NEW_STREAM_PIPELINE` | `0` | 在海光 DCU 上，使用 `TRITON_HIP_USE_NEW_STREAM_PIPELINE=0 python app.py` 启动应用，可与 `conv2d` 和 `scaled_dot_product_attention` 的精度测试及基准测试使用相同的 HIP 流水线配置。FlagGems 不会自动为应用设置该变量。 |
 
 ### 2.3 多后端设备可见性隔离
 

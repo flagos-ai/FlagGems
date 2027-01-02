@@ -15,8 +15,10 @@ if VENDOR == "nvidia":
 else:
     _TEST_DTYPES = [torch.float32]
 
-# pivot=False is only supported on CUDA
-if DEVICE == "cuda":
+# pivot=False is only supported on CUDA.  On kunlunxin the torch build reports
+# device type "cuda", so gate on the vendor as well: the P800 benchmark/out
+# path is pivot-only (the out benchmark does not even forward a pivot kwarg).
+if DEVICE == "cuda" and VENDOR != "kunlunxin":
     _PIVOT_VALUES = [True, False]
 else:
     _PIVOT_VALUES = [True]
@@ -194,6 +196,14 @@ class LinalgLuBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = "input shape, pivot"
     DEFAULT_DTYPES = _TEST_DTYPES
 
+    def record_shapes(self, inp, *, pivot=True):
+        dims = "x".join(str(size) for size in inp.shape)
+        return {
+            "shape": list(inp.shape),
+            "pivot": pivot,
+            "baseline_key": f"{dims}_pivot{pivot}",
+        }
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = LU_SHAPES
 
@@ -205,6 +215,14 @@ class LinalgLuBenchmark(base.Benchmark):
                 yield inp, {"pivot": pivot}
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::linalg_lu; the native baseline "
+        "falls through to a CPU fallback / inner Triton kernel that cannot run "
+        "on the device, so there is no native baseline"
+    ),
+)
 @pytest.mark.linalg_lu
 def test_linalg_lu():
     bench = LinalgLuBenchmark(
@@ -227,8 +245,17 @@ class LinalgLuOutBenchmark(base.Benchmark):
         for inp_shape in self.shapes:
             inp_shape = tuple(inp_shape)
             for pivot in _PIVOT_VALUES:
-                if pivot and VENDOR != "ascend":
-                    # out variant for pivot=True already covered by main benchmark
+                # The out variant for pivot=True is covered by the main
+                # benchmark.  enflame GCU has no pivot=False kernel, so its
+                # _PIVOT_VALUES is [True] only and skipping that pivot leaves an
+                # empty case list, which makes the result table raise IndexError
+                # before any case is measured.  Keep the single pivot for
+                # enflame; every other vendor keeps the original skip so its
+                # case list is unchanged.
+                # kunlunxin has no pivot=False path either (its P800 kernels are
+                # pivot-only), so its _PIVOT_VALUES is also [True]; the same
+                # empty-case-list problem applies, so it keeps pivot=True too.
+                if pivot and VENDOR not in ("ascend", "enflame", "kunlunxin"):
                     continue
                 m, n = inp_shape[-2], inp_shape[-1]
                 k = min(m, n)
@@ -240,6 +267,17 @@ class LinalgLuOutBenchmark(base.Benchmark):
                 yield inp, {"out": (P, L, U)}
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame", "kunlunxin"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::linalg_lu; the native baseline "
+        "falls through to a CPU fallback / inner Triton kernel that cannot run "
+        "on the device, so there is no native baseline.  On kunlunxin P800, "
+        "torch.linalg.lu also executes on the CPU (aten::linalg_lu.out_fallback_cpu), "
+        "so per the batch performance policy the whole operator is compared with "
+        "the H800 baseline instead."
+    ),
+)
 @pytest.mark.linalg_lu_out
 def test_linalg_lu_out():
     bench = LinalgLuOutBenchmark(
@@ -247,6 +285,10 @@ def test_linalg_lu_out():
         torch_op=_torch_lu,
         dtypes=_TEST_DTYPES,
     )
-    if VENDOR == "ascend":
+    # The candidate implementation must be given explicitly: the base class
+    # otherwise measures torch_op, and this vendor's aten::linalg_lu has no
+    # PrivateUse1 kernel, so the measurement would fall back to the CPU instead
+    # of the Triton implementation.
+    if VENDOR in ("ascend", "enflame", "kunlunxin"):
         bench.gems_op = flag_gems.linalg_lu_out
     bench.run()

@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -122,8 +123,9 @@ def get_higher_dtype(a, b):
             return a
 
 
+@matrix_contract(2)
 def mm(a, b):
-    logger.debug("GEMS_ENFLAME MM")
+    logger.debug("GEMS_ENFLAME_GCU300 MM")
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
@@ -168,7 +170,7 @@ def mm(a, b):
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """bf16 x bf16 -> fp32 GEMM for MoE router gate. weight shape: (N, K)."""
-    logger.debug("GEMS_ENFLAME ROUTER_GEMM")
+    logger.debug("GEMS_ENFLAME_GCU300 ROUTER_GEMM")
     if x.stride(0) > 1 and x.stride(1) > 1:
         x = x.contiguous()
     M, K = x.shape
@@ -204,8 +206,9 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return c
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
-    logger.debug("GEMS_ENFLAME MM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 MM_OUT")
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
         a = a.contiguous()

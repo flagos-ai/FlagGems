@@ -28,22 +28,11 @@ permissions:
 
 jobs:
   sync:
-    strategy:
-      matrix:
-        include:
-          - job_name: sync-to-gitcode
-            remote: gitcode.com
-            repository: FlagGems
-            branch: master
-          - job_name: sync-to-gitlink
-            remote: code.gitlink.org.cn
-            repository: FlagGems
-            branch: master
-    name: ${{ matrix.job_name }}
-    uses: flagos-ai/build-infra/.github/workflows/sync-to-remote.yaml@main
+    name: sync-to-gitcode
+    uses: flagos-ai/build-infra/.github/workflows/sync-to-remote.yaml@82646106a1448ae4b50e2218728ccb28b0c5f231 # main
     with:
-      remote: ${{ matrix.remote }}
-      repository: ${{ matrix.repository }}
-      branch: ${{ matrix.branch }}
+      remote: gitcode.com
+      repository: FlagGems
+      branch: master
     secrets:
       GITCODE_SSH_KEY: ${{ secrets.GITCODE_SSH_KEY }}

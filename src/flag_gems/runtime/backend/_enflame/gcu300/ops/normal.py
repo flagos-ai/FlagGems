@@ -77,7 +77,7 @@ def normal_distribution(shape, device, *, generator=None):
 
 
 def normal_tensor_tensor(mean, std, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_TENSOR_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU300 NORMAL_TENSOR_TENSOR")
     shape = broadcast_shapes([mean.shape, std.shape])
     device = mean.device
     out = normal_distribution(shape, device, generator=generator)
@@ -85,7 +85,7 @@ def normal_tensor_tensor(mean, std, *, generator=None):
 
 
 def normal_tensor_float(mean, std, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_TENSOR_FLOAT")
+    logger.debug("GEMS_ENFLAME_GCU300 NORMAL_TENSOR_FLOAT")
     shape = mean.shape
     device = mean.device
     out = normal_distribution(shape, device, generator=generator)
@@ -93,7 +93,7 @@ def normal_tensor_float(mean, std, *, generator=None):
 
 
 def normal_float_tensor(mean, std, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_FLOAT_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU300 NORMAL_FLOAT_TENSOR")
     shape = std.shape
     device = std.device
     out = normal_distribution(shape, device, generator=generator)
@@ -101,7 +101,7 @@ def normal_float_tensor(mean, std, *, generator=None):
 
 
 def normal_(self, mean=0, std=1, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_")
+    logger.debug("GEMS_ENFLAME_GCU300 NORMAL_")
     shape = self.shape
     device = self.device
     out = normal_distribution(shape, device, generator=generator)

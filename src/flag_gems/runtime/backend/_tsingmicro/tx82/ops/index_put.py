@@ -581,7 +581,7 @@ _index_put_func = IndexPutFunction()
 
 
 def index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_TSINGMICRO INDEX_PUT")
+    logger.debug("GEMS_TSINGMICRO_TX82 INDEX_PUT")
 
     out = inp.clone()
     return index_put_(out, indices, values, accumulate)
@@ -589,7 +589,7 @@ def index_put(inp, indices, values, accumulate=False):
 
 @log_args
 def index_put_(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_TSINGMICRO INDEX_PUT_")
+    logger.debug("GEMS_TSINGMICRO_TX82 INDEX_PUT_")
 
     indices = list(indices)
 

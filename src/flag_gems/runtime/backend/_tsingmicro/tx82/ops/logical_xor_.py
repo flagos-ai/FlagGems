@@ -31,6 +31,6 @@ def logical_xor_func_(x, y):
 
 
 def logical_xor_(A, B):
-    logger.debug("GEMS_TSINGMICRO LOGICAL_XOR_")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOGICAL_XOR_")
     logical_xor_func_(A, B, out0=A)
     return A

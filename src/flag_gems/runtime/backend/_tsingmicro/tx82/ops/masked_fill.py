@@ -32,7 +32,7 @@ def masked_fill_kernel(inp, expand_mask, value):
 
 
 def masked_fill(inp, mask, value):
-    logger.debug("GEMS_TSINGMICRO MASKED_FILL")
+    logger.debug("GEMS_TSINGMICRO_TX82 MASKED_FILL")
     assert (
         (torch.is_tensor(value) and value.ndim == 0)
         or isinstance(value, int)
@@ -56,7 +56,7 @@ def masked_fill(inp, mask, value):
 
 
 def masked_fill_(inp, mask, value):
-    logger.debug("GEMS_TSINGMICRO MASKED_FILL_")
+    logger.debug("GEMS_TSINGMICRO_TX82 MASKED_FILL_")
     assert (
         (torch.is_tensor(value) and value.ndim == 0)
         or isinstance(value, int)

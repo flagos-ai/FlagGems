@@ -14,11 +14,13 @@
 
 import logging
 import math
+import struct
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.full import full_func, full_func_fp64
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.shape_utils import volume
@@ -134,10 +136,19 @@ def full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=N
             dtype = torch.int64
         else:
             dtype = torch.get_default_dtype()
-    else:
-        fill_value = check_dtype(fill_value, dtype, device)
+    fill_value = check_dtype(fill_value, dtype, device)
 
     out = torch.empty(size, device=device, dtype=dtype)
-    N = volume(size)
 
+    if isinstance(fill_value, torch.Tensor):
+        return full_func(out, fill_value, out0=out)
+    if dtype == torch.float64:
+        # A python float scalar reaches the Triton kernel marshalled as fp32,
+        # losing fp64-only bits (1.0000000000001 -> 1.0). Pass the exact bit
+        # pattern as an int64 and bitcast inside the kernel, matching
+        # flag_gems.ops.full.
+        bits = struct.unpack("q", struct.pack("d", float(fill_value)))[0]
+        return full_func_fp64(out, bits, out0=out)
+
+    N = volume(size)
     return full_(out, N, dtype, device, fill_value)

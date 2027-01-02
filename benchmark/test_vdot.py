@@ -17,7 +17,7 @@ from typing import Generator
 import pytest
 import torch
 
-from . import base, consts
+from . import base, consts, utils
 
 
 class VdotBenchmark(base.BlasBenchmark):
@@ -33,8 +33,8 @@ class VdotBenchmark(base.BlasBenchmark):
 @pytest.mark.vdot
 def test_vdot():
     def vdot_input_fn(m, cur_dtype, device):
-        inp1 = torch.randn([m], dtype=cur_dtype, device=device)
-        inp2 = torch.randn([m], dtype=cur_dtype, device=device)
+        inp1 = utils.randn([m], dtype=cur_dtype, device=device)
+        inp2 = utils.randn([m], dtype=cur_dtype, device=device)
         yield inp1, inp2
 
     bench = VdotBenchmark(

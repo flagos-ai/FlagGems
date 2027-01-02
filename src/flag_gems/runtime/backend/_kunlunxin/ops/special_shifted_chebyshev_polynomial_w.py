@@ -61,16 +61,19 @@ def _shifted_chebyshev_polynomial_w(x, n):
     x_f32 = x.to(tl.float32)
     n_int = n.to(tl.int32)
 
-    wkm2 = x_f32 * 0.0 + 1.0  # W_0
+    # Keep the degree-0/negative-degree arms as literals: building W_0 as
+    # `x * 0 + 1` turns a non-finite x into NaN and poisons every later degree
+    # through the `-wkm2` term, while ATen returns 1.0 (n = 0) / 0.0 (n < 0).
+    wkm2 = tl.full(x_f32.shape, 1.0, tl.float32)  # W_0
     wkm1 = 4.0 * x_f32 - 1.0  # W_1
-    result = tl.where(n_int == 0, wkm2, tl.where(n_int == 1, wkm1, x_f32 * 0.0))
+    result = tl.where(n_int == 0, wkm2, tl.where(n_int == 1, wkm1, 0.0))
 
     for k in tl.static_range(2, _MAX_POLY_DEGREE + 1):
         wk = tl.fma(4.0 * x_f32 - 2.0, wkm1, -wkm2)
         result = tl.where(n_int == k, wk, result)
         wkm2, wkm1 = wkm1, wk
 
-    result = tl.where(n_int < 0, x_f32 * 0.0, result)
+    result = tl.where(n_int < 0, 0.0, result)
     return result.to(x.dtype)
 
 
@@ -83,16 +86,16 @@ def _shifted_chebyshev_polynomial_w_scalar_n(x, n):
     n_int = n.to(tl.int32)
 
     coeff = 4.0 * x_f32 - 2.0
-    wkm2 = x_f32 * 0.0 + 1.0  # W_0
+    wkm2 = tl.full(x_f32.shape, 1.0, tl.float32)  # W_0
     wkm1 = 4.0 * x_f32 - 1.0  # W_1
-    result = tl.where(n_int == 0, wkm2, tl.where(n_int == 1, wkm1, x_f32 * 0.0))
+    result = tl.where(n_int == 0, wkm2, tl.where(n_int == 1, wkm1, 0.0))
 
     for k in tl.static_range(2, _MAX_POLY_DEGREE + 1):
         wk = tl.fma(coeff, wkm1, -wkm2)
         result = tl.where(n_int == k, wk, result)
         wkm2, wkm1 = wkm1, wk
 
-    result = tl.where(n_int < 0, x_f32 * 0.0, result)
+    result = tl.where(n_int < 0, 0.0, result)
     return result.to(x.dtype)
 
 

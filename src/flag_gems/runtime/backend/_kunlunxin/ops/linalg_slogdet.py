@@ -201,6 +201,7 @@ def _kg_post_pad(W_ptr, sign_ptr, lad_ptr, n: tl.constexpr, P: tl.constexpr):
 
 
 def linalg_slogdet(A):
+    logger.debug("GEMS_KUNLUNXIN LINALG_SLOGDET")
     with torch_device_fn.device(A.device):
         """Return (sign, logabsdet) = torch.linalg.slogdet(A) for A: (*, n, n)."""
         assert A.dim() >= 2 and A.shape[-1] == A.shape[-2], "A must be square"

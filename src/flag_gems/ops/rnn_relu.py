@@ -28,10 +28,19 @@ logger = logging.getLogger(__name__)
 _CHUNK = 64
 
 
+def _metax_prune_configs(configs, named_args, **kwargs):
+    """Keep the 64-element tile on MetaX (larger blocks spill past 4 KB/thread)."""
+    if runtime.device.vendor_name != "metax":
+        return configs
+    kept = [c for c in configs if c.kwargs.get("BLOCK_SIZE", 0) <= 64]
+    return kept or configs[:1]
+
+
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("rnn_relu"),
     key=["seq_len", "input_size", "hidden_size"],
+    prune_configs_by={"early_config_prune": _metax_prune_configs},
 )
 @triton.jit
 def rnn_relu_forward_kernel(

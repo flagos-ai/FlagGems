@@ -1,10 +1,26 @@
 import logging
+import math
 from collections import namedtuple
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.linalg_lu_factor_ex import _LU_BWD_BLOCK
+from flag_gems.ops.linalg_lu_factor_ex import (
+    _linalg_lu_factor_ex_impl as _generic_lu_factor_ex_impl,
+)
+from flag_gems.ops.linalg_lu_factor_ex import (
+    _lu_factor_ex_assemble_tall_kernel,
+    _lu_factor_ex_assemble_wide_kernel,
+    _lu_factor_ex_batched_matmul,
+    _lu_factor_ex_combine,
+    _lu_factor_ex_permute,
+    _lu_factor_ex_unpack_kernel,
+)
+from flag_gems.ops.linalg_solve_triangular import linalg_solve_triangular
+from flag_gems.ops.tril import tril
+from flag_gems.ops.triu import triu
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -306,6 +322,201 @@ def _linalg_lu_factor_ex_impl(input, *, pivot=True, LU=None, pivots=None, info=N
 # ---------------------------------------------------------------------------
 
 
+def linalg_lu_factor_ex_backward(grad, LU, pivots, *, pivot=True):
+    """First-order gradient of compact LU factorization w.r.t. ``A``.
+
+    Mirrors ``FunctionsManual::lu_factor_ex_backward``:
+    unpack ``(P, L, U)`` from ``(LU, pivots)``, split the incoming gradient
+    into ``L_grad = grad[..., :, :k]`` and ``U_grad = grad[..., :k, :]``, then
+    evaluate the square / wide / tall branch of ``linalg_lu_backward``.  All
+    matrix products and triangular solves are FlagGems Triton kernels.
+    """
+    if grad is None:
+        return None
+
+    logger.debug("GEMS_ASCEND LINALG_LU_FACTOR_EX_BACKWARD")
+    LU = LU.contiguous()
+    grad = grad.contiguous()
+    *batch_shape, m, n = LU.shape
+    k = min(m, n)
+    batch = math.prod(batch_shape)
+    device = LU.device
+    dtype = LU.dtype
+
+    # Explicit L (m, k) and U (k, n) factors.
+    L = torch.empty((batch, m, k), dtype=dtype, device=device)
+    U = torch.empty((batch, k, n), dtype=dtype, device=device)
+    lu_flat = LU.reshape(batch, m, n)
+    with torch_device_fn.device(device):
+        _lu_factor_ex_unpack_kernel[
+            (
+                batch,
+                triton.cdiv(max(m, k), _LU_BWD_BLOCK),
+                triton.cdiv(max(n, k), _LU_BWD_BLOCK),
+            )
+        ](
+            lu_flat,
+            L,
+            U,
+            m,
+            n,
+            k,
+            lu_flat.stride(0),
+            lu_flat.stride(1),
+            lu_flat.stride(2),
+            L.stride(0),
+            L.stride(1),
+            L.stride(2),
+            U.stride(0),
+            U.stride(1),
+            U.stride(2),
+            BLOCK_M=_LU_BWD_BLOCK,
+            BLOCK_N=_LU_BWD_BLOCK,
+            num_warps=4,
+        )
+
+    L = L.reshape(*batch_shape, m, k)
+    U = U.reshape(*batch_shape, k, n)
+    Lh = L.mT.contiguous()  # (..., k, m)
+    Uh = U.mT.contiguous()  # (..., n, k)
+
+    L_grad = grad[..., :, :k]
+    U_grad = grad[..., :k, :]
+
+    if m == n:
+        # A_grad = P L^{-H} [tril(L^H L_grad, -1) + triu(U_grad U^H)] U^{-H}
+        L_grad = L_grad.contiguous()
+        U_grad = U_grad.contiguous()
+        prod_l = _lu_factor_ex_batched_matmul(Lh, L_grad)
+        prod_u = _lu_factor_ex_batched_matmul(U_grad, Uh)
+        a_grad = _lu_factor_ex_combine(prod_l, prod_u, 0)
+        a_grad = linalg_solve_triangular(Uh, a_grad, upper=False, left=False)
+        a_grad = linalg_solve_triangular(
+            Lh, a_grad, upper=True, left=True, unitriangular=True
+        )
+    elif m < n:
+        # Wide case: A1 = L^{-H} [U1_grad + (L^H L_grad o 1_L - U_grad U^H o
+        # 1_U) U1^{-H}], A2 = L^{-H} U2_grad.
+        U1 = U[..., :, :k]
+        L_grad = L_grad.contiguous()
+        prod_l = _lu_factor_ex_batched_matmul(Lh, L_grad)
+        prod_u = _lu_factor_ex_batched_matmul(triu(U_grad), Uh)
+        a_grad = linalg_solve_triangular(
+            U1.mT.contiguous(),
+            _lu_factor_ex_combine(prod_l, prod_u, 1),
+            upper=False,
+            left=False,
+        )
+        assembled = torch.empty((batch, m, n), dtype=dtype, device=device)
+        grad_flat = grad.reshape(batch, m, n)
+        a_flat = a_grad.reshape(batch, m, k)
+        with torch_device_fn.device(device):
+            _lu_factor_ex_assemble_wide_kernel[
+                (
+                    batch,
+                    triton.cdiv(m, _LU_BWD_BLOCK),
+                    triton.cdiv(n, _LU_BWD_BLOCK),
+                )
+            ](
+                a_flat,
+                grad_flat,
+                assembled,
+                m,
+                n,
+                k,
+                a_flat.stride(0),
+                a_flat.stride(1),
+                a_flat.stride(2),
+                grad_flat.stride(0),
+                grad_flat.stride(1),
+                grad_flat.stride(2),
+                assembled.stride(0),
+                assembled.stride(1),
+                assembled.stride(2),
+                BLOCK_M=_LU_BWD_BLOCK,
+                BLOCK_N=_LU_BWD_BLOCK,
+                num_warps=4,
+            )
+        a_grad = linalg_solve_triangular(
+            Lh,
+            assembled.reshape(*batch_shape, m, n),
+            upper=True,
+            left=True,
+            unitriangular=True,
+        )
+    else:
+        # Tall case: A1 = L1^{-1} (U_grad U^H o 1_U - L^H L_grad o 1_L),
+        # A2 = L2_grad U^{-H}.
+        L1 = L[..., :k, :]
+        prod_u = _lu_factor_ex_batched_matmul(U_grad, Uh)
+        prod_l = _lu_factor_ex_batched_matmul(Lh, tril(L_grad, -1))
+        a_grad = linalg_solve_triangular(
+            L1.mT.contiguous(),
+            _lu_factor_ex_combine(prod_u, prod_l, 2),
+            upper=True,
+            left=True,
+            unitriangular=True,
+        )
+        assembled = torch.empty((batch, m, n), dtype=dtype, device=device)
+        grad_flat = grad.reshape(batch, m, n)
+        a_flat = a_grad.reshape(batch, k, k)
+        with torch_device_fn.device(device):
+            _lu_factor_ex_assemble_tall_kernel[
+                (
+                    batch,
+                    triton.cdiv(m, _LU_BWD_BLOCK),
+                    triton.cdiv(n, _LU_BWD_BLOCK),
+                )
+            ](
+                a_flat,
+                grad_flat,
+                assembled,
+                m,
+                n,
+                k,
+                a_flat.stride(0),
+                a_flat.stride(1),
+                a_flat.stride(2),
+                grad_flat.stride(0),
+                grad_flat.stride(1),
+                grad_flat.stride(2),
+                assembled.stride(0),
+                assembled.stride(1),
+                assembled.stride(2),
+                BLOCK_M=_LU_BWD_BLOCK,
+                BLOCK_N=_LU_BWD_BLOCK,
+                num_warps=4,
+            )
+        a_grad = linalg_solve_triangular(
+            Uh,
+            assembled.reshape(*batch_shape, m, n),
+            upper=False,
+            left=False,
+        )
+
+    if pivot:
+        a_grad = _lu_factor_ex_permute(a_grad, pivots, batch, m, n)
+    else:
+        a_grad = a_grad.contiguous()
+    return a_grad.reshape(*batch_shape, m, n)
+
+
+class _LinalgLUFactorExBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, pivot):
+        res = _generic_lu_factor_ex_impl(input, pivot=pivot)
+        lu, pivots, info = res.LU, res.pivots, res.info
+        ctx.save_for_backward(lu, pivots)
+        ctx.pivot = pivot
+        ctx.mark_non_differentiable(pivots, info)
+        return lu, pivots, info
+
+    @staticmethod
+    def backward(ctx, grad_lu, grad_pivots, grad_info):
+        lu, pivots = ctx.saved_tensors
+        return linalg_lu_factor_ex_backward(grad_lu, lu, pivots, pivot=ctx.pivot), None
+
+
 def _check_lu_factor_errors(info):
     """Raise RuntimeError if any batch element has a zero/NaN pivot."""
     failed = info != 0
@@ -331,8 +542,15 @@ def _check_linalg_lu_factor_ex_args(pivot, check_errors):
 def linalg_lu_factor_ex(input, *, pivot=True, check_errors=False):
     logger.debug("GEMS_ASCEND LINALG_LU_FACTOR_EX")
     _check_linalg_lu_factor_ex_args(pivot, check_errors)
-
-    res = _linalg_lu_factor_ex_impl(input, pivot=pivot)
+    if (
+        torch.is_grad_enabled()
+        and isinstance(input, torch.Tensor)
+        and input.requires_grad
+    ):
+        lu, pivots, info = _LinalgLUFactorExBackward.apply(input, pivot)
+        res = LinalgLUFactorExResult(lu, pivots, info)
+    else:
+        res = _linalg_lu_factor_ex_impl(input, pivot=pivot)
 
     if check_errors:
         _check_lu_factor_errors(res.info)

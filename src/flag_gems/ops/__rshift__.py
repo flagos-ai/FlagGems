@@ -23,6 +23,10 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
+def _is_fp8(t):
+    return t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _rshift_tensor_kernel(value, shift):
@@ -38,6 +42,8 @@ def _rshift_scalar_kernel(value, shift):
 def __rshift__(self: torch.Tensor, other, *, out=None) -> torch.Tensor:
     """Apply arithmetic or logical right shift for tensor and scalar operands."""
     logger.debug("GEMS RSHIFT")
+    if _is_fp8(self):
+        raise NotImplementedError("__rshift__ is not implemented for fp8 inputs")
     kernel = _rshift_tensor_kernel if torch.is_tensor(other) else _rshift_scalar_kernel
     if out is None:
         return kernel(self, other)
@@ -48,6 +54,8 @@ def __rshift__(self: torch.Tensor, other, *, out=None) -> torch.Tensor:
 def __rshift___out(self: torch.Tensor, other, *, out) -> torch.Tensor:
     """Apply arithmetic or logical right shift for tensor and scalar operands (out variant)."""
     logger.debug("GEMS RSHIFT_OUT")
+    if _is_fp8(self):
+        raise NotImplementedError("__rshift__ is not implemented for fp8 inputs")
     kernel = _rshift_tensor_kernel if torch.is_tensor(other) else _rshift_scalar_kernel
     kernel(self, other, out0=out)
     return out

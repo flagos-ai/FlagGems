@@ -56,8 +56,16 @@ else:
 
 
 def _maybe_move_to_cpu(res, ref):
+    if not isinstance(res, torch.Tensor) or not isinstance(ref, torch.Tensor):
+        return res, ref
     if res.device.type == "cpu" or ref.device.type == "cpu":
         return res, ref
+    # The XPU xdnn eq wrapper and Ascend aclnnIsClose do not support complex
+    # inputs, so compare complex results on CPU where torch.testing works.
+    if runtime.device.vendor_name in ("kunlunxin", "ascend") and (
+        res.is_complex() or ref.is_complex()
+    ):
+        return res.cpu(), ref.cpu()
 
     required = res.numel() * res.element_size()
 
@@ -77,7 +85,9 @@ def _maybe_move_to_cpu(res, ref):
     return res, ref
 
 
-def assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
+def assert_close(
+    res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4, *, rtol=None
+):
     if dtype is None:
         dtype = torch.float32
     assert res.dtype == dtype
@@ -88,11 +98,24 @@ def assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
         # upcast both sides to fp32 for the comparison.
         res = res.to(torch.float32)
         ref = ref.to(torch.float32)
-    rtol = RESOLUTION[dtype]
+    if rtol is None:
+        rtol = RESOLUTION[dtype]
     torch.testing.assert_close(
         res, ref, atol=atol * reduce_dim, rtol=rtol, equal_nan=equal_nan
     )
 
 
 def assert_equal(res, ref, equal_nan=False):
+    res, ref = _maybe_move_to_cpu(res, ref)
+    if (
+        isinstance(res, torch.Tensor)
+        and isinstance(ref, torch.Tensor)
+        and res.dtype == ref.dtype
+        and res.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    ):
+        # Some backends (e.g. MUSA muDNN) do not implement an fp8 EQ kernel;
+        # fp8 values are exactly representable in fp32, so upcast both sides
+        # for the equality comparison (same as assert_close above).
+        res = res.to(torch.float32)
+        ref = ref.to(torch.float32)
     torch.testing.assert_close(res, ref, atol=0, rtol=0, equal_nan=equal_nan)

@@ -35,9 +35,13 @@ Both last-dim kernels take an EVEN constexpr that drops all masks and the
 `other` operand when the tile covers the data exactly.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _CACHE_MAX_K = 4096  # whole-K row tile resident in UB up to this K
 _LANE_BLOCK_K = 1024  # verified UB-feasible 1D tile for the strided path
@@ -156,6 +160,7 @@ def _group_stride(shape, strides, start, stop):
 
 
 def log_softmax_backward_data(grad_output, output, dim, input_dtype):
+    logger.debug("GEMS_ASCEND LOG_SOFTMAX_BACKWARD_DATA")
     shape = output.shape
     ndim = output.dim()
     d = dim + ndim if dim < 0 else dim

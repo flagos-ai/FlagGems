@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.erfinv_ import erfinv_func
+
 logger = logging.getLogger(__name__)
 
 
@@ -30,6 +32,7 @@ def _special_erfinv_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr)
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    out = tl.load(out_ptr + offsets, mask=mask, other=0.0)
     xf = x.to(tl.float32)
 
     one = 1.0
@@ -76,7 +79,7 @@ def _special_erfinv_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr)
     res = tl.where(mask_pos1, inf_vec, res)
     res = tl.where(mask_neg1, -inf_vec, res)
 
-    y = res.to(x.dtype)
+    y = res.to(out.dtype)
     tl.store(out_ptr + offsets, y, mask=mask)
 
 
@@ -85,7 +88,11 @@ def _launch_special_erfinv_kernel(x: torch.Tensor, out: torch.Tensor):
     assert (
         x.numel() == out.numel()
     ), "Input and output must have the same number of elements"
-    assert x.dtype == out.dtype, "Input and output must have the same dtype"
+    # Integral inputs compute in the kernel at float32 and store into a float32
+    # out buffer (ATen INT_TO_FLOAT promotion); float inputs must match out.
+    assert x.dtype == out.dtype or (
+        not x.is_floating_point() and out.dtype == torch.float32
+    ), "Input and output must have the same dtype"
     n_elements = x.numel()
     # Standard block size for element-wise kernel
     BLOCK_SIZE = 1024
@@ -98,13 +105,20 @@ def _launch_special_erfinv_kernel(x: torch.Tensor, out: torch.Tensor):
     )
 
 
+def _erfinv_output_dtype(x: torch.Tensor) -> torch.Tensor:
+    """ATen promotes integral inputs to the default float dtype for erfinv
+    (torch.special.erfinv(int8) -> float32); writing the result back into the
+    integer dtype would truncate erfinv(1)=inf into garbage."""
+    return torch.float32 if not x.is_floating_point() else x.dtype
+
+
 def special_erfinv(x: torch.Tensor):
     """Special erfinv function"""
     logger.debug("GEMS SPECIAL_ERFINV")
     x_in = x
     if not x_in.is_contiguous():
         x_in = x_in.contiguous()
-    out = torch.empty_like(x_in)
+    out = torch.empty(x_in.shape, dtype=_erfinv_output_dtype(x_in), device=x_in.device)
     _launch_special_erfinv_kernel(x_in, out)
     # Match original shape/strides of input if needed
     if out.shape != x.shape or out.stride() != x.stride():
@@ -118,8 +132,6 @@ def special_erfinv_out(x: torch.Tensor, out: torch.Tensor):
     # Resize out to match input shape if necessary
     if out.shape != x.shape:
         out.resize_(x.shape)
-    # Ensure dtype matches input dtype for aten out semantics
-    assert out.dtype == x.dtype, "out tensor must have the same dtype as input"
     x_in = x if x.is_contiguous() else x.contiguous()
     if out.is_contiguous():
         _launch_special_erfinv_kernel(x_in, out)
@@ -132,15 +144,12 @@ def special_erfinv_out(x: torch.Tensor, out: torch.Tensor):
 
 
 def special_erfinv_(x: torch.Tensor):
-    """Special erfinv_ in-place function"""
+    """Special erfinv_ in-place function.
+
+    special_erfinv is an alias of erfinv; use the shared libdevice
+    kernel rather than the polynomial approximation, which is both slower and
+    unnecessary for this in-place path.  This mirrors erfinv_ exactly.
+    """
     logger.debug("GEMS SPECIAL_ERFINV_")
-    original_shape = x.shape
-    original_stride = x.stride()
-    x_in = x if x.is_contiguous() else x.contiguous()
-    tmp = torch.empty_like(x_in)
-    _launch_special_erfinv_kernel(x_in, tmp)
-    x.copy_(tmp)
-    # Restore original shape and stride if needed
-    if x.shape != original_shape or x.stride() != original_stride:
-        x = x.reshape(original_shape).as_strided(original_shape, original_stride)
+    erfinv_func(x, out0=x)
     return x

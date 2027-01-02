@@ -7,6 +7,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import copy_to
 
 logger = logging.getLogger(__name__)
 
@@ -90,12 +91,14 @@ _TLE_CTYPE = {
 _TLE_CACHE = {}
 
 
-# # `_nz_count_kernel`'s tail mask is unreliable on this backend: for a partial
+# `_nz_count_kernel`'s tail mask is unreliable on this backend: for a partial
 # last block the `(w != 0) & (cols < n)` predicate is *not* applied (measured
 # on (200,300) int16: partial[last] == 128 with only 96 valid lanes, i.e. the
-# full tile is counted, and OOB lanes read live heap data).  The count is
-# therefore produced by a `tle.raw` payload with exact C bounds instead
-# (payload/src/nz_cnt_*.xpu -> payload/obj/nonzero.o, entry `nz_cnt_<tag>`).
+# full tile is counted, and OOB lanes read live heap data).  The kernel now
+# clamps its addresses instead of masking them, so the generic fallback is
+# exact; the `tle.raw` payload (payload/src/nz_cnt_*.xpu ->
+# payload/obj/nonzero.o, entry `nz_cnt_<tag>`) remains the fast path with
+# exact C bounds.
 def _tle_payload_obj():
     """Absolute path of the packed, secrecy-hardened payload object.
 
@@ -117,7 +120,6 @@ def _tle_payload_obj():
     )
 
 
-@libentry()
 @triton.jit
 def _nz_scan16_kernel(pcount, prefix, total, NW: tl.constexpr):
     """Exclusive scan over the payload's stride-16 padded per-worker counts.
@@ -206,17 +208,48 @@ def _nz_plan(n_elements):
     return tile, k, grid, chunk
 
 
+@triton.jit
+def _nz_is_nonzero(value, IS_FLOAT: tl.constexpr):
+    """Nonzero test matching torch's ``value != 0``.
+
+    The XPU float compare treats ``-0.0`` as non-zero (measured: ``w != 0``
+    returns True for ``-0.0`` bit patterns), so floating inputs test the
+    magnitude bits after widening to fp32 instead.
+    """
+    if IS_FLOAT:
+        if value.dtype == tl.float64:
+            return (value.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF) > 0
+        bits = value.to(tl.float32).to(tl.int32, bitcast=True)
+        # The mask leaves a non-negative int32; `> 0` avoids the XPU
+        # `== 0`/`!= 0` fold that turns back into a float compare on bf16.
+        return (bits & 2147483647) > 0
+    return value != 0
+
+
 @libentry()
 @triton.jit
-def _nz_count_kernel(inp, partial, n_elements, TILE: tl.constexpr, K: tl.constexpr):
+def _nz_count_kernel(
+    inp,
+    partial,
+    n_elements,
+    TILE: tl.constexpr,
+    K: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
+):
     pid = ext.program_id(0)
     base = pid * (TILE * K)
     acc = tl.zeros([TILE], dtype=tl.int32)
     for k in range(K):
         cols = base + k * TILE + tl.arange(0, TILE)
         m = cols < n_elements
-        w = tl.load(inp + cols, mask=m, other=0)
-        acc += ((w != 0) & m).to(tl.int32)
+        # A masked load is unreliable on this backend for a partial last tile:
+        # the out-of-range lanes are still counted (they read live heap data),
+        # so e.g. n=96000 counts the 4096-lane tail instead of its 1792 valid
+        # lanes.  Clamp every address into the tensor and zero the duplicate
+        # lanes instead, which keeps all accesses in bounds and exact.
+        w = tl.load(inp + tl.minimum(cols, n_elements - 1))
+        w = tl.where(m, w, 0)
+        acc += _nz_is_nonzero(w, IS_FLOAT).to(tl.int32)
     tl.store(partial + pid, tl.sum(acc, axis=0))
 
 
@@ -225,7 +258,8 @@ def _nz_count_kernel(inp, partial, n_elements, TILE: tl.constexpr, K: tl.constex
 def _nz_scan_kernel(partial, prefix, total, nblk: tl.constexpr, PBLOCK: tl.constexpr):
     i = tl.arange(0, PBLOCK)
     m = i < nblk
-    c = tl.load(partial + i, mask=m, other=0)
+    c = tl.load(partial + tl.minimum(i, nblk - 1))
+    c = tl.where(m, c, 0)
     tl.store(prefix + i, tl.cumsum(c, axis=0) - c, mask=m)
     tl.store(total, tl.sum(c, axis=0).to(tl.int64))
 
@@ -233,7 +267,14 @@ def _nz_scan_kernel(partial, prefix, total, nblk: tl.constexpr, PBLOCK: tl.const
 @libentry()
 @triton.jit
 def _nz_write_kernel(
-    inp, prefix, ws, n_elements, size, TILE: tl.constexpr, K: tl.constexpr
+    inp,
+    prefix,
+    ws,
+    n_elements,
+    size,
+    TILE: tl.constexpr,
+    K: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
 ):
     """Compact the flat linear indices of the non-zero lanes into ``ws``.
 
@@ -248,8 +289,9 @@ def _nz_write_kernel(
     for k in range(K):
         cols = base + k * TILE + tl.arange(0, TILE)
         m = cols < n_elements
-        w = tl.load(inp + cols, mask=m, other=0)
-        nz = (w != 0) & m
+        w = tl.load(inp + tl.minimum(cols, n_elements - 1))
+        w = tl.where(m, w, 0)
+        nz = _nz_is_nonzero(w, IS_FLOAT) & m
         loc = tl.cumsum(nz.to(tl.int32), axis=0) - 1
         rank = p + run + loc
         dest = tl.where(nz, rank, size + (cols - base)).to(tl.int64)
@@ -269,10 +311,11 @@ def _nz_delin_dim_kernel(
     folded onto the d=0 one, so every dimension but the first stores garbage),
     while the same arithmetic with *scalar kernel arguments* is exact.
     """
-    r = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    r = ext.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = r < nz
-    lin = tl.load(ws + r, mask=m, other=0)
-    tl.store(out + r * NDIM + D, (lin // T) % SH, mask=m)
+    lin = tl.load(ws + tl.minimum(r, nz - 1))
+    offset = r + D * tl.cast(nz, tl.int64)
+    tl.store(out + offset, (lin // T) % SH, mask=m)
 
 
 @libentry()
@@ -288,8 +331,9 @@ def nonzero_dense_flat_kernel(
     pid = ext.program_id(0)
     j = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = j < n_out
-    i = j // ndim
-    d = j % ndim
+    rows = n_out // ndim
+    i = j % rows
+    d = tl.minimum(j // rows, ndim - 1)
     stride_d = tl.load(strides + d)
     shape_d = tl.load(shape + d)
     coord = (i // stride_d) % shape_d
@@ -363,12 +407,26 @@ def nonzero_dense_flat_args_kernel(
     tl.store(out + j, coord, mask=mask)
 
 
+@libentry()
+@triton.jit
+def _complex_flags(parts, flags, n, BLOCK: tl.constexpr):
+    i = ext.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    j = tl.minimum(i, n - 1) * 2
+    real = _nz_is_nonzero(tl.load(parts + j), True)
+    imag = _nz_is_nonzero(tl.load(parts + j + 1), True)
+    tl.store(flags + i, real | imag, i < n)
+
+
 def _nz_mask_source(inp, n_elements):
     """Flat tensor whose `!= 0` mask matches ``inp != 0`` (complex-aware)."""
     view = inp.view(n_elements)
     if inp.dtype.is_complex:
-        real = torch.view_as_real(view)
-        return (real[..., 0] != 0) | (real[..., 1] != 0)
+        flags = torch.empty(n_elements, dtype=torch.bool, device=inp.device)
+        with torch_device_fn.device(inp.device):
+            _complex_flags[(triton.cdiv(n_elements, 1024),)](
+                torch.view_as_real(view), flags, n_elements, BLOCK=1024
+            )
+        return flags
     return view
 
 
@@ -379,12 +437,20 @@ def _count_plan(inp, n_elements):
     """
     src = _nz_mask_source(inp, n_elements)
     tile, k, grid, chunk = _nz_plan(n_elements)
-    partial = torch.empty(grid, dtype=torch.int32, device=inp.device)
-    prefix = torch.empty(grid, dtype=torch.int32, device=inp.device)
+    index_dtype = torch.int32 if n_elements < 2**31 else torch.int64
+    partial = torch.empty(grid, dtype=index_dtype, device=inp.device)
+    prefix = torch.empty(grid, dtype=index_dtype, device=inp.device)
     total = torch.empty((), dtype=torch.int64, device=inp.device)
     pblock = triton.next_power_of_2(grid)
     with torch_device_fn.device(inp.device):
-        _nz_count_kernel[(grid,)](src, partial, n_elements, TILE=tile, K=k)
+        _nz_count_kernel[(grid,)](
+            src,
+            partial,
+            n_elements,
+            TILE=tile,
+            K=k,
+            IS_FLOAT=src.dtype.is_floating_point,
+        )
         _nz_scan_kernel[(1,)](partial, prefix, total, nblk=grid, PBLOCK=pblock)
     return int(total.item()), (tile, k, grid, chunk, prefix)
 
@@ -393,16 +459,97 @@ def _count_nonzero(inp, n_elements):
     return _count_plan(inp, n_elements)[0]
 
 
-def _unbind_views(out):
-    """``unbind(out, dim=1)`` as zero-copy ``as_strided`` views.
+def _result(rows, rank, device):
+    return torch.empty_strided(
+        (rows, rank), (1, rows), dtype=torch.int64, device=device
+    )
 
-    ``unbind`` has no device kernel on XPU and falls back to the ATen
-    composite implementation (forbidden); ``torch.as_strided`` is metadata-only
-    and unregistered, so it never re-dispatches. ``out`` is row-major
-    [N, ndim], so column i is the view shape (N,), stride (ndim,), offset i.
-    """
-    n, ndim = out.shape
-    return [torch.as_strided(out, (n,), (ndim,), storage_offset=i) for i in range(ndim)]
+
+def _unbind_views(out):
+    # Every axis is a contiguous column, including zero-length columns.
+    rows, rank = out.shape
+    return tuple(
+        torch.as_strided(out, (rows,), (1,), storage_offset=axis * rows)
+        for axis in range(rank)
+    )
+
+
+@triton.jit(do_not_specialize=["rows", "width"])
+def _nz_unpack_matrix(flat, out, rows, width, SHIFT: tl.constexpr, BLOCK: tl.constexpr):
+    # The payload selected below emits sorted linear indices < 2**31.
+    # Decode them once into two contiguous columns instead of transposing
+    # interleaved coordinates with a strided scatter.
+    r = ext.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = r < rows
+    # The workspace is rounded up to a whole tile. Keep the read
+    # contiguous, including the final masked vector.
+    idx = tl.load(flat + r, mask=valid, other=0).to(tl.int32)
+    if SHIFT >= 0:
+        y = idx >> SHIFT
+        x = idx & ((1 << SHIFT) - 1)
+    else:
+        y = idx // width
+        x = idx - y * width
+    tl.store(out + r, y.to(tl.int64), mask=valid)
+    tl.store(out + rows + r, x.to(tl.int64), mask=valid)
+
+
+@triton.jit(do_not_specialize=["rows", "tiles"])
+def _nz_full_matrix(out, rows, tiles, BLOCK: tl.constexpr):
+    # A program owns an exact tile within one input row, so a scalar row
+    # computation suffices. Keep the lane vector out of the division.
+    tile = ext.program_id(0)
+    row = tile // tiles
+    lane = tl.arange(0, BLOCK)
+    pos = tile * BLOCK + lane
+    col = (tile - row * tiles) * BLOCK + lane
+    tl.store(out + pos, row + tl.zeros((BLOCK,), tl.int32))
+    tl.store(out + rows + pos, col)
+
+
+def _full_matrix_result(inp, rows, as_tuple):
+    width = inp.shape[1]
+    block = min(_MATRIX_TILE, width & -width)
+    out = _result(rows, 2, inp.device)
+    _nz_full_matrix[(rows // block,)](out, rows, width // block, BLOCK=block)
+    return _unbind_views(out) if as_tuple else out
+
+
+def _finish_matrix(packed, rows, width, as_tuple):
+    from triton.runtime import driver
+
+    out = _result(rows, 2, packed.device)
+    if rows:
+        shift = width.bit_length() - 1 if width & (width - 1) == 0 else -1
+        block = min(_MATRIX_TILE, triton.next_power_of_2(rows))
+        grid = (triton.cdiv(rows, block),)
+        # Both pointers refer to fresh, aligned int64 workspace or output.
+        # Keep a bounded set of small grids in the flat launcher cache.
+        cache = (
+            getattr(driver.active, "flat_launchers", None) if grid[0] <= 128 else None
+        )
+        launch = None
+        if cache is not None:
+            key = (grid, block, shift)
+            launch, stream = cache.acquire(_nz_unpack_matrix, key)
+        if launch is None:
+            compiled = _nz_unpack_matrix[grid](
+                packed, out, rows, width, SHIFT=shift, BLOCK=block
+            )
+            if cache is not None:
+                cache.bind(_nz_unpack_matrix, key, compiled, grid)
+        else:
+            launch(stream, packed.data_ptr(), out.data_ptr(), rows, width)
+    return _unbind_views(out) if as_tuple else out
+
+
+def _finish_pack(packed, rows, rank, as_tuple):
+    # The payload writes row-major DMA blocks. Its guard and spare capacity
+    # must never escape through a narrow/transpose view of the workspace.
+    out = _result(rows, rank, packed.device)
+    if rows:
+        copy_to(out, packed[:rows])
+    return _unbind_views(out) if as_tuple else out
 
 
 _TLE_VIEW_DTYPE = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
@@ -441,7 +588,7 @@ def _tle_usable(src, inp_ndim, n_elements):
         and 1 <= inp_ndim <= 8
         and n_elements < 2**31
         and n_elements * inp_ndim < 2**31
-        and src.element_size() in _TLE_VIEW_DTYPE
+        and (src.element_size(), src.is_floating_point()) in _TLE_SYM
         and not src.dtype.is_complex
     )
 
@@ -459,7 +606,7 @@ def _tle_fast_usable(inp, inp_ndim, n_elements):
         and n_elements < 2**31
         and n_elements * inp_ndim < 2**31
         and not inp.dtype.is_complex
-        and inp.element_size() in _TLE_VIEW_DTYPE
+        and (inp.element_size(), inp.is_floating_point()) in _TLE_SYM
     )
 
 
@@ -482,20 +629,7 @@ def _tle_count(view, meta, key, device):
     return int(total[0].item()), prefix
 
 
-# ---------------------------------------------------------------------------
-# attempt_11: the whole remaining cost of the small shapes is *fixed* host-side
-# dispatch, measured per piece on XPU6 (same-process do_bench, us/call):
-#   torch.tensor(meta) H2D 19.7 | dev.copy_(host) H2D 11.1 | empty launch 10.0
-#   nz_cnt launch 11.3 | scan launch 18.5 | total.item() 16.2 | alloc 3.9 each
-# So the three one-off `torch.empty` scratch buffers (32KB pcount + 2KB prefix
-# + 8B total) cost ~11.6us per call and the 128-byte meta upload ~20us, i.e.
-# ~20% of the 154us floor, for values that almost never change between calls.
-# Both are now memoised: the scratch is per device (its contents are fully
-# rewritten by every count pass -- all NW slots are always stored) and the meta
-# tensor is keyed by (device, n, chunk, shape) so a repeated call on the same
-# shape uploads nothing at all.
-# ---------------------------------------------------------------------------
-_TLE_SCRATCH = {}
+# Cache shape metadata, but keep the mutable count scratch local to each call.
 _TLE_META_CACHE = {}
 _TLE_META_CACHE_CAP = 64
 # The payload's tail flush is `LM2GM(ob, out + wbase*NDIM, cnt*NDIM*8)`, i.e. a
@@ -506,7 +640,7 @@ _TLE_META_CACHE_CAP = 64
 # a reused scratch it landed on live tensors instead and corrupted the *input*
 # of the next op -- `(33,1023) bool` returned the right rows while a following
 # `x.cpu()` saw extra non-zeros.  The output buffer is therefore over-allocated
-# by a 512-byte guard and returned as a view of the exact [nnz, ndim] block.
+# by a 512-byte guard and copied into an exact column-major result.
 _TLE_OUT_GUARD = 64  # int64 slots
 
 # attempt_12 lever C: for small inputs, over-allocate `out` to the worst case
@@ -524,30 +658,16 @@ _TLE_OVERALLOC_BYTES = 4 * 1024 * 1024
 
 
 def _tle_alloc_out(nnz, ndim, device):
-    return torch.empty(nnz, ndim, dtype=torch.int64, device=device)
+    storage = torch.empty(nnz * ndim + _TLE_OUT_GUARD, dtype=torch.int64, device=device)
+    return storage[: nnz * ndim].view(nnz, ndim)
 
 
 def _tle_scratch(device):
-    """Count scratch.  **Freshly allocated on purpose** -- see note above.
-
-    Reusing one persistent scratch per device is 11.6us/call cheaper, and it is
-    exactly what attempt_11 tried first, but it makes the payload's write
-    overrun land on *live* tensors: `(33,1023) bool` then returns the correct
-    rows while the input it was given comes back with ~770 extra non-zero
-    bytes (reproduced with `NZ11_FRESH_SCRATCH=0`).  The three allocations are
-    what currently absorbs that overrun, so they stay until the payload's tail
-    `LM2GM` is made 64-byte aligned.
-    """
-    idx = device.index if device.index is not None else 0
-    s = _TLE_SCRATCH.get(idx)
-    if s is None:
-        s = (
-            torch.empty(_TLE_NW * 16 + 1024, dtype=torch.int32, device=device),
-            torch.empty(_TLE_NW + 1024, dtype=torch.int32, device=device),
-            torch.empty(512, dtype=torch.int64, device=device),
-        )
-        _TLE_SCRATCH[idx] = s
-    return s
+    return (
+        torch.empty(_TLE_NW * 16 + 1024, dtype=torch.int32, device=device),
+        torch.empty(_TLE_NW + 1024, dtype=torch.int32, device=device),
+        torch.empty(512, dtype=torch.int64, device=device),
+    )
 
 
 def _tle_meta(device, shape, n_elements, ch):
@@ -564,73 +684,120 @@ def _tle_meta(device, shape, n_elements, ch):
     return meta
 
 
+_MATRIX_TILE = 4096
+
+
+def _scan_workers(pcount, prefix, total):
+    from triton.runtime import driver
+
+    cache = getattr(driver.active, "flat_launchers", None)
+    if cache is not None:
+        launch, stream = cache.acquire(_nz_scan16_kernel, _TLE_NW)
+        if launch is not None:
+            launch(stream, pcount.data_ptr(), prefix.data_ptr(), total.data_ptr())
+            return
+    compiled = _nz_scan16_kernel[(1,)](pcount, prefix, total, NW=_TLE_NW)
+    if cache is not None:
+        cache.bind(_nz_scan16_kernel, _TLE_NW, compiled, (1,))
+
+
+def _launch_pack_stage(kernel, workspace, view, *rest):
+    # The count and pack entry points have a fixed grid, pointer arguments
+    # only, and a separate JIT function for each dtype and packed rank.
+    # All buffers except the input view are fresh or aligned metadata.
+    from triton.runtime import driver
+
+    grid = (_TLE_GRID,)
+    cache = getattr(driver.active, "flat_launchers", None)
+    if cache is None:
+        kernel[grid](workspace, view, *rest)
+        return
+    address = view.data_ptr()
+    key = (view.device.index, view.dtype, address % 16)
+    launch, stream = cache.acquire(kernel, key)
+    if launch is None:
+        compiled = kernel[grid](workspace, view, *rest)
+        cache.bind(kernel, key, compiled, grid)
+    else:
+        launch(stream, workspace.data_ptr(), address, *(t.data_ptr() for t in rest))
+
+
 def nonzero(inp, *, as_tuple=False):
     logger.debug("GEMS_KUNLUNXIN NONZERO")
 
+    if as_tuple and inp.ndim == 0:
+        inp = inp.reshape(1)
     inp_ndim = inp.ndim
     n_elements = inp.numel()
 
     if n_elements == 0:
-        out = torch.empty(
-            (0, inp_ndim) if inp_ndim else (0, 0), dtype=torch.int64, device=inp.device
-        )
-        if as_tuple:
-            return _unbind_views(out) if inp_ndim else ()
-        return out
+        out = _result(0, inp_ndim, inp.device)
+        return _unbind_views(out) if as_tuple else out
 
-    inp = inp.contiguous()
+    # Conjugation does not change which elements are zero. A strided
+    # complex tensor must be copied as real/imag pairs, not a complex pointer.
+    if inp.is_conj():
+        inp = inp.conj()
+    if inp.is_neg():
+        inp = inp._neg_view()
+    if not inp.is_contiguous():
+        dense = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+        if inp.is_complex():
+            copy_to(torch.view_as_real(dense), torch.view_as_real(inp))
+        else:
+            copy_to(dense, inp)
+        inp = dense
 
-    # Fast path: hand-written `tle.raw` payload kernels.  These rely on tle
-    # features that older/other tle builds may not expose (the object=
-    # loader); such a mismatch can raise at stub-build or compile time
-    # instead of returning False.  Guard the whole attempt so any failure
-    # cleanly falls through to the generic Triton kernels below (a full
-    # recompute of `out`, so a partial fast-path write is harmless).
-    try:
-        if _tle_fast_usable(inp, inp_ndim, n_elements):
-            esize = inp.element_size()
-            ch = _tle_chunk(n_elements)
-            meta = _tle_meta(inp.device, tuple(inp.shape), n_elements, ch)
-            view = inp.view(_TLE_VIEW_DTYPE[esize])
-            key = (esize, inp.is_floating_point())
-            pcount, prefix, total = _tle_scratch(inp.device)
-            if n_elements * inp_ndim * 8 <= _TLE_OVERALLOC_BYTES:
-                # Lever C: pre-size `out` to the worst case and defer the sync.
-                with torch_device_fn.device(inp.device):
-                    _tle_count_stub(key)[(_TLE_GRID,)](pcount, view, meta)
-                    _nz_scan16_kernel[(1,)](pcount, prefix, total, NW=_TLE_NW)
-                    out_full = torch.empty(
-                        n_elements, inp_ndim, dtype=torch.int64, device=inp.device
-                    )
-                    _tle_stub(key + (inp_ndim,))[(_TLE_GRID,)](
-                        out_full, view, prefix, meta
-                    )
-                    nnz = int(total[0].item())
-                out = out_full[:nnz]
-                return _unbind_views(out) if as_tuple else out
+    # Resolve TLE support before launching. Never retry after a partial write.
+    if _tle_fast_usable(inp, inp_ndim, n_elements):
+        esize = inp.element_size()
+        ch = _tle_chunk(n_elements)
+        # Use the existing rank-one payload for matrices. The count scan
+        # partitions the same contiguous input regardless of its logical rank.
+        shape = (n_elements,) if inp_ndim == 2 else tuple(inp.shape)
+        rank = len(shape)
+        meta = _tle_meta(inp.device, shape, n_elements, ch)
+        view = inp.view(_TLE_VIEW_DTYPE[esize])
+        key = (esize, inp.is_floating_point())
+        pcount, prefix, total = _tle_scratch(inp.device)
+        with torch_device_fn.device(inp.device):
+            _launch_pack_stage(_tle_count_stub(key), pcount, view, meta)
+            _scan_workers(pcount, prefix, total)
+            # For small inputs defer the count readback until after compaction.
+            preallocate = n_elements * rank * 8 <= _TLE_OVERALLOC_BYTES
+            capacity = n_elements if preallocate else int(total[0].item())
+            # Large matrices already require a count readback here. If all
+            # entries are live, no packed indices or unpack pass are needed.
+            if (
+                inp_ndim == 2
+                and not preallocate
+                and capacity == n_elements
+                and inp.shape[1] % 256 == 0
+            ):
+                return _full_matrix_result(inp, capacity, as_tuple)
+            slots = capacity
+            if inp_ndim == 2:
+                slots = triton.cdiv(capacity, _MATRIX_TILE) * _MATRIX_TILE
+            packed = _tle_alloc_out(slots, rank, inp.device)
+            if capacity:
+                _launch_pack_stage(_tle_stub(key + (rank,)), packed, view, prefix, meta)
+            nnz = int(total[0].item()) if preallocate else capacity
+            if inp_ndim == 2:
+                return _finish_matrix(packed, nnz, inp.shape[1], as_tuple)
+        return _finish_pack(packed, nnz, inp_ndim, as_tuple)
+
+    src = _nz_mask_source(inp, n_elements)
+    if _tle_usable(src, inp_ndim, n_elements):
+        meta, view, key = _tle_prepare(src, inp.shape, n_elements)
+        nnz, prefix = _tle_count(view, meta, key, inp.device)
+        packed = _tle_alloc_out(nnz, inp_ndim, inp.device)
+        if nnz:
+            kern = _tle_stub(key + (inp_ndim,))
             with torch_device_fn.device(inp.device):
-                _tle_count_stub(key)[(_TLE_GRID,)](pcount, view, meta)
-                _nz_scan16_kernel[(1,)](pcount, prefix, total, NW=_TLE_NW)
-                nnz = int(total[0].item())
-                out = _tle_alloc_out(nnz, inp_ndim, inp.device)
-                if nnz:
-                    _tle_stub(key + (inp_ndim,))[(_TLE_GRID,)](out, view, prefix, meta)
-            return _unbind_views(out) if as_tuple else out
+                kern[(_TLE_GRID,)](packed, view, prefix, meta)
+        return _finish_pack(packed, nnz, inp_ndim, as_tuple)
 
-        src = _nz_mask_source(inp, n_elements)
-        if _tle_usable(src, inp_ndim, n_elements):
-            meta, view, key = _tle_prepare(src, inp.shape, n_elements)
-            nnz, prefix = _tle_count(view, meta, key, inp.device)
-            out = torch.empty(nnz, inp_ndim, dtype=torch.int64, device=inp.device)
-            if nnz:
-                kern = _tle_stub(key + (inp_ndim,))
-                with torch_device_fn.device(inp.device):
-                    kern[(_TLE_GRID,)](out, view, prefix, meta)
-            return _unbind_views(out) if as_tuple else out
-
-    except Exception as _e:  # pragma: no cover - fall through to the generic kernels
-        logger.debug("GEMS_KUNLUNXIN NONZERO tle path deferred: %r", _e)
-
+    inp = src.view(inp.shape)
     num_nonzeros, plan = _count_plan(inp, n_elements)
 
     if inp_ndim >= 1 and num_nonzeros == n_elements and num_nonzeros * inp_ndim < 2**31:
@@ -653,7 +820,7 @@ def _nz_dense_coord_dim_kernel(
 def _dense_result(inp, num_nonzeros, as_tuple):
     inp_ndim = inp.ndim
     n_out = num_nonzeros * inp_ndim
-    out = torch.empty(num_nonzeros, inp_ndim, dtype=torch.int64, device=inp.device)
+    out = _result(num_nonzeros, inp_ndim, inp.device)
     if n_out > 0:
         if inp_ndim <= 8:
             strides = [1] * inp_ndim
@@ -705,8 +872,8 @@ def _dense_result(inp, num_nonzeros, as_tuple):
 
 
 def _sparse_result(inp, inp_ndim, n_elements, num_nonzeros, as_tuple=False, plan=None):
-    out = torch.empty(num_nonzeros, inp_ndim, dtype=torch.int64, device=inp.device)
-    if num_nonzeros == 0:
+    out = _result(num_nonzeros, inp_ndim, inp.device)
+    if num_nonzeros == 0 or inp_ndim == 0:
         return _unbind_views(out) if as_tuple else out
 
     if plan is None:
@@ -727,7 +894,14 @@ def _sparse_result(inp, inp_ndim, n_elements, num_nonzeros, as_tuple=False, plan
     dgrid = (triton.cdiv(num_nonzeros, block),)
     with torch_device_fn.device(inp.device):
         _nz_write_kernel[(grid,)](
-            src, prefix, ws, n_elements, num_nonzeros, TILE=tile, K=k
+            src,
+            prefix,
+            ws,
+            n_elements,
+            num_nonzeros,
+            TILE=tile,
+            K=k,
+            IS_FLOAT=src.dtype.is_floating_point,
         )
         for d in range(inp_ndim):
             _nz_delin_dim_kernel[dgrid](

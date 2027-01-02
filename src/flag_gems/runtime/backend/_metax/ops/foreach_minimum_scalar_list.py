@@ -25,11 +25,14 @@ Host cost matters for small list elements, so contiguous same-dtype elements
 are batched into one 4-slot launch instead of one launch each.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # cheap, exact host-side rounding to reduced precision dtypes
     import numpy as _np
@@ -357,6 +360,7 @@ def _foreach_min(tensors, scalars):
 
 
 def foreach_minimum_scalar_list(self=None, scalars=None, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_MINIMUM_SCALAR_LIST")
     tensors = self
     if tensors is None:
         tensors = kwargs.get("tensors")

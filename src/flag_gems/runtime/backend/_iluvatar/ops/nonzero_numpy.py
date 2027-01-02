@@ -22,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,7 @@ def nonzero_count_kernel(
     BLOCK: tl.constexpr,
 ):
     """First pass for large tensors: count nonzeros per block."""
-    pid = tl.program_id(0)
+    pid = ext.program_id(0)
     off = pid * BLOCK + tl.arange(0, BLOCK)
     mask = off < n_elements
     vals = tl.load(inp + off, mask=mask, other=0)
@@ -132,7 +133,7 @@ def nonzero_fill_kernel(
     A block's exclusive base is ``offsets[pid] - block_counts[pid]``.
     This preserves stable input order without atomics.
     """
-    pid = tl.program_id(0)
+    pid = ext.program_id(0)
     off = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = off < n_elements
     vals = tl.load(inp + off, mask=mask, other=0)
@@ -150,18 +151,18 @@ def nonzero_fill_kernel(
     if ndim >= 4:
         d = idx_flat % s3
         idx_flat //= s3
-        tl.store(out + 3 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 3) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 3:
         d = idx_flat % s2
         idx_flat //= s2
-        tl.store(out + 2 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 2) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 2:
         d = idx_flat % s1
         idx_flat //= s1
-        tl.store(out + 1 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 1) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 1:
         d = idx_flat % s0
-        tl.store(out + 0 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 0) + pos, d.to(tl.int64), mask=nz)
 
 
 def _shape_scalars(inp):

@@ -28,10 +28,12 @@ from .fused_deepseek_v4_qnorm_rope_kv_rope_insert import (
 )
 from .geglu import dgeglu, geglu
 from .gelu_and_mul import gelu_and_mul
+from .get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
+from .get_scheduler_metadata import get_scheduler_metadata
 from .hc_head_fused_kernel import (  # noqa: F401  (import triggers _install)
     hc_head_fused_kernel,
 )
-from .hc_split_sinkhorn import hc_split_sinkhorn
+from .hc_split_sinkhorn import hc_split_sinkhorn  # noqa: F401
 from .instance_norm import instance_norm
 from .matmul_bias_activation import matmul_bias_activation
 from .matmuladd import matmuladd
@@ -40,6 +42,10 @@ from .mhc_post import mhc_post  # noqa: F401  (import triggers _install)
 from .mhc_pre import mhc_pre  # noqa: F401  (import triggers _install)
 from .moe_align_block_size import moe_align_block_size, moe_align_block_size_triton
 from .outer import outer
+from .per_token_group_quant_fp8 import (  # noqa: F401
+    SUPPORTED_FP8_DTYPE,
+    per_token_group_quant_fp8,
+)
 from .post_layer_norm_residual import post_layer_norm_residual
 from .reglu import dreglu, reglu
 from .reshape_and_cache import reshape_and_cache
@@ -62,6 +68,10 @@ from .topk_softmax import topk_softmax
 from .weight_norm import weight_norm
 
 __all__ = [
+    "SUPPORTED_FP8_DTYPE",
+    "get_paged_mqa_logits_metadata",
+    "get_scheduler_metadata",
+    "per_token_group_quant_fp8",
     "apply_rotary_pos_emb",
     "beam_search_score",
     "beam_search_score_",

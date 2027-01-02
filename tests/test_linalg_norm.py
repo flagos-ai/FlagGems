@@ -217,7 +217,7 @@ def test_matrix_batch(dtype, ord, dim, shape):
 def test_keepdim_dtype(keepdim, case):
     out_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("iluvatar", "ascend")
+        if flag_gems.vendor_name in ("iluvatar", "ascend", "kunlunxin")
         else torch.float64
     )
     if case == "vector":

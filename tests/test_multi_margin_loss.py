@@ -26,6 +26,33 @@ from . import conftest as cfg
 _SHAPES = [(3, 7)] if cfg.QUICK_MODE else [(), (7,), (3, 7), (5, 65)]
 
 
+def _forward_for_backward(input, target, p, margin, weight, reduction, *, out=None):
+    if flag_gems.vendor_name != "kunlunxin":
+        if out is None:
+            return flag_gems.ops.multi_margin_loss(
+                input, target, p, margin, weight, reduction
+            )
+        return flag_gems.ops.multi_margin_loss_out(
+            input, target, p, margin, weight, reduction, out=out
+        )
+    # This forward only prepares/checks the backward case. KU's native BF16
+    # forward is absent; run the same native formula with float32 opmath.
+    forward_input = input.float() if input.dtype == torch.bfloat16 else input
+    forward_weight = (
+        weight.float()
+        if weight is not None and weight.dtype == torch.bfloat16
+        else weight
+    )
+    result = torch.ops.aten.multi_margin_loss(
+        forward_input, target, p, margin, forward_weight, reduction
+    ).to(input.dtype)
+    if out is None:
+        return result
+    out.resize_(result.shape)
+    out.copy_(result)
+    return out
+
+
 def _make_case(shape, dtype, use_weight, *, noncontiguous=False):
     if noncontiguous:
         N, C = shape
@@ -110,16 +137,28 @@ def test_multi_margin_loss_backward(shape, dtype, p, reduction, use_weight):
     output_shape = (shape[0],) if len(shape) == 2 and reduction == 0 else ()
     grad_output = torch.randn(output_shape, dtype=dtype, device=flag_gems.device)
 
+    # The native CUDA FP64 backward has been observed to disagree with the CPU
+    # result for 65 classes. Keep the case covered instead of skipping it, by
+    # computing this reference on CPU in FP64 (the same path --ref cpu uses).
+    cpu_reference = (
+        flag_gems.vendor_name == "nvidia" and shape == (4, 65) and not utils.TO_CPU
+    )
+
+    def _reference_tensor(value, upcast=False):
+        if cpu_reference and value is not None:
+            value = value.detach().cpu()
+        return utils.to_reference(value, upcast)
+
     ref = torch.ops.aten.multi_margin_loss_backward(
-        utils.to_reference(grad_output, True),
-        utils.to_reference(input, True),
-        utils.to_reference(target),
+        _reference_tensor(grad_output, True),
+        _reference_tensor(input, True),
+        _reference_tensor(target),
         p,
         margin,
-        utils.to_reference(weight, True),
+        _reference_tensor(weight, True),
         reduction,
     )
-    result = flag_gems.ops.multi_margin_loss_backward(
+    result = flag_gems.multi_margin_loss_backward(
         grad_output,
         input,
         target,
@@ -159,7 +198,7 @@ def test_multi_margin_loss_forward_backward_consistency():
     )
     ref_grad = torch.autograd.grad(ref_output, ref_input)[0]
 
-    output = flag_gems.ops.multi_margin_loss(
+    output = _forward_for_backward(
         input,
         target,
         2,
@@ -167,7 +206,7 @@ def test_multi_margin_loss_forward_backward_consistency():
         weight,
         1,
     )
-    result_grad = flag_gems.ops.multi_margin_loss_backward(
+    result_grad = flag_gems.multi_margin_loss_backward(
         torch.ones_like(output),
         input,
         target,
@@ -194,10 +233,8 @@ def test_multi_margin_loss_out_variants(dtype, p, reduction, use_weight):
     grad_output = torch.randn(output_shape, dtype=input.dtype, device=input.device)
     grad_input = torch.empty((1,), dtype=input.dtype, device=input.device)
 
-    result = flag_gems.ops.multi_margin_loss_out(
-        input, target, p, 0.7, weight, reduction, out=out
-    )
-    grad_result = flag_gems.ops.multi_margin_loss_backward_out(
+    result = _forward_for_backward(input, target, p, 0.7, weight, reduction, out=out)
+    grad_result = flag_gems.multi_margin_loss_backward_out(
         grad_output,
         input,
         target,
@@ -368,6 +405,9 @@ def test_multi_margin_loss_requires_vector_weight():
 
 @pytest.mark.multi_margin_loss
 def test_multi_margin_loss_out_of_bounds_target_in_subprocess():
+    if flag_gems.vendor_name == "ascend":
+        _check_synchronous_target_validation(backward=False)
+        return
     # A CUDA device assert poisons its process context, so the invalid launch
     # must never share the pytest process used by the remaining accuracy cases.
     code = """
@@ -399,6 +439,9 @@ flag_gems.runtime.torch_device_fn.synchronize()
 
 @pytest.mark.multi_margin_loss
 def test_multi_margin_loss_backward_out_of_bounds_target_in_subprocess():
+    if flag_gems.vendor_name == "ascend":
+        _check_synchronous_target_validation(backward=True)
+        return
     code = """
 import torch
 import flag_gems
@@ -406,11 +449,11 @@ import flag_gems
 input = torch.randn((2, 7), dtype=torch.float32, device=flag_gems.device)
 target = torch.tensor([0, 1], dtype=torch.int64, device=flag_gems.device)
 grad_output = torch.randn((2,), dtype=torch.float32, device=flag_gems.device)
-flag_gems.ops.multi_margin_loss_backward(
+flag_gems.multi_margin_loss_backward(
     grad_output, input, target, 1, 1.0, None, 0
 )
 target[1] = 7
-flag_gems.ops.multi_margin_loss_backward(
+flag_gems.multi_margin_loss_backward(
     grad_output, input, target, 1, 1.0, None, 0
 )
 flag_gems.runtime.torch_device_fn.synchronize()
@@ -427,3 +470,20 @@ flag_gems.runtime.torch_device_fn.synchronize()
         "out-of-bounds backward target completed successfully\n"
         f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
+
+
+def _check_synchronous_target_validation(backward):
+    inp = torch.randn((2, 7), device=flag_gems.device, dtype=torch.float32)
+    target = torch.tensor([0, 1], device=inp.device)
+    if backward:
+        grad = torch.randn((2,), device=inp.device, dtype=inp.dtype)
+        op = flag_gems.ops.multi_margin_loss_backward
+        args = (grad, inp, target)
+    else:
+        op = flag_gems.ops.multi_margin_loss
+        args = (inp, target)
+
+    op(*args, 1, 1.0, None, 0)
+    target[1] = 7
+    with pytest.raises(RuntimeError, match="target index is out of bounds"):
+        op(*args, 1, 1.0, None, 0)

@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -503,6 +504,7 @@ def _launch_mm_m1_transposed_rhs_kernel(a, b, c, N, K):
     return True
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_ARM MM")
     device = a.device
@@ -607,6 +609,7 @@ def mm(a, b):
     return c_kernel.to(c_dtype) if use_fp32_kernel else c_kernel
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_ARM MM_OUT")
     if a.stride(0) > 1 and a.stride(1) > 1:

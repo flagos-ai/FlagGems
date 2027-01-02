@@ -25,9 +25,13 @@ Two launch plans, chosen per call from the list's total element count:
     bandwidth-bound GPU work.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _GROUP = 16
 # Below this many elements (summed over the list) a call is launch-bound and is
@@ -207,6 +211,7 @@ def _run_scalar(S, A, B, alpha):
 
 
 def foreach_addcdiv_scalar_(self, tensor1, tensor2, value=1):
+    logger.debug("GEMS_METAX FOREACH_ADDCDIV_SCALAR_")
     n = len(self)
     if len(tensor1) != n or len(tensor2) != n:
         raise RuntimeError("_foreach_addcdiv_: tensor lists must have the same length")

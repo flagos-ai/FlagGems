@@ -144,4 +144,5 @@ def linalg_matmul(input, other):
 
     This is an alias for torch.linalg.matmul.
     """
+    logger.debug("GEMS LINALG_MATMUL")
     return LinalgMatmulFunction.apply(input, other)

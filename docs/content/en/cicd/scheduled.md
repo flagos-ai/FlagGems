@@ -27,22 +27,76 @@ vendors that aren't touched by a given PR.
 
 ## `daily.yaml` — full-suite regression on NVIDIA and Ascend
 
-**Trigger:** cron `3 16 * * *` (00:03 Beijing time, daily); also manual
-`workflow_dispatch`.
+**Trigger:** `workflow_dispatch`. The current file does not declare a native
+`schedule` trigger; any periodic invocation must come from an external scheduler.
 
 Runs the entire operator test suite (not just changed operators):
 
 - `cpp-op` — the full C++ extension test suite.
-- `python-op` — `tools/test-op.sh` with `CHANGED_FILES=__ALL__`, which
-  expands to every `tests/test*.py` file. It runs as 4 matrix shards on the
-  self-hosted `jiuding` runner (an **NVIDIA A100-40G** server with the
-  official upstream **Triton** compiler installed, rather than FlagTree), to
-  test baseline compatibility on official Triton and the Ampere architecture.
+- `triton-test` — `tools/test-op.sh` with `CHANGED_FILES=__ALL__`, which
+  discovers test files under `tests/`, excludes `tests/deprecated/`, and applies
+  the blacklist described below. It runs as 8 matrix shards through
+  the shared `triton-test.yaml` workflow on the `nvidia-a100-0` runner
+  (a pod with one **NVIDIA A100-40G** GPU, running the
+  `nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3` image, configured by the
+  `nvidia-a100` entry in `.github/backends.json`) with the official upstream
+  **Triton** compiler rather than FlagTree, to test baseline compatibility on
+  official Triton and the Ampere architecture.
   Each shard collects coverage and uploads it as an
   `op-ut-coverage-shard<N>` artifact.
-- `ascend-op` — the same full suite in 4 shards on the `cann9` runner, run
-  through `backend-test.yaml` with the `ascend-cann900` backend.
-- `examples` — `tools/test-examples.sh` against all example/model tests.
+- `ascend-op` — the same full suite in 8 shards, submitted as
+  `[{"backend":"ascend-cann900","total_shards":8}]` to
+  `backend-test-matrix.yaml` with `test_mode: full`, `quick_tests: true`
+  and `coverage: true`. The dispatcher resolves the `cann9` runner and GPU
+  check from `.github/backends.json`. Each shard calls the single-job
+  `backend-test.yaml`, so unrelated vendor jobs are not created. Artifacts
+  retain the `op-ut-coverage-ascend-cann900-shard<N>` naming convention.
+  See [Shared backend testing](backend-testing.md).
+- `examples` — `tools/test-examples.sh` against all example/model tests, on
+  the `nvidia-a100-0` runner inside the same container image as `triton-test`.
+
+### Full-suite test blacklists
+
+`tools/test-op.sh` loads these blacklists only in full-suite mode
+(`CHANGED_FILES=__ALL__`). They do not affect incremental PR tests.
+
+| Job | Blacklist file | Additional loading condition |
+| --- | --- | --- |
+| `triton-test` | [`tools/daily-triton-test-blacklist.txt`](https://github.com/flagos-ai/FlagGems/blob/master/tools/daily-triton-test-blacklist.txt) | `DAILY_TRITON_TEST=1` |
+| `ascend-op` | [`tools/ascend-daily-op-blacklist.txt`](https://github.com/flagos-ai/FlagGems/blob/master/tools/ascend-daily-op-blacklist.txt) | `BACKEND` contains `ascend` |
+
+Use one whitespace-free selector per line, optionally followed by `#` and the
+CI run ID and failure reason. Blank lines and comment lines are ignored.
+`tests/test_example.py` excludes the whole file before sharding, whereas
+`tests/test_example.py::test_example[case0]` is passed to pytest `--deselect`
+as a node ID prefix and excludes only matching cases. Fix straightforward
+regressions first. If a confirmed failure cannot be fixed immediately, use the
+narrowest selector and verify the selected cases with `pytest --collect-only`.
+Do not blacklist runner, network, or dependency-installation failures. Remove
+the entry once the root cause is fixed and the test passes again.
+
+### Triage failures with `flaggems-daily-fix`
+
+Start Codex CLI from a FlagGems checkout containing
+[`flaggems-daily-fix`](https://github.com/flagos-ai/FlagGems/blob/master/.agents/skills/flaggems-daily-fix/SKILL.md)
+and make sure `gh` can read GitHub Actions logs. In the Codex prompt, specify
+`$flaggems-daily-fix`, the daily run URL or ID, and the job to investigate. For example:
+
+```text
+$flaggems-daily-fix Investigate triton-test in daily run <run-id> and retest on an idle local GPU.
+$flaggems-daily-fix Investigate ascend-op in daily run <run-id> and retest on an idle local NPU.
+```
+
+The skill uses `gh` to inspect failed shards for the selected job, separates
+test regressions from infrastructure failures, fixes straightforward issues,
+and adds confirmed cases that cannot be fixed immediately to the corresponding
+blacklist. For `triton-test` retests, check `nvidia-smi` for an idle GPU and
+isolate it with `CUDA_VISIBLE_DEVICES`. Reproducing `ascend-op` requires a
+configured Ascend environment and non-interactive `sudo` access: use
+`sudo -n -- npu-smi info` to check for an idle NPU and set
+`ASCEND_RT_VISIBLE_DEVICES` for the test process. If hardware, the runtime, or
+permissions are missing, report the confirmed findings and why a retest could
+not be run.
 
 ## `coverage.yaml` — publish coverage to the docs site
 
@@ -170,13 +224,24 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
+## `pr-patrol.yaml` — PR triage and inactivity lifecycle
+
+`pr-patrol.yaml` runs daily at **20:13 Beijing time / 12:13 UTC** and supports
+manual runs. It classifies PRs, approves waiting CI runs, updates the dashboard,
+and manages the inactivity lifecycle. Review-ready or merge-ready PRs become
+`status/stale` after 60 days without human activity, while six actionable
+problem categories receive a reminder when first encountered and become
+`status/stale` after 30 inactive days. Stale PRs are closed after 30 further
+inactive days following the stale warning. See [PR patrol](pr-patrol.md) for
+categories, reset rules, and dry runs.
+
 ## Comment-triggered PR commands
 
-`command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
-are started by commenting on a pull request rather than by `workflow_dispatch`
-or a schedule, so they are documented in
-[Pull request checks](pull-request.md) together with the checks
-they complement.
+- `command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
+  are started by commenting on a pull request rather than by
+  `workflow_dispatch` or a schedule, so they are documented in
+  [Pull request checks](pull-request.md) together with the checks they
+  complement.
 
 ## Feishu and monitoring integrations
 

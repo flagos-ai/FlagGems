@@ -30,7 +30,7 @@ def _native_nested_view(buffer, sizes, strides, offsets):
 
 def _gems_nested_view(buffer, sizes, strides, offsets):
     """FlagGems implementation, same host metadata as the native baseline."""
-    return flag_gems._nested_view_from_buffer(buffer, sizes, strides, offsets)
+    return flag_gems.nested_view_from_buffer(buffer, sizes, strides, offsets)
 
 
 # Metadata must be host-resident: the native CUDA kernel reads it through CPU

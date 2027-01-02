@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -33,5 +35,17 @@ def test_sqrt_inplace():
         torch_op=torch.sqrt_,
         dtypes=consts.FLOAT_DTYPES,
         is_inplace=True,
+    )
+    bench.run()
+
+
+@pytest.mark.sqrt_backward
+def test_sqrt_backward():
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="sqrt_backward",
+        torch_op=torch.sqrt,
+        gems_op=flag_gems.sqrt,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()

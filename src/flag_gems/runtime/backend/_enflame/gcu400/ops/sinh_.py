@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 def sinh_(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME SINH_")
+    logger.debug("GEMS_ENFLAME_GCU400 SINH_")
     x = args[0] if args else kwargs.get("self", kwargs.get("input", None))
     if x is None:
         raise TypeError("sinh_ expected a Tensor as the first argument")

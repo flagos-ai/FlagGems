@@ -82,6 +82,6 @@ def test_nested_tensor_softmax_with_shape():
         op_name="nested_tensor_softmax_with_shape",
         torch_op=_torch_ref,
         dtypes=consts.FLOAT_DTYPES,
-        gems_op=flag_gems._nested_tensor_softmax_with_shape,
+        gems_op=flag_gems.nested_tensor_softmax_with_shape,
     )
     bench.run()

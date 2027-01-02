@@ -24,9 +24,13 @@ promoted to the default floating dtype exactly like ATen, and empty tensors
 are returned without a launch.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _MAX_NDIM = 8
@@ -298,6 +302,7 @@ def _launch_complex(xr, orr, n_pairs):
 
 
 def foreach_reciprocal(self):
+    logger.debug("GEMS_METAX FOREACH_RECIPROCAL")
     tensors = list(self)
     total = len(tensors)
     if total == 0:

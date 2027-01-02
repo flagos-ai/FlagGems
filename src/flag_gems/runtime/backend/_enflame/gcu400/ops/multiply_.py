@@ -31,7 +31,7 @@ def multiply_(A, B):
     (NotImplementedError: no fallback registered for aten::mul.out).
     Overriding ``multiply_`` here routes it to the gcu400 ``mul_`` instead.
     """
-    logger.debug("GEMS_ENFLAME MULTIPLY_")
+    logger.debug("GEMS_ENFLAME_GCU400 MULTIPLY_")
     if not isinstance(A, torch.Tensor):
         raise ValueError("Unreachable.")
     return mul_(A, B)

@@ -21,9 +21,13 @@ device kernels; the host only allocates contiguous outputs, groups tensors by
 dtype and launches one kernel per group.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 8192
 _BLOCK16 = 16384
@@ -367,6 +371,7 @@ def _launch_multi(items):
 
 
 def foreach_div_scalar(self, scalar):
+    logger.debug("GEMS_ASCEND FOREACH_DIV_SCALAR")
     if isinstance(self, torch.Tensor):
         tensors = [self]
     else:

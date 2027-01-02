@@ -107,4 +107,5 @@ class Outer(torch.autograd.Function):
 
 
 def outer(inp, weight):
+    logger.debug("GEMS_METAX OUTER")
     return Outer.apply(inp, weight)

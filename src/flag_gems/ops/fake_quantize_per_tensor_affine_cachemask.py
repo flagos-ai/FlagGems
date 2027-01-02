@@ -51,14 +51,19 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 # XPU's unordered comparisons report NaN as in-range, so the reference's
-# non-finite handling (mask False, zero quantized value) has to be restored
-# explicitly on that backend; every other backend keeps the original path.
+# non-finite mask (False) has to be restored explicitly on that backend; every
+# other backend keeps the original path.
 _NONFINITE_FIX = runtime.device.vendor_name == "kunlunxin"
 
 _MAGIC_C = tl.constexpr(8388608.0)
 _BLOCK_MIN = 1024
 _BLOCK_MAX = 131072
 _BLOCK_MAX_HUGE = 262144
+if runtime.device.vendor_name == "metax":
+    # ~1000 elements per thread at these block widths spills past the C550's
+    # 4 KiB/thread private-memory budget; a 16K tile with 8 warps fits.
+    _BLOCK_MAX = 16384
+    _BLOCK_MAX_HUGE = 16384
 _STRIDED_BLOCK = 4096
 _STRIDED_WARPS = 2
 _MAX_RANK = 8
@@ -66,8 +71,14 @@ _MAX_GRID_X = 65535
 
 
 def _pick_block(n):
-    """One program per tensor up to 128K elements: launch cost is 11.2us +
-    0.46us per program on this vendor, so few large tiles win by a wide margin."""
+    """Pick a launch tile for the active backend.
+
+    The S60/GCU path uses few large tiles because its per-program launch cost
+    is high.  NVIDIA needs the opposite: many small CTAs keep all SMs busy and
+    avoid a single program serializing a large contiguous tensor.
+    """
+    if runtime.device.vendor_name == "nvidia":
+        return 1024
     block = 1 << max(10, (n - 1).bit_length())
     if block > _BLOCK_MAX:
         block = _BLOCK_MAX
@@ -77,6 +88,10 @@ def _pick_block(n):
 
 
 def _pick_warps(block, grid):
+    if runtime.device.vendor_name == "metax":
+        return 8
+    if runtime.device.vendor_name == "nvidia" and block <= 4096:
+        return 4
     if block <= 16384:
         return 2
     if block <= 32768:
@@ -175,9 +190,11 @@ def fake_quantize_per_tensor_affine_cachemask_kernel(
     qc = tl.minimum(tl.maximum(q, qmin), qmax)
     o = (qc - zp) * sf
     if NONFINITE_FIX:
+        # XPU's unordered comparisons report NaN as in-range; clear the mask
+        # for non-finite inputs.  The clamped output already matches the
+        # reference (nan/-inf -> quant_min, +inf -> quant_max).
         nf = (y != y) | (tl.abs(y) == float("inf"))
         inr = inr & ~nf
-        o = tl.where(nf, 0.0, o)
     tl.store(y_ptr + offs, o.to(y_ptr.dtype.element_ty), mask=act)
     tl.store(m_ptr + offs, inr, mask=act)
 
@@ -337,9 +354,11 @@ def _fq_strided_kernel(
     qc = tl.minimum(tl.maximum(q, qmin), qmax)
     o = (qc - zp) * sf
     if NONFINITE_FIX:
+        # XPU's unordered comparisons report NaN as in-range; clear the mask
+        # for non-finite inputs.  The clamped output already matches the
+        # reference (nan/-inf -> quant_min, +inf -> quant_max).
         nf = (y != y) | (tl.abs(y) == float("inf"))
         inr = inr & ~nf
-        o = tl.where(nf, 0.0, o)
     tl.store(y_ptr + yoff, o.to(y_ptr.dtype.element_ty), mask=act)
     tl.store(m_ptr + moff, inr, mask=act)
 

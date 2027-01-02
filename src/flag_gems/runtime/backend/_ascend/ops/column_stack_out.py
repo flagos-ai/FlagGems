@@ -44,11 +44,15 @@ geometry; any mismatch falls back to the validating cold path, which builds a
 fresh plan and launches normally.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton import knobs as _knobs
 from triton.runtime import driver as _tdriver
+
+logger = logging.getLogger(__name__)
 
 # Pointer element type used for dtypes Triton cannot compute on; every mapping
 # below is a zero-copy same-itemsize reinterpret, so copies stay bit-exact.
@@ -470,6 +474,7 @@ def _launch_single(g, out_ptr, K, rows, block, conv, od_tl):
 
 
 def column_stack_out(tensors, out=None, **kwargs):
+    logger.debug("GEMS_ASCEND COLUMN_STACK_OUT")
     global _INT_PTRS, _LAST
     if out is None:
         out = kwargs.pop("out", None)

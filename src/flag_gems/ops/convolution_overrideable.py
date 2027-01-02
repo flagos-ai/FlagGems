@@ -33,39 +33,66 @@ _MIN_DOT_K = 16
 
 
 def _forward_configs():
-    """Autotune space for the operator-local im2col forward kernel.
-
-    Kept self-contained here (rather than reusing the shared ``conv2d_forward``
-    tuning table) so ``convolution_overrideable`` can explore wider N*Ho*Wo and
-    Co tiles plus deeper software pipelining without changing the shared conv
-    kernels that conv1d/conv2d/conv3d rely on.
-    """
-    configs = []
-    for block_nhw in (32, 64, 128, 256):
-        for block_co in (32, 64, 128):
-            for num_stages in (2, 3, 4):
-                # Small tiles are launch/latency bound, so give them the low warp
-                # counts that keep occupancy up; large tiles need more warps to
-                # cover the wider matmul.
-                warp_choices = (2, 4) if block_nhw <= 64 else (4, 8)
-                for num_warps in warp_choices:
-                    configs.append(
-                        triton.Config(
-                            {
-                                "BLOCK_NI_HO_WO": block_nhw,
-                                "BLOCK_CO": block_co,
-                                "BLOCK_CI": 32,
-                            },
-                            num_stages=num_stages,
-                            num_warps=num_warps,
-                        )
-                    )
+    """Autotune space for the operator-local im2col forward kernel."""
+    configs = [
+        triton.Config(
+            {"BLOCK_NI_HO_WO": 32, "BLOCK_CO": 32, "BLOCK_CI": 32},
+            num_stages=2,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_NI_HO_WO": 64, "BLOCK_CO": 32, "BLOCK_CI": 32},
+            num_stages=2,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_NI_HO_WO": 64, "BLOCK_CO": 64, "BLOCK_CI": 32},
+            num_stages=3,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_NI_HO_WO": 128, "BLOCK_CO": 64, "BLOCK_CI": 32},
+            num_stages=3,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_NI_HO_WO": 128, "BLOCK_CO": 128, "BLOCK_CI": 32},
+            num_stages=3,
+            num_warps=8,
+        ),
+        triton.Config(
+            {"BLOCK_NI_HO_WO": 256, "BLOCK_CO": 64, "BLOCK_CI": 32},
+            num_stages=3,
+            num_warps=8,
+        ),
+    ]
     return configs
+
+
+def _prune_forward_configs(configs, named_args, **kwargs):
+    ni_ho_wo = named_args["in_n"] * named_args["out_height"] * named_args["out_width"]
+    out_c = named_args["out_c"]
+    dtype_key = named_args.get("DTYPE_KEY", 2)
+    pruned = []
+    for cfg in configs:
+        b_m = cfg.kwargs["BLOCK_NI_HO_WO"]
+        b_n = cfg.kwargs["BLOCK_CO"]
+        # Skip oversized tiles that waste compile time on small spatial/channel dims,
+        # and avoid large 128x128 fp32 tiles that exceed register/smem budgets.
+        if b_m > max(32, triton.next_power_of_2(ni_ho_wo)):
+            continue
+        if b_n > max(32, triton.next_power_of_2(out_c)):
+            continue
+        if dtype_key >= 4 and b_m * b_n > 64 * 128:
+            continue
+        pruned.append(cfg)
+    return pruned or [configs[0]]
 
 
 @libentry()
 @triton.autotune(
     configs=_forward_configs(),
+    prune_configs_by={"early_config_prune": _prune_forward_configs},
     key=[
         "in_n",
         "weight_c",

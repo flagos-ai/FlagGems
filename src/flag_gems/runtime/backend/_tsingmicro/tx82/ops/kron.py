@@ -186,7 +186,7 @@ def kron_kernel(
 
 
 def kron(A, B):
-    logger.debug("GEMS_TSINGMICRO KRON")
+    logger.debug("GEMS_TSINGMICRO_TX82 KRON")
     if A.dim() == 0 and B.dim() == 0:
         return A * B
 

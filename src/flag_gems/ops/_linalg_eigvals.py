@@ -26,12 +26,17 @@ logger = logging.getLogger(__name__)
 # native cuSOLVER kernel captured before any use_gems registration so the
 # solve stays on the device and nested calls cannot re-enter FlagGems.  See
 # linalg_matrix_sqrth.py for the same capture pattern.
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
+_CAN_CAPTURE_NATIVE_KERNEL = False
 
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    _NATIVE_EIGVALS = torch.library.get_kernel(
-        torch.ops.aten._linalg_eigvals.default, runtime.device.dispatch_key
-    )
+if hasattr(torch.library, "get_kernel"):
+    try:
+        _NATIVE_EIGVALS = torch.library.get_kernel(
+            torch.ops.aten._linalg_eigvals.default, runtime.device.dispatch_key
+        )
+        _CAN_CAPTURE_NATIVE_KERNEL = True
+    except (AttributeError, RuntimeError) as e:
+        # Backends without a native kernel (ptpu) must still import.
+        logger.debug("Cannot capture native aten::_linalg_eigvals kernel: %s", e)
 
 
 def _linalg_eigvals(inp):

@@ -45,6 +45,7 @@ CONV_TRANSPOSE2D_CASES = [
     ((3, 8, 8), (3, 4, 3, 3), True, 1, 0, 0, 1),
     ((2, 5, 5), (2, 3, 2, 2), False, (2, 2), (0, 1), (0, 1), 1),
     ((1, 3, 6, 6), (3, 2, 2, 2), True, 1, (1, 1), 0, (2, 2)),
+    ((1, 4, 4, 4), (4, 8, 3, 3), False, 1, 0, 0, 1),
 ]
 
 # The fp16/bf16 forward path is a tf32 tl.dot with an fp32 accumulator, so the

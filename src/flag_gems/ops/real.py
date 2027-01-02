@@ -34,6 +34,7 @@ def real(input: torch.Tensor) -> torch.Tensor:
     Real-valued inputs are returned unchanged. Complex inputs are reinterpreted
     as their interleaved real storage and select the real component.
     """
+    logger.debug("GEMS REAL")
     if input.is_conj():
         return real_conjugate(input)
 

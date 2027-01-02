@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.foreach import is_flat_addressable
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +79,20 @@ def cast_Float(self, non_blocking=False):
         return torch.ops.aten._to_copy.default.redispatch(
             _FALLBACK_KEYSET, self, dtype=torch.float32, non_blocking=non_blocking
         )
-    out = torch.empty_like(self, dtype=torch.float32)
     n = self.numel()
+    dense = is_flat_addressable(self)
+    out = (
+        torch.empty_strided(
+            self.shape, self.stride(), dtype=torch.float32, device=self.device
+        )
+        if dense and n and not self.is_contiguous()
+        else torch.empty_like(self, dtype=torch.float32)
+    )
     if n == 0:
         return out
     with torch_device_fn.device(self.device):
         grid = (triton.cdiv(n, 1024),)
-        if self.is_contiguous() or torch.ops.aten.is_non_overlapping_and_dense(self):
+        if dense:
             _cast_float_kernel[grid](self, out, n, BLOCK=1024)
         else:
             order = sorted(

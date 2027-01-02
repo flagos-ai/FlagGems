@@ -13,14 +13,17 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.linear import _prepare_linear_bias, _validate_linear_inputs
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to, fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +52,10 @@ def linear_kernel(
     stride_wk,
     stride_om,
     stride_on,
+    stride_bm,
     stride_bn,
     BIAS: tl.constexpr,
+    ROW_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -101,8 +106,15 @@ def linear_kernel(
         acc += tl.dot(a, b, allow_tf32=False)
 
     if BIAS:
-        bias = tl.load(bias_ptr + rn, mask=rn < N, other=0.0)
-        acc = acc + bias[None, :]
+        if ROW_BIAS:
+            bias_ptrs = bias_ptr + rm[:, None] * stride_bm + rn[None, :] * stride_bn
+            bias = tl.load(
+                bias_ptrs, mask=(rm < M)[:, None] & (rn < N)[None, :], other=0.0
+            )
+            acc = acc + bias
+        else:
+            bias = tl.load(bias_ptr + rn * stride_bn, mask=rn < N, other=0.0)
+            acc = acc + bias[None, :]
 
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -117,23 +129,40 @@ def linear_kernel(
 def linear(input, weight, bias=None):
     logger.debug("GEMS_ILUVATAR LINEAR")
 
-    input_dim = input.dim()
-    if input_dim == 1:
+    K, N = _validate_linear_inputs(input, weight, bias)
+    bias = _prepare_linear_bias(bias, input, N)
+    if input.dim() == 1:
         input = input.unsqueeze(0)
         single_1d = True
     else:
         single_1d = False
 
     batch_dims = input.shape[:-1]
-    batch_size = 1
-    for dim in batch_dims:
-        batch_size *= dim
-    M = batch_size
-    K = input.shape[-1]
-    N = weight.shape[0]
-
+    M = math.prod(batch_dims)
+    if input.ndim > 2 and not input.is_contiguous():
+        input = contiguous_cast(input)
     input_flat = input.view(M, K)
-    weight = weight.contiguous()
+    if M == 0 or N == 0 or K == 0:
+        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
+        if output.numel():
+            if bias is None:
+                fill_scalar_(output, 0)
+            else:
+                copy_to(output.view(M, N), bias.expand((M, N)))
+        return output.squeeze(0) if single_1d else output
+
+    if not weight.is_contiguous():
+        weight = contiguous_cast(weight)
+
+    if bias is not None:
+        bias_row_stride = bias.stride(0) if bias.ndim == 2 else 0
+        bias_stride = bias.stride(-1)
+        row_bias = bias.ndim == 2 and bias_row_stride != 0
+    else:
+        bias_row_stride = 0
+        bias_stride = 0
+        row_bias = False
+
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
 
     grid = lambda META: (
@@ -156,8 +185,10 @@ def linear(input, weight, bias=None):
             weight.stride(1),
             output.stride(0),
             output.stride(1),
-            bias.stride(0) if bias is not None else 0,
+            bias_row_stride,
+            bias_stride,
             BIAS=bias is not None,
+            ROW_BIAS=row_bias,
             GROUP_M=8,
             SPLIT_K=1,
         )

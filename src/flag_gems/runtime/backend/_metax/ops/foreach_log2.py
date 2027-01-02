@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _WIDE_BLOCK = 4096
@@ -416,6 +420,7 @@ def _one(x):
 
 
 def foreach_log2(self):
+    logger.debug("GEMS_METAX FOREACH_LOG2")
     if not len(self):
         raise RuntimeError("Tensor list must have at least one tensor.")
     if len(self) == 1:

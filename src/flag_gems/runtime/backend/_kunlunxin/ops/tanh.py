@@ -4,6 +4,7 @@ import os
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
@@ -14,6 +15,16 @@ from ..utils.pointwise_dynamic import pointwise_dynamic
 logger = logging.getLogger(__name__)
 pow = tl_extra_shim.pow
 _tanh = tl_extra_shim.tanh
+
+try:
+    _get_raw_stream = torch._C._cuda_getCurrentRawStream
+except AttributeError:  # pragma: no cover - defensive: disables cached replay
+    _get_raw_stream = None
+
+# One compiled unmasked kernel per (device, dtype, block, warps). Replaying the
+# bound kernel skips the JIT launch path, whose per-call host cost dominates the
+# launch-bound small shapes and the autograd benchmark.
+_FAST_KERNEL_CACHE = {}
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
@@ -179,8 +190,8 @@ def _tanh_backward_fast(grad_output, output):
     n_elements = output.numel()
     out = torch.empty_like(output)
     block, warps, masked = _pick_block(n_elements)
-    with bf16_fast_store(out.dtype):
-        if masked:
+    if masked:
+        with bf16_fast_store(out.dtype):
             grid = (triton.cdiv(n_elements, block),)
             tanh_backward_flat_kernel[grid](
                 output,
@@ -193,23 +204,79 @@ def _tanh_backward_fast(grad_output, output):
                 buffer_size_limit=BUFFER_SIZE_LIMIT,
                 isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
             )
-        else:
-            grid = (n_elements // block,)
-            tanh_backward_flat_kernel_unmasked[grid](
+        return out
+
+    grid = n_elements // block
+    aligned = (
+        _get_raw_stream is not None
+        and output.data_ptr() % 16 == 0
+        and grad_output.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
+    )
+    key = (output.get_device(), output.dtype, block, warps)
+    kernel = _FAST_KERNEL_CACHE.get(key) if aligned else None
+    if kernel is not None:
+        try:
+            kernel.run(
+                grid,
+                1,
+                1,
+                _get_raw_stream(output.get_device()),
+                kernel.function,
+                kernel.packed_metadata,
+                None,
+                None,
+                None,
                 output,
                 grad_output,
                 out,
-                BLOCK=block,
-                num_warps=warps,
-                unroll_num=UNROLL_NUM,
-                buffer_size_limit=BUFFER_SIZE_LIMIT,
-                isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
             )
+            return out
+        except Exception:
+            _FAST_KERNEL_CACHE.pop(key, None)
+
+    with bf16_fast_store(out.dtype):
+        kernel = tanh_backward_flat_kernel_unmasked[(grid, 1, 1)](
+            output,
+            grad_output,
+            out,
+            BLOCK=block,
+            num_warps=warps,
+            unroll_num=UNROLL_NUM,
+            buffer_size_limit=BUFFER_SIZE_LIMIT,
+            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+        )
+    if aligned:
+        if len(_FAST_KERNEL_CACHE) >= 64:
+            _FAST_KERNEL_CACHE.clear()
+        _FAST_KERNEL_CACHE[key] = kernel
     return out
+
+
+class _Tanh(torch.autograd.Function):
+    """tanh with autograd; d/dx tanh(x) = grad * (1 - tanh(x)^2), matching ATen."""
+
+    @staticmethod
+    def forward(ctx, A):
+        out = tanh_kernel(A)
+        # ATen saves the output, not the input.
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        (out,) = ctx.saved_tensors
+        grad_A = None
+        if ctx.needs_input_grad[0]:
+            grad_A = tanh_backward(grad_output, out)
+        return (grad_A,)
 
 
 def tanh(self):
     logger.debug("GEMS_KUNLUNXIN TANH")
+    if torch.is_grad_enabled() and self.requires_grad:
+        return _Tanh.apply(self)
     out = tanh_kernel(self)
     return out
 

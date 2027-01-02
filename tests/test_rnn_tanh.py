@@ -37,6 +37,17 @@ _RNN_ACCELERATOR_AVAILABLE = not cfg.TO_CPU and (
         and hasattr(torch, "musa")
         and torch.musa.is_available()
     )
+    # enflame GCU: the backend ships its own pure-Triton implementations of rnn_tanh.input/.data, and the GCU aten
+    # rnn_tanh reference is usable (measured max deviation from the Triton results on fp32/fp16 is on the order of
+    # 1e-7/1e-3),
+    # so gcu is included among the available backends to avoid unconditionally skipping the whole test file.
+    or flag_gems.vendor_name == "enflame"
+)
+
+_RNN_KUNLUNXIN_AVAILABLE = (
+    flag_gems.vendor_name == "kunlunxin"
+    and flag_gems.device == "cuda"
+    and torch.cuda.is_available()
 )
 
 
@@ -102,14 +113,15 @@ def _reference_rnn(op, *args):
     return op(*(to_reference(arg) for arg in args))
 
 
-def _assert_rnn_close(actual, expected, dtype):
+def _assert_rnn_close(actual, expected, dtype, atol=None):
     # Smallest passing native Torch CPU/GPU atols across the forward shapes
     # with seeds 0, 1, 2, 2026 and the unchanged dtype-specific Gems rtol.
     # FP32 uses the framework default; these bounds are not fitted to Gems.
-    atol = {
-        torch.float32: 1e-4,
-        torch.float16: 0.0011334419832564893,
-    }[dtype]
+    if atol is None:
+        atol = {
+            torch.float32: 1e-4,
+            torch.float16: 0.0011334419832564893,
+        }[dtype]
     utils.gems_assert_close(actual[0], expected[0], dtype, atol=atol)
     utils.gems_assert_close(actual[1], expected[1], dtype, atol=atol)
 
@@ -261,6 +273,275 @@ def test_rnn_tanh_dropout_one():
     _assert_rnn_close(actual, reference, torch.float32)
 
 
+# --------------------------------------------------------------------------- #
+# Kunlunxin projection K-chunk / padded-input coverage
+# --------------------------------------------------------------------------- #
+_KUNLUNXIN_ONLY = pytest.mark.skipif(
+    not _RNN_KUNLUNXIN_AVAILABLE,
+    reason="Kunlunxin rnn_tanh projection K-chunk coverage",
+)
+_KUNLUNXIN_ATOL = {
+    torch.float32: 1e-4,
+    # Wide reductions make the CPU fp16 reference round differently from the
+    # native device path even though the two numerics agree there bit-for-bit.
+    torch.float16: 3e-3,
+    # bfloat16 accumulation error across a chunked reduction.
+    torch.bfloat16: 2e-2,
+}
+
+
+def _check_kunlunxin_rnn(
+    inp,
+    hx,
+    params,
+    dtype,
+    num_layers=1,
+    has_biases=True,
+    bidirectional=False,
+    batch_first=False,
+):
+    reference = _reference_rnn(
+        torch.ops.aten.rnn_tanh.input,
+        inp,
+        hx,
+        params,
+        has_biases,
+        num_layers,
+        0.0,
+        False,
+        bidirectional,
+        batch_first,
+    )
+    actual = flag_gems.rnn_tanh(
+        inp,
+        hx,
+        params,
+        has_biases,
+        num_layers,
+        0.0,
+        False,
+        bidirectional,
+        batch_first,
+    )
+    _assert_rnn_close(actual, reference, dtype, atol=_KUNLUNXIN_ATOL[dtype])
+
+
+@pytest.mark.rnn_tanh
+@_KUNLUNXIN_ONLY
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "seq_len,batch_size,input_size,hidden_size",
+    [
+        (3, 2, 200, 32),
+        (3, 2, 256, 32),
+        (3, 2, 512, 32),
+        (2, 3, 512, 256),
+    ],
+)
+def test_rnn_tanh_projection_k_chunks(
+    dtype, seq_len, batch_size, input_size, hidden_size
+):
+    inp, hx, params = _make_case(seq_len, batch_size, input_size, hidden_size, dtype)
+    _check_kunlunxin_rnn(inp, hx, params, dtype)
+
+
+@pytest.mark.rnn_tanh
+@_KUNLUNXIN_ONLY
+@pytest.mark.parametrize(
+    "seq_len,batch_size,input_size,hidden_size,has_biases,bidirectional",
+    [
+        (2, 4, 1, 16, True, False),
+        (2, 4, 128, 16, False, False),
+        (4, 1, 129, 24, True, False),
+        (3, 3, 200, 130, True, True),
+    ],
+)
+def test_rnn_tanh_projection_edges(
+    seq_len, batch_size, input_size, hidden_size, has_biases, bidirectional
+):
+    inp, hx, params = _make_case(
+        seq_len,
+        batch_size,
+        input_size,
+        hidden_size,
+        torch.float32,
+        has_biases=has_biases,
+        bidirectional=bidirectional,
+    )
+    _check_kunlunxin_rnn(
+        inp,
+        hx,
+        params,
+        torch.float32,
+        has_biases=has_biases,
+        bidirectional=bidirectional,
+    )
+
+
+@pytest.mark.rnn_tanh
+@_KUNLUNXIN_ONLY
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_rnn_tanh_chunked_multilayer(dtype):
+    # Layer two has input_size = 2 * hidden_size = 200 as well, so both layers
+    # take the padded chunked-projection path.
+    inp, hx, params = _make_case(
+        4,
+        2,
+        200,
+        100,
+        dtype,
+        num_layers=2,
+        has_biases=True,
+        bidirectional=True,
+        batch_first=True,
+    )
+    _check_kunlunxin_rnn(
+        inp,
+        hx,
+        params,
+        dtype,
+        num_layers=2,
+        has_biases=True,
+        bidirectional=True,
+        batch_first=True,
+    )
+
+
+def _make_strided_case(seq_len, batch_size, input_size, hidden_size, layout):
+    dtype = torch.float32
+    if layout == "feature_stride":
+        base = torch.randn(
+            seq_len,
+            batch_size,
+            2 * input_size,
+            dtype=dtype,
+            device=flag_gems.device,
+        )
+        inp = base[:, :, ::2]
+    else:
+        base = torch.randn(
+            batch_size,
+            seq_len,
+            input_size,
+            dtype=dtype,
+            device=flag_gems.device,
+        )
+        inp = base.transpose(0, 1)
+    assert not inp.is_contiguous()
+    hx = torch.randn(1, batch_size, hidden_size, dtype=dtype, device=flag_gems.device)
+    rnn = torch.nn.RNN(input_size, hidden_size, nonlinearity="tanh").to(
+        dtype=dtype, device=flag_gems.device
+    )
+    return inp, hx, tuple(rnn._flat_weights)
+
+
+@pytest.mark.rnn_tanh
+@_KUNLUNXIN_ONLY
+@pytest.mark.parametrize("layout", ["feature_stride", "transposed"])
+@pytest.mark.parametrize("input_size", [200, 256])
+def test_rnn_tanh_noncontiguous_input(layout, input_size):
+    inp, hx, params = _make_strided_case(3, 2, input_size, 32, layout)
+    _check_kunlunxin_rnn(inp, hx, params, torch.float32)
+
+
+@pytest.mark.rnn_tanh
+@_KUNLUNXIN_ONLY
+@pytest.mark.parametrize("input_size", [200, 256])
+def test_rnn_tanh_noncontiguous_bias(input_size):
+    dtype = torch.float32
+    hidden_size = 32
+    inp, hx, params = _make_case(3, 2, input_size, hidden_size, dtype)
+    w_ih, w_hh, _, _ = params
+    b_ih_base = torch.randn(2 * hidden_size, dtype=dtype, device=flag_gems.device)
+    b_hh_base = torch.randn(2 * hidden_size, dtype=dtype, device=flag_gems.device)
+    params = (w_ih, w_hh, b_ih_base[::2], b_hh_base[::2])
+    assert not params[2].is_contiguous() and not params[3].is_contiguous()
+    _check_kunlunxin_rnn(inp, hx, params, dtype)
+
+
+@pytest.mark.rnn_tanh
+@_KUNLUNXIN_ONLY
+def test_rnn_tanh_kunlunxin_dropout_kernel():
+    """Exercise _dropout_kernel across layers and check its RNG and scale."""
+    dtype = torch.float32
+    dropout_p = 0.5
+    num_layers = 3
+    batch_size = 8192
+    dev = flag_gems.device
+
+    def zeros(*shape):
+        return torch.zeros(shape, dtype=dtype, device=dev)
+
+    # Layer 0 ignores the input and emits c = tanh(0.2).  Each subsequent
+    # layer is linear with weight 1, so dropout scales its input by
+    # 1 / (1 - p) before the tanh.  The final lane is nonzero only when both
+    # layer masks keep it, and its value pins down the inverted-dropout scale.
+    c_bias = 0.2
+    inp = zeros(1, batch_size, 1)
+    hx = zeros(num_layers, batch_size, 1)
+    params = (
+        zeros(1, 1),  # layer 0 w_ih
+        zeros(1, 1),  # layer 0 w_hh
+        torch.full((1,), c_bias, dtype=dtype, device=dev),
+        zeros(1),  # layer 0 b_hh
+        torch.ones((1, 1), dtype=dtype, device=dev),
+        zeros(1, 1),
+        zeros(1),
+        zeros(1),
+        torch.ones((1, 1), dtype=dtype, device=dev),
+        zeros(1, 1),
+        zeros(1),
+        zeros(1),
+    )
+
+    torch.manual_seed(2026)
+    out, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, True, False, False
+    )
+    flat = out.reshape(-1)
+    assert torch.isfinite(flat).all()
+    kept = flat != 0
+    n = flat.numel()
+    expected_frac = (1.0 - dropout_p) ** (num_layers - 1)
+    sigma = (expected_frac * (1.0 - expected_frac) / n) ** 0.5
+    assert abs(kept.float().mean().item() - expected_frac) < 6.0 * sigma
+
+    c = torch.tanh(torch.tensor(c_bias, dtype=dtype, device=dev))
+    expected_val = torch.tanh(torch.tanh(c / (1.0 - dropout_p)) / (1.0 - dropout_p))
+    torch.testing.assert_close(
+        flat[kept], expected_val.expand(flat[kept].shape), atol=1e-4, rtol=0.0
+    )
+
+    # Consecutive calls must draw fresh masks from the torch RNG, while
+    # replaying from the same seed reproduces the first call.
+    out_next, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, True, False, False
+    )
+    assert not torch.equal(kept, out_next.reshape(-1) != 0)
+    torch.manual_seed(2026)
+    out_replay, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, True, False, False
+    )
+    assert torch.equal(out, out_replay)
+
+    # Evaluation mode ignores dropout and stays deterministic.
+    eval_out, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, False, False, False
+    )
+    eval_out_replay, _ = flag_gems.rnn_tanh(
+        inp, hx, params, True, num_layers, dropout_p, False, False, False
+    )
+    assert torch.equal(eval_out, eval_out_replay)
+    expected_eval = torch.tanh(torch.tanh(c))
+    torch.testing.assert_close(
+        eval_out.reshape(-1),
+        expected_eval.expand(eval_out.reshape(-1).shape),
+        atol=1e-4,
+        rtol=0.0,
+    )
+    assert not torch.equal(flat, eval_out.reshape(-1))
+
+
 def _reference_rnn_data(*args):
     return _reference_rnn(torch.ops.aten.rnn_tanh.data, *args)
 
@@ -269,6 +550,11 @@ def _reference_rnn_data(*args):
 @pytest.mark.skipif(
     not _RNN_ACCELERATOR_AVAILABLE,
     reason="Triton RNN kernel requires a CUDA or NPU accelerator",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="generic rnn_tanh_data packed path does not lower on Kunlunxin; "
+    "this backend overrides only rnn_tanh.input",
 )
 @pytest.mark.parametrize("bidirectional", [False, True])
 @pytest.mark.parametrize("num_layers", [1, 2])
@@ -317,6 +603,11 @@ def test_rnn_tanh_data(num_layers, bidirectional):
 @pytest.mark.skipif(
     not _RNN_ACCELERATOR_AVAILABLE,
     reason="Triton RNN kernel requires a CUDA or NPU accelerator",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="generic rnn_tanh_data packed path does not lower on Kunlunxin; "
+    "this backend overrides only rnn_tanh.input",
 )
 def test_rnn_tanh_data_dispatch():
     padded = torch.randn(4, 3, 16)

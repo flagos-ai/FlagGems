@@ -33,11 +33,14 @@ Design notes
   the input tensor is never written to.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _FLAT_BLOCK = 1024
 _FLAT_WARPS = 4
@@ -464,6 +467,7 @@ def _foreach_sub_one(t, scalar):
 
 
 def foreach_sub_scalar_list(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_SUB_SCALAR_LIST")
     tensors = self
     if isinstance(tensors, torch.Tensor):
         tensors = [tensors]

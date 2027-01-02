@@ -14,10 +14,12 @@
 
 import logging
 
-from flag_gems.ops.index_put import index_put as _common_index_put
-from flag_gems.ops.index_put import index_put_ as _common_index_put_
+from flag_gems.ops.index_put import (
+    VendorIndexPutImplBackwardFunction,
+    _index_put_needs_autograd,
+)
 
-from .index_put_impl import _index_put_impl_
+from .index_put_impl import _index_put_impl_, _index_put_vendor_forward
 
 logger = logging.getLogger(__name__)
 
@@ -25,17 +27,13 @@ logger = logging.getLogger(__name__)
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS_KUNLUNXIN INDEX_PUT")
     indices = list(indices)
-    # `_index_put_impl_` fast paths assume all-tensor indices (no None markers);
-    # route the general cases (empty / None markers) to the common implementation.
-    if not indices or any(index is None for index in indices):
-        return _common_index_put(inp, indices, values, accumulate)
-    out = inp.clone()
-    return _index_put_impl_(out, indices, values, accumulate)
+    if _index_put_needs_autograd(inp, values):
+        return VendorIndexPutImplBackwardFunction.apply(
+            inp, indices, values, accumulate, _index_put_vendor_forward
+        )
+    return _index_put_vendor_forward(inp, indices, values, accumulate)
 
 
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS_KUNLUNXIN INDEX_PUT_")
-    indices = list(indices)
-    if not indices or any(index is None for index in indices):
-        return _common_index_put_(inp, indices, values, accumulate)
     return _index_put_impl_(inp, indices, values, accumulate)

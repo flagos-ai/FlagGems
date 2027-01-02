@@ -27,6 +27,7 @@ AFFINE_GRID_BACKWARD_2D_SHAPES = [
     (4, 16, 16),
     (8, 32, 32),
     (2, 64, 64),
+    (2, 8, 1024),
 ]
 
 # Custom shapes: (N, D, H, W) for 3D cases
@@ -34,6 +35,7 @@ AFFINE_GRID_BACKWARD_3D_SHAPES = [
     (1, 4, 4, 4),
     (2, 8, 8, 8),
     (2, 4, 8, 16),
+    (2, 4, 8, 256),
 ]
 
 AFFINE_GRID_BACKWARD_DTYPES = [torch.float32]

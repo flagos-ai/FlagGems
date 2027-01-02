@@ -169,3 +169,72 @@ def test_grid_sampler_2d_dim_one_reflection(dtype, align_corners):
     )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.grid_sampler_2d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend grid dtype coverage"
+)
+@pytest.mark.parametrize(
+    "dtype,grid_dtype",
+    [
+        (torch.int16, torch.int16),
+        (torch.int16, torch.float32),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    ],
+)
+def test_grid_sampler_2d_ascend_dtypes(dtype, grid_dtype):
+    # The Short extension returns the FP32 interpolant truncated to Short.
+    x = torch.tensor(
+        [[[[-32768, -9, 6, 32767], [11, -4, 5, -1]]]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    grid = torch.tensor(
+        [[[[-1, -1], [0, 0], [1, 1], [1, -1], [0.25, -0.5]]]],
+        dtype=grid_dtype,
+        device=flag_gems.device,
+    )
+    ref = torch.ops.aten.grid_sampler_2d(
+        x.cpu().float(), grid.cpu().float(), 0, 0, True
+    )
+    actual = flag_gems.grid_sampler_2d(x, grid, 0, 0, True)
+    utils.gems_assert_close(actual, ref.to(dtype), dtype)
+
+
+@pytest.mark.grid_sampler_2d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend grid layout")
+@pytest.mark.parametrize("out_size", [(23, 31), (16, 32)])
+def test_grid_sampler_2d_strided_grid(out_size):
+    x = torch.randn(2, 3, 9, 12, device=flag_gems.device)
+    grid = torch.rand(2, *out_size, 4, device=flag_gems.device)[..., ::2]
+    ref = torch.ops.aten.grid_sampler_2d(x.cpu(), grid.cpu(), 0, 0, False)
+    actual = flag_gems.grid_sampler_2d(x, grid, 0, 0, False)
+    utils.gems_assert_close(actual, ref, x.dtype)
+
+
+@pytest.mark.grid_sampler_2d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend panel boundary")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_grid_sampler_2d_panel_boundary(dtype):
+    # The lower neighbours at y=127.5 live in the next 16K panel.
+    x = torch.randn(1, 3, 129, 128, dtype=dtype, device=flag_gems.device)
+    grid = torch.rand(1, 17, 31, 2, dtype=dtype, device=flag_gems.device)
+    grid[:, 0, :, 1] = 127 / 128
+    ref = torch.ops.aten.grid_sampler_2d(
+        x.cpu().float(), grid.cpu().float(), 0, 0, True
+    )
+    actual = flag_gems.grid_sampler_2d(x, grid, 0, 0, True)
+    utils.gems_assert_close(actual, ref, dtype)
+
+
+@pytest.mark.grid_sampler_2d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend wide tiles")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int16])
+def test_grid_sampler_2d_wide_tiles(dtype):
+    x = torch.randint(-32, 32, (2, 17, 29, 33), device=flag_gems.device).to(dtype)
+    grid = torch.randint(-10, 11, (2, 137, 159, 2), device=flag_gems.device) / 8.0
+    ref = torch.ops.aten.grid_sampler_2d(x.cpu().float(), grid.cpu(), 0, 0, False)
+    actual = flag_gems.grid_sampler_2d(x, grid)
+    utils.gems_assert_close(actual, ref.to(dtype), dtype)

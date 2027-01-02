@@ -245,29 +245,25 @@ def _sb_idx_kernel(
     NNZ,
     F,
     SP_NEW,
-    SP_BLOCK: tl.constexpr,
     BLOCK_E: tl.constexpr,
 ):
     pid = tl.program_id(0)
     e = (pid * BLOCK_E + tl.arange(0, BLOCK_E)).to(tl.int64)
-    d = tl.arange(0, SP_BLOCK)
     m_e = e < NNZ_NEW
-    m_d = d < SP_NEW
     j = e // F
     c = e - j * F
-    ext = tl.load(meta_ptr + d, mask=m_d, other=1).to(tl.int64)
-    strd = tl.load(meta_ptr + SP_NEW + d, mask=m_d, other=1).to(tl.int64)
-    row = tl.load(meta_ptr + 2 * SP_NEW + d, mask=m_d, other=-1).to(tl.int64)
-    combo = (c[None, :] // strd[:, None]) % ext[:, None]
-    row_safe = tl.where(row >= 0, row, 0)
-    ok = (row[:, None] >= 0) & m_e[None, :]
-    oldv = tl.load(old_idx_ptr + row_safe[:, None] * NNZ + j[None, :], mask=ok, other=0)
-    val = tl.where(ext[:, None] > 1, combo, oldv)
-    tl.store(
-        new_idx_ptr + d[:, None].to(tl.int64) * NNZ_NEW + e[None, :],
-        val,
-        mask=m_d[:, None] & m_e[None, :],
-    )
+    # 1-D row loop: a 2-D sparse_dim x entries tile overflows the gcu400 llc selector.
+    for k in tl.range(0, SP_NEW):
+        k64 = k.to(tl.int64)
+        ext = tl.load(meta_ptr + k).to(tl.int64)
+        strd = tl.load(meta_ptr + SP_NEW + k).to(tl.int64)
+        row = tl.load(meta_ptr + 2 * SP_NEW + k).to(tl.int64)
+        combo = (c // strd) % ext
+        row_safe = tl.where(row >= 0, row, 0)
+        ok = (row >= 0) & m_e
+        oldv = tl.load(old_idx_ptr + row_safe * NNZ + j, mask=ok, other=0)
+        val = tl.where(ext > 1, combo, oldv)
+        tl.store(new_idx_ptr + k64 * NNZ_NEW + e, val, mask=m_e)
 
 
 @triton.jit
@@ -360,7 +356,7 @@ def _out_coalesced(src_flag, sp, dn, sp_new, ext):
 # Entry point
 # ---------------------------------------------------------------------------
 def sparse_broadcast_to(self, size):
-    logger.debug("GEMS_ENFLAME_GCU400 SPARSE BROADCAST TO")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_BROADCAST_TO BROADCAST TO")
     if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
         raise NotImplementedError(
             "aten::_sparse_broadcast_to: only sparse COO operands are supported"
@@ -599,7 +595,6 @@ def _fallback_launch(
             nnz,
             F,
             sp_new,
-            SP_BLOCK=_next_pow2(sp_new),
             BLOCK_E=_BLOCK_E,
         )
     if V > 0:

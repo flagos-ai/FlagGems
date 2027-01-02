@@ -216,7 +216,7 @@ def masked_scatter_backward(grad_output, mask, sizes):
     ``flag_gems.ops.masked_select`` still relies on an atomic arrival
     barrier and therefore fails to compile on GCU300.
     """
-    logger.debug("GEMS ENFLAME MASKED_SCATTER_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 MASKED_SCATTER_BACKWARD")
 
     sizes = list(sizes)
     numel = 1

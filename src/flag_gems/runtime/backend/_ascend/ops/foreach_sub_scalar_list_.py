@@ -37,9 +37,13 @@ Arithmetic: 16-bit dtypes subtract in the storage dtype (one vector pass) instea
 of promoting to fp32 and narrowing (three passes plus a 32 KB staging tile).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _MAX_FUSE = 4
@@ -403,6 +407,7 @@ def _launch_single(t, s, cap=None):
 
 
 def foreach_sub_scalar_list_(self, scalars):
+    logger.debug("GEMS_ASCEND FOREACH_SUB_SCALAR_LIST_")
     if type(self) is list:
         tensors = self
     elif isinstance(self, torch.Tensor):

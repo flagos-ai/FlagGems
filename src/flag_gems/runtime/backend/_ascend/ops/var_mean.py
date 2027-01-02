@@ -21,8 +21,20 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
-from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    compress_dims,
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    variance_mean_from_shift,
+    variance_shift,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +77,13 @@ def var_mean_welford_kernel(
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
         x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
 
         count = _count + mask
         cnt = tl.maximum(count, 1)
         cur_mean = (_mean * _count + x) / cnt
-        _acc += (x - cur_mean) * (x - _mean) * mask
+        _acc += tl.where(mask, (x - cur_mean) * (x - _mean), 0.0)
         _mean = cur_mean
         _count = count
 
@@ -96,7 +108,7 @@ def var_mean_welford_kernel(
     )
     acc = tl.sum(local_var_contrib, axis=1)  # shape: (BLOCK_M,)
 
-    var = acc / (N - correction)
+    var = acc / tl.maximum(N - correction, 0.0)
     mean = mean[:, None]
     var = var[:, None]
 
@@ -158,7 +170,11 @@ def var_mean_welford_kernel_simple(
                             running_M += delta * delta2
 
                 # 计算方差
-                variance = running_M / (N - correction) if N > correction else 0.0
+                variance = (
+                    running_M / tl.maximum(N - correction, 0.0)
+                    if N > correction
+                    else 0.0
+                )
 
                 # 存储结果
                 tl.store(Mean + row, running_mean, current_row_mask[:, 0])
@@ -171,6 +187,7 @@ def var_mean_kernel_1(
     X,
     Acc,
     Average,
+    Direct_average,
     Count,
     N,
     BLOCK_N: tl.constexpr,
@@ -179,29 +196,28 @@ def var_mean_kernel_1(
     pid = ext.program_id(0)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    X = X + offset
-    Acc = Acc + pid
-    Average = Average + pid
-    Count = Count + pid
+    origin = variance_shift(tl.load(X).to(tl.float32))
     mask = offset < N
-
-    x = tl.load(X, mask, other=0.0).to(tl.float32)
-
+    x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
     count = tl.sum(mask.to(tl.float32))
-    average = tl.sum(x) / count
-    acc = tl.sum(x * x) - count * average * average
-
-    tl.store(Average, average)
-    tl.store(Acc, acc)
-    tl.store(Count, count)
+    centered = tl.where(mask, x - origin, 0.0)
+    average = tl.sum(centered) / count
+    delta = centered - average
+    acc = tl.sum(tl.where(mask, delta * delta, 0.0))
+    tl.store(Average + pid, average)
+    tl.store(Direct_average + pid, tl.sum(x) / count)
+    tl.store(Acc + pid, acc)
+    tl.store(Count + pid, count)
 
 
 @libentry()
 @triton.heuristics(_hcu.HEURISTICS_CONFIGS["var_mean"])
 @triton.jit(do_not_specialize=["correction"])
 def var_mean_kernel_2(
+    X,
     Acc,
     Average,
+    Direct_average,
     Count,
     Var,
     Mean,
@@ -226,58 +242,81 @@ def var_mean_kernel_2(
 
     # 计算加权平均值
     weighted_sum = tl.sum(average * count)
-    mean = weighted_sum / tl.maximum(total_count, 1)
+    offset_mean = weighted_sum / tl.maximum(total_count, 1)
 
     # 计算方差累积值
     # 对于每个块，计算其对总体方差的贡献
     # 这是 Welford 算法的并行化版本
-    local_var_contrib = acc + count * (average - mean) * (average - mean)
+    delta = tl.where(mask, average - offset_mean, 0.0)
+    local_var_contrib = acc + count * delta * delta
     nvar = tl.sum(local_var_contrib)
+    direct = tl.load(Direct_average + offset, mask, other=0.0).to(tl.float32)
+    mean = variance_mean_from_shift(
+        variance_shift(tl.load(X).to(tl.float32)),
+        offset_mean,
+        tl.sum(direct * (count / N)),
+    )
 
-    var = nvar / (N - correction)
+    var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Mean, mean)
     tl.store(Var, var)
 
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ASCEND VAR_MEAN")
-    if correction is None:
-        correction = 1.0
+    check_variance_dtype(x.dtype, "var_mean")
+    if x.dtype == torch.float64:
+        # The Ascend kernels below accumulate in FP32 only.
+        from flag_gems.ops.var_mean import var_mean as generic_var_mean
 
-    if dim is None or len(dim) == x.ndim:
-        dim = list(range(x.ndim))
-        shape = [1] * x.ndim
-        N = x.numel()
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-        mean = torch.empty(shape, dtype=x.dtype, device=x.device)
+        return generic_var_mean(x, dim, correction=correction, keepdim=keepdim)
+    correction = 1.0 if correction is None else float(correction)
+    dims = normalize_dims(x, dim)
+    shape = [1 if i in dims else size for i, size in enumerate(x.shape)]
+    if not keepdim:
+        shape = [size for i, size in enumerate(shape) if i not in dims]
+    var = torch.empty(shape, dtype=x.dtype, device=x.device)
+    mean = torch.empty_like(var)
+    M = var.numel()
+    if M == 0:
+        return var, mean
+    if x.numel() == 0:
+        fill_scalar_(var, float("nan"))
+        fill_scalar_(mean, float("nan"))
+        return var, mean
+    N = x.numel() // M
+
+    if len(dims) == x.ndim:
+        x = contiguous_cast(x)
         BLOCK_N = 1024
         BLOCK_NUM = triton.cdiv(N, BLOCK_N)
-        acc = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        average = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        count = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-
+        # Partial sums of squared deviations can exceed the input range
+        # even when the final variance fits in the requested output dtype.
+        acc = torch.empty(
+            [BLOCK_NUM], dtype=accumulation_dtype(x.dtype), device=x.device
+        )
+        average = torch.empty_like(acc)
+        direct_average = torch.empty_like(acc)
+        count = torch.empty_like(acc)
         with torch_device_fn.device(x.device):
-            var_mean_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
+            var_mean_kernel_1[(BLOCK_NUM,)](
+                x, acc, average, direct_average, count, N, BLOCK_N=BLOCK_N
+            )
             var_mean_kernel_2[(1,)](
-                acc, average, count, var, mean, N, correction, BLOCK_NUM
+                x,
+                acc,
+                average,
+                direct_average,
+                count,
+                var,
+                mean,
+                N,
+                correction,
+                BLOCK_NUM,
             )
     else:
-        shape = list(x.shape)
-        dim = [d % x.ndim for d in dim]
-        x = dim_compress(x, dim)
-        N = 1
-        for i in dim:
-            N *= shape[i]
-            shape[i] = 1
-        M = x.numel() // N
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-        mean = torch.empty(shape, dtype=x.dtype, device=x.device)
-
+        x = compress_dims(x, dims)
         grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
         with torch_device_fn.device(x.device):
             var_mean_welford_kernel[grid](x, var, mean, M, N, correction)
-
-    if not keepdim:
-        var = var.squeeze(dim=dim)
-        mean = mean.squeeze(dim=dim)
     return var, mean

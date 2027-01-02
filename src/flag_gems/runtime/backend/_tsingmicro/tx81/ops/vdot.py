@@ -129,7 +129,7 @@ def dot_kernel(
 
 
 def vdot(input: Tensor, other: Tensor):
-    logger.debug("GEMS_TSINGMICRO VDOT")
+    logger.debug("GEMS_TSINGMICRO_TX81 VDOT")
 
     assert (
         input.dtype == other.dtype

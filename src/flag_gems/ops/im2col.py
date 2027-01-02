@@ -20,10 +20,15 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.col2im import col2im
 from flag_gems.runtime import device
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+# grid.y and grid.z take at most 65535 programs on NVIDIA.
+_MAX_GRID_YZ = 65535
+_INT32_MAX = torch.iinfo(torch.int32).max
 
 
 def _parse_2tuple(x, name):
@@ -69,21 +74,22 @@ def im2col_kernel(
     outW,
     rows_total,  # C * kH * kW
     L,  # outH * outW
-    num_row_tiles,  # ceil_div(rows_total, BLOCK_M)
+    row_start,
+    row_end,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid0 = tl.program_id(0)
-    pid1 = tl.program_id(1)
+    col_tile = tl.program_id(0)
+    row_tile = tl.program_id(1)
+    n = tl.program_id(2)
 
-    n = pid0 // num_row_tiles
-    row_tile = pid0 % num_row_tiles
-
-    row_offsets = row_tile * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_offsets = pid1 * BLOCK_N + tl.arange(0, BLOCK_N)
-
-    mask_rows = row_offsets < rows_total
-    mask_cols = col_offsets < L
+    row_base = row_start + row_tile * BLOCK_M
+    row_offsets = row_base + tl.arange(0, BLOCK_M)
+    col_base = col_tile * BLOCK_N
+    col_offsets = col_base + tl.arange(0, BLOCK_N)
+    # Counted from the first lane of the tile: near 2**31, offsets would wrap around.
+    mask_rows = tl.arange(0, BLOCK_M) < row_end - row_base
+    mask_cols = tl.arange(0, BLOCK_N) < L - col_base
 
     k_area = kH * kW
 
@@ -145,36 +151,150 @@ def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
 
     if rows_total == 0 or L == 0 or N == 0:
         return  # Nothing to do
+    if rows_total > _INT32_MAX:
+        raise ValueError(
+            f"im2col supports at most {_INT32_MAX} output rows per image, got {rows_total}: "
+            "the kernel indexes the rows with int32"
+        )
+    if L > _INT32_MAX:
+        raise ValueError(
+            f"im2col supports at most {_INT32_MAX} output columns per row, got {L}: "
+            "the kernel indexes the columns with int32"
+        )
 
-    num_row_tiles = triton.cdiv(rows_total, 64)  # BLOCK_M default
-    num_col_tiles = triton.cdiv(L, 128)  # BLOCK_N default
-    grid = (N * num_row_tiles, num_col_tiles)
-
-    im2col_kernel[grid](
-        x,
-        out,
-        N,
-        C,
-        H,
-        W,
-        kH,
-        kW,
-        dH,
-        dW,
-        pH,
-        pW,
-        sH,
-        sW,
-        outH,
-        outW,
-        rows_total,
-        L,
-        num_row_tiles,
+    candidates = getattr(im2col_kernel.fn, "configs", ())
+    min_block_m = min(
+        (cfg.kwargs["BLOCK_M"] for cfg in candidates if "BLOCK_M" in cfg.kwargs),
+        default=32,
     )
+    max_rows = _MAX_GRID_YZ * min_block_m
+
+    def launch_rows(batch, batch_out, count, row_start, row_end):
+        row_count = row_end - row_start
+
+        # The tiles are cut with the block sizes the autotuner chose, and so is the grid.
+        def grid(meta):
+            return (
+                triton.cdiv(L, meta["BLOCK_N"]),
+                triton.cdiv(row_count, meta["BLOCK_M"]),
+                count,
+            )
+
+        im2col_kernel[grid](
+            batch,
+            batch_out,
+            count,
+            C,
+            H,
+            W,
+            kH,
+            kW,
+            dH,
+            dW,
+            pH,
+            pW,
+            sH,
+            sW,
+            outH,
+            outW,
+            rows_total,
+            L,
+            row_start,
+            row_end,
+        )
+
+    def launch(batch, batch_out, count):
+        # Row tiles take grid.y, which holds at most 65535 programs: larger row counts
+        # are launched in slices that fit every autotune candidate.
+        if rows_total <= max_rows:
+            launch_rows(batch, batch_out, count, 0, rows_total)
+        else:
+            for row_start in range(0, rows_total, max_rows):
+                row_end = min(row_start + max_rows, rows_total)
+                launch_rows(batch, batch_out, count, row_start, row_end)
+
+    # The batch takes grid.z, which holds at most 65535 programs: a larger batch is
+    # launched in slices.
+    if N <= _MAX_GRID_YZ:
+        launch(x, out, N)
+    else:
+        for first in range(0, N, _MAX_GRID_YZ):
+            last = min(first + _MAX_GRID_YZ, N)
+            launch(x[first:last], out[first:last], last - first)
+
+
+def im2col_backward(
+    grad_output, input_size, kernel_size, dilation=1, padding=0, stride=1
+):
+    """Backward of ``im2col`` with respect to its input.
+
+    ``im2col`` (unfold) is linear in the input, so its adjoint is ``col2im``
+    (fold) with the same kernel/dilation/padding/stride parameters.
+    """
+    logger.debug("GEMS IM2COL_BACKWARD")
+    kH, kW = _parse_2tuple(kernel_size, "kernel_size")
+    dH, dW = _parse_2tuple(dilation, "dilation")
+    pH, pW = _parse_2tuple(padding, "padding")
+    sH, sW = _parse_2tuple(stride, "stride")
+
+    grad = grad_output
+    if grad.dim() == 2:
+        # 3D input (C, H, W) -> im2col squeezed the batch dim.
+        grad = grad.unsqueeze(0)
+        squeeze = True
+    elif grad.dim() == 3:
+        squeeze = False
+    else:
+        raise ValueError("im2col_backward expects a 2D or 3D grad_output")
+
+    H, W = input_size
+    out = col2im(
+        grad,
+        [int(H), int(W)],
+        [kH, kW],
+        [dH, dW],
+        [pH, pW],
+        [sH, sW],
+    )
+    return out.squeeze(0) if squeeze else out
+
+
+class Im2colFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, kernel_size, dilation, padding, stride):
+        if input.ndim not in (3, 4):
+            raise ValueError("im2col expects input of shape (N, C, H, W) or (C, H, W)")
+        ctx.input_size = (input.shape[-2], input.shape[-1])
+        ctx.kernel_size = _parse_2tuple(kernel_size, "kernel_size")
+        ctx.dilation = _parse_2tuple(dilation, "dilation")
+        ctx.padding = _parse_2tuple(padding, "padding")
+        ctx.stride = _parse_2tuple(stride, "stride")
+        return _im2col_forward(input, kernel_size, dilation, padding, stride)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (
+            im2col_backward(
+                grad_output,
+                ctx.input_size,
+                ctx.kernel_size,
+                ctx.dilation,
+                ctx.padding,
+                ctx.stride,
+            ),
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
     logger.debug("GEMS IM2COL")
+    return Im2colFunction.apply(input, kernel_size, dilation, padding, stride)
+
+
+def _im2col_forward(input, kernel_size, dilation=1, padding=0, stride=1):
     x = input
     if x.ndim == 3:
         x = x.unsqueeze(0)

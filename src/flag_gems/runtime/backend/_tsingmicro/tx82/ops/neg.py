@@ -28,10 +28,10 @@ def neg_func(x):
 
 
 def neg(A):
-    logger.debug("GEMS_TSINGMICRO NEG")
+    logger.debug("GEMS_TSINGMICRO_TX82 NEG")
     return neg_func(A)
 
 
 def neg_(A):
-    logger.debug("GEMS_TSINGMICRO NEG_")
+    logger.debug("GEMS_TSINGMICRO_TX82 NEG_")
     return neg_func(A, out0=A)

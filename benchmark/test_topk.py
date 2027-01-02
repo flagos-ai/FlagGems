@@ -19,6 +19,46 @@ import flag_gems
 
 from . import base, consts
 
+# (rows, candidates, k). Sparse attention rows are query tokens in a prefill
+# chunk or batch times query tokens per request in decode. Candidates are KV
+# positions. Router rows are tokens and candidates are experts.
+_SERVING_TOPK_SHAPES = {
+    "sparse-indexer-prefill": [
+        (32, 4096, 2048),
+        (128, 16384, 2048),
+        (256, 65536, 2048),
+    ],
+    "sparse-indexer-decode": [
+        (1, 8192, 2048),
+        (8, 32769, 2048),
+        (32, 131072, 2048),
+        (64, 65536, 2048),
+    ],
+    "moe-router-prefill": [
+        (256, 8, 2),
+        (512, 32, 4),
+        (1024, 128, 4),
+        (4096, 256, 8),
+    ],
+    "moe-router-decode": [
+        (1, 8, 2),
+        (8, 32, 4),
+        (32, 128, 4),
+        (128, 256, 8),
+    ],
+}
+
+
+class TopKServingBenchmark(base.GenericBenchmark2DOnly):
+    aggregate_results_by_dtype = True
+
+    def __init__(self, workload, **kwargs):
+        super().__init__(**kwargs)
+        self.workload = workload
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = _SERVING_TOPK_SHAPES[self.workload]
+
 
 class TopKBenchmark(base.GenericBenchmark2DOnly):
     def set_shapes(self, shape_file_path=None):
@@ -32,12 +72,18 @@ class TopKBenchmark(base.GenericBenchmark2DOnly):
             (64, 128, 8),
             (64, 1024, 32),
             (64, 8192, 128),
+            (8, 2047, 8),
+            (128, 4096, 128),
+            (64, 16385, 2048),
+            (1, 1000000, 2048),
             (128, 32768, 256),
             ((4, 128, 64), 5),
             ((4, 128, 64), 64),
             ((8, 512, 32), 32),
             ((16, 1024, 256), 256),
         ]
+        if flag_gems.vendor_name == "kunlunxin":
+            self.shapes.extend([(64, 256, 1), (1024, 1024, 1)])
 
 
 class TopKAscendBenchmark(base.GenericBenchmark2DOnly):
@@ -84,15 +130,15 @@ class TopKAscendBenchmark(base.GenericBenchmark2DOnly):
 def _input_fn(shape, dtype, device):
     if len(shape) == 2 and isinstance(shape[0], (tuple, list)):
         x_shape, k = shape
-        x = torch.randn(x_shape, device=device, dtype=dtype)
-        yield {"x": x, "k": k, "dim": -1},
     elif len(shape) == 3:
         m, n, k = shape
-        x = torch.randn((m, n), device=device, dtype=dtype)
-        yield {"x": x, "k": k, "dim": -1},
+        x_shape = (m, n)
     else:
-        x = torch.randn(shape, device=device, dtype=dtype)
-        k = 5 if shape[-1] > 5 else shape[-1]
+        x_shape, k = shape, min(5, shape[-1])
+    x = torch.randn(x_shape, device=device, dtype=dtype)
+    if flag_gems.vendor_name == "kunlunxin":
+        yield x, k, -1
+    else:
         yield {"x": x, "k": k, "dim": -1},
     # TODO:  Currently only support sorted == True and only support topk in last dimension
     # if Config.bench_level == BenchLevel.COMPREHENSIVE:
@@ -134,7 +180,26 @@ def test_topk():
             op_name="topk",
             input_fn=_input_fn,
             torch_op=torch.topk,
+            # Kunlunxin excludes topk from the default use_gems dispatch.
+            gems_op=flag_gems.topk if flag_gems.vendor_name == "kunlunxin" else None,
             dtypes=consts.FLOAT_DTYPES,
         )
 
+    bench.run()
+
+
+@pytest.mark.topk
+@pytest.mark.parametrize("workload", _SERVING_TOPK_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend DSA TopK uses the dedicated benchmark above",
+)
+def test_topk_serving(workload):
+    bench = TopKServingBenchmark(
+        workload=workload,
+        op_name="topk",
+        input_fn=_input_fn,
+        torch_op=torch.topk,
+        dtypes=[torch.float32, torch.bfloat16],
+    )
     bench.run()

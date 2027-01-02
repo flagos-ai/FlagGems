@@ -29,10 +29,10 @@ def rsqrt_func(x):
 
 
 def rsqrt(A):
-    logger.debug("GEMS_TSINGMICRO RSQRT")
+    logger.debug("GEMS_TSINGMICRO_TX82 RSQRT")
     return rsqrt_func(A)
 
 
 def rsqrt_(A):
-    logger.debug("GEMS_TSINGMICRO RSQRT_")
+    logger.debug("GEMS_TSINGMICRO_TX82 RSQRT_")
     return rsqrt_func(A, out0=A)

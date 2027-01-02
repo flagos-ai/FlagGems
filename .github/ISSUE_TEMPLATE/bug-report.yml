@@ -14,35 +14,507 @@
 
 name: 🐛 Bug Report
 description: Create a report to help us reproduce and fix the bug
-labels: [Bug]
+title: "[Bug]: "
+labels: ["bug"]
 
 body:
-- type: markdown
+- type: checkboxes
   attributes:
-    value: >
-      #### Before submitting a bug, please make sure the issue hasn't been already addressed by searching through the existing and past issues.
-- type: textarea
+    label: Checklist
+    options:
+      - label: I searched [existing and past issues](https://github.com/flagos-ai/FlagGems/issues?q=is%3Aissue+sort%3Acreated-desc) and found no duplicate.
+        required: true
+      - label: The bug is reproducible on the latest version of FlagGems.
+        required: true
+      - label: I have included a minimal, self-contained reproduction script (not a full training job).
+
+- type: dropdown
+  id: vendor
   attributes:
-    label: Describe the bug
-    description: |
-      Please provide a clear and concise description of what the bug is.
-
-      If possible, provide a minimal code example to reproduce the error. Ensure the snippet is concise and includes all necessary imports, avoiding any external dependencies.
-
-      Feel free to put the long code in a public gist and link.
-
-      Please paste or describe the observed results, including the **full** error message and traceback if applicable. Wrap error messages in ```` ```triple quotes blocks``` ```` if possible.
-    placeholder: |
-      Description of the bug.
-
-      Sample code to reproduce the problem.
-
-      The error message with the full traceback.
-
+    label: Hardware backend
+    description: Which hardware are you running on?
+    options:
+      - NVIDIA
+      - Ascend (Huawei)
+      - Hygon
+      - Moore Threads
+      - MetaX
+      - Iluvatar
+      - Kunlunxin
+      - Cambricon
+      - AMD
+      - Other / Unknown
   validations:
     required: true
 
-- type: markdown
+- type: dropdown
+  id: compiler
   attributes:
-    value: >
-      Thank you for your contributing 🎉!
+    label: Triton compiler
+    description: Which Triton variant is installed? Run `python -c "import flagtree; print(flagtree.__version__)"` or `python -c "import triton; print(triton.__version__)"` to check.
+    options:
+      - upstream triton
+      - FlagTree
+      - Other / Unknown
+  validations:
+    required: true
+
+- type: textarea
+  id: environment
+  attributes:
+    label: Environment
+    description: |
+      Run the following and paste the full output below.
+      ```sh
+      python - <<'PY'
+      import importlib.util
+      import os
+      import platform
+      import re
+      import subprocess
+      import sys
+
+      try:
+          import flag_gems
+      except Exception as _exc:
+          flag_gems = None
+          _flag_gems_err = _exc
+      try:
+          import torch
+      except Exception as _exc:
+          torch = None
+          _torch_err = _exc
+
+
+      def _sh(cmd, timeout=15):
+          try:
+              return subprocess.check_output(
+                  cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout)
+          except Exception:
+              return None
+
+
+      def _import_opt(name):
+          try:
+              return importlib.import_module(name)
+          except ImportError:
+              return None
+
+
+      def _report_host():
+          if flag_gems is None:
+              print('FlagGems: import failed:', _flag_gems_err)
+          else:
+              print('FlagGems:', flag_gems.__version__)
+          if torch is None:
+              print('PyTorch: import failed:', _torch_err)
+          else:
+              print('PyTorch:', torch.__version__)
+          for _pkg in ('flagtree', 'triton'):
+              try:
+                  if importlib.util.find_spec(_pkg):
+                      _m = _import_opt(_pkg)
+                      _ver = getattr(_m, '__version__', None) if _m else None
+                      if _ver:
+                          print(f'{_pkg}:', _ver)
+                          break
+              except Exception:
+                  pass
+          print('Python:', sys.version)
+          print('Platform:', platform.platform())
+
+
+      def _report_cuda_like():
+          # NVIDIA and AMD ROCm both surface through torch.cuda.
+          if torch is None:
+              return
+          try:
+              if torch.cuda.is_available():
+                  _cap = torch.cuda.get_device_capability(0)
+                  print('GPU:', torch.cuda.get_device_name(0))
+                  print('Compute capability:', f'{_cap[0]}.{_cap[1]}')
+                  print('CUDA runtime:', torch.version.cuda)
+                  _smi = _sh(['nvidia-smi', '--query-gpu=driver_version',
+                              '--format=csv,noheader'])
+                  if _smi is not None:
+                      print('Driver:', _smi.strip().splitlines()[0])
+          except Exception:
+              pass
+
+          _hip = getattr(torch.version, 'hip', None)
+          if _hip:
+              print('ROCm/HIP runtime:', _hip)
+              try:
+                  for i in range(torch.cuda.device_count()):
+                      _p = torch.cuda.get_device_properties(i)
+                      print(f'GPU {i}: {_p.name}, {_p.total_memory // 1024**3} GiB')
+              except Exception:
+                  pass
+
+
+      def _report_ascend():
+          if torch is None:
+              return
+          torch_npu = _import_opt('torch_npu')
+          if torch_npu is None:
+              return
+          print('torch_npu:', torch_npu.__version__)
+
+          _cann = getattr(torch.version, 'cann', None)
+          if not _cann:
+              for _mod_name in ('torch_npu.utils', 'torch_npu.npu.utils'):
+                  _mod = _import_opt(_mod_name)
+                  _probe = getattr(_mod, 'get_cann_version', None) if _mod else None
+                  if _probe is not None:
+                      _cann = _probe()
+                      if _cann:
+                          break
+          if not _cann:
+              _roots = (
+                  os.environ.get('ASCEND_HOME_PATH'),
+                  os.environ.get('ASCEND_TOOLKIT_HOME'),
+                  '/usr/local/Ascend/ascend-toolkit/latest',
+                  '/usr/local/Ascend/cann',
+              )
+              for _root in filter(None, _roots):
+                  try:
+                      with open(os.path.join(_root, 'opp', 'version.info')) as _f:
+                          _m = re.search(r'^Version=(\S+)', _f.read(), re.M)
+                          if _m:
+                              _cann = _m.group(1)
+                              break
+                  except OSError:
+                      pass
+          print('CANN:', _cann or 'unknown')
+
+          try:
+              _count = torch_npu.npu.device_count()
+          except Exception:
+              _count = 0
+
+          _driver = None
+          try:
+              with open('/usr/local/Ascend/driver/version.info') as _f:
+                  _m = re.search(r'^Version=(\S+)', _f.read(), re.M)
+                  if _m:
+                      _driver = _m.group(1)
+          except OSError:
+              pass
+
+          _smi_out = None
+          if _driver is None or _count == 0:
+              _smi_out = _sh(['npu-smi', 'info'])
+          if _driver is None and _smi_out:
+              _m = re.search(r'npu-smi\s+(\S+)', _smi_out)
+              if _m:
+                  _driver = _m.group(1)
+          print('NPU driver:', _driver or 'unknown')
+          print('NPU count:', _count)
+
+          for i in range(_count):
+              try:
+                  _p = torch_npu.npu.get_device_properties(i)
+                  _mem = getattr(_p, 'total_memory', 0) / 1024**3
+                  _info = [getattr(_p, 'name', 'unknown'), f'{_mem:.1f} GiB']
+                  for _k in ('cube_core_num', 'vector_core_num'):
+                      if hasattr(_p, _k):
+                          _info.append(f'{_k}={getattr(_p, _k)}')
+                  if hasattr(_p, 'major') and hasattr(_p, 'minor'):
+                      _info.append(f'cc={_p.major}.{_p.minor}')
+                  print(f'NPU {i}:', ', '.join(_info))
+              except Exception as _exc:
+                  print(f'NPU {i}: <query failed: {_exc}>')
+
+          if _count == 0 and _smi_out:
+              print('npu-smi info:\n' + _smi_out.strip())
+
+
+      def _report_musa():
+          if torch is None:
+              return
+          torch_musa = _import_opt('torch_musa')
+          if torch_musa is None:
+              return
+          print('torch_musa:', torch_musa.__version__)
+          _musa = getattr(torch, 'musa', None)
+          if _musa is None:
+              return
+          try:
+              _count = _musa.device_count()
+              print('GPU count:', _count)
+              for i in range(_count):
+                  _p = _musa.get_device_properties(i)
+                  print(f'GPU {i}: {_p.name}, {_p.total_memory // 1024**3} GiB')
+          except Exception as _exc:
+              print('MUSA device query failed:', _exc)
+
+
+      def _report_metax():
+          if torch is None:
+              return
+          _smi_out = _sh(['mx-smi'])
+          if _smi_out is None:
+              return
+          torch_maca = _import_opt('torch_maca')
+          if torch_maca is not None:
+              print('torch_maca:', torch_maca.__version__)
+
+          _maca_sdk = os.environ.get('MACA_VERSION')
+          _drv = None
+          if not _maca_sdk:
+              _m = re.search(r'MACA\s+Version\s*[:\|]?\s*(\S+)', _smi_out, re.I)
+              if _m:
+                  _maca_sdk = _m.group(1)
+          _m = re.search(r'Driver\s+Version\s*[:\|]?\s*(\S+)', _smi_out, re.I)
+          if _m:
+              _drv = _m.group(1)
+          print('MACA SDK:', _maca_sdk or 'unknown')
+          print('MACA driver:', _drv or 'unknown')
+
+          try:
+              _count = torch.cuda.device_count()
+              print('GPU count:', _count)
+              for i in range(_count):
+                  _p = torch.cuda.get_device_properties(i)
+                  _mem = _p.total_memory // 1024**3
+                  print(f'GPU {i}: {_p.name}, {_mem} GiB')
+          except Exception:
+              pass
+
+
+      def _report_hygon():
+          if torch is None:
+              return
+          _smi_out = _sh(['hy-smi'])
+          if _smi_out is None:
+              return
+          torch_dcu = _import_opt('torch_dcu')
+          if torch_dcu is not None:
+              print('torch_dcu:', torch_dcu.__version__)
+
+          _dtk = os.environ.get('DTK_VERSION') or os.environ.get('ROCM_VERSION')
+          if not _dtk:
+              for _root in filter(None, [
+                  os.environ.get('DTK_HOME'),
+                  os.environ.get('ROCM_PATH'),
+                  '/opt/dtk',
+              ]):
+                  try:
+                      with open(os.path.join(_root, 'version')) as _f:
+                          _dtk = _f.read().strip().splitlines()[0]
+                          break
+                  except OSError:
+                      pass
+          if not _dtk:
+              for _cmd in (['dtk-version'], ['rocm-version']):
+                  _out = _sh(_cmd)
+                  if _out:
+                      _dtk = _out.strip().splitlines()[0]
+                      break
+          print('DTK:', _dtk or 'unknown')
+
+          _drv = None
+          _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out)
+          if _m:
+              _drv = _m.group(1)
+          print('DCU driver:', _drv or 'unknown')
+
+          try:
+              _count = torch.cuda.device_count()
+              print('DCU count:', _count)
+              for i in range(_count):
+                  _p = torch.cuda.get_device_properties(i)
+                  _mem = _p.total_memory // 1024**3
+                  print(f'DCU {i}: {_p.name}, {_mem} GiB')
+          except Exception as _exc:
+              print('DCU device query failed:', _exc)
+              if _smi_out:
+                  print('hy-smi:\n' + _smi_out.strip())
+
+
+      def _report_kunlunxin():
+          torch_xmlir = _import_opt('torch_xmlir')
+          if torch_xmlir is None:
+              return
+          print('torch_xmlir:', torch_xmlir.__version__)
+
+          _xre = os.environ.get('XRE_VERSION')
+          if not _xre:
+              for _root in filter(None, [
+                  os.environ.get('XRE_HOME'),
+                  '/usr/local/xre',
+                  '/opt/xre',
+              ]):
+                  try:
+                      with open(os.path.join(_root, 'version')) as _f:
+                          _xre = _f.read().strip().splitlines()[0]
+                          break
+                  except OSError:
+                      pass
+          print('XRE:', _xre or 'unknown')
+
+          _smi_out = _sh(['xpu-smi', 'show', '-d'])
+          _drv = None
+          if _smi_out:
+              _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out)
+              if _m:
+                  _drv = _m.group(1)
+          if _drv is None:
+              _smi_out2 = _sh(['xpu-smi'])
+              if _smi_out2:
+                  _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out2)
+                  if _m:
+                      _drv = _m.group(1)
+                  if _smi_out is None:
+                      _smi_out = _smi_out2
+          print('XPU driver:', _drv or 'unknown')
+
+          try:
+              _count = torch_xmlir.xpu.device_count()
+              print('XPU count:', _count)
+              for i in range(_count):
+                  _p = torch_xmlir.xpu.get_device_properties(i)
+                  _mem = getattr(_p, 'total_memory', 0) // 1024**3
+                  _name = getattr(_p, 'name', 'unknown')
+                  print(f'XPU {i}: {_name}, {_mem} GiB')
+          except Exception as _exc:
+              print('XPU device query failed:', _exc)
+              if _smi_out:
+                  print('xpu-smi:\n' + _smi_out.strip())
+
+
+      def _report_iluvatar():
+          # Iluvatar (CoreX) uses torch.cuda directly; detect via ixsmi.
+          _smi_out = _sh(['ixsmi'])
+          if _smi_out is None:
+              return
+
+          _corex = os.environ.get('COREX_VERSION')
+          if not _corex:
+              for _root in filter(None, [
+                  os.environ.get('COREX_ROOT'),
+                  '/usr/local/corex',
+              ]):
+                  try:
+                      with open(os.path.join(_root, 'version')) as _f:
+                          _corex = _f.read().strip().splitlines()[0]
+                          break
+                  except OSError:
+                      pass
+          if not _corex and torch is not None:
+              # Torch builds for CoreX carry the SDK tag, e.g.
+              # 2.10.0+corex.4.5.0.20260804.
+              _m = re.search(r'\+corex[.\-]?(\d+(?:\.\d+)*)',
+                             getattr(torch, '__version__', ''))
+              if _m:
+                  _corex = _m.group(1)
+          if not _corex:
+              _m = re.search(r'IX-ML:\s*(\S+)', _smi_out)
+              if _m:
+                  _corex = _m.group(1)
+          print('CoreX SDK:', _corex or 'unknown')
+
+          _drv = None
+          _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out)
+          if _m:
+              _drv = _m.group(1)
+          print('Iluvatar driver:', _drv or 'unknown')
+
+          if torch is None:
+              print('GPU device query failed: torch unavailable')
+              print('ixsmi:\n' + _smi_out.strip())
+              return
+          try:
+              _count = torch.cuda.device_count()
+              print('GPU count:', _count)
+              for i in range(_count):
+                  _p = torch.cuda.get_device_properties(i)
+                  _mem = _p.total_memory // 1024**3
+                  print(f'GPU {i}: {_p.name}, {_mem} GiB')
+          except Exception as _exc:
+              print('GPU device query failed:', _exc)
+              print('ixsmi:\n' + _smi_out.strip())
+
+
+      for _report in (
+          _report_host,
+          _report_cuda_like,
+          _report_ascend,
+          _report_musa,
+          _report_metax,
+          _report_hygon,
+          _report_kunlunxin,
+          _report_iluvatar,
+      ):
+          try:
+              _report()
+          except Exception as _exc:
+              print(f'{_report.__name__} error:', _exc)
+      PY
+      ```
+    placeholder: Paste the output here.
+  validations:
+    required: true
+
+- type: input
+  id: container_image
+  attributes:
+    label: Container image
+    description: |
+      If you reproduced this inside a container, paste the image name and tag
+      (e.g. harbor.baai.ac.cn/flaggems/flaggems-test-iluvatar-bi-v150:20261014).
+      Leave empty if you ran directly on the host.
+    placeholder: registry/image:tag
+
+- type: textarea
+  attributes:
+    label: Describe the bug
+    description: A clear and concise description of what the bug is.
+  validations:
+    required: true
+
+- type: textarea
+  attributes:
+    label: Steps to reproduce
+    description: |
+      Provide a minimal, self-contained script that reproduces the problem.
+      Include all necessary imports. Avoid external data files or large models.
+    placeholder: |
+      ```python
+      import torch
+      import flag_gems
+
+      flag_gems.enable()
+
+      device = flag_gems.device  # e.g. "cuda", "npu", "musa"
+      x = torch.randn(4, 4, device=device)
+      # Minimal example that triggers the bug
+      ```
+  validations:
+    required: true
+
+- type: textarea
+  attributes:
+    label: Expected behavior
+    description: What did you expect to happen?
+  validations:
+    required: true
+
+- type: textarea
+  attributes:
+    label: Actual behavior
+    description: |
+      What actually happened? Paste the full error message and traceback if applicable.
+      Wrap error messages in ```` ```triple quotes``` ````.
+    placeholder: |
+      ```
+      Traceback (most recent call last):
+        ...
+      ```
+  validations:
+    required: true
+
+- type: textarea
+  attributes:
+    label: Additional context
+    description: Any other context, logs, screenshots, or related issues.

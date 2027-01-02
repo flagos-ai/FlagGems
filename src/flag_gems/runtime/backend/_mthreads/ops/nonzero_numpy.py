@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems.ops.nonzero_numpy import nonzero_numpy as default_nonzero_numpy
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
@@ -147,18 +148,18 @@ def nonzero_fill_kernel(
     if ndim >= 4:
         d = idx_flat % s3
         idx_flat = idx_flat // s3
-        tl.store(out + 3 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 3) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 3:
         d = idx_flat % s2
         idx_flat = idx_flat // s2
-        tl.store(out + 2 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 2) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 2:
         d = idx_flat % s1
         idx_flat = idx_flat // s1
-        tl.store(out + 1 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 1) + pos, d.to(tl.int64), mask=nz)
     if ndim >= 1:
         d = idx_flat % s0
-        tl.store(out + 0 * n_total + pos, d.to(tl.int64), mask=nz)
+        tl.store(out + ext.column_offset(n_total, 0) + pos, d.to(tl.int64), mask=nz)
 
 
 def _shape_scalars(inp):
@@ -191,7 +192,7 @@ def _nonzero_single(inp, n_elements, ndim, shape):
     return [out[d, :nnz] for d in range(ndim)]
 
 
-def _nonzero_two_pass(inp, n_elements, ndim, shape):
+def _nonzero_compact(inp, n_elements, ndim, shape):
     flat = inp.contiguous().view(n_elements)
     block = TWO_PASS_BLOCK
     grid = triton.cdiv(n_elements, block)
@@ -205,9 +206,13 @@ def _nonzero_two_pass(inp, n_elements, ndim, shape):
         )
     offsets = block_counts.cumsum(axis=0)
     nnz = int(offsets[grid - 1].item())
+    # Both public APIs need column-major coordinates. Allocate exactly the
+    # counted shape, including the ATen empty-result stride.
+    out = torch.empty_strided(
+        (nnz, ndim), (1, nnz), dtype=torch.int64, device=inp.device
+    )
     if nnz == 0:
-        return [inp.new_empty(0, dtype=torch.int64) for _ in range(ndim)]
-    out = torch.empty(ndim, nnz, dtype=torch.int64, device=inp.device)
+        return out
     with torch_device_fn.device(inp.device):
         nonzero_fill_kernel[(grid,)](
             flat,
@@ -224,7 +229,11 @@ def _nonzero_two_pass(inp, n_elements, ndim, shape):
             BLOCK_SIZE=block,
             num_warps=8,
         )
-    return [out[d] for d in range(ndim)]
+    return out
+
+
+def _nonzero_two_pass(inp, n_elements, ndim, shape):
+    return list(_nonzero_compact(inp, n_elements, ndim, shape).unbind(1))
 
 
 def _use_triton_kernel(inp) -> bool:
@@ -234,7 +243,7 @@ def _use_triton_kernel(inp) -> bool:
         return False
     # The optimized kernels decompose the flat index using per-axis scalar
     # arguments up to MAX_NDIM; higher-rank inputs defer to the generic path.
-    if inp.ndim == 0 or inp.ndim > MAX_NDIM:
+    if inp.ndim == 0 or inp.ndim > MAX_NDIM or inp.numel() >= 2**31:
         return False
     return True
 

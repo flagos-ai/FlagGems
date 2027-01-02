@@ -36,9 +36,13 @@ every output element is written, including the untouched k rows):
   axis, keeping a BK-wide fp32 accumulator.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -136,6 +140,7 @@ _OUT_DTYPE = {
 
 
 def index_select_backward(grad, self_sizes, dim, index):
+    logger.debug("GEMS_ASCEND INDEX_SELECT_BACKWARD")
     sizes = [int(s) for s in self_sizes]
     nd = len(sizes)
     d = int(dim)

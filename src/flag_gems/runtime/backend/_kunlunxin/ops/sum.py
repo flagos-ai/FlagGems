@@ -20,9 +20,17 @@ import triton
 import triton.language as tl
 
 # from flag_gems import runtime
+from flag_gems.ops.sum import _Sum, _sum_needs_autograd, _SumDim
 from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.complex_reduction import complex_reduction
+from flag_gems.utils.reduction_helpers import (
+    contiguous_cast,
+    copy_to,
+    normalize_dims,
+    prepare_out,
+)
 
 try:
     import triton.experimental.tle.language as tle
@@ -232,12 +240,16 @@ def _tle_sum_row_kernel(
     a_lmem = tle.gpu.alloc(
         [XBLOCK, YBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
     )
-    c_lmem = tle.gpu.alloc([XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem)
+    # Stage the result in cluster-shared SM, not the LM strip: the LM writeback
+    # drops the row index and narrows to one element per core, which costs ~12us
+    # for a 64-row result (vs ~0.7us from SM, where the local_ptr honours the
+    # index and the store leaves as one coalesced run).
+    c_smem = tle.gpu.alloc([XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.smem)
 
     row_ids = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
     col_ids = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
     a_ptrs = tle.gpu.local_ptr(a_lmem, (row_ids, col_ids))
-    c_ptrs = tle.gpu.local_ptr(c_lmem, (tl.arange(0, XBLOCK),))
+    c_ptrs = tle.gpu.local_ptr(c_smem, (tl.arange(0, XBLOCK),))
 
     acc = tl.zeros([XBLOCK], ACC_DTYPE)
     for coff in tl.range(0, N, YBLOCK):
@@ -249,7 +261,7 @@ def _tle_sum_row_kernel(
         tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, coff])
         acc = acc + tl.sum(tl.load(a_ptrs).to(ACC_DTYPE), axis=1)
     tl.store(c_ptrs, (acc * SCALE).to(OUT_DTYPE))
-    tle.gpu.copy(c_lmem, c_desc, [XBLOCK], [row_off])
+    tle.gpu.copy(c_smem, c_desc, [XBLOCK], [row_off])
 
 
 def _tle_row_geom(M, N, itemsize):
@@ -293,6 +305,17 @@ def _tle_row_geom(M, N, itemsize):
         xblock = max(_TLE_CORE_NUM, xblock // 4)
     elif row_bytes <= _TLE_NARROW_ROW_BYTES:
         xblock = _TLE_XBLOCK if M > _TLE_CORE_NUM else 256
+    # The tile must not be wider than M: rows past M would make the launch
+    # unaligned (M % xblock != 0 faults). With XBLOCK snapped to 64 the SM-staged
+    # writeback keeps a 64-row result at ~5us.
+    npo2_m = _npo2(M)
+    if npo2_m >= _TLE_CORE_NUM:
+        xblock = min(xblock, npo2_m)
+    # With the result staged in SM, many narrow programs are no longer dominated
+    # by the writeback: on a wide row with M >= 4096, XBLOCK 128 (YBLOCK 1024 for
+    # f16 / 512 for f32) runs 28.9us / 43.1us against 35.7us / 48.6us at 512.
+    if row_bytes > _TLE_NARROW_ROW_BYTES and M >= 4096:
+        xblock = min(xblock, 128)
     tile_elems = _TLE_LM_BYTES_PER_CORE * _TLE_CORE_NUM // itemsize
     yblock = max(1, min(_npo2(N), tile_elems // xblock))
     while yblock > N and yblock > 1:
@@ -460,6 +483,99 @@ def _row_reduce_kernel(
     tl.store(out + pid, total.to(out.dtype.element_ty))
 
 
+@libentry()
+@triton.jit(
+    do_not_specialize=["N"],
+)
+def _sum_row_pointer_kernel(
+    inp,
+    out,
+    M,
+    N,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
+    SCALE: tl.constexpr = 1.0,
+):
+    """`out[m] = sum(inp[m, :]) * SCALE` for a contiguous [M, N] input.
+
+    Pointer counterpart of `_tle_sum_row_kernel`, for toolchains that cannot lower
+    the tle local_ptr `tt.make_range`. It keeps the `mean_dim` shape -- a persisted
+    [BLOCK_M, BLOCK_N] accumulator, elementwise adds in the loop and a single narrow
+    `tl.sum` after it -- rather than reducing inside the loop, which miscompiles for
+    converted 16-bit tiles on this backend (see `mean_dim_kernel`).
+    """
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    x = inp + rows * N
+    o = out + rows
+    row_mask = rows < M
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], ACC_DTYPE)
+    for off in range(0, N, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        if NEED_MASK:
+            mask = row_mask & (cols < N)
+            a = tl.load(x + cols, mask, other=0)
+        else:
+            a = tl.load(x + cols)
+        acc += a.to(ACC_DTYPE)
+    res = tl.sum(acc, axis=1)[:, None]
+    if SCALE != 1.0:
+        res = res * SCALE
+    if NEED_MASK:
+        tl.store(o, res.to(out.dtype.element_ty), row_mask)
+    else:
+        tl.store(o, res.to(out.dtype.element_ty))
+
+
+# One program's tile, in lanes; same budget the other pointer kernels keep.
+_SUM_POINTER_TILE_LANES = 65536
+# Accumulator per input dtype, matching `_resolve_acc_dtype`.
+_SUM_POINTER_ACC = {
+    torch.float16: tl.float32,
+    torch.bfloat16: tl.float32,
+    torch.float32: tl.float32,
+    torch.int8: tl.int64,
+    torch.int16: tl.int64,
+    torch.int32: tl.int64,
+    torch.int64: tl.int64,
+    torch.uint8: tl.int64,
+}
+
+
+def _sum_row_pointer(inp, out, M, N, scale=1.0):
+    """`out[m] = sum(inp[m, :]) * scale` on the pointer path.
+
+    Reached when the tle row kernel is unavailable (dtype/layout) or fails to
+    compile on the installed toolchain, so `sum_dim` keeps working there.
+    """
+    acc_dtype = _SUM_POINTER_ACC.get(inp.dtype)
+    if acc_dtype is None or not inp.is_contiguous() or not out.is_contiguous():
+        raise NotImplementedError(
+            f"kunlunxin sum: no pointer path for {inp.dtype} -> {out.dtype}"
+        )
+    a = inp if inp.ndim == 2 and inp.shape[0] == M else inp.view(M, N)
+    c = out if out.ndim == 1 else out.view(M)
+    block_n = min(_npo2(N), 2048)
+    block_m = max(1, min(_npo2(M), _SUM_POINTER_TILE_LANES // block_n))
+    need_mask = (M % block_m != 0) or (N % block_n != 0)
+    with torch_device_fn.device(inp.device):
+        _sum_row_pointer_kernel[(triton.cdiv(M, block_m),)](
+            a,
+            c,
+            M,
+            N,
+            block_m,
+            block_n,
+            need_mask,
+            acc_dtype,
+            scale,
+            buffer_size_limit=2048,
+        )
+
+
 def _tle_sum_dim(inp, out, M, N, scale=1.0):
     """Row-reduce `inp` into `out` with tle; False if tle cannot express it."""
     global _TLE_BROKEN
@@ -476,12 +592,20 @@ def _tle_sum_dim(inp, out, M, N, scale=1.0):
     if not inp.is_contiguous() or not out.is_contiguous():
         return False
     geom = _tle_row_geom(M, N, inp.element_size())
-    plan = _tle_row_plan(M, N, N, inp.dtype, out.dtype, geom, scale)
+    xblock, yblock, _ = geom
+    # _tle_sum_row_kernel faults (-714) when M % xblock != 0 on Kunlunxin XPU;
+    # run TLE only on full xblock-aligned rows and fall back to the pointer
+    # kernel for any remaining tail rows (or all rows when M < xblock).
+    main_rows = (M // xblock) * xblock
+    if main_rows == 0:
+        return False
     a = inp if inp.ndim == 2 and inp.shape[0] == M else inp.view(M, N)
     c = out if out.ndim == 1 else out.view(M)
+    main_geom = (xblock, yblock, main_rows // xblock)
+    plan = _tle_row_plan(main_rows, N, N, inp.dtype, out.dtype, main_geom, scale)
     with torch_device_fn.device(inp.device):
         try:
-            _tle_row_reduce(a, c, plan)
+            _tle_row_reduce(a[:main_rows], c[:main_rows], plan)
         except Exception as exc:  # noqa: BLE001
             # flagtree cannot legalize the tle row kernel's 2D local_ptr range; a
             # failed launch leaves `out` untouched, so retry on the pointer path and
@@ -491,6 +615,12 @@ def _tle_sum_dim(inp, out, M, N, scale=1.0):
                 "GEMS_KUNLUNXIN SUM_DIM tle unavailable (%s); pointer path", exc
             )
             return False
+    if main_rows < M:
+        if inp.dtype not in _TLE_ACC_DTYPE or out.dtype not in _TLE_TL_DTYPE:
+            raise NotImplementedError(
+                f"kunlunxin sum: no tle path for dtype {inp.dtype} -> {out.dtype}"
+            )
+        _sum_row_pointer(a[main_rows:], c[main_rows:], M - main_rows, N, scale)
     return True
 
 
@@ -506,20 +636,33 @@ def _flat_stage(inp, acc_dtype, use_tle):
     while cur.numel() > _TLE_FLAT_ONESHOT:
         n = cur.numel()
         # Wide tiles while there is a lot left; once the tensor is within a couple of
-        # tiles, narrow them so the grid still covers the cores.
-        cols = (
-            _TLE_FLAT_COLS
-            if n >= 2 * _TLE_FLAT_COLS
-            else max(2, _npo2(n) // _TLE_CORE_NUM)
-        )
+        # tiles, narrow them so the grid still covers the cores. Around 1M elements
+        # the wide 4096-column split only fills 2 programs and takes 17-20us; a
+        # 256-column split fills 8 and lands at ~10us.
+        if 512 * 1024 <= n <= 2 * 1024 * 1024:
+            cols = max(256, _npo2(n) // 4096)
+        else:
+            cols = (
+                _TLE_FLAT_COLS
+                if n >= 2 * _TLE_FLAT_COLS
+                else max(2, _npo2(n) // _TLE_CORE_NUM)
+            )
         rows = n // cols
         if rows < 2:
             break
+        stage_use_tle = False
+        if use_tle:
+            geom = _tle_row_geom(rows, cols, cur.element_size())
+            xblock, yblock, _ = geom
+            main_rows = (rows // xblock) * xblock
+            if main_rows > 0:
+                stage_use_tle = True
+                rows = main_rows
+                geom = (xblock, yblock, main_rows // xblock)
         main = rows * cols
         tail = n - main
         nxt = torch.empty((rows + tail,), dtype=acc_dtype, device=inp.device)
-        if use_tle:
-            geom = _tle_row_geom(rows, cols, cur.element_size())
+        if stage_use_tle:
             plan = _tle_row_plan(rows, cols, cols, cur.dtype, acc_dtype, geom)
             _tle_row_reduce(cur[:main].view(rows, cols), nxt[:rows], plan)
         else:
@@ -851,7 +994,7 @@ def _tle_sum_mid(inp, out, dims, N, scale=1.0):
     # insisting on a wide grid more than doubled it. Four programs is where the curve
     # flattens.
     kblock2 = min(_npo2(plane), _TLE_FOLD_TILE)
-    while kblock2 > 1 and (kblock2 > plane or plane // kblock2 < 4):
+    while kblock2 > _TLE_CORE_NUM and (kblock2 > plane or plane // kblock2 < 4):
         kblock2 >>= 1
     with torch_device_fn.device(inp.device):
         try:
@@ -880,7 +1023,11 @@ def _tle_sum_mid(inp, out, dims, N, scale=1.0):
 
 
 def _launch_sum_flat(inp, out, acc_dtype, scale=1.0):
-    """Exact flat reduction writing into `out` (0-d or (1,))."""
+    """Exact flat reduction writing a single output element."""
+    if out.numel() != 1 or not out.is_contiguous() or out.device != inp.device:
+        raise RuntimeError(
+            "flat sum requires one contiguous output element on the input device"
+        )
     if not _tle_sum_flat(inp, out, acc_dtype, scale):
         raise NotImplementedError(f"kunlunxin sum: no tle path for dtype {inp.dtype}")
 
@@ -918,17 +1065,10 @@ def _launch_sum_dim(inp, out, M, N, scale=1.0):
             raise NotImplementedError(
                 f"kunlunxin sum: no tle path for dtype {inp.dtype} -> {out.dtype}"
             )
-        # The tle row kernel failed to compile (or is absent): the pointer kernel is
-        # the faithful replacement -- one program per row, streaming the reduced dim.
-        with torch_device_fn.device(inp.device):
-            _row_reduce_kernel[(M,)](
-                inp,
-                out,
-                N,
-                scale,
-                min(_npo2(N), _TLE_FLAT_COLS),
-                _TLE_ACC_DTYPE[inp.dtype],
-            )
+        # The tle row kernel failed to compile (or is absent): the pointer kernel
+        # `_sum_row_pointer` is the faithful replacement -- it keeps the mean_dim
+        # persisted [BLOCK_M, BLOCK_N] accumulator with a single post-loop reduce.
+        _sum_row_pointer(inp, out, M, N, scale)
 
 
 def _reduce_view(inp, dims):
@@ -956,8 +1096,49 @@ def _prep_flat(inp, dtype):
     return inp, out_dtype, acc_dtype
 
 
+def _reduce_bool(inp, dim=None, keepdim=False, *, product=False):
+    # ATen casts inputs before reducing to bool. Sum is OR and product AND,
+    # including signed zeros, NaN and fractions and without integer wraparound.
+    dims = normalize_dims(inp, dim)
+    shape = [
+        (1 if d in dims else size)
+        for d, size in enumerate(inp.shape)
+        if keepdim or d not in dims
+    ]
+    if inp.numel() == 0:
+        return torch.full(shape, product, dtype=torch.bool, device=inp.device)
+    if inp.dtype is not torch.bool:
+        inp = contiguous_cast(inp, torch.bool)
+    from .any import any as reduce_any
+    from .any import any_dims
+
+    if len(dims) == inp.ndim:
+        if product:
+            from .all import all as reduce_all
+
+            return reduce_all(inp).reshape(shape)
+        return reduce_any(inp).reshape(shape)
+    if product:
+        from flag_gems.ops.logical_not import logical_not
+
+        # Use the existing OR reduction. The vendor's row-AND path does not
+        # preserve mixed truth values on short bool rows.
+        return logical_not(any_dims(logical_not(inp), dim=dims, keepdim=keepdim))
+    return any_dims(inp, dim=dims, keepdim=keepdim)
+
+
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN SUM")
+    if dtype is not torch.bool and _sum_needs_autograd(inp, dtype):
+        return _Sum.apply(inp, dtype, _sum_impl)
+    return _sum_impl(inp, dtype=dtype)
+
+
+def _sum_impl(inp, *, dtype=None):
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="sum")
+    if dtype is torch.bool:
+        return _reduce_bool(inp)
     inp, out_dtype, acc_dtype = _prep_flat(inp, dtype)
     out = torch.empty([], dtype=out_dtype, device=inp.device)
     _launch_sum_flat(inp, out, acc_dtype)
@@ -966,6 +1147,27 @@ def sum(inp, *, dtype=None):
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_KUNLUNXIN SUM_OUT")
+    requested_dtype = _resolve_out_dtype(inp.dtype, dtype)
+    if inp.is_complex() or requested_dtype.is_complex:
+        return complex_reduction(
+            inp, None, False, dtype=requested_dtype, operation="sum", out=out
+        )
+    if out.dtype != requested_dtype or out.device != inp.device:
+        raise RuntimeError("sum out must match the requested dtype and input device")
+    if requested_dtype is torch.bool:
+        result = _reduce_bool(inp)
+        prepare_out(out, result.shape, requested_dtype, inp.device)
+        return copy_to(out, result)
+    if inp.numel() == 0:
+        prepare_out(out, (), requested_dtype, inp.device)
+        return zero_(out)
+    if torch._C._is_alias_of(inp, out):
+        # Complete the read before resizing or writing aliased storage.
+        result = sum(inp, dtype=dtype)
+        prepare_out(out, (), requested_dtype, result.device)
+        return copy_to(out, result)
+    # The scalar kernel always writes one element: resize before launching it.
+    prepare_out(out, (), requested_dtype, inp.device)
     inp, _, acc_dtype = _prep_flat(inp, dtype)
     _launch_sum_flat(inp, out, acc_dtype)
     return out
@@ -973,11 +1175,25 @@ def sum_out(inp, *, dtype=None, out):
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
     logger.debug("GEMS_KUNLUNXIN SUM_DIM")
+    if scale == 1.0 and dtype is not torch.bool and _sum_needs_autograd(inp, dtype):
+        if inp.ndim == 0:
+            normalize_dims(inp, dim)
+        return _SumDim.apply(inp, dim, keepdim, dtype, _sum_dim_impl)
+    return _sum_dim_impl(inp, dim, keepdim, dtype=dtype, scale=scale)
+
+
+def _sum_dim_impl(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        result = complex_reduction(inp, dim, keepdim, dtype=dtype, operation="sum")
+        return result if scale == 1.0 else result * scale
+    if dtype is torch.bool and scale == 1.0:
+        return _reduce_bool(inp, dim, keepdim)
     out_dtype = _resolve_out_dtype(inp.dtype, dtype)
+    full_reduce = dim is None or (isinstance(dim, (tuple, list)) and not dim)
 
     if inp.numel() == 0:
         out_shape = list(inp.shape)
-        if dim is None or dim == []:
+        if full_reduce:
             out_shape = [1] * len(out_shape) if keepdim else []
         else:
             dims = dim if isinstance(dim, (list, tuple)) else [dim]
@@ -991,15 +1207,17 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
         zero_(out)
         return out
 
-    if dim == []:
-        if not keepdim:
-            return sum(inp, dtype=dtype)
-        else:
-            dim_num = inp.ndim
-            return torch.reshape(sum(inp, dtype=dtype), [1] * dim_num)
+    if full_reduce:
+        if scale != 1.0:
+            raise NotImplementedError(
+                "kunlunxin sum: scale != 1 is only supported on the tle row/fold paths"
+            )
+        result = sum(inp, dtype=dtype)
+        return result.reshape([1] * inp.ndim) if keepdim else result
 
     shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
+    dims = (dim,) if isinstance(dim, int) else dim
+    dim = [d % inp.ndim for d in dims]
     N = 1
     for i in dim:
         N *= shape[i]
@@ -1021,42 +1239,56 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
     logger.debug("GEMS_KUNLUNXIN SUM_DIM_OUT")
-
-    if inp.numel() == 0:
-        dims = (
-            dim
-            if isinstance(dim, (list, tuple))
-            else ([dim] if dim is not None else [])
+    requested_dtype = out.dtype if dtype is None else dtype
+    if inp.is_complex() or requested_dtype.is_complex:
+        return complex_reduction(
+            inp, dim, keepdim, dtype=requested_dtype, operation="sum", out=out
         )
-        if keepdim:
-            for d in dims:
-                pass  # out shape already correct from caller
-        zero_(out)
-        return out
+    if out.dtype != requested_dtype or out.device != inp.device:
+        raise RuntimeError("sum out must match the requested dtype and input device")
+    if requested_dtype is torch.bool:
+        result = _reduce_bool(inp, dim, keepdim)
+        prepare_out(out, result.shape, requested_dtype, inp.device)
+        return copy_to(out, result)
 
-    if dim == []:
-        if not keepdim:
-            return sum_out(inp, dtype=dtype, out=out)
-        else:
-            dim_num = inp.ndim
-            return torch.reshape(sum_out(inp, dtype=dtype, out=out), [1] * dim_num)
+    dims = normalize_dims(inp, dim)
+    kernel_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+    out_shape = (
+        kernel_shape
+        if keepdim
+        else [size for d, size in enumerate(inp.shape) if d not in dims]
+    )
+    aliased = torch._C._is_alias_of(inp, out)
+    if not aliased:
+        prepare_out(out, out_shape, requested_dtype, inp.device)
+    # The reduction kernels require a contiguous destination. A separate
+    # result preserves a strided out's storage and completes any aliased read.
+    if aliased or not out.is_contiguous():
+        work = torch.empty(out_shape, dtype=requested_dtype, device=inp.device)
+    else:
+        work = out
 
-    shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = inp.numel() // N
+    if work.numel() == 0:
+        pass
+    elif inp.numel() == 0:
+        zero_(work)
+    elif len(dims) == inp.ndim:
+        flat_inp, _, acc_dtype = _prep_flat(inp, requested_dtype)
+        _launch_sum_flat(flat_inp, work.view(()), acc_dtype)
+    else:
+        n = 1
+        for d in dims:
+            n *= inp.shape[d]
+        target = work.view(kernel_shape)
+        if not (
+            len(dims) == 1
+            and dims[0] != inp.ndim - 1
+            and _tle_sum_mid(inp, target, dims, n)
+        ):
+            _launch_sum_dim(_reduce_view(inp, dims), target, work.numel(), n)
 
-    if list(out.shape) != shape:
-        out.resize_(shape)
-    if not (
-        len(dim) == 1 and dim[0] != inp.ndim - 1 and _tle_sum_mid(inp, out, dim, N)
-    ):
-        _launch_sum_dim(_reduce_view(inp, dim), out, M, N)
-    if not keepdim:
-        # Compute squeezed shape and resize in-place
-        out_shape = [s for i, s in enumerate(shape) if i not in dim]
-        out.resize_(out_shape)
+    if work is not out:
+        if aliased:
+            prepare_out(out, out_shape, requested_dtype, work.device)
+        return copy_to(out, work)
     return out

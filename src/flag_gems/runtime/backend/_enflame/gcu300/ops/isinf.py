@@ -33,5 +33,5 @@ def isinf_func(x):
 
 
 def isinf(A):
-    logger.debug("GEMS_ENFLAME ISINF")
+    logger.debug("GEMS_ENFLAME_GCU300 ISINF")
     return isinf_func(A)

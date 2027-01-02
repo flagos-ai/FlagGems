@@ -43,9 +43,13 @@ Design notes:
 * Empty tensors launch nothing; an empty list returns immediately.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _TILE_BYTES = 32768
@@ -301,6 +305,7 @@ def _scalar_for(t, s):
 
 
 def foreach_mul_scalar_list_(self, scalars):
+    logger.debug("GEMS_ASCEND FOREACH_MUL_SCALAR_LIST_")
     tensors = self
     if not isinstance(tensors, (list, tuple)):
         tensors = [tensors]

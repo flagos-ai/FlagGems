@@ -265,6 +265,9 @@ def test_accuracy_foreach_unary_int(name, dtype):
         return
     inp = [_sample((32,), dtype, flag_gems.device, name) for _ in range(3)]
     ref_inp = [to_reference(t) for t in inp]
+    if flag_gems.vendor_name == "ascend" and name == "neg":
+        # torch_npu aclnnNeg rejects int16; use canonical CPU reference.
+        ref_inp = [t.cpu() for t in ref_inp]
 
     ref_out = _torch_op(name)(ref_inp)
     res_out = _gems_op(name)(inp)
@@ -301,6 +304,9 @@ def test_accuracy_foreach_unary_complex(name, dtype):
         return
     inp = [_sample((16,), dtype, flag_gems.device) for _ in range(2)]
     ref_inp = [to_reference(t) for t in inp]
+    if flag_gems.vendor_name == "ascend" and name == "neg":
+        # torch_npu aclnnNeg rejects complex64; use canonical CPU reference.
+        ref_inp = [t.cpu() for t in ref_inp]
 
     ref_out = _torch_op(name)(ref_inp)
     res_out = _gems_op(name)(inp)
@@ -520,7 +526,14 @@ def test_foreach_unary_registration_is_live(name, inplace, caplog):
     if IS_KUNLUNXIN and not _supports(name, torch.float32):
         pytest.skip(f"kunlunxin backend has no kernel for _foreach_{name} on float32")
     inp = [_sample((8,), torch.float32, flag_gems.device)]
-    want = f"GEMS _FOREACH_{name.upper()}{'_' if inplace else ''}"
+    # Vendor overrides log their own prefix (measured: the Hygon
+    # _foreach_round_/_foreach_sign_ kernels log "GEMS_HYGON _FOREACH_*"), so
+    # derive the expected prefix from the resolved implementation rather than
+    # hard-coding the generic "GEMS".
+    want = (
+        f"{gems_log_prefix(_gems_op(name, inplace))}"
+        f" _FOREACH_{name.upper()}{'_' if inplace else ''}"
+    )
     wants = (want,)
     logger_name = gems_log_logger(_gems_op(name, inplace))
     if IS_KUNLUNXIN:

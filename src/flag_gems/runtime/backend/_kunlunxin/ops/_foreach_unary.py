@@ -42,6 +42,7 @@ import torch
 import triton
 import triton.language as tl
 import triton.language.extra.xpu.libdevice as xpu
+from triton.runtime import driver as _triton_driver
 
 from flag_gems.ops._foreach_complex_math import (
     _hypot_fn,
@@ -65,6 +66,7 @@ from flag_gems.ops._foreach_complex_math import (
     c_tan,
     c_tanh,
 )
+from flag_gems.ops._foreach_unary import _foreach_cosh as _generic_foreach_cosh
 from flag_gems.ops._foreach_unary import c_rsqrt
 from flag_gems.ops.atan import atan_kernel
 from flag_gems.ops.ceil import ceil_func
@@ -89,11 +91,19 @@ from flag_gems.ops.tan import tan_func
 from flag_gems.ops.tanh import tanh_kernel
 from flag_gems.ops.trunc_ import trunc_func
 from flag_gems.utils import tl_extra_shim
-from flag_gems.utils.foreach import _STATS, check_dtype_supported, check_tensor_list
+from flag_gems.utils.foreach import (
+    _STATS,
+    _hooks_absent,
+    check_dtype_supported,
+    check_tensor_list,
+)
 from flag_gems.utils.foreach import foreach_unary as _generic_foreach_unary
 from flag_gems.utils.foreach import has_internal_overlap, is_flat_addressable, tl_dtype
 
 from ..utils.foreach import foreach_unary, int_to_float, real_dtype_of, same_dtype
+from ._foreach_cosh_ import run as _foreach_cosh_fast_run
+from ._foreach_cosh_ import run_out as _foreach_cosh_out_fast_run
+from ._foreach_direct import _select_ptr
 
 # Shares the generic operator's logger name; only the GEMS prefix differs.
 logger = logging.getLogger(f"flag_gems.ops.{__name__.rsplit('.', 1)[-1]}")
@@ -361,12 +371,100 @@ def _foreach_cos_(self):
     return apply_unary("cos", self, inplace=True)
 
 
+# The generic out-of-place executor switches to its four-wide packed kernel at
+# this per-tensor element count (flag_gems/utils/foreach.py:_PACK_MIN_ELEMS):
+# one CTA per BLOCK-sized chunk, which on XPU measured 138 ms for sixteen
+# 4096x4096 tensors against 5-7 ms for one launch per tensor.  Below it the
+# single fused launch is the cheaper of the two, so the fast path deliberately
+# starts where the generic one degrades.  The same threshold also skips the
+# packed kernel's 16-bit path, which fails to lower on this backend
+# (TritonXPUDtypeConvert: "Cannot bitcast data-type of size 16 to ... 32").
+_COSH_OUT_FAST_MIN_ELEMS = 1 << 20
+
+
+def _cosh_out_fast_path(tensors) -> bool:
+    """Whether the list is the large contiguous real-float case.
+
+    Out-of-place only reads the inputs, so overlap and aliasing do not need to
+    be rejected here.  Integral promotion, complex, fp64, non-contiguous views
+    and mixed devices stay on the generic implementation, which keeps the
+    dtype, layout and error contract unchanged.
+    """
+    if not isinstance(tensors, (list, tuple)) or not tensors:
+        return False
+    device = None
+    max_numel = 0
+    for t in tensors:
+        if not isinstance(t, torch.Tensor):
+            return False
+        if not t.dtype.is_floating_point or t.dtype == torch.float64:
+            return False
+        if not t.is_contiguous():
+            return False
+        if device is None:
+            device = t.device
+        elif t.device != device:
+            return False
+        n = t.numel()
+        if n > max_numel:
+            max_numel = n
+    return max_numel >= _COSH_OUT_FAST_MIN_ELEMS
+
+
 def _foreach_cosh(self):
-    return apply_unary("cosh", self, inplace=False)
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH")
+    if _cosh_out_fast_path(self):
+        return _foreach_cosh_out_fast_run(self)
+    return _generic_foreach_cosh(self)
+
+
+_increment_versions = torch._C._increment_version
+
+
+def _bump_versions(tensors):
+    """Bump each tensor's version counter once, as an in-place op must."""
+    if tensors:
+        _increment_versions(tensors if isinstance(tensors, list) else list(tensors))
+
+
+def _cosh_inplace_fast_path(tensors) -> bool:
+    """Whether the whole list is the contiguous real-float case covered by the
+    fused in-place kernel.  Integral promotion, complex, fp64 (which the kernel
+    would downcast to fp32), non-contiguous or internally-overlapping views,
+    mixed devices and the empty list stay on the shared executor so its dtype,
+    overlap and error contract is unchanged.
+    """
+    if not isinstance(tensors, (list, tuple)) or not tensors:
+        return False
+    device = None
+    for t in tensors:
+        if not isinstance(t, torch.Tensor):
+            return False
+        if not t.dtype.is_floating_point or t.dtype == torch.float64:
+            return False
+        if not t.is_contiguous():
+            return False
+        if has_internal_overlap(t):
+            return False
+        if device is None:
+            device = t.device
+        elif t.device != device:
+            return False
+    return True
 
 
 def _foreach_cosh_(self):
-    return apply_unary("cosh", self, inplace=True)
+    if _cosh_inplace_fast_path(self):
+        logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH_")
+        _foreach_cosh_fast_run(self)
+        _bump_versions(self)
+        return None
+    result = apply_unary("cosh", self, inplace=True)
+    # Staged (non-flat) views were written back through ``copy_``, which
+    # already bumped their version counter; flat-addressable members were
+    # written by the kernel directly and need the explicit bump.
+    _bump_versions([t for t in self if is_flat_addressable(t)])
+    return result
 
 
 def _foreach_erf(self):
@@ -469,10 +567,6 @@ def _foreach_reciprocal(self):
     return apply_unary("reciprocal", self, inplace=False)
 
 
-def _foreach_reciprocal_(self):
-    return apply_unary("reciprocal", self, inplace=True)
-
-
 def _foreach_round(self):
     return apply_unary("round", self, inplace=False)
 
@@ -550,6 +644,279 @@ def _rsqrt_sfu(x):
     # Compute in fp32 through the SFU; the store casts back. ``x`` is already
     # promoted to the output dtype by the executor.
     return xpu.rsqrt(x.to(tl.float32))
+
+
+# Homogeneous float lists of up to 16 tensors take one fused direct-pointer
+# launch.  Passing the pointers as scalar kernel arguments (selected by
+# ``_select_ptr``) keeps block-DMA on load/store, while bulk-allocating the
+# outputs and replaying the compiled launcher removes most of the host path
+# that leaks into the small-shape benchmark latency.
+_MAX_DIRECT = 16
+_FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_FLAT_BYTES_LIMIT = 64 * 1024 * 1024
+_LAUNCH_CACHE = {}
+
+
+@triton.jit
+def _foreach_rsqrt_direct_kernel(
+    i0,
+    i1,
+    i2,
+    i3,
+    i4,
+    i5,
+    i6,
+    i7,
+    i8,
+    i9,
+    i10,
+    i11,
+    i12,
+    i13,
+    i14,
+    i15,
+    o0,
+    o1,
+    o2,
+    o3,
+    o4,
+    o5,
+    o6,
+    o7,
+    o8,
+    o9,
+    o10,
+    o11,
+    o12,
+    o13,
+    o14,
+    o15,
+    DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One unmasked launch over ``nt`` equal-element tensors (out of place)."""
+    t = tl.program_id(0)
+    chunk = tl.program_id(1)
+    in_ptr = _select_ptr(
+        t, i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15
+    ).to(tl.pointer_type(DT))
+    out_ptr = _select_ptr(
+        t, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
+    ).to(tl.pointer_type(OUT_DT))
+    idx = chunk * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(in_ptr + idx)
+    tl.store(out_ptr + idx, xpu.rsqrt(x.to(tl.float32)).to(OUT_DT))
+
+
+@triton.jit
+def _foreach_rsqrt_inplace_direct_kernel(
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    p8,
+    p9,
+    p10,
+    p11,
+    p12,
+    p13,
+    p14,
+    p15,
+    DT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One unmasked launch over ``nt`` equal-element tensors (in place)."""
+    t = tl.program_id(0)
+    chunk = tl.program_id(1)
+    ptr = _select_ptr(
+        t, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15
+    ).to(tl.pointer_type(DT))
+    idx = chunk * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(ptr + idx)
+    tl.store(ptr + idx, xpu.rsqrt(x.to(tl.float32)).to(DT))
+
+
+def _pick_block_direct(n_elements):
+    if n_elements >= 262_144:
+        return 131072, 32
+    if n_elements >= 65_536:
+        return 32768, 16
+    if n_elements >= 16_384:
+        return 16384, 16
+    if n_elements >= 4_096:
+        return 4096, 8
+    if n_elements >= 1_024:
+        return 1024, 4
+    return 128, 4
+
+
+def _all_aligned(ptrs):
+    for p in ptrs:
+        if p & 15:
+            return False
+    return True
+
+
+def _launch_rsqrt_direct(
+    kernel, grid, ptr_args, constexpr_args, num_warps, device, key, aligned, bf16
+):
+    """Launch a direct-pointer kernel, replaying a cached compiled launcher.
+
+    The compiled launcher skips JIT signature/key derivation on every call;
+    replay is limited to 16-byte aligned pointers with no Triton launch hooks
+    installed, otherwise the ordinary dispatch re-specializes.
+    """
+    use_cache = aligned and device.index is not None and _hooks_absent()
+    entry = _LAUNCH_CACHE.get(key) if use_cache else None
+    if entry is not None:
+        launcher, function, packed = entry
+        try:
+            launcher(
+                grid[0],
+                grid[1],
+                1,
+                _triton_driver.active.get_current_stream(device.index),
+                function,
+                packed,
+                None,
+                None,
+                None,
+                *ptr_args,
+            )
+        except Exception:
+            _LAUNCH_CACHE.pop(key, None)
+        else:
+            return
+    with _bf16_fast(bf16):
+        compiled = kernel.run(
+            *ptr_args,
+            *constexpr_args,
+            grid=grid,
+            warmup=True,
+            num_warps=num_warps,
+            unroll_num=16,
+            buffer_size_limit=8192,
+            isCloseMemoryAsync=False,
+        )
+        run = getattr(compiled, "run", None)
+        launcher = getattr(run, "launch", None)
+        if launcher is None:
+            kernel[grid](
+                *ptr_args,
+                *constexpr_args,
+                num_warps=num_warps,
+                unroll_num=16,
+                buffer_size_limit=8192,
+                isCloseMemoryAsync=False,
+            )
+            return
+        if use_cache:
+            _LAUNCH_CACHE[key] = (launcher, compiled.function, compiled.packed_metadata)
+        stream = (
+            _triton_driver.active.get_current_stream(device.index)
+            if device.index is not None
+            else torch._C._cuda_getCurrentRawStream(0)
+        )
+        try:
+            launcher(
+                grid[0],
+                grid[1],
+                1,
+                stream,
+                compiled.function,
+                compiled.packed_metadata,
+                None,
+                None,
+                None,
+                *ptr_args,
+            )
+        except Exception:
+            _LAUNCH_CACHE.pop(key, None)
+            kernel[grid](
+                *ptr_args,
+                *constexpr_args,
+                num_warps=num_warps,
+                unroll_num=16,
+                buffer_size_limit=8192,
+                isCloseMemoryAsync=False,
+            )
+
+
+def _try_rsqrt_direct(tensors, inplace):
+    """Fused direct-pointer fast path; ``None`` when the generic path applies."""
+    count = len(tensors)
+    if count == 0 or count > _MAX_DIRECT:
+        return None
+    first = tensors[0]
+    dtype = first.dtype
+    if dtype not in _FAST_DTYPES:
+        return None
+    device = first.device
+    shape = first.shape
+    n = first.numel()
+    if n == 0:
+        return None
+    for t in tensors:
+        if (
+            t.dtype != dtype
+            or t.device != device
+            or t.shape != shape
+            or t.numel() != n
+            or not t.is_contiguous()
+        ):
+            return None
+        if inplace and has_internal_overlap(t):
+            return None
+    block, num_warps = _pick_block_direct(n)
+    if n % block != 0:
+        return None
+    grid = (count, n // block)
+    if inplace:
+        ptrs = [t.data_ptr() for t in tensors]
+        padded = ptrs + [ptrs[0]] * (_MAX_DIRECT - count)
+        key = ("in", dtype, block, num_warps, device.index)
+        _launch_rsqrt_direct(
+            _foreach_rsqrt_inplace_direct_kernel,
+            grid,
+            padded,
+            [tl_dtype(dtype), block],
+            num_warps,
+            device,
+            key,
+            _all_aligned(ptrs),
+            dtype == torch.bfloat16,
+        )
+        return True
+    if count > 1 and count * n * first.element_size() <= _FLAT_BYTES_LIMIT:
+        try:
+            flat = torch.empty((count,) + tuple(shape), dtype=dtype, device=device)
+            outs = list(flat.unbind(0))
+        except Exception:
+            outs = [torch.empty_like(t) for t in tensors]
+    else:
+        outs = [torch.empty_like(t) for t in tensors]
+    in_ptrs = [t.data_ptr() for t in tensors]
+    out_ptrs = [o.data_ptr() for o in outs]
+    in_padded = in_ptrs + [in_ptrs[0]] * (_MAX_DIRECT - count)
+    out_padded = out_ptrs + [out_ptrs[0]] * (_MAX_DIRECT - count)
+    key = ("out", dtype, block, num_warps, device.index)
+    _launch_rsqrt_direct(
+        _foreach_rsqrt_direct_kernel,
+        grid,
+        in_padded + out_padded,
+        [tl_dtype(dtype), tl_dtype(dtype), block],
+        num_warps,
+        device,
+        key,
+        _all_aligned(in_ptrs) and _all_aligned(out_ptrs),
+        dtype == torch.bfloat16,
+    )
+    return outs
 
 
 @triton.jit
@@ -740,6 +1107,11 @@ def _foreach_rsqrt_impl(tensors, inplace):
         )
 
     _STATS.reset()
+    direct = _try_rsqrt_direct(tensors, inplace)
+    if direct is not None:
+        _STATS.executor_launches += 1
+        _STATS.groups += 1
+        return None if inplace else direct
     results = [None] * len(tensors)
     buckets = {}
     writebacks = []
@@ -791,12 +1163,12 @@ def _foreach_rsqrt_impl(tensors, inplace):
 
 
 def _foreach_rsqrt(self):
-    logger.debug("GEMS _FOREACH_RSQRT")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_RSQRT")
     return _foreach_rsqrt_impl(self, inplace=False)
 
 
 def _foreach_rsqrt_(self):
-    logger.debug("GEMS _FOREACH_RSQRT_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_RSQRT_")
     _foreach_rsqrt_impl(self, inplace=True)
     # In-place schema returns ``()``; returning the list makes the dispatcher
     # reject the kernel.

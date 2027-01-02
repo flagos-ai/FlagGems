@@ -40,9 +40,13 @@ decomposition.  Only genuinely gappy views fall back to the strided kernel,
 where the collapsed dims are decomposed in-kernel.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 _MAX_RANK = 8
@@ -341,6 +345,7 @@ def _launch_strided(t, n):
 
 def foreach_acos_(self):
     """In-place acos over a TensorList; returns ``None`` like ATen."""
+    logger.debug("GEMS_ASCEND FOREACH_ACOS_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     tensors = list(self)

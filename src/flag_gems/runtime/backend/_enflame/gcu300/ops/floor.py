@@ -104,7 +104,7 @@ SMALL_THRESHOLD = 65536  # below this, pointwise_dynamic has lower launch overhe
 
 
 def floor(A):
-    logger.debug("GEMS_ENFLAME FLOOR")
+    logger.debug("GEMS_ENFLAME_GCU300 FLOOR")
     if A.is_contiguous() and A.numel() > SMALL_THRESHOLD:
         out = torch.empty_like(A)
         _floor_contiguous(A, out)
@@ -113,7 +113,7 @@ def floor(A):
 
 
 def floor_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME FLOOR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 FLOOR_OUT")
     if out is None:
         return floor(A)
     if (
@@ -129,7 +129,7 @@ def floor_out(A, *, out=None):
 
 
 def floor_(A):
-    logger.debug("GEMS_ENFLAME FLOOR_")
+    logger.debug("GEMS_ENFLAME_GCU300 FLOOR_")
     if A.is_contiguous() and A.numel() > SMALL_THRESHOLD:
         _floor_contiguous(A, A)
         return A

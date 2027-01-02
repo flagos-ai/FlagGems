@@ -46,6 +46,20 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
+def _metax_prune_configs(configs, named_args, **kwargs):
+    """Drop autotune candidates that exceed MetaX C550's 4 KB/thread limit."""
+    if runtime.device.vendor_name != "metax":
+        return configs
+    kept = [
+        c
+        for c in configs
+        if c.num_warps <= 8
+        and c.kwargs.get("BLOCK_ROW_SIZE", 1) * c.kwargs.get("BLOCK_COL_SIZE", 1)
+        <= 4096
+    ]
+    return kept or configs[-1:]
+
+
 # =============================================================================
 # Forward Kernels
 # =============================================================================
@@ -272,6 +286,7 @@ def te_rmsnorm_fwd(
 @triton.autotune(
     configs=runtime.get_tuned_config("rmsnorm_bwd_dx"),
     key=["M", "N"],
+    prune_configs_by={"early_config_prune": _metax_prune_configs},
 )
 @triton.jit
 def rmsnorm_bwd_dx_kernel(
@@ -352,6 +367,7 @@ def rmsnorm_bwd_dx_kernel(
 @triton.autotune(
     configs=runtime.get_tuned_config("rmsnorm_bwd_dgamma"),
     key=["M", "N"],
+    prune_configs_by={"early_config_prune": _metax_prune_configs},
 )
 @triton.jit
 def rmsnorm_bwd_dgamma_kernel(
@@ -406,6 +422,7 @@ def rmsnorm_bwd_dgamma_kernel(
 @triton.autotune(
     configs=runtime.get_tuned_config("rmsnorm_bwd_dgamma"),
     key=["M", "N"],
+    prune_configs_by={"early_config_prune": _metax_prune_configs},
 )
 @triton.jit
 def rmsnorm_bwd_dgamma_parallel_kernel(

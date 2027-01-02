@@ -38,9 +38,13 @@ Input row/column strides are passed explicitly so non-contiguous inputs (e.g. a
 transposed view) work without a host-side contiguous copy.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _FULL_MAX_N = 64
 _BIG_TILE = 64
@@ -392,6 +396,7 @@ def _batch_args(A):
 
 
 def inverse(self):
+    logger.debug("GEMS_ASCEND INVERSE")
     A = self
     assert A.dim() >= 2, "inverse: input must be at least 2D"
     assert A.shape[-1] == A.shape[-2], "inverse: input must be a square matrix"

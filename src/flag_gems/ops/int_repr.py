@@ -265,7 +265,10 @@ def int_repr(self, out=None):
         _int_repr_flat_kernel[(1,)](in_view, out, 0, BLOCK=_BLOCK)
         return out
 
-    if stride == out.stride():
+    if dense and stride == out.stride():
+        # Equal strides only imply matching linear spans when the layout is
+        # storage-dense; a stepped or expanded layout with equal strides still
+        # needs the index-decomposing kernel below.
         base = self.storage_offset()
         misalign = (base * out.element_size()) % _ALIGN_BYTES
         if misalign == 0 or numel < _SPLIT_MIN_ELEMS:

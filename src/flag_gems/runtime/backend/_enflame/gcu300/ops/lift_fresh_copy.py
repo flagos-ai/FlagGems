@@ -37,7 +37,7 @@ def _copy_kernel(
 
 
 def lift_fresh_copy(*args, **kwargs):
-    logger.debug("GEMS LIFT_FRESH_COPY")
+    logger.debug("GEMS_ENFLAME_GCU300 LIFT_FRESH_COPY")
     # Attempt to find the input tensor from args/kwargs
     x = None
     if len(args) > 0 and isinstance(args[0], torch.Tensor):

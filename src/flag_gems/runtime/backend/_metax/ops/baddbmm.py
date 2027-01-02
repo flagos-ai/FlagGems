@@ -15,12 +15,14 @@ from _metax.ops.addmm import (
     _affine_bench_post_hook,
     _affine_gemm,
     _affine_matmul,
+    _affine_model_dtypes,
     _affine_vector,
     _AffineTuner,
     _prune_affine_vector,
 )
 
 from flag_gems import runtime
+from flag_gems.ops.baddbmm import compute_bias_grad
 from flag_gems.ops.mul import mul
 from flag_gems.utils import get_device_properties, libentry, libtuner
 
@@ -75,10 +77,16 @@ class _BaddbmmTuner(_AffineTuner):
         values = {**dict(zip(self.arg_names, args)), **kwargs}
         if values["K"] < 1024:
             return best, timings
+
+        # The proposer returns scalar medians; exhaustive tuning returns quantiles.
+        def median(config):
+            value = timings[config]
+            return value[0] if isinstance(value, (tuple, list)) else value
+
         finalists = [
             config
-            for config in sorted(timings, key=timings.get)[:16]
-            if timings[config][0] < float("inf")
+            for config in sorted(timings, key=median)[:16]
+            if median(config) < float("inf")
         ]
         if len(finalists) < 2:
             return best, timings
@@ -205,6 +213,10 @@ def _prune_baddbmm_gemm(configs, named_args, **kwargs):
     post_hook=_affine_bench_post_hook,
     flagtune_op_name="baddbmm",
     flagtune_expand_op_name="baddbmm_gemm",
+    flagtune_op_id="flaggems/baddbmm",
+    flagtune_variant="gemm",
+    flagtune_dtype_resolver=_affine_model_dtypes,
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=30,
 )
@@ -293,6 +305,10 @@ def _baddbmm_gemm_kernel(
     post_hook=_affine_bench_post_hook,
     flagtune_op_name="baddbmm",
     flagtune_expand_op_name="baddbmm_vector",
+    flagtune_op_id="flaggems/baddbmm",
+    flagtune_variant="vector",
+    flagtune_dtype_resolver=_affine_model_dtypes,
+    use_cuda_graph=True,
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     rep=30,
 )
@@ -424,18 +440,6 @@ class BaddbmmFunction(torch.autograd.Function):
         return grad_bias, grad_A, grad_B, None, None
 
 
-def compute_bias_grad(d_output, beta, bias):
-    grad_bias = mul(d_output, beta)
-    if grad_bias.shape != bias.shape:
-        # Sum over broadcasted dimensions
-        while grad_bias.dim() > bias.dim():
-            grad_bias = grad_bias.sum(dim=0)
-        for i in range(bias.dim()):
-            if bias.shape[i] == 1 and grad_bias.shape[i] > 1:
-                grad_bias = grad_bias.sum(dim=i, keepdim=True)
-    return grad_bias.view(bias.shape)
-
-
 def _bmm_no_tf32(lhs, rhs):
     # The metax Triton bmm kernel is inaccurate for large K and cannot
     # compile when the contraction dim is < 16, so fall back to torch.bmm.
@@ -478,4 +482,5 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_METAX BADDBMM")
     return BaddbmmFunction.apply(bias, A, B, beta, alpha)
