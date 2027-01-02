@@ -218,6 +218,7 @@ def _vm_bwd_row_kernel(
 # existing num_warps tuning over the same kernel.
 _KUNLUN = runtime.device.vendor_name == "kunlunxin"
 _ROW_FIXED_TILE = runtime.device.vendor_name in (
+    "iluvatar",
     "mthreads",
     "metax",
     "kunlunxin",
