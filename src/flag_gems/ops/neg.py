@@ -26,6 +26,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
+_ILUVATAR_NEG = tl.constexpr(runtime_device.vendor_name == "iluvatar")
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
 _HYGON_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "hygon")
 _HYGON_NEG_PRESERVES_PAYLOAD = tl.constexpr(
@@ -48,6 +49,14 @@ def _offset(index, shape: tl.constexpr, strides: tl.constexpr):
 def _flip_sign_bit(x, integer_type: tl.constexpr, width: tl.constexpr):
     sign = tl.full((), 1, integer_type) << (width - 1)
     bits = x.to(integer_type, bitcast=True)
+    if _ILUVATAR_NEG:
+        # CoreX neg flips the FP32 sign bit, including for NaN payloads.
+        # Half and bfloat16 instead canonicalize NaNs to all ones.
+        flipped = (bits ^ sign).to(integer_type)
+        if width == 16:
+            nan_bits = tl.full((), 0xFFFF, integer_type)
+            flipped = tl.where(x == x, flipped, nan_bits).to(integer_type)
+        return flipped.to(x.dtype, bitcast=True)
     if _NVIDIA_NAN_SEMANTICS:
         # CUDA neg canonicalizes fp16/bf16/fp32 NaNs. FP64 retains sign/payload
         # and quiets signaling NaNs. Do not rely on Triton's unary-minus lowering:
