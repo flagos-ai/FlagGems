@@ -98,11 +98,13 @@ def comparison_dtype(a, b):
 
 def narrow_ascend_weak_fp64_tensors(a, b, dtype):
     """Adapt weak FP64 device tensors without changing the chosen opmath."""
+    from flag_gems.runtime import device as runtime_device
+
     if (
         dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or not isinstance(a, torch.Tensor)
         or not isinstance(b, torch.Tensor)
-        or a.device.type != "npu"
+        or (a.device.type != "npu" and runtime_device.vendor_name != "iluvatar")
         or b.device != a.device
     ):
         return a, b
