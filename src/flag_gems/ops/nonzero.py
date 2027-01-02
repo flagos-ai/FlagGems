@@ -156,7 +156,7 @@ def nonzero(inp, *, as_tuple=False):
             (0, rank), (1, 0), dtype=torch.int64, device=inp.device
         )
     elif (
-        runtime.device.vendor_name == "nvidia"
+        runtime.device.vendor_name in ("nvidia", "iluvatar")
         and (rank <= 1 or inp.is_contiguous())
         and inp.dtype
         in (
