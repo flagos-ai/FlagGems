@@ -19,6 +19,7 @@ from dataclasses import replace
 import torch
 import triton
 import triton.language as tl
+
 from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
