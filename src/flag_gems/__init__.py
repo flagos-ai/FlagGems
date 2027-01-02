@@ -4095,6 +4095,7 @@ __all__ = [
     "logcumsumexp_backward",
     "logsumexp_backward",
     "lu_unpack_backward",
+    "masked_fill_backward",
     "max_backward",
     "max_pool3d_backward",
     "max_unpool2d_backward",
