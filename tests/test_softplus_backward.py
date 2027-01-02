@@ -178,6 +178,9 @@ def _native_float64_reference_ok():
     there instead of failing on the reference.  This is a capability probe of
     the reference implementation, never a vendor list.
     """
+    # A zero-only probe can succeed even with no native FP64 arithmetic.
+    if not utils.fp64_is_supported:
+        return False
     aten = torch.ops.aten.softplus_backward
     device = flag_gems.device
     try:

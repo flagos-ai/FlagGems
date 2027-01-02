@@ -115,6 +115,16 @@ def _softplus_backward_generic(grad_output, x, beta, threshold):
 def softplus_backward(grad_output, self, beta=1.0, threshold=20.0):
     logger.debug("GEMS_ILUVATAR SOFTPLUS_BACKWARD")
     if (
+        not self.is_floating_point()
+        or grad_output.dtype != self.dtype
+        or grad_output.shape != self.shape
+    ):
+        # The flat launch assumes identical shapes and stores in self.dtype.
+        # The shared kernel already handles promotion and broadcast strides.
+        from flag_gems.ops.softplus import softplus_backward as generic_backward
+
+        return generic_backward(grad_output, self, beta, threshold)
+    if (
         self.is_contiguous()
         and grad_output.is_contiguous()
         and self.dtype in (torch.float16, torch.bfloat16)
