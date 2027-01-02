@@ -14,9 +14,11 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
+from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import tl_extra_shim
 
@@ -42,8 +44,42 @@ def tan_func(x):
     return y
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_)
+@triton.jit
+def tan_backward_func(out, grad):
+    # Matches ATen's tan backward: grad * (1 + out^2) evaluated in the saved
+    # output's dtype, with the intermediate rounding of out^2 preserved.
+    o2 = out * out
+    if o2.dtype != tl.float64:
+        o2 = o2.to(tl.float32).to(out.dtype)
+    o2 = tl.abs(o2)
+    one = tl.full(o2.shape, 1.0, o2.dtype)
+    return grad * (o2 + one)
+
+
+class _Tan(torch.autograd.Function):
+    """tan with autograd; d/dx tan(x) = grad * (1 + tan(x)^2), matching ATen."""
+
+    @staticmethod
+    def forward(ctx, A):
+        out = tan_func(A)
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        (out,) = ctx.saved_tensors
+        grad_A = None
+        if ctx.needs_input_grad[0]:
+            grad_A = tan_backward_func(out, grad_output)
+        return (grad_A,)
+
+
 def tan(A):
     logger.debug("GEMS_KUNLUNXIN TAN")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Tan.apply(A)
     return tan_func(A)
 
 
