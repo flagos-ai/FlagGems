@@ -28,6 +28,7 @@ from flag_gems import runtime
 from flag_gems.ops.index_select import index_select
 from flag_gems.ops.neg import neg
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
@@ -684,6 +685,7 @@ def _index_add_cast(src, dst):
     return dst
 
 
+@libentry(cache_binding=True)
 @triton.jit
 def _index_add_inplace_unique_indices(Index, Seen, Status, N, D, BLOCK: tl.constexpr):
     pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -697,6 +699,7 @@ def _index_add_inplace_unique_indices(Index, Seen, Status, N, D, BLOCK: tl.const
         tl.atomic_or(Status, status, sem="relaxed")
 
 
+@libentry(cache_binding=True)
 @triton.jit
 def _index_add_inplace_unique_update(
     Inp,
@@ -709,7 +712,11 @@ def _index_add_inplace_unique_update(
     D: tl.constexpr,
     WIDE: tl.constexpr,
     BLOCK: tl.constexpr,
+    Status=None,
 ):
+    if Status is not None:
+        if tl.load(Status) != 0:
+            return
     pid = tl.program_id(0)
     if WIDE:
         pid = pid.to(tl.int64)
@@ -727,11 +734,12 @@ def _index_add_inplace_unique_update(
 
 def _try_index_add_inplace_unique(inp, dim, index, src, alpha):
     if (
-        runtime.device.vendor_name != "nvidia"
+        runtime.device.vendor_name not in ("nvidia", "iluvatar")
+        or (runtime.device.vendor_name == "iluvatar" and alpha != 1)
         or not inp.is_cuda
         or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or inp.ndim == 0
-        or src.numel() < 65536
+        or (runtime.device.vendor_name == "nvidia" and src.numel() < 65536)
         or not (inp.is_contiguous() and src.is_contiguous() and index.is_contiguous())
         or (inp.is_neg() or src.is_neg() or index.is_neg())
     ):
@@ -749,15 +757,28 @@ def _try_index_add_inplace_unique(inp, dim, index, src, alpha):
         _index_add_inplace_unique_indices[(triton.cdiv(source_size, 256),)](
             index, flags, status, source_size, dest_size, 256, num_warps=4
         )
-        result = status.item()
-        if result & 1:
-            raise AssertionError("0 <= index < self.size(dim)")
-        if result:
-            return False, True
-
+        # Copy the status before enqueueing the guarded update. Synchronizing
+        # just this event lets the GPU start the gather while the host checks
+        # for repeated or out-of-bounds indices.
+        overlap = runtime.device.vendor_name == "iluvatar"
+        if overlap:
+            checked = torch.empty((), dtype=status.dtype, device="cpu", pin_memory=True)
+            checked.copy_(status, non_blocking=True)
+            ready = torch_device_fn.Event()
+            ready.record()
+        else:
+            result = status.item()
+            if result & 1:
+                raise AssertionError("0 <= index < self.size(dim)")
+            if result:
+                return False, True
         # A destination-ordered update coalesces stores even for shuffled indices.
         count = inp.numel()
         block = 1024
+        warps = 4
+        if runtime.device.vendor_name == "iluvatar":
+            block = 4096 if dest_size <= 8192 else 1024
+            warps = 8
         _index_add_inplace_unique_update[(triton.cdiv(count, block),)](
             inp,
             src,
@@ -769,9 +790,17 @@ def _try_index_add_inplace_unique(inp, dim, index, src, alpha):
             dest_size,
             count >= 2**31,
             block,
-            num_warps=4,
+            Status=status if overlap else None,
+            num_warps=warps,
             enable_fp_fusion=False,
         )
+        if overlap:
+            ready.synchronize()
+            result = checked.item()
+            if result & 1:
+                raise AssertionError("0 <= index < self.size(dim)")
+            if result:
+                return False, True
     if inp.dtype == torch.bfloat16:
         torch.autograd.graph.increment_version(inp)
     return True, True
