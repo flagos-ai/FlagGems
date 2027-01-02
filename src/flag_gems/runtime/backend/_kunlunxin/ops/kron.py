@@ -99,6 +99,40 @@ BLOCK_N_CAP = 8192
 
 
 @triton.jit
+def _kron_row_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M1: tl.constexpr,
+    M2: tl.constexpr,
+    N1: tl.constexpr,
+    N2: tl.constexpr,
+    BATCH: tl.constexpr,
+    A1: tl.constexpr,
+    B0: tl.constexpr,
+    B1: tl.constexpr,
+):
+    # Each output row is the flattened outer product of two input rows.
+    pid = tl.program_id(0)
+    a_row = pid // M2
+    b_row = pid % M2
+    if BATCH:
+        batch = pid // (M1 * M2)
+        outer = batch // (A1 * B1)
+        inner = batch % (A1 * B1)
+        a_row = ((outer // B0) * A1 + inner // B1) * M1 + a_row % M1
+        b_row = ((outer % B0) * B1 + inner % B1) * M2 + b_row
+    i = tl.arange(0, N1)[:, None]
+    j = tl.arange(0, N2)[None, :]
+    k = tl.arange(0, 1)
+    a = tl.load(a_ptr + a_row * N1 + i + k[None, :] * 0)
+    b = tl.load(b_ptr + b_row * N2 + j + k[:, None] * 0)
+    val = tl.dot(a, b, out_dtype=tl.float16)
+    offsets = pid.to(tl.int64) * (N1 * N2) + i * N2 + j
+    tl.store(c_ptr + offsets, val.to(c_ptr.dtype.element_ty))
+
+
+@triton.jit
 def kron_kernel(
     a_ptr,
     b_ptr,
@@ -207,6 +241,37 @@ def kron(A, B):
         A_view = A_view.contiguous()
     if not B_view.is_contiguous():
         B_view = B_view.contiguous()
+
+    with torch_device_fn.device(A.device):
+        # P800 can write a rank-one fp16 product directly, without
+        # materializing per-element row/column index vectors. Keep the
+        # elementwise path for dtypes where dot changes rounding.
+        if (
+            A.dtype == B.dtype == torch.float16
+            and (batch_size == 1 or A_prepared.dim() == 4)
+            and 16 <= N1 <= 256
+            and 16 <= N2 <= 256
+            and N1 & (N1 - 1) == 0
+            and N2 & (N2 - 1) == 0
+            and max(A.numel(), B.numel(), batch_size * M) < 2**31
+        ):
+            batched = batch_size != 1
+            _kron_row_kernel[(batch_size * M,)](
+                A_view,
+                B_view,
+                C_reshaped,
+                M1,
+                M2,
+                N1,
+                N2,
+                batched,
+                A_prepared.shape[1] if batched else 1,
+                B_prepared.shape[0] if batched else 1,
+                B_prepared.shape[1] if batched else 1,
+                num_warps=4,
+                num_stages=3,
+            )
+            return C.reshape(-1) if A.dim() <= 1 and B.dim() <= 1 else C
 
     block_n = _pick_block_n(N)
     # XPU codegen quirk: unmasked loads/stores are incorrect for BLOCK_N <= 32
