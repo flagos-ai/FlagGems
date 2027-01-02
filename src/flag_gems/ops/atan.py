@@ -24,6 +24,11 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic, tl_extra_shim
 
+# CoreX otherwise contracts x*x + 1 past the intermediate half rounding.
+_ATAN_BWD_OPTIONS = (
+    {"enable_fp_fusion": False} if runtime.device.vendor_name == "iluvatar" else {}
+)
+
 
 @triton.jit
 def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
@@ -95,6 +100,7 @@ def unary_backward(x, grad, op, alpha=1.0):
                 op,
                 alpha,
                 512,
+                **_ATAN_BWD_OPTIONS,
             )
     return out
 
@@ -205,7 +211,7 @@ def _make_atan_gradient(shape, dtype, device, n, operation, alpha):
             launch = common if aligned else _ATAN_GRAD_LAUNCHERS.get((*prefix, xa, ga))
             args = (x, grad, out, n, (), (), (), True, True, operation, alpha, 512)
             if launch is None:
-                kernel = _unary_backward_kernel.fn[grid](*args)
+                kernel = _unary_backward_kernel.fn[grid](*args, **_ATAN_BWD_OPTIONS)
                 launch = kernel[grid]
                 if len(_ATAN_GRAD_LAUNCHERS) >= 256:
                     _ATAN_GRAD_LAUNCHERS.pop(next(iter(_ATAN_GRAD_LAUNCHERS)))
