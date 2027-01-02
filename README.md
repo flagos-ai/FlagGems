@@ -1,26 +1,26 @@
-[<img width="2182" height="602" alt="github+banner-20260130" src="https://github.com/flagos-ai/FlagGems/blob/master/.github/assets/banner-20260130.png" />](https://flagos.io/)
+[<img width="100%" alt="github+banner-20260130" src="https://raw.githubusercontent.com/flagos-ai/FlagGems/master/.github/assets/banner-20260130.png" />](https://flagos.io/)
 
-[中文版](./README_cn.md) | English
+[中文版](https://github.com/flagos-ai/FlagGems/blob/master/README_cn.md) | English
 
 <div align="right">
   <a href="https://www.linkedin.com/company/flagos-community" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Linkedin.png" alt="LinkIn" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagGems/master/docs/assets/Linkedin.png" alt="LinkIn" width="32" />
   </a>
 
   <a href="https://www.youtube.com/@FlagOS_Official" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/youtube.png" alt="YouTube" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagGems/master/docs/assets/youtube.png" alt="YouTube" width="32" />
   </a>
 
   <a href="https://x.com/FlagOS_Official" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/x.png" alt="X" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagGems/master/docs/assets/x.png" alt="X" width="32" />
   </a>
 
   <a href="https://www.facebook.com/flagosglobalcommunity/" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/Facebook.png" alt="Facebook" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagGems/master/docs/assets/Facebook.png" alt="Facebook" width="32" />
   </a>
 
   <a href="https://discord.com/invite/ubqGuFMTNE" target="_blank">
-    <img src="https://github.com/flagos-ai/FlagGems/blob/master/docs/assets/discord.png" alt="Discord" width="32" height="32" />
+    <img src="https://raw.githubusercontent.com/flagos-ai/FlagGems/master/docs/assets/discord.png" alt="Discord" width="32" />
   </a>
 </div>
 

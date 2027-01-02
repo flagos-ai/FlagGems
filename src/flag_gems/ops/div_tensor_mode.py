@@ -20,6 +20,7 @@ import torch
 import flag_gems
 from flag_gems.ops.div import div_mode as _div_mode
 from flag_gems.ops.div import div_mode_ as _div_mode_
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 from flag_gems.utils.shape_utils import broadcast
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,7 @@ def _npu_round(a, b, mode):
 
 
 def div_mode(A, B, rounding_mode=None):
+    A, B = normalize_binary_devices(A, B)
     result = _npu_round(A, B, rounding_mode)
     if result is None:
         return _div_mode(A, B, rounding_mode)
@@ -137,6 +139,7 @@ def div_mode(A, B, rounding_mode=None):
 
 
 def div_mode_(A, B, rounding_mode=None):
+    A, B = normalize_binary_devices(A, B, inplace=True)
     result = _npu_round(A, B, rounding_mode)
     if result is None:
         return _div_mode_(A, B, rounding_mode)

@@ -37,7 +37,10 @@ _debug = False
 
 
 def CHECK_DEVICE(x):
-    assert x.device.type == flag_gems.device
+    # Torch-FL exposes Hygon tensors as CUDA while boxing ATen calls.
+    assert x.device.type == flag_gems.device or (
+        flag_gems.device == "flagos" and x.device.type == "cuda"
+    )
 
 
 class fwd_params:
@@ -415,7 +418,7 @@ def mha_varlan_fwd(
         is_alibi = False
 
     # Prepare params to kernel
-    with torch_device_fn.device(q_device):
+    with torch_device_fn.device(q_device.index):
         if out is not None:
             out_ = out
             if seqlenq_ngroups_swapped:
@@ -538,7 +541,7 @@ def mha_varlan_fwd(
         # We assess which phase the requests are likely to be in and set the config accordingly.
         total_rows = total_q * num_heads
         num_sms = torch_device_fn.get_device_properties(
-            flag_gems.device
+            q_device.index
         ).multi_processor_count
         avg_rows_per_sm = total_rows / num_sms
         avg_rows_per_batch = total_q / batch_size
@@ -683,7 +686,7 @@ def mha_fwd(
 
         return best_splits
 
-    with torch_device_fn.device(q_device):
+    with torch_device_fn.device(q_device.index):
         # Set softmax params
         lse = torch.empty(
             (batch_size, num_heads, seqlen_q), dtype=torch.float, device=q_device

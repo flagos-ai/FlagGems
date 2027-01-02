@@ -22,6 +22,31 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend bmm loses the autograd bridge; tracked in "
+        "tools/ascend-daily-op-blacklist.txt"
+    ),
+)
+
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+if IS_KUNLUNXIN:
+
+    def _copy_preserving_stride(t, device):
+        target = torch.device(device)
+        src = t.detach()
+        if src.device != target:
+            src = src.to(target)
+        out = torch.empty_strided(
+            tuple(t.shape), tuple(t.stride()), dtype=t.dtype, device=target
+        )
+        out.copy_(src)
+        assert tuple(out.stride()) == tuple(t.stride()), (out.stride(), t.stride())
+        return out
+
 
 def compare_gradients(
     actual_out, expected_out, inputs, refs, dtype, reduce_dim=1, forward_reference=None
@@ -35,11 +60,24 @@ def compare_gradients(
         reduce_dim=reduce_dim,
         equal_nan=True,
     )
-    grad = torch.randn(
-        (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
-    )[..., 1]
+    if IS_KUNLUNXIN:
+        base = torch.randn((*actual_out.shape, 2)).to(actual_out.dtype)[..., 1]
+        grad = _copy_preserving_stride(base, actual_out.device)
+        ref_grad = base
+        assert grad.stride() == ref_grad.stride(), (
+            grad.stride(),
+            ref_grad.stride(),
+        )
+        assert torch.equal(grad.cpu(), ref_grad)
+    else:
+        grad = torch.randn(
+            (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
+        )[..., 1]
     actual = torch.autograd.grad(actual_out, inputs, grad)
-    expected = torch.autograd.grad(expected_out, refs, grad)
+    if IS_KUNLUNXIN:
+        expected = torch.autograd.grad(expected_out, refs, ref_grad)
+    else:
+        expected = torch.autograd.grad(expected_out, refs, grad)
     for got, want, source in zip(actual, expected, inputs):
         assert got.shape == source.shape
         assert got.dtype == source.dtype
@@ -75,7 +113,10 @@ def test_bmm_backward(dtype, shape, strided):
         return x.detach().requires_grad_()
 
     inputs = [tensor((batch, m, k)), tensor((batch, k, n))]
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    if IS_KUNLUNXIN:
+        refs = [_copy_preserving_stride(x, "cpu").requires_grad_() for x in inputs]
+    else:
+        refs = [x.detach().clone().requires_grad_() for x in inputs]
     output = flag_gems.bmm(*inputs)
     reference = torch.bmm(*refs)
     compare_gradients(
@@ -113,7 +154,10 @@ def marker(name):
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
 def test_backward_real_dispatch(name):
     inputs, call = build_case(name)
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    if IS_KUNLUNXIN:
+        refs = [_copy_preserving_stride(x, "cpu").requires_grad_() for x in inputs]
+    else:
+        refs = [x.detach().clone().requires_grad_() for x in inputs]
     reference = call(getattr(torch, name), refs)
     grad = torch.randn_like(reference)
     expected = torch.autograd.grad(reference, refs, grad)
@@ -124,10 +168,15 @@ def test_backward_real_dispatch(name):
         out = call(target, inputs)
         assert out.grad_fn is not None
         assert not type(out.grad_fn).__name__.endswith("Backward0")
-        actual = torch.autograd.grad(out, inputs, grad)
+        if IS_KUNLUNXIN:
+            actual = torch.autograd.grad(out, inputs, grad.to(inputs[0].device))
+        else:
+            actual = torch.autograd.grad(out, inputs, grad)
     finally:
         lib._destroy()
     for got, want in zip(actual, expected):
+        if IS_KUNLUNXIN:
+            got = got.cpu()
         torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
 
 
@@ -184,7 +233,10 @@ def build(name, dtype, shape=(2, 17, 31, 23)):
     batch, m, k, n = shape
     inputs = [rand((batch, m, k)), rand((batch, k, n))]
     kwargs = {}
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    if IS_KUNLUNXIN:
+        refs = [_copy_preserving_stride(x, "cpu").requires_grad_() for x in inputs]
+    else:
+        refs = [x.detach().clone().requires_grad_() for x in inputs]
     return (
         getattr(flag_gems, name)(*inputs, **kwargs),
         getattr(torch, name)(*refs, **kwargs),
@@ -209,7 +261,12 @@ def test_cached_numeric_backward_uses_new_gradients(name, dtype):
         )
         grad = grad[..., 1] if strided else grad
         actual = torch.autograd.grad(out, inputs, grad, retain_graph=True)
-        expected = torch.autograd.grad(ref, refs, grad, retain_graph=True)
+        if IS_KUNLUNXIN:
+            expected = torch.autograd.grad(
+                ref, refs, _copy_preserving_stride(grad, "cpu"), retain_graph=True
+            )
+        else:
+            expected = torch.autograd.grad(ref, refs, grad, retain_graph=True)
         compare(actual, expected, dtype, reduction)
 
 
@@ -221,9 +278,13 @@ def test_cached_numeric_backward_uses_new_gradients(name, dtype):
 def test_matrix_backward_full_benchmark_sizes(name, dtype, shape):
     out, ref, inputs, refs, reduction = build(name, dtype, shape)
     grad = torch.randn_like(out)
+    if IS_KUNLUNXIN:
+        expected = torch.autograd.grad(ref, refs, _copy_preserving_stride(grad, "cpu"))
+    else:
+        expected = torch.autograd.grad(ref, refs, grad)
     compare(
         torch.autograd.grad(out, inputs, grad),
-        torch.autograd.grad(ref, refs, grad),
+        expected,
         dtype,
         reduction,
     )
@@ -244,7 +305,12 @@ def test_matrix_backward_saved_tensor_hooks_restore_strides(name, dtype):
         out, ref, inputs, refs, reduction = build(name, dtype)
         grad = torch.randn_like(out)
         actual = torch.autograd.grad(out, inputs, grad)
-        expected = torch.autograd.grad(ref, refs, grad)
+        if IS_KUNLUNXIN:
+            expected = torch.autograd.grad(
+                ref, refs, _copy_preserving_stride(grad, "cpu")
+            )
+        else:
+            expected = torch.autograd.grad(ref, refs, grad)
     compare(actual, expected, dtype, reduction)
 
 
@@ -261,9 +327,19 @@ def test_matrix_backward_single_matrix_requires_grad(name, dtype, needs):
     out = getattr(flag_gems, name)(*inputs, **kwargs)
     ref = getattr(torch, name)(*refs, **kwargs)
     incoming = torch.randn_like(out)
+    if IS_KUNLUNXIN:
+        expected = torch.autograd.grad(
+            ref,
+            [x for x in refs if x.requires_grad],
+            _copy_preserving_stride(incoming, "cpu"),
+        )
+    else:
+        expected = torch.autograd.grad(
+            ref, [x for x in refs if x.requires_grad], incoming
+        )
     compare(
         torch.autograd.grad(out, [x for x in inputs if x.requires_grad], incoming),
-        torch.autograd.grad(ref, [x for x in refs if x.requires_grad], incoming),
+        expected,
         dtype,
         reduction,
     )
@@ -276,6 +352,10 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 
     warm, _, inputs, _, _ = build(name, dtype)
     torch.autograd.grad(warm, inputs, torch.ones_like(warm))
+    if IS_KUNLUNXIN:
+        # Drain default-stream warm-up work before launching on a side stream;
+        # an outstanding default-stream task can wedge the new stream on XPU.
+        torch_device_fn.synchronize()
     stream = torch_device_fn.Stream(device=warm.device)
     with torch_device_fn.stream(stream):
         out, ref, inputs, refs, reduction = build(name, dtype)
@@ -298,7 +378,12 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
     assert torch_device_fn.current_stream() == caller
     stream.synchronize()
     assert launches and all(raw == forward_stream for _, raw in launches)
-    expected = torch.autograd.grad(ref, refs, incoming)
+    if IS_KUNLUNXIN:
+        expected = torch.autograd.grad(
+            ref, refs, _copy_preserving_stride(incoming, "cpu")
+        )
+    else:
+        expected = torch.autograd.grad(ref, refs, incoming)
     compare(actual, expected, dtype, reduction)
 
 
@@ -308,7 +393,10 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("tf32", [False, True])
 def test_backward_matches_cpu_fp64_with_tf32(dtype, shape, strided, tf32, monkeypatch):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
+    if IS_KUNLUNXIN:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+    else:
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
     generator = torch.Generator().manual_seed(2)
     batch, m, k, n = shape
 

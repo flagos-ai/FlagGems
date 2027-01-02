@@ -103,9 +103,10 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
     grid_fn = lambda meta: (
         min(triton.cdiv(N, meta["BLOCK"] * UNROLL), TOTAL_CORE_NUM),
     )
-    # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
-    # hence we cannot obtain the per thread offset as in Pytorch.
-    increment = triton.cdiv(N, UNROLL)
+    # The kernel reshapes all Philox lanes before masking stores. A partial
+    # tile can therefore consume counters from the entire block.
+    block = runtime.get_heuristic_config("exponential_")["BLOCK"]({"N": N})
+    increment = triton.cdiv(N, block * UNROLL) * block
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )

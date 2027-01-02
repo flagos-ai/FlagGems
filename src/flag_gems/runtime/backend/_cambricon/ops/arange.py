@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import logging
-import math
 
 import torch
 import triton
@@ -39,7 +38,7 @@ logger = logging.getLogger(__name__)
 )
 @libentry()
 @triton.jit
-def arange_func(y_ptr, start, end, step, size, BLOCK_SIZE: tl.constexpr):
+def arange_func(y_ptr, start, step, size, WIDE: tl.constexpr, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(axis=0)
     num_jobs = tl.num_programs(axis=0)
     block_start = pid * BLOCK_SIZE
@@ -47,7 +46,15 @@ def arange_func(y_ptr, start, end, step, size, BLOCK_SIZE: tl.constexpr):
     block_start = block_start
     for block_start_offset in range(block_start, size, block_step):
         offset = tl.arange(0, BLOCK_SIZE) + block_start_offset
-        arange_val = offset * step + start
+        if WIDE:
+            lanes = tl.zeros((BLOCK_SIZE,), tl.int32)
+            first = tl.load(start + lanes)
+            delta = tl.load(step + lanes)
+            arange_val = offset.to(tl.int64) * delta + first
+        elif y_ptr.dtype.element_ty == tl.int64:
+            arange_val = offset.to(tl.int64) * step + start
+        else:
+            arange_val = offset * step + start
         tl.store(y_ptr + offset, arange_val, mask=offset < size)
 
 
@@ -55,34 +62,24 @@ def arange_start(
     start, end, step=1, *, dtype=None, layout=None, device=None, pin_memory=None
 ):
     logger.debug("GEMS_CAMBRICON ARANGE")
-    if dtype is torch.int64:
-        start = int(start)
-        end = int(end)
-        step = int(step)
-        if step == 0:
-            raise RuntimeError("step must be nonzero")
-        sgn = (step > 0) - (step < 0)
-        size = (end - start + step - sgn) // step
-    else:
-        if dtype is torch.int64 and (
-            isinstance(step, float)
-            or isinstance(start, float)
-            or isinstance(end, float)
-        ):
-            int_step = int(step)
-            if int_step == 0:
-                raise RuntimeError("step must be nonzero")
-        size = math.ceil((end - start) / step)
-    size = int(size)
+    from flag_gems.ops.arange import _prepare_arange_args
+
+    integer_range = all(isinstance(v, int) for v in (start, end, step))
+    start, end, step, size, dtype = _prepare_arange_args(start, end, step, dtype)
+    # For integer ranges that fit in int32, generate exact offsets before
+    # converting to the requested floating-point storage type.
+    if (
+        integer_range
+        and dtype.is_floating_point
+        and max(abs(start), abs(end), abs(step), abs(step) * max(0, size - 1)) < 2**31
+    ):
+        start, step = int(start), int(step)
 
     assert (
         size < torch.iinfo(torch.int32).max
     ), f"Size {size} is not less than the maximum int32 value max_int32"
 
     grid = lambda META: (min(triton.cdiv(size, META["BLOCK_SIZE"]), TOTAL_CORE_NUM),)
-
-    if dtype is None:
-        dtype = torch.int64
 
     if pin_memory is None:
         pin_memory = False
@@ -93,7 +90,16 @@ def arange_start(
         )  # Note(Zhengzekang): Torch default value is CPU, but triton is target to GPU.
 
     result = torch.empty((size,), device=device, dtype=dtype, pin_memory=pin_memory)
-    arange_func[grid](result, start, end, step, size)
+    if not size:
+        return result
+    # MLU's scalar argument ABI narrows large integers before the kernel.
+    wide = not dtype.is_floating_point and any(
+        not -(2**31) <= val < 2**31 for val in (start, step)
+    )
+    if wide:
+        start = torch.tensor(start, device=device, dtype=torch.int64)
+        step = torch.tensor(step, device=device, dtype=torch.int64)
+    arange_func[grid](result, start, step, size, wide)
     return result
 
 

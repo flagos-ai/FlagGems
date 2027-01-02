@@ -21,6 +21,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from .log_sigmoid_backward import log_sigmoid_backward
+
 logger = logging.getLogger(__name__)
 
 
@@ -66,19 +68,50 @@ def _log_sigmoid_forward_kernel(x_ptr, out_ptr, buffer_ptr, n, BLOCK: tl.constex
             tl.store(buffer_ptr + safe_offs, buf_val.to(in_dtype), mask=mask)
 
 
-def log_sigmoid_forward(A):
-    logger.debug("GEMS_ASCEND LOG_SIGMOID_FORWARD")
-    out = torch.empty_like(A)
-    buffer = torch.empty_like(A)
-    n = A.numel()
+def _log_sigmoid_forward_impl(A):
+    A_contiguous = A if A.is_contiguous() else A.contiguous()
+    out = torch.empty_like(A_contiguous)
+    buffer = torch.empty_like(A_contiguous)
+    n = A_contiguous.numel()
     if n == 0:
         return out, buffer
-    x = A.reshape(-1)
+    x = A_contiguous.reshape(-1)
+    out_flat = out.reshape(-1)
+    buffer_flat = buffer.reshape(-1)
     num_blocks = triton.cdiv(n, BLOCK)
     if num_blocks <= MAX_GRID:
         grid_size = min(num_blocks, MID_GRID)
     else:
         grid_size = MAX_GRID
     grid = (grid_size,)
-    _log_sigmoid_forward_kernel[grid](x, out, buffer, n, BLOCK=BLOCK)
+    _log_sigmoid_forward_kernel[grid](x, out_flat, buffer_flat, n, BLOCK=BLOCK)
     return out, buffer
+
+
+class _LogSigmoidForwardFunction(torch.autograd.Function):
+    """log_sigmoid_forward with backward through the Ascend override."""
+
+    @staticmethod
+    def forward(ctx, A):
+        out, buffer = _log_sigmoid_forward_impl(A)
+        ctx.save_for_backward(A, buffer)
+        ctx.mark_non_differentiable(buffer)
+        return out, buffer
+
+    @staticmethod
+    def backward(ctx, grad_output, grad_buffer):
+        A, buffer = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        if not A.is_contiguous():
+            A = A.contiguous()
+        if not grad_output.is_contiguous():
+            grad_output = grad_output.contiguous()
+        return log_sigmoid_backward(grad_output, A, buffer)
+
+
+def log_sigmoid_forward(A):
+    logger.debug("GEMS_ASCEND LOG_SIGMOID_FORWARD")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _LogSigmoidForwardFunction.apply(A)
+    return _log_sigmoid_forward_impl(A)

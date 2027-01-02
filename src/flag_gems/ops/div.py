@@ -22,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 from flag_gems.utils.scalar_promotion import (
@@ -332,6 +333,7 @@ def real_div_scalar_tensor(
 
 
 def _real_divide(A, B, mode, out=None, *, resize=False):
+    A, B = normalize_binary_devices(A, B, inplace=out is not None and out is A)
     compute, result = promoted_dtypes(
         A,
         B,
@@ -417,6 +419,7 @@ def _has_complex(A, B):
 
 
 def _complex_divide(A, B, out=None):
+    A, B = normalize_binary_devices(A, B, inplace=out is not None and out is A)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return true_div_func(A, B, out0=out)
     if isinstance(A, torch.Tensor):

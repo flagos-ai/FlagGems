@@ -65,3 +65,22 @@ def test_reflection_pad1d_out(shape, dtype, padding):
     act_out = flag_gems.reflection_pad1d_out(x, padding, act_out_buf)
 
     utils.gems_assert_close(act_out, ref_out, dtype=dtype)
+
+
+@pytest.mark.reflection_pad1d_out
+@pytest.mark.parametrize("padding", [(0, 0), (1, 2)])
+def test_reflection_pad1d_out_strided_or_resized(padding):
+    if flag_gems.reflection_pad1d_out.__module__ != "flag_gems.ops.reflection_pad1d":
+        pytest.skip("requires the shared reflection_pad1d.out implementation")
+    x = torch.arange(24, dtype=torch.float32, device=flag_gems.device).reshape(2, 12)
+    expected = torch.ops.aten.reflection_pad1d(x.cpu(), padding)
+    backing = torch.full((2, 2 * expected.shape[-1]), -9.0, device=x.device)
+    view = backing[:, 1::2]
+    assert flag_gems.reflection_pad1d_out(x, padding, view) is view
+    utils.gems_assert_close(view, expected, x.dtype, atol=0)
+    sentinel = torch.full(view.shape, -9.0, dtype=x.dtype, device="cpu")
+    utils.gems_assert_equal(backing[:, ::2], sentinel)
+
+    out = torch.empty(0, dtype=x.dtype, device=x.device)
+    assert flag_gems.reflection_pad1d_out(x, padding, out) is out
+    utils.gems_assert_close(out, expected, x.dtype, atol=0)

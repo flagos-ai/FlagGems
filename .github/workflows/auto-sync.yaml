@@ -29,7 +29,7 @@ permissions:
 jobs:
   sync:
     name: sync-to-gitcode
-    uses: flagos-ai/build-infra/.github/workflows/sync-to-remote.yaml@main
+    uses: flagos-ai/build-infra/.github/workflows/sync-to-remote.yaml@82646106a1448ae4b50e2218728ccb28b0c5f231 # main
     with:
       remote: gitcode.com
       repository: FlagGems

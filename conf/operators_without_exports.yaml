@@ -13,7 +13,6 @@
 - assert_async
 - atanh_backward
 - atanh_backward_
-- baddbmm_backward
 - batch_norm_impl_index_backward
 - batch_norm_with_update
 - batch_norm_with_update_functional
@@ -97,7 +96,6 @@
 - ilshift
 - int_repr_out
 - irshift
-- is_all_true
 - is_any_true
 - isin_scalar_tensor
 - isin_tensor_scalar
