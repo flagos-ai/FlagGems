@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import libentry
@@ -784,6 +785,183 @@ def simple_unique_flat(
     return data_out[:out_size], inverse_indices, counts
 
 
+# A signed 16-bit key can be translated directly to a histogram bin. The
+# inclusive prefix inside each tile and the exclusive tile offset give both
+# the sorted output position and the inverse index without a comparison sort.
+@triton.jit
+def _short_count(X, Counts, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    key = tl.load(X + i, i < N, 0).to(tl.int32) + 32768
+    tl.atomic_add(Counts + key, 1, i < N, sem="relaxed")
+
+
+@triton.jit
+def _short_scan(Counts, Ranks, Totals, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    present = (tl.load(Counts + i) > 0).to(tl.int32)
+    tl.store(Ranks + i, tl.cumsum(present, 0))
+    tl.store(Totals + pid, tl.sum(present, 0))
+
+
+@triton.jit
+def _short_prefix(Totals, TILES: tl.constexpr):
+    i = tl.arange(0, TILES)
+    bins = tl.load(Totals + i)
+    tl.store(Totals + i, tl.cumsum(bins, 0) - bins)
+    tl.store(Totals + TILES, tl.sum(bins, 0))
+
+
+@triton.jit
+def _short_emit(Counts, Ranks, Totals, Out, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    rank = tl.load(Ranks + i) + tl.load(Totals + pid) - 1
+    tl.store(Out + rank, i - 32768, tl.load(Counts + i) != 0)
+
+
+@triton.jit
+def _short_inverse(X, Ranks, Totals, Inverse, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    key = tl.load(X + i, i < N, 0).to(tl.int32) + 32768
+    idx = tl.load(Ranks + key) + tl.load(Totals + key // BLOCK) - 1
+    tl.store(Inverse + i, idx, i < N)
+
+
+# The upper bits of the sign-adjusted 32-bit key give ordered buckets.
+# Reserve 32 slots per bucket. On overflow, discard the partial result and
+# let the existing sorted path handle the skewed distribution.
+@triton.jit
+def _partition_int(
+    X, Sizes, Ids, N, SHIFT: tl.constexpr, BUCKETS: tl.constexpr, BLOCK: tl.constexpr
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + i, i < N, 0)
+    key = ((x.to(tl.uint32) ^ 0x80000000) >> SHIFT).to(tl.int32)
+    pos = tl.atomic_add(Sizes + key, 1, i < N, sem="relaxed")
+    tl.store(Ids + key * 32 + pos, i, (i < N) & (pos < 32))
+    if tl.max(((i < N) & (pos >= 32)).to(tl.int32), 0):
+        tl.atomic_or(Sizes + BUCKETS, 1, sem="relaxed")
+
+
+@triton.jit
+def _rank_bucket(X, Sizes, Ids, Counts, Ranks, GROUP: tl.constexpr):
+    # Only one occurrence of each value contributes to ranks. Encode other
+    # occurrences as -(rank + 1) to prevent conflicting output stores.
+    buckets = tl.program_id(0) * GROUP + tl.arange(0, GROUP)
+    i = tl.arange(0, 32)
+    live = i[None, :] < tl.load(Sizes + buckets)[:, None]
+    j = tl.load(Ids + buckets[:, None] * 32 + i[None, :], live, 0)
+    x = tl.load(X + j, live, 0)
+    earlier = (i[:, None] > i[None, :])[None, :, :] & (x[:, :, None] == x[:, None, :])
+    first = live & (tl.sum(earlier.to(tl.int32), 2) == 0)
+    lower = (x[:, :, None] > x[:, None, :]) & first[:, None, :]
+    rank = tl.sum(lower.to(tl.int32), 2)
+    tl.store(Ranks + j, tl.where(first, rank, -1 - rank), live)
+    tl.store(Counts + buckets, tl.sum(first.to(tl.int32), 1))
+
+
+@triton.jit
+def _bucket_offsets(Counts, Totals, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    n = tl.load(Counts + i)
+    tl.store(Counts + i, tl.cumsum(n, 0) - n)
+    tl.store(Totals + pid, tl.sum(n, 0))
+
+
+@triton.jit
+def _bucket_prefix(Totals, Sizes, BUCKETS: tl.constexpr, TILES: tl.constexpr):
+    _short_prefix(Totals, TILES)
+    tl.store(Totals + TILES + 1, tl.load(Sizes + BUCKETS))
+
+
+@triton.jit
+def _bucket_emit(
+    X,
+    Sizes,
+    Counts,
+    Ranks,
+    Totals,
+    Out,
+    Inverse,
+    N,
+    SHIFT: tl.constexpr,
+    BUCKETS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    if tl.load(Sizes + BUCKETS) != 0:
+        return
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + i, i < N, 0)
+    bucket = ((x.to(tl.uint32) ^ 0x80000000) >> SHIFT).to(tl.int32)
+    r = tl.load(Ranks + i, i < N, 0)
+    idx = (
+        tl.load(Counts + bucket)
+        + tl.load(Totals + bucket // BLOCK)
+        + tl.where(r >= 0, r, -1 - r)
+    )
+    tl.store(Out + idx, x, (i < N) & (r >= 0))
+    tl.store(Inverse + i, idx, i < N)
+
+
+def _bucket_unique(inp):
+    n = inp.numel()
+    buckets = max(512, triton.next_power_of_2(n) // 8)
+    shift = 32 - (buckets.bit_length() - 1)
+    tiles = buckets // 512
+    device = inp.device
+    sizes = torch.zeros(buckets + 1, device=device, dtype=torch.int32)
+    ids = torch.empty(buckets * 32, device=device, dtype=torch.int32)
+    ranks = torch.empty(n, device=device, dtype=torch.int32)
+    counts = torch.empty(buckets, device=device, dtype=torch.int32)
+    totals = torch.empty(tiles + 2, device=device, dtype=torch.int32)
+    out = torch.empty(n, device=device, dtype=inp.dtype)
+    inverse = torch.empty_like(inp, dtype=torch.int64)
+    host = torch.empty(2, device="cpu", dtype=torch.int32, pin_memory=True)
+    grid = (triton.cdiv(n, 512),)
+    with torch_device_fn.device(device):
+        _partition_int[grid](inp, sizes, ids, n, shift, buckets, 512)
+        _rank_bucket[(buckets // 4,)](inp, sizes, ids, counts, ranks, 4, num_warps=4)
+        _bucket_offsets[(tiles,)](counts, totals, 512)
+        _bucket_prefix[(1,)](totals, sizes, buckets, tiles, num_warps=1)
+        host.copy_(totals[-2:], non_blocking=True)
+        event = torch_device_fn.Event()
+        event.record()
+        _bucket_emit[grid](
+            inp, sizes, counts, ranks, totals, out, inverse, n, shift, buckets, 512
+        )
+        event.synchronize()
+    size, overflow = host.tolist()
+    if overflow:
+        return None
+    return out[:size], inverse, torch.empty(0, dtype=torch.int64, device=device)
+
+
+def _short_unique(inp):
+    block = 512
+    tiles = 65536 // block
+    n = inp.numel()
+    counts = torch.zeros(65536, device=inp.device, dtype=torch.int32)
+    ranks = torch.empty_like(counts)
+    totals = torch.empty(tiles + 1, device=inp.device, dtype=torch.int32)
+    out = torch.empty(min(n, 65536), device=inp.device, dtype=inp.dtype)
+    inverse = torch.empty(inp.shape, device=inp.device, dtype=torch.int64)
+    empty = torch.empty(0, device=inp.device, dtype=torch.int64)
+    with torch_device_fn.device(inp.device):
+        _short_count[(triton.cdiv(n, block),)](inp, counts, n, block)
+        _short_scan[(tiles,)](counts, ranks, totals, block)
+        _short_prefix[(1,)](totals, tiles)
+        size = torch.empty((), device="cpu", dtype=torch.int32, pin_memory=True)
+        size.copy_(totals[-1], non_blocking=True)
+        ready = torch_device_fn.Event()
+        ready.record()
+        _short_emit[(tiles,)](counts, ranks, totals, out, block)
+        _short_inverse[(triton.cdiv(n, block),)](inp, ranks, totals, inverse, n, block)
+        ready.synchronize()
+    return out[: size.item()], inverse, empty
+
+
 def _unique2(
     in0: torch.Tensor,
     sorted: bool = True,
@@ -804,6 +982,26 @@ def _unique2(
         )
         counts = torch.empty(0, dtype=torch.int64, device=in0.device)
         return data_out, inverse_indices, counts
+    if (
+        runtime_device.vendor_name == "iluvatar"
+        and in0.dtype in (torch.int16, torch.int32)
+        and return_inverse
+        and not return_counts
+        and in0.is_contiguous()
+        and not in0.is_neg()
+        and in0.numel() < 2**31
+    ):
+        # CoreX can misread the inverse indices of partial int16 tiles.
+        if (
+            in0.dtype == torch.int16
+            and in0.numel() % 512 == 0
+            and in0.data_ptr() % 16 == 0
+        ):
+            return _short_unique(in0)
+        if in0.dtype == torch.int32 and 512 <= in0.numel() <= 2**20:
+            result = _bucket_unique(in0)
+            if result is not None:
+                return result
     if in0.numel() <= 8192:
         sorted_data, sorted_indices = torch.sort(in0.ravel())
         data_out, inverse_indices, counts = simple_unique_flat(
