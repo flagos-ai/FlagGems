@@ -98,7 +98,7 @@ def index_select(inp, dim, index):
         return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
 
     if (
-        runtime.device.vendor_name == "nvidia"
+        runtime.device.vendor_name in ("nvidia", "iluvatar")
         and inp.is_contiguous()
         and not (inp.is_conj() or inp.is_neg())
         and not index.is_neg()
