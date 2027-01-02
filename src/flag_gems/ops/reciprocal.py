@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
@@ -44,7 +45,9 @@ def reciprocal_func(x, DTYPE: tl.constexpr):
 def _reciprocal_impl(A, out=None):
     compute, result = promoted_dtypes(A, kind="INT_TO_FLOAT")
     output = pointwise_output((A,), result, out)
-    if compute == result == output.dtype == torch.float64 and A.device.type == "npu":
+    if compute == result == output.dtype == torch.float64 and (
+        A.device.type == "npu" or runtime_device.vendor_name == "iluvatar"
+    ):
         from flag_gems.runtime.backend._ascend.div_fp64 import scalar_divide
         from flag_gems.runtime.backend._ascend.fmod_fp64 import (
             SIGNED_FP64_SOURCE_DTYPES,
@@ -119,7 +122,7 @@ def reciprocal_backward(grad_output: torch.Tensor, result: torch.Tensor):
         return grad_input
 
     if (
-        grad_output.device.type == "npu"
+        (grad_output.device.type == "npu" or runtime_device.vendor_name == "iluvatar")
         and result.device == grad_output.device
         and grad_output.dtype == result.dtype == torch.float64
     ):
