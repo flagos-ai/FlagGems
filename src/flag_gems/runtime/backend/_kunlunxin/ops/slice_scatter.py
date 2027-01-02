@@ -171,7 +171,6 @@ def _forward_impl(inp, src, spec):
         return _slice_scatter_forward_impl(inp, src, spec)
 
     dim, start, stop, step = spec
-    dim_size = inp.size(dim)
     total_elements = inp.numel()
     with torch_device_fn.device(inp.device):
         out = torch.empty_strided(
