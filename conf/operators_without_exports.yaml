@@ -23,7 +23,6 @@
 - block_diag_backward
 - cauchy_backward_
 - cdist_backward
-- cdist_forward
 - celu_backward_
 - cholesky_inverse_backward
 - cholesky_solve_helper
