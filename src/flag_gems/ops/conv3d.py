@@ -437,3 +437,14 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         output = output[..., (od - id) :, (oh - ih) :, (ow - iw) :]
 
     return output
+
+
+# Iluvatar BI-V150 needs a different memory layout (NDHWC) and an affine-addressing
+# implicit GEMM to use the tensor cores efficiently; the generic kernel above
+# leaves several times on the table.  Prefer the backend implementation when present.
+if runtime.device.vendor_name == "iluvatar":
+    from flag_gems.runtime.backend._iluvatar.ops.conv3d import (  # noqa: F401
+        conv3d as _iluvatar_conv3d,
+    )
+
+    conv3d = _iluvatar_conv3d  # noqa: F811
