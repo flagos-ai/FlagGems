@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.indexing import contiguous_strides
+from flag_gems.utils.kernel_utils import PreparedLaunch, _copy_kernel
 from flag_gems.utils.random_utils import (
     philox_backend_seed_offset,
     uint_to_uniform_float,
@@ -56,6 +58,8 @@ def normal_distribution(shape, device, *, generator=None, out=None):
     if out is None:
         out = torch.empty(shape, device=device, dtype=torch.float32)
     N = volume(shape)
+    if N == 0:
+        return out
     cluster_num = 12
     # BLOCK below 64 makes the 4-store philox kernel non-deterministic on XPU
     # (repeated draws with the same seed/offset diverge), so keep at least 64.
@@ -98,10 +102,26 @@ def normal_float_tensor(mean, std, *, generator=None):
 
 
 def normal_(self, mean=0, std=1, *, generator=None):
+    if torch.is_grad_enabled() and self.requires_grad:
+        if self.is_leaf or (
+            self._base is not None and self._base.is_leaf and self._base.requires_grad
+        ):
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return _NormalInplaceFunction.apply(self, mean, std, generator)
+    result = _normal__raw(self, mean, std, generator=generator)
+    torch.autograd.graph.increment_version(self)
+    return result
+
+
+def _normal__raw(self, mean=0, std=1, *, generator=None):
     logger.debug("GEMS_KUNLUNXIN NORMAL_")
     shape = self.shape
     device = self.device
     N = volume(shape)
+    if N == 0:
+        return self
     cluster_num = 12
     BLOCK_SIZE = max(
         64, min(triton.next_power_of_2(triton.cdiv(N, cluster_num * UNROLL)), 1024)
@@ -117,6 +137,37 @@ def normal_(self, mean=0, std=1, *, generator=None):
             self, N, philox_seed, philox_offset, std, mean, BLOCK_SIZE, FULL
         )
     return self
+
+
+class _NormalInplaceFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, value, mean, std, generator):
+        ctx.mark_dirty(value)
+        ctx.spec = (tuple(value.shape), value.dtype, value.device, value.numel())
+        ctx.zero = PreparedLaunch(
+            _copy_kernel,
+            triton.cdiv(value.numel(), 256),
+            (
+                value.numel(),
+                tuple(value.shape),
+                contiguous_strides(value.shape),
+                True,
+                True,
+                256,
+            ),
+        )
+        result = _normal__raw(value, mean, std, generator=generator)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        shape, dtype, device, count = ctx.spec
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if count:
+            with torch_device_fn.device(device):
+                ctx.zero(out, out)
+        return (out, None, None, None)
 
 
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset", "std", "mean"])
