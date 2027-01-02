@@ -18,7 +18,9 @@ from typing import List, Tuple, Union
 
 import torch
 import triton
+import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -30,6 +32,20 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def copy_func(x):
     return x
+
+
+@triton.jit
+def _hstack_three_kernel(a, b, c, out, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    # Flatten the trailing dimensions of each input into one row. Each
+    # input offset advances by two additional row widths in the output.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    j = i + (i // WIDTH) * (2 * WIDTH)
+    va = tl.load(a + i)
+    vb = tl.load(b + i)
+    vc = tl.load(c + i)
+    tl.store(out + j, va)
+    tl.store(out + j + WIDTH, vb)
+    tl.store(out + j + 2 * WIDTH, vc)
 
 
 def hstack(
@@ -73,6 +89,39 @@ def hstack(
     out_shape[dim] = sum(s[dim] for s in inp_shapes)
 
     out0 = torch.empty(out_shape, dtype=tensors[0].dtype, device=tensors[0].device)
+    if out0.numel() == 0:
+        return out0
+
+    first = tensors[0]
+    if (
+        len(tensors) == 3
+        and dim == 1
+        and out0.numel() < 2**31
+        and first.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and all(
+            t.is_contiguous()
+            and t.shape == inp0_shape
+            and t.dtype == first.dtype
+            and t.device == first.device
+            for t in tensors
+        )
+    ):
+        # Fuse three strided copies into a single launch when whole tiles
+        # cover every input. Other shapes use the general copy path below.
+        n = first.numel()
+        width = n // first.shape[0]
+        block = min(16384, triton.next_power_of_2(n))
+        if n % block == 0 and width >= 32 and width & (width - 1) == 0:
+            with torch_device_fn.device(first.device):
+                _hstack_three_kernel[(n // block,)](
+                    *tensors,
+                    out0,
+                    WIDTH=width,
+                    BLOCK=block,
+                    num_warps=4 if block <= 4096 else 8,
+                )
+            return out0
+
     out0_strides = out0.stride()
     out0_offsets = list(
         itertools.accumulate(
