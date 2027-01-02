@@ -20,11 +20,7 @@ import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
-from .special_exp2 import (
-    _SDNN_AVAILABLE,
-    _SDNN_MIN_NUMEL,
-    _special_exp2_sdnn,
-)
+from .special_exp2 import _SDNN_AVAILABLE, _SDNN_MIN_NUMEL, _special_exp2_sdnn
 
 logger = logging.getLogger(__name__)
 
