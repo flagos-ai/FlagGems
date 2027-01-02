@@ -113,6 +113,7 @@ from .avg_pool3d import avg_pool3d
 from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
+from .batch_norm_elemt import batch_norm_elemt
 from .beam_search_score_ import beam_search_score_
 from .bernoulli import bernoulli, bernoulli_
 from .bilinear import bilinear
@@ -838,6 +839,7 @@ __all__ = [
     "avg_pool3d_backward",
     "baddbmm",
     "batch_norm_backward_elemt",
+    "batch_norm_elemt",
     "beam_search_score_",
     "bernoulli",
     "bernoulli_",
