@@ -20,8 +20,8 @@ from typing import List, Optional, Sequence, Tuple, Union
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.ops.copy import copy_
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.memory_overlap import assert_no_overlap
 
@@ -204,6 +204,25 @@ def _can_copy_disjoint_ascend_cat_view(dst, src):
     return abs(delta) > (n - 1) * step or delta % step != 0
 
 
+@triton.jit
+def _cat_outer(a, b, c, d, out, na, nb, nc, nd, BLOCK: tl.constexpr):
+    # One grid row per input. No per-lane division is needed for dim 0.
+    row = tl.program_id(1)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if row == 0:
+        x = tl.load(a + i, i < na, 0)
+        tl.store(out + i, x, i < na)
+    elif row == 1:
+        x = tl.load(b + i, i < nb, 0)
+        tl.store(out + na + i, x, i < nb)
+    elif row == 2:
+        x = tl.load(c + i, i < nc, 0)
+        tl.store(out + na + nb + i, x, i < nc)
+    else:
+        x = tl.load(d + i, i < nd, 0)
+        tl.store(out + na + nb + nc + i, x, i < nd)
+
+
 def _cat_run_kernel(
     A: List[torch.Tensor],
     dim: int,
@@ -238,6 +257,21 @@ def _cat_run_kernel(
             else:
                 copy_(dest, tensor)
             offset += tensor.shape[dim]
+        return
+    if (
+        runtime_device.vendor_name == "iluvatar"
+        and dim == 0
+        and 2 <= len(A) <= 4
+        and out.numel() < 2**31
+        and not out.is_complex()
+        and not out.is_neg()
+        and all(not x.is_neg() for x in A)
+    ):
+        args = A + [A[0]] * (4 - len(A))
+        sizes = [x.numel() for x in args]
+        grid = (triton.cdiv(max(sizes), 1024), len(A))
+        with torch_device_fn.device(out.device):
+            _cat_outer[grid](*args, out, *sizes, 1024, num_warps=4)
         return
     BLOCK = 1024
     dim_offset = 0
