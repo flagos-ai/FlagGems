@@ -28,6 +28,7 @@ from flag_gems import runtime
 from flag_gems.ops.index_select import index_select
 from flag_gems.ops.neg import neg
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
@@ -402,6 +403,7 @@ def _launch_index_add(out, dim, index, src, alpha):
     return out
 
 
+@libentry(cache_binding=True)
 @triton.jit
 def _index_add_inverse_init(Inverse, Status, D, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
@@ -411,6 +413,7 @@ def _index_add_inverse_init(Inverse, Status, D, BLOCK: tl.constexpr):
         tl.store(Status, 0)
 
 
+@libentry(cache_binding=True)
 @triton.jit
 def _index_add_inverse(Index, Inverse, Status, S, D, BLOCK: tl.constexpr):
     src = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -428,6 +431,7 @@ def _index_add_inverse(Index, Inverse, Status, S, D, BLOCK: tl.constexpr):
         tl.atomic_or(Status, status, sem="relaxed")
 
 
+@libentry(cache_binding=True)
 @triton.jit
 def _index_add_gather(
     X,
@@ -441,7 +445,11 @@ def _index_add_gather(
     D: tl.constexpr,
     WIDE: tl.constexpr,
     BLOCK: tl.constexpr,
+    Status=None,
 ):
+    if Status is not None:
+        if tl.load(Status) != 0:
+            return
     pid = tl.program_id(0)
     if WIDE:
         pid = pid.to(tl.int64)
@@ -464,11 +472,12 @@ def _try_index_add_gather(inp, dim, index, src, alpha):
     # The inverse table takes two launches. Keep the existing scatter for
     # small tensors where preparing the table costs more than the update.
     if (
-        runtime.device.vendor_name != "nvidia"
+        runtime.device.vendor_name not in ("nvidia", "iluvatar")
+        or (runtime.device.vendor_name == "iluvatar" and alpha != 1)
         or not inp.is_cuda
         or inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or inp.ndim == 0
-        or inp.numel() < 128 * 1024
+        or (runtime.device.vendor_name == "nvidia" and inp.numel() < 128 * 1024)
         or not (inp.is_contiguous() and src.is_contiguous() and index.is_contiguous())
         or (inp.is_neg() or src.is_neg() or index.is_neg())
     ):
@@ -490,14 +499,28 @@ def _try_index_add_gather(inp, dim, index, src, alpha):
         _index_add_inverse[(triton.cdiv(source_size, 256),)](
             index, inv, status, source_size, dest_size, 256, num_warps=4
         )
-        flags = status.item()
-        if flags & 1:
-            raise AssertionError("0 <= index < self.size(dim)")
-        if flags:
-            # Bounds were checked even when duplicate indices need scatter.
-            return None, True
+        # Copy the status before enqueueing the guarded update. Synchronizing
+        # just this event lets the GPU start the gather while the host checks
+        # for repeated or out-of-bounds indices.
+        overlap = runtime.device.vendor_name == "iluvatar"
+        if overlap:
+            checked = torch.empty((), dtype=status.dtype, device="cpu", pin_memory=True)
+            checked.copy_(status, non_blocking=True)
+            ready = torch_device_fn.Event()
+            ready.record()
+        else:
+            flags = status.item()
+            if flags & 1:
+                raise AssertionError("0 <= index < self.size(dim)")
+            if flags:
+                # Bounds were checked even when duplicate indices need scatter.
+                return None, True
         out = torch.empty_like(inp)
         block = 1024
+        warps = 4
+        if runtime.device.vendor_name == "iluvatar":
+            block = 4096 if dest_size <= 8192 else 1024
+            warps = 8
         _index_add_gather[(triton.cdiv(count, block),)](
             inp,
             src,
@@ -510,9 +533,18 @@ def _try_index_add_gather(inp, dim, index, src, alpha):
             dest_size,
             count >= 2**31,
             block,
-            num_warps=4,
+            Status=status if overlap else None,
+            num_warps=warps,
             enable_fp_fusion=False,
         )
+        if overlap:
+            ready.synchronize()
+            flags = checked.item()
+            if flags & 1:
+                raise AssertionError("0 <= index < self.size(dim)")
+            if flags:
+                # Bounds were checked even when duplicate indices need scatter.
+                return None, True
     return out, True
 
 
