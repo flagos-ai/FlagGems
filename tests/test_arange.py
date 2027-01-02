@@ -96,3 +96,36 @@ def test_arange_scalar_conversion_and_length(start, end, step, dtype):
         start, end, step, dtype=dtype, device=flag_gems.device
     )
     utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.arange
+@pytest.mark.parametrize(
+    "start,end,step",
+    [
+        (2147483646, 2147483650, 1),
+        (2147483646, 2147483654, 2),
+        (-2147483647, -2147483651, -1),
+    ],
+)
+def test_arange_int64_short_range_crossing_int32_max(start, end, step):
+    expected = torch.arange(start, end, step, dtype=torch.int64)
+    actual = flag_gems.arange_start(
+        start, end, step, dtype=torch.int64, device=flag_gems.device
+    )
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.arange
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float32])
+def test_arange_large_grid_stride(dtype):
+    # Exceeds the 65535 * 128 single-wave grid limit so grid-stride indexing is exercised.
+    end = 65535 * 128 + 1029
+    res_out = flag_gems.arange(end, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.arange(end, dtype=dtype, device="cpu")
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_equal(res_out[-4096:].cpu(), ref_out[-4096:])
+    utils.gems_assert_equal(res_out.cpu(), ref_out)
