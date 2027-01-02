@@ -259,6 +259,17 @@ def floor_divide_(A, B):
 
 
 def div_mode(A, B, rounding_mode=None):
+    # A mixed pair needs the common opmath dtype and, for in-place
+    # calls, a checked conversion to the destination.
+    if (
+        not isinstance(A, torch.Tensor)
+        or not isinstance(B, torch.Tensor)
+        or A.dtype != B.dtype
+        or not A.is_floating_point()
+    ):
+        from flag_gems.ops.div import div_mode as generic_div
+
+        return generic_div(A, B, rounding_mode)
     if rounding_mode is None:
         return true_divide(A, B)
     elif rounding_mode == "trunc":

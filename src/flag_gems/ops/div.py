@@ -19,7 +19,6 @@ from dataclasses import replace
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.arithmetic_contracts import normalize_binary_devices
@@ -348,13 +347,15 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
         raise NotImplementedError("rounded division is not implemented for Bool")
     output = pointwise_output((A, B), result, out, resize=resize)
     if (
-        runtime_device.vendor_name == "ascend"
+        runtime_device.vendor_name in ("ascend", "iluvatar")
         and compute == result == output.dtype == torch.float64
     ):
         tensor, scalar = (A, B) if isinstance(A, torch.Tensor) else (B, A)
         if (
             isinstance(tensor, torch.Tensor)
-            and tensor.device.type == "npu"
+            and (
+                tensor.device.type == "npu" or runtime_device.vendor_name == "iluvatar"
+            )
             and isinstance(scalar, numbers.Real)
         ):
             from flag_gems.runtime.backend._ascend.div_fp64 import scalar_divide
@@ -373,7 +374,10 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
                     mode,
                     reverse=not isinstance(A, torch.Tensor),
                 )
-    if runtime_device.vendor_name == "ascend" and compute == torch.float32:
+    if (
+        runtime_device.vendor_name in ("ascend", "iluvatar")
+        and compute == torch.float32
+    ):
         A, B = narrow_ascend_weak_fp64_tensors(A, B, compute)
     # Ascend cannot lower libdevice fmod for this FP16 floor-division path.
     if (

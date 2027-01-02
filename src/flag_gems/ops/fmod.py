@@ -19,9 +19,9 @@ from importlib.metadata import PackageNotFoundError, version
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.ops.sum import sum_dim
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
     FP8_STORAGE_DTYPES,
@@ -93,7 +93,7 @@ def _fmod_impl(A, B, out=None):
         raise NotImplementedError("fmod is not implemented for Bool")
     output = pointwise_output((A, B), result, out)
     if tensor_rhs:
-        if A.device.type == "npu" and (
+        if (A.device.type == "npu" or runtime_device.vendor_name == "iluvatar") and (
             A.dtype == torch.float64 or B.dtype == torch.float64
         ):
             A, B = narrow_ascend_weak_fp64_tensors(A, B, result)
@@ -110,7 +110,9 @@ def _fmod_impl(A, B, out=None):
 
             return fmod_low_tensor(A, B, compute, out0=output)
         return fmod_func(A, B, compute, out0=output)
-    if result == output.dtype == torch.float64 and A.device.type == "npu":
+    if result == output.dtype == torch.float64 and (
+        A.device.type == "npu" or runtime_device.vendor_name == "iluvatar"
+    ):
         from flag_gems.runtime.backend._ascend.fmod_fp64 import (
             SIGNED_FP64_SOURCE_DTYPES,
             scalar_forward,
