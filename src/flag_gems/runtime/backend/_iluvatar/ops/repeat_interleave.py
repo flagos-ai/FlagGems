@@ -77,6 +77,13 @@ def repeat_interleave_dim_kernel(
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_ILUVATAR REPEAT_INTERLEAVE_SELF_INT")
+    if inp.is_neg():
+        # A contiguous view can still carry the lazy negative flag.
+        from flag_gems.ops.repeat_interleave import (
+            repeat_interleave_self_int as generic,
+        )
+
+        return generic(inp, repeats, dim, output_size=output_size)
 
     if dim is None:
         inp = inp.contiguous().flatten()

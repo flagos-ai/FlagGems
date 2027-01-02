@@ -688,7 +688,7 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
         return _repeat_gather(inp, repeats, dim, output_size)
     if (
         output_size is None
-        and device.vendor_name == "nvidia"
+        and device.vendor_name in ("nvidia", "iluvatar")
         and inp.ndim > 1
         and dim in (0, -inp.ndim)
         and repeats.ndim == 1
