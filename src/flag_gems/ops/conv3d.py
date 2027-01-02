@@ -250,6 +250,98 @@ def conv3d_forward_kernel(
 #         pass
 
 
+# Pack [N, groups, C, D, H, W] into [N * groups, padded_volume, C].
+# Padding is materialized once instead of checked on every dot product.
+@triton.jit
+def _pack_padded(
+    X,
+    Z,
+    C: tl.constexpr,
+    D: tl.constexpr,
+    H: tl.constexpr,
+    W: tl.constexpr,
+    PD: tl.constexpr,
+    PH: tl.constexpr,
+    PW: tl.constexpr,
+    B: tl.constexpr,
+):
+    p = tl.program_id(0) * B + tl.arange(0, B)
+    b = tl.program_id(1)
+    c = tl.arange(0, C)
+    hx = H + 2 * PH
+    wx = W + 2 * PW
+    area = (D + 2 * PD) * hx * wx
+    z = p // (hx * wx) - PD
+    h = p // wx % hx - PH
+    w = p % wx - PW
+    good = (z >= 0) & (h >= 0) & (w >= 0) & (z < D) & (h < H) & (w < W)
+    off = (z * H + h) * W + w
+    data = tl.load(
+        X + (b * C + c[:, None]) * (D * H * W) + off[None, :], good[None, :], 0
+    )
+    tl.store(
+        Z + (b * area + p[:, None]) * C + c[None, :], tl.trans(data), p[:, None] < area
+    )
+
+
+@triton.jit
+def _padded_conv(
+    Z,
+    F,
+    Y,
+    C: tl.constexpr,
+    CO: tl.constexpr,
+    ID: tl.constexpr,
+    IH: tl.constexpr,
+    IW: tl.constexpr,
+    OD: tl.constexpr,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    K: tl.constexpr,
+    S: tl.constexpr,
+    G: tl.constexpr,
+    B: tl.constexpr,
+    BO: tl.constexpr,
+    BK: tl.constexpr,
+):
+    p = tl.program_id(0) * B + tl.arange(0, B)
+    b = tl.program_id(1)
+    c = tl.arange(0, BK)
+    o = tl.arange(0, BO)
+    area = OH * OW * OD
+    spatial = ((p // (OH * OW) * IH + p // OW % OH) * IW + p % OW) * S
+    spatial = tl.where(p < area, spatial, 0)
+    off = (b * ID * IH * IW + spatial) * C
+    # Consecutive width taps span K*C adjacent values. Pack the weights
+    # as [K**3, C, groups, CO] so the output channels are contiguous.
+    chunks: tl.constexpr = (K * C + BK - 1) // BK
+    acc = tl.full((BO, B), 0, tl.float32)
+    for t in range(0, K * K * chunks):
+        tap = t // chunks
+        k = t % chunks * BK + c
+        ofs = (tap // K * IH + tap % K) * IW * C
+        x = tl.load(Z + off[:, None] + ofs + k[None, :], k[None, :] < K * C, 0)
+        f = tl.load(
+            F + ((tap * K * C + k[None, :]) * G + b % G) * CO + o[:, None],
+            (k[None, :] < K * C) & (o[:, None] < CO),
+            0,
+        )
+        acc = tl.dot(f, tl.trans(x), acc, allow_tf32=False)
+    tl.store(
+        Y + (b * CO + o[:, None]) * area + p[None, :],
+        acc,
+        (o[:, None] < CO) & (p[None, :] < area),
+    )
+
+
+@triton.jit
+def _pack_weights(W, F, CO: tl.constexpr, C: tl.constexpr, K: tl.constexpr):
+    i = tl.program_id(0) * 512 + tl.arange(0, 512)
+    src = ((i % CO) * C + (i // CO) % C) * K + i // (CO * C)
+    mask = i < CO * C * K
+    tl.store(F + i, tl.load(W + src, mask, 0), mask)
+
+
 def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     logger.debug("GEMS CONV3D")
     assert weight.ndim == 5, "Weights must be 5D, received shape {weight.shape}"
@@ -380,6 +472,95 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         device=input.device,
         dtype=output_dtype,
     )
+
+    if (
+        runtime.device.vendor_name == "iluvatar"
+        and input.dtype == weight.dtype
+        and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and input.is_contiguous()
+        and weight.is_contiguous()
+        and not (input.is_neg() or weight.is_neg())
+        and not isinstance(padding, str)
+        and bias is None
+        and dilation_depth == dilation_height == dilation_width == 1
+        and weight_c in (16, 32, 64)
+        and 0 < out_c // groups <= 32
+        and input.shape[1] == weight_c * groups
+        and out_c % groups == 0
+        and 0 < output.numel() < 2**31
+        and weight.numel() < 2**31
+        and weight_depth == weight_height == weight_width
+        and weight_width in (3, 5)
+        and stride_depth == stride_height == stride_width
+        and stride_width in (1, 2)
+        and 0 <= min(padding_depth, padding_height, padding_width)
+        and max(padding_depth, padding_height, padding_width) <= weight_width
+    ):
+        z = input_depth + 2 * padding_depth
+        h = input_height + 2 * padding_height
+        w = input_width + 2 * padding_width
+        volume = z * h * w
+        ng = in_n * groups
+        co = out_c // groups
+        if (
+            volume * ng * weight_c < 2**31
+            and volume * ng * weight_c * input.element_size() <= 3 * 1024**3
+            and ng <= 65535
+        ):
+            block, bk, warps = 128, 32, 8
+            if weight_c == 16:
+                bk = 16
+                if input.dtype != torch.float32:
+                    block, warps = 32, 1
+            elif stride_width == 2:
+                bk = 64
+                if input.dtype != torch.float32:
+                    block, warps = 64, 4
+            packed = torch.empty_like(weight)
+            buf = torch.empty(
+                (ng, volume, weight_c), dtype=input.dtype, device=input.device
+            )
+            with runtime.torch_device_fn.device(input.device):
+                _pack_weights[(triton.cdiv(weight.numel(), 512),)](
+                    weight, packed, out_c, weight_c, weight_width**3
+                )
+                _pack_padded[(triton.cdiv(volume, 64), ng)](
+                    input,
+                    buf,
+                    weight_c,
+                    input_depth,
+                    input_height,
+                    input_width,
+                    padding_depth,
+                    padding_height,
+                    padding_width,
+                    64,
+                    num_warps=4,
+                )
+                _padded_conv[
+                    (triton.cdiv(out_depth * out_height * out_width, block), ng)
+                ](
+                    buf,
+                    packed,
+                    output,
+                    weight_c,
+                    co,
+                    z,
+                    h,
+                    w,
+                    out_depth,
+                    out_height,
+                    out_width,
+                    weight_width,
+                    stride_width,
+                    groups,
+                    block,
+                    max(16, triton.next_power_of_2(co)),
+                    bk,
+                    num_warps=warps,
+                    num_stages=1,
+                )
+            return output
 
     # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
     # BLOCK_CO along the out_c,
