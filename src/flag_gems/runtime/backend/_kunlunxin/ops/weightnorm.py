@@ -96,17 +96,8 @@ def weight_norm_kernel_last(
 # norm[m] = sqrt(sum_n v[m,n]^2 + eps); out[m,n] = v[m,n] * g[m] / norm[m];
 # g has shape [M] (one scalar per row).
 #
-# HARD XPU CONSTRAINT discovered here: a single `tl.sum` over a 1D tile only
-# reduces the FIRST 8192 lanes correctly (N=16384 -> half, 32768 -> quarter,
-# ...); loop-carried accumulation (`acc += ...` across a `range` loop) only keeps
-# the LAST iteration; and a chunked [K, TILE] tile hits the `row*N` discrete-
-# access wall. So a triton per-row reduction can only cover N <= 8192, and any
-# 2-pass chunked triton reduction for larger N is LAUNCH-BOUND (~25x slower than
-# torch). Dispatch:
-#   N <= 8192         -> multirow [TILE_M, N] tile (TILE_M*N <= 8192, one load,
-#                        amortize launch; NEED_MASK fast path when TILE_M | M)
-#   N > 8192          -> torch primitives (tuned vendor reduce/elementwise)
-
+# Keep row reductions within 8192 lanes on XPU. Longer rows use partial
+# sums of squares, followed by a fused reduction and scaling pass.
 _WN_TILE = 8192
 
 
@@ -182,41 +173,89 @@ def _wn_row1d_kernel(output, norm, v, g, N: tl.constexpr, eps):
     tl.store(output + base + n, x * scale)
 
 
-# For N > 8192 a triton per-row reduction is not viable (see _wn_first_forward):
-# we fall back to torch primitives, which use tuned vendor reduction/elementwise
-# kernels and are ~25x faster than any launch-bound triton chunked reduction.
+@libentry()
+@triton.jit(do_not_specialize=["eps"])
+def _wn_wide_apply(
+    v,
+    g,
+    norm,
+    output,
+    partial,
+    eps,
+    N: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    REDUCE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = ext.program_id(axis=0)
+    row = pid // CHUNKS
+    c = pid % CHUNKS
+    cols = tl.arange(0, REDUCE)
+    if REDUCE == CHUNKS:
+        parts = tl.load(partial + row * CHUNKS + cols)
+    else:
+        safe = tl.minimum(cols, CHUNKS - 1)
+        parts = tl.load(partial + row * CHUNKS + safe)
+        parts = tl.where(cols < CHUNKS, parts, 0.0)
+    nrm = tl.sqrt(tl.sum(parts, axis=0) + eps)
+    if c == 0:
+        tl.store(norm + row, nrm)
+    scale = tl.load(g + row).to(tl.float32) / nrm
+    j = c * BLOCK + tl.arange(0, BLOCK)
+    offs = row * N + j
+    if N % BLOCK == 0:
+        val = tl.load(v + offs).to(tl.float32)
+        tl.store(output + offs, val * scale)
+    else:
+        val = tl.load(v + offs, mask=j < N, other=0).to(tl.float32)
+        tl.store(output + offs, val * scale, mask=j < N)
+
+
 def _wn_first_forward(output, norm, v, g, M, N):
     eps = torch.finfo(torch.float32).tiny
     with torch_device_fn.device(v.device):
         if N <= _WN_TILE:
             TILE_M = _wn_fwd_tile_m(M, N)
+            # As in backward, a non-power-of-two row width cannot use the
+            # multi-row BF16 layout on XPU. Keep such rows one-dimensional.
+            if (N & (N - 1)) or TILE_M == 1:
+                _wn_row1d_kernel[(M,)](output, norm, v, g, N, eps, num_warps=2)
+                return
             need_mask = (M % TILE_M) != 0
             grid = (triton.cdiv(M, TILE_M),)
             _wn_multirow_kernel[grid](
                 output, norm, v, g, M, N, TILE_M, need_mask, eps, num_warps=4
             )
         else:
-            # N > 8192: a triton per-row reduction needs >=2 chunks/row, but
-            # tl.sum caps at 8192 lanes and a chunked [K, TILE] tile hits the
-            # `row*N` discrete-access wall, so the only triton option is a
-            # 2-pass (partial-reduce + scale) kernel with M*ceil(N/8192)
-            # programs. That is LAUNCH-BOUND on XPU (~1.6 GB/s, e.g. 655M elems
-            # in ~2.4s) and measured ~25x slower than plain torch primitives
-            # (655M in ~90ms). Torch's `sum` is a tuned vendor kernel, so for
-            # large N we compute norm + scaled output with torch ops directly.
-            # g / norm may arrive with the FULL v-shape (benchmark passes g of
-            # shape v.shape, and `norm = empty_like(g)` then inherits it) OR the
-            # [M] test shape. The triton kernels tolerate this via pointer
-            # arithmetic `tl.load(g + row)` (reading the first M flattened
-            # elements); mirror that here by flattening to the first M elements
-            # so the arithmetic stays [M]-shaped and never broadcast-errors.
-            v2 = v.view(M, N)
-            vf = v2.float()
-            ss = vf.pow(2).sum(1)  # [M]
-            nrm = torch.sqrt(ss + eps)  # [M]
-            gg = g.reshape(-1)[:M].to(torch.float32)  # first M elems == tl.load(g+row)
-            norm.reshape(-1)[:M].copy_(nrm)
-            output.view(M, N).copy_((vf * (gg / nrm)[:, None]).to(v.dtype))
+            # Reuse the backward dot-product tiling for a sum of squares.
+            tile = 32768 if N % 32768 == 0 else _WN_TILE
+            chunks = triton.cdiv(N, tile)
+            partial = torch.empty((M, chunks), device=v.device, dtype=torch.float32)
+            grid = (M * chunks,)
+            _weight_norm_bwd_partial_dot_kernel[grid](
+                partial,
+                v,
+                v,
+                M,
+                N,
+                chunks,
+                BLOCK_N=tile,
+                NEED_MASK=N % tile != 0,
+                buffer_size_limit=2048,
+            )
+            _wn_wide_apply[grid](
+                v,
+                g,
+                norm,
+                output,
+                partial,
+                eps,
+                N=N,
+                CHUNKS=chunks,
+                REDUCE=triton.next_power_of_2(chunks),
+                BLOCK=tile,
+                buffer_size_limit=2048,
+            )
 
 
 def heur_block_m_weight_norm_bwd_kernel_last(args):
@@ -647,6 +686,74 @@ def _weight_norm_bwd_large_n(
         )
 
 
+@triton.jit
+def _wn_fold_squares(
+    X, Part, STRIDE: tl.constexpr, BLOCK: tl.constexpr, FOLD: tl.constexpr
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ss = tl.zeros((BLOCK,), tl.float32)
+    for i in tl.static_range(FOLD):
+        val = tl.load(X + i * STRIDE + offsets).to(tl.float32)
+        ss += val * val
+    tl.store(Part + offsets, ss)
+
+
+@triton.jit
+def _wn_column_scale(Squares, G, Norm, Scale, N: tl.constexpr, EPS):
+    ids = tl.program_id(0) * N + tl.arange(0, N)
+    g = tl.load(G + ids).to(tl.float32)
+    nrm = tl.sqrt(tl.load(Squares + ids) + EPS)
+    scale = g / nrm
+    tl.store(Scale + ids, scale)
+    tl.store(Norm + ids, nrm)
+
+
+@triton.jit
+def _wn_apply_scale(V, Scale, Out, N: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(V + offsets).to(tl.float32)
+    s = tl.load(Scale + offsets % N)
+    tl.store(Out + offsets, x * s)
+
+
+def _wn_last_forward(output, norm, v, g, M, N):
+    # Fold several contiguous slabs into a shorter matrix without strided
+    # per-column gathers. The existing KLX Triton sum reduces its rows.
+    from .sum import _tle_sum_mid
+
+    if M < 8 or M % 8 or N < 64 or N > 8192 or N & (N - 1) or M * N >= 1 << 31:
+        return False
+    stride = (M // 8) * N
+    block = min(4096, stride & -stride)
+    if block < 512:
+        return False
+    partial = torch.empty((M // 8, N), dtype=torch.float32, device=v.device)
+    sums = torch.empty((N,), dtype=torch.float32, device=v.device)
+    scale = torch.empty_like(sums)
+    with torch_device_fn.device(v.device):
+        _wn_fold_squares[(stride // block,)](
+            v, partial, stride, block, 8, num_warps=4, buffer_size_limit=2048
+        )
+        if not _tle_sum_mid(partial, sums, (0,), M // 8):
+            return False
+        cols = min(N, 256)
+        _wn_column_scale[(N // cols,)](
+            sums,
+            g,
+            norm,
+            scale,
+            cols,
+            torch.finfo(torch.float32).tiny,
+            num_warps=4,
+            unroll_num=1,
+        )
+        size = min(32768, block * 8)
+        _wn_apply_scale[(M * N // size,)](
+            v, scale, output, N, size, num_warps=8, buffer_size_limit=8192
+        )
+    return True
+
+
 def weight_norm_interface(v, g, dim=0):
     logger.debug("GEMS_KUNLUNXIN WEIGHT_NORM_INTERFACE")
     v = v.contiguous()
@@ -660,11 +767,14 @@ def weight_norm_interface(v, g, dim=0):
     elif dim == v.ndim - 1:
         M = math.prod(v.shape[:-1])
         N = v.shape[dim]
-        grid = lambda META: (triton.cdiv(N, META["BLOCK_COL_SIZE"]),)
-        with torch_device_fn.device(v.device):
-            weight_norm_kernel_last[grid](
-                output, norm, v, g, M, N, eps=torch.finfo(torch.float32).tiny
-            )
+        if N == 0:
+            return output, norm
+        if not _wn_last_forward(output, norm, v, g, M, N):
+            grid = lambda META: (triton.cdiv(N, META["BLOCK_COL_SIZE"]),)
+            with torch_device_fn.device(v.device):
+                weight_norm_kernel_last[grid](
+                    output, norm, v, g, M, N, eps=torch.finfo(torch.float32).tiny
+                )
     return output, norm
 
 
