@@ -79,6 +79,8 @@ def randn_kernel(
     philox_seed,
     philox_offset,
     BLOCK: tl.constexpr = 512,
+    mean=None,
+    std=None,
 ):
     philox_seed = philox_seed.to(tl.int64)
     philox_offset = philox_offset.to(tl.int64)
@@ -94,6 +96,13 @@ def randn_kernel(
     r3 = uint_to_uniform_float(r3)
     n0, n1 = pair_uniform_to_normal_fast(r0, r1)
     n2, n3 = pair_uniform_to_normal_fast(r2, r3)
+    if mean is not None:
+        # Match the rounding of the original random write before scaling.
+        ty: tl.constexpr = out_ptr.dtype.element_ty
+        n0 = n0.to(ty).to(tl.float32) * std + mean
+        n1 = n1.to(ty).to(tl.float32) * std + mean
+        n2 = n2.to(ty).to(tl.float32) * std + mean
+        n3 = n3.to(ty).to(tl.float32) * std + mean
     # `pid * BLOCK * 4` is an int32 product. Above 2**31 elements it wraps to a
     # negative offset that still satisfies `off < N` for a 64-bit N, so the
     # store lands 4 GiB before the allocation and the tail is never written.

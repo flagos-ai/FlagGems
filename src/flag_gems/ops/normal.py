@@ -17,8 +17,8 @@ import logging
 
 import torch
 import triton
-
 from flag_gems.ops.randn import randn_kernel
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.indexing import contiguous_strides
@@ -87,7 +87,9 @@ def transform_func_float_float(val, std, mean):
     return val * std + mean
 
 
-def normal_distribution(shape, device, *, generator=None, out=None):
+def normal_distribution(
+    shape, device, *, generator=None, out=None, mean=None, std=None
+):
     if out is None:
         out = torch.empty(shape, device=device, dtype=torch.float32)
     N = volume(shape)
@@ -100,7 +102,7 @@ def normal_distribution(shape, device, *, generator=None, out=None):
         increment, generator=generator
     )
     with torch_device_fn.device(device):
-        randn_kernel[grid_fn](out, N, philox_seed, philox_offset)
+        randn_kernel[grid_fn](out, N, philox_seed, philox_offset, mean=mean, std=std)
     return out
 
 
@@ -143,6 +145,22 @@ def _normal__raw(self, mean=0, std=1, *, generator=None):
     logger.debug("GEMS NORMAL_")
     shape = self.shape
     device = self.device
+    if (
+        runtime_device.vendor_name == "iluvatar"
+        and self.is_contiguous()
+        and not self.is_neg()
+        and self.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and isinstance(mean, (int, float))
+        and isinstance(std, (int, float))
+    ):
+        return normal_distribution(
+            shape,
+            device,
+            generator=generator,
+            out=self,
+            mean=float(mean),
+            std=float(std),
+        )
     self = normal_distribution(shape, device, generator=generator, out=self)
     transform_func_float_float(self, std, mean, out0=self)
     return self
