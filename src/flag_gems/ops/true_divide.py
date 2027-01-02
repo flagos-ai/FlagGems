@@ -231,6 +231,9 @@ def _padded(values, fill=0):
     return values + (fill,) * (_MAX_DIMS - len(values))
 
 
+_ILUVATAR = device.vendor_name == "iluvatar"
+
+
 def run(self, other, *, out=None):
     a_is_tensor = isinstance(self, torch.Tensor)
     b_is_tensor = isinstance(other, torch.Tensor)
@@ -273,6 +276,7 @@ def run(self, other, *, out=None):
         )
 
     flat = False
+    blk, ctas, warps = _FLAT_BLOCK, _FLAT_CTAS, _FLAT_WARPS
     if dest.is_contiguous():
         if a_is_tensor and b_is_tensor:
             flat = (
@@ -282,6 +286,8 @@ def run(self, other, *, out=None):
                 and other.is_contiguous()
             )
         elif a_is_tensor:
+            if _ILUVATAR:
+                blk, ctas, warps = 2048, 1024, 4
             flat = tuple(self.shape) == shape and self.is_contiguous()
         else:
             flat = tuple(other.shape) == shape and other.is_contiguous()
@@ -292,10 +298,9 @@ def run(self, other, *, out=None):
     b_arg = other if b_is_tensor else dest
 
     if flat:
-        blk = _FLAT_BLOCK
         while blk > n:
             blk //= 2
-        grid = (min(triton.cdiv(n, blk), _FLAT_CTAS),)
+        grid = (min(triton.cdiv(n, blk), ctas),)
         _div_flat_kernel[grid](
             a_arg,
             b_arg,
@@ -307,8 +312,8 @@ def run(self, other, *, out=None):
             B_SCALAR=not b_is_tensor,
             INT64=n > _INT32_MAX,
             BLOCK=blk,
-            NUM_CTAS=_FLAT_CTAS,
-            num_warps=_FLAT_WARPS,
+            NUM_CTAS=ctas,
+            num_warps=warps,
         )
         return dest
 
