@@ -162,3 +162,32 @@ def test_conv3d_padding(
     )
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.conv3d
+@pytest.mark.skipif(vendor_name != "iluvatar", reason="Iluvatar padded channel tiles")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "channels,outputs,groups,kernel,stride,padding",
+    [
+        (16, 24, 2, 3, 1, 1),
+        (32, 24, 1, 3, 1, 2),
+        (32, 32, 1, 5, 1, 2),
+        (64, 32, 1, 3, 2, 1),
+        (64, 32, 1, 3, 1, 1),
+        (16, 16, 1, 3, 2, 0),
+    ],
+)
+def test_conv3d_channel_tiles(
+    dtype, channels, outputs, groups, kernel, stride, padding
+):
+    generator = torch.Generator().manual_seed(94)
+    x = torch.randn((2, channels * groups, 9, 11, 13), dtype=dtype, generator=generator)
+    w = torch.randn(
+        (outputs, channels, kernel, kernel, kernel), dtype=dtype, generator=generator
+    )
+    w = w / (channels * kernel**3) ** 0.5
+    args = dict(padding=padding, stride=stride, groups=groups)
+    ref = torch.nn.functional.conv3d(x.float(), w.float(), **args)
+    actual = flag_gems.conv3d(x.to(flag_gems.device), w.to(flag_gems.device), **args)
+    utils.gems_assert_close(actual, ref, dtype)
