@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 
@@ -417,7 +416,13 @@ def test_masked_fill_complex_lazy_views(inplace, flags, value_kind):
         assert actual is actual_input
         assert actual.is_conj() == expected.is_conj()
         assert actual.is_neg() == expected.is_neg()
-    utils.gems_assert_equal(actual.resolve_conj().resolve_neg(), expected)
+    # Resolve the physical values on CPU when native complex resolve_neg
+    # cannot JIT on CoreX. Preserve the independent storage and alias checks.
+    if flag_gems.vendor_name == "iluvatar" and actual.is_neg():
+        physical = torch._neg_view(actual).resolve_conj().cpu()
+        utils.gems_assert_equal(-physical, expected)
+    else:
+        utils.gems_assert_equal(actual.resolve_conj().resolve_neg(), expected)
     utils.gems_assert_equal(actual_base, expected_base)
 
 
