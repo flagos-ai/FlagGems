@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.clone import clone
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, pointwise_dynamic
 
@@ -65,9 +66,9 @@ def masked_fill_complex_scalar_kernel(
     NEGATE_IMAG: tl.constexpr,
 ):
     if NEGATE_REAL:
-        real = -real
+        real = real ^ (-9223372036854775808) if real.dtype == tl.int64 else -real
     if NEGATE_IMAG:
-        imag = -imag
+        imag = imag ^ (-9223372036854775808) if imag.dtype == tl.int64 else -imag
     if VALUE_IS_FP64_BITS:
         value_real = tl.cast(value_real, tl.int64).to(tl.float64, bitcast=True)
         value_imag = tl.cast(value_imag, tl.int64).to(tl.float64, bitcast=True)
@@ -210,6 +211,12 @@ def _masked_fill(inp, mask, value, *, out=None):
     if inp.is_complex():
         return _masked_fill_complex(inp, mask, value, out=out)
     payload, bits = _scalar_payload(value, inp.dtype)
+    if bits and runtime_device.vendor_name == "iluvatar" and not inp.is_neg():
+        # CoreX cannot select double operands directly. Keep both inputs
+        # and the destination in the same 64-bit integer representation.
+        dst = {} if out is None else {"out0": out.view(torch.int64)}
+        result = masked_fill_kernel(inp.view(torch.int64), mask, payload, False, **dst)
+        return out if out is not None else result.view(torch.float64)
     return masked_fill_kernel(inp, mask, payload, bits, **out_args)
 
 
@@ -277,6 +284,12 @@ def _masked_fill_complex(inp, mask, value, *, out=None):
             value = -value
         payload_real, bits = _scalar_payload(value.real, real.dtype)
         payload_imag, _ = _scalar_payload(value.imag, real.dtype)
+        if bits and runtime_device.vendor_name == "iluvatar":
+            real = real.view(torch.int64)
+            imag = imag.view(torch.int64)
+            out_real = out_real.view(torch.int64)
+            out_imag = out_imag.view(torch.int64)
+            bits = False
         masked_fill_complex_scalar_kernel(
             real,
             imag,
