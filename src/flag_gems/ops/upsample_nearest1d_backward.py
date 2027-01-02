@@ -27,7 +27,11 @@ from flag_gems.runtime import device, torch_device_fn
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
+# Keep the width/channel decomposition runtime values. Triton specializes integer
+# arguments equal to 1 as constexpr; folding ``offsets % 1`` to a scalar zero then
+# turns the per-element window bounds into scalars and breaks lowering of the
+# following math ops on some Ascend compiler builds.
+@triton.jit(do_not_specialize=["channels", "input_w"])
 def _upsample_nearest1d_backward_kernel(
     grad_output,
     grad_input,
