@@ -31,9 +31,16 @@ from flag_gems.utils.reduction_helpers import contiguous_cast
 
 logger = logging.getLogger(__name__)
 
+# ``tl.device_assert`` is only materialised when debug is enabled. On MUSA a
+# debug kernel that hits an assert stalls every synchronise for ~1 ms, long
+# after the check is compiled in, so the validation kernels keep their
+# device-side diagnostics off there. The host side still rejects negative
+# repeats (``_uniform_input``) and overflow (the prefix total).
+_DEVICE_ASSERT_DEBUG = device.vendor_name != "mthreads"
+
 
 @libentry(cache_binding=True)
-@triton.jit(debug=True, do_not_specialize=["count", "total"])
+@triton.jit(debug=_DEVICE_ASSERT_DEBUG, do_not_specialize=["count", "total"])
 def _validate_repeats(repeats, prefix, count, total, BLOCK: tl.constexpr):
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     active = i < count
@@ -48,7 +55,7 @@ def _validate_repeats(repeats, prefix, count, total, BLOCK: tl.constexpr):
 
 
 @libentry(cache_binding=True)
-@triton.jit(debug=True, do_not_specialize=["count", "total"])
+@triton.jit(debug=_DEVICE_ASSERT_DEBUG, do_not_specialize=["count", "total"])
 def _validate_repeats_gcu300(repeats, prefix, count, total):
     # GCU300 cannot allocate the registers for the fused vector i64 scan
     # and three vector assertions. Use its existing exact wide scan and
@@ -68,7 +75,9 @@ def _validate_repeats_gcu300(repeats, prefix, count, total):
 
 
 @libentry(cache_binding=True)
-@triton.jit(debug=True, do_not_specialize=["count", "stride", "total"])
+@triton.jit(
+    debug=_DEVICE_ASSERT_DEBUG, do_not_specialize=["count", "stride", "total"]
+)
 def _short_prefix_kernel(repeats, prefix, count, stride, total, BLOCK: tl.constexpr):
     # One complete scan. Inactive suffix values cannot change any live prefix.
     i = tl.arange(0, BLOCK)
@@ -503,7 +512,7 @@ def repeat_interleave_tensor(repeats, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_TENSOR")
     if (
         output_size is None
-        and device.vendor_name == "nvidia"
+        and device.vendor_name in ("nvidia", "mthreads")
         and repeats.ndim == 1
         and 0 < repeats.numel() <= 256
     ):
@@ -688,7 +697,7 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
         return _repeat_gather(inp, repeats, dim, output_size)
     if (
         output_size is None
-        and device.vendor_name == "nvidia"
+        and device.vendor_name in ("nvidia", "mthreads")
         and inp.ndim > 1
         and dim in (0, -inp.ndim)
         and repeats.ndim == 1
