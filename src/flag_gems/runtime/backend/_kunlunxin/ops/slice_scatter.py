@@ -14,33 +14,36 @@
 
 # Kunlunxin (XPU) override of slice_scatter.
 #
-# The previous override built the result with two `copy_slice` passes
-# (copy inp -> out, then copy src into the strided view out[..start:end:step..]).
-# The second pass writes to a step-strided view through pointwise_dynamic, which
-# on XPU degrades to fully discrete stores -> ~76ms for [4096,4096] step=2
-# (gems speedup ~0.001-0.005). The generic single fused kernel is contiguous on
-# read/write but reconstructs the src gather index as `pre*src_dim_size + ...`
-# with a runtime `step` division; the compiler cannot prove that access is affine
-# so it also falls to a discrete src gather (~9ms).
+# The generic implementation is a single fused kernel that is contiguous on
+# read/write but reconstructs the src gather index with a runtime `step`
+# division, so on XPU it lowers to a discrete src gather (~9ms for
+# [4096,4096] step=2) and its speedup against native is <1.
 #
-# Fix (v2): the "full last dim" fast case (start==0, dim is last, step divides
-# the dim, slice covers the whole dim -- exactly the benchmark) is routed to
-# `slice_scatter_pack_kernel`, which reinterprets the contiguous output as one
-# wide element per `step`-sized unit and only patches the first element of each
-# unit with the src value. This keeps every global access contiguous (block-DMA,
-# isDiscrete=false in the generated IR) and removes the per-lane division,
-# modulo, compare and select of the generic kernel. Measured on XPU 3:
-# (4096,4096) fp16 slice_scatter 976us (fast_gather) -> 107us (packed).
-# `slice_scatter_fast_kernel` (per-lane gather) is retained for fast cases whose
-# unit does not fit a u32/u64 (step>2 for 4-byte dtypes, step>4 for 2-byte
-# dtypes) and for non-contiguous/unaligned inputs; `slice_scatter_kernel` remains
-# the correct general path for arbitrary dim / start / partial slice / step.
+# Fast path: when the slice covers the whole last dim from 0 with `step`
+# dividing the dim (the benchmark case), route to `slice_scatter_pack_kernel`
+# (or `slice_scatter_fast_kernel` when a unit does not fit in u32/u64). The
+# packed kernel reinterprets each contiguous `step`-element unit as one wide
+# element and only patches its low-order element with the src value, keeping
+# every global access contiguous and removing the per-lane division/modulo.
+#
+# Everything else -- bounds normalization, shape/device validation, autograd,
+# apply/storage-layout semantics, empty inputs, non-contiguous or overlapping
+# layouts -- reuses the generic implementation so this backend stays
+# behaviourally identical to master. In particular the registered Autograd
+# dispatch must return a grad_fn via `IndexBackwardFunction` and use the
+# generic metadata-only backward (`prepare_index`).
 import logging
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.slice_scatter import (
+    _slice_scatter_forward_impl,
+    _slice_spec,
+    prepare_index,
+)
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 logger = logging.getLogger(__name__)
@@ -126,56 +129,32 @@ def slice_scatter_pack_kernel(
         tl.store(out_ptr.to(tl.pointer_type(tl.uint64)) + r, out_u, mask=mask)
 
 
-@triton.jit
-def slice_scatter_kernel(
-    out_ptr,
-    inp_ptr,
-    src_ptr,
-    total_elements,
-    dim_size,
-    dim_prod_post,
-    start,
-    step,
-    src_dim_size,
-    BLOCK_SIZE: tl.constexpr,
-    NEED_CLAMP: tl.constexpr,
-):
-    # General path (correct for arbitrary dim / start / partial slice / step).
-    pid = tl.program_id(0)
-    block_start = pid * BLOCK_SIZE
-    offsets = tl.arange(0, BLOCK_SIZE)
-    idx = block_start + offsets
-    mask = idx < total_elements
+def _fast_case(inp, src, spec):
+    """Whether the dense contiguous full-last-dim case can use the XPU kernels.
 
-    pre_idx = idx // (dim_size * dim_prod_post)
-    dim_idx = (idx // dim_prod_post) % dim_size
-    post_idx = idx % dim_prod_post
-
-    slice_mask = (
-        (dim_idx >= start)
-        & (dim_idx < start + src_dim_size * step)
-        & ((dim_idx - start) % step == 0)
-    )
-
-    inp_data = tl.load(inp_ptr + idx, mask=mask)
-
-    src_dim_idx = (dim_idx - start) // step
-    src_idx = (
-        pre_idx * src_dim_size * dim_prod_post + src_dim_idx * dim_prod_post + post_idx
-    )
-    if NEED_CLAMP:
-        src_idx = tl.where(slice_mask, src_idx, 0)
-    src_data = tl.load(src_ptr + src_idx, mask=mask & slice_mask, other=0.0)
-    result = tl.where(slice_mask, src_data, inp_data)
-    tl.store(out_ptr + idx, result, mask=mask)
-
-
-def _block_for(numel):
-    if numel <= _PACK_SMALL_NUMEL:
-        return _PACK_SMALL_BLOCK, _PACK_SMALL_WARPS
-    if numel <= _PACK_MID_NUMEL:
-        return _PACK_MID_BLOCK, _PACK_MID_WARPS
-    return _PACK_BIG_BLOCK, _PACK_WARPS_GENERIC
+    Only layouts whose storage is exactly the logical dense array (offset 0,
+    no padding, no overlap) are taken: the linear unit indexing and the
+    preserved output metadata then match the generic storage-preserving path.
+    Any other case falls back to the generic fused implementation.
+    """
+    dim, start, stop, step = spec
+    if dim != inp.ndim - 1 or start != 0 or stop != inp.size(dim):
+        return False
+    dim_size = inp.size(dim)
+    src_dim_size = src.size(dim)
+    if step <= 0 or src_dim_size * step != dim_size or dim_size % step != 0:
+        return False
+    if inp.dtype != src.dtype or inp.numel() == 0:
+        return False
+    if not inp.is_contiguous() or not src.is_contiguous():
+        return False
+    if inp.storage_offset() != 0:
+        return False
+    if inp.untyped_storage().nbytes() != inp.numel() * inp.element_size():
+        return False
+    if has_internal_overlapping(inp) == MemOverlap.Yes:
+        return False
+    return True
 
 
 def _pack_block_for(numel):
@@ -187,76 +166,20 @@ def _pack_block_for(numel):
     return _PACK_BIG_BLOCK, _PACK_BIG_WARPS
 
 
-def _needs_clamp(total_elements, dim_size, dim_prod_post, start, step, src_dim_size):
-    """Exact O(1) bounds check on the src index `slice_scatter_kernel` computes.
+def _forward_impl(inp, src, spec):
+    if not _fast_case(inp, src, spec):
+        return _slice_scatter_forward_impl(inp, src, spec)
 
-    `src_idx` is monotonic in each of pre_idx / dim_idx / post_idx, so its
-    extremes over the whole launch domain are reached at the corners. If both
-    stay inside `src`, masked-out lanes can never form an illegal address and
-    the in-kernel clamp is dead weight -> compile it out.
-    """
-    outer = total_elements // (dim_size * dim_prod_post)
-    n_src = outer * src_dim_size * dim_prod_post
-    # floor division, matching the kernel's `//` on negative values
-    lo = ((0 - start) // step) * dim_prod_post
-    hi = (
-        (outer - 1) * src_dim_size * dim_prod_post
-        + ((dim_size - 1 - start) // step) * dim_prod_post
-        + (dim_prod_post - 1)
-    )
-    return lo < 0 or hi >= n_src
-
-
-def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
-    logger.debug("GEMS_KUNLUNXIN SLICE_SCATTER")
-    assert src.device == inp.device, "inp and src reside on different devices."
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    assert step > 0, "slice step must be positive"
-    dim = dim % inp.ndim
-
-    start = start or 0
-    end = end or inp.size(dim)
-    if end < 0:
-        end = end % inp.size(dim)
-
-    valid_shape = list(inp.shape)
-    valid_shape[dim] = triton.cdiv(end - start, step)
-    assert (
-        list(src.shape) == valid_shape
-    ), "Expected src to have a size equal to the slice of self"
-
-    if has_internal_overlapping(inp) == MemOverlap.Yes:
-        out = torch.empty(inp.size(), dtype=inp.dtype, device=inp.device)
-    else:
+    dim, start, stop, step = spec
+    dim_size = inp.size(dim)
+    total_elements = inp.numel()
+    with torch_device_fn.device(inp.device):
         out = torch.empty_strided(
             inp.size(), inp.stride(), dtype=inp.dtype, device=inp.device
         )
-
-    inp = inp.contiguous()
-    src = src.contiguous()
-
-    total_elements = inp.numel()
-    dim_size = inp.size(dim)
-    src_dim_size = src.size(dim)
-
-    dim_prod_post = 1
-    for d in range(dim + 1, inp.ndim):
-        dim_prod_post *= inp.size(d)
-
-    block_size, num_warps = _block_for(total_elements)
-
-    fast = (
-        dim_prod_post == 1
-        and start == 0
-        and dim_size % step == 0
-        and src_dim_size * step == dim_size
-    )
-
-    if fast:
         elem_bits = inp.element_size() * 8
         # Packed path: one u32/u64 unit per `step` output elements. Requires a
-        # contiguous dense layout (else the linear unit indexing would not match
-        # the logical element order) and u32/u64-aligned base pointers.
+        # contiguous dense layout (checked by _fast_case) and aligned pointers.
         pack_unit_bits = None
         if elem_bits == 16 and step == 2:
             pack_unit_bits = 32
@@ -266,9 +189,6 @@ def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
             pack_unit_bits = 64
         if (
             pack_unit_bits is not None
-            and inp.is_contiguous()
-            and src.is_contiguous()
-            and out.is_contiguous()
             and inp.data_ptr() % (pack_unit_bits // 8) == 0
             and src.data_ptr() % (pack_unit_bits // 8) == 0
             and out.data_ptr() % (pack_unit_bits // 8) == 0
@@ -288,6 +208,14 @@ def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
             )
             return out
 
+        # Gather fast path (per-lane) for fast cases the packed kernel cannot
+        # serve (larger element sizes / steps / unaligned pointers).
+        if total_elements <= _PACK_SMALL_NUMEL:
+            block_size, num_warps = _PACK_SMALL_BLOCK, _PACK_SMALL_WARPS
+        elif total_elements <= _PACK_MID_NUMEL:
+            block_size, num_warps = _PACK_MID_BLOCK, _PACK_MID_WARPS
+        else:
+            block_size, num_warps = _PACK_BIG_BLOCK, _PACK_WARPS_GENERIC
         grid = (triton.cdiv(total_elements, block_size),)
         slice_scatter_fast_kernel[grid](
             out,
@@ -300,21 +228,35 @@ def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
         )
         return out
 
-    grid = (triton.cdiv(total_elements, block_size),)
-    slice_scatter_kernel[grid](
-        out,
-        inp,
-        src,
-        total_elements,
-        dim_size,
-        dim_prod_post,
-        start,
-        step,
-        src_dim_size,
-        BLOCK_SIZE=block_size,
-        NEED_CLAMP=_needs_clamp(
-            total_elements, dim_size, dim_prod_post, start, step, src_dim_size
-        ),
-        num_warps=num_warps,
-    )
-    return out
+
+class IndexBackwardFunction(torch.autograd.Function):
+    # Same class name as the generic autograd wrapper: the registered Autograd
+    # dispatch expects the resulting grad_fn to stay
+    # `IndexBackwardFunctionBackward`.
+    @staticmethod
+    def forward(ctx, spec, inp, src):
+        result = _forward_impl(inp, src, spec)
+        ctx.prepared = prepare_index(inp, src, spec)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        if torch.is_grad_enabled():
+            return _once_backward(ctx, grad)
+        return None, *ctx.prepared(grad)
+
+
+@torch.autograd.function.once_differentiable
+def _once_backward(ctx, grad):
+    return IndexBackwardFunction.backward(ctx, grad)
+
+
+def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
+    logger.debug("GEMS_KUNLUNXIN SLICE_SCATTER")
+    spec = _slice_spec(inp, src, dim, start, end, step)
+    if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        return IndexBackwardFunction.apply(spec, inp, src)
+    return _forward_impl(inp, src, spec)
+
+
+__all__ = ["slice_scatter"]
