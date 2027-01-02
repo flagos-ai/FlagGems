@@ -225,7 +225,7 @@ def test_logcumsumexp_backward_bf16_shared_offset():
     utils.gems_assert_close(
         res_grad.float().sum(dim=1),
         ref_grad.float().sum(dim=1),
-        torch.bfloat16,
+        torch.float32,
         reduce_dim=2,
     )
 
