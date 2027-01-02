@@ -281,12 +281,19 @@ def _launch_flat(x, y, n):
 
 def _launch_scalar(x, val, n):
     blk = _blk_for(n)
+    warps = _NUM_WARPS
+    if device.vendor_name == "iluvatar":
+        # Smaller tiles let multiple warps cover each contiguous chunk.
+        blk = min(blk, 2048)
+        warps = 4
+        g = (min(triton.cdiv(n, blk), 1024),)
+    else:
+        g = _grid_for(n, blk)
     even = (n % blk) == 0
-    g = _grid_for(n, blk)
     dt = (x.dtype, type(val))
     _plan(
         (_true_div_scalar, blk, even, g, dt),
-        lambda: _launcher(_true_div_scalar, g, _NUM_WARPS, (blk, even), dt),
+        lambda: _launcher(_true_div_scalar, g, warps, (blk, even), dt),
     )(x, val, n)
 
 
